@@ -202,6 +202,8 @@ class ScopedStatePressureTests(unittest.TestCase):
         gaps = []
         publications = []
         quality = []
+        state_pipes = []
+        raced = []
         stamp = int(datetime.now(UTC).timestamp() * 1000)
 
         def market_messages():
@@ -239,13 +241,28 @@ class ScopedStatePressureTests(unittest.TestCase):
 
         def next_frame(required, optional):
             assert sent_all.wait(8), "source reader did not survive scoped burst"
+            assert isinstance(optional, _ScopedStatePipe)
+            if not state_pipes:
+                state_pipes.append(optional)
             return _next_source_frame(required, optional)
 
         def persist(_conn, *, session, frame_number, facts):
             persisted.extend((frame_number, x.exchange_sequence, x.exec_id) for x in facts)
 
         def publish(_conn, **kwargs):
-            publications.append(dict(kwargs.get("scoped_invalidated_after", {})))
+            guard = kwargs["publication_commit_guard"]
+            if not raced:
+                # Force a new loss after the source loop's preliminary loss
+                # drain. The real guard must reject a referenced LTC ticker.
+                pipe = state_pipes[0]
+                for i in range(pipe._limit + 1):
+                    f = frame(_OTHER[1], i)
+                    pipe.put_nowait((f[0], kwargs["source_session_id"], f[2], f[3]))
+                raced.append(True)
+                with guard({"inst-bybit-linear-ltcusdt": {"TICKER": {}}}):
+                    raise AssertionError("unsafe source publication")
+            with guard({}):
+                publications.append(dict(kwargs.get("scoped_invalidated_after", {})))
 
         def stop():
             return len(persisted) >= 8 and bool(publications)
@@ -274,12 +291,14 @@ class ScopedStatePressureTests(unittest.TestCase):
                 publish_seconds=True, should_stop=stop,
             )
         assert persisted == [(i + 1, i, f"trade-{i}-{j}") for i in range(4) for j in (0, 1)]
+        assert raced == [True]
         assert gaps == ["OWNER_CONTROLLED_STOP"]
+        assert any(("inst-bybit-linear-ltcusdt", "TICKER") in p for p in publications)
         assert any(
             {("inst-bybit-linear-aptusdt", "ORDERBOOK_50"),
              ("inst-bybit-linear-aptusdt", "TICKER")} <= set(p)
             for p in publications
         )
         assert {q.topic for q in quality if q.reason == "PUBLIC_SCOPED_STATE_QUEUE_OVERFLOW"} == {
-            _BOOK[1], _TICKER[1],
+            _BOOK[1], _TICKER[1], _OTHER[1],
         }
