@@ -11,19 +11,71 @@
 | `TASK_ID` | `RESEARCH-HISTORY-20251120` |
 | `ISSUE` | `#878 OPEN` |
 | `ACTIVE_STAGE` | `0 — Инвентаризация и проверка существующих работ` |
-| `TASK_STATUS` | `STAGE 0 PARTIAL / H9 1530 CLOSED BAR-EPISODES: 368 START/141 RESET EXACT / NATIVE RESET REPLAY BLOCKED / FINANCIAL RETENTION BLOCK` |
+| `TASK_STATUS` | `STAGE0 NOT_PASSED / RESOURCE+WRITER PREFLIGHT RED / EXISTING 3-PERIOD REPORTS QC_PASS / RESEARCH SHORT FAST-LANE` |
 | `STAGE_GATES_PASSED` | `0 / 11` |
-| `LAST_UPDATE` | `2026-11-22 — 1530 frozen closed-bar position H9 episodes independently reconstructed; starts 368 and resets 141 exactly match #866 historical QC; native 2/3-day reset replay NOT VERIFIED` |
+| `LAST_UPDATE` | `2026-11-29 — 11-stage anti-stagnation review, three-period strategy economics, one SHORT candidate for new independent replay; no job started` |
 | `SOURCE_BASELINE` | `7e387c7d06949f0f1c4627d5169c855bd3a1f42f` |
-| `LAST_LIVE_GITHUB_MAIN_CHECK` | `7bac80f2d93e64e349a527a915e1f0078ddecc29` до current Stage 0 PR; **перепроверять каждый содержательный сеанс** |
+| `LAST_LIVE_GITHUB_MAIN_CHECK` | `b6fdfcfa1fde70caee1c24dd84533ad433eb5431` (pre-publication SHA, checked 2026-11-29); **перепроверять каждый содержательный сеанс** |
 | `RESEARCH_JOB` | `NOT STARTED BY #878`; separate #866 HS 183d job **completed exit0** at 13:31 UTC; two old job records unresolved |
 | `EXECUTED_DATA_QC` | `NOT VERIFIED` для нового каркаса |
 | `PRODUCTION` | `UNTOUCHED BY THIS TASK` |
-| `NEXT_ONE_ACTION` | Провести scope/quality для документационного Stage0 §21 (1530 H9 closed-bar episodes; 368/141 parity), слить только при PASS, затем проверить #642 storage и #866/#646 terminal state по отдельному approved read-only пути. Native reset/restart first-exit replay BLOCKED_UPSTREAM_OPENAI для exact invocation, не обходить. [Evidence Stage0 §21](STAGE0_SOURCE_INVENTORY_2026-11-21.md) |
+| `NEXT_ONE_ACTION` | Не запускать очередной H9 микропилот. Доказать Stage0 exact job/writer/actor and CPU/RAM/disk safety; после PASS выполнить ОДИН ограниченный независимый research-only 3-coin SHORT replay APT/DOT/LTC на существующих 183d/90d/29d с настоящим global SECOND48 через штатный runner, не складывая per-symbol PnL. См. §0.1 / Issue #878.  |
 
 **Правило обновления:** после каждого доказанного промежуточного результата сначала изменять эту таблицу, затем checklist и журнал evidence ниже в одном Git changeset. Не повышать статус по плану, коммиту, CI или имени процесса без фактической проверки. При `UNKNOWN` — сначала восстановить outcome, не запускать повторно.
 
 **Алгоритм входа в новом чате:** текущий GitHub `main` SHA → обязательный pre-read META/WORK/SECURITY/INDEX → маршруты RESEARCH, DEV, MAP, ARCH/GLOSSARY/TC/OBS при затрагивании → Issue #878 + этот файл → DEV §50.4 Issue/PR/branch/worktree/dirty/job discovery → read-only verification → **одно** следующее разрешённое действие → запись доказательств в этот файл. Если версия/задача/actor изменились — перечитать соответствующий канон. Последний сохранённый статус не является доказательством живого состояния сервера.
+
+## 0.1 Анти-стагнационный контроль и короткий путь к Strategy Candidate — 2026-11-29
+
+**Причина 0/11:** gate этапа 0 требует доказанной identity jobs/writers, source/actor/path, безопасной CPU/RAM/storage подготовки. Ранее много раз проверялись отдельные first-event H9/TP/Stop, которые не закрывали gate 0. Повторять такие же микропилоты без связи с acceptance Stage2/3/7/8 больше не требуется. При этом исторические финансовые данные уже есть и могут быть использованы для отдельной исследовательской гипотезы, не подменяя все 11 формальных gates.
+
+**CHECKED HERE:** GitHub main = server source mirror = b6fdfcfa1fde70caee1c24dd84533ad433eb5431 до публикации этой правки; source clean, 151 зарегистрированных worktrees, открытых PR #878 до данной ветки не обнаружено. На 2026-11-29 RAM всего 2,063,200,256 B, available 729,206,784 B, swap 0; load 4.60/4.85/4.97 при ранее подтверждённых четырёх CPU; /data/cripta свободно 13,033,279,488 B (94% занято), системный раздел 85–86% занят. Реальные Entry, Exit, private Bybit consumers, PostgreSQL активны. Research runner systemd active, queued 0, stale running 2 (#646 smoke, #866 183d done/90d partial). Проверка безопасного запуска нового тяжёлого процесса не прошла; владелец разрешил приоритет исследованию, но это НЕ отменяет защиту позиции и обязательные actor/permission/job gates.
+
+### 11 стадий: что реально сделано, а не сколько PR опубликовано
+
+| Стадия | Доказано | Чего не хватает до gate |
+|---|---|---|
+| 0 Discovery/resources | SHA, source, existing job list, ACL snapshot, data roots | Доказать terminal writer/lock #646/#866, exact actor/path permission и безопасные текущие RAM/CPU/I/O/headroom; GATE0 NOT_PASSED |
+| 1 Исторический календарь | 332 уже известных торговых UTC-дня на монету в трёх блоках | Полная matrix symbol/day/source, alternate-root/gap/SHA/prewarm |
+| 2 Price event storage | Selected exact native↔compact first-event parity, сохранён source_order | Полное версионированное bounded store/chunks и independent native event parity |
+| 3 Geometry | H9 1530-position closed-bar 368 starts / 141 resets verified | Весь ATR200, geometry fingerprint и все варианты по исходным барам |
+| 4 Feature timelines | PREV7D frozen имеется | PREV14D/PREV21D независимо сменяемые версии |
+| 5 Entry | Frozen accepted Entry в исходных ledger | Все potential/blocked candidates и универсальные versioned Entry filters |
+| 6 Exit/portfolio | Старые 183/90/29 ledgers и selected first Exit QC | Универсальный state/slot/fees + month checkpoint exact replay |
+| 7 Stress intervals | Исторические evidence intervals известны | Три полных сравнения всех Entry/Exit/SECOND48/fees |
+| 8 Frozen 183/90/29 | Existing legacy QC_PASS отчёты существуют | Независимая новая сквозная trade-by-trade equivalence |
+| 9 Continuous full history | 2025/2026 raw blocks существуют | Missing dates acquisition только после disk/runner/restore gate |
+| 10 Modular platform | План и исторические прототипы есть | Полный continuous modular replay, Feature/Entry/Exit swaps и preservation QC |
+
+**Formal stage gates: 0/11.** Stage0 не следует задерживать дальнейшими отладками H9; Stage1 missing market history также не должен препятствовать отдельному ограниченному candidate research на existing cohorts.
+
+### Отдельный FAST LANE — SHORT_L53_RAW_S48_3COIN_V0, только исследовательская гипотеза
+
+Финансовые результаты **заново не вычислялись**: прочитаны существующие immutable #866 reports с QC_PASS на 2025-04-01..09-30 (183d), 2026-05-18..08-15 (90d) и 2026-09-21..10-19 (29d). Это НЕ pristine blinded OOS и не эксперимент с новыми тремя монетами. Никакой StrategyCard или LIVE-план не создан.
+
+Exact reference contract:
+- ENTRY: P90L90 H9 RAW 5m/15m union confluence depth 0–15%, native L5-3 first crossing, PREV7D prior seven FULL UTC days median L5-3 width ±0.5 percentage points.
+- EXIT: opposite RAW L5-3 dynamic TP; original HARD_STOP −10%; RAW soft if opposite adverse from Entry ≥4pp AND working L5-3 width ≥4pp; no H9 timer, trailing or BE.
+- COST: nominal 100 USDT/trade, TAKER/TAKER fee 0.055% each side; no exchange-fill/spread/slippage/funding/impact assumed.
+- FLAGS: PREV7D ON, SECOND48 ON (second HARD_STOP in rolling 48h pauses NEW Entry for 48h), STAY OFF, OI OFF, BE OFF, TRAIL035 OFF. Initial proposed SHORT-only universe APTUSDT, DOTUSDT, LTCUSDT.
+- POSITION: original LONG/SHORT books independent; one slot per symbol per side, no same-tick reentry/flip; open terminal censored. For a true three-symbol SHORT strategy the global SECOND48/slot behavior MUST be recomputed, not summed from five-symbol ledger columns.
+
+| Original five-symbol reference | 183d | 90d | 29d |
+|---|---:|---:|---:|
+| SHORT SECOND48 ON closed | 677 | 340 | 104 |
+| SHORT net USDT after TAKER/TAKER | −36.78 | +197.60 | +18.51 |
+| LONG SECOND48 ON net USDT | −100.62 | −18.36 | −62.97 |
+
+After-the-fact per-symbol contributions within the original **five-symbol global SECOND48 portfolio**, not a new three-coin replay: APT SHORT +31.97/+48.77/+3.39 USDT, DOT SHORT +14.32/+48.25/+4.26, LTC SHORT +19.15/+11.87/+4.33 across 183/90/29. ARB and INJ contributed negative to 183d, which creates a research hypothesis but also selection bias. No guarantee the same sums survive independent restriction to three symbols. Of 36 saved LONG/SHORT HARD_STOP −2..−10 sensitivity models, zero were after-fee positive in all three periods. All 10 old 183d H9-continuity models were after-fee negative.
+
+**Fast-lane checklist, NOT a relaxation of financial/security/architecture gates:**
+- [x] Find frozen initial Entry/Exit/fees/flags and QC_PASS three-period reference reports; identify one bounded universe/side hypothesis.
+- [ ] Exact Stage0 job/writer continuity, effective actor/path, current resource and protected-runtime preflight PASS. While RED, only small read-only reports, no production or heavy compute.
+- [ ] ONE approved bounded three-symbol SHORT-only historical replay from original frozen 183/90/29 input, true independent SECOND48 and position occupancy, after TAKER/TAKER net, hard-stop/soft-stop/fill order, per-symbol+whole portfolio comparators. Do not treat summed existing contributions as proof.
+- [ ] Prospective new holdout after selection and conservative slippage sensitivity. Historic 29d reference is NOT an independent holdout.
+- [ ] On success only: OWNER DECISION → exact new Strategy version, independent EntryPlan/ExitPlan → SHADOW → ordinary release/REAL gates with preservation tests; never silent LIVE/re-arm.
+
+**STOP REPEATING:** no next handpicked H9-only proof; no duplicate #866/#646 jobs; no RAW delete or CPU/RAM priority change while protection gates unknown. [Durable owner checkpoint Issue #878](https://github.com/PH1119057/cripta/issues/878).
 
 ## 1. Цель, границы и неизменяемые принципы
 
