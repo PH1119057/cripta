@@ -19,10 +19,10 @@ from bybit_workbench.market_data.source_required_feed_manifest import RequiredPu
 from operations.monitoring import native_public_trade_source as native
 from operations.monitoring import public_market_source_union_capture as source
 from operations.monitoring.public_market_source_union_capture import (
-    _ScopedStatePipe,
     _enqueue_source_frame,
     _next_source_frame,
     _p90_scoped_state_topics,
+    _ScopedStatePipe,
     parse_explicit_source_manifest,
 )
 
@@ -231,7 +231,7 @@ class ScopedStatePressureTests(unittest.TestCase):
                 except StopIteration:
                     sent_all.set()
                     time.sleep(0.005)
-                    raise websocket.WebSocketTimeoutException("offline")
+                    raise websocket.WebSocketTimeoutException("offline") from None
             def send(self, _raw):
                 pass
             def close(self):
