@@ -35,6 +35,7 @@ def collect_compact_public_references(
     source_session_id: str,
     as_of_second: datetime,
     requirements: Iterable[RequiredPublicFeed],
+    scoped_invalidated_after: dict[tuple[str, str], datetime] | None = None,
 ) -> tuple[dict[str, dict[str, dict[str, object]]],
            dict[str, dict[str, dict[str, object]]]]:
     """Refer to committed compact second rows with explicit quality/TTL.
@@ -128,6 +129,16 @@ def collect_compact_public_references(
                 raise CompactPublicationUnverified(
                     "COMPACT_PUBLICATION_SOURCE_ROW_CONFLICT"
                 )
+            cutoff = (scoped_invalidated_after or {}).get((ref_key, dataset))
+            if cutoff is not None and sec <= cutoff.replace(microsecond=0):
+                # Do not resurrect a previously committed state row after
+                # scoped loss, even if it still meets the consumer TTL.
+                obj[dataset] = {
+                    "status": "MISSING_OR_STALE",
+                    "required": need.required,
+                    "freshness_seconds": need.freshness_seconds,
+                }
+                continue
             age = (as_of_second - sec).total_seconds()
             if age > need.freshness_seconds:
                 obj[dataset] = {

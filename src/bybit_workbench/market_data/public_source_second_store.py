@@ -68,6 +68,41 @@ class PublicSecondAccumulator:
         self._ticker.pop(instrument_id, None)
         self._ticker_seen.pop(instrument_id, None)
 
+    def invalidate_ticker_fields(
+        self, instrument_id: str, fields: frozenset[str] | None,
+    ) -> None:
+        if fields is None:
+            self.invalidate_ticker(instrument_id)
+            return
+        for state in (self._ticker, self._ticker_seen):
+            current = state.get(instrument_id)
+            if current is not None:
+                for name in fields:
+                    current.pop(name, None)
+
+    def invalidate_scoped_pending(
+        self, instrument_id: str, *, dataset: str,
+        fields: frozenset[str] | None = None,
+    ) -> None:
+        """Clear only uncommitted projections of the lost state family."""
+        if dataset not in ("ORDERBOOK_50", "TICKER"):
+            raise PublicSourceSecondUnavailable("PUBLIC_SCOPED_DATASET_INVALID")
+        for (instrument, _), row in self._pending.items():
+            if instrument != instrument_id:
+                continue
+            if dataset == "ORDERBOOK_50":
+                row["book"] = None
+            elif fields is None:
+                row["ticker"] = None
+                row["ticker_field_times"] = None
+            else:
+                for key in ("ticker", "ticker_field_times"):
+                    if isinstance(row[key], dict):
+                        for name in fields:
+                            row[key].pop(name, None)
+                        if not row[key]:
+                            row[key] = None
+
     def invalidate_market(self, instrument_id: str) -> None:
         """Full transport reconnect invalidates all in-memory market fields."""
         self.invalidate_book(instrument_id)

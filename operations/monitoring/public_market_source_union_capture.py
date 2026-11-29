@@ -15,6 +15,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -147,9 +148,127 @@ def _recoverable_required_linear_transport_gap(exc: Exception) -> bool:
 
 
 
+@dataclass(frozen=True, slots=True)
+class _ScopedStateLoss:
+    epoch: str
+    at: datetime
+    # None means the discarded frames do not prove field-level continuity.
+    ticker_fields: frozenset[str] | None = None
+
+
+class _ScopedStatePipe:
+    """P90_MINIMAL current-state buffer; never owns native trade frames.
+
+    Uses the existing optional queue budget, partitioned by physical topic.
+    Overflow discards only the affected topic and records a loss fence that
+    the sole PG writer must consume before publishing its next current view.
+    """
+
+    def __init__(self, topics: frozenset[tuple[str, str]], capacity: int) -> None:
+        self.topics = topics
+        self._limit = capacity // len(topics)
+        if self._limit < 1:
+            raise ValueError("SCOPED_STATE_QUEUE_CAPACITY")
+        self._lock = threading.Lock()
+        self._frames: deque[_SourceFrame] = deque()
+        self._counts = dict.fromkeys(topics, 0)
+        self._losses: dict[tuple[str, str], _ScopedStateLoss] = {}
+        self._book_snapshot_required: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def key(frame: _SourceFrame) -> tuple[str, str]:
+        return frame[0], str(frame[2].get("topic") or "")
+
+    @staticmethod
+    def _lost_ticker_fields(frame: _SourceFrame) -> frozenset[str] | None:
+        msg = frame[2]
+        data = msg.get("data")
+        if (msg.get("type") != "delta" or not isinstance(data, dict)
+                or data.get("symbol") != str(msg.get("topic")).rsplit(".", 1)[-1]
+                or not all(isinstance(k, str) for k in data)):
+            return None
+        return frozenset(k for k in data if k != "symbol")
+
+    def put_nowait(self, frame: _SourceFrame) -> None:
+        key = self.key(frame)
+        if key not in self.topics:
+            raise queue.Full
+        with self._lock:
+            if key in self._book_snapshot_required:
+                if frame[2].get("type") != "snapshot":
+                    return
+                self._book_snapshot_required.remove(key)
+            if self._counts[key] >= self._limit:
+                retained: deque[_SourceFrame] = deque()
+                lost_fields = (
+                    self._lost_ticker_fields(frame)
+                    if key[1].startswith("tickers.") else None
+                )
+                for queued in self._frames:
+                    if self.key(queued) != key:
+                        retained.append(queued)
+                    elif lost_fields is not None:
+                        fields = self._lost_ticker_fields(queued)
+                        lost_fields = None if fields is None else lost_fields | fields
+                prior = self._losses.get(key)
+                if prior is not None and prior.epoch == frame[1]:
+                    if prior.ticker_fields is None or lost_fields is None:
+                        lost_fields = None
+                    else:
+                        lost_fields = lost_fields | prior.ticker_fields
+                self._frames = retained
+                self._counts[key] = 0
+                at = frame[3]
+                if prior is not None and prior.epoch == frame[1]:
+                    at = max(at, prior.at)
+                self._losses[key] = _ScopedStateLoss(frame[1], at, lost_fields)
+                if key[1].startswith("orderbook.50."):
+                    self._book_snapshot_required.add(key)
+                # The overflow frame itself is not a recovery observation.
+                return
+            self._frames.append(frame)
+            self._counts[key] += 1
+
+    def get_nowait(self) -> _SourceFrame:
+        with self._lock:
+            if not self._frames:
+                raise queue.Empty
+            frame = self._frames.popleft()
+            self._counts[self.key(frame)] -= 1
+            return frame
+
+    def take_losses(self) -> dict[tuple[str, str], _ScopedStateLoss]:
+        with self._lock:
+            losses, self._losses = self._losses, {}
+            return losses
+
+
+def _p90_scoped_state_topics(
+    union: PublicFeedUnion, *, closed_only: bool, r11_original_enabled: bool,
+    publish_seconds: bool, p90_symbols: tuple[str, ...],
+) -> frozenset[tuple[str, str]]:
+    # Preserve other profiles (especially R11 original replay) verbatim.
+    expected = {
+        ("LINEAR", prefix + symbol)
+        for symbol in p90_symbols
+        for prefix in ("kline.1.", "kline.5.", "kline.15.",
+                       "orderbook.50.", "tickers.", "publicTrade.")
+    }
+    actual = {(x.product, x.dataset_topic) for x in union.websocket_topics}
+    if (closed_only or r11_original_enabled or not publish_seconds
+            or set(p90_symbols) != {"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"}
+            or actual != expected or union.rest_inputs
+            or union.consumer_requirements != 55
+            or {x.consumer_id for x in union.requirements}
+            != {"ENTRY_P90", "EXIT_P90", "EXECUTION_P90", "POSITION"}
+            or not all(x.required for x in union.websocket_topics)):
+        return frozenset()
+    return frozenset(k for k in actual if k[1].startswith(("orderbook.50.", "tickers.")))
+
+
 def _enqueue_source_frame(
     required_pipe: queue.Queue[_SourceFrame],
-    optional_pipe: queue.Queue[_SourceFrame],
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe,
     frame: _SourceFrame,
     *,
     required: bool,
@@ -167,7 +286,7 @@ def _enqueue_source_frame(
 
 def _next_source_frame(
     required_pipe: queue.Queue[_SourceFrame],
-    optional_pipe: queue.Queue[_SourceFrame],
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe,
 ) -> _SourceFrame | None:
     """Prefer required causal input; optional telemetry uses spare writer capacity."""
     try:
@@ -802,7 +921,14 @@ def run_source_union(
     )
 
     required_pipe: queue.Queue[_SourceFrame] = queue.Queue(maxsize=_MAX_QUEUE)
-    optional_pipe: queue.Queue[_SourceFrame] = queue.Queue(maxsize=_MAX_QUEUE)
+    scoped_topics = _p90_scoped_state_topics(
+        union, closed_only=closed_only, r11_original_enabled=r11_original_enabled,
+        publish_seconds=publish_seconds, p90_symbols=p90_symbols,
+    )
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe = (
+        _ScopedStatePipe(scoped_topics, _MAX_QUEUE) if scoped_topics
+        else queue.Queue(maxsize=_MAX_QUEUE)
+    )
     required_topics = frozenset(
         (item.product, item.dataset_topic)
         for item in union.websocket_topics
@@ -944,7 +1070,10 @@ def run_source_union(
                             product, transport_epochs[product],
                             item, datetime.now(UTC),
                         )
-                        frame_required = (product, topic) in required_topics
+                        frame_required = (
+                            (product, topic) in required_topics
+                            and (product, topic) not in scoped_topics
+                        )
                         if not _enqueue_source_frame(
                             required_pipe, optional_pipe, frame,
                             required=frame_required,
@@ -1164,6 +1293,39 @@ def run_source_union(
                     )[:160],
                 )
 
+    # These fences are scoped to one instrument/data family and never
+    # invalidate native trades, closed candles or the transport epoch.
+    scoped_loss_after: dict[tuple[str, str], datetime] = {}
+    scoped_invalidated_after: dict[tuple[str, str], datetime] = {}
+
+    def consume_scoped_losses() -> None:
+        if not isinstance(optional_pipe, _ScopedStatePipe):
+            return
+        for (product, topic), loss in optional_pipe.take_losses().items():
+            epoch, at = loss.epoch, loss.at
+            if epoch != transport_epochs.get(product):
+                continue
+            symbol = topic.rsplit(".", 1)[-1]
+            instrument = bybit_instrument_id(product.lower(), symbol)
+            dataset = "ORDERBOOK_50" if topic.startswith("orderbook.50.") else "TICKER"
+            at = max(at, scoped_loss_after.get((product, topic), at))
+            scoped_loss_after[(product, topic)] = at
+            scoped_invalidated_after[(instrument, dataset)] = at
+            aggregate.invalidate_scoped_pending(
+                instrument, dataset=dataset, fields=loss.ticker_fields,
+            )
+            if dataset == "TICKER":
+                aggregate.invalidate_ticker_fields(instrument, loss.ticker_fields)
+            else:
+                aggregate.invalidate_book(instrument)
+            if dataset == "ORDERBOOK_50":
+                book_waiting_snapshot[(product, topic)] = at
+                request_book_snapshot(product, topic, received_at=at)
+            note_quality(
+                product=product, topic=topic, symbol=symbol, quality="UNKNOWN",
+                reason="PUBLIC_SCOPED_STATE_QUEUE_OVERFLOW", epoch=epoch,
+            )
+
     frame_index = 0
     r11_optional_frame_index = 0
     r11_original_batch: list[R11OriginalPublicFrame] = []
@@ -1229,7 +1391,25 @@ def run_source_union(
                     request_book_snapshot(
                         book_product, book_topic, received_at=since,
                     )
+            consume_scoped_losses()
             frame = _next_source_frame(required_pipe, optional_pipe)
+            consume_scoped_losses()
+            if frame is not None:
+                frame_key = _ScopedStatePipe.key(frame)
+                cutoff = scoped_loss_after.get(frame_key)
+                if cutoff is not None and frame[3] <= cutoff:
+                    # A frame popped just before a concurrent overflow is
+                    # another discarded delta; its changed fields are unknown too.
+                    if frame_key[1].startswith("tickers."):
+                        instrument = bybit_instrument_id(
+                            frame_key[0].lower(), frame_key[1].rsplit(".", 1)[-1],
+                        )
+                        fields = _ScopedStatePipe._lost_ticker_fields(frame)
+                        aggregate.invalidate_scoped_pending(
+                            instrument, dataset="TICKER", fields=fields,
+                        )
+                        aggregate.invalidate_ticker_fields(instrument, fields)
+                    frame = None
             if frame is None:
                 product, frame_epoch, item, received = (
                     "", "", {}, datetime.now(UTC),
@@ -1556,6 +1736,7 @@ def run_source_union(
                         reason="CLOSED_REPAIR_BLOCKED:" + str(exc)[:120],
                     )
             # Commit only completed seconds and their source provenance.
+            consume_scoped_losses()
             current = datetime.now(UTC)
             ready = aggregate.ready_seconds(before=current)
             if ready:
@@ -1564,6 +1745,7 @@ def run_source_union(
                     producer_release_commit=producer_release_commit,
                 )
                 aggregate.mark_committed(ready)
+            consume_scoped_losses()
             if publish_seconds:
                 # A single immutable publication per UTC second; not a
                 # redundant DB scan/ON CONFLICT every 100ms of idle polling.
@@ -1583,6 +1765,8 @@ def run_source_union(
                             else None
                         ),
                         observed_at=current_second,
+                        **({"scoped_invalidated_after": scoped_invalidated_after}
+                           if scoped_invalidated_after else {}),
                     )
                     last_published_second = current_second
         # A clean owner stop must durably flush frames already accepted by

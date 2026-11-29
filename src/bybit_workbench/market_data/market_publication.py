@@ -49,6 +49,7 @@ def publish_market_source_second(
     public_requirements: tuple[RequiredPublicFeed, ...] = (),
     original_optional_transport_epochs: dict[str, str] | None = None,
     observed_at: datetime | None = None,
+    scoped_invalidated_after: dict[tuple[str, str], datetime] | None = None,
 ) -> int | None:
     """Publish at most ONE frozen snapshot per UTC second and source epoch.
 
@@ -170,6 +171,8 @@ def publish_market_source_second(
                     "PUBLIC_TRADE", "TICKER", "ORDERBOOK_50", "LIQUIDATION",
                 )
             ),
+            **({"scoped_invalidated_after": scoped_invalidated_after}
+               if scoped_invalidated_after else {}),
         )
         rest_refs, rest_coverage = collect_public_rest_references(
             connection, source_session_id=source_session_id,
