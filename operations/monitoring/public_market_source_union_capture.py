@@ -1919,7 +1919,7 @@ def run_source_union(
                             dict(transport_epochs) if r11_original_enabled
                             else None
                         ),
-                        observed_at=current_second,
+                        observed_at=current,
                         **({"scoped_invalidated_after": scoped_invalidated_after}
                            if scoped_invalidated_after else {}),
                         **({

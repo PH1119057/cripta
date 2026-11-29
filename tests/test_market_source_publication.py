@@ -5,6 +5,7 @@ explicitly configured for an independently reviewed source cutover.
 """
 from __future__ import annotations
 
+import ast
 import json
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -214,8 +215,14 @@ def test_source_capture_and_publication_both_default_off() -> None:
 
 
 class PublicationDB:
-    def __init__(self, *, valid_epoch: bool = True) -> None:
+    def __init__(
+        self, *, valid_epoch: bool = True,
+        event_at: datetime = AT - timedelta(seconds=2),
+        accepted_at: datetime = AT - timedelta(seconds=1),
+    ) -> None:
         self.valid_epoch = valid_epoch
+        self.event_at = event_at
+        self.accepted_at = accepted_at
         self.sql: list[str] = []
         self.writes: list[object] = []
 
@@ -246,8 +253,8 @@ class PublicationDB:
                         (
                             "LTCUSDT", "inst-bybit-linear-ltcusdt",
                             5, 0, 123, "trade-abc",
-                            AT - timedelta(seconds=2),
-                            AT - timedelta(seconds=1),
+                            db.event_at,
+                            db.accepted_at,
                         ),
                     ]
                 if "FROM analytics.closed_candles_effective" in sql:
@@ -280,6 +287,50 @@ def test_publisher_stores_only_watermarks_one_immutable_version() -> None:
     assert coverage["APTUSDT"]["native"] == "MISSING_IN_SOURCE_EPOCH"
     assert coverage["LTCUSDT"]["closed"]["1"] == "MISSING"
     assert any("ON CONFLICT" in sql for sql in db.sql)
+
+
+@pytest.mark.parametrize("future", [False, True])
+def test_union_publication_uses_exact_observation_clock(future: bool) -> None:
+    # Reproduce #865 with the actual caller argument, not a separate
+    # implementation of the caller. The pre-fix floored clock fails the
+    # same-second positive case; a genuinely future cursor must still fail.
+    caller = Path(__file__).resolve().parents[1] / (
+        "operations/monitoring/public_market_source_union_capture.py"
+    )
+    calls = [
+        node for node in ast.walk(ast.parse(caller.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "publish_market_source_second"
+    ]
+    assert len(calls) == 1
+    clock = next(k.value for k in calls[0].keywords if k.arg == "observed_at")
+    assert isinstance(clock, ast.Name)
+    current = AT + timedelta(microseconds=710000)
+    current_second = current.replace(microsecond=0)
+    event_at = current + timedelta(microseconds=1) if future else (
+        AT + timedelta(microseconds=430000)
+    )
+    accepted_at = current if future else AT + timedelta(microseconds=707000)
+    db = PublicationDB(event_at=event_at, accepted_at=accepted_at)
+    observed_at = {"current": current, "current_second": current_second}[clock.id]
+
+    def publish() -> int | None:
+        return publish_market_source_second(
+            db, source_session_id=SESSION, producer_release_commit=RELEASE,
+            symbols=SYMBOLS, timeframes=("1", "5", "15"), observed_at=observed_at,
+        )
+
+    if future:
+        with pytest.raises(MarketPublicationUnavailable,
+                           match="MARKET_PUBLICATION_FUTURE_NATIVE_CURSOR"):
+            publish()
+        assert db.writes == []
+    else:
+        assert publish() == 27
+        params = db.writes[0]
+        assert params[3] == current_second
+        assert params[4].obj["LTCUSDT"]["event_at"] == event_at.isoformat()
+        assert params[4].obj["LTCUSDT"]["accepted_at"] == accepted_at.isoformat()
 
 
 def test_publisher_rejects_gap_epoch_without_new_publication() -> None:
