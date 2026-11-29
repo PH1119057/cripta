@@ -99,3 +99,69 @@ def test_staging_never_grants_cutover_implicitly() -> None:
     assert "pybit" not in code
     assert "subprocess.run(" in code
     assert source.LEGACY_SHA != source.SOURCE_SHA
+
+
+def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
+    assert set(source._OVERLAYS) == {
+        "operations/monitoring/public_market_source_union_capture.py",
+        "src/bybit_workbench/market_data/market_publication.py",
+        "src/bybit_workbench/market_data/public_source_second_store.py",
+        "src/bybit_workbench/market_data/publication_compact_refs.py",
+    }
+    for relative, (old_sha, new_sha) in source._OVERLAYS.items():
+        assert old_sha != new_sha
+        assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == new_sha
+    assert hashlib.sha256((ROOT / source._DEPENDENCY_LOCK).read_bytes()).hexdigest() == (
+        source._DEPENDENCY_SHA
+    )
+
+
+def test_closure_inventory_rejects_missing_overlay_or_unknown_delta(monkeypatch) -> None:
+    old = dict.fromkeys((*source._OVERLAYS, source._UNRELATED_AUDIT, "same"), ("100644", "a"))
+    new = {**old, **dict.fromkeys((*source._OVERLAYS, source._UNRELATED_AUDIT), ("100644", "b"))}
+    monkeypatch.setattr(
+        source, "_git_inventory", lambda sha: old if sha == source.LEGACY_SHA else new,
+    )
+    _, _, mixed = source._closure_inventories()
+    assert all(mixed[p] == new[p] for p in source._OVERLAYS)
+    assert mixed[source._UNRELATED_AUDIT] == old[source._UNRELATED_AUDIT]
+    key = next(iter(source._OVERLAYS))
+    new[key] = old[key]
+    with pytest.raises(RuntimeError, match="UNREVIEWED_SOURCE_CLOSURE_DELTA"):
+        source._closure_inventories()
+    new[key] = ("100644", "b")
+    new["same"] = ("100644", "c")
+    with pytest.raises(RuntimeError, match="UNREVIEWED_SOURCE_CLOSURE_DELTA"):
+        source._closure_inventories()
+
+
+def test_closure_byte_verification_rejects_extra_and_modified_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roots = ("src", "operations/monitoring", "deps.lock", "unit.service")
+    monkeypatch.setattr(source, "_CLOSURE_ROOTS", roots)
+    monkeypatch.setattr(source, "_DEPENDENCY_LOCK", "deps.lock")
+    files = ("src/a.py", "operations/monitoring/b.py", "deps.lock", "unit.service")
+    expected = {}
+    for relative in files:
+        p = tmp_path / relative
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = relative.encode()
+        p.write_bytes(data)
+        expected[relative] = (
+            "100644",
+            hashlib.sha1(
+                b"blob " + str(len(data)).encode() + b"\0" + data,
+                usedforsecurity=False,
+            ).hexdigest(),
+        )
+    monkeypatch.setattr(source, "_DEPENDENCY_SHA", hashlib.sha256(b"deps.lock").hexdigest())
+    source._verify_closure(tmp_path, expected)
+    extra = tmp_path / "src/unreviewed.py"
+    extra.write_bytes(b"new")
+    with pytest.raises(RuntimeError, match="SOURCE_CLOSURE_FILE_SET_DRIFT"):
+        source._verify_closure(tmp_path, expected)
+    extra.unlink()
+    (tmp_path / files[0]).write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="SOURCE_CLOSURE_GIT_BLOB_DRIFT"):
+        source._verify_closure(tmp_path, expected)

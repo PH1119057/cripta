@@ -5,6 +5,7 @@ import importlib
 import json
 import sys
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,8 +56,13 @@ def _cutover_fixture(
     backup.write_bytes(old)
     unit=tmp_path/"active-unit.service"
     unit.write_bytes(old)
+    now = datetime.now(UTC)
     state={
         "pid":100,"active":"active",
+        "advisory_owner_count":1,
+        "opened_at":(now-timedelta(seconds=2)).isoformat(),
+        "last_accepted_at":now.isoformat(),
+        "symbol_accepted":dict.fromkeys(rail._SYMBOLS, now.isoformat()),
         "session":"a"*32,"source_commit":rail.LEGACY_SHA,
         "gate":False,"permissions":0,"arms":0,"account_arms":0,
     }
@@ -71,6 +77,8 @@ def _cutover_fixture(
     monkeypatch.setattr(rail,"verify_sealed_market_source_controller",lambda:None)
     monkeypatch.setattr(rail,"_source_exact",lambda:b"exact")
     monkeypatch.setattr(rail,"inspect_prepared_market_source",lambda:{})
+    monkeypatch.setattr(rail,"_verify_fresh_backup",lambda:calls.append("BACKUP_VERIFIED"))
+    monkeypatch.setattr(rail,"_prove_no_active_native_writer",lambda:calls.append("NO_ACTIVE_WRITER"))
     monkeypatch.setattr(
         rail,"_register_scoped_source_compatibility",
         lambda:calls.append("EXACT_CANONICAL_SOURCE_COMPATIBILITY_PASS"),
@@ -87,7 +95,8 @@ def _cutover_fixture(
                                                "Private":(103,0)})
     monkeypatch.setattr(rail,"_read_cr_session",lambda:{
         k:v for k,v in state.items() if k in (
-            "session","source_commit","gate","permissions","arms","account_arms"
+            "session","source_commit","gate","permissions","arms","account_arms",
+            "advisory_owner_count","opened_at","last_accepted_at","symbol_accepted",
         )
     })
     monkeypatch.setattr(rail,"_systemd_state",lambda _u:{
@@ -139,6 +148,8 @@ def test_scoped_source_only_cutover_keeps_entry_exit_private_and_signed(
     assert result["old_epoch_not_inherited"] is True
     assert state["source_commit"]==package.SOURCE_SHA
     assert calls.count("DURABLE_GAP:"+"a"*32)==1
+    assert calls.index("BACKUP_VERIFIED") < calls.index("SYSTEMD:stop")
+    assert calls.index("NO_ACTIVE_WRITER") < calls.index("UNIT_REPLACE")
     assert [x for x in calls if x.startswith("SYSTEMD:")]==[
         "SYSTEMD:stop","SYSTEMD:daemon-reload","SYSTEMD:start",
     ]
@@ -235,3 +246,87 @@ def test_compatibility_actor_is_exact_canonical_serializable_insert_only() -> No
     assert "mainnet" in program
     assert "pybit" not in program
     assert "systemctl" not in program
+
+
+def _ready_state() -> dict[str, object]:
+    now = datetime.now(UTC)
+    return {
+        "session":"b"*32, "source_commit":rail.SOURCE_SHA, "advisory_owner_count":1,
+        "opened_at":(now-timedelta(seconds=10)).isoformat(),
+        "last_accepted_at":now.isoformat(),
+        "symbol_accepted":dict.fromkeys(rail._SYMBOLS, now.isoformat()),
+    }
+
+
+def test_fifth_cursor_after_old_45_second_deadline_is_not_false_failure(monkeypatch) -> None:
+    elapsed = [0]
+    state = _ready_state()
+    loaded = {"pid":200, "session":"b"*32}
+    def probe():
+        row = dict(state)
+        if elapsed[0] < 60:
+            row["symbol_accepted"] = {
+                key: value for key, value in state["symbol_accepted"].items()
+                if key != "LTCUSDT"
+            }
+        return row
+    monkeypatch.setattr(rail, "_read_cr_session", probe)
+    monkeypatch.setattr(rail, "_status_current", lambda *_a, **_k: loaded)
+    monkeypatch.setattr(rail, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=lambda delay: elapsed.__setitem__(0, elapsed[0]+delay),
+    ))
+    assert rail._native_ready(rail.SOURCE_SHA, before_session="a"*32, before_pid=100) == loaded
+    assert elapsed[0] == 60
+
+
+def test_missing_or_pre_epoch_cursor_and_missing_lock_remain_blocked(monkeypatch) -> None:
+    state = _ready_state()
+    loaded = {"pid":200, "session":"b"*32}
+    now = datetime.now(UTC)
+    assert rail._five_cursors_ready(state, loaded, rail.SOURCE_SHA, now)
+    missing = dict(state)
+    missing["symbol_accepted"] = {
+        key: value for key, value in state["symbol_accepted"].items() if key != "LTCUSDT"
+    }
+    assert not rail._five_cursors_ready(missing, loaded, rail.SOURCE_SHA, now)
+    stale = dict(state)
+    stale["symbol_accepted"] = {
+        **state["symbol_accepted"], "LTCUSDT":(now-timedelta(seconds=120)).isoformat(),
+    }
+    assert not rail._five_cursors_ready(stale, loaded, rail.SOURCE_SHA, now)
+    assert not rail._five_cursors_ready(
+        {**state, "advisory_owner_count":0}, loaded, rail.SOURCE_SHA, now,
+    )
+    elapsed = [0]
+    monkeypatch.setattr(rail, "_read_cr_session", lambda: missing)
+    monkeypatch.setattr(rail, "_status_current", lambda *_a, **_k: loaded)
+    monkeypatch.setattr(rail, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=lambda delay: elapsed.__setitem__(0, elapsed[0]+delay),
+    ))
+    with pytest.raises(RuntimeError, match="FIVE_SYMBOL_NATIVE_LIVENESS_NOT_VERIFIED"):
+        rail._native_ready(rail.SOURCE_SHA, before_session="a"*32, before_pid=100)
+    assert elapsed[0] == rail._READY_WAIT_SECONDS
+
+
+def test_live_gate_or_backup_failure_precedes_any_stop(monkeypatch, tmp_path) -> None:
+    state, calls = _cutover_fixture(monkeypatch, tmp_path)
+    state["gate"] = 1
+    with pytest.raises(RuntimeError, match="REQUIRES_DISARMED_GATE"):
+        rail.cutover_market_source_once()
+    assert "SYSTEMD:stop" not in calls
+    state["gate"] = 0
+    def deny_backup():
+        raise RuntimeError("BACKUP_NOT_FRESH")
+    monkeypatch.setattr(rail, "_verify_fresh_backup", deny_backup)
+    with pytest.raises(RuntimeError, match="BACKUP_NOT_FRESH"):
+        rail.cutover_market_source_once()
+    assert "SYSTEMD:stop" not in calls
+
+
+def test_remaining_writer_prevents_replacement(monkeypatch) -> None:
+    for result in ({"active":1,"locks":0}, {"active":0,"locks":1}):
+        monkeypatch.setattr(rail, "_command", lambda *_a, result=result, **_k: json.dumps(result))
+        with pytest.raises(RuntimeError, match="PREVIOUS_NATIVE_WRITER_OR_ACTIVE_EPOCH_REMAINS"):
+            rail._prove_no_active_native_writer()
+    monkeypatch.setattr(rail, "_command", lambda *_a, **_k: json.dumps({"active":0,"locks":0}))
+    rail._prove_no_active_native_writer()

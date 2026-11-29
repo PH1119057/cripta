@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import re
@@ -24,13 +25,13 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 from component_release_market_source_stage import (
-    LEGACY_SHA, OLD_UNIT_SHA, SOURCE_SHA, _OWNER, _ROOT, _UNIT_PATH,
+    LEGACY_SHA, OLD_UNIT_SHA, SOURCE_SHA, _CONTROLLER_ROOT, _OWNER, _ROOT, _UNIT_PATH,
     _digest, _deny, _expected_dir, _old_unit, _source_exact,
     inspect_prepared_market_source, pinned_market_source_unit,
     verify_sealed_market_source_controller,
 )
 
-_CONTROLLER = _OWNER / ".owner-controller-865"
+_CONTROLLER = _CONTROLLER_ROOT
 _JOURNAL = _OWNER / "journal" / ("market-source-" + SOURCE_SHA + ".jsonl")
 _ROLLBACK = _OWNER / "rollback" / ("old-unit-" + OLD_UNIT_SHA + ".service")
 _LOCK = Path("/run/lock/cripta-install-verified-release.lock")
@@ -43,7 +44,17 @@ _NEIGHBORS = (
     "cripta-universal-entry-consumer.service",
     "cripta-universal-exit-consumer.service",
     "cripta-private-runtime.service",
+    "cripta-private-runtime@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-universal-entry-consumer@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-lifecycle-supervisor.service",
+    "cripta-position-supervisor.service",
+    "cripta-safety-observer.service",
+    "cripta-universal-exit-shadow.service",
 )
+_READY_WAIT_SECONDS = 180
+_SYMBOLS = frozenset({"APTUSDT","ARBUSDT","DOTUSDT","INJUSDT","LTCUSDT"})
+_BACKUP_MARKER = Path("/var/lib/cripta/backup/latest.json")
+_BACKUP_ROOT = Path("/data/cripta/backups/system")
 _SOURCE_PROBE = r'''
 import json
 from datetime import UTC,datetime,timedelta
@@ -52,6 +63,7 @@ with psycopg.connect(
     "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5 "
     "options='-c default_transaction_read_only=on'",
 ) as c:
+    c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
     c.execute("SET LOCAL statement_timeout='7000ms'")
     r=c.execute("""SELECT source_session_id,producer_release_commit,state,
                           subscribed_at,last_accepted_at
@@ -72,7 +84,14 @@ with psycopg.connect(
                        WHERE state='ACTIVE'""").fetchone()
     account_arms=c.execute("""SELECT count(*) FROM
                 control.account_live_arm_sessions WHERE state='ACTIVE'""").fetchone()
+    locks=c.execute("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+       AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+       AND classid=((hashtextextended(%s,0)>>32)&4294967295)::oid
+       AND objid=(hashtextextended(%s,0)&4294967295)::oid AND objsubid=1
+       AND mode='ExclusiveLock' AND granted""",
+       ("cripta:market-source:native-public-trade:one-producer:v1",)*2).fetchone()
     print(json.dumps({
+       "advisory_owner_count":locks[0],
        "session":session,"source_commit":commit,"state":state,
        "opened_at":opened.isoformat(),"last_accepted_at":(
            last.isoformat() if last is not None else None),
@@ -107,7 +126,7 @@ from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
 )
 from bybit_workbench.universal_entry.runtime_loader import load_active_strategy_bundles
 
-source_commit="c5d355b02d59aa068d7858bd0428ebd9788e7e19"
+source_commit="b6fdfcfa1fde70caee1c24dd84533ad433eb5431"
 root=Path("/srv/cripta/components/market_source/releases")/source_commit
 if root.resolve()!=root or not (root/"INSTALLED_COMMIT").is_file():
     raise RuntimeError("P90_SOURCE_COMPATIBILITY_STAGED_ROOT_INVALID")
@@ -204,6 +223,7 @@ def _read_cr_session() -> dict[str, object]:
         re.fullmatch(r"[0-9a-f]{32}",result["session"]) is None or
         result.get("source_commit") not in (LEGACY_SHA,SOURCE_SHA) or
         result.get("state")!="ACTIVE" or
+        result.get("advisory_owner_count")!=1 or
         not isinstance(result.get("symbol_accepted"),dict)):
         _deny("PG_NATIVE_SESSION_IDENTITY_UNVERIFIED")
     return result
@@ -371,28 +391,131 @@ def _status_current(expected_commit: str, *, previous_session: str,
     return {"pid":actual["pid"],"session":status["session"]}
 
 
+def _five_cursors_ready(
+    state: dict[str, object], loaded: dict[str, object],
+    expected_commit: str, now: datetime,
+) -> bool:
+    if (state.get("session") != loaded.get("session")
+            or state.get("source_commit") != expected_commit
+            or state.get("advisory_owner_count") != 1):
+        return False
+    cursors = state.get("symbol_accepted")
+    if not isinstance(cursors, dict) or set(cursors) != _SYMBOLS:
+        return False
+    try:
+        opened = datetime.fromisoformat(str(state["opened_at"]))
+        latest = datetime.fromisoformat(str(state["last_accepted_at"]))
+        times = tuple(datetime.fromisoformat(value) for value in cursors.values())
+    except (KeyError, TypeError, ValueError):
+        return False
+    # No cursor is fabricated or inferred from subscribe ACK. Every one
+    # must be an actual accepted original in the NEW epoch. A quiet symbol
+    # may take longer to trade; this does not relax downstream TTLs.
+    return (
+        all(t.utcoffset() == timedelta(0) for t in (opened, latest, *times))
+        and timedelta(seconds=-2) <= now - latest < timedelta(seconds=100)
+        and opened <= latest <= now + timedelta(seconds=2)
+        and all(opened <= t <= latest for t in times)
+    )
+
+
 def _native_ready(
     expected_commit: str, *, before_session: str, before_pid: int,
 ) -> dict[str,object]:
-    end=time.monotonic()+45
-    while time.monotonic()<end:
+    end = time.monotonic() + _READY_WAIT_SECONDS
+    while time.monotonic() < end:
         try:
-            loaded=_status_current(expected_commit,
-                                   previous_session=before_session,
-                                   new_pid=before_pid)
-            state=_read_cr_session()
-            if (state["session"]==loaded["session"]
-                and state["source_commit"]==expected_commit
-                and set(state["symbol_accepted"]) ==
-                  {"APTUSDT","ARBUSDT","DOTUSDT","INJUSDT","LTCUSDT"}
-                and all(state["symbol_accepted"].values())):
-                at=datetime.fromisoformat(state["last_accepted_at"])
-                if timedelta(seconds=-2)<=datetime.now(UTC)-at<timedelta(seconds=100):
-                    return loaded
-        except (OSError,KeyError,ValueError,RuntimeError):
+            loaded = _status_current(expected_commit,
+                                     previous_session=before_session,
+                                     new_pid=before_pid)
+            state = _read_cr_session()
+            if (_five_cursors_ready(state, loaded, expected_commit, datetime.now(UTC))
+                    and _status_current(expected_commit,
+                                        previous_session=before_session,
+                                        new_pid=before_pid) == loaded):
+                return loaded
+        except (OSError, KeyError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             pass
         time.sleep(1)
     _deny("POSTCUTOVER_FIVE_SYMBOL_NATIVE_LIVENESS_NOT_VERIFIED")
+
+
+_NO_ACTIVE_WRITER_PROBE = r'''
+import json,psycopg
+with psycopg.connect(
+    "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5 "
+    "options='-c default_transaction_read_only=on -c statement_timeout=7000'",
+) as c:
+    active=c.execute(
+        "SELECT count(*) FROM analytics.native_public_trade_source_sessions "
+        "WHERE market_source_id='ms-bybit-mainnet-public-v1' AND state='ACTIVE'"
+    ).fetchone()[0]
+    key="cripta:market-source:native-public-trade:one-producer:v1"
+    locks=c.execute("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+       AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+       AND classid=((hashtextextended(%s,0)>>32)&4294967295)::oid
+       AND objid=(hashtextextended(%s,0)&4294967295)::oid AND objsubid=1
+       AND mode='ExclusiveLock' AND granted""",(key,key)).fetchone()[0]
+    print(json.dumps({"active":active,"locks":locks}))
+'''
+
+
+def _prove_no_active_native_writer() -> None:
+    verdict = json.loads(_command(
+        "/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
+        "PYTHONDONTWRITEBYTECODE=1",
+        str(_OLD_CODE / ".venv/bin/python"), "-B", "-c", _NO_ACTIVE_WRITER_PROBE,
+        timeout=20,
+    ))
+    if verdict != {"active": 0, "locks": 0}:
+        _deny("PREVIOUS_NATIVE_WRITER_OR_ACTIVE_EPOCH_REMAINS")
+
+
+def _verify_fresh_backup() -> None:
+    def protected(path: Path, *, directory: bool = False) -> None:
+        st = path.lstat()
+        expected_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if (path.resolve() != path or not expected_type(st.st_mode)
+                or st.st_uid != 0 or st.st_mode & 0o022):
+            _deny("BACKUP_PATH_OR_OWNER_DRIFT")
+
+    protected(_BACKUP_MARKER)
+    marker = json.loads(_BACKUP_MARKER.read_bytes())
+    stamp = marker.get("created_at_utc")
+    if (marker.get("state") != "verified"
+            or not isinstance(stamp, str)
+            or re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp) is None):
+        _deny("BACKUP_MARKER_NOT_VERIFIED")
+    created = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    if not timedelta(0) <= datetime.now(UTC) - created < timedelta(hours=2):
+        _deny("BACKUP_NOT_FRESH")
+    path = _BACKUP_ROOT / stamp
+    if marker.get("path") != str(path):
+        _deny("BACKUP_PATH_NOT_PINNED")
+    protected(path, directory=True)
+    manifest = path / "manifest.json"
+    sums = path / "SHA256SUMS"
+    protected(manifest)
+    protected(sums)
+    info = json.loads(manifest.read_bytes())
+    if info.get("database") != "cripta" or info.get("created_at_utc") != stamp:
+        _deny("BACKUP_DATABASE_IDENTITY_DRIFT")
+    checksums = {}
+    for line in sums.read_text(encoding="ascii").splitlines():
+        parts = line.split("  ")
+        if (len(parts) != 2 or re.fullmatch(r"[a-f0-9]{64}", parts[0]) is None
+                or parts[1] in checksums):
+            _deny("BACKUP_CHECKSUM_MANIFEST_INVALID")
+        checksums[parts[1]] = parts[0]
+    if set(checksums) != {"cripta.pgdump", "project.tar.gz", "configuration.tar.gz"}:
+        _deny("BACKUP_CHECKSUM_FILE_SET_INVALID")
+    for filename, expected in checksums.items():
+        file = path / filename
+        protected(file)
+        with file.open("rb") as handle:
+            actual = hashlib.file_digest(handle, "sha256").hexdigest()
+        if actual != expected:
+            _deny("BACKUP_CHECKSUM_DRIFT")
 
 
 @contextlib.contextmanager
@@ -420,6 +543,7 @@ def _unit_rollback_to_old(
     try:
         _append_event("ROLLBACK_REQUESTED")
         _command("/usr/bin/systemctl","stop",_UNIT,timeout=30)
+        _prove_no_active_native_writer()
         old=_ROLLBACK.read_bytes()
         if _digest(old)!=OLD_UNIT_SHA:
             _deny("OLD_ROLLBACK_BYTES_DRIFT")
@@ -435,6 +559,10 @@ def _unit_rollback_to_old(
         if _neighbors() != expected_neighbors:
             _deny("ROLLBACK_NEIGHBOR_PROCESS_DRIFT")
         after=_read_cr_session()
+        if (after.get("session") != observed["session"]
+                or _systemd_state(_UNIT)["pid"] != observed["pid"]
+                or not _five_cursors_ready(after, observed, LEGACY_SHA, datetime.now(UTC))):
+            _deny("ROLLBACK_SOURCE_EPOCH_CHANGED_BEFORE_ACCEPTANCE")
         if {key:after.get(key) for key in expected_financial} != expected_financial:
             _deny("ROLLBACK_FINANCIAL_STATE_DRIFT")
         _append_event("ROLLBACK_OLD_PROCESS_RECOVERED",
@@ -462,6 +590,7 @@ def cutover_market_source_once() -> dict[str,object]:
             _deny("PREVIOUS_RELEASE_ATTEMPT_EXISTS_RECONCILE_FIRST")
         _source_exact()
         inspect_prepared_market_source()
+        _verify_fresh_backup()
         old=_old_unit()
         new=pinned_market_source_unit(old)
         if _digest(new)!=_digest((_ROOT/"pinned-market-source.service").read_bytes()):
@@ -472,10 +601,14 @@ def cutover_market_source_once() -> dict[str,object]:
         source=_read_cr_session()
         if source["source_commit"]!=LEGACY_SHA:
             _deny("OLD_SOURCE_COMMIT_DRIFT")
+        if source.get("advisory_owner_count") != 1:
+            _deny("OLD_SOURCE_LOCK_UNVERIFIED")
         before_neighbors=_neighbors()
         signed=_signed_snapshot()
         before_financial={k:source.get(k) for k in
                           ("gate","permissions","arms","account_arms")}
+        if before_financial != {"gate": 0, "permissions": 0, "arms": 0, "account_arms": 0}:
+            _deny("SCOPED_RELEASE_REQUIRES_DISARMED_GATE")
         # The new producer commit must be accepted by the existing Exit/R06
         # source-identity contract BEFORE touching the old MarketSource unit.
         # Canonical registration is append-only DB compatibility evidence,
@@ -485,6 +618,9 @@ def cutover_market_source_once() -> dict[str,object]:
             _write_file_exact(_ROLLBACK,old,0o440)
         elif _digest(_ROLLBACK.read_bytes())!=OLD_UNIT_SHA:
             _deny("OLD_ROLLBACK_DRIFT")
+        if (_systemd_state(_UNIT) != baseline
+                or _read_cr_session()["session"] != source["session"]):
+            _deny("BASELINE_CHANGED_BEFORE_STOP")
         _append_event("BASELINE",old_pid=baseline["pid"],
                       old_session=source["session"],
                       unit_sha=OLD_UNIT_SHA)
@@ -498,6 +634,7 @@ def cutover_market_source_once() -> dict[str,object]:
             # Native source stop marks a real GAP. Never replace an ACTIVE
             # session's continuity with the future producer's cursor.
             _prove_old_source_gap(str(source["session"]))
+            _prove_no_active_native_writer()
             _append_event("OLD_STOPPED_GAP")
             _unit_atomic_replace(new)
             installed=True
@@ -513,6 +650,10 @@ def cutover_market_source_once() -> dict[str,object]:
             _verify_signed_equal(signed,_signed_snapshot())
             _append_event("NEW_SIGNED_PROTECTION_PRESERVED")
             after=_read_cr_session()
+            if (after.get("session") != current["session"]
+                    or _systemd_state(_UNIT)["pid"] != current["pid"]
+                    or not _five_cursors_ready(after, current, SOURCE_SHA, datetime.now(UTC))):
+                _deny("NEW_SOURCE_EPOCH_CHANGED_BEFORE_ACCEPTANCE")
             before_tuple={k:source.get(k) for k in
                           ("gate","permissions","arms","account_arms")}
             after_tuple={k:after.get(k) for k in
