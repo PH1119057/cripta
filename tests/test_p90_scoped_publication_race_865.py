@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import queue
+import subprocess
+import sys
 import threading
 import unittest
 from contextlib import contextmanager
@@ -176,13 +178,12 @@ class PublicationRaceTests(unittest.TestCase):
         lock = pipe._publication_lock
 
         class ObservedLock:
-            def __enter__(self):
+            def acquire(self, *, timeout):
                 if threading.current_thread() is overflow:
                     attempted.set()
-                lock.acquire()
-                return self
+                return lock.acquire(timeout=timeout)
 
-            def __exit__(self, *_exc):
+            def release(self):
                 lock.release()
 
         def overflow_worker():
@@ -219,7 +220,8 @@ class PublicationRaceTests(unittest.TestCase):
             assert not finished.is_set()
 
         db = DB(before_commit=during_commit)
-        publish(db, publication_commit_guard=pipe.publication_commit_guard)
+        with patch.object(source, "_SCOPED_FENCE_WAIT_SECONDS", 3.0):
+            publish(db, publication_commit_guard=pipe.publication_commit_guard)
         assert finished.wait(3)
         overflow.join(3)
         normal.join(3)
@@ -325,3 +327,99 @@ class PublicationRaceTests(unittest.TestCase):
         assert not source._discard_scoped_stale_frame(
             frame(OTHER, 1), scoped_loss_after={TICKER: loss.at}, aggregate=aggregate,
         )
+
+    def test_successful_overflow_waits_for_new_committed_publication(self):
+        pipe = source._ScopedStatePipe(frozenset({BOOK}), 1)
+        pipe.put_nowait(frame(BOOK, 1, kind="snapshot"))
+        staged = threading.Event()
+        returned = threading.Event()
+        errors = []
+        real_put = pipe.put_nowait
+
+        def observe_put(item):
+            loss = real_put(item)
+            if loss is not None:
+                staged.set()
+            return loss
+
+        def reader():
+            try:
+                assert source._enqueue_source_frame(
+                    queue.Queue(1), pipe, frame(BOOK, 2), required=False,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                returned.set()
+
+        with patch.object(pipe, "put_nowait", side_effect=observe_put):
+            worker = threading.Thread(target=reader, daemon=True)
+            worker.start()
+            assert staged.wait(2)
+            loss = pipe.take_losses()[BOOK]
+            assert not returned.is_set()
+            pipe.confirm_publication(0, AT + timedelta(seconds=1), {})
+            pipe.confirm_publication(1, AT, {})
+            pipe.confirm_publication(1, AT + timedelta(seconds=1), {
+                INST: {"ORDERBOOK_50": {
+                    "observed_second": (AT - timedelta(seconds=1)).isoformat(),
+                    "source_session_id": SESSION,
+                }},
+            })
+            assert not loss.publication_ready.is_set() and not returned.is_set()
+            db = DB()
+            publish(
+                db, scoped_invalidated_after={(INST, "ORDERBOOK_50"): loss.at},
+                publication_commit_guard=pipe.publication_commit_guard,
+                publication_committed=pipe.confirm_publication,
+            )
+            assert returned.wait(2)
+            worker.join(2)
+        assert not errors
+        assert db.committed[-1][0]["APTUSDT"]["exec_id"] == "native-original"
+        assert "ORDERBOOK_50" not in db.committed[-1][1][INST]
+
+    def test_full_topic_commit_fence_wait_is_bounded(self):
+        pipe = source._ScopedStatePipe(frozenset({BOOK}), 1)
+        pipe.put_nowait(frame(BOOK, 1, kind="snapshot"))
+        with pipe._publication_lock:
+            with self.assertRaisesRegex(
+                source._ScopedPublicationTimeout, "PUBLICATION_FENCE_TIMEOUT",
+            ):
+                source._enqueue_source_frame(
+                    queue.Queue(1), pipe, frame(BOOK, 2), required=False,
+                )
+        assert pipe._counts[BOOK] == 1
+        assert not pipe.take_losses()
+
+    def test_unpublished_loss_cannot_return_success(self):
+        pipe = source._ScopedStatePipe(frozenset({TICKER}), 1)
+        pipe.put_nowait(frame(TICKER, 1))
+        with (
+            patch.object(source, "_SCOPED_LOSS_PUBLICATION_WAIT_SECONDS", 0.02),
+            self.assertRaisesRegex(
+                source._ScopedPublicationTimeout, "LOSS_PUBLICATION_TIMEOUT",
+            ),
+        ):
+            source._enqueue_source_frame(
+                queue.Queue(1), pipe, frame(TICKER, 2), required=False,
+            )
+        loss = pipe.take_losses()[TICKER]
+        assert not loss.publication_ready.is_set()
+
+    def test_writer_stop_watchdog_exits_only_if_writer_cannot_finish(self):
+        finished = threading.Event()
+        finished.set()
+        with patch.object(source.os, "_exit") as stop:
+            source._await_scoped_writer_stop(finished)
+            stop.assert_not_called()
+        # Real isolated process, never kill the test runner or live source.
+        child = subprocess.run(
+            [sys.executable, "-c",
+             "import threading; "
+             "from operations.monitoring import public_market_source_union_capture as s; "
+             "s._SCOPED_WRITER_STOP_WAIT_SECONDS=0.02; "
+             "s._await_scoped_writer_stop(threading.Event())"],
+            timeout=10, capture_output=True, check=False,
+        )
+        assert child.returncode == source._SCOPED_FAIL_STOP_EXIT

@@ -55,6 +55,9 @@ def publish_market_source_second(
     publication_commit_guard: Callable[
         [dict[str, dict[str, dict[str, object]]]], AbstractContextManager[None]
     ] | None = None,
+    publication_committed: Callable[
+        [int, datetime, dict[str, dict[str, dict[str, object]]]], None
+    ] | None = None,
 ) -> int | None:
     """Publish at most ONE frozen snapshot per UTC second and source epoch.
 
@@ -82,6 +85,8 @@ def publish_market_source_second(
     if any(x not in {"1", "5", "15", "60"} for x in timeframes):
         raise MarketPublicationUnavailable("MARKET_PUBLICATION_INTERVALS_INVALID")
 
+    if publication_committed is not None and publication_commit_guard is None:
+        raise MarketPublicationUnavailable("MARKET_PUBLICATION_COMMIT_GUARD_REQUIRED")
     if publication_commit_guard is not None:
         from psycopg.pq import TransactionStatus  # type: ignore[import-not-found]
 
@@ -280,4 +285,10 @@ def publish_market_source_second(
             ).fetchone()
         if publication_commit_guard is not None:
             commit_guard.enter_context(publication_commit_guard(compact_refs))
-    return int(row[0]) if row is not None else None
+    if row is None:
+        # ON CONFLICT is not evidence of a newly committed post-loss row.
+        return None
+    publication_id = int(row[0])
+    if publication_committed is not None:
+        publication_committed(publication_id, second, compact_refs)
+    return publication_id

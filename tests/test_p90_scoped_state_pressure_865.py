@@ -45,7 +45,7 @@ class ScopedStatePressureTests(unittest.TestCase):
         state.put_nowait(first)
         for i in range(16384):
             key = _BOOK if i % 2 else _TICKER
-            _enqueue_source_frame(native, state, frame(key[1], i), required=False)
+            state.put_nowait(frame(key[1], i))
         trades = [frame("publicTrade.APTUSDT", i) for i in range(32)]
         for trade in trades:
             assert _enqueue_source_frame(native, state, trade, required=True)
@@ -240,10 +240,20 @@ class ScopedStatePressureTests(unittest.TestCase):
                 pass
 
         def next_frame(required, optional):
-            assert sent_all.wait(8), "source reader did not survive scoped burst"
             assert isinstance(optional, _ScopedStatePipe)
             if not state_pipes:
                 state_pipes.append(optional)
+                # Force initial saturation, then let the writer advance
+                # committed publication receipts while the reader continues.
+                deadline = time.monotonic() + 2
+                while not optional._awaiting_publication:
+                    assert time.monotonic() < deadline, "initial overflow not reached"
+                    time.sleep(0.001)
+            if not sent_all.is_set():
+                # Keep the original burst pressure deterministic without
+                # deadlocking the newly required loss acknowledgment.
+                time.sleep(0.005)
+                return None
             return _next_source_frame(required, optional)
 
         def persist(_conn, *, session, frame_number, facts):
@@ -263,6 +273,8 @@ class ScopedStatePressureTests(unittest.TestCase):
                     raise AssertionError("unsafe source publication")
             with guard({}):
                 publications.append(dict(kwargs.get("scoped_invalidated_after", {})))
+            kwargs["publication_committed"](len(publications), kwargs["observed_at"], {})
+            return len(publications)
 
         def stop():
             return len(persisted) >= 8 and bool(publications)
@@ -302,3 +314,94 @@ class ScopedStatePressureTests(unittest.TestCase):
         assert {q.topic for q in quality if q.reason == "PUBLIC_SCOPED_STATE_QUEUE_OVERFLOW"} == {
             _BOOK[1], _TICKER[1], _OTHER[1],
         }
+
+    def test_stalled_publication_fence_requires_durable_gap_before_reconnect(self):
+        p90 = ("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT")
+        manifest = json.loads((
+            Path(__file__).resolve().parents[1]
+            / "operations/monitoring/required_public_feeds.json"
+        ).read_text())
+        owners = {"ENTRY_P90", "EXIT_P90", "EXECUTION_P90", "POSITION"}
+        union = parse_explicit_source_manifest(
+            json.dumps([x for x in manifest if x["consumer_id"] in owners]),
+            native_symbols=p90,
+        )
+        def run_case(gap_failure):
+            commit_started = threading.Event()
+            reader_timed_out = threading.Event()
+            gaps = []
+            stamp = int(datetime.now(UTC).timestamp() * 1000)
+            message = json.dumps({
+                "topic": _TICKER[1], "type": "delta", "ts": stamp,
+                "data": {"symbol": "APTUSDT", "bid1Price": "99"},
+            })
+
+            class Socket:
+                def recv(self):
+                    assert commit_started.wait(2)
+                    return message
+
+                def send(self, _raw):
+                    pass
+
+                def close(self):
+                    pass
+
+            def stalled_publish(_conn, **kwargs):
+                with kwargs["publication_commit_guard"]({}):
+                    commit_started.set()
+                    # Simulate a commit that cannot finish until the
+                    # reader's real fence timeout has been reached.
+                    assert reader_timed_out.wait(2)
+                kwargs["publication_committed"](1, kwargs["observed_at"], {})
+                return 1
+
+            wait_for_stop = source._await_scoped_writer_stop
+
+            def observed_watchdog(finished, signal=reader_timed_out, wait=wait_for_stop):
+                signal.set()
+                wait(finished)
+
+            def session_gap(_conn, _session, reason, fail=gap_failure, recorded=gaps):
+                recorded.append(reason)
+                if fail:
+                    raise RuntimeError("GAP commit unknown")
+
+            with (
+                patch.object(source, "_MAX_QUEUE", 10),
+                patch.object(source, "_SCOPED_FENCE_WAIT_SECONDS", 0.05),
+                patch.object(source, "_await_scoped_writer_stop",
+                             side_effect=observed_watchdog),
+                patch.object(source, "r11_optional_original_frames_enabled",
+                             return_value=False),
+                patch.object(source, "_closed_repair_windows", return_value=()),
+                patch.object(source, "_connect_subscribe", return_value=(Socket(), [])),
+                patch.object(source, "persist_compact_source_seconds"),
+                patch.object(source, "persist_public_source_quality_events"),
+                patch.object(source, "publish_market_source_second",
+                             side_effect=stalled_publish),
+                patch.object(native, "_session_start"),
+                patch.object(native, "_session_gap", side_effect=session_gap),
+                patch.object(native, "_status"),
+                patch.object(native, "_new_r09_postfill_mirror", return_value=None),
+                patch.object(native, "_start_r09_postfill_broker", return_value=None),
+                patch.object(native, "_stop_r09_postfill_broker"),
+                patch.object(native, "_persist_frame") as persist,
+            ):
+                expected = RuntimeError if gap_failure else native.NativeSourceInputUnverified
+                reason = ("GAP commit unknown" if gap_failure
+                          else "NATIVE_SOURCE_REQUIRED_LINEAR_RECONNECT_AFTER_GAP")
+                with self.assertRaisesRegex(expected, reason):
+                    source.run_source_union(
+                        Mock(), p90_symbols=p90, union=union,
+                        producer_release_commit="d" * 40,
+                        publish_seconds=True,
+                    )
+                persist.assert_not_called()
+            assert reader_timed_out.is_set()
+            assert gaps == ["PUBLIC_LINEAR_TRANSPORT_FATAL_"
+                            "PUBLIC_SCOPED_PUBLICATION_FENCE_TIMEOUT"]
+
+        for gap_failure in (False, True):
+            with self.subTest(gap_failure=gap_failure):
+                run_case(gap_failure)

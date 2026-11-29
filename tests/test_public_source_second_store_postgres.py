@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +33,10 @@ from bybit_workbench.market_data.public_source_second_store import (
     PublicSecondAccumulator,
     PublicSourceSecondUnavailable,
     persist_compact_source_seconds,
+)
+from bybit_workbench.market_data.r10_execution_publication import (
+    R10ExecutionPublicationUnavailable,
+    read_r10_execution_quote,
 )
 from bybit_workbench.market_data.r12_position_publication import (
     R12PositionPublicationUnavailable,
@@ -481,9 +486,10 @@ def test_r12_pg16_position_reader_uses_one_publication_and_exact_top25(
     assert snapshot.top25_bid_depth_usdt == expected_bid
     assert snapshot.top25_ask_depth_usdt == expected_ask
 
-    # RED: previous COMMIT already returned and old R12 read was proven READY.
-    # Loss after that COMMIT must not let a new reader accept the old fact
-    # after the producer's successful overflow-operation returns.
+    # The pre-loss publication really was accepted by the unchanged R12
+    # reader. Commit-first loss must not return success while that row is
+    # still the latest admissible read-model. Use the real producer handoff
+    # and two independent PG connections, not a mocked consumer.
     topic = ("orderbook.50." if loss_dataset == "ORDERBOOK_50" else "tickers.") + "LTCUSDT"
     pipe = _ScopedStatePipe(frozenset({("LINEAR", topic)}), 1)
     required = queue.Queue(1)
@@ -492,18 +498,88 @@ def test_r12_pg16_position_reader_uses_one_publication_and_exact_top25(
         required, pipe, ("LINEAR", session, {"topic": topic, "type": "snapshot"}, at),
         required=False,
     )
-    assert _enqueue_source_frame(
-        required, pipe, ("LINEAR", session, {"topic": topic, "type": "delta"}, at),
-        required=False,
+    staged = threading.Event()
+    returned = threading.Event()
+    errors: list[BaseException] = []
+    reader_publications: list[int] = []
+    real_put = pipe.put_nowait
+
+    def observed_put(item):
+        loss = real_put(item)
+        if loss is not None:
+            staged.set()
+        return loss
+
+    monkeypatch.setattr(pipe, "put_nowait", observed_put)
+
+    def overflow_then_read():
+        try:
+            assert _enqueue_source_frame(
+                required, pipe, ("LINEAR", session, {"topic": topic, "type": "delta"}, at),
+                required=False,
+            )
+            with _db() as reader:
+                reader.execute("SET ROLE cripta")
+                with reader.transaction():
+                    reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    with pytest.raises(
+                        R12PositionPublicationUnavailable,
+                        match=f"R12_POSITION_{loss_dataset}_REF_UNVERIFIED",
+                    ):
+                        read_r12_position_market_snapshot(
+                            reader, symbol="LTCUSDT",
+                            observed_at=publication_at + timedelta(seconds=1),
+                        )
+                    if loss_dataset == "TICKER":
+                        with pytest.raises(
+                            R10ExecutionPublicationUnavailable,
+                            match="TICKER_FIELDS_NOT_FRESH",
+                        ):
+                            read_r10_execution_quote(
+                                reader, symbol="LTCUSDT",
+                                observed_at=publication_at + timedelta(seconds=1),
+                            )
+                    else:
+                        # Book loss is not a ticker/Execution outage.
+                        quote = read_r10_execution_quote(
+                            reader, symbol="LTCUSDT",
+                            observed_at=publication_at + timedelta(seconds=1),
+                        )
+                        assert quote.bid_price == Decimal("50.9")
+                        reader_publications.append(quote.publication_id)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            returned.set()
+
+    worker = threading.Thread(target=overflow_then_read, daemon=True)
+    worker.start()
+    assert staged.wait(2)
+    loss = pipe.take_losses()[("LINEAR", topic)]
+    assert not returned.is_set()
+    args = dict(
+        source_session_id=session, producer_release_commit=RELEASE,
+        symbols=("LTCUSDT",), timeframes=("1",), public_requirements=requirements,
+        scoped_invalidated_after={(instrument_id, loss_dataset): loss.at},
+        publication_commit_guard=pipe.publication_commit_guard,
+        publication_committed=pipe.confirm_publication,
     )
-    with _db() as reader:
-        reader.execute("SET ROLE cripta")
-        with reader.transaction():
-            reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            with pytest.raises(R12PositionPublicationUnavailable):
-                read_r12_position_market_snapshot(
-                    reader, symbol="LTCUSDT", observed_at=publication_at + timedelta(seconds=1),
-                )
+    with _db() as writer:
+        writer.execute("SET ROLE cripta")
+        # An immutable already-published second cannot acknowledge a loss.
+        assert publish_market_source_second(
+            writer, observed_at=publication_at, **args,
+        ) is None
+        assert not loss.publication_ready.is_set() and not returned.is_set()
+        successor = publish_market_source_second(
+            writer, observed_at=publication_at + timedelta(seconds=1), **args,
+        )
+        assert successor is not None and successor > publication
+    assert returned.wait(3)
+    worker.join(3)
+    assert not errors, errors
+    assert loss.publication_ready.is_set()
+    assert reader_publications == ([successor] if loss_dataset == "ORDERBOOK_50" else [])
 
 
 def _install_r13_opportunity_fixture(connection: psycopg.Connection) -> None:
