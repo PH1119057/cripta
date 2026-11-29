@@ -15,6 +15,7 @@ import psycopg
 import pytest
 
 from bybit_workbench.market_data.market_publication import (
+    MarketPublicationUnavailable,
     publish_market_source_second,
 )
 from bybit_workbench.market_data.native_public_trade_journal import (
@@ -147,6 +148,60 @@ def test_one_producer_publishes_exact_source_reference_not_second_tape(
                  AND external_symbol='LTCUSDT' AND timeframe='5'
                  AND closed_at='2026-11-09T11:00:00Z'""",
         ).fetchone()[0] == Decimal("55.5")
+
+
+def test_pg16_same_second_native_cursor_and_true_future_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(source, "RELEASE", RELEASE)
+    session = uuid4().hex
+    with _db() as conn:
+        assert conn.info.server_version // 10000 == 16
+        conn.execute(
+            """INSERT INTO identity.instruments
+                 (instrument_id,venue_id,product_category,external_symbol)
+               VALUES ('inst-bybit-linear-ltcusdt','venue-bybit',
+                       'LINEAR','LTCUSDT')
+               ON CONFLICT (instrument_id) DO NOTHING"""
+        )
+        source._session_start(conn, session)
+        # A deterministic sub-second fixture, not production evidence.
+        second = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=1)
+        event_at = second + timedelta(microseconds=430000)
+        evidence = NativeTradeEvidence(
+            market_source_id=BYBIT_PUBLIC_MARKET_SOURCE_ID,
+            instrument_id=bybit_instrument_id("linear", "LTCUSDT"),
+            external_symbol="LTCUSDT", exchange_sequence=123457,
+            exec_id="publication-microsecond-ci-" + uuid4().hex,
+            event_at=event_at, price=Decimal("55.5"), quantity=Decimal("0.10"),
+            taker_side="Buy", source_transport="BYBIT_WS_PUBLIC_TRADE",
+            producer_release_commit=RELEASE,
+        )
+        source._persist_frame(conn, session=session, frame_number=1, facts=(evidence,))
+        args = dict(
+            source_session_id=session, producer_release_commit=RELEASE,
+            symbols=("LTCUSDT",), timeframes=("5",),
+        )
+        for wrong_clock in (second, event_at - timedelta(microseconds=1)):
+            with pytest.raises(MarketPublicationUnavailable,
+                               match="MARKET_PUBLICATION_FUTURE_NATIVE_CURSOR"):
+                publish_market_source_second(conn, observed_at=wrong_clock, **args)
+            assert conn.execute(
+                "SELECT count(*) FROM analytics.market_publications "
+                "WHERE source_session_id=%s", (session,),
+            ).fetchone() == (0,)
+        observed_at = second + timedelta(microseconds=710000)
+        pid = publish_market_source_second(conn, observed_at=observed_at, **args)
+        assert isinstance(pid, int)
+        row = conn.execute(
+            "SELECT as_of_second,native_watermarks FROM analytics.market_publications "
+            "WHERE publication_id=%s", (pid,),
+        ).fetchone()
+        assert row is not None and row[0] == second
+        assert row[1]["LTCUSDT"]["event_at"] == event_at.isoformat()
+        assert row[1]["LTCUSDT"]["exec_id"] == evidence.exec_id
+        assert row[1]["LTCUSDT"]["exchange_sequence"] == evidence.exchange_sequence
+        assert publish_market_source_second(conn, observed_at=observed_at, **args) is None
 
 
 def test_publication_schema_allows_read_and_insert_but_not_market_deletion() -> None:

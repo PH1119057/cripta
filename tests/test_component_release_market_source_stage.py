@@ -110,7 +110,16 @@ def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
     }
     for relative, (old_sha, new_sha) in source._OVERLAYS.items():
         assert old_sha != new_sha
-        assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == new_sha
+        data = (ROOT / relative).read_bytes()
+        if relative == source._ADAPTER:
+            # v2 remains pinned to b6fdfcfa. The sole reviewed subsequent
+            # #865 clock fix must reverse to the exact original v2 bytes.
+            # Do not re-pin the old controller to the moving checkout.
+            fixed = b"observed_at=current,"
+            historical = b"observed_at=current_second,"
+            assert data.count(fixed) == 1 and historical not in data
+            data = data.replace(fixed, historical, 1)
+        assert hashlib.sha256(data).hexdigest() == new_sha
     assert hashlib.sha256((ROOT / source._DEPENDENCY_LOCK).read_bytes()).hexdigest() == (
         source._DEPENDENCY_SHA
     )
