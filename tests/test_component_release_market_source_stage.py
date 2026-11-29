@@ -119,6 +119,17 @@ def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
             historical = b"observed_at=current_second,"
             assert data.count(fixed) == 1 and historical not in data
             data = data.replace(fixed, historical, 1)
+        elif relative == "src/bybit_workbench/market_data/market_publication.py":
+            # v2 artifact retains the reviewed historical publisher. The
+            # exact successor blob is pinned by the recovery controller.
+            # Reverse only its reviewed bounded-lookup delta, then verify
+            # the unchanged historical seal (never accept a moving hash).
+            new_import = b"from bybit_workbench.market_identity import (\n    BYBIT_PUBLIC_MARKET_SOURCE_ID,\n    BYBIT_VENUE_ID,\n)"
+            old_import = b"from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID"
+            new_query = b"        # The exact registry keys match the canonical candle FK. Seek one\n        # latest row per key instead of scanning the entire candle history\n        # before DISTINCT ON. A full scan can exceed the scoped loss receipt\n        # deadline (#865); the existing PK supports the bounded lookup.\n        candles = connection.execute(\n            \"\"\"SELECT c.external_symbol,c.timeframe,c.closed_at\n                 FROM identity.instruments i\n                 CROSS JOIN unnest(%s::text[]) AS f(timeframe)\n                 CROSS JOIN LATERAL (\n                     SELECT instrument_id,external_symbol,timeframe,closed_at\n                       FROM analytics.closed_candles_effective\n                      WHERE market_source_id=%s AND instrument_id=i.instrument_id\n                        AND timeframe=f.timeframe AND closed_at<=%s\n                      ORDER BY closed_at DESC LIMIT 1\n                 ) c\n                WHERE i.venue_id=%s AND i.product_category='LINEAR'\n                  AND i.external_symbol=ANY(%s)\n                ORDER BY c.instrument_id,c.timeframe,c.closed_at DESC\"\"\",\n            (\n                list(timeframes), BYBIT_PUBLIC_MARKET_SOURCE_ID,\n                second, BYBIT_VENUE_ID, list(symbols),\n            ),\n        ).fetchall()\n"
+            old_query = b"        candles = connection.execute(\n            \"\"\"SELECT DISTINCT ON (instrument_id,timeframe)\n                      external_symbol,timeframe,closed_at\n               FROM analytics.closed_candles_effective\n               WHERE market_source_id=%s\n                 AND product_category='LINEAR'\n                 AND external_symbol=ANY(%s)\n                 AND timeframe=ANY(%s)\n                 AND closed_at<=%s\n               ORDER BY instrument_id,timeframe,closed_at DESC\"\"\",\n            (\n                BYBIT_PUBLIC_MARKET_SOURCE_ID, list(symbols),\n                list(timeframes), second,\n            ),\n        ).fetchall()\n"
+            assert data.count(new_import) == 1 and data.count(new_query) == 1
+            data = data.replace(new_import, old_import, 1).replace(new_query, old_query, 1)
         assert hashlib.sha256(data).hexdigest() == new_sha
     assert hashlib.sha256((ROOT / source._DEPENDENCY_LOCK).read_bytes()).hexdigest() == (
         source._DEPENDENCY_SHA
