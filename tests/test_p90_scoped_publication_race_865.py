@@ -382,13 +382,15 @@ class PublicationRaceTests(unittest.TestCase):
     def test_full_topic_commit_fence_wait_is_bounded(self):
         pipe = source._ScopedStatePipe(frozenset({BOOK}), 1)
         pipe.put_nowait(frame(BOOK, 1, kind="snapshot"))
-        with pipe._publication_lock:
-            with self.assertRaisesRegex(
+        with (
+            pipe._publication_lock,
+            self.assertRaisesRegex(
                 source._ScopedPublicationTimeout, "PUBLICATION_FENCE_TIMEOUT",
-            ):
-                source._enqueue_source_frame(
-                    queue.Queue(1), pipe, frame(BOOK, 2), required=False,
-                )
+            ),
+        ):
+            source._enqueue_source_frame(
+                queue.Queue(1), pipe, frame(BOOK, 2), required=False,
+            )
         assert pipe._counts[BOOK] == 1
         assert not pipe.take_losses()
 
