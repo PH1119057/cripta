@@ -116,9 +116,8 @@ class MarketSourceLatencyTests(unittest.TestCase):
         with probe.stage("native_transaction"):
             result = original
         assert result is original
-        with self.assertRaisesRegex(ValueError, "original"):
-            with probe.stage("publication_commit"):
-                raise ValueError("original")
+        with self.assertRaisesRegex(ValueError, "original"), probe.stage("publication_commit"):
+            raise ValueError("original")
         report = probe.snapshot()
         assert report["stages"]["native_transaction"]["success"] == 1
         assert report["stages"]["publication_commit"]["failed"] == 1
@@ -257,9 +256,11 @@ class MarketSourceLatencyTests(unittest.TestCase):
         probe = SourceLatencyMetrics(_TOPICS, enabled=True)
         connection = Mock()
         connection.commit.return_value = "committed"
-        with patch.object(Histogram, "add", side_effect=RuntimeError("diagnostic")):
-            with probe.stage("native_transaction"):
-                result = connection.commit()
+        with (
+            patch.object(Histogram, "add", side_effect=RuntimeError("diagnostic")),
+            probe.stage("native_transaction"),
+        ):
+            result = connection.commit()
         assert result == "committed"
         connection.commit.assert_called_once_with()
         assert not probe.enabled and probe.metrics_internal_errors == 1
@@ -268,10 +269,12 @@ class MarketSourceLatencyTests(unittest.TestCase):
         for original in (psycopg.OperationalError("original-db"),
                          PublicSourceFrameInvalid("original-decoder")):
             probe = SourceLatencyMetrics(_TOPICS, enabled=True)
-            with patch.object(probe, "record_stage", side_effect=RuntimeError("diagnostic")):
-                with self.assertRaises(type(original)) as caught:
-                    with probe.stage("native_transaction"):
-                        raise original
+            with (
+                patch.object(probe, "record_stage", side_effect=RuntimeError("diagnostic")),
+                self.assertRaises(type(original)) as caught,
+                probe.stage("native_transaction"),
+            ):
+                raise original
             assert caught.exception is original
             assert not probe.enabled and probe.metrics_internal_errors == 1
 
@@ -418,3 +421,29 @@ class MarketSourceLatencyTests(unittest.TestCase):
         report = json.loads(reports[0])
         assert report["measurement_valid"] is False
         assert report["metrics_internal_errors"] == 1
+
+    def test_final_terminal_counters_survive_periodic_window_swap(self):
+        probe = SourceLatencyMetrics(_TOPICS, enabled=True)
+        q = MeasuredQueue(1, "required", probe)
+        q.put_nowait(_frame(_BOOK))
+        trade = _frame(_TRADE)
+        q.prepare(trade, None)
+        try:
+            with self.assertRaises(queue.Full):
+                q.put_nowait(trade)
+        finally:
+            q.finish(trade)
+        prior = probe.snapshot()
+        assert prior["topics"]["LINEAR:" + _TRADE]["enqueue_failed"] == 1
+        q.get_nowait()
+        q.task_done()
+        reports = []
+        with patch.object(probe, "_write_report", side_effect=reports.append):
+            emitter = probe.start_emitter("a" * 32)
+            assert emitter is not None
+            probe.finish_report(emitter, "PUBLIC_LINEAR_TRANSPORT_FATAL_FULL")
+            emitter.join(timeout=1)
+        final = json.loads(reports[0])
+        assert final["window_sequence"] == 2
+        assert final["session_queue_high_water"]["required"] == 1
+        assert final["session_enqueue_failed"]["LINEAR:" + _TRADE] == 1

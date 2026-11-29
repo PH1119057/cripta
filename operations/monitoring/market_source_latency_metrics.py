@@ -126,12 +126,16 @@ def make_metrics(union: Any, *, enabled: bool, producer_release_commit: str,
         if time.monotonic_ns() >= deadline or _PROCESS_BUDGET.remaining <= 0:
             return DisabledMetrics()
         topics = tuple((x.product, x.dataset_topic) for x in union.websocket_topics)
-        minimal = (not closed_only and publish_seconds and len(topics) == 30
+        minimal_topics = {
+            ("LINEAR", prefix + symbol)
+            for symbol in ("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT")
+            for prefix in ("kline.1.", "kline.5.", "kline.15.",
+                           "orderbook.50.", "tickers.", "publicTrade.")
+        }
+        minimal = (not closed_only and publish_seconds and set(topics) == minimal_topics
                    and union.consumer_requirements == 55 and not union.rest_inputs
                    and all(x.product == "LINEAR" and x.required
-                           for x in union.websocket_topics)
-                   and {t.rsplit(".", 1)[-1] for _, t in topics}
-                   == {"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"})
+                           for x in union.websocket_topics))
         profile = ("P90_MINIMAL" if minimal else
                    "CLOSED_ONLY" if closed_only else "EXPLICIT_UNION")
         return SourceLatencyMetrics(
@@ -228,6 +232,8 @@ class SourceLatencyMetrics:
         self._topics: dict[str, TopicStats] = {}
         self._stages: dict[str, StageStats] = {}
         self._depth: dict[str, tuple[int, int]] = {}
+        self._session_high_water: dict[str, int] = {}
+        self._session_enqueue_failed: dict[str, int] = {}
         self._early: dict[int, Stamp] = {}
 
     def disable(self) -> None:
@@ -296,6 +302,7 @@ class SourceLatencyMetrics:
                 stat.decode_enqueue.add(now_ns - stamp[1])
             _, peak = self._depth.get(name, (0, 0))
             self._depth[name] = (depth, max(peak, depth))
+            self._session_high_water[name] = max(self._session_high_water.get(name, 0), depth)
 
     def dequeued(self, name: str, key: str, stamp: Stamp | None,
                  enqueued_ns: int, now_ns: int, depth: int) -> None:
@@ -307,10 +314,12 @@ class SourceLatencyMetrics:
                 stat.recv_dequeue.add(now_ns - stamp[0])
             _, peak = self._depth.get(name, (0, 0))
             self._depth[name] = (depth, max(peak, depth))
+            self._session_high_water[name] = max(self._session_high_water.get(name, 0), depth)
 
     def enqueue_failed(self, key: str) -> None:
         with self._lock:
             self._topic_stats(key).enqueue_failed += 1
+            self._session_enqueue_failed[key] = self._session_enqueue_failed.get(key, 0) + 1
 
     def stage(self, name: str):
         if self.enabled:
@@ -342,6 +351,8 @@ class SourceLatencyMetrics:
             self._window_sequence += 1
             sequence = self._window_sequence
             topics, stages, depth = self._topics, self._stages, self._depth
+            session_high_water = dict(self._session_high_water)
+            session_enqueue_failed = dict(self._session_enqueue_failed)
             self._topics, self._stages = {}, {}
             self._depth = {k: (v[0], v[0]) for k, v in depth.items()}
             self._start_ns = now
@@ -359,6 +370,8 @@ class SourceLatencyMetrics:
             "metrics_internal_errors": self.metrics_internal_errors,
             "measurement_valid": self.metrics_internal_errors == 0,
             "window_seconds": round(elapsed, 3),
+            "session_queue_high_water": session_high_water,
+            "session_enqueue_failed": session_enqueue_failed,
             "topics": {key: {
                 "received": s.received, "enqueued": s.enqueued, "dequeued": s.dequeued,
                 "enqueue_failed": s.enqueue_failed, "timing_missing": s.timing_missing,
