@@ -5,13 +5,20 @@ import queue
 import threading
 import time
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+
+from bybit_workbench.market_data.public_source_event_codec import (
+    PublicSourceFrameInvalid,
+    decode_bybit_public_frame,
+)
+from bybit_workbench.market_data.public_source_second_store import PublicSecondAccumulator
 
 from operations.monitoring.market_source_latency_metrics import (
     Histogram,
     MeasuredQueue,
     SourceLatencyMetrics,
 )
+from operations.monitoring.native_public_trade_source import decode_native_trades
 from operations.monitoring.public_market_source_union_capture import (
     _enqueue_source_frame,
     _linear_transport_failure_reason,
@@ -49,7 +56,10 @@ class MarketSourceLatencyTests(unittest.TestCase):
         try:
             with self.assertRaises(queue.Full) as failure:
                 _enqueue_source_frame(required, optional, trade, required=True)
-            assert _linear_transport_failure_reason(failure.exception) == "PUBLIC_LINEAR_TRANSPORT_FATAL_FULL"
+            assert (
+                _linear_transport_failure_reason(failure.exception)
+                == "PUBLIC_LINEAR_TRANSPORT_FATAL_FULL"
+            )
         finally:
             required.finish(trade)
         assert required.qsize() == 8192
@@ -167,3 +177,68 @@ class MarketSourceLatencyTests(unittest.TestCase):
         assert required.get_nowait() is frame
         assert required.get_nowait() is frame
         assert not required._queued
+
+    def test_scoped_recovery_primitives_never_forge_book_or_native_trade(self):
+        # Existing contracts, NOT a new queue routing or live recovery implementation.
+        symbol = "APTUSDT"
+        instrument = "inst-bybit-linear-aptusdt"
+        at = datetime(2026, 11, 28, 17, 0, 0, tzinfo=UTC)
+        aggregate = PublicSecondAccumulator(session="a" * 32)
+
+        def message(topic, data, now, typ="snapshot"):
+            return {"topic": topic, "data": data,
+                    "ts": int(now.timestamp() * 1000), "type": typ}
+
+        def accept(topic, data, now, typ="snapshot"):
+            frame = message(topic, data, now, typ)
+            for fact in decode_bybit_public_frame(
+                frame, product="LINEAR", allowed_symbols=frozenset({symbol}),
+                received_at=now,
+            ):
+                aggregate.accept(fact, received_at=now)
+
+        accept(_TICKER, {"symbol": symbol, "lastPrice": "10",
+                         "bid1Price": "9.9", "ask1Price": "10.1", "markPrice": "10"}, at)
+        accept(_BOOK, {"s": symbol, "u": 2, "seq": 20,
+                       "b": [["9.9", "2"]], "a": [["10.1", "2"]]}, at)
+        later = at + timedelta(seconds=1)
+        aggregate.mark_committed(aggregate.ready_seconds(before=later))
+
+        # Losing an arbitrary book delta requires invalidation and a new snapshot,
+        # never treating the latest delta as a self-contained book.
+        aggregate.invalidate_book(instrument)
+        with self.assertRaisesRegex(
+            PublicSourceFrameInvalid, "PUBLIC_BOOK_DELTA_WITHOUT_SNAPSHOT",
+        ):
+            accept(_BOOK, {"s": symbol, "u": 4, "seq": 22,
+                           "b": [["9.9", "3"]], "a": []}, later, "delta")
+
+        # Scope invalidation preserves unrelated ticker fields with original clocks.
+        accept(_TICKER, {"symbol": symbol, "bid1Price": "9.95"}, later, "delta")
+        native = message(_TRADE, [
+            {"s": symbol, "seq": 50, "i": exec_id,
+             "T": int(later.timestamp() * 1000), "p": "10", "v": "1", "S": "Buy"}
+            for exec_id in ("distinct-a", "distinct-b")
+        ], later)
+        facts = decode_native_trades(native, symbols=frozenset({symbol}), release="b" * 40)
+        assert [(f.exchange_sequence, f.exec_id) for f in facts] == [
+            (50, "distinct-a"), (50, "distinct-b"),
+        ]
+        accept(_TRADE, native["data"], later)
+        row = aggregate.ready_seconds(before=later + timedelta(seconds=1))[0]
+        assert row["book"] is None
+        assert row["trade_count"] == 2
+        assert row["ticker"]["ask1Price"] == "10.1"
+        assert row["ticker_field_times"]["ask1Price"] == at.isoformat()
+        assert row["ticker_field_times"]["bid1Price"] == later.isoformat()
+
+        # Lost ticker deltas cannot be silently coalesced to fresh bid AND ask.
+        last = later + timedelta(seconds=1)
+        aggregate.mark_committed(aggregate.ready_seconds(before=last))
+        aggregate.invalidate_ticker(instrument)
+        accept(_TICKER, {"symbol": symbol, "bid1Price": "9.96"}, last, "delta")
+        accept(_BOOK, {"s": symbol, "u": 7, "seq": 30,
+                       "b": [["9.96", "2"]], "a": [["10.1", "2"]]}, last)
+        row = aggregate.ready_seconds(before=last + timedelta(seconds=1))[0]
+        assert row["ticker"] == {"bid1Price": "9.96"}
+        assert row["book"]["best_bid"] == "9.96"
