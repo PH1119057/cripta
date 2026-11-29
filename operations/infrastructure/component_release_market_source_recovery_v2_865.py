@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 
 HISTORICAL_SHA = "b6fdfcfa1fde70caee1c24dd84533ad433eb5431"
 BASE_SHA = "fe807bfa9cd3e6f11fd9df2ee7dc57d21f49db7d"
-PAYLOAD_SHA = "17f8ebba0f415311b18ac019794dcd821479cd34"
+PAYLOAD_SHA = "3835aeb293bf61d1b928218e89c61ec1aa8d3e17"
 CONTAINED_SESSION = "89318c603db44a7c985a23479421bbce"
 BASE_UNIT_SHA = "91cba7a1e57cb484303a0177dd9f85fad2fc5b37d2c807d7a5877dc4f3f9e290"
 BASE_TREE_SHA = "c8b29807e5b49d961b1fc49a72d8821911673ad683dad05421fbc792e523226c"
@@ -210,8 +210,8 @@ def _manifest_fields(
 
 def _inspect(
     stage: Any, seal: dict[str, Any],
-    evidence: tuple[dict[str, Any], dict[str, bytes], bytes]
-             ) -> dict[str, Any]:
+    evidence: tuple[dict[str, Any], dict[str, bytes], bytes],
+) -> dict[str, Any]:
     import grp
 
     gid = grp.getgrnam("cripta").gr_gid
