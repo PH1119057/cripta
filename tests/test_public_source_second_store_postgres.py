@@ -6,6 +6,7 @@ test inserts synthetic public facts, never backfills or mutates live runtime.
 from __future__ import annotations
 
 import os
+import queue
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -33,6 +34,7 @@ from bybit_workbench.market_data.public_source_second_store import (
     persist_compact_source_seconds,
 )
 from bybit_workbench.market_data.r12_position_publication import (
+    R12PositionPublicationUnavailable,
     read_r12_position_market_snapshot,
 )
 from bybit_workbench.market_data.r13_analytics_source import (
@@ -50,6 +52,10 @@ from bybit_workbench.market_identity import (
     bybit_instrument_id,
 )
 from operations.monitoring import native_public_trade_source as source
+from operations.monitoring.public_market_source_union_capture import (
+    _enqueue_source_frame,
+    _ScopedStatePipe,
+)
 from research.server.monitoring.opportunity_tracker import (
     Opportunity,
     consume_available,
@@ -290,8 +296,9 @@ def test_pg16_one_publication_pins_spot_and_linear_compact_source_rows(
     assert ticker_view["LTCUSDT"].source_session_id == session
 
 
+@pytest.mark.parametrize("loss_dataset", ("ORDERBOOK_50", "TICKER"))
 def test_r12_pg16_position_reader_uses_one_publication_and_exact_top25(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, loss_dataset: str,
 ) -> None:
     """R12 real SQL: source facts -> one publication -> read-only Position."""
     monkeypatch.setattr(source, "RELEASE", RELEASE)
@@ -473,6 +480,30 @@ def test_r12_pg16_position_reader_uses_one_publication_and_exact_top25(
     )
     assert snapshot.top25_bid_depth_usdt == expected_bid
     assert snapshot.top25_ask_depth_usdt == expected_ask
+
+    # RED: previous COMMIT already returned and old R12 read was proven READY.
+    # Loss after that COMMIT must not let a new reader accept the old fact
+    # after the producer's successful overflow-operation returns.
+    topic = ("orderbook.50." if loss_dataset == "ORDERBOOK_50" else "tickers.") + "LTCUSDT"
+    pipe = _ScopedStatePipe(frozenset({("LINEAR", topic)}), 1)
+    required = queue.Queue(1)
+    at = publication_at + timedelta(milliseconds=100)
+    assert _enqueue_source_frame(
+        required, pipe, ("LINEAR", session, {"topic": topic, "type": "snapshot"}, at),
+        required=False,
+    )
+    assert _enqueue_source_frame(
+        required, pipe, ("LINEAR", session, {"topic": topic, "type": "delta"}, at),
+        required=False,
+    )
+    with _db() as reader:
+        reader.execute("SET ROLE cripta")
+        with reader.transaction():
+            reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            with pytest.raises(R12PositionPublicationUnavailable):
+                read_r12_position_market_snapshot(
+                    reader, symbol="LTCUSDT", observed_at=publication_at + timedelta(seconds=1),
+                )
 
 
 def _install_r13_opportunity_fixture(connection: psycopg.Connection) -> None:
