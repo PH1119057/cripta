@@ -18,7 +18,9 @@ recovery = importlib.import_module(
     "operations.infrastructure.component_release_market_source_recovery_v2_865"
 )
 v2 = importlib.import_module("operations.infrastructure.component_release_market_source_stage")
-v1 = importlib.import_module("operations.infrastructure.component_release_market_source_recovery_865")
+v1 = importlib.import_module(
+    "operations.infrastructure.component_release_market_source_recovery_865"
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,7 +46,8 @@ def test_recovery_pins_only_reviewed_three_file_delta_and_existing_unit() -> Non
     with pytest.raises(RuntimeError, match="UNREVIEWED_CLOSURE_DELTA"):
         recovery._checked_delta(prior, {**new, "protected": ("100644", "c" * 40)}, prior)
     with pytest.raises(RuntimeError, match="UNREVIEWED_CLOSURE_DELTA"):
-        recovery._checked_delta(prior, {**new, **{next(iter(recovery._OVERLAYS)): ("100644", "d" * 40)}}, prior)
+        changed = {**new, next(iter(recovery._OVERLAYS)): ("100644", "d" * 40)}
+        recovery._checked_delta(prior, changed, prior)
     base_unit = _old_unit()
     new = recovery._pinned_unit(base_unit)
     assert recovery._hash(base_unit) == recovery.BASE_UNIT_SHA

@@ -41,9 +41,12 @@ _MANIFEST = "COMPONENT_SOURCE_MANIFEST.json"
 _ARCHIVES = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
 _ADAPTER = "operations/monitoring/public_market_source_union_capture.py"
 _OVERLAYS = {
-    "src/bybit_workbench/market_data/market_publication.py": "56a7717cc0a4742bc3a6f5f30d6afa2ae4dbd0cd",
-    "src/bybit_workbench/market_data/public_closed_candle_refs.py": "181c18c0f0e450350da1149174afd85c69509a5c",
-    "operations/monitoring/native_public_trade_source.py": "c5da085817d2588252932bb5857835ed8ce7cb7a",
+    "src/bybit_workbench/market_data/market_publication.py":
+        "56a7717cc0a4742bc3a6f5f30d6afa2ae4dbd0cd",
+    "src/bybit_workbench/market_data/public_closed_candle_refs.py":
+        "181c18c0f0e450350da1149174afd85c69509a5c",
+    "operations/monitoring/native_public_trade_source.py":
+        "c5da085817d2588252932bb5857835ed8ce7cb7a",
 }
 _ROLLBACK = _OWNER / "rollback" / ("old-unit-" + BASE_UNIT_SHA + ".service")
 _JOURNAL = _OWNER / "journal" / ("market-source-recovery-" + PAYLOAD_SHA + ".jsonl")
@@ -191,7 +194,9 @@ def _evidence(stage: Any, seal: dict[str, Any]) -> tuple[dict[str, Any], dict[st
     return expected, overlays, _pinned_unit((_BASE / "pinned-market-source.service").read_bytes())
 
 
-def _manifest_fields(seal: dict[str, Any], overlays: dict[str, bytes], unit: bytes) -> dict[str, Any]:
+def _manifest_fields(
+    seal: dict[str, Any], overlays: dict[str, bytes], unit: bytes
+) -> dict[str, Any]:
     return {
         "schema": "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2",
         "source_commit": PAYLOAD_SHA, "rollback_source_commit": BASE_SHA,
@@ -203,7 +208,9 @@ def _manifest_fields(seal: dict[str, Any], overlays: dict[str, bytes], unit: byt
     }
 
 
-def _inspect(stage: Any, seal: dict[str, Any], evidence: tuple[dict[str, Any], dict[str, bytes], bytes]
+def _inspect(
+    stage: Any, seal: dict[str, Any],
+    evidence: tuple[dict[str, Any], dict[str, bytes], bytes]
              ) -> dict[str, Any]:
     import grp
 
