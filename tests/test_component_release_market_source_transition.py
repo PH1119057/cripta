@@ -325,7 +325,7 @@ def test_live_gate_or_backup_failure_precedes_any_stop(monkeypatch, tmp_path) ->
 
 def test_remaining_writer_prevents_replacement(monkeypatch) -> None:
     for result in ({"active":1,"locks":0}, {"active":0,"locks":1}):
-        monkeypatch.setattr(rail, "_command", lambda *_a, **_k: json.dumps(result))
+        monkeypatch.setattr(rail, "_command", lambda *_a, result=result, **_k: json.dumps(result))
         with pytest.raises(RuntimeError, match="PREVIOUS_NATIVE_WRITER_OR_ACTIVE_EPOCH_REMAINS"):
             rail._prove_no_active_native_writer()
     monkeypatch.setattr(rail, "_command", lambda *_a, **_k: json.dumps({"active":0,"locks":0}))
