@@ -28,6 +28,9 @@ from operations.monitoring.market_source_latency_metrics import (
     MeasuredQueue,
     SourceLatencyMetrics,
     Stamp,
+    make_metrics,
+    make_queue,
+    observe,
 )
 
 from bybit_workbench.domain.models import Candle
@@ -418,8 +421,9 @@ def _connect_subscribe(
         while pending and time.monotonic() < deadline:
             try:
                 raw = sock.recv()
-                recv_ns = time.monotonic_ns() if metrics is not None else 0
-                wall_ns = time.time_ns() if metrics is not None else 0
+                receive_clock = (
+                    observe(metrics, metrics.clock) if metrics is not None else None
+                )
             except websocket.WebSocketTimeoutException:
                 continue
             if not raw:
@@ -427,7 +431,10 @@ def _connect_subscribe(
                     "PUBLIC_FEED_SUBSCRIBE_CLOSED"
                 )
             msg = json.loads(raw)
-            decoded_ns = time.monotonic_ns() if metrics is not None else 0
+            stamp = (
+                observe(metrics, metrics.stamp, receive_clock)
+                if metrics is not None else None
+            )
             if not isinstance(msg, dict):
                 continue
             if msg.get("op") == "subscribe":
@@ -444,7 +451,7 @@ def _connect_subscribe(
             elif msg.get("topic") in expected_topics:
                 buffered.append(msg)
                 if metrics is not None:
-                    metrics.remember_early(msg, (recv_ns, decoded_ns, wall_ns))
+                    observe(metrics, metrics.remember_early, msg, stamp)
                 if len(buffered) > _MAX_QUEUE:
                     raise PublicSourceSecondUnavailable(
                         "PUBLIC_FEED_EARLY_FRAME_OVERFLOW"
@@ -457,7 +464,7 @@ def _connect_subscribe(
     except Exception:
         if metrics is not None:
             for item in buffered:
-                metrics.take_early(item)
+                observe(metrics, metrics.take_early, item)
         sock.close()
         raise
 
@@ -637,6 +644,7 @@ def run_source_union(
     publish_seconds: bool,
     closed_only: bool = False,
     should_stop: Callable[[], bool] | None = None,
+    manifest_bytes: bytes | None = None,
 ) -> None:
     """Exact stage-scoped source; all PG writes remain in one native process."""
     r11_original_enabled = r11_optional_original_frames_enabled()
@@ -726,11 +734,11 @@ def run_source_union(
         for item in union.requirements
     ):
         raise SourceManifestInvalid("R04_REQUIRED_OPTIONAL_TRANSPORT_UNSUPPORTED")
-    metrics = SourceLatencyMetrics(
-        ((item.product, item.dataset_topic) for item in union.websocket_topics),
-        enabled=os.environ.get("CRIPTA_MARKET_SOURCE_LATENCY_METRICS") == "1",
+    metrics = make_metrics(
+        union, enabled=os.environ.get("CRIPTA_MARKET_SOURCE_LATENCY_METRICS") == "1",
+        producer_release_commit=producer_release_commit, manifest_bytes=manifest_bytes,
+        closed_only=closed_only, publish_seconds=publish_seconds,
     )
-    timed = metrics.timed
 
     def connect(product: str) -> tuple[Any, list[dict[str, object]]]:
         if metrics.enabled:
@@ -825,14 +833,8 @@ def run_source_union(
         reason="PUBLIC_LINEAR_SUBSCRIPTIONS_ACKED",
     )
 
-    required_pipe: queue.Queue[_SourceFrame] = (
-        MeasuredQueue(_MAX_QUEUE, "required", metrics) if metrics.enabled
-        else queue.Queue(maxsize=_MAX_QUEUE)
-    )
-    optional_pipe: queue.Queue[_SourceFrame] = (
-        MeasuredQueue(_MAX_QUEUE, "optional", metrics) if metrics.enabled
-        else queue.Queue(maxsize=_MAX_QUEUE)
-    )
+    required_pipe: queue.Queue[_SourceFrame] = make_queue(_MAX_QUEUE, "required", metrics)
+    optional_pipe: queue.Queue[_SourceFrame] = make_queue(_MAX_QUEUE, "optional", metrics)
     required_topics = frozenset(
         (item.product, item.dataset_topic)
         for item in union.websocket_topics
@@ -927,22 +929,23 @@ def run_source_union(
                 if pending:
                     item = pending.pop(0)
                     if metrics.enabled:
-                        stamp = metrics.take_early(item)
+                        stamp = observe(metrics, metrics.take_early, item)
                 else:
                     try:
                         raw = sock[product].recv()
-                        recv_ns = time.monotonic_ns() if metrics.enabled else 0
-                        wall_ns = time.time_ns() if metrics.enabled else 0
+                        receive_clock = (
+                            observe(metrics, metrics.clock) if metrics.enabled else None
+                        )
                     except websocket.WebSocketTimeoutException:
                         raw = None
-                        recv_ns = wall_ns = 0
+                        receive_clock = None
                     if raw == "":
                         raise PublicSourceSecondUnavailable(
                             "PUBLIC_FEED_STREAM_CLOSED"
                         )
                     item = json.loads(raw) if raw is not None else None
                     if metrics.enabled and raw is not None:
-                        stamp = (recv_ns, time.monotonic_ns(), wall_ns)
+                        stamp = observe(metrics, metrics.stamp, receive_clock)
                 now = time.monotonic()
                 if isinstance(item, dict):
                     if item.get("op") == "pong" or item.get("ret_msg") == "pong":
@@ -971,7 +974,8 @@ def run_source_union(
                     elif item.get("topic"):
                         last_received[product] = now
                         topic = str(item["topic"])
-                        metrics.receive(product, topic, item, stamp)
+                        if metrics.enabled:
+                            observe(metrics, metrics.receive, product, topic, item, stamp)
                         recovery = book_states.get(topic)
                         if recovery is not None and not recovery.allows(item):
                             # No stale book delta/old socket frame may satisfy
@@ -984,7 +988,7 @@ def run_source_union(
                         frame_required = (product, topic) in required_topics
                         target_pipe = required_pipe if frame_required else optional_pipe
                         if isinstance(target_pipe, MeasuredQueue):
-                            target_pipe.prepare(frame, stamp)
+                            observe(metrics, target_pipe.prepare, frame, stamp)
                         try:
                             queued = _enqueue_source_frame(
                                 required_pipe, optional_pipe, frame,
@@ -992,7 +996,7 @@ def run_source_union(
                             )
                         finally:
                             if isinstance(target_pipe, MeasuredQueue):
-                                target_pipe.finish(frame)
+                                observe(metrics, target_pipe.finish, frame)
                         if not queued:
                             note_quality(
                                 product=product, topic=topic,
@@ -1049,7 +1053,7 @@ def run_source_union(
                         )
                 if metrics.enabled:
                     for item in pending:
-                        metrics.take_early(item)
+                        observe(metrics, metrics.take_early, item)
                 pending.clear()
                 book_states.clear()
                 if done.wait(5.0):
@@ -1162,10 +1166,7 @@ def run_source_union(
         workers.append(threading.Thread(
             target=read_closed_gap_repair, daemon=True,
         ))
-    if metrics.enabled:
-        workers.append(threading.Thread(
-            target=metrics.emit_loop, args=(done, session), daemon=True,
-        ))
+    # Diagnostic emitter is not a source worker and never gates GAP/stop.
     for worker in workers:
         worker.start()
 
@@ -1198,10 +1199,11 @@ def run_source_union(
             ))
             optional_audit_overflow.clear()
         if quality_batch:
-            timed("quality", persist_public_source_quality_events,
-                connection, events=tuple(quality_batch),
-                producer_release_commit=producer_release_commit,
-            )
+            with metrics.stage("quality"):
+                persist_public_source_quality_events(
+                    connection, events=tuple(quality_batch),
+                    producer_release_commit=producer_release_commit,
+                )
             for fault in quality_batch:
                 if fault.product == "SPOT" and fault.topic == "*":
                     for symbol in symbols.get("SPOT", ()):
@@ -1245,7 +1247,8 @@ def run_source_union(
             )
             return
         try:
-            timed("optional_original", append_r11_original_optional_frames, connection, batch)
+            with metrics.stage("optional_original"):
+                append_r11_original_optional_frames(connection, batch)
         except (R11OriginalFrameUnavailable, psycopg.Error):
             # Preserve the old per-frame failure boundary: no false durable
             # frame claim, and no unrelated mandatory native trade GAP.
@@ -1266,6 +1269,9 @@ def run_source_union(
     # queue.empty() values then appear true. The owner thread must retain
     # a separate causal inflight gate until that precise result is handled.
     repair_inflight = False
+    publication_started = None
+    final_reason = "CLEAN_STOP"
+    emitter = metrics.start_emitter(session)
     try:
         r09_broker_owner = native._start_r09_postfill_broker(r09_mirror)
         while not done.is_set() and not source_stopping():
@@ -1305,19 +1311,20 @@ def run_source_union(
                     native_scope = frozenset((*p90_symbols, *r11_anchor_symbols))
                     if symbol in native_scope:
                         frame_index += 1
-                        facts = timed("native_decode", native.decode_native_trades,
-                            item, symbols=native_scope,
-                            release=producer_release_commit,
-                        )
-                        timed(
-                            "native_transaction" if facts else "native_empty",
-                            native._persist_frame,
-                            connection, session=session,
-                            frame_number=frame_index, facts=facts,
-                        )
-                        timed("postfill_mirror", native._record_r09_postfill_message,
-                            r09_mirror, item, received_at=received,
-                        )
+                        with metrics.stage("native_decode"):
+                            facts = native.decode_native_trades(
+                                item, symbols=native_scope,
+                                release=producer_release_commit,
+                            )
+                        with metrics.stage("native_transaction" if facts else "native_empty"):
+                            native._persist_frame(
+                                connection, session=session,
+                                frame_number=frame_index, facts=facts,
+                            )
+                        with metrics.stage("postfill_mirror"):
+                            native._record_r09_postfill_message(
+                                r09_mirror, item, received_at=received,
+                            )
                 key = (product, topic)
                 if key in book_waiting_snapshot and (
                     received < book_waiting_snapshot[key]
@@ -1331,15 +1338,16 @@ def run_source_union(
                     "LINEAR", "SPOT",
                 ):
                     try:
-                        timed("candle", native._persist_closed_kline_frame,
-                            connection, message=item,
-                            symbols=tuple(sorted(symbols[product])),
-                            intervals=(
-                                intervals if product == "LINEAR"
-                                else spot_intervals
-                            ),
-                            product=product,
-                        )
+                        with metrics.stage("candle"):
+                            native._persist_closed_kline_frame(
+                                connection, message=item,
+                                symbols=tuple(sorted(symbols[product])),
+                                intervals=(
+                                    intervals if product == "LINEAR"
+                                    else spot_intervals
+                                ),
+                                product=product,
+                            )
                     except ClosedKlineSourceInvalid:
                         if product != "SPOT":
                             raise
@@ -1359,11 +1367,12 @@ def run_source_union(
                     for feed in union.websocket_topics
                 )
                 try:
-                    events = (() if closed_only else timed("public_decode", decode_bybit_public_frame,
-                        item, product=product,
-                        allowed_symbols=symbols[product],
-                        received_at=received,
-                    ))
+                    with metrics.stage("public_decode"):
+                        events = (() if closed_only else decode_bybit_public_frame(
+                            item, product=product,
+                            allowed_symbols=symbols[product],
+                            received_at=received,
+                        ))
                 except PublicSourceFrameInvalid as exc:
                     if not scoped_topic:
                         raise
@@ -1433,16 +1442,18 @@ def run_source_union(
                             event.product, event.symbol,
                             event.payload["timeframe"],
                         ) in forming_needs:
-                            timed("forming", persist_forming_minute_fact,
-                                connection, source_session_id=session,
-                                producer_release_commit=producer_release_commit,
-                                fact=event, received_at=received,
-                            )
+                            with metrics.stage("forming"):
+                                persist_forming_minute_fact(
+                                    connection, source_session_id=session,
+                                    producer_release_commit=producer_release_commit,
+                                    fact=event, received_at=received,
+                                )
                     else:
                         try:
-                            compact_projection_fault = timed("compact_accept", aggregate.accept,
-                                event, received_at=received,
-                            )
+                            with metrics.stage("compact_accept"):
+                                compact_projection_fault = aggregate.accept(
+                                    event, received_at=received,
+                                )
                         except (PublicSourceFrameInvalid,
                                 PublicSourceSecondUnavailable) as exc:
                             if not scoped_topic:
@@ -1502,11 +1513,12 @@ def run_source_union(
                     rest_fact = rest_pipe.get_nowait()
                 except queue.Empty:
                     break
-                timed("rest", persist_public_rest_fact,
-                    connection, source_session_id=session,
-                    producer_release_commit=producer_release_commit,
-                    fact=rest_fact,
-                )
+                with metrics.stage("rest"):
+                    persist_public_rest_fact(
+                        connection, source_session_id=session,
+                        producer_release_commit=producer_release_commit,
+                        fact=rest_fact,
+                    )
                 dataset_topic = (
                     "REST:market/account-ratio:" + rest_fact.symbol
                     if rest_fact.dataset == "ACCOUNT_RATIO"
@@ -1516,22 +1528,23 @@ def run_source_union(
                 # A committed REST fact permits *scoped* causal recovery
                 # evidence. RECOVERING is intentionally not global READY;
                 # publication must still verify each consumer freshness TTL.
-                timed("quality", persist_public_source_quality_events,
-                    connection,
-                    events=(PublicSourceQualityEvent.create(
-                        source_session_id=session,
-                        transport_epoch_id=session,
-                        product=rest_fact.product, topic=dataset_topic,
-                        symbol=rest_fact.symbol,
-                        quality=("NOT_LISTED" if is_not_listed
-                                 else "RECOVERING"),
-                        reason=("PUBLIC_INSTRUMENT_NOT_LISTED"
-                                if is_not_listed
-                                else "PUBLIC_REST_FACT_COMMITTED"),
-                        observed_at=rest_fact.received_at,
-                    ),),
-                    producer_release_commit=producer_release_commit,
-                )
+                with metrics.stage("quality"):
+                    persist_public_source_quality_events(
+                        connection,
+                        events=(PublicSourceQualityEvent.create(
+                            source_session_id=session,
+                            transport_epoch_id=session,
+                            product=rest_fact.product, topic=dataset_topic,
+                            symbol=rest_fact.symbol,
+                            quality=("NOT_LISTED" if is_not_listed
+                                     else "RECOVERING"),
+                            reason=("PUBLIC_INSTRUMENT_NOT_LISTED"
+                                    if is_not_listed
+                                    else "PUBLIC_REST_FACT_COMMITTED"),
+                            observed_at=rest_fact.received_at,
+                        ),),
+                        producer_release_commit=producer_release_commit,
+                    )
             # Preserve original native WS priority: only after processing
             # its frame and REST receipts can one complete gap result commit.
             if repair_windows:
@@ -1548,16 +1561,17 @@ def run_source_union(
                         )
                     else:
                         try:
-                            timed("repair_commit", commit_verified_closed_gap_pages,
-                                connection, key=task.window.key,
-                                native_symbols=p90_symbols,
-                                source_session_id=session,
-                                producer_release_commit=producer_release_commit,
-                                through=task.through,
-                                required=task.window.required,
-                                pages=task.pages, batches=batches,
-                                observed_at=datetime.now(UTC),
-                            )
+                            with metrics.stage("repair_commit"):
+                                commit_verified_closed_gap_pages(
+                                    connection, key=task.window.key,
+                                    native_symbols=p90_symbols,
+                                    source_session_id=session,
+                                    producer_release_commit=producer_release_commit,
+                                    through=task.through,
+                                    required=task.window.required,
+                                    pages=task.pages, batches=batches,
+                                    observed_at=datetime.now(UTC),
+                                )
                         except (ClosedGapRepairUnavailable, RuntimeError) as exc:
                             # Not a false green history claim, and never a
                             # global trading/MarketSource shutdown for a
@@ -1589,12 +1603,13 @@ def run_source_union(
                     current_utc, window.key.timeframe,
                 )
                 try:
-                    pages = timed("repair_plan", plan_missing_closed_pages,
-                        connection, key=window.key,
-                        native_symbols=p90_symbols,
-                        through=through, required=window.required,
-                        observed_at=current_utc,
-                    )
+                    with metrics.stage("repair_plan"):
+                        pages = plan_missing_closed_pages(
+                            connection, key=window.key,
+                            native_symbols=p90_symbols,
+                            through=through, required=window.required,
+                            observed_at=current_utc,
+                        )
                     if len(pages) > _REPAIR_PAGES_PER_WINDOW:
                         raise ClosedGapRepairUnavailable(
                             "CLOSED_REPAIR_PAGE_BUDGET_EXCEEDED"
@@ -1611,22 +1626,29 @@ def run_source_union(
                     )
             # Commit only completed seconds and their source provenance.
             current = datetime.now(UTC)
-            ready = timed("compact_ready", aggregate.ready_seconds, before=current)
+            with metrics.stage("compact_ready"):
+                ready = aggregate.ready_seconds(before=current)
             if ready:
-                timed("compact_commit", persist_compact_source_seconds,
-                    connection, rows=ready,
-                    producer_release_commit=producer_release_commit,
-                )
+                with metrics.stage("compact_commit"):
+                    persist_compact_source_seconds(
+                        connection, rows=ready,
+                        producer_release_commit=producer_release_commit,
+                    )
                 aggregate.mark_committed(ready)
             if publish_seconds:
                 # A single immutable publication per UTC second; not a
                 # redundant DB scan/ON CONFLICT every 100ms of idle polling.
                 current_second = current.replace(microsecond=0)
+                # Measure the original ordered flush+publication cycle as one stage.
+                publication_started = (
+                    observe(metrics, time.monotonic_ns)
+                    if current_second != last_published_second else None
+                )
                 if current_second != last_published_second:
                     # Durable original optional rows must never trail the
                     # immutable publication that pins their exact refs.
                     flush_r11_original_batch()
-                    timed("publication_commit", publish_market_source_second,
+                    publish_market_source_second(
                         connection, source_session_id=session,
                         producer_release_commit=producer_release_commit,
                         symbols=tuple((*p90_symbols, *r11_anchor_symbols)),
@@ -1639,6 +1661,10 @@ def run_source_union(
                         observed_at=current_second,
                     )
                     last_published_second = current_second
+                    if publication_started is not None:
+                        observe(metrics, metrics.record_stage, "publication_cycle",
+                                publication_started, True)
+                    publication_started = None
         # A clean owner stop must durably flush frames already accepted by
         # the source loop before the epoch is closed.
         flush_r11_original_batch()
@@ -1652,6 +1678,10 @@ def run_source_union(
         native._session_gap(connection, session, "OWNER_CONTROLLED_STOP")
         native._status("STOPPED", session=session)
     except Exception as exc:
+        if publication_started is not None:
+            observe(metrics, metrics.record_stage, "publication_cycle",
+                    publication_started, False)
+        final_reason = failures[0] if failures else "WRITER_EXCEPTION:" + type(exc).__name__
         native._session_gap(connection, session, type(exc).__name__)
         native._status(
             "RECONNECTING", session=session, reason=type(exc).__name__,
@@ -1667,10 +1697,19 @@ def run_source_union(
         raise
     finally:
         done.set()
-        native._stop_r09_postfill_broker(
-            r09_mirror, r09_broker_owner,
-        )
-        for s in sock.values():
-            s.close()
-        for worker in workers:
-            worker.join(timeout=2)
+        try:
+            native._stop_r09_postfill_broker(
+                r09_mirror, r09_broker_owner,
+            )
+            for s in sock.values():
+                s.close()
+            for worker in workers:
+                worker.join(timeout=2)
+        except Exception as cleanup_exc:
+            if final_reason == "CLEAN_STOP":
+                final_reason = "CLEANUP_EXCEPTION:" + type(cleanup_exc).__name__
+            raise
+        finally:
+            # AFTER the source GAP/stop and ordinary worker cleanup.
+            # A failed diagnostic sink cannot block the writer indefinitely.
+            metrics.finish_report(emitter, failures[0] if failures else final_reason)

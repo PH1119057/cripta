@@ -729,8 +729,9 @@ def main() -> int:
             raise NativeSourceInputUnverified(
                 "R11_REFERENCES_REQUIRE_ORIGINAL_JOURNAL"
             )
+        manifest_bytes = manifest_path.read_bytes()
         full_union = parse_explicit_source_manifest(
-            manifest_path.read_text(encoding="utf-8"),
+            manifest_bytes.decode("utf-8"),
             native_symbols=symbols,
             mayak_reference_symbols=(
                 ("BTCUSDT", "ETHUSDT") if reference_anchors else ()
@@ -774,6 +775,7 @@ def main() -> int:
                         publish_seconds=_source_feature_enabled(_PUBLICATION_FLAG),
                         closed_only=capture_closed,
                         should_stop=lambda: stopping,
+                        manifest_bytes=manifest_bytes,
                     )
             except (websocket.WebSocketException, OSError, TimeoutError,
                     NativeSourceInputUnverified):
