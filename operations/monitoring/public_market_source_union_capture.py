@@ -15,8 +15,10 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
@@ -89,6 +91,16 @@ _PUBLIC_WS = {
     "LINEAR": "wss://stream.bybit.kz/v5/public/linear",
 }
 _MAX_QUEUE = 8192
+# Admission fence uses the existing required-queue wait budget. One-second
+# immutable publication may need a successor boundary; never wait forever.
+_SCOPED_FENCE_WAIT_SECONDS = 0.25
+_SCOPED_LOSS_PUBLICATION_WAIT_SECONDS = 3.0
+_SCOPED_WRITER_STOP_WAIT_SECONDS = 3.0
+_SCOPED_FAIL_STOP_EXIT = 70
+_SCOPED_TIMEOUT_CODES = frozenset({
+    "PUBLIC_SCOPED_PUBLICATION_FENCE_TIMEOUT",
+    "PUBLIC_SCOPED_LOSS_PUBLICATION_TIMEOUT",
+})
 _R11_ORIGINAL_BATCH_MAX = 64
 _REPAIR_PAGES_PER_WINDOW = 20
 _REPAIR_RESCAN_SECONDS = 900
@@ -123,6 +135,7 @@ _RECOVERABLE_REQUIRED_LINEAR_CODES = frozenset({
     "BROKENPIPEERROR",
     "TIMEOUTERROR",
     "OSERROR",
+    *_SCOPED_TIMEOUT_CODES,
 })
 _REQUIRED_LINEAR_FAILED = (
     "PUBLIC_FEED_TRANSPORT_FAILED:PUBLIC_LINEAR_TRANSPORT_FATAL_"
@@ -147,9 +160,269 @@ def _recoverable_required_linear_transport_gap(exc: Exception) -> bool:
 
 
 
+@dataclass(frozen=True, slots=True)
+class _ScopedStateLoss:
+    epoch: str
+    at: datetime
+    # None means the discarded frames do not prove field-level continuity.
+    ticker_fields: frozenset[str] | None = None
+    publication_ready: threading.Event = field(
+        default_factory=threading.Event, compare=False, repr=False,
+    )
+
+
+class _ScopedPublicationRetry(RuntimeError):
+    """An uncommitted publication raced a scoped loss; retry without GAP."""
+
+
+class _ScopedPublicationTimeout(TimeoutError):
+    """Publication continuity cannot be proved within the bounded handoff."""
+
+
+def _await_scoped_writer_stop(writer_finished: threading.Event) -> None:
+    """A stuck outer COMMIT must not leave this producer alive forever.
+
+    The network worker has already set done and recorded the typed failure.
+    Give the sole writer a bounded chance to commit GAP. If even that cannot
+    finish, terminate ONLY this process; systemd's existing on-failure restart
+    and native _session_start close the unclean epoch under the producer lock.
+    No cancellation API, second SQL writer, or same-epoch unknown-commit retry.
+    """
+    if not writer_finished.wait(_SCOPED_WRITER_STOP_WAIT_SECONDS):
+        os._exit(_SCOPED_FAIL_STOP_EXIT)
+
+
+class _ScopedStatePipe:
+    """P90_MINIMAL current-state buffer; never owns native trade frames.
+
+    Uses the existing optional queue budget, partitioned by physical topic.
+    Overflow discards only the affected topic and records a loss fence that
+    the sole PG writer must consume before publishing its next current view.
+    """
+
+    def __init__(self, topics: frozenset[tuple[str, str]], capacity: int) -> None:
+        self.topics = topics
+        self._limit = capacity // len(topics)
+        if self._limit < 1:
+            raise ValueError("SCOPED_STATE_QUEUE_CAPACITY")
+        self._lock = threading.Lock()
+        # Only actual loss transitions and final publication COMMIT share
+        # this gate. Ordinary queue admission never waits on PG reads/INSERT.
+        self._publication_lock = threading.Lock()
+        self._frames: deque[_SourceFrame] = deque()
+        self._counts = dict.fromkeys(topics, 0)
+        self._losses: dict[tuple[str, str], _ScopedStateLoss] = {}
+        self._awaiting_publication: dict[tuple[str, str], _ScopedStateLoss] = {}
+        self._book_snapshot_required: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def key(frame: _SourceFrame) -> tuple[str, str]:
+        return frame[0], str(frame[2].get("topic") or "")
+
+    @staticmethod
+    def _lost_ticker_fields(frame: _SourceFrame) -> frozenset[str] | None:
+        msg = frame[2]
+        data = msg.get("data")
+        if (msg.get("type") != "delta" or not isinstance(data, dict)
+                or data.get("symbol") != str(msg.get("topic")).rsplit(".", 1)[-1]
+                or not all(isinstance(k, str) for k in data)):
+            return None
+        return frozenset(k for k in data if k != "symbol")
+
+    def _admit_if_room_locked(self, frame: _SourceFrame) -> bool:
+        key = self.key(frame)
+        if (key in self._book_snapshot_required
+                and frame[2].get("type") != "snapshot"):
+            # Deltas are already invalid until a new original snapshot.
+            return True
+        if self._counts[key] >= self._limit:
+            return False
+        self._book_snapshot_required.discard(key)
+        self._frames.append(frame)
+        self._counts[key] += 1
+        return True
+
+    def put_nowait(self, frame: _SourceFrame) -> _ScopedStateLoss | None:
+        """Stage admission/loss; the network enqueue must await loss receipt."""
+        key = self.key(frame)
+        if key not in self.topics:
+            raise queue.Full
+        with self._lock:
+            if self._admit_if_room_locked(frame):
+                return None
+        # Full does not yet mean loss. Retain the incoming frame until the
+        # discard can linearize; don't hold the queue lock while waiting.
+        if not self._publication_lock.acquire(timeout=_SCOPED_FENCE_WAIT_SECONDS):
+            raise _ScopedPublicationTimeout("PUBLIC_SCOPED_PUBLICATION_FENCE_TIMEOUT")
+        try:
+            with self._lock:
+                if self._admit_if_room_locked(frame):
+                    return None
+                retained: deque[_SourceFrame] = deque()
+                lost_fields = (
+                    self._lost_ticker_fields(frame)
+                    if key[1].startswith("tickers.") else None
+                )
+                for queued in self._frames:
+                    if self.key(queued) != key:
+                        retained.append(queued)
+                    elif lost_fields is not None:
+                        fields = self._lost_ticker_fields(queued)
+                        lost_fields = None if fields is None else lost_fields | fields
+                prior = self._losses.get(key)
+                if prior is not None and prior.epoch == frame[1]:
+                    if prior.ticker_fields is None or lost_fields is None:
+                        lost_fields = None
+                    else:
+                        lost_fields = lost_fields | prior.ticker_fields
+                self._frames = retained
+                self._counts[key] = 0
+                at = frame[3]
+                if prior is not None and prior.epoch == frame[1]:
+                    at = max(at, prior.at)
+                waiting = self._awaiting_publication.get(key)
+                if waiting is not None and waiting.epoch == frame[1]:
+                    at = max(at, waiting.at)
+                    receipt = waiting.publication_ready
+                else:
+                    receipt = threading.Event()
+                loss = _ScopedStateLoss(frame[1], at, lost_fields, receipt)
+                self._losses[key] = loss
+                self._awaiting_publication[key] = loss
+                if key[1].startswith("orderbook.50."):
+                    self._book_snapshot_required.add(key)
+                # The overflow frame itself is not a recovery observation.
+                return loss
+        finally:
+            self._publication_lock.release()
+
+    def confirm_publication(
+        self, publication_id: int, second: datetime,
+        refs: dict[str, dict[str, dict[str, object]]],
+    ) -> None:
+        """Called ONLY after a newly inserted outer COMMIT returned success.
+
+        A pre-loss immutable publication can still be the latest row when
+        COMMIT won the loss race. A successful overflow enqueue is not
+        acknowledged until its later, committed affected ref is absent or
+        proven newer than the loss. The existing read-path remains unchanged.
+        """
+        if type(publication_id) is not int or publication_id <= 0:
+            return
+        with self._lock:
+            for key, loss in tuple(self._awaiting_publication.items()):
+                cutoff = loss.at.replace(microsecond=0)
+                if key in self._losses or second <= cutoff:
+                    continue
+                product, topic = key
+                instrument = bybit_instrument_id(product.lower(), topic.rsplit(".", 1)[-1])
+                dataset = "ORDERBOOK_50" if topic.startswith("orderbook.50.") else "TICKER"
+                ref = refs.get(instrument, {}).get(dataset)
+                if ref is not None:
+                    stamp = ref.get("observed_second")
+                    if not isinstance(stamp, str):
+                        continue
+                    if ref.get("source_session_id") != loss.epoch:
+                        continue
+                    try:
+                        observed = datetime.fromisoformat(stamp)
+                    except ValueError:
+                        continue
+                    if observed.utcoffset() != timedelta(0) or not cutoff < observed < second:
+                        continue
+                loss.publication_ready.set()
+                del self._awaiting_publication[key]
+
+    @contextmanager
+    def publication_commit_guard(
+        self, refs: dict[str, dict[str, dict[str, object]]],
+    ) -> Iterator[None]:
+        """Hold the loss gate only through the actual outer transaction exit.
+
+        The one writer consumes losses before building refs. A new loss
+        recorded during the SQL work is still pending here. Abort only if
+        that dataset is referenced; already omitted datasets cannot make
+        unrelated native/compact evidence unsafe. A reader reaching capacity
+        while COMMIT is in flight retains its frame until the gate releases.
+        """
+        if not self._publication_lock.acquire(timeout=_SCOPED_FENCE_WAIT_SECONDS):
+            raise _ScopedPublicationTimeout("PUBLIC_SCOPED_PUBLICATION_FENCE_TIMEOUT")
+        try:
+            with self._lock:
+                for product, topic in self._losses:
+                    instrument = bybit_instrument_id(
+                        product.lower(), topic.rsplit(".", 1)[-1],
+                    )
+                    dataset = "ORDERBOOK_50" if topic.startswith("orderbook.50.") else "TICKER"
+                    if dataset in refs.get(instrument, {}):
+                        raise _ScopedPublicationRetry("PUBLIC_SCOPED_PUBLICATION_LOSS_RACE")
+            yield
+        finally:
+            self._publication_lock.release()
+
+    def get_nowait(self) -> _SourceFrame:
+        with self._lock:
+            if not self._frames:
+                raise queue.Empty
+            frame = self._frames.popleft()
+            self._counts[self.key(frame)] -= 1
+            return frame
+
+    def take_losses(self) -> dict[tuple[str, str], _ScopedStateLoss]:
+        with self._lock:
+            losses, self._losses = self._losses, {}
+            return losses
+
+
+def _discard_scoped_stale_frame(
+    frame: _SourceFrame, *,
+    scoped_loss_after: dict[tuple[str, str], datetime],
+    aggregate: PublicSecondAccumulator,
+) -> bool:
+    frame_key = _ScopedStatePipe.key(frame)
+    cutoff = scoped_loss_after.get(frame_key)
+    if cutoff is None or frame[3] > cutoff:
+        return False
+    # A frame popped just before a concurrent overflow is another discarded
+    # delta; its changed fields are unknown too.
+    if frame_key[1].startswith("tickers."):
+        instrument = bybit_instrument_id(
+            frame_key[0].lower(), frame_key[1].rsplit(".", 1)[-1],
+        )
+        fields = _ScopedStatePipe._lost_ticker_fields(frame)
+        aggregate.invalidate_scoped_pending(
+            instrument, dataset="TICKER", fields=fields,
+        )
+        aggregate.invalidate_ticker_fields(instrument, fields)
+    return True
+
+
+def _p90_scoped_state_topics(
+    union: PublicFeedUnion, *, closed_only: bool, r11_original_enabled: bool,
+    publish_seconds: bool, p90_symbols: tuple[str, ...],
+) -> frozenset[tuple[str, str]]:
+    # Preserve other profiles (especially R11 original replay) verbatim.
+    expected = {
+        ("LINEAR", prefix + symbol)
+        for symbol in p90_symbols
+        for prefix in ("kline.1.", "kline.5.", "kline.15.",
+                       "orderbook.50.", "tickers.", "publicTrade.")
+    }
+    actual = {(x.product, x.dataset_topic) for x in union.websocket_topics}
+    if (closed_only or r11_original_enabled or not publish_seconds
+            or set(p90_symbols) != {"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"}
+            or actual != expected or union.rest_inputs
+            or union.consumer_requirements != 55
+            or {x.consumer_id for x in union.requirements}
+            != {"ENTRY_P90", "EXIT_P90", "EXECUTION_P90", "POSITION"}
+            or not all(x.required for x in union.websocket_topics)):
+        return frozenset()
+    return frozenset(k for k in actual if k[1].startswith(("orderbook.50.", "tickers.")))
+
+
 def _enqueue_source_frame(
     required_pipe: queue.Queue[_SourceFrame],
-    optional_pipe: queue.Queue[_SourceFrame],
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe,
     frame: _SourceFrame,
     *,
     required: bool,
@@ -159,7 +432,14 @@ def _enqueue_source_frame(
         required_pipe.put(frame, timeout=0.25)
         return True
     try:
-        optional_pipe.put_nowait(frame)
+        if isinstance(optional_pipe, _ScopedStatePipe):
+            loss = optional_pipe.put_nowait(frame)
+            if loss is not None and not loss.publication_ready.wait(
+                _SCOPED_LOSS_PUBLICATION_WAIT_SECONDS,
+            ):
+                raise _ScopedPublicationTimeout("PUBLIC_SCOPED_LOSS_PUBLICATION_TIMEOUT")
+        else:
+            optional_pipe.put_nowait(frame)
     except queue.Full:
         return False
     return True
@@ -167,7 +447,7 @@ def _enqueue_source_frame(
 
 def _next_source_frame(
     required_pipe: queue.Queue[_SourceFrame],
-    optional_pipe: queue.Queue[_SourceFrame],
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe,
 ) -> _SourceFrame | None:
     """Prefer required causal input; optional telemetry uses spare writer capacity."""
     try:
@@ -726,6 +1006,7 @@ def run_source_union(
     native._status("ACTIVE", session=session)
     r09_broker_owner: tuple[threading.Event, threading.Thread] | None = None
     done = threading.Event()
+    writer_finished = threading.Event()
     failures: list[str] = []  # Required LINEAR transport only.
     optional_faults: queue.Queue[PublicSourceQualityEvent] = queue.Queue(
         maxsize=128,
@@ -802,7 +1083,14 @@ def run_source_union(
     )
 
     required_pipe: queue.Queue[_SourceFrame] = queue.Queue(maxsize=_MAX_QUEUE)
-    optional_pipe: queue.Queue[_SourceFrame] = queue.Queue(maxsize=_MAX_QUEUE)
+    scoped_topics = _p90_scoped_state_topics(
+        union, closed_only=closed_only, r11_original_enabled=r11_original_enabled,
+        publish_seconds=publish_seconds, p90_symbols=p90_symbols,
+    )
+    optional_pipe: queue.Queue[_SourceFrame] | _ScopedStatePipe = (
+        _ScopedStatePipe(scoped_topics, _MAX_QUEUE) if scoped_topics
+        else queue.Queue(maxsize=_MAX_QUEUE)
+    )
     required_topics = frozenset(
         (item.product, item.dataset_topic)
         for item in union.websocket_topics
@@ -944,7 +1232,10 @@ def run_source_union(
                             product, transport_epochs[product],
                             item, datetime.now(UTC),
                         )
-                        frame_required = (product, topic) in required_topics
+                        frame_required = (
+                            (product, topic) in required_topics
+                            and (product, topic) not in scoped_topics
+                        )
                         if not _enqueue_source_frame(
                             required_pipe, optional_pipe, frame,
                             required=frame_required,
@@ -977,6 +1268,8 @@ def run_source_union(
                         reason=reason,
                     )
                     done.set()
+                    if isinstance(exc, _ScopedPublicationTimeout):
+                        _await_scoped_writer_stop(writer_finished)
                     return
                 # Only SPOT is optional in the exact approved R01 manifest.
                 # Never GAP the original LINEAR journal for its outage.
@@ -1164,6 +1457,39 @@ def run_source_union(
                     )[:160],
                 )
 
+    # These fences are scoped to one instrument/data family and never
+    # invalidate native trades, closed candles or the transport epoch.
+    scoped_loss_after: dict[tuple[str, str], datetime] = {}
+    scoped_invalidated_after: dict[tuple[str, str], datetime] = {}
+
+    def consume_scoped_losses() -> None:
+        if not isinstance(optional_pipe, _ScopedStatePipe):
+            return
+        for (product, topic), loss in optional_pipe.take_losses().items():
+            epoch, at = loss.epoch, loss.at
+            if epoch != transport_epochs.get(product):
+                continue
+            symbol = topic.rsplit(".", 1)[-1]
+            instrument = bybit_instrument_id(product.lower(), symbol)
+            dataset = "ORDERBOOK_50" if topic.startswith("orderbook.50.") else "TICKER"
+            at = max(at, scoped_loss_after.get((product, topic), at))
+            scoped_loss_after[(product, topic)] = at
+            scoped_invalidated_after[(instrument, dataset)] = at
+            aggregate.invalidate_scoped_pending(
+                instrument, dataset=dataset, fields=loss.ticker_fields,
+            )
+            if dataset == "TICKER":
+                aggregate.invalidate_ticker_fields(instrument, loss.ticker_fields)
+            else:
+                aggregate.invalidate_book(instrument)
+            if dataset == "ORDERBOOK_50":
+                book_waiting_snapshot[(product, topic)] = at
+                request_book_snapshot(product, topic, received_at=at)
+            note_quality(
+                product=product, topic=topic, symbol=symbol, quality="UNKNOWN",
+                reason="PUBLIC_SCOPED_STATE_QUEUE_OVERFLOW", epoch=epoch,
+            )
+
     frame_index = 0
     r11_optional_frame_index = 0
     r11_original_batch: list[R11OriginalPublicFrame] = []
@@ -1229,7 +1555,13 @@ def run_source_union(
                     request_book_snapshot(
                         book_product, book_topic, received_at=since,
                     )
+            consume_scoped_losses()
             frame = _next_source_frame(required_pipe, optional_pipe)
+            consume_scoped_losses()
+            if frame is not None and _discard_scoped_stale_frame(
+                frame, scoped_loss_after=scoped_loss_after, aggregate=aggregate,
+            ):
+                frame = None
             if frame is None:
                 product, frame_epoch, item, received = (
                     "", "", {}, datetime.now(UTC),
@@ -1556,6 +1888,7 @@ def run_source_union(
                         reason="CLOSED_REPAIR_BLOCKED:" + str(exc)[:120],
                     )
             # Commit only completed seconds and their source provenance.
+            consume_scoped_losses()
             current = datetime.now(UTC)
             ready = aggregate.ready_seconds(before=current)
             if ready:
@@ -1564,10 +1897,14 @@ def run_source_union(
                     producer_release_commit=producer_release_commit,
                 )
                 aggregate.mark_committed(ready)
-            if publish_seconds:
-                # A single immutable publication per UTC second; not a
-                # redundant DB scan/ON CONFLICT every 100ms of idle polling.
-                current_second = current.replace(microsecond=0)
+            consume_scoped_losses()
+            try:
+                if publish_seconds:
+                    # A single immutable publication per UTC second; not a
+                    # redundant DB scan/ON CONFLICT every 100ms of idle polling.
+                    current_second = current.replace(microsecond=0)
+                else:
+                    continue
                 if current_second != last_published_second:
                     # Durable original optional rows must never trail the
                     # immutable publication that pins their exact refs.
@@ -1583,8 +1920,20 @@ def run_source_union(
                             else None
                         ),
                         observed_at=current_second,
+                        **({"scoped_invalidated_after": scoped_invalidated_after}
+                           if scoped_invalidated_after else {}),
+                        **({
+                            "publication_commit_guard": optional_pipe.publication_commit_guard,
+                            "publication_committed": optional_pipe.confirm_publication,
+                        } if isinstance(optional_pipe, _ScopedStatePipe) else {}),
                     )
                     last_published_second = current_second
+            except _ScopedPublicationRetry:
+                # No publication committed, no native GAP, no advancing
+                # the one-per-second marker. Apply scoped loss and retry
+                # on the next normal writer iteration (native stays first).
+                consume_scoped_losses()
+                continue
         # A clean owner stop must durably flush frames already accepted by
         # the source loop before the epoch is closed.
         flush_r11_original_batch()
@@ -1598,7 +1947,12 @@ def run_source_union(
         native._session_gap(connection, session, "OWNER_CONTROLLED_STOP")
         native._status("STOPPED", session=session)
     except Exception as exc:
-        native._session_gap(connection, session, type(exc).__name__)
+        gap_reason = type(exc).__name__
+        if failures and failures[0] in {
+            "PUBLIC_LINEAR_TRANSPORT_FATAL_" + code for code in _SCOPED_TIMEOUT_CODES
+        }:
+            gap_reason = failures[0]
+        native._session_gap(connection, session, gap_reason)
         native._status(
             "RECONNECTING", session=session, reason=type(exc).__name__,
         )
@@ -1613,6 +1967,7 @@ def run_source_union(
         raise
     finally:
         done.set()
+        writer_finished.set()
         native._stop_r09_postfill_broker(
             r09_mirror, r09_broker_owner,
         )

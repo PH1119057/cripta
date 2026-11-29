@@ -6,7 +6,8 @@ cripta_integration and have no Exchange/Strategy/Entry/Exit mutation.
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
+import threading
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -19,7 +20,18 @@ from bybit_workbench.market_data.market_publication import (
 from bybit_workbench.market_data.native_public_trade_journal import (
     NativeTradeEvidence,
 )
+from bybit_workbench.market_data.public_source_event_codec import decode_bybit_public_frame
+from bybit_workbench.market_data.public_source_second_store import (
+    PublicSecondAccumulator,
+    persist_compact_source_seconds,
+)
+from bybit_workbench.market_data.source_required_feed_manifest import RequiredPublicFeed
+from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID, bybit_instrument_id
 from operations.monitoring import native_public_trade_source as source
+from operations.monitoring.public_market_source_union_capture import (
+    _ScopedPublicationRetry,
+    _ScopedStatePipe,
+)
 
 DSN = os.environ.get("CRIPTA_TRADE_LIFECYCLE_TEST_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="disposable PostgreSQL only")
@@ -155,3 +167,214 @@ def test_publication_schema_allows_read_and_insert_but_not_market_deletion() -> 
             "SELECT has_sequence_privilege('cripta',"
             "'analytics.market_publications_publication_id_seq','USAGE')"
         ).fetchone() == (True,)
+
+
+@pytest.mark.parametrize("dataset,topic", [
+    ("ORDERBOOK_50", "orderbook.50.APTUSDT"),
+    ("TICKER", "tickers.APTUSDT"),
+])
+def test_pg16_scoped_loss_after_insert_rolls_back_before_reader_can_see_it(
+    monkeypatch: pytest.MonkeyPatch, dataset: str, topic: str,
+) -> None:
+    """Real INSERT, concurrent loss, actual rollback, independent reader."""
+    monkeypatch.setattr(source, "RELEASE", RELEASE)
+    session = uuid4().hex
+    at = (datetime.now(UTC) - timedelta(seconds=3)).replace(microsecond=0)
+    stamp = int(at.timestamp() * 1000)
+    symbols = ("APTUSDT", "LTCUSDT")
+    apt = bybit_instrument_id("linear", "APTUSDT")
+    ltc = bybit_instrument_id("linear", "LTCUSDT")
+    aggregate = PublicSecondAccumulator(session=session)
+    for symbol in symbols:
+        messages = [
+            {"topic": f"tickers.{symbol}", "type": "snapshot", "ts": stamp,
+             "data": {"symbol": symbol, "lastPrice": "100", "bid1Price": "99",
+                      "ask1Price": "101", "markPrice": "100"}},
+        ]
+        if symbol == "APTUSDT":
+            messages.append({
+                "topic": f"orderbook.50.{symbol}", "type": "snapshot", "ts": stamp,
+                "data": {"s": symbol, "u": 1, "seq": 1,
+                         "b": [["99", "2"]], "a": [["101", "2"]]},
+            })
+        for message in messages:
+            for fact in decode_bybit_public_frame(
+                message, product="LINEAR", allowed_symbols=frozenset(symbols),
+                received_at=at,
+            ):
+                aggregate.accept(fact, received_at=at)
+    needs = tuple(
+        RequiredPublicFeed("POSITION", BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument,
+                           "LINEAR", symbol, field, 10)
+        for instrument, symbol, field in (
+            (apt, "APTUSDT", "ORDERBOOK_50"),
+            (apt, "APTUSDT", "TICKER"),
+            (ltc, "LTCUSDT", "TICKER"),
+        )
+    )
+    pipe = _ScopedStatePipe(frozenset({("LINEAR", topic)}), 1)
+    loss_at = datetime.now(UTC)
+    first = ("LINEAR", session, {"topic": topic, "type": "snapshot"}, loss_at)
+    pipe.put_nowait(first)
+    evidence = NativeTradeEvidence(
+        market_source_id=BYBIT_PUBLIC_MARKET_SOURCE_ID,
+        instrument_id=apt, external_symbol="APTUSDT", exchange_sequence=42,
+        exec_id="scoped-loss-ci-" + session, event_at=at,
+        price=Decimal("100"), quantity=Decimal("1"), taker_side="Buy",
+        source_transport="BYBIT_WS_PUBLIC_TRADE", producer_release_commit=RELEASE,
+    )
+
+    with _db() as writer, _db() as reader:
+        for symbol in symbols:
+            writer.execute(
+                """INSERT INTO identity.instruments
+                   (instrument_id,venue_id,product_category,external_symbol)
+                   VALUES (%s,'venue-bybit','LINEAR',%s)
+                   ON CONFLICT (instrument_id) DO NOTHING""",
+                (bybit_instrument_id("linear", symbol), symbol),
+            )
+        writer.execute("SET ROLE cripta")
+        reader.execute("SET ROLE cripta")
+        source._session_start(writer, session)
+        source._persist_frame(writer, session=session, frame_number=1, facts=(evidence,))
+        initial_rows = aggregate.ready_seconds(before=at + timedelta(seconds=1))
+        assert persist_compact_source_seconds(
+            writer, rows=initial_rows, producer_release_commit=RELEASE,
+        ) == 2
+        aggregate.mark_committed(initial_rows)
+        observed_at = datetime.now(UTC)
+        assert not pipe.take_losses()
+        errors: list[BaseException] = []
+        finished = threading.Event()
+
+        def lose() -> None:
+            try:
+                pipe.put_nowait(("LINEAR", session, {"topic": topic, "type": "delta"},
+                                  loss_at + timedelta(milliseconds=1)))
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        def count_publications() -> int:
+            row = reader.execute(
+                "SELECT count(*) FROM analytics.market_publications WHERE source_session_id=%s",
+                (session,),
+            ).fetchone()
+            assert row is not None
+            return int(row[0])
+
+        class AtInsert:
+            autocommit = writer.autocommit
+
+            @property
+            def info(self):
+                return writer.info
+
+            def transaction(self):
+                return writer.transaction()
+
+            def execute(self, query, args=()):
+                cursor = writer.execute(query, args)
+                if "INSERT INTO analytics.market_publications" in query:
+                    worker = threading.Thread(target=lose, daemon=True)
+                    worker.start()
+                    assert finished.wait(5)
+                    worker.join(5)
+                    assert not errors
+                    # The real INSERT is present only in the uncommitted tx.
+                    assert count_publications() == 0
+                return cursor
+
+        args = dict(
+            source_session_id=session, producer_release_commit=RELEASE,
+            symbols=symbols, timeframes=("5",), public_requirements=needs,
+            observed_at=observed_at, publication_commit_guard=pipe.publication_commit_guard,
+        )
+        with pytest.raises(_ScopedPublicationRetry, match="LOSS_RACE"):
+            publish_market_source_second(AtInsert(), **args)
+        assert count_publications() == 0
+        assert writer.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+        loss = pipe.take_losses()[("LINEAR", topic)]
+        pid = publish_market_source_second(
+            writer, scoped_invalidated_after={(apt, dataset): loss.at}, **args,
+        )
+        assert pid is not None and count_publications() == 1
+        row = reader.execute(
+            """SELECT native_watermarks,compact_second_refs,compact_field_coverage
+               FROM analytics.market_publications WHERE publication_id=%s""",
+            (pid,),
+        ).fetchone()
+        assert row is not None
+        native, refs, quality = row
+        assert native["APTUSDT"]["exec_id"] == evidence.exec_id
+        assert native["APTUSDT"]["exchange_sequence"] == 42
+        assert dataset not in refs[apt]
+        assert quality[apt][dataset]["status"] == "MISSING_OR_STALE"
+        assert refs[apt]["TICKER" if dataset == "ORDERBOOK_50" else "ORDERBOOK_50"]
+        assert refs[ltc]["TICKER"]
+        assert reader.execute(
+            "SELECT count(*) FROM analytics.native_public_trade_source_events "
+            "WHERE source_session_id=%s",
+            (session,),
+        ).fetchone() == (1,)
+        assert reader.execute(
+            "SELECT count(*) FROM analytics.public_market_source_seconds "
+            "WHERE source_session_id=%s",
+            (session,),
+        ).fetchone() == (2,)
+
+        # Keep the loss fence permanently for this epoch. Recovery is from a
+        # real decoded post-loss observation, never from removing the cutoff.
+        recovery_at = loss.at.replace(microsecond=0) + timedelta(seconds=1)
+        recovery_stamp = int(recovery_at.timestamp() * 1000)
+        aggregate.invalidate_scoped_pending(apt, dataset=dataset, fields=loss.ticker_fields)
+        if dataset == "ORDERBOOK_50":
+            aggregate.invalidate_book(apt)
+            message = {
+                "topic": topic, "type": "snapshot", "ts": recovery_stamp,
+                "data": {"s": "APTUSDT", "u": 2, "seq": 2,
+                         "b": [["98", "3"]], "a": [["102", "4"]]},
+            }
+        else:
+            aggregate.invalidate_ticker_fields(apt, loss.ticker_fields)
+            message = {
+                "topic": topic, "type": "snapshot", "ts": recovery_stamp,
+                "data": {"symbol": "APTUSDT", "lastPrice": "100", "bid1Price": "98",
+                         "ask1Price": "102", "markPrice": "100"},
+            }
+        recovered_frame = ("LINEAR", session, message, recovery_at)
+        pipe.put_nowait(recovered_frame)
+        assert pipe.get_nowait() is recovered_frame
+        assert not pipe.take_losses()
+        for fact in decode_bybit_public_frame(
+            message, product="LINEAR", allowed_symbols=frozenset(symbols),
+            received_at=recovery_at,
+        ):
+            aggregate.accept(fact, received_at=recovery_at)
+        recovery_boundary = recovery_at + timedelta(seconds=1)
+        rows = aggregate.ready_seconds(before=recovery_boundary)
+        assert persist_compact_source_seconds(
+            writer, rows=rows, producer_release_commit=RELEASE,
+        ) == 1
+        aggregate.mark_committed(rows)
+        args["observed_at"] = recovery_boundary
+        recovered = publish_market_source_second(
+            writer, scoped_invalidated_after={(apt, dataset): loss.at}, **args,
+        )
+        assert recovered is not None and count_publications() == 2
+        row = reader.execute(
+            """SELECT native_watermarks,compact_second_refs,compact_field_coverage
+               FROM analytics.market_publications WHERE publication_id=%s""",
+            (recovered,),
+        ).fetchone()
+        assert row is not None
+        native, refs, quality = row
+        assert native["APTUSDT"]["exec_id"] == evidence.exec_id
+        assert refs[apt][dataset]["observed_second"] == recovery_at.isoformat()
+        assert quality[apt][dataset]["status"] == "OBSERVED"
+        if dataset == "TICKER":
+            assert quality[apt][dataset]["fields"] == dict.fromkeys(
+                ("lastPrice", "bid1Price", "ask1Price", "markPrice"), "FRESH",
+            )
+        assert not pipe.take_losses()

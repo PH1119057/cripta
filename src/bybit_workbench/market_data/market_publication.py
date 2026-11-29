@@ -9,6 +9,8 @@ separate transaction makes a read-model publication visible.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -49,6 +51,13 @@ def publish_market_source_second(
     public_requirements: tuple[RequiredPublicFeed, ...] = (),
     original_optional_transport_epochs: dict[str, str] | None = None,
     observed_at: datetime | None = None,
+    scoped_invalidated_after: dict[tuple[str, str], datetime] | None = None,
+    publication_commit_guard: Callable[
+        [dict[str, dict[str, dict[str, object]]]], AbstractContextManager[None]
+    ] | None = None,
+    publication_committed: Callable[
+        [int, datetime, dict[str, dict[str, dict[str, object]]]], None
+    ] | None = None,
 ) -> int | None:
     """Publish at most ONE frozen snapshot per UTC second and source epoch.
 
@@ -76,8 +85,21 @@ def publish_market_source_second(
     if any(x not in {"1", "5", "15", "60"} for x in timeframes):
         raise MarketPublicationUnavailable("MARKET_PUBLICATION_INTERVALS_INVALID")
 
+    if publication_committed is not None and publication_commit_guard is None:
+        raise MarketPublicationUnavailable("MARKET_PUBLICATION_COMMIT_GUARD_REQUIRED")
+    if publication_commit_guard is not None:
+        from psycopg.pq import TransactionStatus  # type: ignore[import-not-found]
+
+        # A savepoint release is not a durable COMMIT. Never release the
+        # loss gate before the actual outer transaction commits.
+        if (connection.autocommit is not True
+                or connection.info.transaction_status != TransactionStatus.IDLE):
+            raise MarketPublicationUnavailable("MARKET_PUBLICATION_OUTER_COMMIT_UNVERIFIED")
+
     second = now.replace(microsecond=0)
-    with connection.transaction():
+    # Enter the stack before the DB context so its guard exits only AFTER
+    # the actual transaction COMMIT/rollback. No lock covers SQL reads/INSERT.
+    with ExitStack() as commit_guard, connection.transaction():
         source = connection.execute(
             """SELECT state,market_source_id,producer_release_commit
                FROM analytics.native_public_trade_source_sessions
@@ -170,6 +192,8 @@ def publish_market_source_second(
                     "PUBLIC_TRADE", "TICKER", "ORDERBOOK_50", "LIQUIDATION",
                 )
             ),
+            **({"scoped_invalidated_after": scoped_invalidated_after}
+               if scoped_invalidated_after else {}),
         )
         rest_refs, rest_coverage = collect_public_rest_references(
             connection, source_session_id=source_session_id,
@@ -259,4 +283,12 @@ def publish_market_source_second(
                     Jsonb(closed_instrument_refs), Jsonb(closed_instrument_coverage),
                 ),
             ).fetchone()
-    return int(row[0]) if row is not None else None
+        if publication_commit_guard is not None:
+            commit_guard.enter_context(publication_commit_guard(compact_refs))
+    if row is None:
+        # ON CONFLICT is not evidence of a newly committed post-loss row.
+        return None
+    publication_id = int(row[0])
+    if publication_committed is not None:
+        publication_committed(publication_id, second, compact_refs)
+    return publication_id
