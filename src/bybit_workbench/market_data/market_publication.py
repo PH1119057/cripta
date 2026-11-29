@@ -83,7 +83,7 @@ def publish_market_source_second(
         raise MarketPublicationUnavailable("MARKET_PUBLICATION_INTERVALS_INVALID")
 
     if publication_commit_guard is not None:
-        from psycopg.pq import TransactionStatus
+        from psycopg.pq import TransactionStatus  # type: ignore[import-not-found]
 
         # A savepoint release is not a durable COMMIT. Never release the
         # loss gate before the actual outer transaction commits.
