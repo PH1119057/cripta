@@ -237,10 +237,11 @@ def test_pg16_scoped_loss_after_insert_rolls_back_before_reader_can_see_it(
         reader.execute("SET ROLE cripta")
         source._session_start(writer, session)
         source._persist_frame(writer, session=session, frame_number=1, facts=(evidence,))
+        initial_rows = aggregate.ready_seconds(before=at + timedelta(seconds=1))
         assert persist_compact_source_seconds(
-            writer, rows=aggregate.ready_seconds(before=at + timedelta(seconds=1)),
-            producer_release_commit=RELEASE,
+            writer, rows=initial_rows, producer_release_commit=RELEASE,
         ) == 2
+        aggregate.mark_committed(initial_rows)
         observed_at = datetime.now(UTC)
         assert not pipe.take_losses()
         errors: list[BaseException] = []
@@ -313,10 +314,67 @@ def test_pg16_scoped_loss_after_insert_rolls_back_before_reader_can_see_it(
         assert refs[apt]["TICKER" if dataset == "ORDERBOOK_50" else "ORDERBOOK_50"]
         assert refs[ltc]["TICKER"]
         assert reader.execute(
-            "SELECT count(*) FROM analytics.native_public_trade_source_events WHERE source_session_id=%s",
+            "SELECT count(*) FROM analytics.native_public_trade_source_events "
+            "WHERE source_session_id=%s",
             (session,),
         ).fetchone() == (1,)
         assert reader.execute(
-            "SELECT count(*) FROM analytics.public_market_source_seconds WHERE source_session_id=%s",
+            "SELECT count(*) FROM analytics.public_market_source_seconds "
+            "WHERE source_session_id=%s",
             (session,),
         ).fetchone() == (2,)
+
+        # Keep the loss fence permanently for this epoch. Recovery is from a
+        # real decoded post-loss observation, never from removing the cutoff.
+        recovery_at = loss.at.replace(microsecond=0) + timedelta(seconds=1)
+        recovery_stamp = int(recovery_at.timestamp() * 1000)
+        aggregate.invalidate_scoped_pending(apt, dataset=dataset, fields=loss.ticker_fields)
+        if dataset == "ORDERBOOK_50":
+            aggregate.invalidate_book(apt)
+            message = {
+                "topic": topic, "type": "snapshot", "ts": recovery_stamp,
+                "data": {"s": "APTUSDT", "u": 2, "seq": 2,
+                         "b": [["98", "3"]], "a": [["102", "4"]]},
+            }
+        else:
+            aggregate.invalidate_ticker_fields(apt, loss.ticker_fields)
+            message = {
+                "topic": topic, "type": "snapshot", "ts": recovery_stamp,
+                "data": {"symbol": "APTUSDT", "lastPrice": "100", "bid1Price": "98",
+                         "ask1Price": "102", "markPrice": "100"},
+            }
+        recovered_frame = ("LINEAR", session, message, recovery_at)
+        pipe.put_nowait(recovered_frame)
+        assert pipe.get_nowait() is recovered_frame
+        assert not pipe.take_losses()
+        for fact in decode_bybit_public_frame(
+            message, product="LINEAR", allowed_symbols=frozenset(symbols),
+            received_at=recovery_at,
+        ):
+            aggregate.accept(fact, received_at=recovery_at)
+        recovery_boundary = recovery_at + timedelta(seconds=1)
+        rows = aggregate.ready_seconds(before=recovery_boundary)
+        assert persist_compact_source_seconds(
+            writer, rows=rows, producer_release_commit=RELEASE,
+        ) == 1
+        aggregate.mark_committed(rows)
+        args["observed_at"] = recovery_boundary
+        recovered = publish_market_source_second(
+            writer, scoped_invalidated_after={(apt, dataset): loss.at}, **args,
+        )
+        assert recovered is not None and count_publications() == 2
+        row = reader.execute(
+            """SELECT native_watermarks,compact_second_refs,compact_field_coverage
+               FROM analytics.market_publications WHERE publication_id=%s""",
+            (recovered,),
+        ).fetchone()
+        assert row is not None
+        native, refs, quality = row
+        assert native["APTUSDT"]["exec_id"] == evidence.exec_id
+        assert refs[apt][dataset]["observed_second"] == recovery_at.isoformat()
+        assert quality[apt][dataset]["status"] == "OBSERVED"
+        if dataset == "TICKER":
+            assert quality[apt][dataset]["fields"] == dict.fromkeys(
+                ("lastPrice", "bid1Price", "ask1Price", "markPrice"), "FRESH",
+            )
+        assert not pipe.take_losses()

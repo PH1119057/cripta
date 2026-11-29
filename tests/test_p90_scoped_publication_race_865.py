@@ -126,7 +126,7 @@ class PublicationRaceTests(unittest.TestCase):
                 pipe = source._ScopedStatePipe(frozenset({key}), 1)
                 pipe.put_nowait(frame(key, 1, kind="snapshot"))
                 assert not pipe.take_losses()
-                db = DB(on_insert=lambda: overflow_on_thread(pipe, key))
+                db = DB(on_insert=lambda pipe=pipe, key=key: overflow_on_thread(pipe, key))
                 with self.assertRaises(source._ScopedPublicationRetry):
                     publish(db, publication_commit_guard=pipe.publication_commit_guard)
                 assert not db.committed and db.rollbacks == 1
