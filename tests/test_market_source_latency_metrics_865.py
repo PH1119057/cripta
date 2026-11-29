@@ -12,7 +12,6 @@ from bybit_workbench.market_data.public_source_event_codec import (
     decode_bybit_public_frame,
 )
 from bybit_workbench.market_data.public_source_second_store import PublicSecondAccumulator
-
 from operations.monitoring.market_source_latency_metrics import (
     Histogram,
     MeasuredQueue,
