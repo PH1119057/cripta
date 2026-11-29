@@ -68,7 +68,11 @@ def test_spot_linear_same_symbol_references_distinct_canonical_rows() -> None:
     assert refs[spot]["5"]["instrument_id"] != refs[linear]["5"]["instrument_id"]
     assert quality[linear]["5"]["history_required_bars"] == 300
     assert quality[spot]["5"]["history_window"] == "NOT_VERIFIED"
-    assert "instrument_id,timeframe" in db.sql
+    assert "CROSS JOIN LATERAL" in db.sql
+    assert "instrument_id=i.instrument_id" in db.sql
+    assert "timeframe=f.timeframe AND closed_at<=%s" in db.sql
+    assert "ORDER BY closed_at DESC LIMIT 1" in db.sql
+    assert "DISTINCT ON" not in db.sql
     assert "external_symbol=ANY" not in db.sql
 
 

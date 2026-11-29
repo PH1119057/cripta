@@ -119,6 +119,58 @@ def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
             historical = b"observed_at=current_second,"
             assert data.count(fixed) == 1 and historical not in data
             data = data.replace(fixed, historical, 1)
+        elif relative == "src/bybit_workbench/market_data/market_publication.py":
+            # v2 artifact retains the reviewed historical publisher. The
+            # exact successor blob is pinned by the recovery controller.
+            # Reverse only its reviewed bounded-lookup delta, then verify
+            # the unchanged historical seal (never accept a moving hash).
+            new_import = (
+                b"from bybit_workbench.market_identity import (\n    BYBIT_PUBL"
+                b"IC_MARKET_SOURCE_ID,\n    BYBIT_VENUE_ID,\n)"
+            )
+            old_import = (
+                b"from bybit_workbench.market_identity import BYBIT_PUBLIC_MAR"
+                b"KET_SOURCE_ID"
+            )
+            new_query = (
+                b"        # The exact registry keys match the canonical candle"
+                b" FK. Seek one\n        # latest row per key instead of scanni"
+                b"ng the entire candle history\n        # before DISTINCT ON. A"
+                b" full scan can exceed the scoped loss receipt\n        # dead"
+                b"line (#865); the existing PK supports the bounded lookup.\n  "
+                b"      candles = connection.execute(\n            \"\"\"SELECT c."
+                b"external_symbol,c.timeframe,c.closed_at\n                 FRO"
+                b"M identity.instruments i\n                 CROSS JOIN unnest("
+                b"%s::text[]) AS f(timeframe)\n                 CROSS JOIN LATE"
+                b"RAL (\n                     SELECT instrument_id,external_sym"
+                b"bol,timeframe,closed_at\n                       FROM analytic"
+                b"s.closed_candles_effective\n                      WHERE marke"
+                b"t_source_id=%s AND instrument_id=i.instrument_id\n           "
+                b"             AND timeframe=f.timeframe AND closed_at<=%s\n   "
+                b"                   ORDER BY closed_at DESC LIMIT 1\n         "
+                b"        ) c\n                WHERE i.venue_id=%s AND i.produc"
+                b"t_category='LINEAR'\n                  AND i.external_symbol="
+                b"ANY(%s)\n                ORDER BY c.instrument_id,c.timeframe"
+                b",c.closed_at DESC\"\"\",\n            (\n                list(tim"
+                b"eframes), BYBIT_PUBLIC_MARKET_SOURCE_ID,\n                sec"
+                b"ond, BYBIT_VENUE_ID, list(symbols),\n            ),\n        )"
+                b".fetchall()\n"
+            )
+            old_query = (
+                b"        candles = connection.execute(\n            \"\"\"SELECT "
+                b"DISTINCT ON (instrument_id,timeframe)\n                      "
+                b"external_symbol,timeframe,closed_at\n               FROM anal"
+                b"ytics.closed_candles_effective\n               WHERE market_s"
+                b"ource_id=%s\n                 AND product_category='LINEAR'\n "
+                b"                AND external_symbol=ANY(%s)\n                "
+                b" AND timeframe=ANY(%s)\n                 AND closed_at<=%s\n  "
+                b"             ORDER BY instrument_id,timeframe,closed_at DESC"
+                b"\"\"\",\n            (\n                BYBIT_PUBLIC_MARKET_SOURC"
+                b"E_ID, list(symbols),\n                list(timeframes), secon"
+                b"d,\n            ),\n        ).fetchall()\n"
+            )
+            assert data.count(new_import) == 1 and data.count(new_query) == 1
+            data = data.replace(new_import, old_import, 1).replace(new_query, old_query, 1)
         assert hashlib.sha256(data).hexdigest() == new_sha
     assert hashlib.sha256((ROOT / source._DEPENDENCY_LOCK).read_bytes()).hexdigest() == (
         source._DEPENDENCY_SHA
