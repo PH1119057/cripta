@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -97,6 +98,13 @@ class SourceLatencyMetrics:
     def _key(self, product: str, topic: str) -> str:
         return product + ":" + topic if (product, topic) in self._known else "OTHER"
 
+    def _topic_stats(self, key: str) -> TopicStats:
+        stat = self._topics.get(key)
+        if stat is None:
+            stat = TopicStats()
+            self._topics[key] = stat
+        return stat
+
     def remember_early(self, item: dict[str, object], stamp: Stamp) -> None:
         with self._lock:
             if len(self._early) < _MAX_EARLY:
@@ -114,7 +122,7 @@ class SourceLatencyMetrics:
         data = item.get("data")
         native = topic.startswith("publicTrade.") and isinstance(data, list)
         with self._lock:
-            stat = self._topics.setdefault(self._key(product, topic), TopicStats())
+            stat = self._topic_stats(self._key(product, topic))
             stat.received += 1
             if native and isinstance(data, list):
                 stat.trades += len(data)
@@ -132,7 +140,7 @@ class SourceLatencyMetrics:
     def enqueued(self, name: str, key: str, stamp: Stamp | None,
                  now_ns: int, depth: int) -> None:
         with self._lock:
-            stat = self._topics.setdefault(key, TopicStats())
+            stat = self._topic_stats(key)
             stat.enqueued += 1
             if stamp is not None:
                 stat.decode_enqueue.add(now_ns - stamp[1])
@@ -142,7 +150,7 @@ class SourceLatencyMetrics:
     def dequeued(self, name: str, key: str, stamp: Stamp | None,
                  enqueued_ns: int, now_ns: int, depth: int) -> None:
         with self._lock:
-            stat = self._topics.setdefault(key, TopicStats())
+            stat = self._topic_stats(key)
             stat.dequeued += 1
             stat.queue_wait.add(now_ns - enqueued_ns)
             if stamp is not None:
@@ -152,7 +160,7 @@ class SourceLatencyMetrics:
 
     def enqueue_failed(self, key: str) -> None:
         with self._lock:
-            self._topics.setdefault(key, TopicStats()).enqueue_failed += 1
+            self._topic_stats(key).enqueue_failed += 1
 
     def timed(self, stage: str, call: Callable[_P, _R],
               *args: _P.args, **kwargs: _P.kwargs) -> _R:
@@ -167,7 +175,10 @@ class SourceLatencyMetrics:
         finally:
             elapsed = time.monotonic_ns() - start
             with self._lock:
-                stat = self._stages.setdefault(stage, StageStats())
+                stat = self._stages.get(stage)
+                if stat is None:
+                    stat = StageStats()
+                    self._stages[stage] = stat
                 stat.duration.add(elapsed)
                 if ok:
                     stat.success += 1
@@ -225,7 +236,7 @@ class MeasuredQueue(queue.Queue[Frame]):
         self._name = name
         self._metrics = metrics
         self._pending: dict[int, Stamp | None] = {}
-        self._queued: dict[int, tuple[Stamp | None, int]] = {}
+        self._queued: deque[tuple[Stamp | None, int]] = deque()
 
     def prepare(self, frame: Frame, stamp: Stamp | None) -> None:
         with self.mutex:
@@ -244,14 +255,14 @@ class MeasuredQueue(queue.Queue[Frame]):
         super()._put(item)
         now = time.monotonic_ns()
         stamp = self._pending.pop(id(item), None)
-        self._queued[id(item)] = (stamp, now)
+        self._queued.append((stamp, now))
         self._metrics.enqueued(self._name, self._frame_key(item), stamp, now,
                                self._qsize())
 
     def _get(self) -> Frame:
         item = super()._get()
         now = time.monotonic_ns()
-        stamp, enqueued_ns = self._queued.pop(id(item))
+        stamp, enqueued_ns = self._queued.popleft()
         self._metrics.dequeued(self._name, self._frame_key(item), stamp,
                                enqueued_ns, now, self._qsize())
         return item
