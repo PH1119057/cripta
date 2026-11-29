@@ -788,4 +788,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The union adapter imports the canonical module. Run the owner loop
+    # in that same module so the typed reconnect exception and stop state
+    # are not split between __main__ and operations.monitoring.
+    from operations.monitoring.native_public_trade_source import main as canonical_main
+
+    raise SystemExit(canonical_main())

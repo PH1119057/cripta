@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -287,6 +290,34 @@ def test_publisher_stores_only_watermarks_one_immutable_version() -> None:
     assert coverage["APTUSDT"]["native"] == "MISSING_IN_SOURCE_EPOCH"
     assert coverage["LTCUSDT"]["closed"]["1"] == "MISSING"
     assert any("ON CONFLICT" in sql for sql in db.sql)
+    closed_sql = next(q for q in db.sql if "FROM analytics.closed_candles_effective" in q)
+    assert "CROSS JOIN LATERAL" in closed_sql
+    assert "instrument_id=i.instrument_id" in closed_sql
+    assert "timeframe=f.timeframe AND closed_at<=%s" in closed_sql
+    assert "ORDER BY closed_at DESC LIMIT 1" in closed_sql
+    assert "DISTINCT ON" not in closed_sql
+
+
+def test_script_entrypoint_uses_canonical_reconnect_exception() -> None:
+    # Execute the real script entrypoint, not only its imported functions.
+    # An invalid release is rejected before any DB/socket connection.
+    root = Path(__file__).resolve().parents[1]
+    code = (
+        "import runpy; "
+        "from operations.monitoring import native_public_trade_source as n; "
+        "try_code = "
+        "\"try:\\n runpy.run_path('operations/monitoring/native_public_trade_source.py', "
+        "run_name='__main__')\\nexcept n.NativeSourceInputUnverified as exc:"
+        "\\n assert str(exc) == 'NATIVE_SOURCE_RELEASE_INVALID'\\nelse:"
+        "\\n raise AssertionError('invalid release accepted')\"; "
+        "exec(try_code)"
+    )
+    env = dict(os.environ, CRIPTA_RELEASE_COMMIT="invalid-for-offline-test")
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", code], cwd=root, env=env,
+        timeout=10, capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("future", [False, True])

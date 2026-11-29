@@ -204,6 +204,105 @@ def test_pg16_same_second_native_cursor_and_true_future_guard(
         assert publish_market_source_second(conn, observed_at=observed_at, **args) is None
 
 
+def test_pg16_bounded_latest_candle_lookup_preserves_physical_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compare both real publication queries to the old complete-history oracle."""
+    monkeypatch.setattr(source, "RELEASE", RELEASE)
+    session = uuid4().hex
+    boundary = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+    symbols = ("APTUSDT", "LTCUSDT")
+    timeframes = ("5", "15")
+    instruments = tuple(
+        (product, symbol, bybit_instrument_id(product.lower(), symbol))
+        for product, symbol in (("LINEAR", "APTUSDT"), ("LINEAR", "LTCUSDT"),
+                                ("SPOT", "LTCUSDT"))
+    )
+    needs = tuple(
+        RequiredPublicFeed(
+            "POSITION", BYBIT_PUBLIC_MARKET_SOURCE_ID, inst, product, symbol,
+            "CLOSED_KLINE", 3600, timeframe=tf, lookback_bars=30,
+        )
+        for product, symbol, inst in instruments for tf in timeframes
+    )
+    with _db() as conn:
+        assert conn.info.server_version // 10000 == 16
+        for product, symbol, inst in instruments:
+            conn.execute(
+                """INSERT INTO identity.instruments
+                   (instrument_id,venue_id,product_category,external_symbol)
+                   VALUES (%s,'venue-bybit',%s,%s)
+                   ON CONFLICT (instrument_id) DO NOTHING""",
+                (inst, product, symbol),
+            )
+            for tf in timeframes:
+                # Older, exact-boundary and future-relative-to-boundary rows.
+                for offset in (-2, -1, 0, 1):
+                    closed = boundary + timedelta(minutes=int(tf) * offset)
+                    conn.execute(
+                        """INSERT INTO analytics.closed_candles
+                           (market_source_id,venue_id,instrument_id,external_symbol,
+                            product_category,timeframe,opened_at,closed_at,
+                            open,high,low,close,volume,source_transport,
+                            producer_release_commit,observed_at)
+                           VALUES (%s,'venue-bybit',%s,%s,%s,%s,%s,%s,
+                                   100,101,99,100,1,'BYBIT_WS_KLINE',%s,%s)
+                           ON CONFLICT DO NOTHING""",
+                        (BYBIT_PUBLIC_MARKET_SOURCE_ID, inst, symbol, product,
+                         tf, closed-timedelta(minutes=int(tf)), closed,
+                         RELEASE, closed+timedelta(seconds=1)),
+                    )
+        conn.execute("SET ROLE cripta")
+        source._session_start(conn, session)
+        expected_linear = conn.execute(
+            """SELECT DISTINCT ON (instrument_id,timeframe)
+                      external_symbol,timeframe,closed_at
+                 FROM analytics.closed_candles_effective
+                WHERE market_source_id=%s AND product_category='LINEAR'
+                  AND external_symbol=ANY(%s) AND timeframe=ANY(%s)
+                  AND closed_at<=%s
+                ORDER BY instrument_id,timeframe,closed_at DESC""",
+            (BYBIT_PUBLIC_MARKET_SOURCE_ID, list(symbols), list(timeframes), boundary),
+        ).fetchall()
+        expected_all = conn.execute(
+            """SELECT DISTINCT ON (instrument_id,timeframe)
+                      instrument_id,product_category,external_symbol,timeframe,closed_at
+                 FROM analytics.closed_candles_effective
+                WHERE market_source_id=%s AND instrument_id=ANY(%s)
+                  AND timeframe=ANY(%s) AND closed_at<=%s
+                ORDER BY instrument_id,timeframe,closed_at DESC""",
+            (BYBIT_PUBLIC_MARKET_SOURCE_ID, [x[2] for x in instruments],
+             list(timeframes), boundary),
+        ).fetchall()
+        pid = publish_market_source_second(
+            conn, source_session_id=session, producer_release_commit=RELEASE,
+            symbols=symbols, timeframes=timeframes, public_requirements=needs,
+            observed_at=boundary,
+        )
+        row = conn.execute(
+            """SELECT closed_candle_watermarks,closed_instrument_refs,
+                      closed_instrument_coverage
+                 FROM analytics.market_publications WHERE publication_id=%s""",
+            (pid,),
+        ).fetchone()
+        assert row is not None
+        linear, refs, quality = row
+        assert len(expected_linear) == 4 and len(expected_all) == 6
+        assert {(sym, tf, stamp) for sym, frames in linear.items()
+                for tf, stamp in frames.items()} == {
+                    (sym, tf, close.isoformat()) for sym, tf, close in expected_linear
+                }
+        assert {(inst, r["product_category"], r["external_symbol"], tf, r["closed_at"])
+                for inst, frames in refs.items() for tf, r in frames.items()} == {
+                    (inst, product, sym, tf, close.isoformat())
+                    for inst, product, sym, tf, close in expected_all
+                }
+        assert all(r["closed_at"] == boundary.isoformat()
+                   for frames in refs.values() for r in frames.values())
+        assert all(q["history_window"] == "NOT_VERIFIED"
+                   for frames in quality.values() for q in frames.values())
+
+
 def test_publication_schema_allows_read_and_insert_but_not_market_deletion() -> None:
     with _db() as conn:
         assert conn.execute(

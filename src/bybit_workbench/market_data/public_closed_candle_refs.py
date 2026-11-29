@@ -66,16 +66,24 @@ def collect_instrument_closed_candle_references(
         raise ClosedCandleReferenceUnverified("CLOSED_REFERENCE_SCOPE_TOO_LARGE")
     insts = sorted({x[0] for x in grouped})
     frames = sorted({x[1] for x in grouped}, key=int)
+    # Same physical key set and cutoff as the original DISTINCT ON, but
+    # stop at the first confirmed row for each indexed instrument/interval.
     rows = connection.execute(
-        """SELECT DISTINCT ON (instrument_id,timeframe)
-                  instrument_id,product_category,external_symbol,
-                  timeframe,closed_at
-             FROM analytics.closed_candles_effective
-            WHERE market_source_id=%s AND instrument_id=ANY(%s)
-              AND timeframe=ANY(%s) AND closed_at<=%s
-            ORDER BY instrument_id,timeframe,closed_at DESC""",
+        """SELECT c.instrument_id,c.product_category,c.external_symbol,
+                  c.timeframe,c.closed_at
+             FROM unnest(%s::text[]) AS i(instrument_id)
+             CROSS JOIN unnest(%s::text[]) AS f(timeframe)
+             CROSS JOIN LATERAL (
+                 SELECT instrument_id,product_category,external_symbol,
+                        timeframe,closed_at
+                   FROM analytics.closed_candles_effective
+                  WHERE market_source_id=%s AND instrument_id=i.instrument_id
+                    AND timeframe=f.timeframe AND closed_at<=%s
+                  ORDER BY closed_at DESC LIMIT 1
+             ) c
+            ORDER BY c.instrument_id,c.timeframe,c.closed_at DESC""",
         (
-            BYBIT_PUBLIC_MARKET_SOURCE_ID, insts, frames, as_of_second,
+            insts, frames, BYBIT_PUBLIC_MARKET_SOURCE_ID, as_of_second,
         ),
     ).fetchall()
     by_key = {(str(r[0]), str(r[3])): r for r in rows}

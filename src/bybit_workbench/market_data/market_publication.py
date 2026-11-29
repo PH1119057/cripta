@@ -32,7 +32,10 @@ from bybit_workbench.market_data.r11_original_publication_refs import (
 from bybit_workbench.market_data.source_required_feed_manifest import (
     RequiredPublicFeed,
 )
-from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
+from bybit_workbench.market_identity import (
+    BYBIT_PUBLIC_MARKET_SOURCE_ID,
+    BYBIT_VENUE_ID,
+)
 
 _RELEASE = re.compile(r"^[a-f0-9]{40}$")
 _SESSION = re.compile(r"^[a-f0-9]{32}$")
@@ -142,19 +145,27 @@ def publish_market_source_second(
                 "accepted_at": accepted_at.isoformat(),
             }
 
+        # The exact registry keys match the canonical candle FK. Seek one
+        # latest row per key instead of scanning the entire candle history
+        # before DISTINCT ON. A full scan can exceed the scoped loss receipt
+        # deadline (#865); the existing PK supports the bounded lookup.
         candles = connection.execute(
-            """SELECT DISTINCT ON (instrument_id,timeframe)
-                      external_symbol,timeframe,closed_at
-               FROM analytics.closed_candles_effective
-               WHERE market_source_id=%s
-                 AND product_category='LINEAR'
-                 AND external_symbol=ANY(%s)
-                 AND timeframe=ANY(%s)
-                 AND closed_at<=%s
-               ORDER BY instrument_id,timeframe,closed_at DESC""",
+            """SELECT c.external_symbol,c.timeframe,c.closed_at
+                 FROM identity.instruments i
+                 CROSS JOIN unnest(%s::text[]) AS f(timeframe)
+                 CROSS JOIN LATERAL (
+                     SELECT instrument_id,external_symbol,timeframe,closed_at
+                       FROM analytics.closed_candles_effective
+                      WHERE market_source_id=%s AND instrument_id=i.instrument_id
+                        AND timeframe=f.timeframe AND closed_at<=%s
+                      ORDER BY closed_at DESC LIMIT 1
+                 ) c
+                WHERE i.venue_id=%s AND i.product_category='LINEAR'
+                  AND i.external_symbol=ANY(%s)
+                ORDER BY c.instrument_id,c.timeframe,c.closed_at DESC""",
             (
-                BYBIT_PUBLIC_MARKET_SOURCE_ID, list(symbols),
-                list(timeframes), second,
+                list(timeframes), BYBIT_PUBLIC_MARKET_SOURCE_ID,
+                second, BYBIT_VENUE_ID, list(symbols),
             ),
         ).fetchall()
         candle_refs: dict[str, dict[str, str]] = {}
