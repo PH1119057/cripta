@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 sys.dont_write_bytecode = True
-PAYLOAD = "abbf33cdc39f59f1ee9513b17feadd0530723907"
+PAYLOAD = "9cf5c9728bc88ef321dbc5d5e9e334c19f6c9bd2"
 PREVIOUS = "ff9b48f9d81b321fa231bffde3dcb25982105024"
 PREVIOUS_MANIFEST_SHA = "20516bf3f4fd0be2d3ac4bce87d428f4720508c0dbae12b78e37c79135f75ff9"
 PREVIOUS_LAST_PUBLICATION = 930482
@@ -479,7 +479,7 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         causal_state_sha256,bridged_at
         FROM strategy_entry.p90_r06_checkpoint_release_bridges
         WHERE source_session_id=%s AND consumer_release_commit=%s ORDER BY strategy_id""",
-        ("61ec467bc258440a85b7e71ade05155f","abbf33cdc39f59f1ee9513b17feadd0530723907")).fetchall()
+        ("61ec467bc258440a85b7e71ade05155f","9cf5c9728bc88ef321dbc5d5e9e334c19f6c9bd2")).fetchall()
     scopes={"p90l90_legacy_main_ltc_inj":("LTCUSDT","INJUSDT"),
             "p90l90_legacy_sub_dot_arb_apt":("DOTUSDT","ARBUSDT","APTUSDT")}
     boundaries={"5":[],"15":[]}
@@ -519,7 +519,7 @@ from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
 )
 owner=Path("/srv/cripta/components/entry_observer")
 old="ff9b48f9d81b321fa231bffde3dcb25982105024"
-new="abbf33cdc39f59f1ee9513b17feadd0530723907"
+new="9cf5c9728bc88ef321dbc5d5e9e334c19f6c9bd2"
 targets=((old,owner/"registration"/old),(new,owner/"releases"/new))
 with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
         options="-c statement_timeout=20000 -c lock_timeout=3000") as c:
@@ -715,6 +715,8 @@ def _closed_ref_events(log: str) -> dict[str,Any]:
         if "R06_CLOSED_REF_EVENT " not in line:
             continue
         e=json.loads(line.split("R06_CLOSED_REF_EVENT ",1)[1])
+        if e.get("event") not in ("WAIT_STARTED","WAIT_RECOVERED"):
+            _deny("CLOSED_REF_TERMINAL_EVENT")
         identity=e["first_publication_id"]
         if e.get("source_session_id")!=SOURCE_SESSION:
             _deny("CLOSED_REF_EVENT_EPOCH_DRIFT")

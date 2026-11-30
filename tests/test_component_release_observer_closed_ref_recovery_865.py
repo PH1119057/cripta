@@ -1,0 +1,276 @@
+"""Observer closed-ref recovery rail: exact scope, lineage, rollback and gate tests."""
+from __future__ import annotations
+
+import copy
+import importlib
+import json
+import subprocess
+import sys
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+if sys.platform != "linux":
+    pytest.skip("Linux systemd component", allow_module_level=True)
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "operations/infrastructure"))
+old_controller = importlib.import_module("component_release_observer_865")
+controller = importlib.import_module("component_release_observer_closed_ref_recovery_865")
+
+
+def old_unit() -> bytes:
+    return old_controller.build_unit(
+        (ROOT / "operations/systemd/cripta-universal-entry-observer.service").read_bytes(),
+    )
+
+
+def test_exact_unit_replaces_only_previous_immutable_root() -> None:
+    old = old_unit()
+    assert controller._hash(old) == controller.OLD_UNIT_SHA
+    new = controller.build_unit(old)
+    assert new == old.replace(controller.PREVIOUS.encode(), controller.PAYLOAD.encode())
+    assert b"runtime/current" not in new
+    assert b"EnvironmentFile=" not in new
+    assert b"RestartPreventExitStatus=42" in new
+    assert b"NoNewPrivileges=true" in new
+    with pytest.raises(RuntimeError, match="UNIT_TEMPLATE_DRIFT"):
+        controller.build_unit(old + b"\n")
+    with pytest.raises(RuntimeError, match="UNIT_TEMPLATE_DRIFT"):
+        controller.build_unit(old, root=Path("/tmp/untrusted"))
+
+
+def previous_db() -> dict:
+    return {
+        "rows": [[name, controller.SOURCE_SESSION, controller.PRODUCER,
+                  controller.PREVIOUS, 908633, controller.PREVIOUS_LAST_PUBLICATION,
+                  "2026-11-30T10:45:00+00:00", "2026-11-30T16:50:16+00:00",
+                  33, 1, "exec-old", "a" * 64]
+                 for name in sorted(controller._STRATEGIES)],
+        "counts": {"strategy_entry.execution_requests": 199, "runtime.trade_commands": 2890},
+        "observer_locks": 0, "pending_commands": 0, "bridges": [],
+        "boundaries": {"5": "2026-11-30T16:45:00+00:00",
+                       "15": "2026-11-30T16:45:00+00:00"},
+    }
+
+
+def adopted(initial: dict, cutover: datetime, offset: int) -> dict:
+    db = copy.deepcopy(initial)
+    db["observer_locks"] = 1
+    for row in db["rows"]:
+        row[3] = controller.PAYLOAD
+        row[5] += offset
+        row[7] = (cutover + timedelta(seconds=1)).isoformat()
+        row[8] += offset
+    db["bridges"] = [
+        [old[0], controller.PREVIOUS, controller.PAYLOAD,
+         *old[8:11], old[4], old[5], old[11], cutover.isoformat()]
+        for old in initial["rows"]
+    ]
+    return db
+
+
+def test_dual_bridge_preserves_bootstrap_and_exact_old_causal_state() -> None:
+    initial = previous_db()
+    controller._baseline(initial)
+    cutover = datetime.now(UTC)
+    active = copy.deepcopy(initial)
+    active["observer_locks"] = 1
+    assert not controller._checked_rows(active, initial, cutover)
+    ready = adopted(initial, cutover, 1)
+    assert controller._checked_rows(ready, initial, cutover)
+    for changed in ("bootstrap", "bridge", "financial", "epoch"):
+        broken = copy.deepcopy(ready)
+        if changed == "bootstrap":
+            broken["rows"][0][4] += 1
+        elif changed == "bridge":
+            broken["bridges"][0][8] = "tampered"
+        elif changed == "financial":
+            broken["counts"]["runtime.trade_commands"] += 1
+        else:
+            broken["rows"][0][1] = "bad"
+        with pytest.raises(RuntimeError, match="DRIFT"):
+            controller._checked_rows(broken, initial, cutover)
+
+
+def status(ready: bool = True) -> dict:
+    return {
+        "source_commit": controller.PAYLOAD, "observer_epoch_id": controller.SOURCE_SESSION,
+        "updated_at": datetime.now(UTC).isoformat(), "active_strategies": 2,
+        "symbols": sorted(controller._SYMBOLS), "trading_effect": "NONE",
+        "state": "R06_PG_NO_ORDER_SOURCE_ONLY" if ready else "DEGRADED_WAITING_CLOSED_REF",
+        "observer_ready": ready,
+        "sensor_status": {"financial_ready": False, "closed_ref_wait": {
+            "source_session_id": controller.SOURCE_SESSION, "coverage_status": "STALE",
+            "predicate": "confirmed_closed_ref_stale", "wait_elapsed_seconds": 14,
+            "first_publication_id": 20, "publication_id": 21,
+        }},
+    }
+
+
+def test_only_typed_degraded_state_allowed_during_stability() -> None:
+    assert controller._ready_status(status())
+    assert not controller._ready_status(status(False))
+    bad = status(False)
+    bad["sensor_status"]["closed_ref_wait"]["wait_elapsed_seconds"] = 30
+    with pytest.raises(RuntimeError, match="DEGRADED_EVIDENCE_INVALID"):
+        controller._ready_status(bad)
+    bad = status(False)
+    bad["observer_ready"] = True
+    with pytest.raises(RuntimeError, match="TERMINAL_OR_UNKNOWN"):
+        controller._ready_status(bad)
+
+
+def test_actual_recovery_journal_requires_matched_epoch_and_deadline() -> None:
+    common = {"source_session_id": controller.SOURCE_SESSION,
+              "first_publication_id": 20, "publication_id": 21}
+    start = "R06_CLOSED_REF_EVENT " + json.dumps({**common, "event": "WAIT_STARTED"})
+    recovery = "R06_CLOSED_REF_EVENT " + json.dumps({
+        **common, "event": "WAIT_RECOVERED", "wait_elapsed_seconds": 14,
+        "recovery_publication_id": 22,
+    })
+    result = controller._closed_ref_events(start + "\n" + recovery)
+    assert result["natural_recovery_path"] == "PASS"
+    assert len(result["natural_recoveries"]) == 1
+    assert controller._closed_ref_events("")["natural_recovery_path"] == "NOT_EXERCISED"
+    with pytest.raises(RuntimeError, match="STILL_PENDING"):
+        controller._closed_ref_events(start)
+    with pytest.raises(RuntimeError, match="RECOVERY_EVENT_INVALID"):
+        controller._closed_ref_events(recovery)
+
+
+def mock_run(monkeypatch, tmp_path):
+    unit = tmp_path / "observer.service"
+    old = old_unit()
+    new = controller.build_unit(old)
+    unit.write_bytes(old)
+    root = tmp_path / "candidate"
+    root.mkdir()
+    (root / "pinned_observer.service").write_bytes(new)
+    state_file = tmp_path / "status.json"
+    for name, value in (("_UNIT_PATH", unit), ("_ROOT", root), ("_STATUS", state_file),
+                        ("_ROLLBACK", tmp_path / "rollback"),
+                        ("_JOURNAL", tmp_path / "journal"), ("_LOADED", tmp_path / "loaded")):
+        monkeypatch.setattr(controller, name, value)
+    state = {"active": "failed", "sub": "failed", "pid": 0, "restarts": 0}
+    calls = []
+    initial = previous_db()
+    tick = 0.0
+    cutover = datetime.now(UTC)
+    n = 0
+    signed = {"account_position_counts": {"MAIN": 0, "SUB": 0},
+              "account_position_identity_and_protection_sha256": {
+                  "MAIN": "a" * 64, "SUB": "b" * 64,
+              }}
+
+    def command(*args, timeout=30):
+        nonlocal cutover
+        if args[0] == "/usr/bin/journalctl":
+            return ""
+        assert args[0] == "/usr/bin/systemctl"
+        calls.append("systemctl:" + args[1])
+        if args[1] in ("start", "stop"):
+            assert args[2] == controller._UNIT
+        if args[1] == "start":
+            state.update(active="active", sub="running", pid=100)
+            cutover = datetime.now(UTC)
+        elif args[1] == "stop":
+            state.update(active="inactive", sub="dead", pid=0)
+        return ""
+
+    def probe(_rail, program, **_kw):
+        nonlocal n
+        assert program == controller._DB_PROBE
+        if state["pid"] == 0:
+            return copy.deepcopy(initial)
+        n += 1
+        d = adopted(initial, cutover, n)
+        base = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
+        d["boundaries"] = {
+            "5": (base + timedelta(minutes=5 * int(tick // 300))).isoformat(),
+            "15": (base + timedelta(minutes=15 * int(tick // 900))).isoformat(),
+        }
+        state_file.write_text(json.dumps(status()), encoding="utf-8")
+        return d
+
+    def sleep(seconds):
+        nonlocal tick
+        # Six actual boundary changes, not just elapsed clock time.
+        tick += max(300, seconds)
+
+    def write(path, raw, _mode):
+        assert not path.exists()
+        path.write_bytes(raw)
+
+    rail = SimpleNamespace(_exclusive_root_lock=nullcontext,
+                           _systemd_state=lambda _u: dict(state),
+                           _command=command, _write_file_exact=write,
+                           _verify_fresh_backup=lambda: calls.append("backup"))
+    monkeypatch.setattr(controller, "_context", lambda: (None, rail, None, {}))
+    monkeypatch.setattr(controller, "_stage", lambda *_a: {})
+    monkeypatch.setattr(controller, "_previous", lambda *_a: {})
+    monkeypatch.setattr(controller, "_candidate_ready", lambda *_a: {
+        "source_commit": controller.PAYLOAD, "producer": controller.PRODUCER,
+        "session": controller.SOURCE_SESSION, "bundles": 2,
+        "symbols": sorted(controller._SYMBOLS),
+    })
+    monkeypatch.setattr(controller, "_source", lambda *_a: {})
+    monkeypatch.setattr(controller, "_probe", probe)
+    monkeypatch.setattr(controller, "_regular", lambda p, *_a: p.read_bytes())
+    monkeypatch.setattr(controller, "_global", lambda: {"legacy": "unchanged"})
+    monkeypatch.setattr(controller, "_neighbors", lambda *_a: {"Exit": 774})
+    monkeypatch.setattr(controller, "_signed", lambda *_a: signed)
+    monkeypatch.setattr(controller, "_event", lambda phase, **_kw: calls.append("journal:" + phase))
+    monkeypatch.setattr(controller, "_register", lambda: {"state": "verified"})
+    monkeypatch.setattr(controller, "_replace_unit", lambda raw: unit.write_bytes(raw))
+    monkeypatch.setattr(controller, "_loaded", lambda *_a: state["pid"])
+    monkeypatch.setattr(controller.time, "monotonic", lambda: tick)
+    monkeypatch.setattr(controller.time, "sleep", sleep)
+    return rail, unit, old, calls
+
+
+def test_cutover_accepts_only_exact_observer_with_six_and_two_boundaries(monkeypatch, tmp_path):
+    _, unit, old, calls = mock_run(monkeypatch, tmp_path)
+    result = controller.run_once()
+    assert result["state"] == "OBSERVER_CLOSED_REF_RECOVERY_PASS"
+    assert result["stability_seconds"] >= 1800
+    assert len(result["boundaries"]["5"]) >= 7
+    assert len(result["boundaries"]["15"]) >= 3
+    assert result["financial_mutation"] is False
+    assert unit.read_bytes() != old
+    assert calls.index("backup") < calls.index("journal:REGISTRATION_REQUESTED")
+    assert [x for x in calls if x.startswith("systemctl:")] == [
+        "systemctl:daemon-reload", "systemctl:start",
+    ]
+
+
+def test_known_failure_restores_exact_previous_failed_unit_inactive(monkeypatch, tmp_path):
+    rail, unit, old, calls = mock_run(monkeypatch, tmp_path)
+
+    def fail(_rail):
+        raise RuntimeError("ENTRY_OBSERVER_865_TEST_PROCESS_FAULT")
+
+    monkeypatch.setattr(controller, "_loaded", fail)
+    with pytest.raises(RuntimeError, match="FAILED_ROLLED_BACK_INACTIVE"):
+        controller.run_once()
+    assert rail._systemd_state(controller._UNIT)["pid"] == 0
+    assert unit.read_bytes() == old
+    assert [x for x in calls if x.startswith("systemctl:")] == [
+        "systemctl:daemon-reload", "systemctl:start", "systemctl:stop", "systemctl:daemon-reload",
+    ]
+
+
+def test_registration_timeout_blocks_any_unit_mutation(monkeypatch, tmp_path):
+    _, unit, old, calls = mock_run(monkeypatch, tmp_path)
+
+    def unknown():
+        raise subprocess.TimeoutExpired("register", 120)
+
+    monkeypatch.setattr(controller, "_register", unknown)
+    with pytest.raises(RuntimeError, match="REGISTRATION_OUTCOME_UNKNOWN"):
+        controller.run_once()
+    assert unit.read_bytes() == old
+    assert not [x for x in calls if x.startswith("systemctl:")]
