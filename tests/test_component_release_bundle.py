@@ -258,3 +258,72 @@ def test_no_install_authorization_even_for_matching_exact_delta(
     assert manifest["install_authorized"] is False
     assert "LOADED_COMMIT" not in manifest
     assert "component_manifest.json" in zipfile.ZipFile(output).namelist()
+
+@pytest.fixture
+def observer_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    from component_release_bundle import _OBSERVER_REQUIRED
+
+    repo = tmp_path / "observer-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Observer Bundle Test")
+    for rel in (*_OBSERVER_REQUIRED, "src/bybit_workbench/shared.py"):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "observer baseline")
+    base = _git(repo, "rev-parse", "HEAD")
+    entry = repo / "operations/monitoring/universal_entry_shadow.py"
+    entry.write_text("observer change\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "observer only")
+    return repo, base, _git(repo, "rev-parse", "HEAD")
+
+
+def test_observer_bundle_has_exact_dynamic_closure(
+    observer_repo: tuple[Path, str, str], tmp_path: Path,
+) -> None:
+    from component_release_bundle import _OBSERVER_REQUIRED
+
+    repo, base, target = observer_repo
+    output = tmp_path / "observer.zip"
+    result = stage_component_bundle(
+        repo=repo, baseline=base, target=target, component="ENTRY_OBSERVER", output=output,
+    )
+    assert result["candidate_units"] == ["cripta-universal-entry-observer.service"]
+    assert result["install_authorized"] is False
+    with zipfile.ZipFile(output) as archive:
+        assert set(_OBSERVER_REQUIRED) <= set(archive.namelist())
+        assert "operations/monitoring/native_public_trade_source.py" not in archive.namelist()
+        assert "operations/connectivity/universal_entry_consumer.py" not in archive.namelist()
+        for path in _OBSERVER_REQUIRED:
+            assert hashlib.sha256(archive.read(path)).hexdigest() == result["blob_sha256"][path]
+
+
+@pytest.mark.parametrize("missing", [
+    "operations/monitoring/r06_pg_only_entry.py",
+    "operations/monitoring/r06_entry_resume.py",
+    "operations/monitoring/required_public_feeds.json",
+    "operations/connectivity/p90l90_real_command_epoch_proof.py",
+    "operations/infrastructure/observer_component_requirements.lock",
+])
+def test_observer_missing_closure_fails_before_zip(
+    observer_repo: tuple[Path, str, str], tmp_path: Path, missing: str,
+) -> None:
+    repo, _base, _target = observer_repo
+    (repo / missing).unlink()
+    _git(repo, "add", "-u")
+    _git(repo, "commit", "-m", "missing closure")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "operations/monitoring/universal_entry_shadow.py").write_text("changed again\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "observer only")
+    output = tmp_path / "broken.zip"
+    with pytest.raises(ValueError, match="BUNDLE_OBSERVER_CLOSURE_MISSING"):
+        stage_component_bundle(
+            repo=repo, baseline=base, target=_git(repo, "rev-parse", "HEAD"),
+            component="ENTRY_OBSERVER", output=output,
+        )
+    assert not output.exists()
