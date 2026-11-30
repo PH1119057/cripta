@@ -1,0 +1,313 @@
+"""#865: reproduce the actual 16:50 closed-reference transition and ownership."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from bybit_workbench.market_data import entry_publication_reader as reader
+from bybit_workbench.market_identity import (
+    BYBIT_PUBLIC_MARKET_SOURCE_ID,
+    bybit_instrument_id,
+)
+from operations.monitoring import r06_entry_resume, r06_pg_only_entry as worker
+
+SYMS = tuple(sorted(reader.ENTRY_SYMBOLS))
+COMMIT = "a" * 40
+EPOCH = "b" * 32
+OTHER = "c" * 32
+BASE = datetime(2026, 11, 30, 16, 50, tzinfo=UTC)
+OLD = BASE - timedelta(minutes=5)
+ARRIVALS = dict(zip(SYMS, (29.673950, 27.927772, 28.948782, 28.677184, 29.160156)))
+
+
+class Row:
+    def __init__(self, value: Any):
+        self.value = value
+
+    def fetchone(self) -> Any:
+        return self.value
+
+    def fetchall(self) -> Any:
+        return self.value
+
+
+class PublicationDB:
+    """Immutable publication projection from five independently arriving rows."""
+
+    def __init__(self, second: int, *, epoch: str = EPOCH,
+                 missing: bool = False, never: bool = False) -> None:
+        self.at = BASE + timedelta(seconds=second)
+        self.epoch = epoch
+        self.pid = 930482 + second - 15
+        self.physical: dict[tuple[str, str], list[tuple[datetime, datetime]]] = {}
+        self.native: dict[str, dict[str, object]] = {}
+        self.times: dict[str, dict[str, str]] = {}
+        self.refs: dict[str, dict[str, dict[str, object]]] = {}
+        self.quality: dict[str, dict[str, dict[str, object]]] = {}
+        for symbol in SYMS:
+            inst = bybit_instrument_id("linear", symbol)
+            self.native[symbol] = {
+                "instrument_id": inst, "frame_number": 123 + second,
+                "frame_index": 0, "exchange_sequence": 123 + second,
+                "exec_id": "provider-" + symbol, "accepted_at": self.at.isoformat(),
+            }
+            self.times[symbol] = {}
+            self.refs[inst] = {}
+            self.quality[inst] = {}
+            for tf, ttl, n in (("5", 315, 2600), ("15", 915, 999)):
+                rows = [] if missing and tf == "5" else [
+                    (OLD, OLD + timedelta(seconds=1)),
+                ]
+                if tf == "5" and not never and not missing:
+                    new_created = BASE + timedelta(seconds=ARRIVALS[symbol] + 0.01)
+                    if self.at >= new_created:
+                        rows.append((BASE, new_created))
+                self.physical[symbol, tf] = rows
+                scope = {"required": True, "history_window": "NOT_VERIFIED",
+                         "freshness_seconds": ttl, "history_required_bars": n}
+                if not rows:
+                    self.quality[inst][tf] = {**scope, "status": "MISSING_OR_STALE"}
+                    continue
+                close = rows[-1][0]
+                age = (self.at - close).total_seconds()
+                status = "STALE" if age > ttl else "LAST_CLOSED_OBSERVED_WINDOW_UNVERIFIED"
+                self.quality[inst][tf] = {**scope, "status": status, "age_seconds": age}
+                self.times[symbol][tf] = close.isoformat()
+                if status != "STALE":
+                    self.refs[inst][tf] = {
+                        "closed_at": close.isoformat(), "timeframe": tf,
+                        "market_source_id": BYBIT_PUBLIC_MARKET_SOURCE_ID,
+                        "instrument_id": inst, "external_symbol": symbol,
+                        "product_category": "LINEAR",
+                    }
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> Row:
+        assert sql.lstrip().startswith(("SHOW", "SELECT"))
+        if sql == "SHOW transaction_isolation":
+            return Row(("repeatable read",))
+        if sql == "SHOW transaction_read_only":
+            return Row(("on",))
+        if "FROM analytics.native_public_trade_source_sessions" in sql:
+            return Row([(self.epoch, COMMIT)])
+        if "FROM analytics.market_publications" in sql:
+            return Row((self.pid, self.epoch, COMMIT, self.at, "WATERMARKS_ONLY",
+                        self.native, self.times, self.refs, self.quality))
+        if "FROM analytics.native_public_trade_source_events" in sql:
+            return Row((1,))
+        if "FROM analytics.closed_candles_effective" in sql:
+            rows = self.physical[params[2], params[3]]
+            if "SELECT EXISTS" in sql:
+                if "closed_at>%s" in sql:
+                    return Row((any(params[4] < close <= params[5] and created <= params[6]
+                                    for close, created in rows),))
+                return Row((any(close <= params[4] and created <= params[5]
+                                for close, created in rows),))
+            return Row((sum(close == params[4] for close, _ in rows),))
+        raise AssertionError(sql)
+
+    def pin(self) -> reader.EntryPublicationPin:
+        return reader.read_entry_publication_pin(
+            self, observed_at=self.at, accepted_producer_commits=frozenset({COMMIT}),
+            max_publication_age=timedelta(seconds=5), symbols=SYMS,
+            intervals=("5", "15"), observer_closed_ref_wait=True,
+        )
+
+
+def test_exact_boundary_and_partial_five_physical_arrivals() -> None:
+    p = PublicationDB(15).pin()
+    assert p.publication_id == 930482
+    assert all(p.closed_refs[s]["5"] == OLD.isoformat() for s in SYMS)
+    for second in range(16, 30):
+        with pytest.raises(reader.ClosedRefTemporarilyUnavailable) as caught:
+            PublicationDB(second).pin()
+        assert all(x.timeframe == "5" and x.coverage_status == "STALE"
+                   and x.predicate == "confirmed_closed_ref_stale"
+                   for x in caught.value.diagnostics)
+        assert {x.symbol for x in caught.value.diagnostics} == {
+            s for s in SYMS if ARRIVALS[s] + 0.01 > second
+        }
+    assert all(PublicationDB(30).pin().closed_refs[s]["5"] == BASE.isoformat()
+               for s in SYMS)
+
+
+def test_missing_scope_proof_never_yields_a_pin() -> None:
+    with pytest.raises(reader.ClosedRefTemporarilyUnavailable) as caught:
+        PublicationDB(16, missing=True).pin()
+    assert len(caught.value.diagnostics) == 5
+    assert all(x.coverage_status == "MISSING_OR_STALE" for x in caught.value.diagnostics)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("instrument_id", "forged"), ("external_symbol", "BTCUSDT"),
+    ("product_category", "SPOT"), ("timeframe", "1"),
+    ("closed_at", "2026-11-30T16:00:00+00:00"),
+    ("market_source_id", "other"),
+])
+def test_bad_ref_is_terminal_even_with_other_stale_scopes(field: str, value: str) -> None:
+    db = PublicationDB(16)
+    inst = bybit_instrument_id("linear", SYMS[-1])
+    db.refs[inst]["15"][field] = value
+    with pytest.raises(reader.ClosedRefStructuralError) as caught:
+        db.pin()
+    assert caught.value.diagnostic.predicate == "ref_" + field
+    assert caught.value.diagnostic.symbol == SYMS[-1]
+    assert worker._worker_exit_status(caught.value) == 42
+    assert not worker._bootstrap_transient_retryable(
+        caught.value, detached_at=BASE, observed_at=BASE + timedelta(seconds=16),
+    )
+
+
+@pytest.mark.parametrize("field,value", [
+    ("required", False), ("history_window", "UNKNOWN"),
+    ("history_required_bars", 1), ("freshness_seconds", 9000),
+    ("age_seconds", 315), ("status", "UNKNOWN"),
+])
+def test_bad_scope_is_never_reclassified_as_wait(field: str, value: object) -> None:
+    db = PublicationDB(16)
+    inst = bybit_instrument_id("linear", SYMS[-1])
+    db.quality[inst]["5"][field] = value
+    with pytest.raises(reader.ClosedRefStructuralError):
+        db.pin()
+
+
+def test_fake_missing_or_stale_claim_with_physical_newer_ref_is_terminal() -> None:
+    db = PublicationDB(16, never=True)
+    db.physical[SYMS[-1], "5"].append((BASE, BASE + timedelta(seconds=10)))
+    with pytest.raises(reader.ClosedRefStructuralError) as caught:
+        db.pin()
+    assert caught.value.diagnostic.predicate == "newer_physical_ref_already_recorded"
+    db = PublicationDB(16, missing=True)
+    db.physical[SYMS[-1], "5"].append((OLD, OLD + timedelta(seconds=1)))
+    with pytest.raises(reader.ClosedRefStructuralError) as caught:
+        db.pin()
+    assert caught.value.diagnostic.predicate == "missing_physical_ref_already_recorded"
+
+
+@pytest.mark.parametrize("mode", ["recover", "timeout", "forged", "new_epoch"])
+def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest.MonkeyPatch,
+                                                           mode: str) -> None:
+    class Finished(BaseException):
+        pass
+
+    second = 15
+    statuses: list[dict[str, Any]] = []
+    evaluations: list[tuple[str, int, int]] = []
+    commits: list[tuple[int, tuple[int, int]]] = []
+    checkpoints = {name: 930481 for name in worker._STRATEGIES}
+    owner_acquisitions = 0
+    owner_released = False
+    bundle_rows = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=name))
+                        for name in worker._STRATEGIES)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = UTC) -> datetime:
+            return BASE + timedelta(seconds=second)
+
+    class Connection:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_args: Any) -> bool:
+            nonlocal owner_released
+            if self is writer:
+                owner_released = True
+            return False
+
+        def execute(self, sql: str, _params: Any = ()) -> Row:
+            nonlocal owner_acquisitions
+            assert self is writer and "pg_try_advisory_lock" in sql
+            owner_acquisitions += 1
+            return Row((True,))
+
+        @contextmanager
+        def transaction(self):
+            assert self is writer
+            old = dict(checkpoints)
+            try:
+                yield self
+            except BaseException:
+                checkpoints.update(old)
+                raise
+            else:
+                commits.append((second, tuple(checkpoints[n] for n in worker._STRATEGIES)))
+
+    writer, readonly = Connection(), Connection()
+    conns = iter((writer, readonly))
+
+    def sleep(_seconds: float) -> None:
+        nonlocal second
+        assert not owner_released and owner_acquisitions == 1
+        if 16 <= second < 30:
+            assert set(checkpoints.values()) == {930482}
+            assert all(t == 15 for _, _, t in evaluations)
+        if second == 30 and mode == "recover":
+            raise Finished()
+        second += 1
+
+    def one_pin(_db: Any, **_kw: Any):
+        epoch = OTHER if mode == "new_epoch" and second >= 20 else EPOCH
+        db = PublicationDB(second, epoch=epoch, never=mode == "timeout")
+        if mode == "forged" and second == 20:
+            db.refs[bybit_instrument_id("linear", SYMS[-1])]["15"]["external_symbol"] = "BAD"
+        return db.pin(), {}, frozenset({COMMIT})
+
+    def observe(_writer: Any, **kw: Any) -> int:
+        name = kw["bundle"].card.strategy_id
+        p = kw["pin"]
+        assert second == 15 or second >= 30
+        evaluations.append((name, p.publication_id, second))
+        checkpoints[name] = p.publication_id
+        return 0
+
+    monkeypatch.setenv("CRIPTA_R06_PG_ONLY", "ENABLED")
+    monkeypatch.setattr(worker, "_require_exclusive_systemd_owner", lambda: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: float(second))
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setattr(worker.psycopg, "connect", lambda *_a, **_kw: next(conns))
+    monkeypatch.setattr(worker, "_bundles", lambda *_a: bundle_rows)
+    monkeypatch.setattr(worker, "_engines", lambda *_a: {n: object() for n in worker._STRATEGIES})
+    monkeypatch.setattr(worker, "_exact_scope_identity", lambda b: (b.card.strategy_id,))
+    monkeypatch.setattr(worker, "entry_native_ttls", lambda *_a: {s: timedelta(seconds=60) for s in SYMS})
+    monkeypatch.setattr(worker, "_has_durable_decision_checkpoint", lambda *_a: True)
+    monkeypatch.setattr(worker, "_one_pin", one_pin)
+    monkeypatch.setattr(worker, "_checkpoints", lambda *_a, **_kw: [
+        (n, worker.VERSION, EPOCH, COMMIT) for n in worker._STRATEGIES
+    ])
+    monkeypatch.setattr(worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(ready=True))
+    monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
+    monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
+    monkeypatch.setattr(worker, "_observe_one", observe)
+    expected = Finished if mode == "recover" else SystemExit
+    with pytest.raises(expected) as caught:
+        worker.run_pg_only(loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s))
+    assert owner_acquisitions == 1
+    degraded = [s for s in statuses if s["state"] == "DEGRADED_WAITING_CLOSED_REF"]
+    assert degraded
+    assert degraded[0]["sensor_status"]["closed_ref_wait"]["first_publication_id"] == 930483
+    assert all(s["sensor_status"]["financial_ready"] is False for s in degraded)
+    assert all(s["sensor_status"]["closed_ref_wait"]["wait_started_at"] ==
+               (BASE + timedelta(seconds=16)).isoformat() for s in degraded)
+    assert all(s["sensor_status"]["last_accepted_publication_id"] == 930482 for s in degraded)
+    if mode == "recover":
+        assert commits == [(15, (930482, 930482)), (30, (930497, 930497))]
+        assert len(evaluations) == 4
+        assert statuses[-1]["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"
+        assert statuses[-1]["sensor_status"]["last_closed_ref_recovery"]["wait_elapsed_seconds"] == 14
+    else:
+        assert commits == [(15, (930482, 930482))]
+        assert len(evaluations) == 2
+        assert caught.value.code == (42 if mode == "forged" else 43)
+        assert statuses[-1]["state"] == "BLOCKED"
+        if mode == "timeout":
+            assert second == 46
+            assert statuses[-1]["sensor_status"]["closed_ref_diagnostic"]["wait_elapsed_seconds"] == 30
+        if mode == "forged":
+            assert second == 20
+            assert statuses[-1]["sensor_status"]["closed_ref_diagnostic"]["predicate"] == "ref_external_symbol"
