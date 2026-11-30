@@ -592,6 +592,31 @@ def _has_durable_decision_checkpoint(writer: Any) -> bool:
     return row[0] > 0
 
 
+def _existing_closed_ref_wait_checkpoint(writer: Any, epoch: str) -> int | None:
+    """Recognize two existing durable cursors, without adopting or moving them.
+
+    A process restart must not turn a post-checkpoint closed-ref outage into
+    the ten-minute NEW-epoch bootstrap wait. No old epoch can satisfy this
+    same-session read.
+    """
+    rows = writer.execute(
+        "SELECT strategy_id,strategy_version,source_session_id,"
+        "bootstrap_publication_id,last_publication_id,causal_state "
+        "FROM strategy_entry.p90_scoped_native_consumer_checkpoints "
+        "WHERE source_session_id=%s ORDER BY strategy_id", (epoch,),
+    ).fetchall()
+    if not rows:
+        return None
+    if (len(rows) != 2 or {r[0] for r in rows} != set(_STRATEGIES)
+            or any(r[1] != VERSION or r[2] != epoch
+                   or type(r[3]) is not int or type(r[4]) is not int
+                   or not 0 < r[3] <= r[4]
+                   or not isinstance(r[5], dict) or r[5].get("version") != 1
+                   for r in rows)):
+        raise R06PublishedEntryBlocked("R06_EXISTING_DECISION_EPOCH_MISMATCH")
+    return max(r[4] for r in rows)
+
+
 def _runtime_actor_verified() -> bool:
     """Verify the pinned component actor, or the unchanged legacy owner."""
     component_root = os.environ.get("CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT")
@@ -699,6 +724,15 @@ def run_pg_only(
                 try:
                     pin, history, commits = _one_pin(reader,at=at,loaded=loaded_commit)
                 except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending) as exc:
+                    if (not first_cursor_accepted
+                            and not bootstrap_requires_safety
+                            and isinstance(exc, ClosedRefTemporarilyUnavailable)):
+                        epoch = exc.diagnostics[0].source_session_id
+                        saved_pub = _existing_closed_ref_wait_checkpoint(writer, epoch)
+                        if saved_pub is not None:
+                            first_cursor_accepted = True
+                            accepted_epoch = epoch
+                            prior_pub = saved_pub
                     if not first_cursor_accepted or accepted_epoch is None:
                         if not _bootstrap_transient_retryable(
                             exc, detached_at=detached_at, observed_at=datetime.now(UTC),

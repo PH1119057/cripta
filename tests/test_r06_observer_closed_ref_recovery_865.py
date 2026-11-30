@@ -198,17 +198,20 @@ def test_later_physical_rows_do_not_retroactively_validate_a_publication() -> No
     assert caught.value.diagnostic.predicate == "missing_ref_and_watermark"
 
 
-@pytest.mark.parametrize("mode", ["recover", "timeout", "forged", "new_epoch", "same_pin"])
+@pytest.mark.parametrize("mode", [
+    "recover", "timeout", "forged", "new_epoch", "same_pin", "existing_cursor",
+])
 def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest.MonkeyPatch,
                                                            mode: str) -> None:
     class Finished(BaseException):
         pass
 
-    second = 15
+    second = 16 if mode == "existing_cursor" else 15
     statuses: list[dict[str, Any]] = []
     evaluations: list[tuple[str, int, int]] = []
     commits: list[tuple[int, tuple[int, int]]] = []
-    checkpoints = {name: 930481 for name in worker._STRATEGIES}
+    checkpoints = {name: 930482 if mode == "existing_cursor" else 930481
+                   for name in worker._STRATEGIES}
     owner_acquisitions = 0
     owner_released = False
     bundle_rows = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=name))
@@ -231,9 +234,14 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
 
         def execute(self, sql: str, _params: Any = ()) -> Row:
             nonlocal owner_acquisitions
-            assert self is writer and "pg_try_advisory_lock" in sql
-            owner_acquisitions += 1
-            return Row((True,))
+            assert self is writer
+            if "pg_try_advisory_lock" in sql:
+                owner_acquisitions += 1
+                return Row((True,))
+            assert mode == "existing_cursor" and _params == (EPOCH,)
+            assert "FROM strategy_entry.p90_scoped_native_consumer_checkpoints" in sql
+            return Row([(name, worker.VERSION, EPOCH, 930000, 930482, {"version": 1})
+                        for name in worker._STRATEGIES])
 
         @contextmanager
         def transaction(self):
@@ -256,7 +264,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         if 16 <= second < 30:
             assert set(checkpoints.values()) == {930482}
             assert all(t == 15 for _, _, t in evaluations)
-        if second == 30 and mode == "recover":
+        if second == 30 and mode in ("recover", "existing_cursor"):
             raise Finished()
         second += 1
 
@@ -306,7 +314,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
     monkeypatch.setattr(worker, "_observe_one", observe)
-    expected = Finished if mode == "recover" else SystemExit
+    expected = Finished if mode in ("recover", "existing_cursor") else SystemExit
     with pytest.raises(expected) as caught:
         worker.run_pg_only(
             loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s),
@@ -320,9 +328,12 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     assert all(s["sensor_status"]["closed_ref_wait"]["wait_started_at"] ==
                (BASE + timedelta(seconds=16)).isoformat() for s in degraded)
     assert all(s["sensor_status"]["last_accepted_publication_id"] == 930482 for s in degraded)
-    if mode == "recover":
-        assert commits == [(15, (930482, 930482)), (30, (930497, 930497))]
-        assert len(evaluations) == 4
+    if mode in ("recover", "existing_cursor"):
+        expected_commits = [(30, (930497, 930497))]
+        if mode == "recover":
+            expected_commits.insert(0, (15, (930482, 930482)))
+        assert commits == expected_commits
+        assert len(evaluations) == (4 if mode == "recover" else 2)
         assert statuses[-1]["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"
         recovery = statuses[-1]["sensor_status"]["last_closed_ref_recovery"]
         assert recovery["wait_elapsed_seconds"] == 14
