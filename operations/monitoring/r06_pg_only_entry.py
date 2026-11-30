@@ -93,6 +93,8 @@ class ClosedRefWait:
         self.started_at: datetime | None = None
         self.first_publication_id: int | None = None
         self.last: ClosedRefDiagnostic | None = None
+        self.first_scopes: tuple[ClosedRefDiagnostic, ...] = ()
+        self.last_scopes: tuple[ClosedRefDiagnostic, ...] = ()
 
     def evidence(self, now: float) -> dict[str, object]:
         assert self.started is not None and self.started_at is not None
@@ -102,6 +104,8 @@ class ClosedRefWait:
             "first_publication_id": self.first_publication_id,
             "wait_started_at": self.started_at.isoformat(),
             "wait_elapsed_seconds": round(max(0.0, now-self.started), 3),
+            "first_missing_scopes": [asdict(d) for d in self.first_scopes],
+            "last_missing_scopes": [asdict(d) for d in self.last_scopes],
         }
 
     def record(self, exc: ClosedRefTemporarilyUnavailable, *,
@@ -120,9 +124,11 @@ class ClosedRefWait:
             self.started = now-age
             self.started_at = publication_at
             self.first_publication_id = first.publication_id
+            self.first_scopes = exc.diagnostics
         elif self.last is not None and first.publication_id < self.last.publication_id:
             raise R06PublishedEntryBlocked("R06_CLOSED_REF_PUBLICATION_REGRESSION")
         self.last = first
+        self.last_scopes = exc.diagnostics
         evidence = self.evidence(now)
         if now-self.started >= _CLOSED_REF_WAIT_SECONDS:
             raise ClosedRefWaitExpired(evidence)
@@ -143,7 +149,17 @@ class ClosedRefWait:
         self.started_at = None
         self.first_publication_id = None
         self.last = None
+        self.first_scopes = ()
+        self.last_scopes = ()
         return evidence
+
+
+def _log_closed_ref(event: str, evidence: dict[str, object]) -> None:
+    # All fields originate from validated identifiers, fixed predicates
+    # and timestamps. No DB/provider payload or credentials.
+    print("R06_CLOSED_REF_EVENT " + json.dumps(
+        {"event": event, **evidence}, sort_keys=True,
+    ), flush=True)
 
 
 def _worker_block_code(exc: BaseException) -> str:
@@ -689,9 +705,12 @@ def run_pg_only(
                             raise
                         time.sleep(1.0)
                         continue
+                    new_wait = closed_wait.started is None
                     evidence = closed_wait.record(
                         exc, epoch=accepted_epoch, now=time.monotonic(), at=datetime.now(UTC),
                     )
+                    if new_wait:
+                        _log_closed_ref("WAIT_STARTED", evidence)
                     write_status(
                         state="DEGRADED_WAITING_CLOSED_REF", epoch_id=accepted_epoch,
                         active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
@@ -724,7 +743,10 @@ def run_pg_only(
                     raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
                 recovered = closed_wait.recovered(pin, now=time.monotonic())
                 if recovered is not None:
-                    last_closed_recovery = recovered
+                    last_closed_recovery = {
+                        **recovered, "recovery_publication_id": pin.publication_id,
+                    }
+                    _log_closed_ref("WAIT_RECOVERED", last_closed_recovery)
                 checkpoints = _checkpoints(
                     writer,pin=pin,allow_new_epoch=not first_cursor_accepted,
                 )
@@ -818,7 +840,7 @@ def run_pg_only(
                 )
                 prior_pub = pin.publication_id
                 first_cursor_accepted = True
-                if time.monotonic()-last_status > 2.0:
+                if recovered is not None or time.monotonic()-last_status > 2.0:
                     write_status(
                         state=_published_r06_observer_state(
                             blocked, tuple(b.card.strategy_id for b in bundles),
@@ -855,6 +877,9 @@ def run_pg_only(
                 diagnostic["wait_elapsed_seconds"] = timing["wait_elapsed_seconds"]
         elif isinstance(exc, ClosedRefWaitExpired):
             diagnostic = exc.diagnostics
+        if diagnostic is not None:
+            _log_closed_ref("WAIT_EXPIRED" if isinstance(exc, ClosedRefWaitExpired)
+                            else "STRUCTURAL_FAULT", diagnostic)
         write_status(
             state="BLOCKED",epoch_id=None,active_bundles=(),symbols=FIVE,
             fact_source_id=_SOURCE,
