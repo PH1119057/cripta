@@ -36,6 +36,47 @@ class EntryPublicationUnavailable(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class ClosedRefDiagnostic:
+    """Sanitized immutable evidence coordinates, never market payload."""
+
+    publication_id: int
+    source_session_id: str
+    symbol: str
+    timeframe: str
+    coverage_status: str
+    predicate: str
+    publication_as_of: str
+
+
+class ClosedRefStructuralError(EntryPublicationUnavailable):
+    def __init__(self, code: str, diagnostic: ClosedRefDiagnostic):
+        super().__init__(code)
+        self.diagnostic = diagnostic
+
+
+class ClosedRefTemporarilyUnavailable(EntryPublicationUnavailable):
+    def __init__(self, diagnostics: tuple[ClosedRefDiagnostic, ...]):
+        super().__init__("R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE")
+        self.diagnostics = diagnostics
+
+
+class ObserverPublicationPending(EntryPublicationUnavailable):
+    """Only a previously verified incomplete pin may age while waiting."""
+
+    def __init__(self, publication_id: int, source_session_id: str):
+        super().__init__("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
+        self.publication_id = publication_id
+        self.source_session_id = source_session_id
+
+
+# Exact required feed contract for the five P90 LINEAR instruments.
+# This does NOT enlarge producer freshness or alter history lookbacks.
+_CLOSED_METADATA = {"1": (75, 6), "5": (315, 2600), "15": (915, 999)}
+_CLOSED_READY = {"LAST_CLOSED_OBSERVED_WINDOW_UNVERIFIED", "READY"}
+_CLOSED_UNAVAILABLE = {"STALE", "MISSING_OR_STALE"}
+
+
+@dataclass(frozen=True, slots=True)
 class EntryPublicationPin:
     publication_id: int
     source_session_id: str
@@ -69,6 +110,7 @@ def read_entry_publication_pin(
     max_publication_age: timedelta,
     symbols: tuple[str, ...] = tuple(sorted(ENTRY_SYMBOLS)),
     intervals: tuple[str, ...] = ("1", "5", "15"),
+    observer_closed_ref_wait: bool = False,
 ) -> EntryPublicationPin:
     """Pin and verify authentic physical refs in caller's immutable PG view.
 
@@ -130,20 +172,33 @@ def read_entry_publication_pin(
         or epoch != source_session_id
         or commit != producer
         or status != "WATERMARKS_ONLY"
-        or not timedelta(0) <= now - pub_at <= max_publication_age
+        or now < pub_at
         or not all(isinstance(x, dict)
                    for x in (native, candles, refs, quality))
     ):
         raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
+    if now - pub_at > max_publication_age:
+        if observer_closed_ref_wait:
+            raise ObserverPublicationPending(pid, source_session_id)
+        raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
 
     approved_native: dict[str, dict[str, object]] = {}
     approved_candles: dict[str, dict[str, str]] = {}
+    unavailable: list[ClosedRefDiagnostic] = []
     for symbol in symbols:
         instrument = bybit_instrument_id("linear", symbol)
         watermark = native.get(symbol)
-        times = candles.get(symbol)
-        linked = refs.get(instrument)
+        times = candles.get(symbol, {} if observer_closed_ref_wait else None)
+        linked = refs.get(instrument, {} if observer_closed_ref_wait else None)
         covers = quality.get(instrument)
+        if observer_closed_ref_wait and not all(
+            isinstance(item, dict) for item in (times, linked, covers)
+        ):
+            raise ClosedRefStructuralError(
+                "R06_CLOSED_REF_SCOPE_UNVERIFIED",
+                ClosedRefDiagnostic(pid, source_session_id, symbol, intervals[0],
+                                    "INVALID", "closed_scope_objects", pub_at.isoformat()),
+            )
         if not all(isinstance(item, dict)
                    for item in (watermark, times, linked, covers)):
             raise EntryPublicationUnavailable("R06_REQUIRED_SOURCE_REF_MISSING")
@@ -182,6 +237,18 @@ def read_entry_publication_pin(
             ref = linked.get(timeframe)
             scope = covers.get(timeframe)
             stamp = times.get(timeframe)
+            if observer_closed_ref_wait:
+                close = _observer_closed_ref(
+                    connection, pid=pid, epoch=source_session_id, symbol=symbol,
+                    instrument=instrument, timeframe=timeframe, pub_at=pub_at,
+                    ref=ref, scope=scope, stamp=stamp,
+                    ref_present=timeframe in linked, stamp_present=timeframe in times,
+                )
+                if isinstance(close, ClosedRefDiagnostic):
+                    unavailable.append(close)
+                else:
+                    approved_candles[symbol][timeframe] = close
+                continue
             if (
                 not isinstance(ref, dict)
                 or not isinstance(scope, dict)
@@ -222,11 +289,114 @@ def read_entry_publication_pin(
                 raise EntryPublicationUnavailable("R06_CLOSED_PHYSICAL_REF_MISSING")
             approved_candles[symbol][timeframe] = stamp
 
+    # Validate EVERY symbol and timeframe first. A valid missing scope must
+    # never mask a forged ref or a structural error in a different scope.
+    if unavailable:
+        raise ClosedRefTemporarilyUnavailable(tuple(unavailable))
     return EntryPublicationPin(
         publication_id=pid, source_session_id=source_session_id,
         producer_release_commit=producer, as_of_second=pub_at,
         native_watermarks=approved_native, closed_refs=approved_candles,
     )
+
+
+def _observer_closed_ref(
+    connection: Any, *, pid: int, epoch: str, symbol: str, instrument: str,
+    timeframe: str, pub_at: datetime, ref: object, scope: object, stamp: object,
+    ref_present: bool, stamp_present: bool,
+) -> str | ClosedRefDiagnostic:
+    """Separate honest incomplete coverage from an inconsistent publication.
+
+    A missing pointer never becomes a pin. The old physical watermark is
+    checked for STALE but NOT consumed. A newer candle committed after this
+    immutable publication is left for a subsequent publication.
+    """
+    raw_status = scope.get("status") if isinstance(scope, dict) else None
+    coverage = (
+        raw_status if isinstance(raw_status, str)
+        and raw_status in _CLOSED_READY | _CLOSED_UNAVAILABLE else "INVALID"
+    )
+
+    def diagnostic(predicate: str) -> ClosedRefDiagnostic:
+        return ClosedRefDiagnostic(
+            pid, epoch, symbol, timeframe, coverage, predicate, pub_at.isoformat(),
+        )
+
+    def require(ok: bool, predicate: str, code: str = "R06_CLOSED_REF_SCOPE_UNVERIFIED") -> None:
+        if not ok:
+            raise ClosedRefStructuralError(code, diagnostic(predicate))
+
+    if not isinstance(scope, dict):
+        raise ClosedRefStructuralError(
+            "R06_CLOSED_REF_SCOPE_UNVERIFIED", diagnostic("coverage_object"),
+        )
+    require(coverage != "INVALID", "coverage_status")
+    require(scope.get("required") is True, "required")
+    require(scope.get("history_window") in ("NOT_VERIFIED", "VERIFIED"), "history_window")
+    freshness, history_bars = _CLOSED_METADATA[timeframe]
+    require(type(scope.get("freshness_seconds")) is int
+            and scope["freshness_seconds"] == freshness, "freshness_seconds")
+    require(type(scope.get("history_required_bars")) is int
+            and scope["history_required_bars"] == history_bars, "history_required_bars")
+
+    if coverage == "MISSING_OR_STALE":
+        require(not ref_present and not stamp_present, "missing_ref_and_watermark")
+        require("age_seconds" not in scope and scope["history_window"] == "NOT_VERIFIED",
+                "missing_coverage_metadata")
+        # This is the producer's immutable snapshot, not the reader's
+        # later view of physical rows. created_at is NOT a commit timestamp.
+        # Even if a new physical row has appeared since publication, only a
+        # subsequent valid publication may supply the missing reference.
+        return diagnostic("confirmed_closed_ref_missing")
+
+    if not isinstance(stamp, str):
+        raise ClosedRefStructuralError(
+            "R06_CLOSED_REF_SCOPE_UNVERIFIED", diagnostic("watermark_timestamp"),
+        )
+    try:
+        close_at = _utc(stamp, "R06_CLOSED_BOUNDARY_INVALID")
+    except EntryPublicationUnavailable as exc:
+        raise ClosedRefStructuralError(
+            "R06_CLOSED_BOUNDARY_INVALID", diagnostic("watermark_utc"),
+        ) from exc
+    require(close_at.second == 0 and close_at.microsecond == 0
+            and close_at.minute % int(timeframe) == 0, "closed_boundary")
+    age = (pub_at - close_at).total_seconds()
+    require(age >= 0, "closed_at_not_future")
+    require(type(scope.get("age_seconds")) in (float, int)
+            and scope["age_seconds"] == age, "coverage_age_seconds")
+    if coverage == "STALE":
+        require(not ref_present, "stale_ref_must_be_absent")
+        require(age > freshness, "stale_age_exceeds_freshness")
+        require(scope["history_window"] == "NOT_VERIFIED", "stale_history_window")
+    else:
+        if not isinstance(ref, dict):
+            raise ClosedRefStructuralError(
+                "R06_CLOSED_REF_SCOPE_UNVERIFIED", diagnostic("ref_object"),
+            )
+        for key, value in (
+            ("market_source_id", BYBIT_PUBLIC_MARKET_SOURCE_ID),
+            ("instrument_id", instrument), ("external_symbol", symbol),
+            ("product_category", "LINEAR"), ("timeframe", timeframe),
+            ("closed_at", stamp),
+        ):
+            require(ref.get(key) == value, "ref_" + key)
+        require(age <= freshness, "ready_age_within_freshness", "R06_CLOSED_REF_STALE")
+    present = connection.execute(
+        """SELECT count(*)
+             FROM analytics.closed_candles_effective
+            WHERE market_source_id=%s AND instrument_id=%s
+              AND product_category='LINEAR'
+              AND external_symbol=%s AND timeframe=%s
+              AND closed_at=%s""",
+        (BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument, symbol, timeframe, close_at),
+    ).fetchone()
+    require(present == (1,), "physical_watermark_identity", "R06_CLOSED_PHYSICAL_REF_MISSING")
+    if coverage == "STALE":
+        # Old watermark identity was proved, but its freshness failed.
+        # Never infer a fresh reference from a later physical DB snapshot.
+        return diagnostic("confirmed_closed_ref_stale")
+    return stamp
 
 
 def read_entry_publication_seed(

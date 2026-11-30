@@ -13,6 +13,7 @@ import re
 import signal
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -20,8 +21,12 @@ from typing import Any
 import psycopg
 
 from bybit_workbench.market_data.entry_publication_reader import (
+    ClosedRefDiagnostic,
+    ClosedRefStructuralError,
+    ClosedRefTemporarilyUnavailable,
     EntryPublicationPin,
     EntryPublicationUnavailable,
+    ObserverPublicationPending,
     read_entry_publication_pin,
 )
 from bybit_workbench.universal_entry.engine import UniversalEntryEngine
@@ -69,9 +74,93 @@ _STRATEGIES = (MAIN_ID, SUB_ID)
 _SOURCE = "ms-bybit-mainnet-public-v1"
 _FRESH = timedelta(seconds=5)
 _MAX_LATE_SIGNAL = timedelta(seconds=5)
+_CLOSED_REF_WAIT_SECONDS = 30.0
 
 class R06PublishedEntryBlocked(RuntimeError):
     """A no-order PG-only Entry consumer has no verified current contract."""
+
+
+class ClosedRefWaitExpired(R06PublishedEntryBlocked):
+    def __init__(self, diagnostics: dict[str, object]):
+        super().__init__("R06_CLOSED_REF_WAIT_EXPIRED")
+        self.diagnostics = diagnostics
+
+
+class ClosedRefWait:
+    """Process-local wait; never owns, advances or recreates a DB checkpoint."""
+
+    def __init__(self) -> None:
+        self.started: float | None = None
+        self.started_at: datetime | None = None
+        self.first_publication_id: int | None = None
+        self.last: ClosedRefDiagnostic | None = None
+        self.first_scopes: tuple[ClosedRefDiagnostic, ...] = ()
+        self.last_scopes: tuple[ClosedRefDiagnostic, ...] = ()
+
+    def evidence(self, now: float) -> dict[str, object]:
+        assert self.started is not None and self.started_at is not None
+        assert self.last is not None
+        return {
+            **asdict(self.last),
+            "first_publication_id": self.first_publication_id,
+            "wait_started_at": self.started_at.isoformat(),
+            "wait_elapsed_seconds": round(max(0.0, now-self.started), 3),
+            "first_missing_scopes": [asdict(d) for d in self.first_scopes],
+            "last_missing_scopes": [asdict(d) for d in self.last_scopes],
+        }
+
+    def record(self, exc: ClosedRefTemporarilyUnavailable, *,
+               epoch: str, now: float, at: datetime) -> dict[str, object]:
+        first = exc.diagnostics[0]
+        if first.source_session_id != epoch or any(
+            d.source_session_id != epoch or d.publication_id != first.publication_id
+            for d in exc.diagnostics
+        ):
+            raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
+        if self.started is None:
+            publication_at = datetime.fromisoformat(first.publication_as_of)
+            age = (at-publication_at).total_seconds()
+            if age < 0:
+                raise R06PublishedEntryBlocked("R06_CLOSED_REF_WAIT_CLOCK_INVALID")
+            self.started = now-age
+            self.started_at = publication_at
+            self.first_publication_id = first.publication_id
+            self.first_scopes = exc.diagnostics
+        elif self.last is not None and first.publication_id < self.last.publication_id:
+            raise R06PublishedEntryBlocked("R06_CLOSED_REF_PUBLICATION_REGRESSION")
+        self.last = first
+        self.last_scopes = exc.diagnostics
+        evidence = self.evidence(now)
+        if now-self.started >= _CLOSED_REF_WAIT_SECONDS:
+            raise ClosedRefWaitExpired(evidence)
+        return evidence
+
+    def recovered(self, pin: EntryPublicationPin, *, now: float) -> dict[str, object] | None:
+        if self.started is None:
+            return None
+        assert self.last is not None
+        if pin.source_session_id != self.last.source_session_id:
+            raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
+        if pin.publication_id <= self.last.publication_id:
+            raise R06PublishedEntryBlocked("R06_CLOSED_REF_PUBLICATION_REGRESSION")
+        evidence = self.evidence(now)
+        if now-self.started >= _CLOSED_REF_WAIT_SECONDS:
+            raise ClosedRefWaitExpired(evidence)
+        self.started = None
+        self.started_at = None
+        self.first_publication_id = None
+        self.last = None
+        self.first_scopes = ()
+        self.last_scopes = ()
+        return evidence
+
+
+def _log_closed_ref(event: str, evidence: dict[str, object]) -> None:
+    # All fields originate from validated identifiers, fixed predicates
+    # and timestamps. No DB/provider payload or credentials.
+    print("R06_CLOSED_REF_EVENT " + json.dumps(
+        {"event": event, **evidence}, sort_keys=True,
+    ), flush=True)
 
 
 def _worker_block_code(exc: BaseException) -> str:
@@ -94,6 +183,8 @@ def _bootstrap_transient_retryable(
     action or new source reader is introduced.
     """
     if not timedelta(0) <= observed_at-detached_at <= timedelta(minutes=10):
+        return False
+    if isinstance(exc, ClosedRefStructuralError):
         return False
     if isinstance(exc, (EntryPublicationUnavailable, psycopg.errors.SerializationFailure)):
         return True
@@ -119,6 +210,8 @@ def _worker_exit_status(exc: BaseException) -> int:
     by the unit's finite StartLimit and causes a fresh process to re-run the
     full no-order bootstrap against the next ACTIVE MarketSource epoch.
     """
+    if isinstance(exc, ClosedRefWaitExpired):
+        return 43
     if isinstance(exc, R06PublishedEntryBlocked) and _worker_block_code(exc) in {
         "R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT",
         "R06_SOURCE_EPOCH_UNAVAILABLE",
@@ -195,6 +288,7 @@ def _one_pin(readonly: Any, *, at: datetime, loaded: str) -> tuple[
         pin = read_entry_publication_pin(
             readonly, observed_at=at, accepted_producer_commits=accepted,
             max_publication_age=_FRESH, symbols=FIVE, intervals=("5", "15"),
+            observer_closed_ref_wait=True,
         )
         if pin.source_session_id != sessions[0][0]:
             raise R06PublishedEntryBlocked("R06_MIXED_SOURCE_EPOCH")
@@ -498,6 +592,31 @@ def _has_durable_decision_checkpoint(writer: Any) -> bool:
     return row[0] > 0
 
 
+def _existing_closed_ref_wait_checkpoint(writer: Any, epoch: str) -> int | None:
+    """Recognize two existing durable cursors, without adopting or moving them.
+
+    A process restart must not turn a post-checkpoint closed-ref outage into
+    the ten-minute NEW-epoch bootstrap wait. No old epoch can satisfy this
+    same-session read.
+    """
+    rows = writer.execute(
+        "SELECT strategy_id,strategy_version,source_session_id,"
+        "bootstrap_publication_id,last_publication_id,causal_state "
+        "FROM strategy_entry.p90_scoped_native_consumer_checkpoints "
+        "WHERE source_session_id=%s ORDER BY strategy_id", (epoch,),
+    ).fetchall()
+    if not rows:
+        return None
+    if (len(rows) != 2 or {r[0] for r in rows} != set(_STRATEGIES)
+            or any(r[1] != VERSION or r[2] != epoch
+                   or type(r[3]) is not int or type(r[4]) is not int
+                   or not 0 < r[3] <= r[4]
+                   or not isinstance(r[5], dict) or r[5].get("version") != 1
+                   for r in rows)):
+        raise R06PublishedEntryBlocked("R06_EXISTING_DECISION_EPOCH_MISMATCH")
+    return max(r[4] for r in rows)
+
+
 def _runtime_actor_verified() -> bool:
     """Verify the pinned component actor, or the unchanged legacy owner."""
     component_root = os.environ.get("CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT")
@@ -574,6 +693,7 @@ def run_pg_only(
         "sensor_status":{"native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY"},
     }
     write_status(**status)
+    closed_wait = ClosedRefWait()
     try:
         with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as writer, \
              psycopg.connect(dsn,autocommit=True,connect_timeout=5) as reader:
@@ -590,19 +710,74 @@ def run_pg_only(
             prior_pub = 0
             last_status = 0.0
             first_cursor_accepted = False
+            accepted_epoch: str | None = None
+            last_closed_recovery: dict[str, object] | None = None
             bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)
             while not stopping:
                 at = datetime.now(UTC)
+                if closed_wait.started is not None and time.monotonic()-closed_wait.started >= _CLOSED_REF_WAIT_SECONDS:
+                    raise ClosedRefWaitExpired(closed_wait.evidence(time.monotonic()))
                 if not first_cursor_accepted and bootstrap_requires_safety:
                     _require_no_exposure_or_requests(writer)
                 if tuple(_exact_scope_identity(b) for b in _bundles(writer)) != original_scope:
                     raise R06PublishedEntryBlocked("R06_ACTIVATION_OR_PLAN_IDENTITY_DRIFT")
                 try:
                     pin, history, commits = _one_pin(reader,at=at,loaded=loaded_commit)
+                except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending) as exc:
+                    if (not first_cursor_accepted
+                            and not bootstrap_requires_safety
+                            and isinstance(exc, ClosedRefTemporarilyUnavailable)):
+                        epoch = exc.diagnostics[0].source_session_id
+                        saved_pub = _existing_closed_ref_wait_checkpoint(writer, epoch)
+                        if saved_pub is not None:
+                            first_cursor_accepted = True
+                            accepted_epoch = epoch
+                            prior_pub = saved_pub
+                    if not first_cursor_accepted or accepted_epoch is None:
+                        if not _bootstrap_transient_retryable(
+                            exc, detached_at=detached_at, observed_at=datetime.now(UTC),
+                        ):
+                            raise
+                        time.sleep(1.0)
+                        continue
+                    if isinstance(exc, ObserverPublicationPending):
+                        # No fresh publication has replaced the EXACT already
+                        # rejected pin. Do not restart/extend the wait budget
+                        # or treat an arbitrary stale publication as benign.
+                        previous = closed_wait.last
+                        if (previous is None
+                                or exc.source_session_id != accepted_epoch
+                                or exc.publication_id != previous.publication_id):
+                            raise
+                        evidence = closed_wait.evidence(time.monotonic())
+                        assert closed_wait.started is not None
+                        if time.monotonic()-closed_wait.started >= _CLOSED_REF_WAIT_SECONDS:
+                            raise ClosedRefWaitExpired(evidence)
+                    else:
+                        new_wait = closed_wait.started is None
+                        evidence = closed_wait.record(
+                            exc, epoch=accepted_epoch, now=time.monotonic(), at=datetime.now(UTC),
+                        )
+                        if new_wait:
+                            _log_closed_ref("WAIT_STARTED", evidence)
+                    write_status(
+                        state="DEGRADED_WAITING_CLOSED_REF", epoch_id=accepted_epoch,
+                        active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
+                        reason="R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE",
+                        sensor_status={
+                            "native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY",
+                            "financial_ready":False, "closed_ref_wait":evidence,
+                            "last_accepted_publication_id":prior_pub,
+                        },
+                    )
+                    time.sleep(0.15)
+                    continue
                 except (
                     EntryPublicationUnavailable, R06PublishedEntryBlocked,
                     psycopg.errors.SerializationFailure,
                 ) as exc:
+                    # Do not turn an unrelated identity, epoch, SQL or
+                    # structural error into a closed-ref wait.
                     if (
                         first_cursor_accepted
                         or not _bootstrap_transient_retryable(
@@ -613,6 +788,14 @@ def run_pg_only(
                         raise
                     time.sleep(1.0)
                     continue
+                if first_cursor_accepted and accepted_epoch is not None and pin.source_session_id != accepted_epoch:
+                    raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
+                recovered = closed_wait.recovered(pin, now=time.monotonic())
+                if recovered is not None:
+                    last_closed_recovery = {
+                        **recovered, "recovery_publication_id": pin.publication_id,
+                    }
+                    _log_closed_ref("WAIT_RECOVERED", last_closed_recovery)
                 checkpoints = _checkpoints(
                     writer,pin=pin,allow_new_epoch=not first_cursor_accepted,
                 )
@@ -682,9 +865,11 @@ def run_pg_only(
                     # together. From here on ANY serialization/source fault
                     # fails closed; the pre-cursor retry budget is unavailable.
                     first_cursor_accepted = True
+                    accepted_epoch = pin.source_session_id
                     prior_pub=0
                     continue
                 first_cursor_accepted = True
+                accepted_epoch = pin.source_session_id
                 if any(r[3] != loaded_commit for r in checkpoints):
                     bridge_checkpoint_release(
                         writer, bundles=bundles, session=pin.source_session_id,
@@ -704,7 +889,7 @@ def run_pg_only(
                 )
                 prior_pub = pin.publication_id
                 first_cursor_accepted = True
-                if time.monotonic()-last_status > 2.0:
+                if recovered is not None or time.monotonic()-last_status > 2.0:
                     write_status(
                         state=_published_r06_observer_state(
                             blocked, tuple(b.card.strategy_id for b in bundles),
@@ -719,6 +904,7 @@ def run_pg_only(
                             "financial_ready":False,
                             "observer_market_ws":"DETACHED_BY_R06_MODE",
                             "blocked_strategy_scopes":blocked,
+                            "last_closed_ref_recovery":last_closed_recovery,
                         },
                     )
                     last_status=time.monotonic()
@@ -728,10 +914,26 @@ def run_pg_only(
         # Preserve only a fixed R06/P90 failure CODE, never raw provider,
         # database or signed account exception text.
         code = _worker_block_code(exc)
+        diagnostic: dict[str, object] | None = None
+        if isinstance(exc, ClosedRefStructuralError):
+            diagnostic = {
+                **asdict(exc.diagnostic), "wait_started_at": None,
+                "wait_elapsed_seconds": 0.0,
+            }
+            if closed_wait.started is not None:
+                timing = closed_wait.evidence(time.monotonic())
+                diagnostic["wait_started_at"] = timing["wait_started_at"]
+                diagnostic["wait_elapsed_seconds"] = timing["wait_elapsed_seconds"]
+        elif isinstance(exc, ClosedRefWaitExpired):
+            diagnostic = exc.diagnostics
+        if diagnostic is not None:
+            _log_closed_ref("WAIT_EXPIRED" if isinstance(exc, ClosedRefWaitExpired)
+                            else "STRUCTURAL_FAULT", diagnostic)
         write_status(
             state="BLOCKED",epoch_id=None,active_bundles=(),symbols=FIVE,
             fact_source_id=_SOURCE,
             reason="R06_PG_ONLY_BLOCKED:"+type(exc).__name__+":"+code,
-            sensor_status={"native_pg_delivery_scope":"R06_BLOCKED_NO_ORDERS"},
+            sensor_status={"native_pg_delivery_scope":"R06_BLOCKED_NO_ORDERS",
+                           "closed_ref_diagnostic":diagnostic},
         )
         raise SystemExit(_worker_exit_status(exc)) from exc
