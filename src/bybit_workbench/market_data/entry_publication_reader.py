@@ -60,6 +60,15 @@ class ClosedRefTemporarilyUnavailable(EntryPublicationUnavailable):
         self.diagnostics = diagnostics
 
 
+class ObserverPublicationPending(EntryPublicationUnavailable):
+    """Only a previously verified incomplete pin may age while waiting."""
+
+    def __init__(self, publication_id: int, source_session_id: str):
+        super().__init__("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
+        self.publication_id = publication_id
+        self.source_session_id = source_session_id
+
+
 # Exact required feed contract for the five P90 LINEAR instruments.
 # This does NOT enlarge producer freshness or alter history lookbacks.
 _CLOSED_METADATA = {"1": (75, 6), "5": (315, 2600), "15": (915, 999)}
@@ -163,10 +172,14 @@ def read_entry_publication_pin(
         or epoch != source_session_id
         or commit != producer
         or status != "WATERMARKS_ONLY"
-        or not timedelta(0) <= now - pub_at <= max_publication_age
+        or now < pub_at
         or not all(isinstance(x, dict)
                    for x in (native, candles, refs, quality))
     ):
+        raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
+    if now - pub_at > max_publication_age:
+        if observer_closed_ref_wait:
+            raise ObserverPublicationPending(pid, source_session_id)
         raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
 
     approved_native: dict[str, dict[str, object]] = {}
@@ -330,18 +343,10 @@ def _observer_closed_ref(
         require(not ref_present and not stamp_present, "missing_ref_and_watermark")
         require("age_seconds" not in scope and scope["history_window"] == "NOT_VERIFIED",
                 "missing_coverage_metadata")
-        # A physical row already recorded before the publication second
-        # contradicts MISSING. A later committed row is not retroactive proof.
-        existing = connection.execute(
-            """SELECT EXISTS (
-                   SELECT 1 FROM analytics.closed_candles_effective
-                    WHERE market_source_id=%s AND instrument_id=%s
-                      AND product_category='LINEAR' AND external_symbol=%s
-                      AND timeframe=%s AND closed_at<=%s AND created_at<=%s
-               )""",
-            (BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument, symbol, timeframe, pub_at, pub_at),
-        ).fetchone()
-        require(existing == (False,), "missing_physical_ref_already_recorded")
+        # This is the producer's immutable snapshot, not the reader's
+        # later view of physical rows. created_at is NOT a commit timestamp.
+        # Even if a new physical row has appeared since publication, only a
+        # subsequent valid publication may supply the missing reference.
         return diagnostic("confirmed_closed_ref_missing")
 
     if not isinstance(stamp, str):
@@ -388,18 +393,8 @@ def _observer_closed_ref(
     ).fetchone()
     require(present == (1,), "physical_watermark_identity", "R06_CLOSED_PHYSICAL_REF_MISSING")
     if coverage == "STALE":
-        existing = connection.execute(
-            """SELECT EXISTS (
-                   SELECT 1 FROM analytics.closed_candles_effective
-                    WHERE market_source_id=%s AND instrument_id=%s
-                      AND product_category='LINEAR' AND external_symbol=%s
-                      AND timeframe=%s AND closed_at>%s AND closed_at<=%s
-                      AND created_at<=%s
-               )""",
-            (BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument, symbol, timeframe,
-             close_at, pub_at, pub_at),
-        ).fetchone()
-        require(existing == (False,), "newer_physical_ref_already_recorded")
+        # Old watermark identity was proved, but its freshness failed.
+        # Never infer a fresh reference from a later physical DB snapshot.
         return diagnostic("confirmed_closed_ref_stale")
     return stamp
 

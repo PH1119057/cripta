@@ -175,20 +175,30 @@ def test_bad_scope_is_never_reclassified_as_wait(field: str, value: object) -> N
         db.pin()
 
 
-def test_fake_missing_or_stale_claim_with_physical_newer_ref_is_terminal() -> None:
+def test_later_physical_rows_do_not_retroactively_validate_a_publication() -> None:
     db = PublicationDB(16, never=True)
-    db.physical[SYMS[-1], "5"].append((BASE, BASE + timedelta(seconds=10)))
-    with pytest.raises(reader.ClosedRefStructuralError) as caught:
+    db.physical[SYMS[-1], "5"].append((BASE, BASE + timedelta(seconds=27)))
+    with pytest.raises(reader.ClosedRefTemporarilyUnavailable):
         db.pin()
-    assert caught.value.diagnostic.predicate == "newer_physical_ref_already_recorded"
     db = PublicationDB(16, missing=True)
-    db.physical[SYMS[-1], "5"].append((OLD, OLD + timedelta(seconds=1)))
+    db.physical[SYMS[-1], "5"].append((BASE, BASE + timedelta(seconds=27)))
+    with pytest.raises(reader.ClosedRefTemporarilyUnavailable):
+        db.pin()
+    # A STALE ref with a purported usable pointer, or a MISSING scope
+    # containing a watermark, IS structurally inconsistent.
+    db = PublicationDB(16, never=True)
+    db.refs[bybit_instrument_id("linear", SYMS[-1])]["5"] = {}
     with pytest.raises(reader.ClosedRefStructuralError) as caught:
         db.pin()
-    assert caught.value.diagnostic.predicate == "missing_physical_ref_already_recorded"
+    assert caught.value.diagnostic.predicate == "stale_ref_must_be_absent"
+    db = PublicationDB(16, missing=True)
+    db.times[SYMS[-1]]["5"] = OLD.isoformat()
+    with pytest.raises(reader.ClosedRefStructuralError) as caught:
+        db.pin()
+    assert caught.value.diagnostic.predicate == "missing_ref_and_watermark"
 
 
-@pytest.mark.parametrize("mode", ["recover", "timeout", "forged", "new_epoch"])
+@pytest.mark.parametrize("mode", ["recover", "timeout", "forged", "new_epoch", "same_pin"])
 def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest.MonkeyPatch,
                                                            mode: str) -> None:
     class Finished(BaseException):
@@ -253,6 +263,13 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     def one_pin(_db: Any, **_kw: Any):
         epoch = OTHER if mode == "new_epoch" and second >= 20 else EPOCH
         db = PublicationDB(second, epoch=epoch, never=mode == "timeout")
+        if mode == "same_pin" and second > 16:
+            db = PublicationDB(16, never=True)
+            return reader.read_entry_publication_pin(
+                db, observed_at=Clock.now(UTC), accepted_producer_commits=frozenset({COMMIT}),
+                max_publication_age=timedelta(seconds=5), symbols=SYMS,
+                intervals=("5", "15"), observer_closed_ref_wait=True,
+            ), {}, frozenset({COMMIT})
         if mode == "forged" and second == 20:
             db.refs[bybit_instrument_id("linear", SYMS[-1])]["15"]["external_symbol"] = "BAD"
         return db.pin(), {}, frozenset({COMMIT})
@@ -314,7 +331,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         assert len(evaluations) == 2
         assert caught.value.code == (42 if mode == "forged" else 43)
         assert statuses[-1]["state"] == "BLOCKED"
-        if mode == "timeout":
+        if mode in ("timeout", "same_pin"):
             assert second == 46
             diagnostic = statuses[-1]["sensor_status"]["closed_ref_diagnostic"]
             assert diagnostic["wait_elapsed_seconds"] == 30

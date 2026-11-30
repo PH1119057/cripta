@@ -26,6 +26,7 @@ from bybit_workbench.market_data.entry_publication_reader import (
     ClosedRefTemporarilyUnavailable,
     EntryPublicationPin,
     EntryPublicationUnavailable,
+    ObserverPublicationPending,
     read_entry_publication_pin,
 )
 from bybit_workbench.universal_entry.engine import UniversalEntryEngine
@@ -697,7 +698,7 @@ def run_pg_only(
                     raise R06PublishedEntryBlocked("R06_ACTIVATION_OR_PLAN_IDENTITY_DRIFT")
                 try:
                     pin, history, commits = _one_pin(reader,at=at,loaded=loaded_commit)
-                except ClosedRefTemporarilyUnavailable as exc:
+                except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending) as exc:
                     if not first_cursor_accepted or accepted_epoch is None:
                         if not _bootstrap_transient_retryable(
                             exc, detached_at=detached_at, observed_at=datetime.now(UTC),
@@ -705,12 +706,26 @@ def run_pg_only(
                             raise
                         time.sleep(1.0)
                         continue
-                    new_wait = closed_wait.started is None
-                    evidence = closed_wait.record(
-                        exc, epoch=accepted_epoch, now=time.monotonic(), at=datetime.now(UTC),
-                    )
-                    if new_wait:
-                        _log_closed_ref("WAIT_STARTED", evidence)
+                    if isinstance(exc, ObserverPublicationPending):
+                        # No fresh publication has replaced the EXACT already
+                        # rejected pin. Do not restart/extend the wait budget
+                        # or treat an arbitrary stale publication as benign.
+                        previous = closed_wait.last
+                        if (previous is None
+                                or exc.source_session_id != accepted_epoch
+                                or exc.publication_id != previous.publication_id):
+                            raise
+                        evidence = closed_wait.evidence(time.monotonic())
+                        assert closed_wait.started is not None
+                        if time.monotonic()-closed_wait.started >= _CLOSED_REF_WAIT_SECONDS:
+                            raise ClosedRefWaitExpired(evidence)
+                    else:
+                        new_wait = closed_wait.started is None
+                        evidence = closed_wait.record(
+                            exc, epoch=accepted_epoch, now=time.monotonic(), at=datetime.now(UTC),
+                        )
+                        if new_wait:
+                            _log_closed_ref("WAIT_STARTED", evidence)
                     write_status(
                         state="DEGRADED_WAITING_CLOSED_REF", epoch_id=accepted_epoch,
                         active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
