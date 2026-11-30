@@ -499,10 +499,33 @@ def _has_durable_decision_checkpoint(writer: Any) -> bool:
 
 
 def _runtime_actor_verified() -> bool:
-    """Compare actual service UID with the deployed runtime owner on Linux."""
+    """Verify the pinned component actor, or the unchanged legacy owner."""
+    component_root = os.environ.get("CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT")
     try:
-        return os.geteuid() == os.stat("/srv/cripta/runtime/current").st_uid
-    except (OSError, AttributeError):
+        if component_root is None:
+            return os.geteuid() == os.stat("/srv/cripta/runtime/current").st_uid
+        import pwd
+        import stat
+
+        loaded = os.environ.get("CRIPTA_RELEASE_COMMIT", "")
+        root = Path(component_root)
+        expected = Path("/srv/cripta/components/entry_observer/releases") / loaded
+        marker = root / "COMPONENT_INSTALLED_COMMIT"
+        st = root.lstat()
+        ms = marker.lstat()
+        actor = pwd.getpwnam("cripta")
+        return (
+            re.fullmatch(r"[0-9a-f]{40}", loaded) is not None
+            and root == expected and root.resolve() == root
+            and Path(__file__).resolve() == root / "operations/monitoring/r06_pg_only_entry.py"
+            and Path.cwd() == root and os.geteuid() == actor.pw_uid
+            and stat.S_ISDIR(st.st_mode) and st.st_uid == 0
+            and st.st_gid == actor.pw_gid and stat.S_IMODE(st.st_mode) == 0o550
+            and stat.S_ISREG(ms.st_mode) and ms.st_uid == 0
+            and ms.st_gid == actor.pw_gid and stat.S_IMODE(ms.st_mode) == 0o440
+            and marker.read_text(encoding="ascii").strip() == loaded
+        )
+    except (OSError, AttributeError, KeyError, ImportError, ValueError):
         return False
 
 

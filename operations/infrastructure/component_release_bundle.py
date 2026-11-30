@@ -29,10 +29,32 @@ _EXIT_DYNAMIC_SIBLINGS = (
 )
 _EXIT_REQUIREMENTS_LOCK = "operations/infrastructure/exit_component_requirements.lock"
 _EXIT_REQUIRED = (_EXIT_ENTRYPOINT, *_EXIT_DYNAMIC_SIBLINGS, _EXIT_REQUIREMENTS_LOCK)
+_OBSERVER_ENTRYPOINT = "operations/monitoring/universal_entry_shadow.py"
+_OBSERVER_DYNAMIC_SIBLINGS = (
+    "operations/monitoring/observer_preparation.py",
+    "operations/monitoring/p90l90_real_live_source_ports.py",
+    "operations/monitoring/r03_observer_closed_seed.py",
+    "operations/monitoring/p90l90_real_source_bootstrap.py",
+    "operations/monitoring/p90l90_real_account_mutation_safety.py",
+    "operations/monitoring/p90l90_real_postfill_source_broker.py",
+    "operations/monitoring/native_public_trade_observer_delivery.py",
+    "operations/monitoring/r06_pg_only_entry.py",
+    "operations/monitoring/r06_entry_publication_shadow_probe.py",
+    "operations/monitoring/r06_entry_resume.py",
+    "operations/monitoring/r06_fresh_entry_boundary.py",
+    "operations/monitoring/r06_pinned_seed.py",
+    "operations/monitoring/r06_entry_epoch.py",
+    "operations/connectivity/p90l90_real_command_epoch_proof.py",
+)
+_OBSERVER_REQUIREMENTS_LOCK = "operations/infrastructure/observer_component_requirements.lock"
+_OBSERVER_REQUIRED = (
+    _OBSERVER_ENTRYPOINT, *_OBSERVER_DYNAMIC_SIBLINGS,
+    "operations/monitoring/required_public_feeds.json", _OBSERVER_REQUIREMENTS_LOCK,
+)
 _COMPONENT_SOURCES: dict[str, tuple[str, ...]] = {
     "EXIT": ("src/", *_EXIT_REQUIRED),
     "ENTRY": ("src/", "operations/connectivity/universal_entry_consumer.py"),
-    "ENTRY_OBSERVER": ("src/", "operations/monitoring/universal_entry_shadow.py"),
+    "ENTRY_OBSERVER": ("src/", *_OBSERVER_REQUIRED),
     "DISPATCHER": ("src/", "operations/dispatcher_v2/"),
     "DASHBOARD_PRESENTATION": ("operations/dashboard/index.html",),
 }
@@ -98,12 +120,18 @@ def stage_component_bundle(
         selected = {path for path, _mode in tracked}
         if any(path not in selected for path in _EXIT_REQUIRED):
             raise ValueError("BUNDLE_EXIT_CLOSURE_MISSING")
+    if component == "ENTRY_OBSERVER" and not set(_OBSERVER_REQUIRED) <= {
+        path for path, _mode in tracked
+    }:
+        raise ValueError("BUNDLE_OBSERVER_CLOSURE_MISSING")
     if component != "DASHBOARD_PRESENTATION" and not any(
         path.startswith("src/") for path, _mode in tracked
     ):
         raise ValueError("BUNDLE_PYTHON_SOURCE_MISSING")
     executable_selector = (
-        _EXIT_ENTRYPOINT if component == "EXIT" else selectors[-1]
+        _EXIT_ENTRYPOINT if component == "EXIT"
+        else _OBSERVER_ENTRYPOINT if component == "ENTRY_OBSERVER"
+        else selectors[-1]
     )
     if not any(path == executable_selector or (
         executable_selector.endswith("/") and path.startswith(executable_selector)
@@ -147,6 +175,15 @@ def stage_component_bundle(
                     "dependency_lock_sha256": files[_EXIT_REQUIREMENTS_LOCK],
                     # Archive provenance is not a compatible pinned Python
                     # environment, independently installed unit, or rollback.
+                    "runtime_dependency_abi": "NOT_ATTESTED",
+                    "unit_pinning": "NOT_ATTESTED",
+                })
+            if component == "ENTRY_OBSERVER":
+                manifest.update({
+                    "entrypoint": _OBSERVER_ENTRYPOINT,
+                    "dynamic_import_siblings": list(_OBSERVER_DYNAMIC_SIBLINGS),
+                    "dependency_lock": _OBSERVER_REQUIREMENTS_LOCK,
+                    "dependency_lock_sha256": files[_OBSERVER_REQUIREMENTS_LOCK],
                     "runtime_dependency_abi": "NOT_ATTESTED",
                     "unit_pinning": "NOT_ATTESTED",
                 })
