@@ -288,6 +288,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     with pytest.raises(expected) as caught:
         worker.run_pg_only(loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s))
     assert owner_acquisitions == 1
+    assert all(s["fact_source_id"] == BYBIT_PUBLIC_MARKET_SOURCE_ID for s in statuses)
     degraded = [s for s in statuses if s["state"] == "DEGRADED_WAITING_CLOSED_REF"]
     assert degraded
     assert degraded[0]["sensor_status"]["closed_ref_wait"]["first_publication_id"] == 930483

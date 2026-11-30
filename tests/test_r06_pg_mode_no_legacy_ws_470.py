@@ -34,4 +34,7 @@ def test_r06_pg_only_status_reports_shared_market_source(monkeypatch):
 
     pg_source = inspect.getsource(r06_pg_only_entry.run_pg_only)
     assert '"fact_source_id":_SOURCE' in pg_source
-    assert pg_source.count("fact_source_id=_SOURCE") == 2
+    # READY, DEGRADED_WAITING_CLOSED_REF and terminal BLOCKED all identify
+    # the same shared source; no additional WebSocket owner is introduced.
+    assert pg_source.count("fact_source_id=_SOURCE") == 3
+    assert 'state="DEGRADED_WAITING_CLOSED_REF"' in pg_source
