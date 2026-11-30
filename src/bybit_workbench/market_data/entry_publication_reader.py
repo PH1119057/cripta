@@ -45,6 +45,7 @@ class ClosedRefDiagnostic:
     timeframe: str
     coverage_status: str
     predicate: str
+    publication_as_of: str
 
 
 class ClosedRefStructuralError(EntryPublicationUnavailable):
@@ -177,6 +178,14 @@ def read_entry_publication_pin(
         times = candles.get(symbol, {} if observer_closed_ref_wait else None)
         linked = refs.get(instrument, {} if observer_closed_ref_wait else None)
         covers = quality.get(instrument)
+        if observer_closed_ref_wait and not all(
+            isinstance(item, dict) for item in (times, linked, covers)
+        ):
+            raise ClosedRefStructuralError(
+                "R06_CLOSED_REF_SCOPE_UNVERIFIED",
+                ClosedRefDiagnostic(pid, source_session_id, symbol, intervals[0],
+                                    "INVALID", "closed_scope_objects", pub_at.isoformat()),
+            )
         if not all(isinstance(item, dict)
                    for item in (watermark, times, linked, covers)):
             raise EntryPublicationUnavailable("R06_REQUIRED_SOURCE_REF_MISSING")
@@ -296,7 +305,9 @@ def _observer_closed_ref(
     )
 
     def diagnostic(predicate: str) -> ClosedRefDiagnostic:
-        return ClosedRefDiagnostic(pid, epoch, symbol, timeframe, coverage, predicate)
+        return ClosedRefDiagnostic(
+            pid, epoch, symbol, timeframe, coverage, predicate, pub_at.isoformat(),
+        )
 
     def require(ok: bool, predicate: str, code: str = "R06_CLOSED_REF_SCOPE_UNVERIFIED") -> None:
         if not ok:
@@ -319,8 +330,18 @@ def _observer_closed_ref(
         require(not ref_present and not stamp_present, "missing_ref_and_watermark")
         require("age_seconds" not in scope and scope["history_window"] == "NOT_VERIFIED",
                 "missing_coverage_metadata")
-        # The publisher searches only physical closes <= the publication's
-        # second. Rows written subsequently do not retroactively complete it.
+        # A physical row already recorded before the publication second
+        # contradicts MISSING. A later committed row is not retroactive proof.
+        existing = connection.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM analytics.closed_candles_effective
+                    WHERE market_source_id=%s AND instrument_id=%s
+                      AND product_category='LINEAR' AND external_symbol=%s
+                      AND timeframe=%s AND closed_at<=%s AND created_at<=%s
+               )""",
+            (BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument, symbol, timeframe, pub_at, pub_at),
+        ).fetchone()
+        require(existing == (False,), "missing_physical_ref_already_recorded")
         return diagnostic("confirmed_closed_ref_missing")
 
     if not isinstance(stamp, str):
@@ -367,6 +388,18 @@ def _observer_closed_ref(
     ).fetchone()
     require(present == (1,), "physical_watermark_identity", "R06_CLOSED_PHYSICAL_REF_MISSING")
     if coverage == "STALE":
+        existing = connection.execute(
+            """SELECT EXISTS (
+                   SELECT 1 FROM analytics.closed_candles_effective
+                    WHERE market_source_id=%s AND instrument_id=%s
+                      AND product_category='LINEAR' AND external_symbol=%s
+                      AND timeframe=%s AND closed_at>%s AND closed_at<=%s
+                      AND created_at<=%s
+               )""",
+            (BYBIT_PUBLIC_MARKET_SOURCE_ID, instrument, symbol, timeframe,
+             close_at, pub_at, pub_at),
+        ).fetchone()
+        require(existing == (False,), "newer_physical_ref_already_recorded")
         return diagnostic("confirmed_closed_ref_stale")
     return stamp
 

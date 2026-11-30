@@ -113,8 +113,12 @@ class ClosedRefWait:
         ):
             raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
         if self.started is None:
-            self.started = now
-            self.started_at = at
+            publication_at = datetime.fromisoformat(first.publication_as_of)
+            age = (at-publication_at).total_seconds()
+            if age < 0:
+                raise R06PublishedEntryBlocked("R06_CLOSED_REF_WAIT_CLOCK_INVALID")
+            self.started = now-age
+            self.started_at = publication_at
             self.first_publication_id = first.publication_id
         elif self.last is not None and first.publication_id < self.last.publication_id:
             raise R06PublishedEntryBlocked("R06_CLOSED_REF_PUBLICATION_REGRESSION")
@@ -647,6 +651,7 @@ def run_pg_only(
         "sensor_status":{"native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY"},
     }
     write_status(**status)
+    closed_wait = ClosedRefWait()
     try:
         with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as writer, \
              psycopg.connect(dsn,autocommit=True,connect_timeout=5) as reader:
@@ -664,7 +669,6 @@ def run_pg_only(
             last_status = 0.0
             first_cursor_accepted = False
             accepted_epoch: str | None = None
-            closed_wait = ClosedRefWait()
             last_closed_recovery: dict[str, object] | None = None
             bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)
             while not stopping:
@@ -704,6 +708,8 @@ def run_pg_only(
                     EntryPublicationUnavailable, R06PublishedEntryBlocked,
                     psycopg.errors.SerializationFailure,
                 ) as exc:
+                    # Do not turn an unrelated identity, epoch, SQL or
+                    # structural error into a closed-ref wait.
                     if (
                         first_cursor_accepted
                         or not _bootstrap_transient_retryable(
@@ -839,7 +845,14 @@ def run_pg_only(
         code = _worker_block_code(exc)
         diagnostic: dict[str, object] | None = None
         if isinstance(exc, ClosedRefStructuralError):
-            diagnostic = asdict(exc.diagnostic)
+            diagnostic = {
+                **asdict(exc.diagnostic), "wait_started_at": None,
+                "wait_elapsed_seconds": 0.0,
+            }
+            if closed_wait.started is not None:
+                timing = closed_wait.evidence(time.monotonic())
+                diagnostic["wait_started_at"] = timing["wait_started_at"]
+                diagnostic["wait_elapsed_seconds"] = timing["wait_elapsed_seconds"]
         elif isinstance(exc, ClosedRefWaitExpired):
             diagnostic = exc.diagnostics
         write_status(
