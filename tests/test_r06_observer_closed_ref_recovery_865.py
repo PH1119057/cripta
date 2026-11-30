@@ -13,7 +13,8 @@ from bybit_workbench.market_identity import (
     BYBIT_PUBLIC_MARKET_SOURCE_ID,
     bybit_instrument_id,
 )
-from operations.monitoring import r06_entry_resume, r06_pg_only_entry as worker
+from operations.monitoring import r06_entry_resume
+from operations.monitoring import r06_pg_only_entry as worker
 
 SYMS = tuple(sorted(reader.ENTRY_SYMBOLS))
 COMMIT = "a" * 40
@@ -21,7 +22,7 @@ EPOCH = "b" * 32
 OTHER = "c" * 32
 BASE = datetime(2026, 11, 30, 16, 50, tzinfo=UTC)
 OLD = BASE - timedelta(minutes=5)
-ARRIVALS = dict(zip(SYMS, (29.673950, 27.927772, 28.948782, 28.677184, 29.160156)))
+ARRIVALS = dict(zip(SYMS, (29.673950, 27.927772, 28.948782, 28.677184, 29.160156), strict=True))
 
 
 class Row:
@@ -274,19 +275,25 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     monkeypatch.setattr(worker, "_bundles", lambda *_a: bundle_rows)
     monkeypatch.setattr(worker, "_engines", lambda *_a: {n: object() for n in worker._STRATEGIES})
     monkeypatch.setattr(worker, "_exact_scope_identity", lambda b: (b.card.strategy_id,))
-    monkeypatch.setattr(worker, "entry_native_ttls", lambda *_a: {s: timedelta(seconds=60) for s in SYMS})
+    monkeypatch.setattr(
+        worker, "entry_native_ttls", lambda *_a: {s: timedelta(seconds=60) for s in SYMS},
+    )
     monkeypatch.setattr(worker, "_has_durable_decision_checkpoint", lambda *_a: True)
     monkeypatch.setattr(worker, "_one_pin", one_pin)
     monkeypatch.setattr(worker, "_checkpoints", lambda *_a, **_kw: [
         (n, worker.VERSION, EPOCH, COMMIT) for n in worker._STRATEGIES
     ])
-    monkeypatch.setattr(worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(ready=True))
+    monkeypatch.setattr(
+        worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(ready=True),
+    )
     monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
     monkeypatch.setattr(worker, "_observe_one", observe)
     expected = Finished if mode == "recover" else SystemExit
     with pytest.raises(expected) as caught:
-        worker.run_pg_only(loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s))
+        worker.run_pg_only(
+            loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s),
+        )
     assert owner_acquisitions == 1
     assert all(s["fact_source_id"] == BYBIT_PUBLIC_MARKET_SOURCE_ID for s in statuses)
     degraded = [s for s in statuses if s["state"] == "DEGRADED_WAITING_CLOSED_REF"]
@@ -300,7 +307,8 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         assert commits == [(15, (930482, 930482)), (30, (930497, 930497))]
         assert len(evaluations) == 4
         assert statuses[-1]["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"
-        assert statuses[-1]["sensor_status"]["last_closed_ref_recovery"]["wait_elapsed_seconds"] == 14
+        recovery = statuses[-1]["sensor_status"]["last_closed_ref_recovery"]
+        assert recovery["wait_elapsed_seconds"] == 14
     else:
         assert commits == [(15, (930482, 930482))]
         assert len(evaluations) == 2
@@ -308,7 +316,9 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         assert statuses[-1]["state"] == "BLOCKED"
         if mode == "timeout":
             assert second == 46
-            assert statuses[-1]["sensor_status"]["closed_ref_diagnostic"]["wait_elapsed_seconds"] == 30
+            diagnostic = statuses[-1]["sensor_status"]["closed_ref_diagnostic"]
+            assert diagnostic["wait_elapsed_seconds"] == 30
         if mode == "forged":
             assert second == 20
-            assert statuses[-1]["sensor_status"]["closed_ref_diagnostic"]["predicate"] == "ref_external_symbol"
+            diagnostic = statuses[-1]["sensor_status"]["closed_ref_diagnostic"]
+            assert diagnostic["predicate"] == "ref_external_symbol"
