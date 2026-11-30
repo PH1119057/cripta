@@ -589,3 +589,12 @@ def test_worker_retries_conflict_with_fresh_proof_only_before_commit(monkeypatch
         if phase in ("proof", "bootstrap"):
             assert "rollback" in calls[:retry]
         assert not any(state["state"] == "BLOCKED" for state in statuses)
+
+
+def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT",str(tmp_path))
+    monkeypatch.setenv("CRIPTA_RELEASE_COMMIT","a"*40)
+    (tmp_path/"COMPONENT_INSTALLED_COMMIT").write_text("a"*40+"\n")
+    assert mod._runtime_actor_verified() is False
