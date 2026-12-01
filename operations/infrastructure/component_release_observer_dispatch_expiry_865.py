@@ -38,7 +38,7 @@ LEGACY = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 OLD_UNIT_SHA = "9b6d124d91d01e788cb021d8a9e152d00619e632ae50d1ae9f2b810c75b056a3"
 _OWNER = Path("/srv/cripta/components/entry_observer")
 _ROOT = _OWNER / "releases" / PAYLOAD
-_CONTROL = _OWNER / ".owner-controller-865-dispatch-expiry-v1"
+_CONTROL = _OWNER / ".owner-controller-865-dispatch-expiry-v2"
 _PREVIOUS_ROOT = _OWNER / "releases" / PREVIOUS
 _REGISTRATION_ROOT = _OWNER / "registration" / PREVIOUS
 _FILE = "component_release_observer_dispatch_expiry_865.py"
@@ -123,9 +123,22 @@ def _directory(path: Path, gid: int, mode: int) -> None:
         _deny("DIRECTORY_IDENTITY_DRIFT")
 
 
-# The separate #925 policy repair belongs to the ENTRY/Gateway activation.
-# Retain Observer's registered consumer inventory until that coordinated rail
-# proves the new policy. No wildcard, no arbitrary source-only exemption.
+# Keep the exact previously reviewed independent component differences.
+# The Observer payload retains its registered source ABI. Gateway files
+# must match the independently deployed #924 source, not arbitrary main.
+_GATEWAY_SOURCE = "a0a9eca0b68fd62c63fe2fae72674cd5052cab1a"
+_GATEWAY_PATHS = {
+    "src/bybit_workbench/component_identity_planner.py",
+    "src/bybit_workbench/gateway_compatibility_865.json",
+    "src/bybit_workbench/gateway_component_manifest.py",
+    "src/bybit_workbench/gateway_delta_865.py",
+    "src/bybit_workbench/gateway_live_components.py",
+    "src/bybit_workbench/gateway_release_probe.py",
+    "src/bybit_workbench/p90l90_real_prearm_evidence.py",
+    "src/bybit_workbench/source_live_identity.py",
+}
+_GATEWAY_ROOT = Path("/srv/cripta/components/gateway/releases") / _GATEWAY_SOURCE
+_GATEWAY_MANIFEST_SHA = "0f85263a13c8bc883b0b2b13ba482e51b1f0d068d587c6cb19152dc453c979e4"
 _R06_POLICY_SOURCE = "8928e599d8b778ea8223e1119bda27b828017b01"
 _R06_POLICY_PATHS = {
     "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
@@ -137,14 +150,41 @@ def verify_payload_delta(stage: Any, head: str) -> None:
     changed = set(stage._git_read(
         "diff", "--name-only", PAYLOAD, head, "--", "src", *_REQUIRED, _UNIT_SOURCE
     ).decode().splitlines())
-    if changed != _R06_POLICY_PATHS:
+    if changed != _R06_POLICY_PATHS | _GATEWAY_PATHS:
         _deny("UNREVIEWED_OBSERVER_CLOSURE_DELTA")
-    for path in sorted(changed):
+    for path in sorted(_R06_POLICY_PATHS):
         if (stage._git_read("show", head+":"+path)
                 != stage._git_read("show", _R06_POLICY_SOURCE+":"+path)
                 or stage._git_read("show", PAYLOAD+":"+path)
                 != stage._git_read("show", PREVIOUS+":"+path)):
             _deny("R06_POLICY_INDEPENDENT_BYTE_DRIFT")
+    for path in sorted(_GATEWAY_PATHS):
+        # ls-tree preserves mode, blob identity and exact absence of paths
+        # which did not exist in the earlier Observer payload.
+        current = stage._git_read("ls-tree", head, "--", path)
+        reviewed = stage._git_read("ls-tree", _GATEWAY_SOURCE, "--", path)
+        retained = stage._git_read("ls-tree", PAYLOAD, "--", path)
+        previous = stage._git_read("ls-tree", PREVIOUS, "--", path)
+        if not reviewed or current != reviewed or retained != previous:
+            _deny("GATEWAY_INDEPENDENT_BYTE_DRIFT")
+
+
+def verify_gateway_independent_bytes(stage: Any) -> None:
+    gid = grp.getgrnam("cripta").gr_gid
+    _directory(_GATEWAY_ROOT, gid, 0o550)
+    raw = _regular(_GATEWAY_ROOT / "GATEWAY_COMPONENT_MANIFEST.json", 0, gid, 0o440)
+    if _hash(raw) != _GATEWAY_MANIFEST_SHA:
+        _deny("GATEWAY_INDEPENDENT_MANIFEST_DRIFT")
+    manifest = json.loads(raw)
+    if (manifest.get("schema") != "CRIPTA_GATEWAY_COMPONENT_V1"
+            or manifest.get("source_commit") != _GATEWAY_SOURCE
+            or manifest.get("global_cohort") != LEGACY):
+        _deny("GATEWAY_INDEPENDENT_MANIFEST_IDENTITY")
+    for path in sorted(_GATEWAY_PATHS):
+        data = _regular(_GATEWAY_ROOT / path, 0, gid, 0o440)
+        if (data != stage._git_read("show", _GATEWAY_SOURCE+":"+path)
+                or manifest["source_files"].get(path) != _hash(data)):
+            _deny("GATEWAY_INDEPENDENT_INSTALLED_BYTES_DRIFT")
 
 
 def _context() -> tuple[Any, Any, Any, dict[str, Any]]:
@@ -161,7 +201,7 @@ def _context() -> tuple[Any, Any, Any, dict[str, Any]]:
     if (set(seal) != {"schema", "payload", "reviewed_head", "main",
                       "controller_sha256", "ci_pass", "candidate_receipt",
                       "candidate_receipt_sha256"}
-            or seal["schema"] != "ENTRY_OBSERVER_DISPATCH_EXPIRY_CONTROLLER_865_V1"
+            or seal["schema"] != "ENTRY_OBSERVER_DISPATCH_EXPIRY_CONTROLLER_865_V2"
             or seal["payload"] != PAYLOAD or seal["controller_sha256"] != _hash(raw)
             or any(not _SHA.fullmatch(str(seal[k])) for k in ("reviewed_head","main"))
             or type(seal["ci_pass"]) is not int or seal["ci_pass"] < 9
@@ -199,6 +239,7 @@ def _context() -> tuple[Any, Any, Any, dict[str, Any]]:
             or stage._git_read("show",seal["reviewed_head"]+":"+_REPO_FILE) != raw):
         _deny("REVIEWED_CONTROLLER_OR_CLOSURE_DRIFT")
     verify_payload_delta(stage, head)
+    verify_gateway_independent_bytes(stage)
     receipt_path = (Path("/data/cripta/research/testenvs/p90_causal_candidate_865/runs")
                     / seal["candidate_receipt"])
     rr = receipt_path.read_bytes()
