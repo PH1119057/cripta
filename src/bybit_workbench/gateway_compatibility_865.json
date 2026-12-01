@@ -1,0 +1,263 @@
+{
+  "review_base": "6fc6d6e5e75ce0442a109b5160168f3a689385d1",
+  "source_only": {
+    "operations/infrastructure/component_release_bundle.py": {
+      "blob": "9f5cace5adf71bc8a30e9c31f0fa19756257d143",
+      "role": "COMPONENT_CANDIDATE_TOOLING",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_cutover.py": {
+      "blob": "b75fa68211d3eb39d6842bf8a94b09df0f88c5c7",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_identity.py": {
+      "blob": "a71c7de58361b40feb58a91cda9207aec8cab159",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_legacy_prepare.py": {
+      "blob": "10c812625a28357aa8048a12e0b0c6b8c58ca174",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_new_install.py": {
+      "blob": "0a5309f9956be64eb3d115f7071ea2455d902d83",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_offline_stage.py": {
+      "blob": "5fbccadbf29484773ea62e664aeb8e65e66e4237",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_owner_preflight.py": {
+      "blob": "94a0f8eb2c0c1b58f02aed138de6e13442c9797c",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_process_readback.py": {
+      "blob": "5d570250eb7083cfdb590797759b06965c5074c2",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_rollback_attestation.py": {
+      "blob": "96a14cc0cc1f18d33f456adc4e607d33fcd4fd7a",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_rollback_inventory.py": {
+      "blob": "01a597bcc671422ca13f08f1867f72c26b60db42",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_root_bootstrap.py": {
+      "blob": "3900031d64c59b541fa0824ce9be04bc8e672882",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_signed_preflight.py": {
+      "blob": "03c5e74ab3ee648eee17026ea17b87c3d4d18eac",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_transition.py": {
+      "blob": "fca8176f05e46132aef34d59bdc65c582f348490",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_unit_binding.py": {
+      "blob": "7d2c0078207903dfe87b9a83cb0463a154732da4",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_exit_unit_spec.py": {
+      "blob": "30b3e5f9280c52f1f4aa3bd931c3e791e52845b3",
+      "role": "EXIT_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_inventory.py": {
+      "blob": "fdf196602eb20268ed3d80b5201d67e06583402e",
+      "role": "COMPONENT_CANDIDATE_TOOLING",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_market_source_recovery_865.py": {
+      "blob": "f91c32c7a658c1914a24b5e863c7099bc8c6dd0a",
+      "role": "MARKET_SOURCE_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_market_source_recovery_v2_865.py": {
+      "blob": "8cdc4d73b39bc394833a79825dc319975effa511",
+      "role": "MARKET_SOURCE_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_market_source_stage.py": {
+      "blob": "b29c2572dd9199eef9e20a27232743b947d7ee6c",
+      "role": "MARKET_SOURCE_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_market_source_transition.py": {
+      "blob": "a25c96b0b4003c0d6d8aadff02fb30f0972a5957",
+      "role": "MARKET_SOURCE_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_observer_865.py": {
+      "blob": "bc5fec73086af87cfdabee853b0b450d90c255c0",
+      "role": "OBSERVER_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_observer_closed_ref_recovery_865.py": {
+      "blob": "cb0debfdcd1f8f8c713480d0b86e7424855037d0",
+      "role": "OBSERVER_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_observer_resume_v3_865.py": {
+      "blob": "f71d13be03e9bbc69051d433fc1c4145d2234f10",
+      "role": "OBSERVER_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/management_controller_closure_865.py": {
+      "blob": "b0cc57cd408676526925d72f0d8e5bef1407cbeb",
+      "role": "MANAGEMENT_CLOSURE_INSTALLER",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/p90_account_generation_index_migration_865.py": {
+      "blob": "8075612a74fdf28d8cf85bdcd0f7398be06036bb",
+      "role": "POSTGRESQL_MIGRATION_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/p90_account_generation_index_regression_865.py": {
+      "blob": "28abdcbae41060e2b979c51fe5ba39ce6ceb44eb",
+      "role": "POSTGRESQL_MIGRATION_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/sub_account_safety_start_865.py": {
+      "blob": "7a2c4702e79e7ef57ccdf54d97bfac9c85dce80e",
+      "role": "SUB_OBSERVATION_RELEASE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_plan.py": {
+      "blob": "0468c5a2b5e3bb0b92da000d0cfae4ebe3d65633",
+      "role": "SOURCE_ONLY_SCOPE_PLANNER",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    }
+  },
+  "component_paths": {
+    "operations/connectivity/p90_real_persistent_trail.py": "EXIT",
+    "operations/infrastructure/exit_component_requirements.lock": "EXIT",
+    "operations/infrastructure/observer_component_requirements.lock": "OBSERVER",
+    "operations/monitoring/r06_pg_only_entry.py": "OBSERVER",
+    "src/bybit_workbench/market_data/bybit_daily_price_archive_audit.py": "OBSERVER",
+    "src/bybit_workbench/market_data/entry_publication_reader.py": "OBSERVER",
+    "operations/monitoring/native_public_trade_source.py": "MARKET_SOURCE",
+    "operations/monitoring/public_market_source_union_capture.py": "MARKET_SOURCE",
+    "src/bybit_workbench/market_data/market_publication.py": "MARKET_SOURCE",
+    "src/bybit_workbench/market_data/public_closed_candle_refs.py": "MARKET_SOURCE",
+    "src/bybit_workbench/market_data/publication_compact_refs.py": "MARKET_SOURCE",
+    "src/bybit_workbench/market_data/public_source_second_store.py": "MARKET_SOURCE"
+  },
+  "migration_paths": {
+    "operations/sql/20261128_p90_account_generation_lookup_index.sql": "9a0234214fbb6481bab10fdb913701e635e8d7ab",
+    "operations/sql/rollback/20261128_p90_account_generation_lookup_index.sql": "b886fb1988960310221a4bdb7d14113d0bb668f4"
+  },
+  "shared_modules": {
+    "market_publication.py": {
+      "api": "publish_market_source_second(connection, *, source_session_id, producer_release_commit, symbols, timeframes, public_requirements, original_optional_transport_epochs, observed_at; new producer adds scoped_invalidated_after, publication_commit_guard, publication_committed)",
+      "format": "immutable market_publications, WATERMARKS_ONLY, native/closed/compact refs",
+      "owner": "MARKET_SOURCE",
+      "consumer": "EntryPublicationPin; no consumer publishes",
+      "sha256": {
+        "GLOBAL_RUNTIME": "c92bfc630bf6b04d93e5dd8d8a8801b11e433b0a342f72c15d4afcf5dc0c1a1e",
+        "EXIT": "c92bfc630bf6b04d93e5dd8d8a8801b11e433b0a342f72c15d4afcf5dc0c1a1e",
+        "MARKET_SOURCE": "921790a71654535fc6bd55e6c2c2d32b4d56c8fb44bdf6fd625803eb85c25524",
+        "OBSERVER": "921790a71654535fc6bd55e6c2c2d32b4d56c8fb44bdf6fd625803eb85c25524"
+      }
+    },
+    "public_closed_candle_refs.py": {
+      "api": "collect_instrument_closed_candle_references(connection, *, as_of_second, requirements)",
+      "format": "instrument/timeframe keys; UTC closed_at; required, freshness_seconds, history_required_bars, history_window, status",
+      "owner": "MARKET_SOURCE",
+      "consumer": "EntryPublication reader; no consumer runs producer collector",
+      "sha256": {
+        "GLOBAL_RUNTIME": "228c511734d9bd7d9df4862a1a2c8f291d0455f70d9b008176309c5ace8241d8",
+        "EXIT": "228c511734d9bd7d9df4862a1a2c8f291d0455f70d9b008176309c5ace8241d8",
+        "MARKET_SOURCE": "a67ac86f1142ffbf0f5f4c58ed798e913b6b9dcd0c3446294dbc4b1ff0cb5db4",
+        "OBSERVER": "a67ac86f1142ffbf0f5f4c58ed798e913b6b9dcd0c3446294dbc4b1ff0cb5db4"
+      }
+    },
+    "publication_compact_refs.py": {
+      "api": "collect_compact_public_references(connection, *, source_session_id, as_of_second, requirements; new optional scoped_invalidated_after)",
+      "format": "source_session_id, instrument_id, observed_second, source_time_max, quality/TTL; COMPACT_ONLY_NOT_NATIVE",
+      "owner": "MARKET_SOURCE",
+      "consumer": "downstream read models; no consumer runs producer collector",
+      "sha256": {
+        "GLOBAL_RUNTIME": "43356810507cfac4382ee9f92e0818c8155fdb532551abf0f37576588f7488d5",
+        "EXIT": "43356810507cfac4382ee9f92e0818c8155fdb532551abf0f37576588f7488d5",
+        "MARKET_SOURCE": "87e1356c587a7e4e9bd6df7a4c5065f32f0bed4e94a0e2543e976f036afb2d0f",
+        "OBSERVER": "87e1356c587a7e4e9bd6df7a4c5065f32f0bed4e94a0e2543e976f036afb2d0f"
+      }
+    },
+    "public_source_second_store.py": {
+      "api": "PublicSecondAccumulator.accept, ready_seconds, mark_committed, invalidate_book/market/ticker; new scoped pending/ticker invalidation; persist_compact_source_seconds(connection, *, rows, producer_release_commit)",
+      "format": "immutable physical source-session/instrument/second PK, ticker/book dict, ticker_field_times, trade_count/liquidation_count decimal strings",
+      "owner": "MARKET_SOURCE",
+      "consumer": "publication_compact_refs in producer; consumer reads refs",
+      "sha256": {
+        "GLOBAL_RUNTIME": "ee70ec4bb85d5d1232bee45da0c52b9859195a31ba018eec7fe3dfe70acecf4b",
+        "EXIT": "ee70ec4bb85d5d1232bee45da0c52b9859195a31ba018eec7fe3dfe70acecf4b",
+        "MARKET_SOURCE": "4e2f223c7d36ac0e150f5cf97714feaf4d3d33ba1a2fd3f40d0d66f6db7df0c7",
+        "OBSERVER": "4e2f223c7d36ac0e150f5cf97714feaf4d3d33ba1a2fd3f40d0d66f6db7df0c7"
+      }
+    },
+    "entry_publication_reader.py": {
+      "api": "read_entry_publication_pin(connection, *, observed_at, accepted_producer_commits, max_publication_age, symbols, intervals; Observer adds optional observer_closed_ref_wait=False); seed, original_suffix unchanged",
+      "format": "EntryPublicationPin same fields, history_verified false; actual Observer extra closed-ref wait only",
+      "owner": "OBSERVER",
+      "consumer": "Observer/Exit/global readers; exact physical source pin",
+      "sha256": {
+        "GLOBAL_RUNTIME": "76bd4bc367954791493168400031193bc88b9227bb83d95eb5a6c561d419536b",
+        "EXIT": "76bd4bc367954791493168400031193bc88b9227bb83d95eb5a6c561d419536b",
+        "MARKET_SOURCE": "76bd4bc367954791493168400031193bc88b9227bb83d95eb5a6c561d419536b",
+        "OBSERVER": "a95efc3c4cfce308f9f389c6b903f7f69c338e4ea04c1159a63b2947c2c30a09"
+      }
+    }
+  },
+  "producer_only_symbols": [
+    "publish_market_source_second",
+    "collect_instrument_closed_candle_references",
+    "collect_compact_public_references",
+    "PublicSecondAccumulator",
+    "persist_compact_source_seconds"
+  ],
+  "observed_integration": {
+    "state": "PASS",
+    "publication_id": 995775,
+    "pin_digest": "4e6642fd57c68c46f5e6ad7e1c822e5a079b52276e15526fa66dcfeba5b974f7",
+    "reader_versions": 4,
+    "reader_closed_scopes": 10,
+    "producer_closed_refs": 15,
+    "producer_compact_source_seconds": {
+      "PUBLIC_TRADE": 5,
+      "TICKER": 5
+    },
+    "read_only": true
+  },
+  "gateway_owned_paths": [
+    "src/bybit_workbench/component_identity_planner.py",
+    "src/bybit_workbench/gateway_live_components.py",
+    "src/bybit_workbench/gateway_delta_865.py",
+    "src/bybit_workbench/gateway_compatibility_865.json",
+    "src/bybit_workbench/source_live_identity.py",
+    "operations/infrastructure/component_release_plan.py",
+    "src/bybit_workbench/p90l90_real_prearm_evidence.py",
+    "operations/implementation/control_p90l90_real_v3_prearm.py",
+    "operations/dashboard/app.py",
+    "src/bybit_workbench/gateway_component_manifest.py",
+    "operations/infrastructure/gateway_component_deploy_865.py",
+    "operations/infrastructure/gateway_prearm_operator.py",
+    "operations/systemd/cripta-gateway-dashboard.service.in",
+    "operations/systemd/cripta-gateway-prearm@.service.in",
+    "src/bybit_workbench/p90_readiness_view.py",
+    "src/bybit_workbench/gateway_release_probe.py"
+  ]
+}

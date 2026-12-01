@@ -1,0 +1,293 @@
+"""#865 current installed component/consumer identity, independently of cohort.
+
+No privileged helper, systemd mutation, Exchange operation or DB write.
+The accepted component manifests are pinned as immutable evidence for Stage B;
+a new component requires a new reviewed compatibility contract, not a relaxed
+comparison with the global release commit.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from bybit_workbench.component_identity_planner import (
+    SHA,
+    digest,
+    read_root_file,
+    require,
+)
+
+GLOBAL = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+MARKET = "b41a00ebd84d1b9d46a8d35e8766c90600192992"
+OBSERVER = "f77943c3695f4d297d11c2053f4a720ffad33522"
+EXIT = "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869"
+BASE = Path("/srv/cripta")
+RELEASE_STATE = Path("/var/lib/cripta/release")
+SUB = "ta-853ac5fcd58185697396d33cd57459fa"
+GLOBAL_ROOT = BASE / "runtime/releases" / GLOBAL
+
+
+@dataclass(frozen=True, slots=True)
+class ComponentSpec:
+    owner: str
+    commit: str
+    root: Path
+    manifest: str
+    manifest_sha256: str
+    root_mode: int
+    file_mode: int
+    unit: str
+    entrypoint: str
+    cohort: str
+    env_path: str
+    marker_key: str | None = None
+
+
+MARKET_ROOT = BASE / "components/market_source/releases" / MARKET
+OBSERVER_ROOT = BASE / "components/entry_observer/releases" / OBSERVER
+EXIT_ROOT = BASE / "components/exit/releases" / EXIT
+SPECS = (
+    ComponentSpec("MARKET_SOURCE", MARKET, MARKET_ROOT, "COMPONENT_SOURCE_MANIFEST.json",
+        "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
+        0o550, 0o440, "cripta-native-public-trade-source.service",
+        "operations/monitoring/native_public_trade_source.py", MARKET,
+        str(MARKET_ROOT / "src") + ":" + str(MARKET_ROOT)),
+    ComponentSpec("OBSERVER", OBSERVER, OBSERVER_ROOT, "COMPONENT_MANIFEST.json",
+        "a6799127cc3fc7200a5703a1b78ce06646c58998155192482a7064578b64be7f",
+        0o550, 0o440, "cripta-universal-entry-observer.service",
+        "operations/monitoring/universal_entry_shadow.py", OBSERVER,
+        str(OBSERVER_ROOT / "src") + ":" + str(OBSERVER_ROOT), "source_sha256"),
+    ComponentSpec("EXIT", EXIT, EXIT_ROOT, "EXIT_COMPONENT_PREPARED.json",
+        "8ed8daf1354ecf9ffd9680d1c79ba9ac4f25ecf254edf65ddf33b2c8247ef137",
+        0o750, 0o640, "cripta-universal-exit-consumer.service",
+        "operations/connectivity/universal_exit_consumer.py", GLOBAL,
+        str(EXIT_ROOT / "src") + ":" + str(EXIT_ROOT / "operations/connectivity"),
+        "blob_sha256"),
+)
+UNITS = ("cripta-universal-entry-consumer.service",
+         "cripta-universal-entry-consumer@" + SUB + ".service")
+FIELDS = ("MainPID", "NRestarts", "ActiveState", "SubState", "ExecStart",
+          "WorkingDirectory", "User", "Group", "NeedDaemonReload", "DropInPaths",
+          "ExecMainStartTimestampMonotonic")
+ENV_KEYS = frozenset({"CRIPTA_RELEASE_COMMIT", "CRIPTA_EXIT_COMPONENT_COMMIT",
+                      "CRIPTA_RUNTIME_ROOT", "PYTHONPATH"})
+
+
+def gid() -> int:
+    import importlib
+    return int(importlib.import_module("grp").getgrnam("cripta").gr_gid)
+
+
+def directory(root: Path, mode: int) -> None:
+    s = root.lstat()
+    require(root.resolve() == root and stat.S_ISDIR(s.st_mode)
+            and (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)) == (0, gid(), mode),
+            "COMPONENT_DIRECTORY_DRIFT:" + str(root))
+
+
+def file_digest(path: Path, mode: int) -> str:
+    return digest(read_root_file(path, gid=gid(), mode=mode))
+
+
+def tree_digest(root: Path, *, skip: str) -> tuple[str, int]:
+    """MarketSource's existing physical tree format, with ownership checks."""
+    h = hashlib.sha256()
+    count = 0
+    for parent, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        for name in dirs + files:
+            p = Path(parent) / name
+            rel = p.relative_to(root).as_posix()
+            if rel == skip:
+                continue
+            s = p.lstat()
+            mode = stat.S_IMODE(s.st_mode)
+            require(s.st_uid == 0 and s.st_gid == gid(), "COMPONENT_OWNER_DRIFT:" + rel)
+            if stat.S_ISDIR(s.st_mode):
+                require(mode == 0o550, "COMPONENT_DIR_MODE:" + rel)
+                kind, detail = "D", ""
+            elif stat.S_ISREG(s.st_mode):
+                require(mode in (0o440, 0o550), "COMPONENT_FILE_MODE:" + rel)
+                kind, detail = "F", digest(p.read_bytes())
+            elif stat.S_ISLNK(s.st_mode):
+                kind, detail = "L", os.readlink(p)
+                require(rel.startswith(".venv/")
+                        and (not detail.startswith("/") or detail == "/usr/bin/python3")
+                        and (p.resolve().is_relative_to(root) or
+                             p.resolve() == Path("/usr/bin/python3").resolve()),
+                        "COMPONENT_SYMLINK_DRIFT:" + rel)
+            else:
+                raise ValueError("COMPONENT_SPECIAL_FILE:" + rel)
+            h.update(json.dumps([rel, kind, mode, s.st_size if kind == "F" else 0, detail],
+                                separators=(",", ":"), ensure_ascii=True).encode() + b"\n")
+            count += 1
+    return h.hexdigest(), count
+
+
+def manifest_files(spec: ComponentSpec) -> tuple[dict[str, Any], dict[str, str]]:
+    directory(spec.root, spec.root_mode)
+    raw = read_root_file(spec.root / spec.manifest, gid=gid(), mode=spec.file_mode)
+    require(digest(raw) == spec.manifest_sha256, "COMPONENT_MANIFEST_DIGEST:" + spec.owner)
+    record = json.loads(raw)
+    require(record.get("source_commit") == spec.commit, "COMPONENT_MANIFEST_COMMIT:" + spec.owner)
+    if spec.owner == "MARKET_SOURCE":
+        require(record.get("schema") == "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2"
+                and read_root_file(spec.root / "INSTALLED_COMMIT", gid=gid(), mode=0o440)
+                == (spec.commit + "\n").encode(), "MARKET_SOURCE_MARKER")
+        tree_hash, count = tree_digest(spec.root, skip=spec.manifest)
+        require(tree_hash == record.get("content_tree_sha256")
+                and count == record.get("content_entry_count"), "MARKET_SOURCE_TREE_DRIFT")
+        source = {p.relative_to(spec.root).as_posix(): digest(p.read_bytes())
+                  for part in ("src", "operations") for p in (spec.root / part).rglob("*")
+                  if p.is_file()}
+        require(all(source.get(p) == v for p, v in record["overlay_sha256"].items()),
+                "MARKET_SOURCE_OVERLAY_DRIFT")
+        return record, source
+    assert spec.marker_key is not None
+    pinned = record[spec.marker_key]
+    require(isinstance(pinned, dict) and spec.entrypoint in pinned,
+            "COMPONENT_SOURCE_FILE_SET:" + spec.owner)
+    actual = {p.relative_to(spec.root).as_posix()
+              for part in ("src", "operations") for p in (spec.root / part).rglob("*")
+              if p.is_file()}
+    require(actual == set(pinned), "COMPONENT_EXTRA_OR_MISSING_FILE:" + spec.owner)
+    for relative, expected in pinned.items():
+        require(file_digest(spec.root / relative, spec.file_mode) == expected,
+                "COMPONENT_SOURCE_DRIFT:" + relative)
+    if spec.owner == "OBSERVER":
+        require(record.get("schema") == "ENTRY_OBSERVER_CLOSED_REF_COMPONENT_865_V2"
+                and record.get("producer_commit") == MARKET
+                and read_root_file(spec.root / "COMPONENT_INSTALLED_COMMIT",
+                                   gid=gid(), mode=0o440) == (spec.commit + "\n").encode(),
+                "OBSERVER_COMPONENT_MARKER")
+    else:
+        binding = spec.root.parent / (".unit-binding-" + spec.commit)
+        directory(binding, 0o750)
+        raw_binding = read_root_file(binding / "UNIT_BINDING_PREPARED.json", gid=gid(), mode=0o640)
+        require(digest(raw_binding) ==
+                "524782f584a140a22819c83d9d9f2697a26a59e4604b5c4dc67574d429600da0",
+                "EXIT_UNIT_BINDING_DIGEST")
+        row = json.loads(raw_binding)
+        require(row.get("component_source_commit") == spec.commit
+                and row.get("source_epoch_compatibility_commit") == spec.cohort
+                and row.get("component_root") == str(spec.root)
+                and file_digest(binding / "pinned_exit_corrected.service", 0o640)
+                == row.get("corrected_unit_sha256"), "EXIT_UNIT_BINDING_IDENTITY")
+    return record, pinned
+
+
+def systemd(unit: str) -> dict[str, str]:
+    raw = subprocess.check_output(["systemctl", "show", "--no-pager",
+        *["--property=" + f for f in FIELDS], unit], text=True, timeout=5)
+    return dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+
+
+def proc_identity(pid: int) -> tuple[list[str], Path, dict[str, str], int]:
+    root = Path("/proc") / str(pid)
+    cmd = [x.decode() for x in (root / "cmdline").read_bytes().split(b"\0") if x]
+    env = {}
+    for item in (root / "environ").read_bytes().split(b"\0"):
+        key, _, value = item.partition(b"=")
+        if key.decode(errors="ignore") in ENV_KEYS:
+            env[key.decode()] = value.decode()
+    start = int((root / "stat").read_text().rsplit(")", 1)[1].split()[19])
+    return cmd, (root / "cwd").resolve(), env, start
+
+
+def check_loaded(*, unit: str, root: Path, script: str, cohort: str,
+                 component: str | None, pythonpath: str, argv_prefix: list[str],
+                 command_prefix: list[str]) -> dict[str, object]:
+    before = systemd(unit)
+    require(before.get("ActiveState") == "active" and before.get("SubState") == "running"
+            and before.get("NeedDaemonReload") == "no" and before.get("NRestarts") == "0"
+            and before.get("DropInPaths") == "" and before.get("User") == "cripta"
+            and before.get("Group") == "cripta", "COMPONENT_SYSTEMD_STATE:" + unit)
+    require(before.get("WorkingDirectory") in (str(root), "/srv/cripta/runtime/current")
+            and (root == GLOBAL_ROOT or before["WorkingDirectory"] == str(root)),
+            "COMPONENT_WORKING_DIRECTORY:" + unit)
+    expected_command = "argv[]=" + " ".join(command_prefix) + " ; ignore_errors=no ;"
+    require(expected_command in before.get("ExecStart", "")
+            and before["ExecStart"].count("argv[]=") == 1, "COMPONENT_EXECSTART:" + unit)
+    pid = int(before["MainPID"])
+    require(pid > 0, "COMPONENT_PID:" + unit)
+    cmd, cwd, env, ticks = proc_identity(pid)
+    require(cmd == argv_prefix and cwd == root and env.get("PYTHONPATH") == pythonpath
+            and env.get("CRIPTA_RELEASE_COMMIT") == cohort and ticks > 0,
+            "COMPONENT_PROCESS_IDENTITY:" + unit)
+    if component is not None:
+        require(env.get("CRIPTA_EXIT_COMPONENT_COMMIT") == component
+                and env.get("CRIPTA_RUNTIME_ROOT") == str(root), "EXIT_COMPONENT_IDENTITY")
+    require(systemd(unit) == before and proc_identity(pid)[3] == ticks,
+            "COMPONENT_PROCESS_CHANGED:" + unit)
+    return {"unit": unit, "pid": pid, "start_ticks": ticks, "nrestarts": 0,
+            "cohort": cohort, "root": str(root), "entrypoint": script}
+
+
+def observe_components() -> dict[str, dict[str, Any]]:
+    """Observe actual root-owned manifests and actual current processes."""
+    result: dict[str, dict[str, Any]] = {}
+    for spec in SPECS:
+        record, files = manifest_files(spec)
+        python = str(spec.root / ".venv/bin/python")
+        script = str(spec.root / spec.entrypoint)
+        argv = [python, "-B", script] if spec.owner == "OBSERVER" else [python, script]
+        command = ["/usr/bin/env", "CRIPTA_RELEASE_COMMIT=" + spec.commit, *argv] if (
+            spec.owner == "MARKET_SOURCE") else argv
+        live = check_loaded(unit=spec.unit, root=spec.root, script=spec.entrypoint,
+                            cohort=spec.cohort,
+                            component=spec.commit if spec.owner == "EXIT" else None,
+                            pythonpath=spec.env_path, argv_prefix=argv, command_prefix=command)
+        result[spec.owner] = {**live, "component_commit": spec.commit,
+                             "manifest_sha256": spec.manifest_sha256, "source_files": files}
+    current = BASE / "runtime/current"
+    require(current.resolve() == GLOBAL_ROOT
+            and (current / "INSTALLED_COMMIT").read_text().strip() == GLOBAL
+            and (RELEASE_STATE / "INSTALLED_COMMIT").read_text().strip() == GLOBAL,
+            "GLOBAL_RUNTIME_IDENTITY")
+    for owner, unit in zip(("MAIN_CONSUMER", "SUB_CONSUMER"), UNITS, strict=True):
+        script = "operations/connectivity/universal_entry_consumer.py"
+        prefix = [str(current / ".venv/bin/python"), str(current / script)]
+        if owner == "SUB_CONSUMER":
+            prefix.append("--sub-account=" + SUB)
+        live = check_loaded(unit=unit, root=GLOBAL_ROOT, script=script, cohort=GLOBAL,
+                            component=None, pythonpath=str(current / "src") + ":" +
+                            str(current / ".venv/lib/python3.12/site-packages"),
+                            argv_prefix=prefix, command_prefix=prefix)
+        result[owner] = {**live, "component_commit": GLOBAL}
+    return result
+
+
+def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
+                  observer_status: dict[str, Any], exit_status: dict[str, Any],
+                  now: datetime) -> None:
+    require(SHA.fullmatch(global_commit) is not None, "GLOBAL_COHORT_FORMAT")
+    for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
+        require(identities.get(owner, {}).get("component_commit") == global_commit
+                and identities[owner].get("cohort") == global_commit,
+                "CONSUMER_COHORT_MISMATCH:" + owner)
+    observer = identities.get("OBSERVER", {})
+    exit_owner = identities.get("EXIT", {})
+    require(observer.get("component_commit") == OBSERVER
+            and observer.get("cohort") == OBSERVER
+            and observer_status.get("source_commit") == OBSERVER,
+            "OBSERVER_COMPONENT_IDENTITY")
+    require(exit_owner.get("component_commit") == EXIT
+            and exit_owner.get("cohort") == global_commit
+            and exit_status.get("release_commit") == global_commit,
+            "EXIT_COMPONENT_AND_COHORT_IDENTITY")
+    for label, payload, field, limit in (
+        ("OBSERVER", observer_status, "updated_at", 15),
+        ("EXIT", exit_status, "observed_at", 5),
+    ):
+        at = datetime.fromisoformat(str(payload.get(field) or ""))
+        require(at.tzinfo is not None
+                and 0 <= (now - at.astimezone(UTC)).total_seconds() <= limit,
+                "STALE_COMPONENT_STATUS:" + label)

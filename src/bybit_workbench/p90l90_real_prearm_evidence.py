@@ -177,6 +177,7 @@ def _release_identity_evidence(
         "source_clean": True,
         "dashboard_ui_commit": source_identity.dashboard_ui_commit,
         "source_delta_paths": list(source_identity.changed_paths),
+        "gateway_component": source_identity.gateway_evidence,
     }
 
 
@@ -520,6 +521,16 @@ def prepare_p90l90_real_v3_prearm_evidence(
         "Universal Entry observer status",
     )
     observer_checked_at = datetime.now(UTC)
+    gateway = identity.get("gateway_component")
+    observer_commit = release_commit
+    if isinstance(gateway, dict):
+        from bybit_workbench.gateway_live_components import check_cohorts
+
+        check_cohorts(gateway["component_identities"], global_commit=release_commit,
+                      observer_status=observer, exit_status=_read_json(
+                          Path("/var/lib/cripta-p90-r06-exit/status.json"), "Exit cohort"),
+                      now=datetime.now(UTC))
+        observer_commit = str(gateway["component_identities"]["OBSERVER"]["component_commit"])
     observer_at = datetime.fromisoformat(str(observer.get("updated_at") or ""))
     _require(observer_at.tzinfo is not None, "observer timestamp invalid")
     observer_symbols = cast(list[object], observer.get("symbols") or [])
@@ -529,7 +540,7 @@ def prepare_p90l90_real_v3_prearm_evidence(
     _require(
         observer.get("state") in {"RUNNING", "R06_PG_NO_ORDER_SOURCE_ONLY"}
         and observer.get("observer_ready") is True
-        and observer.get("source_commit") == release_commit
+        and observer.get("source_commit") == observer_commit
         and observer_active_strategies == 2
         and set(observer_symbols) == set().union(*ALLOWED_SYMBOLS.values())
         and len(observer_entry_plans) == 2

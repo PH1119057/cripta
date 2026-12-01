@@ -1,0 +1,18 @@
+[Unit]
+Description=Cripta Gateway PREARM %i
+After=cripta-dashboard.service
+
+[Service]
+Type=oneshot
+User=cripta
+Group=cripta
+WorkingDirectory=@GATEWAY_ROOT@
+Environment=PYTHONPATH=@GATEWAY_ROOT@/src:@GATEWAY_ROOT@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/local/libexec/cripta-gateway-prearm %i
+RestartSec=100ms
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
