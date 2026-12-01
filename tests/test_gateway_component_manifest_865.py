@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from bybit_workbench.component_identity_planner import IdentityBlocked, canonical, digest
 from bybit_workbench import gateway_component_manifest as manifest
+from bybit_workbench.component_identity_planner import IdentityBlocked, canonical, digest
 from bybit_workbench.gateway_component_manifest import checked_seal
 
 
