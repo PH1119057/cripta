@@ -304,26 +304,103 @@ def test_expiry_degraded_state_has_exact_identity_and_age():
             controller._ready_status(bad)
 
 
-def test_payload_delta_exact_policy_only():
-    class Stage:
-        changed = set(controller._R06_POLICY_PATHS)
-        bad = False
+class DeltaStage:
+    def __init__(self):
+        self.changed = controller._R06_POLICY_PATHS | controller._GATEWAY_PATHS
+        self.overrides = {}
 
-        def _git_read(self, op, *args):
-            if op == "diff":
-                return "\n".join(sorted(self.changed)).encode()
+    def _git_read(self, op, *args):
+        if op == "diff":
+            return "\n".join(sorted(self.changed)).encode()
+        if op == "ls-tree":
+            commit, _, path = args
+            assert path in controller._GATEWAY_PATHS
+            # Six newly introduced modules were absent in the old payload.
+            retained = path.endswith(("p90l90_real_prearm_evidence.py",
+                                      "source_live_identity.py"))
+            if commit in (controller.PAYLOAD, controller.PREVIOUS):
+                default = b"old blob" if retained else b""
+            else:
+                default = b"reviewed gateway blob"
+        else:
+            assert op == "show"
             commit, path = args[0].split(":", 1)
             assert path in controller._R06_POLICY_PATHS
-            if commit in (controller.PAYLOAD, controller.PREVIOUS):
-                return b"retained-observer"
-            return b"wrong" if self.bad and commit == "head" else b"reviewed-policy"
+            default = (b"retained-observer" if commit in
+                       (controller.PAYLOAD, controller.PREVIOUS) else b"reviewed-policy")
+        return self.overrides.get((commit, path), default)
 
-    stage = Stage()
-    controller.verify_payload_delta(stage, "head")
-    stage.bad = True
+
+def test_payload_delta_exact_independent_components():
+    controller.verify_payload_delta(DeltaStage(), "head")
+
+
+@pytest.mark.parametrize("path", sorted(controller._R06_POLICY_PATHS))
+def test_payload_delta_policy_tamper(path):
+    stage = DeltaStage()
+    stage.overrides["head", path] = b"wrong"
     with pytest.raises(RuntimeError, match="R06_POLICY_INDEPENDENT_BYTE_DRIFT"):
         controller.verify_payload_delta(stage, "head")
-    stage.bad = False
-    stage.changed.add("src/bybit_workbench/other.py")
+
+
+@pytest.mark.parametrize("path", sorted(controller._GATEWAY_PATHS))
+@pytest.mark.parametrize("commit", ["head", controller.PAYLOAD, controller._GATEWAY_SOURCE])
+def test_payload_delta_gateway_tamper(path, commit):
+    stage = DeltaStage()
+    stage.overrides[commit, path] = b"wrong"
+    with pytest.raises(RuntimeError, match="GATEWAY_INDEPENDENT_BYTE_DRIFT"):
+        controller.verify_payload_delta(stage, "head")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_payload_delta_exact_path_set(missing):
+    stage = DeltaStage()
+    if missing:
+        stage.changed.remove(sorted(controller._GATEWAY_PATHS)[0])
+    else:
+        stage.changed.add("src/bybit_workbench/other.py")
     with pytest.raises(RuntimeError, match="UNREVIEWED_OBSERVER_CLOSURE_DELTA"):
         controller.verify_payload_delta(stage, "head")
+
+
+def test_gateway_installed_bytes_exact(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(controller, "_GATEWAY_ROOT", tmp_path)
+    monkeypatch.setattr(controller.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=107))
+    monkeypatch.setattr(controller, "_directory", lambda *_: None)
+    manifest = {
+        "schema": "CRIPTA_GATEWAY_COMPONENT_V1",
+        "source_commit": controller._GATEWAY_SOURCE,
+        "global_cohort": controller.LEGACY,
+        "source_files": {},
+    }
+    files = {}
+    for path in controller._GATEWAY_PATHS:
+        data = path.encode()
+        manifest["source_files"][path] = controller._hash(data)
+        files[tmp_path / path] = data
+    marker = tmp_path / "GATEWAY_COMPONENT_MANIFEST.json"
+    files[marker] = json.dumps(manifest).encode()
+    monkeypatch.setattr(controller, "_GATEWAY_MANIFEST_SHA", controller._hash(files[marker]))
+    monkeypatch.setattr(controller, "_regular", lambda path, *_: files[path])
+
+    class Git:
+        def _git_read(self, op, spec):
+            assert op == "show"
+            commit, path = spec.split(":", 1)
+            assert commit == controller._GATEWAY_SOURCE
+            return path.encode()
+
+    controller.verify_gateway_independent_bytes(Git())
+    for path in controller._GATEWAY_PATHS:
+        key = tmp_path / path
+        old = files[key]
+        files[key] = b"tampered"
+        with pytest.raises(RuntimeError, match="GATEWAY_INDEPENDENT_INSTALLED_BYTES_DRIFT"):
+            controller.verify_gateway_independent_bytes(Git())
+        files[key] = old
+    files[marker] += b" "
+    with pytest.raises(RuntimeError, match="GATEWAY_INDEPENDENT_MANIFEST_DRIFT"):
+        controller.verify_gateway_independent_bytes(Git())
