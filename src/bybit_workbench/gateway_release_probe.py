@@ -101,7 +101,7 @@ def safety_snapshot() -> dict[str, Any]:
 
 
 def compatibility_snapshot() -> dict[str, Any]:
-    import psycopg
+    import psycopg  # type: ignore[import-not-found]
 
     root = Path(sys.prefix).resolve().parent
     program = """import dataclasses,hashlib,json,sys

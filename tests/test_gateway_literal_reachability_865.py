@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from bybit_workbench import gateway_delta_865 as delta
 
 
-def test_text_and_markdown_literal_runtime_dependencies(tmp_path: Path, monkeypatch) -> None:
+def test_text_and_markdown_literal_runtime_dependencies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(delta, "ROOTS", {})
     src = tmp_path / "src"
     src.mkdir()
@@ -17,7 +19,7 @@ def test_text_and_markdown_literal_runtime_dependencies(tmp_path: Path, monkeypa
     assert delta.literal_runtime_paths(paths, gateway_root=tmp_path) == paths
 
 
-def test_classification_is_not_a_runtime_read(tmp_path: Path, monkeypatch) -> None:
+def test_classification_is_not_a_runtime_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(delta, "ROOTS", {})
     src = tmp_path / "src"
     src.mkdir()

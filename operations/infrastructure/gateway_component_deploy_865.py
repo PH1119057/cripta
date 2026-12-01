@@ -201,7 +201,8 @@ def safety_equal(before: dict[str, Any], after: dict[str, Any]) -> None:
     # Every snapshot independently checks freshness. Only timestamps advance.
     def stable(row: dict[str, Any]) -> dict[str, Any]:
         return {k: ({label: {a: b for a, b in v.items() if a != "observed_at"}
-                     for label, v in value.items()} if k in ("signed", "consumers", "status") else value)
+                     for label, v in value.items()}
+                    if k in ("signed", "consumers", "status") else value)
                 for k, value in row.items() if k != "checked_at"}
     need(stable(before) == stable(after), "GATEWAY_FINANCIAL_STATE_DRIFT")
 
@@ -216,7 +217,7 @@ def old_dashboard_loaded() -> None:
          and props["NeedDaemonReload"] == "no", "ROLLBACK_DASHBOARD_NOT_RUNNING")
     pid = int(props["MainPID"])
     expected = [str(current / ".venv/bin/python"), str(current / "operations/dashboard/app.py")]
-    actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\\0")
+    actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
     need(pid > 0 and [s.decode() for s in actual if s] == expected
          and (Path("/proc") / str(pid) / "cwd").resolve() == current.resolve()
          and "argv[]=" + " ".join(expected) + " ;" in props["ExecStart"]
@@ -291,7 +292,8 @@ def cutover(*, root: Path, commit: str, gid: int, old: bytes, backup: Path,
         write(MARKER, sealed({
             "schema": "CRIPTA_GATEWAY_DEPLOY_V2",
             "effective_units": effective, "compatibility_receipt": compatibility,
-            "safety_preflight": safety, "release_env_sha256": before["release_env"], "component_commit": commit,
+            "safety_preflight": safety, "release_env_sha256": before["release_env"],
+            "component_commit": commit,
             "loaded_path": str(root), "manifest_sha256": manifest_hash,
             "operator_sha256": digest(operator_raw),
             "dashboard_unit_sha256": digest(dashboard_raw),
