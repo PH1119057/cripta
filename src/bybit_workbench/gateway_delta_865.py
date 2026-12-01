@@ -7,6 +7,7 @@ remain fail closed. No production mutation.
 """
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -89,6 +90,41 @@ def reachable_mentions(names: set[str], *, gateway_root: Path | None = None) -> 
                     continue
                 for match in regex.finditer(p.read_text(encoding="utf-8")):
                     hits.add(match.group(0))
+    return hits
+
+
+def literal_runtime_paths(paths: set[str], *, gateway_root: Path | None = None) -> set[str]:
+    """Detect literal non-Python path dependencies, including basename use.
+
+    Exclude only literals inside the known classification declarations, not
+    actual file operations or other references in those same modules.
+    """
+    names = {p: (p, Path(p).name) for p in paths if Path(p).suffix in {".md", ".txt"}}
+    hits: set[str] = set()
+    for root in (*ROOTS.values(), *((gateway_root,) if gateway_root else ())):
+        for sub in ("src", "operations/connectivity", "operations/dashboard",
+                    "operations/monitoring", "operations/implementation"):
+            for file in (root / sub).rglob("*.py"):
+                tree = ast.parse(file.read_text(encoding="utf-8"))
+                classification: set[int] = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Assign):
+                        allowed = {
+                            "component_identity_planner.py": {"NON_RUNTIME_EXACT"},
+                            "source_live_identity.py": {"DOCUMENTARY_EXACT"},
+                            "app.py": {"non_trading_root_files"},
+                        }.get(file.name, set())
+                        if any(isinstance(t, ast.Name) and t.id in allowed
+                               for t in node.targets):
+                            classification.update(id(n) for n in ast.walk(node.value))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                        continue
+                    if id(node) in classification:
+                        continue
+                    for path, literals in names.items():
+                        if any(s in node.value for s in literals):
+                            hits.add(path)
     return hits
 
 
@@ -234,7 +270,8 @@ def observe_delta(*, source: Path, head: str,
     nonruntime = {p for p in delta if is_non_runtime_exact(p) or p in reviewed}
     nonruntime_stems = {Path(p).stem for p in nonruntime if p.endswith(".py")}
     runtime_hits = reachable_mentions(nonruntime_stems, gateway_root=gateway_root)
-    deps = frozenset(p for p in nonruntime if Path(p).stem in runtime_hits)
+    literal_hits = literal_runtime_paths(nonruntime, gateway_root=gateway_root)
+    deps = frozenset(p for p in nonruntime if Path(p).stem in runtime_hits or p in literal_hits)
     rows = plan_verified_delta(delta, observations=observations,
                                runtime_dependencies=deps, reviewed_source_only=reviewed)
     return {"source_head": head, "management_commit": management_commit,

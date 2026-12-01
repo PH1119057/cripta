@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +33,87 @@ DEPLOY = RELEASE_STATE / "GATEWAY_COMPONENT_DEPLOY.json"
 DASHBOARD_REL = "operations/dashboard/app.py"
 OPERATOR_REL = "operations/implementation/control_p90l90_real_v3_prearm.py"
 OPERATOR = Path("/usr/local/libexec/cripta-gateway-prearm")
+
+
+DEPLOY_KEYS = frozenset({
+    "schema", "component_commit", "loaded_path", "manifest_sha256", "operator_sha256",
+    "dashboard_unit_sha256", "prearm_unit_sha256", "backup", "global_cohort",
+    "effective_units", "compatibility_receipt", "safety_preflight", "seal_sha256",
+})
+UNIT_FIELDS = (
+    "ExecStart", "User", "Group", "WorkingDirectory", "ProtectSystem", "NoNewPrivileges",
+    "ProtectHome", "NeedDaemonReload", "DropInPaths", "ReadOnlyPaths", "ReadWritePaths",
+    "Environment", "EnvironmentFiles", "PrivateTmp", "Restart", "RestartUSec",
+    "Type", "FragmentPath", "SupplementaryGroups",
+)
+
+
+def effective_units(root: Path) -> dict[str, dict[str, Any]]:
+    """Normalize only volatile ExecStart execution metadata, not arguments or sandbox."""
+    result: dict[str, dict[str, Any]] = {}
+    common = {"User": "cripta", "Group": "cripta", "WorkingDirectory": str(root),
+              "ProtectSystem": "strict", "NoNewPrivileges": "yes", "ProtectHome": "yes",
+              "NeedDaemonReload": "no", "DropInPaths": "", "PrivateTmp": "yes"}
+    env = {"PYTHONPATH": str(root / "src") + ":" + str(root),
+           "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+    dashboard_env = {**env, "PYTHONUNBUFFERED": "1",
+                     "CRIPTA_TRADING_ACCOUNT_ID": "ta-2122c81ecff14f3b85b102db605212f7",
+                     "CRIPTA_DATA_ROOT": "/data/cripta", "CRIPTA_APP_ROOT": "/srv/cripta",
+                     "CRIPTA_UNIVERSAL_ENTRY_SOURCE": str(root / "src")}
+    for unit, args in (
+        ("cripta-dashboard.service", [str(root / ".venv/bin/python"), "-B",
+                                      str(root / DASHBOARD_REL)]),
+        ("cripta-gateway-prearm@check.service", [str(OPERATOR), "check"]),
+        ("cripta-gateway-prearm@evidence.service", [str(OPERATOR), "evidence"]),
+    ):
+        dashboard = unit == "cripta-dashboard.service"
+        raw = subprocess.check_output(["systemctl", "show", "--no-pager",
+            *["--property=" + field for field in UNIT_FIELDS], unit], text=True, timeout=5)
+        props = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        require(set(props) == set(UNIT_FIELDS), "GATEWAY_UNIT_FIELDS:" + unit)
+        expected = {**common, "Type": "simple" if dashboard else "oneshot",
+                    "Restart": "on-failure" if dashboard else "no",
+                    "RestartUSec": "3s" if dashboard else "100ms",
+                    "FragmentPath": "/etc/systemd/system/" + (
+                        "cripta-dashboard.service" if dashboard
+                        else "cripta-gateway-prearm@.service"),
+                    "EnvironmentFiles": "/etc/cripta/release.env (ignore_errors=yes)"
+                    if dashboard else "",
+                    "SupplementaryGroups": "systemd-journal" if dashboard else "",
+                    "ReadOnlyPaths": "/data/cripta /srv/cripta" if dashboard else "",
+                    "ReadWritePaths": ("/srv/cripta-share/reports /srv/cripta-share/.archive_jobs "
+                                       "/var/lib/cripta/archive_jobs") if dashboard else ""}
+        require(all(props[k] == v for k, v in expected.items()), "GATEWAY_UNIT_SANDBOX:" + unit)
+        expected_env = dashboard_env if dashboard else env
+        actual_env = shlex.split(props["Environment"])
+        require(len(actual_env) == len(expected_env) and
+                dict(item.split("=", 1) for item in actual_env) == expected_env,
+                "GATEWAY_UNIT_ENVIRONMENT:" + unit)
+        command = props["ExecStart"]
+        prefix = "{ path=" + args[0] + " ; argv[]=" + " ".join(args) + " ; ignore_errors=no ;"
+        require(command.startswith(prefix) and command.count("argv[]=") == 1,
+                "GATEWAY_UNIT_COMMAND:" + unit)
+        result[unit] = {**expected, "Environment": expected_env, "ExecStart": args}
+    return result
+
+
+def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None:
+    require(set(row) == DEPLOY_KEYS and row.get("schema") == "CRIPTA_GATEWAY_DEPLOY_V2"
+            and row.get("component_commit") == root.name
+            and row.get("global_cohort") == GLOBAL
+            and row.get("manifest_sha256") == manifest_hash
+            and row.get("loaded_path") == str(root), "GATEWAY_DEPLOY_IDENTITY")
+    for key, template in (
+        ("dashboard_unit_sha256", "cripta-gateway-dashboard.service.in"),
+        ("prearm_unit_sha256", "cripta-gateway-prearm@.service.in"),
+    ):
+        raw = (root / "operations/systemd" / template).read_text().replace(
+            "@GATEWAY_ROOT@", str(root)).encode()
+        require(digest(raw) == row.get(key), "GATEWAY_UNIT_HASH:" + key)
+    require(row.get("effective_units") == effective_units(root), "GATEWAY_EFFECTIVE_UNIT_DRIFT")
+    from bybit_workbench.gateway_release_probe import validate_receipt
+
+    validate_receipt(row["compatibility_receipt"], root=root)
 
 
 def checked_seal(raw: bytes) -> dict[str, Any]:
@@ -85,9 +167,7 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
     require(Path(sys.prefix).resolve() == root / ".venv", "GATEWAY_INTERPRETER")
     row, manifest_hash = verify_manifest(root, source)
     deploy = checked_seal(read_root_file(DEPLOY, gid=gid(), mode=0o640))
-    require(deploy.get("component_commit") == root.name
-            and deploy.get("manifest_sha256") == manifest_hash
-            and deploy.get("loaded_path") == str(root), "GATEWAY_DEPLOY_IDENTITY")
+    validate_deploy(deploy, root, manifest_hash)
     wrapper = read_root_file(OPERATOR, gid=0, mode=0o755)
     require(digest(wrapper) == deploy.get("operator_sha256")
             and wrapper == (root / "operations/infrastructure/"
@@ -100,26 +180,6 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
                           pythonpath=str(root / "src") + ":" + str(root),
                           argv_prefix=[python, "-B", dashboard],
                           command_prefix=[python, "-B", dashboard])
-    # Systemd's effective command and sandbox are visible without reading
-    # the protected unit file. The operator service never runs as root.
-    for unit, args in (
-        ("cripta-dashboard.service", [python, "-B", dashboard]),
-        ("cripta-gateway-prearm@check.service", [python, "-B", str(root / OPERATOR_REL), "check"]),
-        ("cripta-gateway-prearm@evidence.service",
-         [python, "-B", str(root / OPERATOR_REL), "evidence"]),
-    ):
-        fields = ("ExecStart", "User", "Group", "WorkingDirectory", "ProtectSystem",
-                  "NoNewPrivileges", "ProtectHome", "NeedDaemonReload", "DropInPaths")
-        output = subprocess.check_output(["systemctl", "show", "--no-pager",
-            *["--property=" + field for field in fields], unit], text=True, timeout=5)
-        props = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-        require(all(props.get(k) == v for k, v in {
-            "User": "cripta", "Group": "cripta", "WorkingDirectory": str(root),
-            "ProtectSystem": "strict", "NoNewPrivileges": "yes", "ProtectHome": "yes",
-            "NeedDaemonReload": "no", "DropInPaths": ""}.items()),
-            "GATEWAY_UNIT_SANDBOX:" + unit)
-        require("argv[]=" + " ".join(args) + " ; ignore_errors=no ;"
-                in props.get("ExecStart", ""), "GATEWAY_UNIT_COMMAND:" + unit)
     result = observe_delta(source=source, head=head, gateway_root=root,
                            gateway_files=row["source_files"],
                            gateway_manifest_digest=manifest_hash, gateway_commit=root.name)

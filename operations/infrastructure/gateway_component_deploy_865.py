@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -184,6 +185,46 @@ def prepare(commit: str, tree: str, gid: int) -> tuple[Path, str]:
     return root, digest(manifest)
 
 
+def candidate_probe(root: Path, expression: str) -> dict[str, Any]:
+    program = ("import json; from pathlib import Path; "
+               "from bybit_workbench.gateway_release_probe import "
+               "safety_snapshot, compatibility_snapshot; "
+               "from bybit_workbench.gateway_component_manifest import effective_units; "
+               "print(json.dumps(" + expression + ",sort_keys=True))")
+    raw = subprocess.check_output(["runuser", "-u", "cripta", "--", "env",
+        "PYTHONPATH=" + str(root / "src") + ":" + str(root), "PYTHONNOUSERSITE=1",
+        str(root / ".venv/bin/python"), "-B", "-c", program], cwd=root, timeout=80)
+    return dict(json.loads(raw))
+
+
+def safety_equal(before: dict[str, Any], after: dict[str, Any]) -> None:
+    # Every snapshot independently checks freshness. Only timestamps advance.
+    def stable(row: dict[str, Any]) -> dict[str, Any]:
+        return {k: ({label: {a: b for a, b in v.items() if a != "observed_at"}
+                     for label, v in value.items()} if k in ("signed", "consumers") else value)
+                for k, value in row.items() if k != "checked_at"}
+    need(stable(before) == stable(after), "GATEWAY_FINANCIAL_STATE_DRIFT")
+
+
+def old_dashboard_loaded() -> None:
+    current = Path("/srv/cripta/runtime/current")
+    props = dict(line.split("=", 1) for line in ctl(
+        "show", "cripta-dashboard.service", "-p", "MainPID", "-p", "ActiveState",
+        "-p", "SubState", "-p", "NeedDaemonReload", "-p", "ExecStart"
+    ).decode().splitlines() if "=" in line)
+    need(props["ActiveState"] == "active" and props["SubState"] == "running"
+         and props["NeedDaemonReload"] == "no", "ROLLBACK_DASHBOARD_NOT_RUNNING")
+    pid = int(props["MainPID"])
+    expected = [str(current / ".venv/bin/python"), str(current / "operations/dashboard/app.py")]
+    actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\\0")
+    need(pid > 0 and [s.decode() for s in actual if s] == expected
+         and (Path("/proc") / str(pid) / "cwd").resolve() == current.resolve()
+         and "argv[]=" + " ".join(expected) + " ;" in props["ExecStart"]
+         and digest(UNIT.read_bytes()) == OLD_UNIT, "ROLLBACK_DASHBOARD_IDENTITY")
+    need(not any(p.exists() or p.is_symlink() for p in (MARKER, OPERATOR, PREARM_UNIT)),
+         "ROLLBACK_NEW_ENTRYPOINT_REMAINS")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--commit", required=True)
@@ -221,6 +262,8 @@ def main() -> None:
         operator_raw = (root / "operations/infrastructure/gateway_prearm_operator.py").read_bytes()
         write(backup / "candidate-dashboard.service", dashboard_raw, 0, 0o600)
         write(backup / "candidate-prearm.service", prearm_raw, 0, 0o600)
+        safety = candidate_probe(root, "safety_snapshot()")
+        write(backup / "safety-before.json", sealed(safety), 0, 0o600)
         need(protected() == before, "PROTECTED_DRIFT_BEFORE_CUTOVER")
         try:
             write(UNIT, dashboard_raw, 0, 0o644)
@@ -230,8 +273,17 @@ def main() -> None:
                            check=True, timeout=30)
             ctl("daemon-reload")
             ctl("restart", "cripta-dashboard.service")
+            compatibility = candidate_probe(root, "compatibility_snapshot()")
+            stamp = datetime.fromisoformat(compatibility["checked_at"])
+            need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
+                 "GATEWAY_COMPATIBILITY_NOT_FRESH")
+            effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
+            need(UNIT.read_bytes() == dashboard_raw and PREARM_UNIT.read_bytes() == prearm_raw,
+                 "GATEWAY_UNIT_BYTES_DRIFT")
             write(MARKER, sealed({
-                "schema": "CRIPTA_GATEWAY_DEPLOY_V1", "component_commit": args.commit,
+                "schema": "CRIPTA_GATEWAY_DEPLOY_V2",
+                "effective_units": effective, "compatibility_receipt": compatibility,
+                "safety_preflight": safety, "component_commit": args.commit,
                 "loaded_path": str(root), "manifest_sha256": manifest_hash,
                 "operator_sha256": digest(operator_raw),
                 "dashboard_unit_sha256": digest(dashboard_raw),
@@ -240,6 +292,9 @@ def main() -> None:
             }), gid, 0o640)
             subprocess.run(["runuser", "-u", "cripta", "--", str(OPERATOR), "check"],
                            timeout=90, check=True)
+            after = candidate_probe(root, "safety_snapshot()")
+            safety_equal(safety, after)
+            write(backup / "safety-after.json", sealed(after), 0, 0o600)
             need(protected() == before, "PROTECTED_DRIFT_AFTER_CUTOVER")
             write(backup / "installed.json", MARKER.read_bytes(), 0, 0o600)
             print("GATEWAY_INSTALL_CHECK_PASS", args.commit, manifest_hash, flush=True)
@@ -250,8 +305,10 @@ def main() -> None:
                 path.unlink(missing_ok=True)
             ctl("daemon-reload")
             ctl("restart", "cripta-dashboard.service")
-            print("GATEWAY_ROLLBACK", backup, "PROTECTED_UNCHANGED", protected() == before,
-                  flush=True)
+            old_dashboard_loaded()
+            safety_equal(safety, candidate_probe(root, "safety_snapshot()"))
+            need(protected() == before, "ROLLBACK_PROTECTED_DRIFT")
+            print("GATEWAY_ROLLBACK_VERIFIED", backup, flush=True)
             raise
 
 

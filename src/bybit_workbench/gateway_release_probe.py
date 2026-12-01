@@ -1,0 +1,160 @@
+"""Fresh signed safety and shared read-only production publication proof."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from bybit_workbench.component_identity_planner import DIGEST, digest, require
+from bybit_workbench.gateway_delta_865 import INDEX_DEF, ROOTS
+from bybit_workbench.gateway_live_components import GLOBAL, MARKET
+
+ACCOUNTS = {
+    "MAIN": ("ta-2122c81ecff14f3b85b102db605212f7", "ac-ed73de20410548d6841aeafa5f196f70"),
+    "SUB": ("ta-853ac5fcd58185697396d33cd57459fa", "ac-ec57819f875f1bfd929a382d6dc8a125"),
+}
+DSN = "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5"
+OPTIONS = "-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000"
+SYMBOLS = ("LTCUSDT", "INJUSDT", "DOTUSDT", "ARBUSDT", "APTUSDT")
+READER = "src/bybit_workbench/market_data/entry_publication_reader.py"
+
+
+def safety_snapshot() -> dict[str, Any]:
+    import psycopg  # type: ignore[import-not-found]
+
+    from bybit_workbench.universal_exit.p90l90_real_private_ipc import P90PrivateProofClient
+
+    proofs = {}
+    for label, (account, connector) in ACCOUNTS.items():
+        proof = P90PrivateProofClient(account=account, connector=connector).read_flat_account()
+        require(proof.trading_account_id == account
+                and proof.source_ref == "bybit:signed-flat-linear-usdt:exact-account"
+                and proof.open_positions == proof.open_orders == proof.pending_commands == 0,
+                "GATEWAY_SIGNED_NOT_FLAT:" + label)
+        proofs[label] = proof
+    now = datetime.now(UTC)
+    signed = {}
+    for label, proof in proofs.items():
+        require(0 <= (now - proof.observed_at).total_seconds() <= 15,
+                "GATEWAY_SIGNED_STALE:" + label)
+        signed[label] = {"account": proof.trading_account_id, "state": "FLAT",
+                         "observed_at": proof.observed_at.isoformat(),
+                         "uid_sha256": digest(proof.signed_uid.encode()),
+                         "open_positions": 0, "open_orders": 0, "pending_commands": 0}
+    with psycopg.connect(DSN, options=OPTIONS) as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        require(db.execute("SELECT session_user,current_user").fetchone() ==
+                ("cripta", "cripta"), "GATEWAY_DB_ACTOR")
+        require(db.execute("SHOW transaction_read_only").fetchone() == ("on",),
+                "GATEWAY_DB_READONLY")
+        require(db.execute("SELECT enabled FROM control.execution_gates "
+                           "WHERE mode='mainnet'").fetchone() == (False,), "GATEWAY_MAINNET_GATE")
+        queries = {
+            "permissions": "SELECT count(*) FROM strategy_entry.execution_permissions "
+                           "WHERE enabled=true",
+            "arms": "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
+            "account_arms": "SELECT count(*) FROM control.account_live_arm_sessions "
+                            "WHERE state='ACTIVE'",
+            "commands": "SELECT count(*) FROM runtime.trade_commands "
+                        "WHERE state IN ('queued','running')",
+        }
+        counts = {}
+        for name, query in queries.items():
+            row = db.execute(query).fetchone()
+            require(row == (0,), "GATEWAY_SAFETY:" + name)
+            counts[name] = 0
+        consumers = {}
+        for label, (account, connector) in ACCOUNTS.items():
+            row = db.execute("SELECT account_connector_id,release_commit,state,observed_at "
+                             "FROM runtime.entry_consumer_health WHERE trading_account_id=%s",
+                             (account,)).fetchone()
+            require(row is not None and tuple(row[:3]) == (connector, GLOBAL, "READY"),
+                    "GATEWAY_CONSUMER:" + label)
+            require(0 <= (datetime.now(UTC) - row[3]).total_seconds() <= 8,
+                    "GATEWAY_CONSUMER_STALE:" + label)
+            consumers[label] = {"account": account, "connector": connector, "cohort": GLOBAL,
+                                "state": "READY", "observed_at": row[3].isoformat()}
+        db.rollback()
+    return {"checked_at": now.isoformat(), "signed": signed, "consumers": consumers,
+            "mainnet": False, **counts}
+
+
+def compatibility_snapshot() -> dict[str, Any]:
+    import psycopg
+
+    root = Path(sys.prefix).resolve().parent
+    program = """import dataclasses,hashlib,json,sys
+from datetime import datetime,timedelta
+from pathlib import Path
+import psycopg
+from psycopg import sql
+sys.path.insert(0,sys.argv[1]+'/src')
+from bybit_workbench.market_data import entry_publication_reader as reader
+path,snap,stamp,session,producer=sys.argv[1:]
+with psycopg.connect('dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5',
+    options='-c default_transaction_read_only=on -c statement_timeout=3000',
+    autocommit=True) as db:
+    db.execute('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY')
+    db.execute(sql.SQL('SET TRANSACTION SNAPSHOT {}').format(sql.Literal(snap)))
+    assert db.execute('SHOW transaction_read_only').fetchone()==('on',)
+    pin=reader.read_entry_publication_pin(db,observed_at=datetime.fromisoformat(stamp),
+        accepted_producer_commits=frozenset({producer}),max_publication_age=timedelta(seconds=5),
+        symbols=('LTCUSDT','INJUSDT','DOTUSDT','ARBUSDT','APTUSDT'),intervals=('5','15'))
+    assert pin.source_session_id==session
+    raw=json.dumps(dataclasses.asdict(pin),sort_keys=True,default=str,separators=(',',':')).encode()
+    print(json.dumps({'publication_id':pin.publication_id,'pin_digest':hashlib.sha256(raw).hexdigest(),
+        'root':str(Path(sys.prefix).resolve().parent),
+        'reader_sha256':hashlib.sha256(Path(reader.__file__).read_bytes()).hexdigest(),
+        'closed_scopes':sum(len(x) for x in pin.closed_refs.values())}))
+    db.execute('ROLLBACK')
+"""
+    with psycopg.connect(DSN, options=OPTIONS, autocommit=True) as db:
+        db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        snap, now = db.execute("SELECT pg_export_snapshot(),clock_timestamp()").fetchone()
+        sessions = db.execute("SELECT source_session_id,producer_release_commit "
+                              "FROM analytics.native_public_trade_source_sessions "
+                              "WHERE state='ACTIVE'").fetchall()
+        require(len(sessions) == 1 and sessions[0][1] == MARKET, "GATEWAY_PIN_PRODUCER")
+        index = db.execute("SELECT pg_get_indexdef(indexrelid),indisvalid,indisready,indislive "
+                           "FROM pg_index WHERE indexrelid=to_regclass("
+                           "'runtime.ix_account_state_generations_proven_terminal_account_started')"
+                           ).fetchone()
+        require(index == (INDEX_DEF, True, True, True), "GATEWAY_PIN_INDEX")
+        # Invoke independent interpreters with an identical exported snapshot.
+        readers = {}
+        for label, path in {**ROOTS, "GATEWAY": root}.items():
+            raw = subprocess.check_output([str(path / ".venv/bin/python"), "-I", "-B", "-c",
+                program, str(path), snap, now.isoformat(), sessions[0][0], MARKET], timeout=12)
+            row = json.loads(raw)
+            require(row["root"] == str(path) and row["reader_sha256"] ==
+                    digest((path / READER).read_bytes()), "GATEWAY_READER_IDENTITY:" + label)
+            readers[label] = row
+        require(len({(v["publication_id"], v["pin_digest"]) for v in readers.values()}) == 1
+                and all(v["closed_scopes"] == 10 for v in readers.values()),
+                "GATEWAY_PUBLICATION_COMPATIBILITY")
+        db.execute("ROLLBACK")
+    return {"checked_at": now.isoformat(), "read_only": True, "producer": MARKET,
+            "source_session": sessions[0][0], "index_sha256": digest(INDEX_DEF.encode()),
+            "readers": readers}
+
+
+def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
+    require(set(row) == {"checked_at", "read_only", "producer", "source_session",
+                        "index_sha256", "readers"} and row["read_only"] is True
+            and row["producer"] == MARKET and row["index_sha256"] == digest(INDEX_DEF.encode()),
+            "GATEWAY_COMPATIBILITY_RECEIPT")
+    at = datetime.fromisoformat(row["checked_at"])
+    require(at.tzinfo is not None and at <= datetime.now(UTC), "GATEWAY_RECEIPT_TIME")
+    readers = row["readers"]
+    require(set(readers) == set(ROOTS) | {"GATEWAY"}, "GATEWAY_RECEIPT_READERS")
+    for label, path in {**ROOTS, "GATEWAY": root}.items():
+        r = readers[label]
+        require(r["root"] == str(path) and r["reader_sha256"] ==
+                digest((path / READER).read_bytes()) and r["closed_scopes"] == 10
+                and r["publication_id"] > 0 and DIGEST.fullmatch(r["pin_digest"]) is not None,
+                "GATEWAY_RECEIPT_READER:" + label)
+    require(len({(r["publication_id"], r["pin_digest"]) for r in readers.values()}) == 1,
+            "GATEWAY_RECEIPT_PIN_DRIFT")
