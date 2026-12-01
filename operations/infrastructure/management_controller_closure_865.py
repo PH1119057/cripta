@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""#865 B1: deploy and attest the four-file management closure, not a release.
+
+No arguments. Root OS actor; Git reads as cripta; DB SELECT as cripta.
+Read: sealed launcher manifest, immutable Git objects, old controller/unit,
+systemd manager, read-only safety snapshot. Write/create/rename/delete only:
+controller dir and same-parent staging/rollback dirs, exact controller unit
+and its atomic staging file, release marker, root-only backup/receipt.
+No service starts/stops/restarts, no DB writes or trading/runtime changes.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+SERVICE = "cripta-release-controller.service"
+DIR = Path("/usr/local/libexec/cripta-release-controller")
+UNIT = Path("/etc/systemd/system") / SERVICE
+STATE = Path("/var/lib/cripta/release")
+MARKER = STATE / "MANAGEMENT_CONTROLLER_DEPLOY.json"
+SOURCE = Path("/srv/cripta/source_checkout")
+BACKUPS = Path("/data/cripta/script_archive/release_backups")
+LOCK = Path("/run/lock/cripta-install-verified-release.lock")
+LAUNCH = Path("/usr/local/libexec/cripta-management-closure-v2-865")
+SELF = "operations/infrastructure/management_controller_closure_865.py"
+FILES = (
+    ("operations/infrastructure/cripta-release-controller", DIR / "cripta-release-controller", 0o755),
+    ("operations/infrastructure/release_controller_gate.py", DIR / "release_controller_gate.py", 0o644),
+    ("operations/infrastructure/release_controller_github.py", DIR / "release_controller_github.py", 0o644),
+    ("operations/systemd/" + SERVICE, UNIT, 0o644),
+)
+NAMES = frozenset(path.name for _, path, _ in FILES if path != UNIT)
+RW = frozenset((
+    "/srv/cripta/source_checkout", "/srv/cripta/runtime", "/srv/cripta/components",
+    "/srv/cripta/dashboard-ui", "/data/cripta/research/tooling",
+    "/data/cripta/script_archive/release_backups",
+    "/data/cripta/datasets/raw/bybit_public_trades_daily_v1", str(STATE),
+    "/var/lib/cripta/release-controller", "/etc/cripta", "/etc/systemd/system",
+    "/usr/local/sbin", str(DIR), "/run/lock",
+))
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+UNIT_FIELDS = (
+    "Id", "ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths",
+    "NoNewPrivileges", "WorkingDirectory", "ActiveState", "MainPID", "NRestarts",
+    "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "Type",
+)
+NEIGHBORS = (
+    "cripta-native-public-trade-source.service", "cripta-universal-entry-observer.service",
+    "cripta-universal-entry-consumer.service",
+    "cripta-universal-entry-consumer@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-universal-exit-consumer.service", "cripta-private-runtime.service",
+    "cripta-private-runtime@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-lifecycle-supervisor.service", "cripta-position-supervisor.service",
+    "cripta-safety-observer.service", "cripta-runtime-recovery-supervisor.service",
+    "cripta-dashboard.service", "postgresql@16-main.service",
+)
+SQL = """SELECT json_build_object(
+ 'role',current_user,'session',session_user,'readonly',current_setting('transaction_read_only'),
+ 'gate',(SELECT enabled FROM control.execution_gates WHERE mode='mainnet'),
+ 'permissions',(SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
+ 'arm',(SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
+ 'account_arm',(SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'),
+ 'pending',(SELECT count(*) FROM runtime.trade_commands
+   WHERE state NOT IN ('completed','failed','cancelled','rejected')),
+ 'counts',ARRAY[(SELECT count(*) FROM strategy_entry.execution_requests),
+                (SELECT count(*) FROM strategy_exit.execution_requests),
+                (SELECT count(*) FROM runtime.trade_commands)]
+);"""
+
+
+class Blocked(RuntimeError):
+    pass
+
+
+def require(ok: bool, reason: str) -> None:
+    if not ok:
+        raise Blocked(reason)
+
+
+def digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def blob(raw: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+
+
+def canonical(data: object) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def run(args: list[str], *, data: bytes | None = None, timeout: int = 20) -> bytes:
+    result = subprocess.run(args, input=data, capture_output=True, check=False,
+                            cwd="/", env=ENV, timeout=timeout)
+    require(result.returncode == 0, "COMMAND_FAILED:" + Path(args[0]).name)
+    return result.stdout
+
+
+def git(*args: str) -> bytes:
+    return run(["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
+                "GIT_OPTIONAL_LOCKS=0", "/usr/bin/git", "-C", str(SOURCE), *args])
+
+
+def read_exact(path: Path, uid: int, gid: int, mode: int) -> bytes:
+    require(path.resolve() == path, "PATH_DRIFT:" + str(path))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        s = os.fstat(stream.fileno())
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and 0 < s.st_size <= 1048576
+                and (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)) == (uid, gid, mode),
+                "METADATA_DRIFT:" + str(path))
+        raw = stream.read()
+        require(len(raw) == s.st_size, "FILE_SIZE_DRIFT")
+        return raw
+
+
+def directory(path: Path, uid: int, gid: int, mode: int) -> None:
+    s = path.lstat()
+    require(path.resolve() == path and stat.S_ISDIR(s.st_mode)
+            and (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode)) == (uid, gid, mode),
+            "DIRECTORY_DRIFT:" + str(path))
+
+
+def show(unit: str, fields: tuple[str, ...]) -> dict[str, str]:
+    raw = run(["/usr/bin/systemctl", "show", "--no-pager",
+               *["--property=" + f for f in fields], unit])
+    return dict(line.split("=", 1) for line in raw.decode().splitlines() if "=" in line)
+
+
+def normalize_unit(row: dict[str, str]) -> dict:
+    fixed = {"Id": SERVICE, "User": "root", "Group": "root", "ProtectSystem": "strict",
+             "NoNewPrivileges": "yes", "WorkingDirectory": "", "ActiveState": "inactive",
+             "MainPID": "0", "NRestarts": "0", "FragmentPath": str(UNIT),
+             "DropInPaths": "", "NeedDaemonReload": "no", "Type": "oneshot"}
+    require(all(row.get(k) == v for k, v in fixed.items()), "MANAGEMENT_UNIT_PROPERTIES")
+    argv = ["/usr/bin/python3", str(DIR / "cripta-release-controller")]
+    prefix = "{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ;"
+    require(row.get("ExecStart", "").startswith(prefix)
+            and row["ExecStart"].count("argv[]=") == 1, "MANAGEMENT_EXECSTART")
+    paths = shlex.split(row.get("ReadWritePaths", ""))
+    paths = [v[1:] if v == "-/srv/cripta/components" else v for v in paths]
+    require(len(paths) == len(RW) and set(paths) == RW, "MANAGEMENT_RW_PATHS")
+    env = shlex.split(row.get("Environment", ""))
+    require(set(env) == {"PYTHONPATH=", "PYTHONNOUSERSITE=1", "PYTHONDONTWRITEBYTECODE=1",
+                         "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+            and len(env) == 4, "MANAGEMENT_ENVIRONMENT")
+    return {**fixed, "ExecStart": argv, "ReadWritePaths": sorted(paths), "Environment": sorted(env)}
+
+
+def source_material(commit: str, tree: str, blobs: dict[str, str]) -> dict[str, bytes]:
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None
+            and re.fullmatch("[0-9a-f]{40}", tree) is not None
+            and set(blobs) == {p for p, _, _ in FILES}, "SOURCE_MANIFEST_FIELDS")
+    require(git("rev-parse", commit + "^{tree}").decode().strip() == tree, "SOURCE_TREE")
+    material = {}
+    for path, _, _ in FILES:
+        raw = git("show", commit + ":" + path)
+        require(blob(raw) == blobs[path], "SOURCE_BLOB:" + path)
+        material[path] = raw
+    return material
+
+
+def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes],
+           live: dict[str, bytes], properties: dict[str, str]) -> dict:
+    require(set(material) == set(live) == {p for p, _, _ in FILES}, "CLOSURE_FILE_SET")
+    objects = {}
+    for source, installed, mode in FILES:
+        require(material[source] == live[source], "INSTALLED_BYTES_DRIFT:" + source)
+        objects[source] = {
+            "source_commit": commit, "source_blob": blob(material[source]),
+            "installed_sha256": digest(live[source]), "installed_path": str(installed),
+            "owner": "root", "group": "root", "uid": 0, "gid": 0, "mode": f"{mode:04o}",
+        }
+    proof = {"schema_version": 2, "management_controller_commit": commit,
+             "source_tree": tree, "reviewed_head": reviewed_head, "objects": objects,
+             "effective_systemd": normalize_unit(properties),
+             "sealing": {"result": "PASS", "directory": str(DIR), "directory_mode": "0755",
+                         "bytecode_cache": "ABSENT_AND_DISABLED",
+                         "controller_started": False}}
+    return {**proof, "seal_sha256": digest(canonical(proof))}
+
+
+def check_record(actual: object, expected: dict) -> None:
+    require(isinstance(actual, dict) and canonical(actual) == canonical(expected),
+            "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+
+
+def inspect(commit: str, tree: str, reviewed: str, material: dict[str, bytes]) -> dict:
+    directory(DIR, 0, 0, 0o755)
+    require({p.name for p in DIR.iterdir()} == NAMES, "UNEXPECTED_CONTROLLER_FILE")
+    live = {source: read_exact(path, 0, 0, mode) for source, path, mode in FILES}
+    return record(commit, tree, reviewed, material, live, show(SERVICE, UNIT_FIELDS))
+
+
+def syncdir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write(path: Path, raw: bytes, mode: int, gid: int = 0) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    with os.fdopen(fd, "wb") as stream:
+        os.fchown(stream.fileno(), 0, gid)
+        os.fchmod(stream.fileno(), mode)
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    syncdir(path.parent)
+
+
+def replace_file(path: Path, raw: bytes, mode: int) -> None:
+    fd, name = tempfile.mkstemp(prefix=".management-865-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), 0, 0)
+            os.fchmod(stream.fileno(), mode)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        syncdir(path.parent)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def snapshot() -> dict:
+    fields = ("MainPID", "NRestarts", "ActiveState", "ExecMainStartTimestampMonotonic",
+              "NeedDaemonReload")
+    units = {u: show(u, fields) for u in NEIGHBORS}
+    require(all(r.get("NeedDaemonReload") == "no" for r in units.values()),
+            "NEIGHBOR_UNIT_PENDING_RELOAD")
+    d = json.loads(run(
+        ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
+         "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
+         "/usr/bin/psql", "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432",
+         "-U", "cripta", "-d", "cripta", "-v", "ON_ERROR_STOP=1", "-qAt"],
+        data=SQL.encode()))
+    require(all(d.get(k) == v for k, v in {
+        "role": "cripta", "session": "cripta", "readonly": "on", "gate": 0,
+        "permissions": 0, "arm": 0, "account_arm": 0, "pending": 0,
+    }.items()), "FINANCIAL_SAFETY_SNAPSHOT")
+    return {"units": units, "db": d, "global_commit": (STATE / "INSTALLED_COMMIT").read_text()}
+
+
+def inactive() -> None:
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
+    require(row == {"ActiveState": "inactive", "MainPID": "0", "NRestarts": "0",
+                    "DropInPaths": "", "NeedDaemonReload": "no"}, "CONTROLLER_NOT_INACTIVE")
+
+
+def inventory(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        s = p.lstat()
+        require(s.st_uid == s.st_gid == 0 and not p.is_symlink(), "OLD_CLOSURE_UNSAFE")
+        if stat.S_ISDIR(s.st_mode):
+            require(p == root / "__pycache__" and stat.S_IMODE(s.st_mode) == 0o700,
+                    "OLD_DIRECTORY_UNEXPECTED")
+            out[p.relative_to(root).as_posix()] = {"mode": "0700", "directory": True}
+        else:
+            mode = 0o755 if p.name == "cripta-release-controller" else (
+                0o644 if p.parent == root else 0o600)
+            require((p.parent == root and p.name in NAMES) or
+                    (p.parent == root / "__pycache__" and
+                     re.fullmatch(r"release_controller_(gate|github)\.cpython-[0-9]+\.pyc", p.name)
+                     is not None), "OLD_FILE_UNEXPECTED")
+            out[p.relative_to(root).as_posix()] = {
+                "mode": f"{mode:04o}", "sha256": digest(read_exact(p, 0, 0, mode))}
+    require(NAMES <= set(out), "OLD_CLOSURE_INCOMPLETE")
+    return out
+
+
+def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gid: int) -> dict:
+    inactive()
+    directory(DIR, 0, 0, 0o755)
+    directory(STATE, 0, gid, 0o750)
+    directory(BACKUPS, 0, 0, 0o700)
+    require(not MARKER.exists() and not MARKER.is_symlink(), "EXISTING_MARKER_RECONCILE")
+    old = inventory(DIR)
+    old_unit = read_exact(UNIT, 0, 0, 0o644)
+    before = snapshot()
+    for source, _, _ in FILES:
+        if not source.endswith(".service"):
+            compile(material[source], source, "exec")
+    run(["/usr/bin/systemd-analyze", "verify", str(SOURCE / FILES[-1][0])])
+    backup = BACKUPS / ("management-closure-v2-865-" + commit)
+    backup.mkdir(mode=0o700)
+    shutil.copytree(DIR, backup / "controller", copy_function=shutil.copy2)
+    require(inventory(backup / "controller") == old, "BACKUP_CLOSURE_DRIFT")
+    write(backup / SERVICE, old_unit, 0o600)
+    write(backup / "intent.json", canonical({"commit": commit, "tree": tree,
+          "reviewed_head": reviewed, "old": old, "old_unit_sha256": digest(old_unit),
+          "before": before}), 0o600)
+    stage = Path(tempfile.mkdtemp(prefix=".management-865-new-", dir=DIR.parent))
+    stage.chmod(0o755)
+    retained = DIR.parent / (".management-865-old-" + commit)
+    require(not retained.exists() and not retained.is_symlink(), "ROLLBACK_PATH_EXISTS")
+    moved = False
+    marker_written = False
+    try:
+        for source, target, mode in FILES[:-1]:
+            write(stage / target.name, material[source], mode)
+        inactive()
+        require(inventory(DIR) == old and read_exact(UNIT, 0, 0, 0o644) == old_unit,
+                "PRE_SWITCH_DRIFT")
+        os.rename(DIR, retained)
+        moved = True
+        os.rename(stage, DIR)
+        syncdir(DIR.parent)
+        replace_file(UNIT, material[FILES[-1][0]], 0o644)
+        run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
+        proof = inspect(commit, tree, reviewed, material)
+        require(snapshot() == before, "PROTECTED_SURFACE_DRIFT")
+        write(MARKER, canonical(proof), 0o640, gid)
+        marker_written = True
+        check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)),
+                     inspect(commit, tree, reviewed, material))
+        write(backup / "receipt.json", canonical({"state": "MANAGEMENT_CLOSURE_V2_PASS",
+              "marker": proof, "before": before, "after": snapshot()}), 0o600)
+        # Keep exact original bytes and metadata under both root-owned backup
+        # and retained original directory until separately authorized cleanup.
+        return proof
+    except BaseException:
+        if marker_written:
+            MARKER.unlink()
+            syncdir(STATE)
+        if moved:
+            if DIR.exists():
+                os.rename(DIR, stage)
+            os.rename(retained, DIR)
+            replace_file(UNIT, old_unit, 0o644)
+            run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
+            require(inventory(DIR) == old and read_exact(UNIT, 0, 0, 0o644) == old_unit,
+                    "ROLLBACK_UNVERIFIED")
+        write(backup / "blocked.json", canonical({"state": "RECONCILE_BEFORE_RETRY",
+              "rollback_files_restored": True, "neighbors_preserved": snapshot() == before}), 0o600)
+        raise
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+            syncdir(DIR.parent)
+
+
+def main() -> int:
+    import fcntl
+    import grp
+
+    require(sys.platform == "linux" and os.geteuid() == 0 and len(sys.argv) == 1
+            and Path(__file__) == LAUNCH / "controller.py", "SEALED_ROOT_NOARG_REQUIRED")
+    directory(LAUNCH, 0, 0, 0o700)
+    require({p.name for p in LAUNCH.iterdir()} == {"controller.py", "SOURCE_MANIFEST.json"},
+            "LAUNCH_FILE_SET")
+    raw = read_exact(LAUNCH / "controller.py", 0, 0, 0o400)
+    seal = json.loads(read_exact(LAUNCH / "SOURCE_MANIFEST.json", 0, 0, 0o400))
+    require(set(seal) == {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
+            and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
+            and re.fullmatch("[0-9a-f]{40}", seal["reviewed_head"]) is not None,
+            "LAUNCH_SEAL")
+    commit, tree = seal["commit"], seal["tree"]
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "SOURCE_COMMIT")
+    require(git("rev-parse", "HEAD").decode().strip() == commit
+            and git("status", "--porcelain=v1", "--untracked-files=all") == b""
+            and git("ls-remote", "origin", "refs/heads/main").decode().split()[0] == commit
+            and git("show", commit + ":" + SELF) == raw, "EXACT_SOURCE_NOT_READY")
+    material = source_material(commit, tree, seal["blobs"])
+    require((SOURCE / FILES[-1][0]).read_bytes() == material[FILES[-1][0]], "UNIT_SOURCE_DRIFT")
+    fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        s = os.fstat(fd)
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0
+                and stat.S_IMODE(s.st_mode) == 0o600, "RELEASE_LOCK_IDENTITY")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run(["/usr/local/sbin/cripta-permission-preflight", "--actor", "root",
+             *["--check=" + "create-child:" + str(p) for p in
+               (DIR.parent, UNIT.parent, STATE, BACKUPS)]])
+        proof = deploy(commit, tree, seal["reviewed_head"], material, grp.getgrnam("cripta").gr_gid)
+        print(json.dumps(proof, sort_keys=True))
+        return 0
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (Blocked, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print("MANAGEMENT_CLOSURE_BLOCKED:" + (str(exc) if isinstance(exc, Blocked)
+                                               else type(exc).__name__), file=sys.stderr)
+        raise SystemExit(2) from None
