@@ -1093,32 +1093,51 @@ def _resume_rows(db: dict[str, Any], initial: dict[str, Any], previous: dict[str
             _deny("DURABLE_CHECKPOINT_LINEAGE_DRIFT")
 
 
+def _advisory_process_identity(pid: int) -> dict[str, Any]:
+    proc = Path("/proc") / str(pid)
+    try:
+        ticks = _process_ticks(pid)
+        cwd = Path(os.readlink(proc/"cwd"))
+        argv = (proc/"cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        env = (proc/"environ").read_bytes().split(b"\0")
+        claimed = [item.split(b"=",1)[1] for item in env
+                   if item.startswith(b"CRIPTA_RELEASE_COMMIT=")]
+        root = cwd if cwd.parent.name == "releases" and _SHA.fullmatch(cwd.name) else None
+        verified = (root is not None and root.parent == _OWNER/"releases"
+                    and argv == [str(root/".venv/bin/python").encode(),b"-B",
+                                 str(root/_ENTRY).encode()]
+                    and claimed == [root.name.encode()]
+                    and [item for item in env if item.startswith(
+                        b"CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT=")]
+                    == [b"CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT="+str(root).encode()]
+                    and os.readlink(proc/"exe") == str((root/".venv/bin/python").resolve())
+                    and _process_ticks(pid) == ticks)
+        return {"pid":pid,"start_ticks":ticks,
+                "commit":root.name if verified and root is not None else None}
+    except (OSError,RuntimeError,ValueError,IndexError):
+        return {"pid":pid,"start_ticks":None,"commit":None}
+
+
 def _socket_owners(backend_pids: list[int]) -> list[dict[str, Any]]:
-    # Bind the actual PostgreSQL backend to its UNIX socket peer.
+    # Bind the actual PostgreSQL backend to its reciprocal UNIX socket peer.
     if not backend_pids:
         return []
-    raw = subprocess.check_output(["/usr/bin/ss", "-xnpH"], text=True, timeout=5)
-    sockets: dict[str, tuple[str, list[int]]] = {}
+    raw = subprocess.check_output(["/usr/bin/ss","-xnpH"],text=True,timeout=5)
+    sockets: dict[str, tuple[str,str,list[int]]] = {}
     for line in raw.splitlines():
-        fields = line.split(None, 8)
-        if len(fields) == 9 and fields[1] == "ESTAB":
-            sockets[fields[5]] = (fields[7], [int(p) for p in re.findall(r"pid=(\d+)", fields[8])])
-    owners = []
+        fields = line.split(None,8)
+        if len(fields)==9 and fields[1]=="ESTAB":
+            sockets[fields[5]]=(fields[4],fields[7],
+                                [int(p) for p in re.findall(r"pid=(\d+)",fields[8])])
+    owners=[]
     for backend in backend_pids:
-        peers = {client for _, (peer, pids) in sockets.items() if backend in pids
-                 for client in sockets.get(peer, ("", []))[1]}
-        if len(peers) != 1:
-            owners.append({"backend_pid": backend, "pid": None,
-                           "start_ticks": None, "commit": None})
-            continue
-        pid = next(iter(peers))
-        try:
-            cwd = Path(os.readlink(Path("/proc")/str(pid)/"cwd"))
-            ticks = _process_ticks(pid)
-            commit = cwd.name if cwd.parent.name == "releases" and _SHA.fullmatch(cwd.name) else None
-        except (OSError, RuntimeError, ValueError, IndexError):
-            ticks, commit = None, None
-        owners.append({"backend_pid": backend, "pid": pid, "start_ticks": ticks, "commit": commit})
+        peers={client for inode,(path,peer,pids) in sockets.items()
+               if path=="/var/run/postgresql/.s.PGSQL.5432" and backend in pids
+               and peer in sockets and sockets[peer][1]==inode
+               for client in sockets[peer][2]}
+        process=(_advisory_process_identity(next(iter(peers))) if len(peers)==1 else
+                 {"pid":None,"start_ticks":None,"commit":None})
+        owners.append({"backend_pid":backend,**process})
     return owners
 
 
@@ -1153,7 +1172,14 @@ def _signed_flat() -> dict[str, Any]:
         env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin", "LANG":"C.UTF-8"})
     if proc.returncode:
         return {"probe_error": "SIGNED_PRIVATE_READ_FAILED"}
-    return dict(json.loads(proc.stdout))
+    result=dict(json.loads(proc.stdout))
+    now=datetime.now(UTC)
+    for label in ("MAIN","SUB"):
+        proof=result.get(label,{})
+        if proof.get("state")=="FLAT" and not 0 <= (
+            now-datetime.fromisoformat(proof["observed_at"])).total_seconds() <= 15:
+            proof["state"]="UNVERIFIED_STALE"
+    return result
 
 
 def _status_for_startup(cutover: datetime) -> tuple[bool, dict[str, Any]]:
@@ -1300,9 +1326,14 @@ def run_once() -> dict[str,Any]:
         if _probe(rail,_DB_PROBE)!=initial:
             _deny("PRE_CUTOVER_BASELINE_DRIFT")
         flat=_signed_flat()
-        _event("PRE_CUTOVER_SIGNED",signed=flat,monotonic_ns=time.monotonic_ns())
+        _event("PRE_CUTOVER_SIGNED",signed=flat,financial=initial["financial"],
+               monotonic_ns=time.monotonic_ns())
         if any(flat.get(label,{}).get("state")!="FLAT" for label in ("MAIN","SUB")):
             _deny("PRE_CUTOVER_SIGNED_NOT_FLAT")
+        if (_probe(rail,_DB_PROBE)!=initial or _neighbors(rail)!=neighbors
+                or _global()!=global_before or rail._systemd_state(_UNIT)!=state
+                or _UNIT_PATH.read_bytes()!=old):
+            _deny("FINAL_PRE_CUTOVER_BASELINE_DRIFT")
         identity=None
         try:
             _event("REPLACE_REQUESTED")
