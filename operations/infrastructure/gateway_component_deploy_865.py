@@ -260,6 +260,61 @@ def old_dashboard_loaded() -> None:
         time.sleep(0.25)
 
 
+# Prepare and verify both candidates before touching any active binding.
+# Once the first activation is attempted, even a partial failure must enter
+# the reverse recovery sequence. Never report the original error as success.
+UPDATE_PREPARE = (
+    "PRECHECK", "PREPARE_ENTRY", "PREPARE_GATEWAY", "VERIFY_BOTH_CANDIDATES",
+)
+UPDATE_ACTIVATE = (
+    "ACTIVATE_ENTRY", "ACTIVATE_GATEWAY", "DAEMON_RELOAD", "RESTORE_SERVICE_STATE",
+    "VERIFY_INSTALLED_IDENTITIES", "VERIFY_LOADED_IDENTITIES", "VERIFY_GATEWAY",
+    "COMMIT_RELEASE",
+)
+UPDATE_ROLLBACK = (
+    "ROLLBACK_GATEWAY", "ROLLBACK_ENTRY", "RESTORE_UNITS_MARKERS_OPERATOR",
+    "DAEMON_RELOAD", "RESTORE_SERVICE_STATE", "VERIFY_PREVIOUS_IDENTITIES",
+)
+
+
+def coordinated_update(
+    *, forward: dict[str, Callable[[], None]],
+    reverse: dict[str, Callable[[], None]],
+    record: Callable[[str], None],
+) -> None:
+    """Transaction ordering for the scoped update adapter.
+
+    The adapter owns immutable artifact verification, a durable journal and
+    real identity/safety probes. The coordinator has no financial operation.
+    A rollback failure is distinct from the original activation failure.
+    """
+    need(set(forward) == set(UPDATE_PREPARE + UPDATE_ACTIVATE)
+         and set(reverse) == set(UPDATE_ROLLBACK), "GATEWAY_UPDATE_STEP_SET")
+
+    def run(name: str, callback: Callable[[], None], prefix: str) -> None:
+        record(prefix + name + ":BEGIN")
+        callback()
+        record(prefix + name + ":PASS")
+
+    for name in UPDATE_PREPARE:
+        run(name, forward[name], "")
+    try:
+        for name in UPDATE_ACTIVATE:
+            run(name, forward[name], "")
+    except BaseException as original:
+        errors: list[BaseException] = [original]
+        # All restoration steps are attempted even if an earlier one fails.
+        for name in UPDATE_ROLLBACK:
+            try:
+                run(name, reverse[name], "RECOVERY:")
+            except BaseException as recovery:
+                recovery.add_note("GATEWAY_UPDATE_ROLLBACK:" + name)
+                errors.append(recovery)
+        if len(errors) > 1:
+            raise BaseExceptionGroup("GATEWAY_UPDATE_ROLLBACK_UNVERIFIED", errors) from original
+        raise
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--commit", required=True)
