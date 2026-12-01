@@ -177,9 +177,9 @@ class R06PolicyPairTests(unittest.TestCase):
                         file.write_bytes(original)
                 bad = dict(row)
                 bad["source_files"] = {name: files[name] for name in g.R06_POLICY_PATHS}
-                with patch.object(g, "read_root_file", return_value=seal(bad)):
-                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_SOURCE_CLOSURE"):
-                        g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
+                with (patch.object(g, "read_root_file", return_value=seal(bad)),
+                      self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_SOURCE_CLOSURE")):
+                    g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
 
 
     @unittest.skipUnless(sys.platform == "linux", "Linux active component links")
@@ -221,12 +221,12 @@ class R06PolicyPairTests(unittest.TestCase):
                 result = g.verify_r06_pair_binding(**args)
                 self.assertEqual(result["gateway_root"], str(root / "gateway-new"))
                 stale = {**expected, "gateway_root": str(root / "gateway-old")}
-                with patch.object(g, "read_root_file", return_value=seal(stale)):
-                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_PAIR_MISMATCH"):
-                        g.verify_r06_pair_binding(**args)
-                with patch.object(g.os, "readlink", return_value=str(root / "other")):
-                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_ACTIVE_LINK"):
-                        g.verify_r06_pair_binding(**args)
+                with (patch.object(g, "read_root_file", return_value=seal(stale)),
+                      self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_PAIR_MISMATCH")):
+                    g.verify_r06_pair_binding(**args)
+                with (patch.object(g.os, "readlink", return_value=str(root / "other")),
+                      self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_ACTIVE_LINK")):
+                    g.verify_r06_pair_binding(**args)
 
 
 if __name__ == "__main__":
