@@ -53,7 +53,10 @@ def test_stage_readiness_reuses_canonical_observer_readiness_and_stage_contract(
     start = APP.index("def _u6_p90_real_v3_stage_ready(")
     end = APP.index("\ndef _u6_wait_p90_real_v3_stage_ready(", start)
     body = APP[start:end]
-    assert "observer_arm_ready(payload, LOADED_RELEASE_COMMIT, now)" in body
+    assert "inspect_source_live_identity(loaded_commit=LOADED_RELEASE_COMMIT," in body
+    assert '"component_commit", LOADED_RELEASE_COMMIT)' in body
+    assert "if not identity.ok or not observer_arm_ready(payload, observer_commit, now):" in body
+    assert "observer_arm_ready(payload, LOADED_RELEASE_COMMIT, now)" not in body
     assert 'payload.get("state") == "RUNNING"' not in body
     assert 'observer_state == "RUNNING"' in body
     assert 'observer_state == "R06_PG_NO_ORDER_SOURCE_ONLY"' in body
