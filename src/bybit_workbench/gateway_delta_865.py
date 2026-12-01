@@ -101,25 +101,40 @@ def literal_runtime_paths(paths: set[str], *, gateway_root: Path | None = None) 
     """
     names = {p: (p, Path(p).name) for p in paths if Path(p).suffix in {".md", ".txt"}}
     hits: set[str] = set()
+    scanned: set[tuple[str, str]] = set()
     for root in (*ROOTS.values(), *((gateway_root,) if gateway_root else ())):
         for sub in ("src", "operations/connectivity", "operations/dashboard",
                     "operations/monitoring", "operations/implementation"):
             for file in (root / sub).rglob("*.py"):
-                raw = file.read_text(encoding="utf-8")
-                if not any(s in raw for literals in names.values() for s in literals):
+                raw = file.read_bytes()
+                relative = file.relative_to(root).as_posix()
+                key = (relative, digest(raw))
+                if key in scanned:
                     continue
+                scanned.add(key)
                 tree = ast.parse(raw)
                 classification: set[int] = set()
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Assign):
                         allowed = {
-                            "component_identity_planner.py": {"NON_RUNTIME_EXACT"},
-                            "source_live_identity.py": {"DOCUMENTARY_EXACT"},
-                            "app.py": {"non_trading_root_files"},
-                        }.get(file.name, set())
-                        if any(isinstance(t, ast.Name) and t.id in allowed
-                               for t in node.targets):
-                            classification.update(id(n) for n in ast.walk(node.value))
+                            "src/bybit_workbench/component_identity_planner.py":
+                                {"NON_RUNTIME_EXACT"},
+                            "src/bybit_workbench/source_live_identity.py":
+                                {"DOCUMENTARY_EXACT"},
+                            "operations/dashboard/app.py": {"non_trading_root_files"},
+                        }.get(relative, set())
+                        value = node.value
+                        if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                                and value.func.id == "frozenset" and len(value.args) == 1
+                                and not value.keywords):
+                            value = value.args[0]
+                        literal_container = isinstance(value, (ast.Set, ast.Tuple, ast.List))
+                        if (literal_container and isinstance(value, (ast.Set, ast.Tuple, ast.List))
+                                and all(isinstance(v, ast.Constant) and isinstance(v.value, str)
+                                        for v in value.elts)
+                                and any(isinstance(t, ast.Name) and t.id in allowed
+                                        for t in node.targets)):
+                            classification.update(id(n) for n in ast.walk(value))
                 for node in ast.walk(tree):
                     if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
                         continue

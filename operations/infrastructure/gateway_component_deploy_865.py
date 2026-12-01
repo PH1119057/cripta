@@ -72,7 +72,8 @@ def ctl(*args: str) -> bytes:
 
 def protected() -> dict[str, str]:
     return {unit: ctl("show", unit, "-p", "MainPID", "-p", "NRestarts",
-                      "-p", "ExecMainStartTimestampMonotonic", "-p", "ActiveState").decode()
+                      "-p", "ExecMainStartTimestampMonotonic", "-p", "ActiveState",
+                      "-p", "SubState").decode()
             for unit in UNITS} | {
         "global_root": str(Path("/srv/cripta/runtime/current").resolve()),
         "global_marker": digest((STATE / "INSTALLED_COMMIT").read_bytes()),
@@ -247,6 +248,11 @@ def main() -> None:
         old = UNIT.read_bytes()
         need(digest(old) == OLD_UNIT, "DASHBOARD_OLD_UNIT_DRIFT")
         before = protected()
+        for unit in UNITS[:-1]:
+            fields = dict(line.split("=", 1) for line in before[unit].splitlines())
+            need(fields["ActiveState"] == "active" and fields["SubState"] == "running"
+                 and fields["NRestarts"] == "0" and int(fields["MainPID"]) > 0,
+                 "GATEWAY_PROTECTED_WORKER:" + unit)
         need("ActiveState=inactive" in before["cripta-release-controller.service"]
              and "MainPID=0" in before["cripta-release-controller.service"]
              and before["global_root"].endswith("/" + GLOBAL), "PROTECTED_BASELINE")
@@ -289,8 +295,10 @@ def cutover(*, root: Path, commit: str, gid: int, old: bytes, backup: Path,
         effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
         need(UNIT.read_bytes() == dashboard_raw and PREARM_UNIT.read_bytes() == prearm_raw,
              "GATEWAY_UNIT_BYTES_DRIFT")
+        need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
+             "GATEWAY_COMPATIBILITY_EXPIRED_BEFORE_MARKER")
         write(MARKER, sealed({
-            "schema": "CRIPTA_GATEWAY_DEPLOY_V2",
+            "schema": "CRIPTA_GATEWAY_DEPLOY_V2", "deployed_at": datetime.now(UTC).isoformat(),
             "effective_units": effective, "compatibility_receipt": compatibility,
             "safety_preflight": safety, "release_env_sha256": before["release_env"],
             "component_commit": commit,

@@ -5,6 +5,7 @@ import json
 import shlex
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ DEPLOY_KEYS = frozenset({
     "schema", "component_commit", "loaded_path", "manifest_sha256", "operator_sha256",
     "dashboard_unit_sha256", "prearm_unit_sha256", "backup", "global_cohort",
     "effective_units", "compatibility_receipt", "safety_preflight", "release_env_sha256",
+    "deployed_at",
     "seal_sha256",
 })
 UNIT_FIELDS = (
@@ -114,9 +116,15 @@ def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None
     require(row.get("effective_units") == effective_units(root), "GATEWAY_EFFECTIVE_UNIT_DRIFT")
     require(row.get("release_env_sha256") == digest(read_root_file(
         Path("/etc/cripta/release.env"), gid=gid(), mode=0o640)), "GATEWAY_RELEASE_ENV_DRIFT")
-    from bybit_workbench.gateway_release_probe import validate_receipt
+    from bybit_workbench.gateway_release_probe import validate_receipt, validate_safety_snapshot
 
+    validate_safety_snapshot(row["safety_preflight"])
     validate_receipt(row["compatibility_receipt"], root=root)
+    started = datetime.fromisoformat(row["safety_preflight"]["checked_at"])
+    checked = datetime.fromisoformat(row["compatibility_receipt"]["checked_at"])
+    deployed = datetime.fromisoformat(row["deployed_at"])
+    require(started <= checked <= deployed and 0 <= (deployed - checked).total_seconds() <= 30,
+            "GATEWAY_DEPLOY_RECEIPT_CHRONOLOGY")
 
 
 def checked_seal(raw: bytes) -> dict[str, Any]:

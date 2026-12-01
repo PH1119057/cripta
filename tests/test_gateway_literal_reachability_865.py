@@ -28,8 +28,14 @@ def test_classification_is_not_a_runtime_read(
     src = tmp_path / "src"
     src.mkdir()
     path = "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt"
-    p = src / "component_identity_planner.py"
+    package = src / "bybit_workbench"
+    package.mkdir()
+    p = package / "component_identity_planner.py"
     p.write_text(f'NON_RUNTIME_EXACT = frozenset({{{path!r}}})\n')
     assert delta.literal_runtime_paths({path}, gateway_root=tmp_path) == set()
     p.write_text(p.read_text() + f'Path({path!r}).read_text()\n')
+    assert delta.literal_runtime_paths({path}, gateway_root=tmp_path) == {path}
+    p.write_text(f"NON_RUNTIME_EXACT = Path({path!r}).read_text()\\n")
+    assert delta.literal_runtime_paths({path}, gateway_root=tmp_path) == {path}
+    p.write_text('Path("CHATGPT_PROJECT_" "INSTRUCTIONS_RU.txt").read_text()\\n')
     assert delta.literal_runtime_paths({path}, gateway_root=tmp_path) == {path}

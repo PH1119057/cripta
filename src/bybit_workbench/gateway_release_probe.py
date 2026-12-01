@@ -95,13 +95,54 @@ def safety_snapshot() -> dict[str, Any]:
                  row.get("error") is None and row.get("result") == state),
                 "GATEWAY_STATUS_NOT_READY:" + label)
         status[label] = {"state": state, "commit": commit, "observed_at": observed.isoformat()}
-    return {"checked_at": now.isoformat(), "signed": signed, "consumers": consumers,
-            "status": status,
-            "mainnet": False, **counts}
+    result = {"checked_at": datetime.now(UTC).isoformat(), "signed": signed,
+              "consumers": consumers, "status": status, "mainnet": False, **counts}
+    validate_safety_snapshot(result)
+    return result
+
+
+def validate_safety_snapshot(row: dict[str, Any]) -> None:
+    require(set(row) == {"checked_at", "signed", "consumers", "status", "mainnet",
+                         "permissions", "arms", "account_arms", "commands"}
+            and row["mainnet"] is False and all(type(row[k]) is int and row[k] == 0
+                for k in ("permissions", "arms", "account_arms", "commands")),
+            "GATEWAY_SAFETY_SCHEMA")
+    at = datetime.fromisoformat(row["checked_at"])
+    require(at.tzinfo is not None and at <= datetime.now(UTC), "GATEWAY_SAFETY_TIMESTAMP")
+
+    def fresh(stamp: str, ttl: int) -> bool:
+        observed = datetime.fromisoformat(stamp)
+        return observed.tzinfo is not None and 0 <= (at - observed).total_seconds() <= ttl
+
+    require(set(row["signed"]) == set(row["consumers"]) == set(ACCOUNTS),
+            "GATEWAY_SAFETY_ACCOUNTS")
+    for label, (account, connector) in ACCOUNTS.items():
+        signed = row["signed"][label]
+        consumer = row["consumers"][label]
+        require(set(signed) == {"account", "state", "observed_at", "uid_sha256",
+                               "open_positions", "open_orders", "pending_commands"}
+                and signed["account"] == account and signed["state"] == "FLAT"
+                and DIGEST.fullmatch(signed["uid_sha256"]) is not None
+                and all(type(signed[k]) is int and signed[k] == 0 for k in
+                        ("open_positions", "open_orders", "pending_commands"))
+                and fresh(signed["observed_at"], 15), "GATEWAY_SIGNED_RECEIPT:" + label)
+        require(set(consumer) == {"account", "connector", "cohort", "state", "observed_at"}
+                and consumer["account"] == account and consumer["connector"] == connector
+                and consumer["cohort"] == GLOBAL and consumer["state"] == "READY"
+                and fresh(consumer["observed_at"], 8), "GATEWAY_CONSUMER_RECEIPT:" + label)
+    require(set(row["status"]) == {"observer", "exit"}, "GATEWAY_SAFETY_STATUS_SET")
+    for label, state, commit, ttl in (
+        ("observer", "R06_PG_NO_ORDER_SOURCE_ONLY", ROOTS["OBSERVER"].name, 15),
+        ("exit", "P90_R06_EXIT_OWNER_READY_FLAT", GLOBAL, 5),
+    ):
+        status = row["status"][label]
+        require(set(status) == {"state", "commit", "observed_at"}
+                and status["state"] == state and status["commit"] == commit
+                and fresh(status["observed_at"], ttl), "GATEWAY_STATUS_RECEIPT:" + label)
 
 
 def compatibility_snapshot() -> dict[str, Any]:
-    import psycopg  # type: ignore[import-not-found]
+    import psycopg
 
     root = Path(sys.prefix).resolve().parent
     program = """import dataclasses,hashlib,json,sys
@@ -174,7 +215,8 @@ def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
     require(set(readers) == set(ROOTS) | {"GATEWAY"}, "GATEWAY_RECEIPT_READERS")
     for label, path in {**ROOTS, "GATEWAY": root}.items():
         r = readers[label]
-        require(r["root"] == str(path) and r["reader_sha256"] ==
+        require(set(r) == {"root", "reader_sha256", "publication_id", "pin_digest",
+                           "closed_scopes"} and r["root"] == str(path) and r["reader_sha256"] ==
                 digest((path / READER).read_bytes()) and r["closed_scopes"] == 10
                 and r["publication_id"] > 0 and DIGEST.fullmatch(r["pin_digest"]) is not None,
                 "GATEWAY_RECEIPT_READER:" + label)
