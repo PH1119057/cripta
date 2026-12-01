@@ -31,11 +31,11 @@ from .contracts import (
 from .engine import AccountAdmissionContext, UniversalEntryEngine
 from .p90l90_legacy_strategy import MAIN_ID, SUB_ID
 from .p90l90_real_contract_v3 import VERSION
+from .p90l90_real_native_candidate_owner import P90L90RealNativeCandidateOwner
 from .p90l90_real_source_compatibility import (
     P90RealSourceCompatibilityUnverified,
     inspect_real_source_identity,
 )
-from .p90l90_real_native_candidate_owner import P90L90RealNativeCandidateOwner
 from .p90l90_real_second48 import read_real_second48
 from .p90l90_strategy_embargo import StrategyHardStopEmbargoPolicy
 from .r07_publication_provenance import require_r07_publication_provenance
