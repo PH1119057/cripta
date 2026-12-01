@@ -162,7 +162,16 @@ def mock_run(monkeypatch, tmp_path):
         monkeypatch.setattr(controller, name, value)
     state = {"active": "failed", "sub": "failed", "pid": 0, "restarts": 0}
     calls = []
-    initial = previous_db()
+    previous = previous_db()
+    initial = adopted(previous, datetime.now(UTC)-timedelta(minutes=5), 13574)
+    initial["observer_locks"] = 0
+    initial["owner_pids"] = []
+    initial["financial"] = startup_sample()["financial"]
+    digest = "bf466358dae62ed940c0b7972c9397c57191a51fa15a9ea618bf27f1a9c459a8"
+    initial["registrations"] = sorted([[controller.PREVIOUS,digest],[controller.PAYLOAD,digest]])
+    initial["rows"][0][8:10] = [284334,1]
+    initial["rows"][1][8:10] = [284199,0]
+    durable = copy.deepcopy(initial)
     tick = 0.0
     cutover = datetime.now(UTC)
     n = 0
@@ -187,19 +196,31 @@ def mock_run(monkeypatch, tmp_path):
         return ""
 
     def probe(_rail, program, **_kw):
-        nonlocal n
         assert program == controller._DB_PROBE
-        if state["pid"] == 0:
-            return copy.deepcopy(initial)
+        d = copy.deepcopy(durable)
+        d["observer_locks"] = 1 if state["pid"] else 0
+        d["owner_pids"] = [900] if state["pid"] else []
+        return d
+
+    def sample(_rail, identity, stamp, *, startup):
+        nonlocal n
+        assert state["pid"] == identity[0]
         n += 1
-        d = adopted(initial, cutover, n)
+        d = copy.deepcopy(durable)
+        d["observer_locks"] = 1
+        d["owner_pids"] = [900]
+        for row in d["rows"]:
+            row[5] += 1
+            row[7] = (stamp+timedelta(seconds=n)).isoformat()
+            row[8] += 1
         base = datetime(2026, 11, 30, 17, 0, tzinfo=UTC)
         d["boundaries"] = {
             "5": (base + timedelta(minutes=5 * int(tick // 300))).isoformat(),
             "15": (base + timedelta(minutes=15 * int(tick // 900))).isoformat(),
         }
+        durable.update(copy.deepcopy(d))
         state_file.write_text(json.dumps(status()), encoding="utf-8")
-        return d
+        return startup_sample(), d
 
     def sleep(seconds):
         nonlocal tick
@@ -215,7 +236,11 @@ def mock_run(monkeypatch, tmp_path):
                            _command=command, _write_file_exact=write,
                            _verify_fresh_backup=lambda: calls.append("backup"))
     monkeypatch.setattr(controller, "_context", lambda: (None, rail, None, {}))
-    monkeypatch.setattr(controller, "_stage", lambda *_a: {})
+    monkeypatch.setattr(controller, "_stage", lambda *_a: pytest.fail("staging forbidden"))
+    monkeypatch.setattr(controller, "_prior_evidence", lambda: {"previous_checkpoints":previous["rows"]})
+    monkeypatch.setattr(controller, "_retained_candidate", lambda *_a: {})
+    monkeypatch.setattr(controller, "_signed_flat", lambda: startup_sample()["signed"])
+    monkeypatch.setattr(controller, "_sample", sample)
     monkeypatch.setattr(controller, "_previous", lambda *_a: {})
     monkeypatch.setattr(controller, "_candidate_ready", lambda *_a: {
         "source_commit": controller.PAYLOAD, "producer": controller.PRODUCER,
@@ -229,7 +254,7 @@ def mock_run(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "_neighbors", lambda *_a: {"Exit": 774})
     monkeypatch.setattr(controller, "_signed", lambda *_a: signed)
     monkeypatch.setattr(controller, "_event", lambda phase, **_kw: calls.append("journal:" + phase))
-    monkeypatch.setattr(controller, "_register", lambda: {"state": "verified"})
+    monkeypatch.setattr(controller, "_register", lambda: pytest.fail("repeat registration forbidden"))
     monkeypatch.setattr(controller, "_replace_unit", lambda raw: unit.write_bytes(raw))
     monkeypatch.setattr(controller, "_converge", lambda *_a: (state["pid"], 123, None))
     monkeypatch.setattr(controller, "_loaded", lambda *_a: state["pid"])
@@ -248,7 +273,10 @@ def test_cutover_accepts_only_exact_observer_with_six_and_two_boundaries(monkeyp
     assert len(result["boundaries"]["15"]) >= 3
     assert result["financial_mutation"] is False
     assert unit.read_bytes() != old
-    assert calls.index("backup") < calls.index("journal:REGISTRATION_REQUESTED")
+    assert calls.index("backup") < calls.index("journal:PREPARED")
+    assert not any("REGISTRATION_REQUESTED" in call for call in calls)
+    assert result["first_checkpoints"][0][8] > 284334
+    assert result["first_checkpoints"][1][8] > 284199
     assert [x for x in calls if x.startswith("systemctl:")] == [
         "systemctl:daemon-reload", "systemctl:start",
     ]
@@ -257,10 +285,10 @@ def test_cutover_accepts_only_exact_observer_with_six_and_two_boundaries(monkeyp
 def test_known_failure_restores_exact_previous_failed_unit_inactive(monkeypatch, tmp_path):
     rail, unit, old, calls = mock_run(monkeypatch, tmp_path)
 
-    def fail(*_args):
+    def fail(*_args, **_kwargs):
         raise RuntimeError("ENTRY_OBSERVER_865_TEST_PROCESS_FAULT")
 
-    monkeypatch.setattr(controller, "_loaded", fail)
+    monkeypatch.setattr(controller, "_sample", fail)
     with pytest.raises(RuntimeError, match="FAILED_ROLLED_BACK_INACTIVE"):
         controller.run_once()
     assert rail._systemd_state(controller._UNIT)["pid"] == 0
@@ -270,14 +298,14 @@ def test_known_failure_restores_exact_previous_failed_unit_inactive(monkeypatch,
     ]
 
 
-def test_registration_timeout_blocks_any_unit_mutation(monkeypatch, tmp_path):
+def test_prior_journal_rejection_blocks_any_unit_mutation(monkeypatch, tmp_path):
     _, unit, old, calls = mock_run(monkeypatch, tmp_path)
 
-    def unknown():
-        raise subprocess.TimeoutExpired("register", 120)
+    def invalid():
+        raise RuntimeError("PRIOR_ACCEPTANCE_OUTCOME_UNVERIFIED")
 
-    monkeypatch.setattr(controller, "_register", unknown)
-    with pytest.raises(RuntimeError, match="REGISTRATION_OUTCOME_UNKNOWN"):
+    monkeypatch.setattr(controller, "_prior_evidence", invalid)
+    with pytest.raises(RuntimeError, match="PRIOR_ACCEPTANCE_OUTCOME_UNVERIFIED"):
         controller.run_once()
     assert unit.read_bytes() == old
     assert not [x for x in calls if x.startswith("systemctl:")]
@@ -410,6 +438,7 @@ def startup_sample(owners=1, ready=True, *, pid=100, ticks=123):
     return {
         "monotonic_ns": 100,
         "identity": {"pid": pid, "start_ticks": ticks, "commit": controller.PAYLOAD},
+        "owner_count": owners,
         "owners": [{"backend_pid": 900+i, "pid": pid+i,
                     "start_ticks": ticks+i, "commit": controller.PAYLOAD}
                    for i in range(owners)],
@@ -477,3 +506,42 @@ def test_startup_handshake_zero_owners_times_out(monkeypatch):
         controller._wait_startup(lambda: (startup_sample(0, False), True), (100, 123, None), 2)
     assert events[-1][1]["predicate"] == "STARTUP_TIMEOUT_ADVISORY_OWNER"
     assert events[-1][1]["sample"]["owners"] == []
+
+
+def test_retained_bridge_and_checkpoint_floor():
+    old = previous_db()
+    db = adopted(old, datetime.now(UTC), 13574)
+    db["observer_locks"] = 0
+    db["owner_pids"] = []
+    db["financial"] = startup_sample()["financial"]
+    digest = "bf466358dae62ed940c0b7972c9397c57191a51fa15a9ea618bf27f1a9c459a8"
+    db["registrations"] = sorted([[controller.PREVIOUS,digest],[controller.PAYLOAD,digest]])
+    db["rows"][0][8:10] = [284334,1]
+    db["rows"][1][8:10] = [284199,0]
+    controller._resume_baseline(db, {"previous_checkpoints":old["rows"]})
+    for field in ("bridge","floor","registration"):
+        bad = copy.deepcopy(db)
+        if field == "bridge":
+            bad["bridges"].pop()
+        elif field == "floor":
+            bad["rows"][0][8] = 283765
+        else:
+            bad["registrations"].pop()
+        with pytest.raises(RuntimeError, match="DRIFT"):
+            controller._resume_baseline(bad, {"previous_checkpoints":old["rows"]})
+
+
+def test_socket_owner_resolution_uses_exact_backend_peer(monkeypatch):
+    output = ('u_str ESTAB 0 0 /var/run/postgresql/.s.PGSQL.5432 6185 * 5420 '
+              'users:(("postgres",pid=746,fd=10))\n'
+              'u_str ESTAB 0 0 * 5420 * 6185 users:(("python",pid=100,fd=3))\n'
+              'u_str ESTAB 0 0 /var/run/postgresql/.s.PGSQL.5432 6738 * 6045 '
+              'users:(("postgres",pid=880,fd=10))\n'
+              'u_str ESTAB 0 0 * 6045 * 6738 users:(("python",pid=771,fd=3))\n')
+    monkeypatch.setattr(controller.subprocess, "check_output", lambda *_a, **_kw: output)
+    monkeypatch.setattr(controller.os, "readlink", lambda _: str(controller._ROOT))
+    monkeypatch.setattr(controller, "_process_ticks", lambda pid: pid+23)
+    assert controller._socket_owners([746]) == [{
+        "backend_pid":746,"pid":100,"start_ticks":123,"commit":controller.PAYLOAD}]
+    assert controller._socket_owners([880])[0]["pid"] == 771
+    assert controller._socket_owners([999])[0]["pid"] is None
