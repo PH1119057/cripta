@@ -32,6 +32,7 @@ EVENT = datetime(2026, 11, 16, 9, 0, tzinfo=UTC)
 SESSION = "a" * 32
 PRODUCER = "b" * 40
 CONSUMER = "c" * 40
+COMPONENT_WRITER = "d" * 40
 
 
 class Result:
@@ -82,6 +83,8 @@ def _bundle():
     return SimpleNamespace(
         card=SimpleNamespace(strategy_id=MAIN_ID, strategy_version=VERSION),
         activation=SimpleNamespace(activation_id="activation-main"),
+        entry_plan=SimpleNamespace(entry_plan_fingerprint="entry-plan"),
+        exit_plan=SimpleNamespace(exit_plan_fingerprint="exit-plan"),
     )
 
 
@@ -146,6 +149,77 @@ def test_disarmed_baseline_tails_r06_without_financial_objects(monkeypatch):
         "capital_reservations",
     ):
         assert forbidden not in rendered
+
+
+def test_checkpoint_accepts_attested_independent_component_writer(monkeypatch):
+    calls: list[tuple[str, str]] = []
+
+    class Connection:
+        def execute(self, sql, params=()):
+            assert "p90_scoped_native_consumer_checkpoints" in sql
+            return Result(
+                many=(
+                    (
+                        SESSION,
+                        100,
+                        2,
+                        45,
+                        "entry-plan",
+                        "exit-plan",
+                        COMPONENT_WRITER,
+                    ),
+                )
+            )
+
+    def compatible(_connection, *, loaded_release_commit, required_writer):
+        calls.append((loaded_release_commit, required_writer))
+        return frozenset({CONSUMER, COMPONENT_WRITER})
+
+    monkeypatch.setattr(promotion, "_compatible_checkpoint_writers", compatible)
+    assert promotion._r06_checkpoint(
+        Connection(),
+        bundle=_bundle(),
+        loaded_release_commit=CONSUMER,
+        lock=False,
+    ) == (SESSION, 100, 2, 45)
+    assert calls == [(CONSUMER, COMPONENT_WRITER)]
+
+
+def test_checkpoint_rejects_unattested_component_writer(monkeypatch):
+    class Connection:
+        def execute(self, sql, params=()):
+            assert "p90_scoped_native_consumer_checkpoints" in sql
+            return Result(
+                many=(
+                    (
+                        SESSION,
+                        100,
+                        2,
+                        45,
+                        "entry-plan",
+                        "exit-plan",
+                        COMPONENT_WRITER,
+                    ),
+                )
+            )
+
+    def incompatible(_connection, *, loaded_release_commit, required_writer):
+        del loaded_release_commit, required_writer
+        raise promotion.R06FinancialPromotionBlocked(
+            "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+        )
+
+    monkeypatch.setattr(promotion, "_compatible_checkpoint_writers", incompatible)
+    with pytest.raises(
+        promotion.R06FinancialPromotionBlocked,
+        match="R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT",
+    ):
+        promotion._r06_checkpoint(
+            Connection(),
+            bundle=_bundle(),
+            loaded_release_commit=CONSUMER,
+            lock=True,
+        )
 
 
 def test_stale_r06_backlog_is_skipped_to_current_verified_boundary(monkeypatch):
