@@ -577,8 +577,8 @@ def test_rollback_after_progress_preserves_bridge(monkeypatch, tmp_path):
     after = probe(rail, controller._DB_PROBE)
     assert after["bridges"] == before["bridges"]
     assert after["registrations"] == before["registrations"]
-    assert all(a[5] > b[5] for a,b in zip(after["rows"],before["rows"]))
-    assert all(a[8] > b[8] for a,b in zip(after["rows"],before["rows"]))
+    assert all(a[5] > b[5] for a,b in zip(after["rows"],before["rows"],strict=True))
+    assert all(a[8] > b[8] for a,b in zip(after["rows"],before["rows"],strict=True))
     assert unit.read_bytes() == old
     assert rail._systemd_state(controller._UNIT)["pid"] == 0
     assert calls.count("systemctl:start") == 1
