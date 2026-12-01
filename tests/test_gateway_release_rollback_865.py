@@ -289,6 +289,7 @@ def test_update_requires_complete_rollback_contract(
     assert unit.read_bytes() == b"old"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pair bindings")
 @pytest.mark.parametrize("failure", [
     None, "VERIFY_BOTH_CANDIDATES", "ACTIVATE_ENTRY", "ACTIVATE_GATEWAY",
     "DAEMON_RELOAD", "VERIFY_INSTALLED_IDENTITIES", "VERIFY_LOADED_IDENTITIES",
@@ -476,7 +477,8 @@ def test_actual_pair_update_adapter(
     safety = {"mainnet": False, "permissions": 0, "arms": 0,
               "commands": 0, "account_arms": 0}
     pair = {"gateway_manifest_sha256": "f" * 64, "entry_root": str(entry_root),
-            "gateway_root": str(new_root), "compatibility": {"financial_authority": False}}
+            "gateway_root": str(new_root), "compatibility": {"financial_authority": False,
+                "files": {"r06": "f" * 64}}}
     faults: set[str] = set()
     loaded = old_root
     reloaded = False
@@ -527,6 +529,7 @@ def test_actual_pair_update_adapter(
         if expression == "r06_baseline_snapshot()":
             inject("candidate")
             return {"read_only": True, "consumer_cohort": rail.GLOBAL,
+                    "policy_root": str(new_root), "policy_files": {"r06": "f" * 64},
                     "baselines": {"MAIN": {}, "SUB": {}}}
         if expression == "compatibility_snapshot()":
             return {"checked_at": datetime.now(UTC).isoformat()}
