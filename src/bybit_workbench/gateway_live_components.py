@@ -291,3 +291,53 @@ def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
         require(at.tzinfo is not None
                 and 0 <= (now - at.astimezone(UTC)).total_seconds() <= limit,
                 "STALE_COMPONENT_STATUS:" + label)
+
+
+R06_POLICY_COMMIT = "8928e599d8b778ea8223e1119bda27b828017b01"
+R06_POLICY_PATHS = frozenset({
+    "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
+    "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py",
+})
+
+
+def verify_r06_policy_pair(
+    *, contract: dict[str, Any], consumers: dict[str, dict[str, Any]],
+    entry_commit: str, gateway_commit: str,
+    entry_files: dict[str, str], gateway_files: dict[str, str],
+    source_files: dict[str, str],
+) -> dict[str, Any]:
+    """Verify exact policy bytes in two independently observed closures.
+
+    This is only the byte/cohort compatibility predicate. Callers must first
+    verify both sealed manifests, loaded paths and the live consumer processes.
+    It is not permission to install, arm, or change execution gates.
+    """
+    require(set(contract) == {"source_commit", "consumer_cohort", "owner",
+                              "financial_authority", "files"}
+            and contract["source_commit"] == R06_POLICY_COMMIT
+            and contract["consumer_cohort"] == GLOBAL
+            and contract["owner"] == "ENTRY_R06"
+            and contract["financial_authority"] is False,
+            "R06_POLICY_CONTRACT_IDENTITY")
+    require(entry_commit == R06_POLICY_COMMIT
+            and SHA.fullmatch(gateway_commit) is not None,
+            "R06_POLICY_COMPONENT_IDENTITY")
+    for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
+        row = consumers.get(owner, {})
+        require(row.get("cohort") == GLOBAL
+                and row.get("component_commit") == GLOBAL
+                and row.get("root") == str(GLOBAL_ROOT),
+                "R06_POLICY_CONSUMER_IDENTITY:" + owner)
+    expected = contract["files"]
+    require(isinstance(expected, dict) and set(expected) == R06_POLICY_PATHS
+            and set(source_files) == R06_POLICY_PATHS, "R06_POLICY_PATH_SET")
+    for path in sorted(R06_POLICY_PATHS):
+        sha = expected[path]
+        require(isinstance(sha, str) and len(sha) == 64
+                and all(c in "0123456789abcdef" for c in sha)
+                and source_files[path] == sha
+                and entry_files.get(path) == sha
+                and gateway_files.get(path) == sha, "R06_POLICY_DIGEST:" + path)
+    return {"owner": "ENTRY_R06", "source_commit": entry_commit,
+            "gateway_commit": gateway_commit, "consumer_cohort": GLOBAL,
+            "financial_authority": False, "files": dict(expected)}
