@@ -277,6 +277,32 @@ UPDATE_ROLLBACK = (
 )
 
 
+def durable_update_record(journal: Path, event: str) -> None:
+    """Append a bounded release-stage record, durable before moving forward."""
+    need(event in {
+        prefix + name + ":" + state
+        for prefix, names in (("", UPDATE_PREPARE + UPDATE_ACTIVATE),
+                              ("RECOVERY:", UPDATE_ROLLBACK))
+        for name in names for state in ("BEGIN", "PASS", "FAIL")
+    }, "GATEWAY_UPDATE_JOURNAL_EVENT")
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+    fd = os.open(journal, flags, 0o600)
+    with os.fdopen(fd, "ab") as handle:
+        info = os.fstat(handle.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+             and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600,
+             "GATEWAY_UPDATE_JOURNAL_METADATA")
+        handle.write(json.dumps({"at": datetime.now(UTC).isoformat(),
+                                 "event": event}, sort_keys=True).encode() + b"\\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    directory_fd = os.open(journal.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
 def coordinated_update(
     *, forward: dict[str, Callable[[], None]],
     reverse: dict[str, Callable[[], None]],
@@ -305,10 +331,30 @@ def coordinated_update(
         errors: list[BaseException] = [original]
         # All restoration steps are attempted even if an earlier one fails.
         for name in UPDATE_ROLLBACK:
+            # A failed journal must never suppress an actual recovery action.
+            prefix = "RECOVERY:" + name + ":"
+            for operation, suffix in (
+                (lambda: record(prefix + "BEGIN"), "JOURNAL_BEGIN"),
+                (reverse[name], "ACTION"),
+            ):
+                try:
+                    operation()
+                except BaseException as recovery:
+                    recovery.add_note("GATEWAY_UPDATE_ROLLBACK:" + name + ":" + suffix)
+                    errors.append(recovery)
+                    if suffix == "ACTION":
+                        break
+            else:
+                try:
+                    record(prefix + "PASS")
+                except BaseException as recovery:
+                    recovery.add_note("GATEWAY_UPDATE_ROLLBACK:" + name + ":JOURNAL_PASS")
+                    errors.append(recovery)
+                continue
             try:
-                run(name, reverse[name], "RECOVERY:")
+                record(prefix + "FAIL")
             except BaseException as recovery:
-                recovery.add_note("GATEWAY_UPDATE_ROLLBACK:" + name)
+                recovery.add_note("GATEWAY_UPDATE_ROLLBACK:" + name + ":JOURNAL_FAIL")
                 errors.append(recovery)
         if len(errors) > 1:
             raise BaseExceptionGroup("GATEWAY_UPDATE_ROLLBACK_UNVERIFIED", errors) from original
