@@ -15,6 +15,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from bybit_workbench.component_identity_planner import (
     SHA,
@@ -81,7 +82,7 @@ ENV_KEYS = frozenset({"CRIPTA_RELEASE_COMMIT", "CRIPTA_EXIT_COMPONENT_COMMIT",
 
 def gid() -> int:
     import grp
-    return grp.getgrnam("cripta").gr_gid
+    return int(getattr(grp, "getgrnam")("cripta").gr_gid)
 
 
 def directory(root: Path, mode: int) -> None:
@@ -131,7 +132,7 @@ def tree_digest(root: Path, *, skip: str) -> tuple[str, int]:
     return h.hexdigest(), count
 
 
-def manifest_files(spec: ComponentSpec) -> tuple[dict, dict[str, str]]:
+def manifest_files(spec: ComponentSpec) -> tuple[dict[str, Any], dict[str, str]]:
     directory(spec.root, spec.root_mode)
     raw = read_root_file(spec.root / spec.manifest, gid=gid(), mode=spec.file_mode)
     require(digest(raw) == spec.manifest_sha256, "COMPONENT_MANIFEST_DIGEST:" + spec.owner)
@@ -141,8 +142,8 @@ def manifest_files(spec: ComponentSpec) -> tuple[dict, dict[str, str]]:
         require(record.get("schema") == "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2"
                 and read_root_file(spec.root / "INSTALLED_COMMIT", gid=gid(), mode=0o440)
                 == (spec.commit + "\n").encode(), "MARKET_SOURCE_MARKER")
-        actual, count = tree_digest(spec.root, skip=spec.manifest)
-        require(actual == record.get("content_tree_sha256")
+        tree_hash, count = tree_digest(spec.root, skip=spec.manifest)
+        require(tree_hash == record.get("content_tree_sha256")
                 and count == record.get("content_entry_count"), "MARKET_SOURCE_TREE_DRIFT")
         source = {p.relative_to(spec.root).as_posix(): digest(p.read_bytes())
                   for part in ("src", "operations") for p in (spec.root / part).rglob("*")
@@ -230,9 +231,9 @@ def check_loaded(*, unit: str, root: Path, script: str, cohort: str,
             "cohort": cohort, "root": str(root), "entrypoint": script}
 
 
-def observe_components() -> dict[str, dict]:
+def observe_components() -> dict[str, dict[str, Any]]:
     """Observe actual root-owned manifests and actual current processes."""
-    result: dict[str, dict] = {}
+    result: dict[str, dict[str, Any]] = {}
     for spec in SPECS:
         record, files = manifest_files(spec)
         python = str(spec.root / ".venv/bin/python")
@@ -264,8 +265,9 @@ def observe_components() -> dict[str, dict]:
     return result
 
 
-def check_cohorts(identities: dict[str, dict], *, global_commit: str,
-                  observer_status: dict, exit_status: dict, now: datetime) -> None:
+def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
+                  observer_status: dict[str, Any], exit_status: dict[str, Any],
+                  now: datetime) -> None:
     require(SHA.fullmatch(global_commit) is not None, "GLOBAL_COHORT_FORMAT")
     for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
         require(identities.get(owner, {}).get("component_commit") == global_commit

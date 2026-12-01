@@ -15,6 +15,7 @@ import re
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from bybit_workbench.component_identity_planner import is_non_runtime_exact
 
@@ -45,6 +46,7 @@ class SourceLiveIdentity:
     remote_head: str | None
     dashboard_ui_commit: str | None
     changed_paths: tuple[str, ...]
+    gateway_evidence: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -317,6 +319,29 @@ def inspect_source_live_identity(
             None,
             (),
         )
+    # The independent production Gateway is mandatory, never a fallback
+    # to the old global path allowlist. Explicit test roots retain the
+    # historical pure verifier for the legacy contract regression suite.
+    if source == Path("/srv/cripta/source_checkout"):
+        from bybit_workbench.gateway_component_manifest import inspect_gateway
+
+        try:
+            proof = inspect_gateway(source=source, head=source_head, cohort=loaded_commit)
+            rows = proof.pop("rows")
+            unknown = proof.pop("unknown")
+            proof["unexplained_runtime_paths"] = len(unknown)
+            proof["path_ownership"] = [asdict(row) for row in rows]
+            return SourceLiveIdentity(
+                not unknown, "TRADING_OR_UNKNOWN_SOURCE_DELTA" if unknown else None,
+                loaded_commit, source_head, remote_head,
+                (release_state / "DASHBOARD_UI_COMMIT").read_text().strip(),
+                tuple(row.path for row in rows), proof,
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            return SourceLiveIdentity(
+                False, "GATEWAY_IDENTITY:" + str(exc), loaded_commit,
+                source_head, remote_head, None, (),
+            )
     if source_head == loaded_commit:
         return SourceLiveIdentity(
             True, None, loaded_commit, source_head, remote_head, loaded_commit, ()

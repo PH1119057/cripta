@@ -30,7 +30,7 @@ from typing import TypedDict
 
 import psycopg
 
-ROOT = Path("/srv/cripta/runtime/current")
+ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path("/srv/cripta/source_checkout")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 SCRIPT_REL = Path("operations/implementation/control_p90l90_real_v3_prearm.py")
@@ -87,12 +87,12 @@ def _git(*args: str) -> str:
 
 def installed_identity() -> str:
     release = ROOT.resolve()
-    commit = release.name
+    commit = Path("/srv/cripta/runtime/current/INSTALLED_COMMIT").read_text().strip()
     require(os.geteuid() == pwd.getpwnam("cripta").pw_uid, "UNIX_ACTOR")
     require(SHA.fullmatch(commit) is not None, "INSTALLED_COMMIT_INVALID")
     require(
-        (ROOT / "INSTALLED_COMMIT").read_text(encoding="utf-8").strip() == commit,
-        "INSTALLED_COMMIT_MARKER_DRIFT",
+        release.parent == Path("/srv/cripta/components/gateway/releases"),
+        "GATEWAY_COMPONENT_PATH",
     )
     require(
         Path(sys.prefix).resolve() == (release / ".venv").resolve(),
@@ -110,6 +110,7 @@ def installed_identity() -> str:
         identity.ok,
         identity.blocker or "SOURCE_LIVE_IDENTITY_NOT_READY",
     )
+    require(identity.gateway_evidence is not None, "GATEWAY_ATTESTATION_MISSING")
     return commit
 
 

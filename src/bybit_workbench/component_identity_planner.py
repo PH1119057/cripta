@@ -178,7 +178,7 @@ def read_root_file(path: Path, *, gid: int, mode: int) -> bytes:
     import os
 
     require(path.resolve() == path, "ATTESTATION_PATH_DRIFT:" + str(path))
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW") | getattr(os, "O_NONBLOCK"))
     with os.fdopen(fd, "rb") as f:
         s = os.fstat(f.fileno())
         require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1
@@ -263,7 +263,7 @@ def observe_management_closure(*, source: Path, head: str,
                                release_state: Path) -> tuple[str, dict[str, PathObservation]]:
     import grp
 
-    gid = grp.getgrnam("cripta").gr_gid
+    gid = int(getattr(grp, "getgrnam")("cripta").gr_gid)
     s = release_state.lstat()
     require(release_state.resolve() == release_state
             and stat.S_ISDIR(s.st_mode) and (s.st_uid, s.st_gid, stat.S_IMODE(s.st_mode))

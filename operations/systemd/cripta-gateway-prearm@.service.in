@@ -1,0 +1,17 @@
+[Unit]
+Description=Cripta Gateway PREARM %i
+After=cripta-dashboard.service
+
+[Service]
+Type=oneshot
+User=cripta
+Group=cripta
+WorkingDirectory=@GATEWAY_ROOT@
+Environment=PYTHONPATH=@GATEWAY_ROOT@/src:@GATEWAY_ROOT@
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONNOUSERSITE=1
+ExecStart=@GATEWAY_ROOT@/.venv/bin/python -B @GATEWAY_ROOT@/operations/implementation/control_p90l90_real_v3_prearm.py %i
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

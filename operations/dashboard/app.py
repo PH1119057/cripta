@@ -1387,8 +1387,11 @@ def _live_trading_state(*, include_history: bool) -> dict[str, object]:
         p90_arm_blockers.append(
             source_identity.blocker or "SOURCE_LIVE_IDENTITY_NOT_READY"
         )
-    current_observer_ready = observer_arm_ready(
-        observer_current, LOADED_RELEASE_COMMIT, datetime.now(UTC),
+    gateway = source_identity.gateway_evidence or {}
+    observer_commit = gateway.get("component_identities", {}).get("OBSERVER", {}).get(
+        "component_commit", LOADED_RELEASE_COMMIT)
+    current_observer_ready = source_identity.ok and observer_arm_ready(
+        observer_current, observer_commit, datetime.now(UTC),
     )
     if not current_observer_ready:
         p90_arm_blockers.append("P90_REAL_OBSERVER_NOT_READY")
@@ -1400,6 +1403,7 @@ def _live_trading_state(*, include_history: bool) -> dict[str, object]:
         "remote_head": source_identity.remote_head,
         "dashboard_ui_commit": source_identity.dashboard_ui_commit,
         "source_delta_paths": list(source_identity.changed_paths),
+        "gateway_component": source_identity.gateway_evidence,
         "source_identity_blocker": source_identity.blocker,
         "observer_state": observer_current.get("state"),
         "observer_ready": current_observer_ready,
@@ -4831,7 +4835,12 @@ def _u6_p90_real_v3_stage_ready() -> tuple[bool, str]:
     if updated.tzinfo is None or updated.utcoffset() is None:
         return False, "OBSERVER_TIMESTAMP_INVALID"
     now = datetime.now(UTC)
-    if not observer_arm_ready(payload, LOADED_RELEASE_COMMIT, now):
+    identity = inspect_source_live_identity(loaded_commit=LOADED_RELEASE_COMMIT,
+                                            source=APP_ROOT / "source_checkout")
+    gateway = identity.gateway_evidence or {}
+    observer_commit = gateway.get("component_identities", {}).get("OBSERVER", {}).get(
+        "component_commit", LOADED_RELEASE_COMMIT)
+    if not identity.ok or not observer_arm_ready(payload, observer_commit, now):
         return False, (
             "OBSERVER_STAGE_NOT_READY:"
             + str(payload.get("state") or "UNKNOWN")

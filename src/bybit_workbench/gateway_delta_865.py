@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from bybit_workbench.component_identity_planner import (
     PathObservation,
@@ -89,7 +90,7 @@ def reachable_mentions(names: set[str], *, gateway_root: Path | None = None) -> 
     return hits
 
 
-def verify_abi(contract: dict, identities: dict, *, gateway_root: Path | None) -> str:
+def verify_abi(contract: dict[str, Any], identities: dict[str, Any], *, gateway_root: Path | None) -> str:
     """Exact installed matrix, producer-only reachability and observed ABI receipt."""
     matrix = contract["shared_modules"]
     for name, row in matrix.items():
@@ -100,6 +101,10 @@ def verify_abi(contract: dict, identities: dict, *, gateway_root: Path | None) -
             if owner != "GLOBAL_RUNTIME":
                 require(identities[owner]["source_files"].get(path) == expected,
                         "SHARED_MODULE_UNATTESTED:" + owner + ":" + name)
+    if gateway_root is not None:
+        for name, row in matrix.items():
+            require(digest((gateway_root / (MARKET_DATA + name)).read_bytes()) ==
+                    row["sha256"]["OBSERVER"], "GATEWAY_SHARED_ABI:" + name)
     # The four producer-only functions have no external consumers. Check
     # exact installed source call sites rather than executing unused old code.
     producer_names = set(contract["producer_only_symbols"])
@@ -125,7 +130,7 @@ def verify_abi(contract: dict, identities: dict, *, gateway_root: Path | None) -
 
 
 def verify_index() -> str:
-    import psycopg
+    import psycopg  # type: ignore[import-not-found]
 
     with psycopg.connect("dbname=cripta user=cripta",
                          options="-c default_transaction_read_only=on "
@@ -146,7 +151,7 @@ def observe_delta(*, source: Path, head: str,
                   gateway_root: Path | None = None,
                   gateway_files: dict[str, str] | None = None,
                   gateway_manifest_digest: str | None = None,
-                  gateway_commit: str | None = None) -> dict:
+                  gateway_commit: str | None = None) -> dict[str, Any]:
     """Actual observations -> one planner; no flags for ignored runtime paths."""
     contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
     require(contract["review_base"] == REVIEW_BASE, "REVIEW_BASE_DRIFT")
@@ -211,6 +216,7 @@ def observe_delta(*, source: Path, head: str,
     if gateway_root is not None:
         require(gateway_files is not None and gateway_manifest_digest is not None
                 and gateway_commit is not None, "GATEWAY_ATTESTATION_MISSING")
+        assert gateway_files is not None and gateway_manifest_digest is not None
         for path in contract["gateway_owned_paths"]:
             if path not in delta:
                 continue
