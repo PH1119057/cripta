@@ -147,6 +147,8 @@ class R06PolicyPairTests(unittest.TestCase):
             def seal(record):
                 return json.dumps({**record, "seal_sha256": digest(canonical(record))}).encode()
 
+            (root / g.ENTRY_R06_MANIFEST).write_bytes(seal(row))
+
             def git_read(_source, *args):
                 if args[0] == "rev-parse":
                     return tree.encode()
@@ -177,6 +179,52 @@ class R06PolicyPairTests(unittest.TestCase):
                 with patch.object(g, "read_root_file", return_value=seal(bad)):
                     with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_SOURCE_CLOSURE"):
                         g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
+
+
+    def test_pair_binding_rejects_other_gateway_and_stale_link(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from bybit_workbench.component_identity_planner import canonical, digest
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            active = root / "current"
+            entry = root / "entry"
+            entry.mkdir()
+            active.symlink_to(entry, target_is_directory=True)
+            marker = root / "entry.json"
+            expected = {"schema": "CRIPTA_ENTRY_R06_PAIR_V1",
+                        "gateway_root": str(root / "gateway-new"),
+                        "entry_root": str(entry)}
+            args = {"source": root, "gateway_root": root / "gateway-new",
+                    "gateway_files": {}, "gateway_manifest_sha256": "a" * 64,
+                    "contract": {}, "consumers": {}}
+
+            def seal(record):
+                return json.dumps({**record, "seal_sha256": digest(canonical(record))}).encode()
+
+            with (patch.object(g, "ENTRY_R06_ACTIVE", active),
+                  patch.object(g, "ENTRY_R06_ROOT", entry),
+                  patch.object(g, "ENTRY_R06_DEPLOY", marker),
+                  patch.object(g, "gid", return_value=0),
+                  patch.object(g, "build_r06_pair_receipt", return_value=expected),
+                  patch.object(g, "read_root_file", return_value=seal(expected)),
+                  patch.object(g.stat, "S_ISLNK", return_value=True),
+                  patch.object(Path, "lstat", return_value=SimpleNamespace(
+                      st_mode=0o120777, st_uid=0))):
+                result = g.verify_r06_pair_binding(**args)
+                self.assertEqual(result["gateway_root"], str(root / "gateway-new"))
+                stale = {**expected, "gateway_root": str(root / "gateway-old")}
+                with patch.object(g, "read_root_file", return_value=seal(stale)):
+                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_PAIR_MISMATCH"):
+                        g.verify_r06_pair_binding(**args)
+                with patch.object(g.os, "readlink", return_value=str(root / "other")):
+                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_ACTIVE_LINK"):
+                        g.verify_r06_pair_binding(**args)
 
 
 if __name__ == "__main__":
