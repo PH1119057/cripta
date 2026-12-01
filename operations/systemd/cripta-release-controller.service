@@ -12,6 +12,7 @@ Group=root
 UMask=0077
 Environment=PYTHONPATH=
 Environment=PYTHONNOUSERSITE=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 /usr/local/libexec/cripta-release-controller/cripta-release-controller
 TimeoutStartSec=1800
