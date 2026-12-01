@@ -350,3 +350,91 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
             assert second == 20
             diagnostic = statuses[-1]["sensor_status"]["closed_ref_diagnostic"]
             assert diagnostic["predicate"] == "ref_external_symbol"
+
+
+@pytest.mark.parametrize("age,session,producer,expected", [
+    (4.999, EPOCH, COMMIT, "pass"),
+    (5.0, EPOCH, COMMIT, "pass"),
+    (5.001, EPOCH, COMMIT, "expired"),
+    (7.264704, EPOCH, COMMIT, "expired"),
+    (7.264704, OTHER, COMMIT, "structural"),
+    (7.264704, EPOCH, "d" * 40, "structural"),
+    (-0.001, EPOCH, COMMIT, "structural"),
+])
+def test_dispatch_pin_expiry_is_not_identity_relaxation(age, session, producer, expected):
+    from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+        NativeSourceEvidence,
+        NativeSourceSymbolEvidence,
+    )
+
+    pin = PublicationDB(35).pin()
+    at = pin.as_of_second + timedelta(seconds=age)
+    source = NativeSourceEvidence(
+        BYBIT_PUBLIC_MARKET_SOURCE_ID, session, producer, at,
+        {s: NativeSourceSymbolEvidence(s, True, "READY") for s in SYMS},
+    )
+    if expected == "pass":
+        worker._require_current_dispatch_pin(pin, source=source, at=at)
+    elif expected == "expired":
+        with pytest.raises(worker.DispatchPinExpired) as error:
+            worker._require_current_dispatch_pin(pin, source=source, at=at)
+        assert error.value.evidence["publication_id"] == pin.publication_id
+        assert error.value.evidence["source_session_id"] == EPOCH
+        assert error.value.evidence["producer_release_commit"] == COMMIT
+        assert error.value.evidence["age_seconds"] == age
+    else:
+        with pytest.raises(worker.R06PublishedEntryBlocked) as error:
+            worker._require_current_dispatch_pin(pin, source=source, at=at)
+        assert not isinstance(error.value, worker.DispatchPinExpired)
+
+
+def test_expiry_of_second_scope_rolls_back_both(monkeypatch):
+    from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+        NativeSourceEvidence,
+        NativeSourceSymbolEvidence,
+    )
+
+    pin = PublicationDB(35).pin()
+    checkpoints = {name: pin.publication_id - 1 for name in worker._STRATEGIES}
+    initial = dict(checkpoints)
+    scopes = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=n))
+                   for n in worker._STRATEGIES)
+    clocks = iter((pin.as_of_second + timedelta(seconds=4),
+                   pin.as_of_second + timedelta(seconds=5.001)))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return next(clocks)
+
+    class Writer:
+        @contextmanager
+        def transaction(self):
+            try:
+                yield self
+            except BaseException:
+                checkpoints.update(initial)
+                raise
+
+    def source(_db, *, symbols, observed_at, **_kw):
+        return NativeSourceEvidence(
+            BYBIT_PUBLIC_MARKET_SOURCE_ID, EPOCH, COMMIT, observed_at,
+            {s: NativeSourceSymbolEvidence(s, True, "READY") for s in symbols},
+        )
+
+    def observe(_db, **kw):
+        checkpoints[kw["bundle"].card.strategy_id] = pin.publication_id
+        return 0
+
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker, "read_scoped_native_source", source)
+    monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_k: False)
+    monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
+    monkeypatch.setattr(worker, "_observe_one", observe)
+    with pytest.raises(worker.DispatchPinExpired):
+        worker._process_publication(
+            Writer(), pin=pin, history={}, bundles=scopes,
+            engines=dict.fromkeys(worker._STRATEGIES, object()), commits=frozenset({COMMIT}),
+            loaded=COMMIT, ttls=dict.fromkeys(SYMS, timedelta(seconds=30)),
+        )
+    assert checkpoints == initial
