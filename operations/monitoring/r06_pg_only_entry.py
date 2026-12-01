@@ -44,6 +44,7 @@ from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
     consume_pinned_entry_native_batch,
 )
 from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+    NativeSourceEvidence,
     read_scoped_native_source,
     verify_native_producer_code_compatibility,
 )
@@ -75,9 +76,45 @@ _SOURCE = "ms-bybit-mainnet-public-v1"
 _FRESH = timedelta(seconds=5)
 _MAX_LATE_SIGNAL = timedelta(seconds=5)
 _CLOSED_REF_WAIT_SECONDS = 30.0
+_DISPATCH_PIN_WAIT_SECONDS = 30.0
+_DATETIME_TYPE = datetime
 
 class R06PublishedEntryBlocked(RuntimeError):
     """A no-order PG-only Entry consumer has no verified current contract."""
+
+
+class DispatchPinExpired(R06PublishedEntryBlocked):
+    """A previously valid pin expired before the atomic dispatch."""
+    def __init__(self, evidence: dict[str, object]):
+        super().__init__("R06_DISPATCH_PIN_EXPIRED")
+        self.evidence = evidence
+
+
+def _require_current_dispatch_pin(
+    pin: EntryPublicationPin, *, source: NativeSourceEvidence, at: datetime,
+) -> None:
+    # Do not reclassify identity, clock or source changes as an age retry.
+    if (not isinstance(pin, EntryPublicationPin)
+            or type(pin.publication_id) is not int or pin.publication_id < 1
+            or not isinstance(pin.as_of_second, _DATETIME_TYPE)
+            or pin.as_of_second.utcoffset() != timedelta(0)
+            or at.utcoffset() != timedelta(0)
+            or source.session_id != pin.source_session_id
+            or source.producer_release_commit != pin.producer_release_commit):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_PIN_IDENTITY_INVALID")
+    age = at - pin.as_of_second
+    if age < timedelta(0):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_PIN_CLOCK_INVALID")
+    if age > _FRESH:
+        raise DispatchPinExpired({
+            "publication_id": pin.publication_id,
+            "source_session_id": pin.source_session_id,
+            "producer_release_commit": pin.producer_release_commit,
+            "as_of_second": pin.as_of_second.isoformat(),
+            "observed_at": at.isoformat(),
+            "age_seconds": age.total_seconds(),
+            "max_age_seconds": _FRESH.total_seconds(),
+        })
 
 
 class ClosedRefWaitExpired(R06PublishedEntryBlocked):
@@ -541,6 +578,7 @@ def _process_publication(
             if not scope_geometry_ready(pin, symbols):
                 blocked[name] = "R06_SCOPE_AWAITING_CONFIRMED_CANDLE"
                 continue
+            _require_current_dispatch_pin(pin, source=source, at=at)
             signals += _observe_one(
                 writer, pin=pin, history=history, source=source, bundle=bundle,
                 engine=engines[name], loaded=loaded, at=at,
@@ -708,6 +746,8 @@ def run_pg_only(
                 Path(__file__).with_name("required_public_feeds.json"), FIVE,
             )
             prior_pub = 0
+            pin_retry_started: float | None = None
+            expired_pin: dict[str, object] | None = None
             last_status = 0.0
             first_cursor_accepted = False
             accepted_epoch: str | None = None
@@ -715,6 +755,9 @@ def run_pg_only(
             bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)
             while not stopping:
                 at = datetime.now(UTC)
+                if (pin_retry_started is not None
+                        and time.monotonic()-pin_retry_started >= _DISPATCH_PIN_WAIT_SECONDS):
+                    raise R06PublishedEntryBlocked("R06_DISPATCH_PIN_WAIT_EXPIRED")
                 if closed_wait.started is not None and time.monotonic()-closed_wait.started >= _CLOSED_REF_WAIT_SECONDS:
                     raise ClosedRefWaitExpired(closed_wait.evidence(time.monotonic()))
                 if not first_cursor_accepted and bootstrap_requires_safety:
@@ -724,6 +767,12 @@ def run_pg_only(
                 try:
                     pin, history, commits = _one_pin(reader,at=at,loaded=loaded_commit)
                 except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending) as exc:
+                    if (isinstance(exc, ObserverPublicationPending)
+                            and expired_pin is not None and pin_retry_started is not None
+                            and exc.source_session_id == accepted_epoch
+                            and exc.publication_id == expired_pin["publication_id"]):
+                        time.sleep(0.15)
+                        continue
                     if (not first_cursor_accepted
                             and not bootstrap_requires_safety
                             and isinstance(exc, ClosedRefTemporarilyUnavailable)):
@@ -883,10 +932,41 @@ def run_pg_only(
                     continue
                 # All five originals/closed seeds are tied to ONE verified
                 # publication; the two strategy checkpoints commit together.
-                signals, blocked = _process_publication(
-                    writer, pin=pin, history=history, bundles=bundles,
-                    engines=engines, commits=commits, loaded=loaded_commit, ttls=ttls,
-                )
+                if expired_pin is not None and pin.publication_id <= int(
+                    str(expired_pin["publication_id"])
+                ):
+                    time.sleep(0.15)
+                    continue
+                try:
+                    signals, blocked = _process_publication(
+                        writer, pin=pin, history=history, bundles=bundles,
+                        engines=engines, commits=commits, loaded=loaded_commit, ttls=ttls,
+                    )
+                except DispatchPinExpired as exc:
+                    # The outer writer.transaction() has rolled back both
+                    # strategy scopes, including source-only observations.
+                    # Restore process-local engines from the unchanged plans.
+                    # The next dispatch restores causal state from durable cursors.
+                    engines = _engines(bundles)
+                    if pin_retry_started is None:
+                        pin_retry_started = time.monotonic()
+                    expired_pin = exc.evidence
+                    print("R06_DISPATCH_PIN_EXPIRED " + json.dumps(
+                        exc.evidence, sort_keys=True), flush=True)
+                    write_status(
+                        state="R06_PG_NO_ORDER_DEGRADED", epoch_id=accepted_epoch,
+                        active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
+                        reason="R06_DISPATCH_PIN_EXPIRED",
+                        sensor_status={
+                            "native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY",
+                            "financial_ready":False, "expired_pin":exc.evidence,
+                            "last_accepted_publication_id":prior_pub,
+                        },
+                    )
+                    time.sleep(0.15)
+                    continue
+                pin_retry_started = None
+                expired_pin = None
                 prior_pub = pin.publication_id
                 first_cursor_accepted = True
                 if recovered is not None or time.monotonic()-last_status > 2.0:

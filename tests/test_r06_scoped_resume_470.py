@@ -96,7 +96,8 @@ def test_quiet_scope_waits_without_advancing_or_blocking_another(monkeypatch, st
         assert max_lag == timedelta(seconds=90)
         name = MAIN_ID if "LTCUSDT" in symbols else SUB_ID
         ready = stale not in (name, "both")
-        return SimpleNamespace(ready=ready, by_symbol={s: SimpleNamespace(
+        return SimpleNamespace(ready=ready, session_id="s"*32,
+                               producer_release_commit="d"*40, by_symbol={s: SimpleNamespace(
             ready=ready, reason="NATIVE_SOURCE_CURSOR_NOT_FRESH",
         ) for s in symbols})
 
@@ -110,7 +111,8 @@ def test_quiet_scope_waits_without_advancing_or_blocking_another(monkeypatch, st
     monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
     monkeypatch.setattr(resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
     _, blocked = worker._process_publication(
-        Transaction(), pin=object(), history={}, bundles=bundles,
+        Transaction(), pin=worker.EntryPublicationPin(1, "s"*32, "d"*40,
+                                       datetime.now(UTC), {}, {}), history={}, bundles=bundles,
         engines={MAIN_ID: None, SUB_ID: None}, commits=frozenset(), loaded="d"*40,
         ttls=ttls,
     )
@@ -120,7 +122,8 @@ def test_quiet_scope_waits_without_advancing_or_blocking_another(monkeypatch, st
     # New source evidence can resume the SAME checkpoint on a later publication.
     stale = None
     _, blocked = worker._process_publication(
-        Transaction(), pin=object(), history={}, bundles=bundles,
+        Transaction(), pin=worker.EntryPublicationPin(1, "s"*32, "d"*40,
+                                       datetime.now(UTC), {}, {}), history={}, bundles=bundles,
         engines={MAIN_ID: None, SUB_ID: None}, commits=frozenset(), loaded="d"*40,
         ttls=ttls,
     )
@@ -200,7 +203,8 @@ def test_pending_confirmed_close_holds_only_affected_strategy(monkeypatch):
     observed = []
     monkeypatch.setattr(worker, '_require_no_exposure_or_requests', lambda _db: None)
     monkeypatch.setattr(worker, 'read_scoped_native_source',
-                        lambda *_a, **_kw: SimpleNamespace(ready=True))
+                        lambda *_a, **_kw: SimpleNamespace(
+                            ready=True, session_id="s"*32, producer_release_commit="d"*40))
     monkeypatch.setattr(resume, 'scope_waits_at_bootstrap', lambda *_a, **_kw: False)
     monkeypatch.setattr(worker, 'scope_geometry_ready',
                         lambda _pin, symbols: 'LTCUSDT' not in symbols)
@@ -208,7 +212,8 @@ def test_pending_confirmed_close_holds_only_affected_strategy(monkeypatch):
                         lambda _db, **kw: observed.append(kw['bundle'].card.strategy_id) or 0)
     bundles = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=n)) for n in (MAIN_ID, SUB_ID))
     _, blocked = worker._process_publication(
-        Transaction(), pin=object(), history={}, bundles=bundles,
+        Transaction(), pin=worker.EntryPublicationPin(1, "s"*32, "d"*40,
+                                       datetime.now(UTC), {}, {}), history={}, bundles=bundles,
         engines={MAIN_ID: None, SUB_ID: None}, commits=frozenset(), loaded='d'*40,
         ttls={s: timedelta(seconds=90) for s in worker.FIVE},
     )

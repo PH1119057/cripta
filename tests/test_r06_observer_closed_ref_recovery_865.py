@@ -309,7 +309,8 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         (n, worker.VERSION, EPOCH, COMMIT) for n in worker._STRATEGIES
     ])
     monkeypatch.setattr(
-        worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(ready=True),
+        worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(
+            ready=True, session_id=EPOCH, producer_release_commit=COMMIT),
     )
     monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
@@ -350,3 +351,219 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
             assert second == 20
             diagnostic = statuses[-1]["sensor_status"]["closed_ref_diagnostic"]
             assert diagnostic["predicate"] == "ref_external_symbol"
+
+
+@pytest.mark.parametrize("age,session,producer,expected", [
+    (4.999, EPOCH, COMMIT, "pass"),
+    (5.0, EPOCH, COMMIT, "pass"),
+    (5.001, EPOCH, COMMIT, "expired"),
+    (7.264704, EPOCH, COMMIT, "expired"),
+    (7.264704, OTHER, COMMIT, "structural"),
+    (7.264704, EPOCH, "d" * 40, "structural"),
+    (-0.001, EPOCH, COMMIT, "structural"),
+])
+def test_dispatch_pin_expiry_is_not_identity_relaxation(age, session, producer, expected):
+    from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+        NativeSourceEvidence,
+        NativeSourceSymbolEvidence,
+    )
+
+    pin = PublicationDB(35).pin()
+    at = pin.as_of_second + timedelta(seconds=age)
+    source = NativeSourceEvidence(
+        BYBIT_PUBLIC_MARKET_SOURCE_ID, session, producer, at,
+        {s: NativeSourceSymbolEvidence(s, True, "READY") for s in SYMS},
+    )
+    if expected == "pass":
+        worker._require_current_dispatch_pin(pin, source=source, at=at)
+    elif expected == "expired":
+        with pytest.raises(worker.DispatchPinExpired) as error:
+            worker._require_current_dispatch_pin(pin, source=source, at=at)
+        assert error.value.evidence["publication_id"] == pin.publication_id
+        assert error.value.evidence["source_session_id"] == EPOCH
+        assert error.value.evidence["producer_release_commit"] == COMMIT
+        assert error.value.evidence["age_seconds"] == age
+    else:
+        with pytest.raises(worker.R06PublishedEntryBlocked) as error:
+            worker._require_current_dispatch_pin(pin, source=source, at=at)
+        assert not isinstance(error.value, worker.DispatchPinExpired)
+
+
+def test_expiry_of_second_scope_rolls_back_both(monkeypatch):
+    from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+        NativeSourceEvidence,
+        NativeSourceSymbolEvidence,
+    )
+
+    pin = PublicationDB(35).pin()
+    checkpoints = {name: pin.publication_id - 1 for name in worker._STRATEGIES}
+    initial = dict(checkpoints)
+    scopes = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=n))
+                   for n in worker._STRATEGIES)
+    clocks = iter((pin.as_of_second + timedelta(seconds=4),
+                   pin.as_of_second + timedelta(seconds=5.001)))
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return next(clocks)
+
+    class Writer:
+        @contextmanager
+        def transaction(self):
+            try:
+                yield self
+            except BaseException:
+                checkpoints.update(initial)
+                raise
+
+    def source(_db, *, symbols, observed_at, **_kw):
+        return NativeSourceEvidence(
+            BYBIT_PUBLIC_MARKET_SOURCE_ID, EPOCH, COMMIT, observed_at,
+            {s: NativeSourceSymbolEvidence(s, True, "READY") for s in symbols},
+        )
+
+    def observe(_db, **kw):
+        checkpoints[kw["bundle"].card.strategy_id] = pin.publication_id
+        return 0
+
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker, "read_scoped_native_source", source)
+    monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_k: False)
+    monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
+    monkeypatch.setattr(worker, "_observe_one", observe)
+    with pytest.raises(worker.DispatchPinExpired):
+        worker._process_publication(
+            Writer(), pin=pin, history={}, bundles=scopes,
+            engines=dict.fromkeys(worker._STRATEGIES, object()), commits=frozenset({COMMIT}),
+            loaded=COMMIT, ttls=dict.fromkeys(SYMS, timedelta(seconds=30)),
+        )
+    assert checkpoints == initial
+
+
+@pytest.mark.parametrize("mode", ["recover", "timeout", "wrong_epoch"])
+def test_worker_repin_preserves_owner_and_committed_checkpoints(monkeypatch, mode):
+    class Finished(BaseException):
+        pass
+
+    second = 10.0
+    attempts = []
+    commits = []
+    statuses = []
+    cursors = dict.fromkeys(worker._STRATEGIES, 100)
+    initial = dict(cursors)
+    acquired = 0
+    engine_builds = 0
+    bundles = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=n))
+                    for n in worker._STRATEGIES)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return BASE + timedelta(seconds=second)
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def execute(self, sql, *_a):
+            nonlocal acquired
+            assert "pg_try_advisory_lock" in sql
+            acquired += 1
+            return Row((True,))
+
+        @contextmanager
+        def transaction(self):
+            previous = dict(cursors)
+            try:
+                yield self
+            except BaseException:
+                cursors.update(previous)
+                raise
+            else:
+                commits.append(dict(cursors))
+
+    writer, readonly = Connection(), Connection()
+    conns = iter((writer, readonly))
+
+    def sleep(_seconds):
+        nonlocal second
+        assert acquired == 1
+        if commits:
+            raise Finished()
+        assert cursors == initial
+        second += 1
+
+    def pin(_db, **_kw):
+        if second == 10:
+            return reader.EntryPublicationPin(
+                101, EPOCH, COMMIT, BASE + timedelta(seconds=6), {}, {}
+            ), {}, frozenset({COMMIT})
+        if mode == "timeout":
+            raise reader.ObserverPublicationPending(101, EPOCH)
+        epoch = OTHER if mode == "wrong_epoch" else EPOCH
+        return reader.EntryPublicationPin(
+            102, epoch, COMMIT, Clock.now(), {}, {}
+        ), {}, frozenset({COMMIT})
+
+    def observe(_db, **kw):
+        nonlocal second
+        strategy = kw["bundle"].card.strategy_id
+        current = kw["pin"].publication_id
+        attempts.append((strategy, current))
+        cursors[strategy] = current
+        if current == 101:
+            # First scope has changed state in its uncommitted transaction.
+            second = 12.0
+        return 0
+
+    def engines(*_a):
+        nonlocal engine_builds
+        engine_builds += 1
+        return dict.fromkeys(worker._STRATEGIES, object())
+
+    monkeypatch.setenv("CRIPTA_R06_PG_ONLY", "ENABLED")
+    monkeypatch.setattr(worker, "_require_exclusive_systemd_owner", lambda: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: second)
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setattr(worker.psycopg, "connect", lambda *_a, **_kw: next(conns))
+    monkeypatch.setattr(worker, "_bundles", lambda *_a: bundles)
+    monkeypatch.setattr(worker, "_engines", engines)
+    monkeypatch.setattr(worker, "_exact_scope_identity", lambda b: (b.card.strategy_id,))
+    monkeypatch.setattr(worker, "entry_native_ttls",
+                        lambda *_a: dict.fromkeys(SYMS, timedelta(seconds=60)))
+    monkeypatch.setattr(worker, "_has_durable_decision_checkpoint", lambda *_a: True)
+    monkeypatch.setattr(worker, "_one_pin", pin)
+    monkeypatch.setattr(worker, "_checkpoints", lambda *_a, **_kw: [
+        (name, worker.VERSION, EPOCH, COMMIT) for name in worker._STRATEGIES
+    ])
+    monkeypatch.setattr(worker, "read_scoped_native_source", lambda *_a, **_kw:
+                        SimpleNamespace(ready=True, session_id=EPOCH,
+                                        producer_release_commit=COMMIT))
+    monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
+    monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
+    monkeypatch.setattr(worker, "_observe_one", observe)
+
+    with pytest.raises(Finished if mode == "recover" else SystemExit) as stopped:
+        worker.run_pg_only(loaded_commit=COMMIT, dsn="fake",
+                           write_status=lambda **s: statuses.append(s))
+    assert acquired == 1 and engine_builds == 2
+    expired = [s for s in statuses if s["reason"] == "R06_DISPATCH_PIN_EXPIRED"]
+    assert len(expired) == 1
+    assert expired[0]["sensor_status"]["financial_ready"] is False
+    assert expired[0]["sensor_status"]["expired_pin"]["publication_id"] == 101
+    if mode == "recover":
+        assert commits == [dict.fromkeys(worker._STRATEGIES, 102)]
+        assert attempts == [(worker._STRATEGIES[0], 101),
+                            *[(name, 102) for name in worker._STRATEGIES]]
+        assert statuses[-1]["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"
+    else:
+        assert not commits and cursors == initial
+        assert len(attempts) == 1
+        assert stopped.value.code == (42 if mode == "timeout" else 43)
+        assert statuses[-1]["state"] == "BLOCKED"
