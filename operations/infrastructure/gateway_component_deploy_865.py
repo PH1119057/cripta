@@ -254,12 +254,12 @@ def prepare_entry_policy(gid: int, *, verifier_root: Path) -> Path:
     return root
 
 
-def candidate_probe(root: Path, expression: str) -> dict[str, Any]:
+def candidate_probe(root: Path, expression: str, *, imports: str = "") -> dict[str, Any]:
     program = ("import json; from pathlib import Path; "
                "from bybit_workbench.gateway_release_probe import "
                "safety_snapshot, compatibility_snapshot; "
                "from bybit_workbench.gateway_component_manifest import effective_units; "
-               "print(json.dumps(" + expression + ",sort_keys=True))")
+               + imports + "print(json.dumps(" + expression + ",sort_keys=True))")
     raw = subprocess.check_output(["runuser", "-u", "cripta", "--", "env",
         "PYTHONPATH=" + str(root / "src") + ":" + str(root), "PYTHONNOUSERSITE=1",
         str(root / ".venv/bin/python"), "-B", "-c", program], cwd=root, timeout=80)
@@ -420,10 +420,325 @@ def coordinated_update(
         raise
 
 
+ENTRY_POLICY_ACTIVE = ENTRY_POLICY_BASE / "current"
+ENTRY_POLICY_DEPLOY = STATE / "ENTRY_R06_POLICY_DEPLOY.json"
+PAIR_IMPORTS = (
+    "from bybit_workbench.gateway_live_components import "
+    "build_r06_pair_receipt, observe_components; "
+    "from bybit_workbench.gateway_component_manifest import verify_manifest, inspect_gateway; "
+    "from bybit_workbench.gateway_release_probe import r06_baseline_snapshot; "
+)
+
+
+def read_prior_binding(path: Path, gid: int, mode: int) -> bytes:
+    info = path.lstat()
+    need(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+         and (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, gid, mode),
+         "GATEWAY_UPDATE_PRIOR_METADATA:" + str(path))
+    return path.read_bytes()
+
+
+def verify_existing_gateway(root: Path) -> dict[str, Any]:
+    """Verify prior closure and effective/loaded identities, not new main parity."""
+    imports = (
+        "from bybit_workbench.gateway_component_manifest import "
+        "verify_manifest, checked_seal, validate_deploy; "
+        "from bybit_workbench.gateway_live_components import check_loaded; "
+    )
+    expression = (
+        "(lambda row, vm: (validate_deploy(row,Path(" + repr(str(root)) + "),vm[1]),"
+        "check_loaded(unit='cripta-dashboard.service',root=Path(" + repr(str(root)) + "),"
+        "script='operations/dashboard/app.py',cohort=" + repr(GLOBAL) + ",component=None,"
+        "pythonpath=" + repr(str(root / "src") + ":" + str(root)) + ","
+        "argv_prefix=" + repr([str(root / ".venv/bin/python"), "-B",
+                              str(root / "operations/dashboard/app.py")]) + ","
+        "command_prefix=" + repr([str(root / ".venv/bin/python"), "-B",
+                                 str(root / "operations/dashboard/app.py")]) + "))[1])"
+        "(checked_seal(Path(" + repr(str(MARKER)) + ").read_bytes()),"
+        "verify_manifest(Path(" + repr(str(root)) + "),Path(" + repr(str(SOURCE)) + ")))"
+    )
+    return candidate_probe(root, expression, imports=imports)
+
+
+def wait_gateway_binding(root: Path) -> dict[str, Any]:
+    deadline = time.monotonic() + 30
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while True:
+        try:
+            loaded = verify_existing_gateway(root)
+            with opener.open("http://127.0.0.1:8765/healthz", timeout=2) as response:
+                need(response.status == 200 and json.loads(response.read(4096))
+                     == {"status": "ok"}, "GATEWAY_UPDATE_HEALTH")
+            need(verify_existing_gateway(root) == loaded, "GATEWAY_UPDATE_PROCESS_CHANGED")
+            return loaded
+        except (OSError, subprocess.CalledProcessError, RuntimeError, ValueError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
+def prearm_idle() -> None:
+    for action in ("check", "evidence"):
+        unit = "cripta-gateway-prearm@" + action + ".service"
+        properties = dict(line.split("=", 1) for line in ctl(
+            "show", unit, "-p", "ActiveState", "-p", "MainPID").decode().splitlines())
+        need(properties.get("ActiveState") in ("inactive", "failed")
+             and properties.get("MainPID") == "0", "GATEWAY_UPDATE_PREARM_BUSY:" + unit)
+
+
+def pair_receipt(root: Path) -> dict[str, Any]:
+    expression = (
+        "(lambda vm: build_r06_pair_receipt(source=Path(" + repr(str(SOURCE)) + "),"
+        "gateway_root=Path(" + repr(str(root)) + "),gateway_files=vm[0]['source_files'],"
+        "gateway_manifest_sha256=vm[1],consumers=observe_components(),"
+        "contract=json.loads((Path(" + repr(str(root)) + ")/"
+        "'src/bybit_workbench/gateway_compatibility_865.json').read_text())"
+        "['entry_r06_policy']))(verify_manifest(Path(" + repr(str(root)) + "),"
+        "Path(" + repr(str(SOURCE)) + ")))"
+    )
+    return candidate_probe(root, expression, imports=PAIR_IMPORTS)
+
+
+def update_existing_pair(commit: str, tree: str, gid: int) -> None:
+    """First independent R06 policy binding + existing Gateway update.
+
+    The MAIN/SUB executable cohort remains the actual global runtime. The
+    independent policy proof must match both consumers' current baselines
+    before activation. No database write or financial enable is performed.
+    """
+    targets = {UNIT: (0, 0o644), PREARM_UNIT: (0, 0o644),
+               OPERATOR: (0, 0o755), MARKER: (gid, 0o640)}
+    state: dict[str, Any] = {}
+    backup = Path("/data/cripta/script_archive/release_backups") / (
+        "gateway-pair-865-" + commit)
+    root = BASE / "releases" / commit
+
+    def precheck() -> None:
+        # This task's previous ENTRY owner is the existing global runtime;
+        # a subsequent independent policy upgrade needs its own prior contract.
+        need(not any(path.exists() or path.is_symlink()
+                     for path in (ENTRY_POLICY_ACTIVE, ENTRY_POLICY_DEPLOY)),
+             "GATEWAY_UPDATE_ENTRY_ALREADY_BOUND")
+        need(not root.exists() and not ENTRY_POLICY_ROOT.exists(), "GATEWAY_UPDATE_CANDIDATE_ALREADY_EXISTS")
+        originals = {path: read_prior_binding(path, owner_gid, mode)
+                     for path, (owner_gid, mode) in targets.items()}
+        previous = json.loads(originals[MARKER])
+        previous_root = Path(previous["loaded_path"])
+        need(previous.get("schema") == "CRIPTA_GATEWAY_DEPLOY_V2"
+             and previous_root.parent == BASE / "releases"
+             and re.fullmatch(r"[0-9a-f]{40}", previous_root.name) is not None
+             and previous_root.name == previous.get("component_commit")
+             and previous_root.name != commit and previous_root.resolve() == previous_root,
+             "GATEWAY_UPDATE_PRIOR_IDENTITY")
+        need(previous.get("seal_sha256") == json.loads(sealed({
+            k: v for k, v in previous.items() if k != "seal_sha256"
+        }))["seal_sha256"], "GATEWAY_UPDATE_PRIOR_SEAL")
+        for path, key in ((UNIT, "dashboard_unit_sha256"),
+                          (PREARM_UNIT, "prearm_unit_sha256"),
+                          (OPERATOR, "operator_sha256")):
+            need(digest(originals[path]) == previous[key], "GATEWAY_UPDATE_PRIOR_BYTES")
+        prearm_idle()
+        state["previous_loaded"] = wait_gateway_binding(previous_root)
+        state["previous_root"] = previous_root
+        state["originals"] = originals
+        state["before"] = protected()
+        need(state["before"]["global_root"].endswith("/" + GLOBAL)
+             and "ActiveState=inactive" in state["before"]["cripta-release-controller.service"]
+             and "MainPID=0" in state["before"]["cripta-release-controller.service"],
+             "GATEWAY_UPDATE_PROTECTED_BASELINE")
+        state["safety"] = candidate_probe(previous_root, "safety_snapshot()")
+        for path, raw in originals.items():
+            saved = backup / ("prior-" + path.name)
+            write(saved, raw, 0, 0o600)
+            need(saved.read_bytes() == raw, "GATEWAY_UPDATE_BACKUP_BYTES")
+        write(backup / "prior.json", sealed({
+            "files": {str(path): digest(raw) for path, raw in originals.items()},
+            "entry_previous": GLOBAL, "gateway_previous": str(previous_root),
+            "gateway_loaded": state["previous_loaded"], "protected": state["before"],
+        }), 0, 0o600)
+        write(backup / "safety-before.json", sealed(state["safety"]), 0, 0o600)
+
+    def prepare_entry() -> None:
+        need(prepare_entry_policy(gid, verifier_root=state["previous_root"])
+             == ENTRY_POLICY_ROOT, "R06_POLICY_PREPARED_ROOT")
+
+    def prepare_gateway() -> None:
+        prepared, state["manifest"] = prepare(commit, tree, gid)
+        need(prepared == root, "GATEWAY_UPDATE_PREPARED_ROOT")
+        state["dashboard"] = (root / "operations/systemd/cripta-gateway-dashboard.service.in"
+                              ).read_text().replace("@GATEWAY_ROOT@", str(root)).encode()
+        state["prearm"] = (root / "operations/systemd/cripta-gateway-prearm@.service.in"
+                           ).read_text().replace("@GATEWAY_ROOT@", str(root)).encode()
+        state["operator"] = (root / "operations/infrastructure/gateway_prearm_operator.py"
+                             ).read_bytes()
+
+    def verify_candidates() -> None:
+        state["pair"] = pair_receipt(root)
+        need(state["pair"]["gateway_manifest_sha256"] == state["manifest"],
+             "GATEWAY_UPDATE_PAIR_MANIFEST")
+        # A full read-only baseline proof is required: correct file hashes
+        # alone are not evidence of compatibility with the live account owners.
+        baseline = candidate_probe(root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
+        need(baseline["read_only"] is True and baseline["consumer_cohort"] == GLOBAL
+             and set(baseline["baselines"]) == {"MAIN", "SUB"},
+             "GATEWAY_UPDATE_R06_BASELINE")
+        write(backup / "pair-candidate.json", sealed(state["pair"]), 0, 0o600)
+        write(backup / "baseline-before.json", sealed(baseline), 0, 0o600)
+        unit_dir = backup / "candidate-units"
+        unit_dir.mkdir(mode=0o700)
+        write(unit_dir / UNIT.name, state["dashboard"], 0, 0o600)
+        write(unit_dir / PREARM_UNIT.name, state["prearm"], 0, 0o600)
+        subprocess.run(["systemd-analyze", "verify", str(unit_dir / UNIT.name),
+                        str(unit_dir / PREARM_UNIT.name)], check=True, timeout=30)
+        safety_equal(state["safety"], candidate_probe(root, "safety_snapshot()"))
+        need(protected() == state["before"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
+        prearm_idle()
+        need(all(read_prior_binding(path, *targets[path]) == raw
+                 and (backup / ("prior-" + path.name)).read_bytes() == raw
+                 for path, raw in state["originals"].items()), "GATEWAY_UPDATE_PRIOR_DRIFT")
+
+    def activate_entry() -> None:
+        need(not any(path.exists() or path.is_symlink() for path in
+                     (ENTRY_POLICY_ACTIVE, ENTRY_POLICY_DEPLOY)),
+             "GATEWAY_UPDATE_ENTRY_RACE")
+        pending = ENTRY_POLICY_ACTIVE.with_name("current.gateway-pending")
+        pending.symlink_to(ENTRY_POLICY_ROOT)
+        pending.replace(ENTRY_POLICY_ACTIVE)
+        write(ENTRY_POLICY_DEPLOY, sealed(state["pair"]), gid, 0o640)
+
+    def activate_gateway() -> None:
+        state["gateway_touched"] = True
+        prearm_idle()
+        write(UNIT, state["dashboard"], 0, 0o644)
+        write(PREARM_UNIT, state["prearm"], 0, 0o644)
+        write(OPERATOR, state["operator"], 0, 0o755)
+
+    def reload_manager() -> None:
+        if state.get("gateway_touched"):
+            ctl("daemon-reload")
+
+    def restore_service() -> None:
+        if state.get("gateway_touched"):
+            ctl("restart", "cripta-dashboard.service")
+
+    def verify_installed() -> None:
+        compatibility = candidate_probe(root, "compatibility_snapshot()")
+        stamp = datetime.fromisoformat(compatibility["checked_at"])
+        effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
+        need(UNIT.read_bytes() == state["dashboard"] and PREARM_UNIT.read_bytes() == state["prearm"]
+             and OPERATOR.read_bytes() == state["operator"]
+             and ENTRY_POLICY_ACTIVE.resolve() == ENTRY_POLICY_ROOT
+             and ENTRY_POLICY_DEPLOY.read_bytes() == sealed(state["pair"])
+             and pair_receipt(root) == state["pair"], "GATEWAY_UPDATE_INSTALLED_PAIR")
+        need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
+             "GATEWAY_UPDATE_COMPATIBILITY_STALE")
+        write(MARKER, sealed({
+            "schema": "CRIPTA_GATEWAY_DEPLOY_V2", "deployed_at": datetime.now(UTC).isoformat(),
+            "effective_units": effective, "compatibility_receipt": compatibility,
+            "safety_preflight": state["safety"],
+            "release_env_sha256": state["before"]["release_env"],
+            "component_commit": commit, "loaded_path": str(root),
+            "manifest_sha256": state["manifest"], "operator_sha256": digest(state["operator"]),
+            "dashboard_unit_sha256": digest(state["dashboard"]),
+            "prearm_unit_sha256": digest(state["prearm"]),
+            "backup": str(backup), "global_cohort": GLOBAL,
+        }), gid, 0o640)
+
+    def verify_loaded() -> None:
+        state["loaded"] = wait_gateway_binding(root)
+        result = candidate_probe(root, "(lambda r: {'unknown':r['unknown'],"
+            "'gateway_loaded':r['gateway_loaded'],'gateway_commit':r['gateway_commit']})"
+            "(inspect_gateway(source=Path(" + repr(str(SOURCE)) + "),head=" + repr(commit)
+            + ",cohort=" + repr(GLOBAL) + "))", imports=PAIR_IMPORTS)
+        need(not result["unknown"] and result["gateway_commit"] == commit
+             and result["gateway_loaded"] == state["loaded"],
+             "GATEWAY_UPDATE_LOADED_PAIR")
+        need(protected() == state["before"], "GATEWAY_UPDATE_CONSUMER_IDENTITY_CHANGED")
+
+    def verify_gateway() -> None:
+        prearm_idle()
+        # Existing technical check is NOT B4 evidence or a financial action.
+        subprocess.run(["runuser", "-u", "cripta", "--", str(OPERATOR), "check"],
+                       timeout=90, check=True)
+        state["after"] = candidate_probe(root, "safety_snapshot()")
+        safety_equal(state["safety"], state["after"])
+        state["baseline_after"] = candidate_probe(
+            root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
+        need(protected() == state["before"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
+
+    def commit_release() -> None:
+        write(backup / "installed.json", MARKER.read_bytes(), 0, 0o600)
+        write(backup / "entry-installed.json", ENTRY_POLICY_DEPLOY.read_bytes(), 0, 0o600)
+        write(backup / "safety-after.json", sealed(state["after"]), 0, 0o600)
+        write(backup / "baseline-after.json", sealed(state["baseline_after"]), 0, 0o600)
+        write(backup / "loaded.json", sealed(state["loaded"]), 0, 0o600)
+
+    def rollback_gateway() -> None:
+        if state.get("gateway_touched"):
+            for path, (owner_gid, mode) in targets.items():
+                path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
+                raw = (backup / ("prior-" + path.name)).read_bytes()
+                need(raw == state["originals"][path], "GATEWAY_UPDATE_ROLLBACK_BACKUP")
+                write(path, raw, owner_gid, mode)
+
+    def rollback_entry() -> None:
+        if ENTRY_POLICY_ACTIVE.is_symlink():
+            need(os.readlink(ENTRY_POLICY_ACTIVE) == str(ENTRY_POLICY_ROOT),
+                 "GATEWAY_UPDATE_ROLLBACK_ENTRY_LINK")
+            ENTRY_POLICY_ACTIVE.unlink()
+        need(not ENTRY_POLICY_ACTIVE.exists(), "GATEWAY_UPDATE_ROLLBACK_ENTRY_PATH")
+        if ENTRY_POLICY_DEPLOY.exists():
+            need(ENTRY_POLICY_DEPLOY.read_bytes() == sealed(state["pair"]),
+                 "GATEWAY_UPDATE_ROLLBACK_ENTRY_MARKER")
+            ENTRY_POLICY_DEPLOY.unlink()
+        ENTRY_POLICY_ACTIVE.with_name("current.gateway-pending").unlink(missing_ok=True)
+        ENTRY_POLICY_DEPLOY.with_name(
+            ENTRY_POLICY_DEPLOY.name + ".gateway-pending").unlink(missing_ok=True)
+
+    def restore_bindings() -> None:
+        need(all(read_prior_binding(path, *targets[path]) == raw
+                 for path, raw in state["originals"].items()),
+             "GATEWAY_UPDATE_ROLLBACK_BINDINGS")
+        need(not any(path.exists() or path.is_symlink()
+                     for path in (ENTRY_POLICY_ACTIVE, ENTRY_POLICY_DEPLOY)),
+             "GATEWAY_UPDATE_ROLLBACK_ENTRY_REMAINS")
+
+    def verify_previous() -> None:
+        previous = state["previous_root"]
+        loaded = wait_gateway_binding(previous)
+        need(loaded["root"] == state["previous_loaded"]["root"]
+             and loaded["cohort"] == GLOBAL, "GATEWAY_UPDATE_ROLLBACK_IDENTITY")
+        restore_bindings()
+        safety_equal(state["safety"], candidate_probe(previous, "safety_snapshot()"))
+        need(protected() == state["before"], "GATEWAY_UPDATE_ROLLBACK_PROTECTED")
+        write(backup / "rollback-loaded.json", sealed(loaded), 0, 0o600)
+
+    # Creating the audit directory does not alter any active binding.
+    need(not backup.exists(), "GATEWAY_UPDATE_BACKUP_EXISTS")
+    backup.mkdir(mode=0o700)
+    forward = {
+        "PRECHECK": precheck, "PREPARE_ENTRY": prepare_entry,
+        "PREPARE_GATEWAY": prepare_gateway, "VERIFY_BOTH_CANDIDATES": verify_candidates,
+        "ACTIVATE_ENTRY": activate_entry, "ACTIVATE_GATEWAY": activate_gateway,
+        "DAEMON_RELOAD": reload_manager, "RESTORE_SERVICE_STATE": restore_service,
+        "VERIFY_INSTALLED_IDENTITIES": verify_installed, "VERIFY_LOADED_IDENTITIES": verify_loaded,
+        "VERIFY_GATEWAY": verify_gateway, "COMMIT_RELEASE": commit_release,
+    }
+    reverse = {
+        "ROLLBACK_GATEWAY": rollback_gateway, "ROLLBACK_ENTRY": rollback_entry,
+        "RESTORE_UNITS_MARKERS_OPERATOR": restore_bindings, "DAEMON_RELOAD": reload_manager,
+        "RESTORE_SERVICE_STATE": restore_service, "VERIFY_PREVIOUS_IDENTITIES": verify_previous,
+    }
+    coordinated_update(forward=forward, reverse=reverse,
+                       record=lambda event: durable_update_record(backup / "journal.jsonl", event))
+    print("GATEWAY_PAIR_UPDATE_PASS", commit, state["manifest"], flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--commit", required=True)
     parser.add_argument("--tree", required=True)
+    parser.add_argument("--update", action="store_true", help="update an existing Gateway pair")
     args = parser.parse_args()
     need(os.geteuid() == 0, "ROOT_ACTOR")
     need(all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (args.commit, args.tree)),
@@ -436,6 +751,9 @@ def main() -> None:
              and git("ls-remote", "origin", "refs/heads/main").decode().split()[0] == args.commit
              and not git("status", "--porcelain=v1", "--untracked-files=all"),
              "GATEWAY_SOURCE_IDENTITY")
+        if args.update:
+            update_existing_pair(args.commit, args.tree, gid)
+            return
         need(not any(p.exists() or p.is_symlink() for p in (MARKER, OPERATOR, PREARM_UNIT)),
              "GATEWAY_EXISTING_DEPLOYMENT")
         old = UNIT.read_bytes()
