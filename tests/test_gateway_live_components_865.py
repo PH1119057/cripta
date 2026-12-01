@@ -1,6 +1,7 @@
 """Independent component identity/cohort tests; never a synthetic runtime PASS."""
 from __future__ import annotations
 
+import sys
 import unittest
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -181,6 +182,7 @@ class R06PolicyPairTests(unittest.TestCase):
                         g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
 
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux active component links")
     def test_pair_binding_rejects_other_gateway_and_stale_link(self):
         import json
         import tempfile
