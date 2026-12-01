@@ -503,7 +503,8 @@ def test_startup_handshake_zero_owners_times_out(monkeypatch):
     tick = [0.0]
     events = []
     monkeypatch.setattr(controller.time, "monotonic", lambda: tick[0])
-    monkeypatch.setattr(controller.time, "sleep", lambda seconds: tick.__setitem__(0, tick[0]+seconds))
+    monkeypatch.setattr(controller.time, "sleep",
+                        lambda seconds: tick.__setitem__(0, tick[0]+seconds))
     monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
     with pytest.raises(RuntimeError, match="STARTUP_TIMEOUT_ADVISORY_OWNER"):
         controller._wait_startup(lambda: (startup_sample(0, False), True), (100, 123, None), 2)
