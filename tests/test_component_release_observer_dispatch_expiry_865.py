@@ -475,7 +475,7 @@ def test_startup_handshake_waits_for_both_conditions(monkeypatch, sequence):
     ("dual", "ADVISORY_MULTIPLE_OWNERS"),
     ("foreign", "ADVISORY_OWNER_IDENTITY_MISMATCH"),
     ("financial", "FINANCIAL_MAINNET"),
-    ("orders", "SIGNED_MAIN_NOT_FLAT"),
+    ("orders", "SIGNED_MAIN_ORDERS_NONZERO"),
     ("ticks", "STARTUP_PROCESS_IDENTITY_DRIFT"),
 ])
 def test_startup_handshake_immediate_failures(monkeypatch, fault, reason):
@@ -583,3 +583,15 @@ def test_rollback_after_progress_preserves_bridge(monkeypatch, tmp_path):
     assert rail._systemd_state(controller._UNIT)["pid"] == 0
     assert calls.count("systemctl:start") == 1
     assert "journal:ROLLED_BACK_INACTIVE" in calls
+
+
+def test_idle_publication_preserves_native_cursor_without_freezing_projection():
+    before = {"rows":previous_db()["rows"],"counts":{},"bridges":[],"registrations":[]}
+    after = copy.deepcopy(before)
+    for row in after["rows"]:
+        row[5] += 1
+        row[11] = "updated-publication-projection"
+    controller._resume_rows(after,before,before)
+    after["rows"][0][10] = "unproven-new-exec"
+    with pytest.raises(RuntimeError,match="DURABLE_CHECKPOINT_LINEAGE_DRIFT"):
+        controller._resume_rows(after,before,before)
