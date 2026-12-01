@@ -1089,7 +1089,8 @@ def _resume_rows(db: dict[str, Any], initial: dict[str, Any], previous: dict[str
     for row, before in zip(db["rows"], previous["rows"]):
         if (row[:5] != before[:5] or row[6] != before[6]
                 or row[5] < before[5] or tuple(row[8:10]) < tuple(before[8:10])
-                or (row[8:10] == before[8:10] and row[10:12] != before[10:12])):
+                or (row[8:10] == before[8:10] and row[10] != before[10])
+                or (row[5] == before[5] and row[8:12] != before[8:12])):
             _deny("DURABLE_CHECKPOINT_LINEAGE_DRIFT")
 
 
@@ -1158,8 +1159,11 @@ for label,(account,connector) in ACCOUNTS.items():
                        "positions":p.open_positions,"orders":p.open_orders,
                        "commands":p.pending_commands,"observed_at":p.observed_at.isoformat()}
     except Exception as exc:
+        code=str(exc)
         result[label]={"state":"UNVERIFIED","positions":None,"orders":None,"commands":None,
-                       "error_type":type(exc).__name__}
+                       "error_type":type(exc).__name__,
+                       "error_code":code if code.startswith("P90_PRIVATE_IPC_")
+                           and code.replace("_","").isalnum() and len(code)<120 else "UNVERIFIED"}
 print(json.dumps(result))
 '''
 
@@ -1206,17 +1210,21 @@ def _sample(rail: Any, identity: tuple[int, int, int | None], cutover: datetime,
         pid = _loaded(rail, identity)
         sample["identity"] = {"pid": pid, "start_ticks": _process_ticks(pid), "commit": PAYLOAD}
         db = _probe(rail, _DB_PROBE)
+        sample["db_monotonic_ns"] = time.monotonic_ns()
         sample["owner_count"] = db["observer_locks"]
         sample["owners"] = _socket_owners(db["owner_pids"])
+        sample["owners_monotonic_ns"] = time.monotonic_ns()
         sample["financial"] = db["financial"]
         sample["financial_counts"] = db["counts"]
         sample["signed"] = _signed_flat()
+        sample["signed_monotonic_ns"] = time.monotonic_ns()
         if startup:
             ready, status = _status_for_startup(cutover)
         else:
             status = json.loads(_STATUS.read_bytes())
             ready = _ready_status(status)
         sample["observer_ready"] = ready
+        sample["status_monotonic_ns"] = time.monotonic_ns()
         sample["status"] = {k: status.get(k) for k in ("state", "reason", "updated_at",
                                                       "observer_ready", "source_commit",
                                                       "observer_epoch_id")}
@@ -1249,9 +1257,15 @@ def _sample_predicate(sample: dict[str, Any], identity: tuple[int, int, int | No
         return failure
     for label in ("MAIN", "SUB"):
         signed = sample["signed"].get(label, {})
-        if signed.get("state") != "FLAT" or any(signed.get(k) != 0
-                                                for k in ("positions", "orders", "commands")):
-            return "SIGNED_" + label + "_NOT_FLAT"
+        for field in ("positions","orders","commands"):
+            value=signed.get(field)
+            if type(value) is int and value!=0:
+                return "SIGNED_"+label+"_"+field.upper()+"_NONZERO"
+        if signed.get("state")!="FLAT" or any(
+            type(signed.get(k)) is not int or signed[k]!=0
+            for k in ("positions","orders","commands")
+        ):
+            return "SIGNED_"+label+"_UNVERIFIED"
     if not owners:
         return "WAIT_ADVISORY_OWNER" if startup else "ADVISORY_OWNER_LOST"
     if not sample["observer_ready"]:
