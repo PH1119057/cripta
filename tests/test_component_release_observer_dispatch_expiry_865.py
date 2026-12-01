@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import importlib
 import json
-import subprocess
 import sys
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
@@ -237,7 +236,8 @@ def mock_run(monkeypatch, tmp_path):
                            _verify_fresh_backup=lambda: calls.append("backup"))
     monkeypatch.setattr(controller, "_context", lambda: (None, rail, None, {}))
     monkeypatch.setattr(controller, "_stage", lambda *_a: pytest.fail("staging forbidden"))
-    monkeypatch.setattr(controller, "_prior_evidence", lambda: {"previous_checkpoints":previous["rows"]})
+    monkeypatch.setattr(controller, "_prior_evidence",
+                        lambda: {"previous_checkpoints":previous["rows"]})
     monkeypatch.setattr(controller, "_retained_candidate", lambda *_a: {})
     monkeypatch.setattr(controller, "_signed_flat", lambda: startup_sample()["signed"])
     monkeypatch.setattr(controller, "_sample", sample)
@@ -460,7 +460,8 @@ def test_startup_handshake_waits_for_both_conditions(monkeypatch, sequence):
     samples = iter(startup_sample(*args) for args in sequence)
     events = []
     monkeypatch.setattr(controller.time, "monotonic", lambda: tick[0])
-    monkeypatch.setattr(controller.time, "sleep", lambda seconds: tick.__setitem__(0, tick[0]+seconds))
+    monkeypatch.setattr(controller.time, "sleep",
+                        lambda seconds: tick.__setitem__(0, tick[0]+seconds))
     monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
     result = controller._wait_startup(lambda: (next(samples), True), (100, 123, None), 30)
     assert result["observer_ready"] is True
