@@ -115,5 +115,69 @@ class R06PolicyPairTests(unittest.TestCase):
             g.verify_r06_policy_pair(**self.args)
 
 
+    def test_entry_manifest_requires_complete_git_closure(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from bybit_workbench.component_identity_planner import canonical, digest, git_blob
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            payloads = {name: name.encode() for name in g.R06_POLICY_PATHS}
+            payloads["src/bybit_workbench/__init__.py"] = b""
+            for name, payload in payloads.items():
+                file = root / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(payload)
+            files = {name: digest(raw) for name, raw in payloads.items()}
+            tree = "a" * 40
+            contract = {"files": {name: files[name] for name in g.R06_POLICY_PATHS}}
+            listing = b"".join(
+                ("100644 blob " + git_blob(raw) + "\t" + name).encode() + b"\0"
+                for name, raw in sorted(payloads.items())
+            )
+            row = {"schema": "CRIPTA_ENTRY_R06_POLICY_V1",
+                   "source_commit": g.R06_POLICY_COMMIT, "source_tree": tree,
+                   "consumer_cohort": g.GLOBAL, "owner": "ENTRY_R06",
+                   "financial_authority": False, "source_files": files,
+                   "tree_sha256": "b" * 64, "tree_entries": 3}
+
+            def seal(record):
+                return json.dumps({**record, "seal_sha256": digest(canonical(record))}).encode()
+
+            def git_read(_source, *args):
+                if args[0] == "rev-parse":
+                    return tree.encode()
+                self.assertEqual(args, ("ls-tree", "-r", "-z", g.R06_POLICY_COMMIT, "--", "src"))
+                return listing
+
+            with (patch.object(g, "ENTRY_R06_ROOT", root),
+                  patch.object(g, "directory"),
+                  patch.object(g, "gid", return_value=0),
+                  patch.object(g, "read_root_file", return_value=seal(row)),
+                  patch.object(g, "tree_digest", return_value=("b" * 64, 3)),
+                  patch("bybit_workbench.component_identity_planner.git_read", git_read)):
+                observed, manifest = g.verify_entry_r06_manifest(
+                    root=root, source=root, contract=contract)
+                self.assertEqual(observed, files)
+                self.assertEqual(manifest, digest(seal(row)))
+                for name in g.R06_POLICY_PATHS:
+                    file = root / name
+                    original = file.read_bytes()
+                    try:
+                        file.write_bytes(b"changed")
+                        with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_SOURCE_BLOB"):
+                            g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
+                    finally:
+                        file.write_bytes(original)
+                bad = dict(row)
+                bad["source_files"] = {name: files[name] for name in g.R06_POLICY_PATHS}
+                with patch.object(g, "read_root_file", return_value=seal(bad)):
+                    with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_SOURCE_CLOSURE"):
+                        g.verify_entry_r06_manifest(root=root, source=root, contract=contract)
+
+
 if __name__ == "__main__":
     unittest.main()
