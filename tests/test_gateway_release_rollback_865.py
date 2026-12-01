@@ -187,3 +187,103 @@ def test_rollback_waits_for_exec_and_health(
         with pytest.raises(RuntimeError, match="ROLLBACK_DASHBOARD_IDENTITY_OR_HEALTH"):
             rail.old_dashboard_loaded()
         assert clock >= 20 and health_calls == 0
+
+
+@pytest.mark.parametrize("point", ["prearm_unit", "marker", "first_check", "postcheck"])
+def test_update_restores_existing_gateway(
+    point: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "gateway_update", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    previous = tmp_path / "previous"
+    candidate = tmp_path / "candidate"
+    backup = tmp_path / "backup"
+    for directory in (previous, candidate, backup):
+        directory.mkdir()
+    unit, prearm, wrapper, marker = (tmp_path / name for name in
+                                    ("dashboard", "prearm", "wrapper", "marker"))
+    originals = {unit: b"old-dashboard", prearm: b"old-prearm",
+                 wrapper: b"old-wrapper", marker: b"old-sealed-marker"}
+    for file, raw in originals.items():
+        file.write_bytes(raw)
+    before = {"release_env": "a" * 64}
+    safety = {"mainnet": False, "permissions": 0, "commands": 0}
+    loaded = previous
+    verified = []
+    failed = False
+
+    def inject(name: str) -> None:
+        nonlocal failed
+        if point == name and not failed:
+            failed = True
+            raise RuntimeError("injected:" + name)
+
+    def write(path: Path, raw: bytes, gid: int, mode: int) -> None:
+        path.write_bytes(raw)
+        if path == prearm:
+            inject("prearm_unit")
+        if path == marker:
+            inject("marker")
+
+    def ctl(*args: str) -> bytes:
+        nonlocal loaded
+        if args[0] == "restart":
+            loaded = previous if unit.read_bytes() == originals[unit] else candidate
+        return b""
+
+    def probe(root: Path, expression: str) -> dict[str, Any]:
+        if expression == "safety_snapshot()":
+            return safety
+        if expression == "compatibility_snapshot()":
+            return {"checked_at": datetime.now(UTC).isoformat()}
+        return {"unit": "verified"}
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        if args[0][0] == "runuser":
+            inject("first_check")
+        return subprocess.CompletedProcess(args[0], 0)
+
+    def verify_previous() -> None:
+        assert loaded == previous
+        assert all(file.read_bytes() == raw for file, raw in originals.items())
+        verified.append(True)
+
+    def protected() -> dict[str, str]:
+        inject("postcheck")
+        return before
+
+    for name, value in {"UNIT": unit, "PREARM_UNIT": prearm, "OPERATOR": wrapper,
+                       "MARKER": marker, "write": write, "ctl": ctl,
+                       "candidate_probe": probe, "protected": protected}.items():
+        monkeypatch.setattr(rail, name, value)
+    monkeypatch.setattr(rail.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="injected:" + point):
+        rail.cutover(root=candidate, commit="b" * 40, gid=0, old=originals[unit],
+                     backup=backup, manifest_hash="a" * 64,
+                     dashboard_raw=b"new-dashboard", prearm_raw=b"new-prearm",
+                     operator_raw=b"new-wrapper", before=before, safety=safety,
+                     prior_files=originals, verify_prior=verify_previous)
+    assert failed and verified == [True]
+    assert all(file.read_bytes() == raw for file, raw in originals.items())
+
+
+def test_update_requires_complete_rollback_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "gateway_update", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    unit = tmp_path / "dashboard"
+    unit.write_bytes(b"old")
+    monkeypatch.setattr(rail, "UNIT", unit)
+    with pytest.raises(RuntimeError, match="GATEWAY_UPDATE_ROLLBACK_CONTRACT"):
+        rail.cutover(root=tmp_path, commit="b" * 40, gid=0, old=b"old",
+                     backup=tmp_path, manifest_hash="a" * 64,
+                     dashboard_raw=b"new", prearm_raw=b"new", operator_raw=b"new",
+                     before={}, safety={}, prior_files={unit: b"old"})
+    assert unit.read_bytes() == b"old"
