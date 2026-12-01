@@ -590,6 +590,14 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         state["operator"] = (root / "operations/infrastructure/gateway_prearm_operator.py"
                              ).read_bytes()
 
+
+    def verify_baseline(baseline: dict[str, Any]) -> None:
+        need(baseline["read_only"] is True and baseline["consumer_cohort"] == GLOBAL
+             and set(baseline["baselines"]) == {"MAIN", "SUB"}
+             and baseline["policy_root"] == str(root)
+             and baseline["policy_files"] == state["pair"]["compatibility"]["files"],
+             "GATEWAY_UPDATE_R06_BASELINE")
+
     def verify_candidates() -> None:
         state["pair"] = pair_receipt(root)
         need(state["pair"]["gateway_manifest_sha256"] == state["manifest"],
@@ -597,9 +605,7 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         # A full read-only baseline proof is required: correct file hashes
         # alone are not evidence of compatibility with the live account owners.
         baseline = candidate_probe(root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
-        need(baseline["read_only"] is True and baseline["consumer_cohort"] == GLOBAL
-             and set(baseline["baselines"]) == {"MAIN", "SUB"},
-             "GATEWAY_UPDATE_R06_BASELINE")
+        verify_baseline(baseline)
         write(backup / "pair-candidate.json", sealed(state["pair"]), 0, 0o600)
         write(backup / "baseline-before.json", sealed(baseline), 0, 0o600)
         unit_dir = backup / "candidate-units"
@@ -608,7 +614,10 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         write(unit_dir / PREARM_UNIT.name, state["prearm"], 0, 0o600)
         subprocess.run(["systemd-analyze", "verify", str(unit_dir / UNIT.name),
                         str(unit_dir / PREARM_UNIT.name)], check=True, timeout=30)
-        safety_equal(state["safety"], candidate_probe(root, "safety_snapshot()"))
+        latest_safety = candidate_probe(root, "safety_snapshot()")
+        safety_equal(state["safety"], latest_safety)
+        state["safety"] = latest_safety
+        write(backup / "safety-preactivation.json", sealed(latest_safety), 0, 0o600)
         need(protected() == state["before"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
         prearm_idle()
         need(all(read_prior_binding(path, *targets[path]) == raw
@@ -641,14 +650,14 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
             ctl("restart", "cripta-dashboard.service")
 
     def verify_installed() -> None:
-        compatibility = candidate_probe(root, "compatibility_snapshot()")
-        stamp = datetime.fromisoformat(compatibility["checked_at"])
-        effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
         need(UNIT.read_bytes() == state["dashboard"] and PREARM_UNIT.read_bytes() == state["prearm"]
              and OPERATOR.read_bytes() == state["operator"]
              and ENTRY_POLICY_ACTIVE.resolve() == ENTRY_POLICY_ROOT
              and ENTRY_POLICY_DEPLOY.read_bytes() == sealed(state["pair"])
              and pair_receipt(root) == state["pair"], "GATEWAY_UPDATE_INSTALLED_PAIR")
+        compatibility = candidate_probe(root, "compatibility_snapshot()")
+        stamp = datetime.fromisoformat(compatibility["checked_at"])
+        effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
         need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
              "GATEWAY_UPDATE_COMPATIBILITY_STALE")
         write(MARKER, sealed({
@@ -683,6 +692,7 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         safety_equal(state["safety"], state["after"])
         state["baseline_after"] = candidate_probe(
             root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
+        verify_baseline(state["baseline_after"])
         need(protected() == state["before"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
 
     def commit_release() -> None:
