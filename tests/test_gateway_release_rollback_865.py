@@ -395,3 +395,38 @@ def test_coordinated_update_state_machine(
     assert all((root / "manifest").read_text() == owner + "-" + version
                for (owner, version), root in roots.items())
     assert (tmp_path / "finance").read_bytes() == b"OFF"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux release journal")
+def test_update_journal_is_durable_and_recovery_is_not_skipped(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "gateway_pair_journal", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    journal = tmp_path / "journal.jsonl"
+    recovered: list[str] = []
+
+    def fail() -> None:
+        raise RuntimeError("original activation failure")
+
+    def record(event: str) -> None:
+        if event == "RECOVERY:ROLLBACK_GATEWAY:BEGIN":
+            raise OSError("injected journal failure")
+        rail.durable_update_record(journal, event)
+
+    forward = {name: lambda: None for name in rail.UPDATE_PREPARE + rail.UPDATE_ACTIVATE}
+    forward["ACTIVATE_GATEWAY"] = fail
+    reverse = {name: lambda name=name: recovered.append(name) for name in rail.UPDATE_ROLLBACK}
+    with pytest.raises(BaseExceptionGroup, match="GATEWAY_UPDATE_ROLLBACK_UNVERIFIED") as error:
+        rail.coordinated_update(forward=forward, reverse=reverse, record=record)
+    assert recovered == list(rail.UPDATE_ROLLBACK)
+    assert str(error.value.exceptions[0]) == "original activation failure"
+    assert str(error.value.exceptions[1]) == "injected journal failure"
+    events = [json.loads(line)["event"] for line in journal.read_text().splitlines()]
+    assert events[-1] == "RECOVERY:VERIFY_PREVIOUS_IDENTITIES:PASS"
+    assert "COMMIT_RELEASE:PASS" not in events
