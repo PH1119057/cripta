@@ -222,6 +222,44 @@ def write(path: Path, raw: bytes, mode: int, gid: int = 0) -> None:
     syncdir(path.parent)
 
 
+def publish_marker(raw: bytes, gid: int) -> None:
+    fd, name = tempfile.mkstemp(prefix=".management-proof-865-", dir=STATE)
+    linked = False
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), 0, gid)
+            os.fchmod(stream.fileno(), 0o640)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(name, MARKER, follow_symlinks=False)
+        linked = True
+        os.unlink(name)
+        syncdir(STATE)
+    except BaseException:
+        if linked:
+            MARKER.unlink()
+            syncdir(STATE)
+        raise
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def sync_backup(root: Path) -> None:
+    for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        if path.is_dir():
+            syncdir(path)
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+    syncdir(root)
+    syncdir(root.parent)
+
+
 def replace_file(path: Path, raw: bytes, mode: int) -> None:
     fd, name = tempfile.mkstemp(prefix=".management-865-", dir=path.parent)
     try:
@@ -293,6 +331,18 @@ def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gi
     require(not MARKER.exists() and not MARKER.is_symlink(), "EXISTING_MARKER_RECONCILE")
     old = inventory(DIR)
     old_unit = read_exact(UNIT, 0, 0, 0o644)
+    expected_old = {
+        "cripta-release-controller":
+            "b566407b2affb8a10e007db48f053bb4947408a96b7d3a7994e1bc7c7bfa9b60",
+        "release_controller_gate.py":
+            "8e662bceefea3aeb46e1b737c464db91a65a14872d6f044b087e08ff72912fcc",
+        "release_controller_github.py":
+            "69e824d07591ede066abf5f52f5e3f48e6ba3ad3037d5595da14dda3e0c3158d",
+    }
+    require(all(old.get(n, {}).get("sha256") == h for n, h in expected_old.items())
+            and digest(old_unit) ==
+            "967bcb28c5b17bd77c92334e857ca64d11ebf6ddcd7a3f04c6100806361e6ff0",
+            "REVIEWED_OLD_CLOSURE_DRIFT")
     before = snapshot()
     for source, _, _ in FILES:
         if not source.endswith(".service"):
@@ -302,6 +352,7 @@ def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gi
     backup.mkdir(mode=0o700)
     shutil.copytree(DIR, backup / "controller", copy_function=shutil.copy2)
     require(inventory(backup / "controller") == old, "BACKUP_CLOSURE_DRIFT")
+    sync_backup(backup / "controller")
     write(backup / SERVICE, old_unit, 0o600)
     write(backup / "intent.json", canonical({"commit": commit, "tree": tree,
           "reviewed_head": reviewed, "old": old, "old_unit_sha256": digest(old_unit),
@@ -326,16 +377,18 @@ def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gi
         run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
         proof = inspect(commit, tree, reviewed, material)
         require(snapshot() == before, "PROTECTED_SURFACE_DRIFT")
-        write(MARKER, canonical(proof), 0o640, gid)
+        publish_marker(canonical(proof), gid)
         marker_written = True
         check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)),
                      inspect(commit, tree, reviewed, material))
+        after = snapshot()
+        require(after == before, "FINAL_PROTECTED_SURFACE_DRIFT")
         write(backup / "receipt.json", canonical({"state": "MANAGEMENT_CLOSURE_V2_PASS",
-              "marker": proof, "before": before, "after": snapshot()}), 0o600)
+              "marker": proof, "before": before, "after": after}), 0o600)
         # Keep exact original bytes and metadata under both root-owned backup
         # and retained original directory until separately authorized cleanup.
         return proof
-    except BaseException:
+    except BaseException as exc:
         if marker_written:
             MARKER.unlink()
             syncdir(STATE)
@@ -348,12 +401,20 @@ def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gi
             require(inventory(DIR) == old and read_exact(UNIT, 0, 0, 0o644) == old_unit,
                     "ROLLBACK_UNVERIFIED")
         write(backup / "blocked.json", canonical({"state": "RECONCILE_BEFORE_RETRY",
+              "reason": str(exc) if isinstance(exc, Blocked) else type(exc).__name__,
               "rollback_files_restored": True, "neighbors_preserved": snapshot() == before}), 0o600)
         raise
     finally:
         if stage.exists():
             shutil.rmtree(stage)
             syncdir(DIR.parent)
+
+
+def preflight_args() -> list[str]:
+    args = ["/usr/local/sbin/cripta-permission-preflight", "--actor", "root"]
+    for path in (DIR.parent, UNIT.parent, STATE, BACKUPS):
+        args.extend(("--check", "create-child:" + str(path)))
+    return args
 
 
 def main() -> int:
@@ -385,9 +446,7 @@ def main() -> int:
         require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0
                 and stat.S_IMODE(s.st_mode) == 0o600, "RELEASE_LOCK_IDENTITY")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run(["/usr/local/sbin/cripta-permission-preflight", "--actor", "root",
-             *["--check=" + "create-child:" + str(p) for p in
-               (DIR.parent, UNIT.parent, STATE, BACKUPS)]])
+        run(preflight_args())
         proof = deploy(commit, tree, seal["reviewed_head"], material, grp.getgrnam("cripta").gr_gid)
         print(json.dumps(proof, sort_keys=True))
         return 0

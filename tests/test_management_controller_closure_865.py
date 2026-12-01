@@ -27,6 +27,15 @@ class ClosureTests(unittest.TestCase):
         self.proof = rail.record("a" * 40, "b" * 40, "c" * 40,
                                  self.material, self.material, props())
 
+    def test_preflight_uses_canonical_split_arguments(self):
+        args = rail.preflight_args()
+        self.assertEqual(args[:3], ["/usr/local/sbin/cripta-permission-preflight",
+                                    "--actor", "root"])
+        self.assertEqual(args[3::2], ["--check"] * 4)
+        self.assertEqual(args[4::2], ["create-child:" + str(path) for path in
+                                       (rail.DIR.parent, rail.UNIT.parent,
+                                        rail.STATE, rail.BACKUPS)])
+
     def test_exact_closure(self):
         rail.check_record(self.proof, self.proof)
         self.assertEqual(self.proof["schema_version"], 2)
