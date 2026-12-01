@@ -72,8 +72,8 @@ def verify_manifest(root: Path, source: Path) -> tuple[dict[str, Any], str]:
         payload = (root / name).read_bytes()
         require(digest(payload) == expected and git_blob(payload) == blobs.get(name),
                 "GATEWAY_SOURCE_BLOB:" + name)
-    require((root / ".venv/pyvenv.cfg").read_text().find(
-        "include-system-site-packages = false") >= 0, "GATEWAY_VENV_NOT_ISOLATED")
+    require("include-system-site-packages = false" in (root / ".venv/pyvenv.cfg").read_text(),
+            "GATEWAY_VENV_NOT_ISOLATED")
     require(digest(Path("/usr/bin/python3").resolve().read_bytes()) ==
             row.get("python_sha256"), "GATEWAY_PYTHON_ABI")
     return row, digest(raw)
@@ -89,7 +89,9 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
             and deploy.get("manifest_sha256") == manifest_hash
             and deploy.get("loaded_path") == str(root), "GATEWAY_DEPLOY_IDENTITY")
     wrapper = read_root_file(OPERATOR, gid=0, mode=0o755)
-    require(digest(wrapper) == deploy.get("operator_sha256"), "GATEWAY_OPERATOR_DRIFT")
+    require(digest(wrapper) == deploy.get("operator_sha256")
+            and wrapper == (root / "operations/infrastructure/gateway_prearm_operator.py").read_bytes(),
+            "GATEWAY_OPERATOR_DRIFT")
     python = str(root / ".venv/bin/python")
     dashboard = str(root / DASHBOARD_REL)
     loaded = check_loaded(unit="cripta-dashboard.service", root=root,

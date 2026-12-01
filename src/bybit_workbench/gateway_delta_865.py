@@ -21,6 +21,7 @@ from bybit_workbench.component_identity_planner import (
     is_non_runtime_exact,
     observe_management_closure,
     plan_verified_delta,
+    read_root_file,
     require,
 )
 from bybit_workbench.gateway_live_components import (
@@ -30,6 +31,7 @@ from bybit_workbench.gateway_live_components import (
     MARKET_ROOT,
     OBSERVER_ROOT,
     RELEASE_STATE,
+    gid,
     observe_components,
 )
 
@@ -90,7 +92,8 @@ def reachable_mentions(names: set[str], *, gateway_root: Path | None = None) -> 
     return hits
 
 
-def verify_abi(contract: dict[str, Any], identities: dict[str, Any], *, gateway_root: Path | None) -> str:
+def verify_abi(contract: dict[str, Any], identities: dict[str, Any], *,
+               gateway_root: Path | None) -> str:
     """Exact installed matrix, producer-only reachability and observed ABI receipt."""
     matrix = contract["shared_modules"]
     for name, row in matrix.items():
@@ -202,7 +205,8 @@ def observe_delta(*, source: Path, head: str,
     if "operations/dashboard/index.html" in delta:
         path = "operations/dashboard/index.html"
         marker = RELEASE_STATE / "DASHBOARD_UI_DEPLOY.json"
-        row = json.loads(marker.read_text())
+        marker_raw = read_root_file(marker, gid=gid(), mode=0o640)
+        row = json.loads(marker_raw)
         current = Path("/srv/cripta/dashboard-ui/current")
         raw = git_read(source, "show", head + ":" + path)
         sha = digest(raw)
@@ -212,7 +216,7 @@ def observe_delta(*, source: Path, head: str,
                 == row["html_source_sha256"] == digest((current / "index.html").read_bytes())
                 and git_blob(raw) == delta[path], "DASHBOARD_PRESENTATION_ATTESTATION")
         observations[path] = PathObservation(delta[path], "DASHBOARD_PRESENTATION",
-            "COMPONENT_OWNED", sha, sha, digest(marker.read_bytes()))
+            "COMPONENT_OWNED", sha, sha, digest(marker_raw))
     if gateway_root is not None:
         require(gateway_files is not None and gateway_manifest_digest is not None
                 and gateway_commit is not None, "GATEWAY_ATTESTATION_MISSING")

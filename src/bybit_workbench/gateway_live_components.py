@@ -81,8 +81,8 @@ ENV_KEYS = frozenset({"CRIPTA_RELEASE_COMMIT", "CRIPTA_EXIT_COMPONENT_COMMIT",
 
 
 def gid() -> int:
-    import grp
-    return int(getattr(grp, "getgrnam")("cripta").gr_gid)
+    import importlib
+    return int(importlib.import_module("grp").getgrnam("cripta").gr_gid)
 
 
 def directory(root: Path, mode: int) -> None:
