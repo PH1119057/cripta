@@ -17,6 +17,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
+from bybit_workbench.component_identity_planner import is_non_runtime_exact
+
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 # Prefixes here are CODE OWNERSHIP candidates, not claims of a compatible
@@ -52,13 +54,6 @@ COMPONENT_UNITS: dict[str, tuple[str, ...]] = {
     "DASHBOARD_PRESENTATION": (),
 }
 
-NON_RUNTIME_PREFIXES = (
-    "docs/", "research/", "tests/", "tests/research/", "scripts/research/",
-)
-NON_RUNTIME_EXACT = (
-    "README.md", "AGENTS.md",
-    "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt",
-)
 
 # Mixed authenticated HTTP/mutation/read-model must be split before independent
 # Dashboard backend release; SQL belongs to migration actor, NEVER UI release.
@@ -105,7 +100,7 @@ def _valid_path(value: str) -> bool:
 
 
 def _owner(path: str) -> tuple[str | None, str | None]:
-    if path in NON_RUNTIME_EXACT or path.startswith(NON_RUNTIME_PREFIXES):
+    if is_non_runtime_exact(path):
         return None, None
 
     for component, kind, patterns in COMPONENT_PATHS:

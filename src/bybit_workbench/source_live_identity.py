@@ -16,9 +16,9 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from bybit_workbench.component_identity_planner import is_non_runtime_exact
+
 SHA = re.compile(r"[0-9a-f]{40}\Z")
-DOCUMENTARY_PREFIXES = ("research/", "tests/research/")
-DOCUMENTARY_EXACT = {"README.md", "AGENTS.md"}
 DASHBOARD_PREFIX = "operations/dashboard/"
 DASHBOARD_SOURCE_PATHS = frozenset((
     "operations/dashboard/index.html",
@@ -27,18 +27,9 @@ DASHBOARD_SOURCE_PATHS = frozenset((
 
 
 def _non_runtime_review_path(path: str) -> bool:
-    """Conservatively exclude only proven non-production review artifacts."""
-    if path in DOCUMENTARY_EXACT:
-        return True
-    if path.startswith("docs/") and path.endswith(".md"):
-        return True
-    if path.startswith(DOCUMENTARY_PREFIXES):
-        return True
-    return (
-        path.startswith("tests/test_")
-        and path.endswith(".py")
-        and path.count("/") == 1
-    )
+    return is_non_runtime_exact(path)
+
+
 CONTROLLER_SOURCE_PATH = "operations/infrastructure/cripta-release-controller"
 CONTROLLER_LIVE_PATH = Path(
     "/usr/local/libexec/cripta-release-controller/cripta-release-controller"
