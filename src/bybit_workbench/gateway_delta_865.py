@@ -31,8 +31,8 @@ from bybit_workbench.gateway_live_components import (
     GLOBAL_ROOT,
     MARKET_ROOT,
     OBSERVER_ROOT,
-    RELEASE_STATE,
     R06_POLICY_PATHS,
+    RELEASE_STATE,
     gid,
     observe_components,
     verify_r06_pair_binding,
@@ -278,7 +278,7 @@ def observe_delta(*, source: Path, head: str,
                 and gateway_commit is not None, "GATEWAY_ATTESTATION_MISSING")
         assert gateway_files is not None and gateway_manifest_digest is not None
         if R06_POLICY_PATHS & set(delta):
-            require(R06_POLICY_PATHS <= set(delta), "R06_POLICY_DELTA_INCOMPLETE")
+            require(R06_POLICY_PATHS.issubset(delta), "R06_POLICY_DELTA_INCOMPLETE")
             assert gateway_manifest_digest is not None
             pair = verify_r06_pair_binding(
                 source=source, gateway_root=gateway_root, gateway_files=gateway_files,
