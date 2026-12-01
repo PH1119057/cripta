@@ -189,6 +189,7 @@ def test_rollback_waits_for_exec_and_health(
         assert clock >= 20 and health_calls == 0
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd rollback")
 @pytest.mark.parametrize("point", ["prearm_unit", "marker", "first_check", "postcheck"])
 def test_update_restores_existing_gateway(
     point: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -270,6 +271,7 @@ def test_update_restores_existing_gateway(
     assert all(file.read_bytes() == raw for file, raw in originals.items())
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux systemd rollback")
 def test_update_requires_complete_rollback_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
