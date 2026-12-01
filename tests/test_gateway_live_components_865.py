@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 from bybit_workbench import gateway_live_components as g
@@ -57,6 +58,61 @@ class CohortTests(unittest.TestCase):
         self.observer["updated_at"] = (self.now - timedelta(seconds=16)).isoformat()
         with self.assertRaises(IdentityBlocked):
             self.check()
+
+
+class R06PolicyPairTests(unittest.TestCase):
+    def setUp(self):
+        self.files = {path: str(i + 1) * 64
+                      for i, path in enumerate(sorted(g.R06_POLICY_PATHS))}
+        self.args = {
+            "contract": {"source_commit": g.R06_POLICY_COMMIT,
+                         "consumer_cohort": g.GLOBAL, "owner": "ENTRY_R06",
+                         "financial_authority": False, "files": dict(self.files)},
+            "consumers": {owner: {"component_commit": g.GLOBAL,
+                                  "cohort": g.GLOBAL, "root": str(g.GLOBAL_ROOT)}
+                          for owner in ("MAIN_CONSUMER", "SUB_CONSUMER")},
+            "entry_commit": g.R06_POLICY_COMMIT,
+            "gateway_commit": "a" * 40,
+            "entry_files": dict(self.files),
+            "gateway_files": dict(self.files),
+            "source_files": dict(self.files),
+        }
+
+    def test_verified_pair_preserves_consumer_identity(self):
+        before = deepcopy(self.args)
+        result = g.verify_r06_policy_pair(**self.args)
+        self.assertEqual(self.args, before)
+        self.assertEqual(result["source_commit"], g.R06_POLICY_COMMIT)
+        self.assertEqual(result["consumer_cohort"], g.GLOBAL)
+        self.assertIs(result["financial_authority"], False)
+
+    def test_unattested_entry_commit(self):
+        self.args["entry_commit"] = "b" * 40
+        with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_COMPONENT_IDENTITY"):
+            g.verify_r06_policy_pair(**self.args)
+
+    def test_missing_or_wrong_bytes_in_either_closure(self):
+        for owner in ("entry_files", "gateway_files", "source_files"):
+            for path in self.files:
+                for wrong in (None, "f" * 64):
+                    with self.subTest(owner=owner, path=path, wrong=wrong):
+                        args = deepcopy(self.args)
+                        if wrong is None:
+                            del args[owner][path]
+                        else:
+                            args[owner][path] = wrong
+                        with self.assertRaises(IdentityBlocked):
+                            g.verify_r06_policy_pair(**args)
+
+    def test_consumer_identity_cannot_be_relabelled(self):
+        self.args["consumers"]["MAIN_CONSUMER"]["component_commit"] = g.R06_POLICY_COMMIT
+        with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_CONSUMER_IDENTITY"):
+            g.verify_r06_policy_pair(**self.args)
+
+    def test_financial_authority_forbidden(self):
+        self.args["contract"]["financial_authority"] = True
+        with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_CONTRACT_IDENTITY"):
+            g.verify_r06_policy_pair(**self.args)
 
 
 if __name__ == "__main__":
