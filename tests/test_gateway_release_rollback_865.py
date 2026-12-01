@@ -287,3 +287,111 @@ def test_update_requires_complete_rollback_contract(
                      dashboard_raw=b"new", prearm_raw=b"new", operator_raw=b"new",
                      before={}, safety={}, prior_files={unit: b"old"})
     assert unit.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("failure", [
+    None, "VERIFY_BOTH_CANDIDATES", "ACTIVATE_ENTRY", "ACTIVATE_GATEWAY",
+    "DAEMON_RELOAD", "VERIFY_INSTALLED_IDENTITIES", "VERIFY_LOADED_IDENTITIES",
+    "VERIFY_GATEWAY", "ROLLBACK_GATEWAY",
+])
+def test_coordinated_update_state_machine(
+    failure: str | None, tmp_path: Path,
+) -> None:
+    """Exercise the actual transaction ordering on isolated filesystem bindings."""
+    spec = importlib.util.spec_from_file_location(
+        "gateway_pair_update", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    roots = {}
+    for owner in ("entry", "gateway"):
+        for version in ("old", "new"):
+            root = tmp_path / (owner + "-" + version)
+            root.mkdir()
+            (root / "manifest").write_text(owner + "-" + version)
+            roots[owner, version] = root
+        (tmp_path / (owner + "-active")).symlink_to(roots[owner, "old"])
+    names = ("entry-marker", "gateway-marker", "units", "operator",
+             "services", "receipt", "finance")
+    initial = {name: ("OFF" if name == "finance" else "old-" + name).encode()
+               for name in names}
+    for name, raw in initial.items():
+        (tmp_path / name).write_bytes(raw)
+    trace: list[str] = []
+
+    def switch(owner: str, version: str) -> None:
+        active = tmp_path / (owner + "-active")
+        next_link = active.with_suffix(".pending")
+        next_link.symlink_to(roots[owner, version])
+        next_link.replace(active)
+
+    def step(name: str, recovery: bool = False) -> None:
+        if not recovery:
+            if name in rail.UPDATE_PREPARE:
+                assert all((tmp_path / key).read_bytes() == raw
+                           for key, raw in initial.items())
+                assert all((tmp_path / (owner + "-active")).resolve() == roots[owner, "old"]
+                           for owner in ("entry", "gateway"))
+            if name == "ACTIVATE_ENTRY":
+                switch("entry", "new")
+                (tmp_path / "entry-marker").write_bytes(b"new-entry-marker")
+            if name == "ACTIVATE_GATEWAY":
+                switch("gateway", "new")
+                for key in ("gateway-marker", "units", "operator", "receipt"):
+                    (tmp_path / key).write_bytes(("new-" + key).encode())
+            if name == "RESTORE_SERVICE_STATE":
+                (tmp_path / "services").write_bytes(b"new-services")
+            if name in ("VERIFY_INSTALLED_IDENTITIES", "VERIFY_LOADED_IDENTITIES",
+                        "VERIFY_GATEWAY", "COMMIT_RELEASE"):
+                assert all((tmp_path / (owner + "-active")).resolve() == roots[owner, "new"]
+                           for owner in ("entry", "gateway"))
+            if name == failure or (failure == "ROLLBACK_GATEWAY" and name == "VERIFY_GATEWAY"):
+                raise RuntimeError("injected:" + name)
+        else:
+            if name == "ROLLBACK_GATEWAY":
+                switch("gateway", "old")
+                if failure == name:
+                    # Failure after a partial restoration must not skip ENTRY.
+                    raise RuntimeError("injected:" + name)
+            if name == "ROLLBACK_ENTRY":
+                switch("entry", "old")
+            if name == "RESTORE_UNITS_MARKERS_OPERATOR":
+                for key in ("entry-marker", "gateway-marker", "units", "operator", "receipt"):
+                    (tmp_path / key).write_bytes(initial[key])
+            if name == "RESTORE_SERVICE_STATE":
+                (tmp_path / "services").write_bytes(initial["services"])
+            if name == "VERIFY_PREVIOUS_IDENTITIES":
+                assert all((tmp_path / (owner + "-active")).resolve() == roots[owner, "old"]
+                           for owner in ("entry", "gateway"))
+                assert all((tmp_path / key).read_bytes() == raw
+                           for key, raw in initial.items())
+        assert (tmp_path / "finance").read_bytes() == initial["finance"]
+
+    forward = {name: lambda name=name: step(name)
+               for name in rail.UPDATE_PREPARE + rail.UPDATE_ACTIVATE}
+    reverse = {name: lambda name=name: step(name, True) for name in rail.UPDATE_ROLLBACK}
+    if failure is None:
+        rail.coordinated_update(forward=forward, reverse=reverse, record=trace.append)
+        assert trace[-1] == "COMMIT_RELEASE:PASS"
+    elif failure == "ROLLBACK_GATEWAY":
+        with pytest.raises(BaseExceptionGroup, match="GATEWAY_UPDATE_ROLLBACK_UNVERIFIED") as info:
+            rail.coordinated_update(forward=forward, reverse=reverse, record=trace.append)
+        assert [str(e) for e in info.value.exceptions] == [
+            "injected:VERIFY_GATEWAY", "injected:ROLLBACK_GATEWAY",
+        ]
+        assert trace[-1] == "RECOVERY:VERIFY_PREVIOUS_IDENTITIES:PASS"
+    else:
+        with pytest.raises(RuntimeError, match="injected:" + failure):
+            rail.coordinated_update(forward=forward, reverse=reverse, record=trace.append)
+        if failure == "VERIFY_BOTH_CANDIDATES":
+            assert not any(name.startswith("RECOVERY:") for name in trace)
+            assert "ACTIVATE_ENTRY:BEGIN" not in trace
+        else:
+            assert [name for name in trace if name.startswith("RECOVERY:") and
+                    name.endswith(":BEGIN")] == [
+                "RECOVERY:" + name + ":BEGIN" for name in rail.UPDATE_ROLLBACK
+            ]
+            assert trace[-1] == "RECOVERY:VERIFY_PREVIOUS_IDENTITIES:PASS"
+    assert all((root / "manifest").read_text() == owner + "-" + version
+               for (owner, version), root in roots.items())
+    assert (tmp_path / "finance").read_bytes() == b"OFF"
