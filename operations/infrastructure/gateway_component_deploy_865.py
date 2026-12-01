@@ -17,6 +17,8 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import time
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -209,22 +211,52 @@ def safety_equal(before: dict[str, Any], after: dict[str, Any]) -> None:
 
 
 def old_dashboard_loaded() -> None:
+    """Wait for real post-restart exec/health, not systemd's Type=simple start ack."""
     current = Path("/srv/cripta/runtime/current")
-    props = dict(line.split("=", 1) for line in ctl(
-        "show", "cripta-dashboard.service", "-p", "MainPID", "-p", "ActiveState",
-        "-p", "SubState", "-p", "NeedDaemonReload", "-p", "ExecStart"
-    ).decode().splitlines() if "=" in line)
-    need(props["ActiveState"] == "active" and props["SubState"] == "running"
-         and props["NeedDaemonReload"] == "no", "ROLLBACK_DASHBOARD_NOT_RUNNING")
-    pid = int(props["MainPID"])
     expected = [str(current / ".venv/bin/python"), str(current / "operations/dashboard/app.py")]
-    actual = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
-    need(pid > 0 and [s.decode() for s in actual if s] == expected
-         and (Path("/proc") / str(pid) / "cwd").resolve() == current.resolve()
-         and "argv[]=" + " ".join(expected) + " ;" in props["ExecStart"]
-         and digest(UNIT.read_bytes()) == OLD_UNIT, "ROLLBACK_DASHBOARD_IDENTITY")
+    need(digest(UNIT.read_bytes()) == OLD_UNIT, "ROLLBACK_DASHBOARD_UNIT_BYTES")
     need(not any(p.exists() or p.is_symlink() for p in (MARKER, OPERATOR, PREARM_UNIT)),
          "ROLLBACK_NEW_ENTRYPOINT_REMAINS")
+
+    def properties() -> dict[str, str]:
+        return dict(line.split("=", 1) for line in ctl(
+            "show", "cripta-dashboard.service", "-p", "MainPID", "-p", "ActiveState",
+            "-p", "SubState", "-p", "NeedDaemonReload", "-p", "ExecStart", "-p", "NRestarts"
+        ).decode().splitlines() if "=" in line)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    deadline = time.monotonic() + 20
+    while True:
+        props = properties()
+        need(props["NeedDaemonReload"] == "no" and
+             "argv[]=" + " ".join(expected) + " ;" in props["ExecStart"],
+             "ROLLBACK_DASHBOARD_UNIT_IDENTITY")
+        need(props["NRestarts"] == "0", "ROLLBACK_DASHBOARD_RESTART_LOOP")
+        pid = int(props["MainPID"])
+        if pid > 0 and props["ActiveState"] == "active" and props["SubState"] == "running":
+            try:
+                proc = Path("/proc") / str(pid)
+                start = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                actual = (proc / "cmdline").read_bytes().split(b"\0")
+                if ([s.decode() for s in actual if s] == expected
+                        and (proc / "cwd").resolve() == current.resolve()):
+                    with opener.open("http://127.0.0.1:8765/healthz", timeout=2) as response:
+                        healthy = response.status == 200 and json.loads(
+                            response.read(4096)) == {"status": "ok"}
+                    if (healthy and properties() == props and
+                            (proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == start):
+                        need(digest(UNIT.read_bytes()) == OLD_UNIT,
+                             "ROLLBACK_DASHBOARD_UNIT_BYTES")
+                        need(not any(p.exists() or p.is_symlink()
+                                     for p in (MARKER, OPERATOR, PREARM_UNIT)),
+                             "ROLLBACK_NEW_ENTRYPOINT_REMAINS")
+                        return
+            except (OSError, ValueError, IndexError):
+                # A just-started Type=simple process may not have exec'd Python yet.
+                # No relaxed predicate, extra restart, or fabricated readiness.
+                pass
+        need(time.monotonic() < deadline, "ROLLBACK_DASHBOARD_IDENTITY_OR_HEALTH")
+        time.sleep(0.25)
 
 
 def main() -> None:

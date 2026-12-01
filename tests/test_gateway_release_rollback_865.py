@@ -112,3 +112,78 @@ def test_cutover_rollback(point: str, tmp_path: Path, monkeypatch: pytest.Monkey
             if proc.poll() is None:
                 proc.terminate()
             proc.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux process identity")
+@pytest.mark.parametrize("eventual_ready", [True, False])
+def test_rollback_waits_for_exec_and_health(
+    eventual_ready: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    spec = importlib.util.spec_from_file_location(
+        "gateway_installer", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    current = tmp_path / "runtime"
+    current.mkdir()
+    proc = tmp_path / "proc" / "123"
+    proc.mkdir(parents=True)
+    (proc / "cwd").symlink_to(current, target_is_directory=True)
+    (proc / "stat").write_text("123 (python) " + " ".join(["1"] * 20))
+    expected = [str(current / ".venv/bin/python"),
+                str(current / "operations/dashboard/app.py")]
+    (proc / "cmdline").write_bytes(b"/usr/lib/systemd/systemd-executor\0")
+    unit = tmp_path / "dashboard.service"
+    unit.write_bytes(b"original-unit")
+    clock = 0.0
+    health_calls = 0
+
+    def path(value: str) -> Path:
+        if value == "/srv/cripta/runtime/current":
+            return current
+        if value == "/proc":
+            return proc.parent
+        return Path(value)
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        clock += seconds
+        if eventual_ready:
+            (proc / "cmdline").write_bytes(b"\0".join(s.encode() for s in expected) + b"\0")
+
+    def properties(*args: str) -> bytes:
+        return ("MainPID=123\nActiveState=active\nSubState=running\n"
+                "NeedDaemonReload=no\nNRestarts=0\nExecStart={ argv[]="
+                + " ".join(expected) + " ; }\n").encode()
+
+    class Response(io.BytesIO):
+        status = 200
+
+    class Opener:
+        def open(self, url: str, timeout: int) -> Response:
+            nonlocal health_calls
+            assert url == "http://127.0.0.1:8765/healthz"
+            health_calls += 1
+            if health_calls == 1:
+                raise OSError("listener not ready")
+            return Response(b'{"status":"ok"}')
+
+    for name, value in {
+        "Path": path, "UNIT": unit, "OLD_UNIT": rail.digest(unit.read_bytes()),
+        "MARKER": tmp_path / "marker", "OPERATOR": tmp_path / "wrapper",
+        "PREARM_UNIT": tmp_path / "prearm", "ctl": properties,
+    }.items():
+        monkeypatch.setattr(rail, name, value)
+    if hasattr(rail, "time"):
+        monkeypatch.setattr(rail.time, "monotonic", lambda: clock)
+        monkeypatch.setattr(rail.time, "sleep", sleep)
+        monkeypatch.setattr(rail.urllib.request, "build_opener", lambda *args: Opener())
+    if eventual_ready:
+        rail.old_dashboard_loaded()
+        assert clock > 0 and health_calls == 2
+    else:
+        with pytest.raises(RuntimeError, match="ROLLBACK_DASHBOARD_IDENTITY_OR_HEALTH"):
+            rail.old_dashboard_loaded()
+        assert clock >= 20 and health_calls == 0
