@@ -374,15 +374,15 @@ def verify_entry_r06_manifest(
     require((tree, count) == (row["tree_sha256"], row["tree_entries"]),
             "R06_POLICY_TREE_DRIFT")
     listing = git_read(source, "ls-tree", "-r", "-z", R06_POLICY_COMMIT, "--", "src")
-    expected = {}
+    expected: dict[str, str] = {}
     for record in listing.split(b"\0"):
         if not record:
             continue
-        metadata, name = record.split(b"\t", 1)
+        metadata, raw_name = record.split(b"\t", 1)
         mode, kind, blob = metadata.decode().split()
         require(mode in ("100644", "100755") and kind == "blob",
                 "R06_POLICY_SOURCE_FILE_TYPE")
-        expected[name.decode()] = blob
+        expected[raw_name.decode()] = blob
     files = row["source_files"]
     require(isinstance(files, dict) and set(files) == set(expected)
             and R06_POLICY_PATHS.issubset(files), "R06_POLICY_SOURCE_CLOSURE")
