@@ -5,6 +5,7 @@ as exact inactive rollback. No other service is a cutover target.
 """
 from __future__ import annotations
 
+import errno
 import grp
 import hashlib
 import importlib
@@ -12,6 +13,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
@@ -30,6 +32,8 @@ PREVIOUS_LAST_PUBLICATION = 1021228
 PRODUCER = "b41a00ebd84d1b9d46a8d35e8766c90600192992"
 SOURCE_SESSION = "61ec467bc258440a85b7e71ade05155f"
 SOURCE_PID = 760
+_EXEC_WAIT_SECONDS = 10.0
+_EXEC_POLL_SECONDS = 0.075
 LEGACY = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 OLD_UNIT_SHA = "9b6d124d91d01e788cb021d8a9e152d00619e632ae50d1ae9f2b810c75b056a3"
 _OWNER = Path("/srv/cripta/components/entry_observer")
@@ -658,19 +662,163 @@ def _replace_unit(new: bytes) -> None:
     finally: os.close(fd)
 
 
-def _loaded(rail: Any) -> int:
-    state=rail._systemd_state(_UNIT)
-    if state["active"]!="active" or state["sub"]!="running" or state["restarts"]!=0 or state["pid"]<=0:
+def _process_ticks(pid: int) -> int:
+    fields=(Path("/proc")/str(pid)/"stat").read_text().rsplit(")",1)[1].split()
+    if fields[0] in {"Z","X","x"}:
+        _deny("OBSERVER_PROCESS_EXITED")
+    return int(fields[19])
+
+
+def _startup_unit_state(rail: Any, deadline: float) -> dict[str,Any]:
+    remaining=deadline-time.monotonic()
+    if remaining<=0:
+        _deny("OBSERVER_EXEC_IDENTITY_TIMEOUT")
+    try:
+        raw=rail._command("/usr/bin/systemctl","show",_UNIT,
+            "-p","MainPID","-p","NRestarts","-p","ActiveState","-p","SubState",
+            timeout=remaining)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ENTRY_OBSERVER_865_OBSERVER_EXEC_IDENTITY_TIMEOUT") from exc
+    fields=dict(line.split("=",1) for line in raw.splitlines() if "=" in line)
+    try:
+        return {"pid":int(fields["MainPID"]),"restarts":int(fields["NRestarts"]),
+                "active":fields["ActiveState"],"sub":fields["SubState"]}
+    except (ValueError,KeyError) as exc:
+        raise RuntimeError("ENTRY_OBSERVER_865_OBSERVER_SYSTEMD_IDENTITY_INVALID") from exc
+
+
+def _unit_pid(rail: Any, deadline: float | None = None) -> int:
+    state=rail._systemd_state(_UNIT) if deadline is None else _startup_unit_state(rail,deadline)
+    if (state["active"]!="active" or state["sub"]!="running"
+            or state["restarts"]!=0 or state["pid"]<=0):
+        _event("EXEC_IDENTITY_REJECTED",predicate="unit_active_running_zero_restarts",
+               pid=state["pid"],restarts=state["restarts"],
+               active=state["active"],sub=state["sub"])
         _deny("OBSERVER_PROCESS_NOT_STABLE")
-    pid=int(state["pid"])
+    return int(state["pid"])
+
+
+def _pidfd(pid: int) -> int | None:
+    if not hasattr(os,"pidfd_open"):
+        return None
+    try:
+        return os.pidfd_open(pid,0)
+    except OSError as exc:
+        if exc.errno in (errno.ENOSYS,errno.EINVAL):
+            return None
+        raise
+
+
+def _check_process(rail: Any, pid: int, ticks: int, fd: int | None,
+                   deadline: float | None = None) -> None:
+    current=_unit_pid(rail,deadline)
+    if current!=pid:
+        _event("EXEC_IDENTITY_REJECTED",predicate="pid",pid=pid,start_ticks=ticks,observed_pid=current)
+        _deny("OBSERVER_PID_CHANGED")
+    try:
+        if fd is not None:
+            poller=select.poll()
+            poller.register(fd,select.POLLIN)
+            if poller.poll(0):
+                _deny("OBSERVER_PROCESS_EXITED")
+        observed=_process_ticks(pid)
+    except (OSError,RuntimeError) as exc:
+        _event("EXEC_IDENTITY_REJECTED",predicate="process_alive",pid=pid,start_ticks=ticks)
+        raise RuntimeError("ENTRY_OBSERVER_865_OBSERVER_PROCESS_EXITED") from exc
+    if observed!=ticks:
+        _event("EXEC_IDENTITY_REJECTED",predicate="start_ticks",pid=pid,start_ticks=ticks,
+               observed_start_ticks=observed)
+        _deny("OBSERVER_START_TICKS_CHANGED")
+
+
+def _identity_sample(pid: int, ticks: int, elapsed: float) -> dict[str,Any]:
     proc=Path("/proc")/str(pid)
-    if ((proc/"cwd").resolve()!=_ROOT
-            or str(_ROOT/_ENTRY).encode() not in (proc/"cmdline").read_bytes().split(b"\0")):
-        _deny("OBSERVER_LOADED_PATH_DRIFT")
-    env=dict(part.split(b"=",1) for part in (proc/"environ").read_bytes().split(b"\0") if b"=" in part)
-    if (env.get(b"CRIPTA_RELEASE_COMMIT")!=PAYLOAD.encode()
-            or env.get(b"CRIPTA_R06_PG_ONLY")!=b"ENABLED"
-            or env.get(b"CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT")!=str(_ROOT).encode()):
+    expected_argv=[str(_ROOT/".venv/bin/python").encode(),b"-B",str(_ROOT/_ENTRY).encode()]
+    expected_env={b"CRIPTA_RELEASE_COMMIT":PAYLOAD.encode(),
+                  b"CRIPTA_R06_PG_ONLY":b"ENABLED",
+                  b"CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT":str(_ROOT).encode()}
+    sample: dict[str,Any]={"pid":pid,"start_ticks":ticks,
+                           "elapsed_ms":round(elapsed*1000,3),"cwd":None,"exe":None,
+                           "cmdline_sha256":None,"argv_match":False,
+                           "argv_elements_present":[False]*3,
+                           "expected_environment":{k.decode():False for k in expected_env}}
+    try:
+        sample["cwd"]=os.readlink(proc/"cwd")
+        sample["exe"]=os.readlink(proc/"exe")
+        raw=(proc/"cmdline").read_bytes()
+        argv=raw.rstrip(b"\0").split(b"\0")
+        sample["cmdline_sha256"]=_hash(raw)
+        sample["argv_match"]=argv==expected_argv
+        sample["argv_elements_present"]=[arg in argv for arg in expected_argv]
+        env=(proc/"environ").read_bytes().split(b"\0")
+        for key,value in expected_env.items():
+            matches=[x for x in env if x.startswith(key+b"=")]
+            sample["expected_environment"][key.decode()]=matches==[key+b"="+value]
+    except OSError as exc:
+        # A transient pre-exec procfs read failure does not authenticate
+        # anything; the surrounding PID/start-time checks still fail closed.
+        sample["proc_read_errno"]=exc.errno
+    sample["verified"]=(sample["cwd"]==str(_ROOT)
+        and sample["exe"]==str((_ROOT/".venv/bin/python").resolve())
+        and sample["argv_match"] and all(sample["expected_environment"].values())
+        and "proc_read_errno" not in sample)
+    return sample
+
+
+def _converge(rail: Any) -> tuple[int,int,int|None]:
+    started=time.monotonic()
+    deadline=started+_EXEC_WAIT_SECONDS
+    sample: dict[str,Any]={"pid":None,"start_ticks":None,"cwd":None,"exe":None,
+                           "cmdline_sha256":None,"argv_elements_present":[False]*3,
+                           "expected_environment":{}}
+    fd=None
+    accepted=False
+    consecutive=0
+    try:
+        pid=_unit_pid(rail,deadline)
+        sample["pid"]=pid
+        ticks=_process_ticks(pid)
+        sample["start_ticks"]=ticks
+        fd=_pidfd(pid)
+        while True:
+            _check_process(rail,pid,ticks,fd,deadline)
+            sample=_identity_sample(pid,ticks,time.monotonic()-started)
+            _check_process(rail,pid,ticks,fd,deadline)
+            elapsed=time.monotonic()-started
+            sample["elapsed_ms"]=round(elapsed*1000,3)
+            if time.monotonic()>=deadline:
+                _deny("OBSERVER_EXEC_IDENTITY_TIMEOUT")
+            if sample["verified"]:
+                consecutive+=1
+                if consecutive==2:
+                    _event("EXEC_IDENTITY_VERIFIED",**sample,pidfd_held=fd is not None)
+                    accepted=True
+                    return pid,ticks,fd
+            else:
+                consecutive=0
+                _event("WAITING_FOR_EXEC_IDENTITY",**sample)
+            time.sleep(min(_EXEC_POLL_SECONDS,max(0,deadline-time.monotonic())))
+    except Exception as exc:
+        sample["elapsed_ms"]=round((time.monotonic()-started)*1000,3)
+        timed_out=str(exc)=="ENTRY_OBSERVER_865_OBSERVER_EXEC_IDENTITY_TIMEOUT"
+        code=str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__
+        if not re.fullmatch(r"(?:ENTRY_OBSERVER_865_[A-Z0-9_]+|[A-Za-z]+Error)",code):
+            code="UNCLASSIFIED"
+        _event("EXEC_IDENTITY_TIMEOUT" if timed_out else "EXEC_HANDSHAKE_FAILED",
+               **sample,failure_code=code)
+        raise
+    finally:
+        if not accepted and fd is not None:
+            os.close(fd)
+
+
+def _loaded(rail: Any, identity: tuple[int,int,int|None]) -> int:
+    pid,ticks,fd=identity
+    _check_process(rail,pid,ticks,fd)
+    sample=_identity_sample(pid,ticks,0)
+    _check_process(rail,pid,ticks,fd)
+    if not sample["verified"]:
+        _event("EXEC_IDENTITY_REJECTED",**sample)
         _deny("OBSERVER_LOADED_IDENTITY_DRIFT")
     return pid
 
@@ -839,6 +987,7 @@ def run_once() -> dict[str,Any]:
         signed_now=_signed(rail)
         for k in ("account_position_counts","account_position_identity_and_protection_sha256"):
             if signed_now[k]!=signed_before[k]: _deny("PRE_CUTOVER_SIGNED_DRIFT")
+        identity=None
         try:
             _event("REPLACE_REQUESTED")
             _replace_unit(new)
@@ -846,11 +995,12 @@ def run_once() -> dict[str,Any]:
             cutover=datetime.now(UTC)
             _event("START_REQUESTED",cutover=cutover.isoformat())
             rail._command("/usr/bin/systemctl","start",_UNIT,timeout=30)
-            pid=_loaded(rail)
+            identity=_converge(rail)
+            pid=identity[0]
             deadline=time.monotonic()+660
             first=None
             while time.monotonic()<deadline:
-                if (_loaded(rail)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before):
+                if (_loaded(rail,identity)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before):
                     _deny("OWNER_DRIFT")
                 _source(rail)
                 db=_probe(rail,_DB_PROBE)
@@ -864,14 +1014,14 @@ def run_once() -> dict[str,Any]:
                 time.sleep(5)
             if first is None:
                 _deny("EXISTING_CHECKPOINT_BRIDGE_TIMEOUT")
-            _event("RUNTIME_FIRST_CHECKPOINT",pid=pid,rows=first["rows"])
+            _event("RUNTIME_FIRST_CHECKPOINT",pid=pid,start_ticks=identity[1],rows=first["rows"])
             start=time.monotonic()
             last=first
             boundaries={tf:{first["boundaries"][tf]} for tf in ("5","15")}
             samples=0
             while True:
                 time.sleep(5)
-                if (_loaded(rail)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before):
+                if (_loaded(rail,identity)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before):
                     _deny("STABILITY_OWNER_DRIFT")
                 _source(rail)
                 db=_probe(rail,_DB_PROBE)
@@ -911,7 +1061,7 @@ def run_once() -> dict[str,Any]:
                 if signed_before[k]!=signed_after[k]:
                     _deny("SIGNED_PROTECTION_DRIFT")
             _source(rail)
-            if _loaded(rail)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before:
+            if _loaded(rail,identity)!=pid or _neighbors(rail)!=neighbors or _global()!=global_before:
                 _deny("FINAL_OWNER_DRIFT")
             log=rail._command("/usr/bin/journalctl","-b","-u",_UNIT,"--since",
                               cutover.strftime("%Y-%m-%d %H:%M:%S UTC"),"--no-pager",timeout=20)
@@ -920,6 +1070,7 @@ def run_once() -> dict[str,Any]:
             events=_closed_ref_events(log)
             result={"state":"OBSERVER_DISPATCH_EXPIRY_RECOVERY_PASS","component":"ENTRY_OBSERVER",
                     "installed_commit":PAYLOAD,"loaded_commit":PAYLOAD,"pid":pid,
+                    "process_start_ticks":identity[1],
                     "producer":PRODUCER,"session":SOURCE_SESSION,
                     "first_checkpoints":first["rows"],"last_checkpoints":last["rows"],
                     "stability_seconds":round(time.monotonic()-start,2),
@@ -967,6 +1118,9 @@ def run_once() -> dict[str,Any]:
                 _event("ROLLBACK_UNKNOWN")
                 _deny("ROLLBACK_UNKNOWN_RECONCILE_FIRST")
             raise RuntimeError("ENTRY_OBSERVER_865_FAILED_ROLLED_BACK_INACTIVE:"+safe_code) from exc
+        finally:
+            if identity is not None and identity[2] is not None:
+                os.close(identity[2])
     raise AssertionError("unreachable")
 
 
