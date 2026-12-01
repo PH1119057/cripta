@@ -398,3 +398,56 @@ def verify_entry_r06_manifest(
         if name in policy:
             require(files[name] == policy[name], "R06_POLICY_REVIEWED_DIGEST:" + name)
     return {str(key): str(value) for key, value in files.items()}, digest(raw)
+
+
+ENTRY_R06_ACTIVE = ENTRY_R06_ROOT.parent.parent / "current"
+ENTRY_R06_DEPLOY = RELEASE_STATE / "ENTRY_R06_POLICY_DEPLOY.json"
+
+
+def build_r06_pair_receipt(
+    *, source: Path, gateway_root: Path, gateway_files: dict[str, str],
+    gateway_manifest_sha256: str, contract: dict[str, Any],
+    consumers: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Bind the two verified immutable closures to actual global consumers."""
+    from bybit_workbench.component_identity_planner import git_read
+
+    entry_files, manifest_hash = verify_entry_r06_manifest(
+        root=ENTRY_R06_ROOT, source=source, contract=contract)
+    source_files = {path: digest(git_read(source, "show", R06_POLICY_COMMIT + ":" + path))
+                    for path in R06_POLICY_PATHS}
+    for path in R06_POLICY_PATHS:
+        require(digest((gateway_root / path).read_bytes()) == gateway_files.get(path),
+                "R06_GATEWAY_POLICY_BYTES:" + path)
+    pair = verify_r06_policy_pair(
+        contract=contract, consumers=consumers, entry_commit=R06_POLICY_COMMIT,
+        gateway_commit=gateway_root.name, entry_files=entry_files,
+        gateway_files=gateway_files, source_files=source_files)
+    return {"schema": "CRIPTA_ENTRY_R06_PAIR_V1", "entry_root": str(ENTRY_R06_ROOT),
+            "entry_manifest_sha256": manifest_hash, "gateway_root": str(gateway_root),
+            "gateway_manifest_sha256": gateway_manifest_sha256, "compatibility": pair}
+
+
+def verify_r06_pair_binding(
+    *, source: Path, gateway_root: Path, gateway_files: dict[str, str],
+    gateway_manifest_sha256: str, contract: dict[str, Any],
+    consumers: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Never accept an ENTRY marker or active link from a different Gateway."""
+    from bybit_workbench.component_identity_planner import canonical
+
+    raw = read_root_file(ENTRY_R06_DEPLOY, gid=gid(), mode=0o640)
+    row = json.loads(raw)
+    require(isinstance(row, dict), "R06_POLICY_PAIR_SCHEMA")
+    expected = build_r06_pair_receipt(
+        source=source, gateway_root=gateway_root, gateway_files=gateway_files,
+        gateway_manifest_sha256=gateway_manifest_sha256,
+        contract=contract, consumers=consumers)
+    require(row == {**expected, "seal_sha256": digest(canonical(expected))},
+            "R06_POLICY_PAIR_MISMATCH")
+    link = ENTRY_R06_ACTIVE.lstat()
+    require(stat.S_ISLNK(link.st_mode) and link.st_uid == 0
+            and os.readlink(ENTRY_R06_ACTIVE) == str(ENTRY_R06_ROOT)
+            and ENTRY_R06_ACTIVE.resolve() == ENTRY_R06_ROOT,
+            "R06_POLICY_ACTIVE_LINK")
+    return {**expected, "receipt_sha256": digest(raw)}
