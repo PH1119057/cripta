@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -73,7 +74,7 @@ SELECT json_build_object(
         has_table_privilege('cripta',c.oid,'UPDATE'),
         has_table_privilege('cripta',c.oid,'DELETE')],
     'index',(SELECT json_build_object('definition',pg_get_indexdef(i.indexrelid),
-        'valid',i.indisvalid,'ready',i.indisready,'live',i.indislive,
+        'oid',i.indexrelid::bigint,'valid',i.indisvalid,'ready',i.indisready,'live',i.indislive,
         'bytes',pg_relation_size(i.indexrelid))
         FROM pg_index i WHERE i.indexrelid=to_regclass(
           'runtime.ix_account_state_generations_proven_terminal_account_started'))
@@ -252,9 +253,94 @@ def release_lock():
         os.close(fd)
 
 
+# Existing-index behavior is checked as the actual runtime reader, not the
+# migration owner. Fixed account pairs and query; no caller-provided SQL.
+READER_PSQL = (
+    "/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/psql",
+    "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432", "-U", "cripta",
+    "-d", "cripta", "-v", "ON_ERROR_STOP=1", "-qAt",
+)
+LOOKUP_SCOPES = (
+    ("MAIN", "ta-2122c81ecff14f3b85b102db605212f7",
+     "ac-ed73de20410548d6841aeafa5f196f70"),
+    ("SUB", "ta-853ac5fcd58185697396d33cd57459fa",
+     "ac-ec57819f875f1bfd929a382d6dc8a125"),
+)
+
+
+def validate_lookup_plan(raw: object) -> dict:
+    require(isinstance(raw, list) and len(raw) == 1
+            and isinstance(raw[0], dict), "INDEX_LOOKUP_PLAN_INVALID")
+    report = raw[0]
+    top = report.get("Plan")
+    require(isinstance(top, dict) and top.get("Node Type") == "Limit"
+            and top.get("Actual Rows") == 1 and top.get("Actual Loops") == 1,
+            "INDEX_LOOKUP_LIMIT_UNVERIFIED")
+    children = top.get("Plans")
+    require(isinstance(children, list) and len(children) == 1
+            and isinstance(children[0], dict), "INDEX_LOOKUP_PLAN_INVALID")
+    scan = children[0]
+    require(scan.get("Node Type") in ("Index Scan", "Index Only Scan")
+            and scan.get("Index Name") == INDEX
+            and scan.get("Relation Name") == "account_state_generations"
+            and scan.get("Actual Rows") == 1 and scan.get("Actual Loops") == 1
+            and not scan.get("Plans"), "INDEX_LOOKUP_ACCESS_PATH_UNVERIFIED")
+    timing = report.get("Execution Time")
+    planning = report.get("Planning Time")
+    require(all(type(v) in (int, float) and math.isfinite(v) and v >= 0
+                for v in (timing, planning)), "INDEX_LOOKUP_TIMING_INVALID")
+    require(timing + planning <= 5000, "INDEX_LOOKUP_TIMEOUT_BUDGET")
+    return {"index": INDEX, "execution_ms": timing, "planning_ms": planning,
+            "rows": 1, "node": scan["Node Type"]}
+
+
+def lookup_evidence() -> dict:
+    evidence = {}
+    for label, account, connector in LOOKUP_SCOPES:
+        query = f"""BEGIN READ ONLY;
+SELECT json_build_object('role',current_user,'session',session_user,
+    'db',current_database(),'readonly',current_setting('transaction_read_only'),
+    'local',inet_server_addr() IS NULL);
+EXPLAIN (ANALYZE, FORMAT JSON, BUFFERS)
+SELECT generation_id,state,started_at,completed_at,positions_count,active_orders_count
+FROM runtime.account_state_generations
+WHERE trading_account_id='{account}' AND account_connector_id='{connector}'
+  AND identity_status='PROVEN' AND state IN ('COMPLETE','FAILED')
+ORDER BY started_at DESC,generation_id DESC LIMIT 1;
+ROLLBACK;
+"""
+        try:
+            result = subprocess.run(
+                READER_PSQL, input=query.encode("ascii"), capture_output=True,
+                cwd="/", env={**ENV, "PGOPTIONS":
+                    "-c default_transaction_read_only=on -c statement_timeout=5000 "
+                    "-c lock_timeout=3000"}, check=False, timeout=12,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise Blocked("INDEX_LOOKUP_READ_TIMEOUT") from exc
+        require(result.returncode == 0, "INDEX_LOOKUP_READ_FAILED")
+        identity, sep, plan = result.stdout.decode("utf-8").partition("\n")
+        require(bool(sep) and json.loads(identity) == {
+            "role": "cripta", "session": "cripta", "db": "cripta",
+            "readonly": "on", "local": True,
+        }, "INDEX_LOOKUP_READER_IDENTITY_UNVERIFIED")
+        evidence[label] = validate_lookup_plan(json.loads(plan))
+    return evidence
+
+
 def execute(mode: str, up: bytes, down: bytes) -> dict:
     before = probe()
     validate(before, allow_invalid=mode == "--rollback")
+    if mode == "--check" and before["index"] is not None:
+        oid = before["index"].get("oid")
+        require(type(oid) is int and oid > 0, "INDEX_OID_UNVERIFIED")
+        lookups = lookup_evidence()
+        after = probe()
+        validate(after)
+        require(after["index"] is not None and after["index"].get("oid") == oid,
+                "INDEX_IDENTITY_CHANGED_DURING_CHECK")
+        return {"state": "CHECK_INSTALLED_INDEX", "db": after,
+                "lookup_evidence": lookups, "runtime_behavior_verified": True}
     if mode == "--rollback":
         if before["index"] is not None:
             psql(down, readonly=False, timeout=145)
