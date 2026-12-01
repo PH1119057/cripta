@@ -90,7 +90,8 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
             and deploy.get("loaded_path") == str(root), "GATEWAY_DEPLOY_IDENTITY")
     wrapper = read_root_file(OPERATOR, gid=0, mode=0o755)
     require(digest(wrapper) == deploy.get("operator_sha256")
-            and wrapper == (root / "operations/infrastructure/gateway_prearm_operator.py").read_bytes(),
+            and wrapper == (root / "operations/infrastructure/"
+                                  "gateway_prearm_operator.py").read_bytes(),
             "GATEWAY_OPERATOR_DRIFT")
     python = str(root / ".venv/bin/python")
     dashboard = str(root / DASHBOARD_REL)

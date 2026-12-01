@@ -529,7 +529,7 @@ def prepare_p90l90_real_v3_prearm_evidence(
         check_cohorts(gateway["component_identities"], global_commit=release_commit,
                       observer_status=observer, exit_status=_read_json(
                           Path("/var/lib/cripta-p90-r06-exit/status.json"), "Exit cohort"),
-                      now=observer_checked_at)
+                      now=datetime.now(UTC))
         observer_commit = str(gateway["component_identities"]["OBSERVER"]["component_commit"])
     observer_at = datetime.fromisoformat(str(observer.get("updated_at") or ""))
     _require(observer_at.tzinfo is not None, "observer timestamp invalid")
