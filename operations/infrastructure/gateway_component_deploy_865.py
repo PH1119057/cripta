@@ -33,6 +33,7 @@ OPERATOR = Path("/usr/local/libexec/cripta-gateway-prearm")
 UNIT = Path("/etc/systemd/system/cripta-dashboard.service")
 PREARM_UNIT = Path("/etc/systemd/system/cripta-gateway-prearm@.service")
 LOCK = Path("/run/lock/cripta-install-verified-release.lock")
+BACKUP_ROOT = Path("/data/cripta/script_archive/release_backups")
 GLOBAL = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 OBSERVER = Path("/srv/cripta/components/entry_observer/releases/"
                 "f77943c3695f4d297d11c2053f4a720ffad33522")
@@ -90,6 +91,14 @@ def sealed(row: dict[str, Any]) -> bytes:
     return json.dumps({**row, "seal_sha256": digest(raw)}, sort_keys=True).encode() + b"\n"
 
 
+def fsync_parent(path: Path) -> None:
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write(path: Path, raw: bytes, gid: int, mode: int) -> None:
     pending = path.with_name(path.name + ".gateway-pending")
     with pending.open("xb") as handle:
@@ -99,6 +108,7 @@ def write(path: Path, raw: bytes, gid: int, mode: int) -> None:
     os.chown(pending, 0, gid)
     pending.chmod(mode)
     pending.replace(path)
+    fsync_parent(path)
 
 
 def fingerprint(root: Path) -> str:
@@ -384,8 +394,16 @@ def coordinated_update(
 
     def run(name: str, callback: Callable[[], None], prefix: str) -> None:
         record(prefix + name + ":BEGIN")
-        callback()
-        record(prefix + name + ":PASS")
+        try:
+            callback()
+            record(prefix + name + ":PASS")
+        except BaseException as exc:
+            try:
+                record(prefix + name + ":FAIL")
+            except BaseException as journal_error:
+                raise BaseExceptionGroup("GATEWAY_UPDATE_JOURNAL_FAILED",
+                                         [exc, journal_error]) from exc
+            raise
 
     for name in UPDATE_PREPARE:
         run(name, forward[name], "")
@@ -509,8 +527,7 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
     targets = {UNIT: (0, 0o644), PREARM_UNIT: (0, 0o644),
                OPERATOR: (0, 0o755), MARKER: (gid, 0o640)}
     state: dict[str, Any] = {}
-    backup = Path("/data/cripta/script_archive/release_backups") / (
-        "gateway-pair-865-" + commit)
+    backup = BACKUP_ROOT / ("gateway-pair-865-" + commit)
     root = BASE / "releases" / commit
 
     def precheck() -> None:
@@ -519,7 +536,8 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         need(not any(path.exists() or path.is_symlink()
                      for path in (ENTRY_POLICY_ACTIVE, ENTRY_POLICY_DEPLOY)),
              "GATEWAY_UPDATE_ENTRY_ALREADY_BOUND")
-        need(not root.exists() and not ENTRY_POLICY_ROOT.exists(), "GATEWAY_UPDATE_CANDIDATE_ALREADY_EXISTS")
+        need(not root.exists() and not ENTRY_POLICY_ROOT.exists(),
+             "GATEWAY_UPDATE_CANDIDATE_ALREADY_EXISTS")
         originals = {path: read_prior_binding(path, owner_gid, mode)
                      for path, (owner_gid, mode) in targets.items()}
         previous = json.loads(originals[MARKER])
@@ -604,6 +622,7 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         pending = ENTRY_POLICY_ACTIVE.with_name("current.gateway-pending")
         pending.symlink_to(ENTRY_POLICY_ROOT)
         pending.replace(ENTRY_POLICY_ACTIVE)
+        fsync_parent(ENTRY_POLICY_ACTIVE)
         write(ENTRY_POLICY_DEPLOY, sealed(state["pair"]), gid, 0o640)
 
     def activate_gateway() -> None:
@@ -674,23 +693,32 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         write(backup / "loaded.json", sealed(state["loaded"]), 0, 0o600)
 
     def rollback_gateway() -> None:
+        errors: list[BaseException] = []
         if state.get("gateway_touched"):
             for path, (owner_gid, mode) in targets.items():
-                path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
-                raw = (backup / ("prior-" + path.name)).read_bytes()
-                need(raw == state["originals"][path], "GATEWAY_UPDATE_ROLLBACK_BACKUP")
-                write(path, raw, owner_gid, mode)
+                try:
+                    path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
+                    raw = (backup / ("prior-" + path.name)).read_bytes()
+                    need(raw == state["originals"][path], "GATEWAY_UPDATE_ROLLBACK_BACKUP")
+                    write(path, raw, owner_gid, mode)
+                except BaseException as exc:
+                    exc.add_note("GATEWAY_UPDATE_RESTORE:" + str(path))
+                    errors.append(exc)
+        if errors:
+            raise BaseExceptionGroup("GATEWAY_UPDATE_RESTORE_FILES", errors)
 
     def rollback_entry() -> None:
         if ENTRY_POLICY_ACTIVE.is_symlink():
             need(os.readlink(ENTRY_POLICY_ACTIVE) == str(ENTRY_POLICY_ROOT),
                  "GATEWAY_UPDATE_ROLLBACK_ENTRY_LINK")
             ENTRY_POLICY_ACTIVE.unlink()
+            fsync_parent(ENTRY_POLICY_ACTIVE)
         need(not ENTRY_POLICY_ACTIVE.exists(), "GATEWAY_UPDATE_ROLLBACK_ENTRY_PATH")
         if ENTRY_POLICY_DEPLOY.exists():
             need(ENTRY_POLICY_DEPLOY.read_bytes() == sealed(state["pair"]),
                  "GATEWAY_UPDATE_ROLLBACK_ENTRY_MARKER")
             ENTRY_POLICY_DEPLOY.unlink()
+            fsync_parent(ENTRY_POLICY_DEPLOY)
         ENTRY_POLICY_ACTIVE.with_name("current.gateway-pending").unlink(missing_ok=True)
         ENTRY_POLICY_DEPLOY.with_name(
             ENTRY_POLICY_DEPLOY.name + ".gateway-pending").unlink(missing_ok=True)
