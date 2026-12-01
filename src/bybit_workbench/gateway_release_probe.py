@@ -233,9 +233,21 @@ def r06_baseline_snapshot() -> dict[str, Any]:
     """
     import psycopg
 
-    from bybit_workbench.universal_entry.r06_financial_promotion import (
-        require_disarmed_baseline,
+    from bybit_workbench.universal_entry import (
+        p90l90_real_source_compatibility,
+        r06_financial_promotion,
     )
+
+    root = Path(sys.prefix).resolve().parent
+    policy_files = {}
+    for module in (r06_financial_promotion, p90l90_real_source_compatibility):
+        require(module.__file__ is not None, "GATEWAY_R06_IMPORTED_MODULE_MISSING")
+        assert module.__file__ is not None
+        expected = root / "src/bybit_workbench/universal_entry" / (module.__name__.split(".")[-1]
+                                                                 + ".py")
+        actual = Path(module.__file__).resolve()
+        require(actual == expected and actual.is_file(), "GATEWAY_R06_IMPORTED_MODULE_DRIFT")
+        policy_files[actual.relative_to(root).as_posix()] = digest(actual.read_bytes())
 
     with psycopg.connect(DSN, options=OPTIONS) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -248,10 +260,11 @@ def r06_baseline_snapshot() -> dict[str, Any]:
                 "GATEWAY_R06_PROBE_MAINNET")
         now = datetime.now(UTC)
         result = {
-            label: require_disarmed_baseline(
+            label: r06_financial_promotion.require_disarmed_baseline(
                 db, trading_account_id=account, loaded_release_commit=GLOBAL, now=now)
             for label, (account, _) in ACCOUNTS.items()
         }
         db.rollback()
     return {"checked_at": now.isoformat(), "read_only": True,
-            "consumer_cohort": GLOBAL, "baselines": result}
+            "consumer_cohort": GLOBAL, "policy_root": str(root),
+            "policy_files": policy_files, "baselines": result}
