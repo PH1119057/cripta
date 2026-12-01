@@ -53,14 +53,16 @@ class ManagementTests(unittest.TestCase):
     def setUp(self):
         self.commit, self.head, self.tree = "a" * 40, "b" * 40, "c" * 40
         self.material = {path: path.encode() for path in p.MANAGEMENT_OBJECTS}
-        self.live = {path: raw for path, raw in self.material.items() if not path.endswith(".service")}
+        self.live = {path: raw for path, raw in self.material.items()
+                     if not path.endswith(".service")}
         exe = p.MANAGEMENT_OBJECTS["operations/infrastructure/cripta-release-controller"][0]
         self.properties = {**p.FIXED_UNIT,
                            "ExecStart": "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 "
                                         + exe + " ; ignore_errors=no ; }",
                            "ReadWritePaths": " ".join(sorted(p.MANAGEMENT_RW)),
                            "Environment": " ".join(sorted(p.MANAGEMENT_ENV))}
-        objects = {path: {"source_commit": self.commit, "source_blob": p.git_blob(self.material[path]),
+        objects = {path: {"source_commit": self.commit,
+                          "source_blob": p.git_blob(self.material[path]),
                           "installed_sha256": p.digest(self.material[path]),
                           "installed_path": target, "owner": "root", "group": "root",
                           "uid": 0, "gid": 0, "mode": mode}
@@ -70,7 +72,8 @@ class ManagementTests(unittest.TestCase):
                        "effective_systemd": p.normalize_management_unit(self.properties),
                        "sealing": {"result": "PASS",
                                    "directory": "/usr/local/libexec/cripta-release-controller",
-                                   "directory_mode": "0755", "bytecode_cache": "ABSENT_AND_DISABLED",
+                                   "directory_mode": "0755",
+                                   "bytecode_cache": "ABSENT_AND_DISABLED",
                                    "controller_started": False}}
         self.reseal(self.record)
 

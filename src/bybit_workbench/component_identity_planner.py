@@ -115,11 +115,13 @@ class DeltaPath:
 
 def classify_path(path: str, *, source_blob: str,
                   observation: PathObservation | None = None,
-                  runtime_dependency: bool = False) -> DeltaPath:
+                  runtime_dependency: bool = False,
+                  reviewed_source_only_blob: str | None = None) -> DeltaPath:
     if not valid_path(path) or SHA.fullmatch(source_blob) is None:
         return DeltaPath(path, "UNKNOWN", None, "INVALID_PATH_OR_GIT_BLOB")
     if observation is None:
-        if is_non_runtime_exact(path) and not runtime_dependency:
+        if (is_non_runtime_exact(path) or reviewed_source_only_blob == source_blob) \
+                and not runtime_dependency:
             return DeltaPath(path, "NON_RUNTIME_EXACT", None, None)
         return DeltaPath(path, "UNKNOWN", None, "TRADING_OR_UNKNOWN_SOURCE_DELTA")
     o = observation
@@ -141,11 +143,14 @@ def classify_path(path: str, *, source_blob: str,
 
 def plan_verified_delta(changed: Mapping[str, str], *,
                         observations: Mapping[str, PathObservation],
-                        runtime_dependencies: frozenset[str] = frozenset()) -> tuple[DeltaPath, ...]:
+                        runtime_dependencies: frozenset[str] = frozenset(),
+                        reviewed_source_only: Mapping[str, str] | None = None,
+                        ) -> tuple[DeltaPath, ...]:
     require(set(observations) <= set(changed), "EXTRANEOUS_DELTA_OBSERVATION")
     return tuple(classify_path(path, source_blob=blob,
                                observation=observations.get(path),
-                               runtime_dependency=path in runtime_dependencies)
+                               runtime_dependency=path in runtime_dependencies,
+                               reviewed_source_only_blob=(reviewed_source_only or {}).get(path))
                  for path, blob in sorted(changed.items()))
 
 

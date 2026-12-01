@@ -17,7 +17,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from bybit_workbench.component_identity_planner import (
-    SHA, digest, read_root_file, require,
+    SHA,
+    digest,
+    read_root_file,
+    require,
 )
 
 GLOBAL = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
@@ -238,7 +241,8 @@ def observe_components() -> dict[str, dict]:
         command = ["/usr/bin/env", "CRIPTA_RELEASE_COMMIT=" + spec.commit, *argv] if (
             spec.owner == "MARKET_SOURCE") else argv
         live = check_loaded(unit=spec.unit, root=spec.root, script=spec.entrypoint,
-                            cohort=spec.cohort, component=spec.commit if spec.owner == "EXIT" else None,
+                            cohort=spec.cohort,
+                            component=spec.commit if spec.owner == "EXIT" else None,
                             pythonpath=spec.env_path, argv_prefix=argv, command_prefix=command)
         result[spec.owner] = {**live, "component_commit": spec.commit,
                              "manifest_sha256": spec.manifest_sha256, "source_files": files}
