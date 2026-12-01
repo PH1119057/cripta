@@ -547,7 +547,8 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         AND objsubid=1 AND mode='ExclusiveLock' AND granted ORDER BY pid""").fetchall()]
     locks=len(owner_pids)
     gate=c.execute("SELECT enabled FROM control.execution_gates WHERE mode='mainnet'").fetchall()
-    financial={"mainnet":bool(gate[0][0]) if len(gate)==1 else None}
+    value=gate[0][0] if len(gate)==1 else None
+    financial={"mainnet":bool(value) if type(value) in (int,bool) and value in (0,1) else None}
     for key,sql in (
         ("permissions","SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true"),
         ("arms","SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'"),
@@ -903,9 +904,14 @@ def _baseline(db: dict[str,Any]) -> None:
 
 def _checked_rows(db: dict[str,Any], initial: dict[str,Any], cutover: datetime) -> bool:
     rows=db["rows"]
-    if (len(rows)!=2 or {r[0] for r in rows}!=_STRATEGIES or db["observer_locks"]!=1
-            or db["counts"]!=initial["counts"] or db["pending_commands"]!=0):
-        _deny("DUAL_OWNER_OR_FINANCIAL_DRIFT")
+    if len(rows)!=2 or {r[0] for r in rows}!=_STRATEGIES:
+        _deny("CHECKPOINT_SCOPE_DRIFT")
+    if db["observer_locks"]!=1:
+        _deny("ADVISORY_OWNER_COUNT_DRIFT")
+    if db["counts"]!=initial["counts"]:
+        _deny("FINANCIAL_TABLE_COUNTS_DRIFT")
+    if db["pending_commands"]!=0:
+        _deny("PENDING_COMMANDS_DRIFT")
     if rows==initial["rows"] and not db["bridges"]:
         return False
     for r,old in zip(rows,initial["rows"]):
@@ -1070,8 +1076,9 @@ def _resume_baseline(db: dict[str, Any], prior: dict[str, Any]) -> None:
         _deny("PRESTART_PENDING_COMMANDS")
 
 
-def _resume_rows(db: dict[str, Any], initial: dict[str, Any], previous: dict[str, Any]) -> None:
-    if db["counts"] != initial["counts"]:
+def _resume_rows(db: dict[str, Any], initial: dict[str, Any], previous: dict[str, Any],
+                 *, verify_counts: bool = True) -> None:
+    if verify_counts and db["counts"] != initial["counts"]:
         _deny("FINANCIAL_TABLE_COUNTS_DRIFT")
     if db["bridges"] != initial["bridges"]:
         _deny("RETAINED_BRIDGE_DRIFT")
@@ -1204,6 +1211,8 @@ def _sample_predicate(sample: dict[str, Any], identity: tuple[int, int, int | No
     if sample.get("identity") != {"pid": identity[0], "start_ticks": identity[1], "commit": PAYLOAD}:
         return "STARTUP_PROCESS_IDENTITY_DRIFT"
     owners = sample["owners"]
+    if sample.get("owner_count") != len(owners):
+        return "ADVISORY_OWNER_COUNT_INCONSISTENT"
     if len(owners) > 1:
         return "ADVISORY_MULTIPLE_OWNERS"
     if owners and any(owners[0].get(k) != sample["identity"][k]
@@ -1229,9 +1238,14 @@ def _sample_predicate(sample: dict[str, Any], identity: tuple[int, int, int | No
 def _wait_startup(collect: Any, identity: tuple[int, int, int | None],
                   timeout: float) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
+    seen_owner = False
     while True:
         sample, progressed = collect()
         predicate = _sample_predicate(sample, identity, progressed, startup=True)
+        if predicate == "WAIT_ADVISORY_OWNER" and seen_owner:
+            predicate = "STARTUP_ADVISORY_OWNER_LOST"
+        if predicate in ("WAIT_OBSERVER_READY", "WAIT_CHECKPOINT_PROGRESS", "STARTUP_READY"):
+            seen_owner = True
         if time.monotonic() >= deadline and (predicate.startswith("WAIT_") or predicate == "STARTUP_READY"):
             predicate = "STARTUP_TIMEOUT_" + (predicate[5:] if predicate.startswith("WAIT_")
                                              else "DEADLINE")
@@ -1244,7 +1258,7 @@ def _wait_startup(collect: Any, identity: tuple[int, int, int | None],
 
 
 def run_once() -> dict[str,Any]:
-    stage,rail,deps,seal=_context()
+    stage,rail,deps,_seal=_context()
     with rail._exclusive_root_lock():
         if _JOURNAL.exists() or _JOURNAL.is_symlink():
             _deny("PREVIOUS_OUTCOME_RECONCILE_FIRST")
@@ -1297,19 +1311,20 @@ def run_once() -> dict[str,Any]:
             cutover=datetime.now(UTC)
             _event("START_REQUESTED",cutover=cutover.isoformat())
             rail._command("/usr/bin/systemctl","start",_UNIT,timeout=30)
-            identity=_converge(rail)
+            active_identity=_converge(rail)
+            identity=active_identity
             pid=identity[0]
             first=initial
             observed=initial
 
             def collect_startup() -> tuple[dict[str,Any],bool]:
                 nonlocal first,observed
-                sample,db=_sample(rail,identity,cutover,startup=True)
+                sample,db=_sample(rail,active_identity,cutover,startup=True)
                 try:
                     _resume_rows(db,initial,observed)
                     if _neighbors(rail)!=neighbors or _global()!=global_before:
                         _deny("STARTUP_NEIGHBOR_IDENTITY_DRIFT")
-                    if _sample_predicate(sample,identity,True,startup=True) in (
+                    if _sample_predicate(sample,active_identity,True,startup=True) in (
                         "WAIT_ADVISORY_OWNER","WAIT_OBSERVER_READY","STARTUP_READY"
                     ):
                         _source(rail)
@@ -1322,7 +1337,7 @@ def run_once() -> dict[str,Any]:
                                for r,old_row in zip(db["rows"],initial["rows"]))
                 return sample,progressed
 
-            _wait_startup(collect_startup,identity,660)
+            startup_sample=_wait_startup(collect_startup,active_identity,660)
             _event("RUNTIME_FIRST_CHECKPOINT",pid=pid,start_ticks=identity[1],rows=first["rows"])
             start=time.monotonic()
             last=first
@@ -1338,7 +1353,11 @@ def run_once() -> dict[str,Any]:
                 if _neighbors(rail)!=neighbors or _global()!=global_before:
                     _deny("STABILITY_NEIGHBOR_IDENTITY_DRIFT")
                 _source(rail)
-                _resume_rows(db,initial,last)
+                try:
+                    _resume_rows(db,initial,last)
+                except RuntimeError as exc:
+                    _event("STABILITY_SAMPLE_REJECTED",sample=sample,predicate=str(exc))
+                    raise
                 status=json.loads(_STATUS.read_bytes())
                 ready=_ready_status(status)
                 if not ready:
@@ -1387,6 +1406,9 @@ def run_once() -> dict[str,Any]:
                     "stability_seconds":round(time.monotonic()-start,2),
                     "stability_samples":samples,"boundaries":{tf:sorted(v) for tf,v in boundaries.items()},
                     "checkpoint_bridge":last["bridges"],"closed_ref_events":events,
+                    "startup_sample":startup_sample,"last_sample":sample,
+                    "prior_jobs":["job_a8c8b2a7389f","job_9663ae08cbf0"],
+                    "registration":"RETAINED_NO_WRITE",
                     "dispatch_pin_expiries":sum("R06_DISPATCH_PIN_EXPIRED " in line
                                                for line in log.splitlines()),
                     "financial_counts_unchanged":True,"neighbors_unchanged":True,
@@ -1404,14 +1426,13 @@ def run_once() -> dict[str,Any]:
             safe_code=code if re.fullmatch(r"ENTRY_OBSERVER_865_[A-Z0-9_:]{1,160}",code) else "UNCLASSIFIED"
             _event("FAILURE",failure_type=type(exc).__name__,failure_code=safe_code)
             try:
-                fresh=_signed(rail)
-                for k in ("account_position_counts","account_position_identity_and_protection_sha256"):
-                    if fresh[k]!=signed_before[k]: _deny("ROLLBACK_PROTECTION_DRIFT")
-                _source(rail)
+                # Contain this exact no-order unit even if external financial
+                # state drifted. Never stop other owners or mutate finance.
                 if _UNIT_PATH.read_bytes() not in (old,new):
                     _deny("ROLLBACK_UNIT_UNKNOWN")
                 rail._command("/usr/bin/systemctl","stop",_UNIT,timeout=30)
-                if rail._systemd_state(_UNIT)["pid"]!=0:
+                stopped=rail._systemd_state(_UNIT)
+                if stopped["pid"]!=0 or stopped["active"]!="inactive":
                     _deny("ROLLBACK_STOP_UNKNOWN")
                 if _regular(_ROLLBACK,0,0,0o440)!=old:
                     _deny("ROLLBACK_ARTIFACT_DRIFT")
@@ -1419,18 +1440,40 @@ def run_once() -> dict[str,Any]:
                 if _UNIT_PATH.read_bytes()!=old:
                     _replace_unit(old)
                 rail._command("/usr/bin/systemctl","daemon-reload",timeout=20)
-                _source(rail)
-                if (_neighbors(rail)!=neighbors or _global()!=global_before
-                        or rail._systemd_state(_UNIT)["pid"]!=0 or _UNIT_PATH.read_bytes()!=old
-                        or _probe(rail,_DB_PROBE)["observer_locks"]!=0):
-                    _deny("ROLLBACK_PARITY_DRIFT")
+                if (rail._systemd_state(_UNIT)["pid"]!=0 or _UNIT_PATH.read_bytes()!=old):
+                    _deny("ROLLBACK_UNIT_IDENTITY_DRIFT")
                 retained=_probe(rail,_DB_PROBE)
-                _resume_rows(retained,initial,initial)
+                _resume_rows(retained,initial,initial,verify_counts=False)
+                rollback_sample={"monotonic_ns":time.monotonic_ns(),
+                    "owners":_socket_owners(retained["owner_pids"]),
+                    "owner_count":retained["observer_locks"],
+                    "financial":retained["financial"],"signed":_signed_flat(),
+                    "financial_counts":retained["counts"]}
                 _event("ROLLED_BACK_INACTIVE",retained_checkpoints=retained["rows"],
-                       retained_bridge=retained["bridges"],registration="RETAINED_NO_WRITE")
-            except Exception:
-                _event("ROLLBACK_UNKNOWN")
-                _deny("ROLLBACK_UNKNOWN_RECONCILE_FIRST")
+                       retained_bridge=retained["bridges"],registration="RETAINED_NO_WRITE",
+                       sample=rollback_sample)
+                if retained["observer_locks"]!=0:
+                    _deny("ROLLBACK_EXTERNAL_ADVISORY_OWNER")
+                failure=_check_financial(retained["financial"])
+                if failure:
+                    _deny("ROLLBACK_"+failure)
+                if retained["counts"]!=initial["counts"]:
+                    _deny("ROLLBACK_FINANCIAL_TABLE_COUNTS_DRIFT")
+                if any(rollback_sample["signed"].get(label,{}).get("state")!="FLAT"
+                       for label in ("MAIN","SUB")):
+                    _deny("ROLLBACK_SIGNED_NOT_FLAT")
+                fresh=_signed(rail)
+                for k in ("account_position_counts","account_position_identity_and_protection_sha256"):
+                    if fresh[k]!=signed_before[k]:
+                        _deny("ROLLBACK_PROTECTION_DRIFT")
+                _source(rail)
+                if _neighbors(rail)!=neighbors or _global()!=global_before:
+                    _deny("ROLLBACK_NEIGHBOR_DRIFT")
+                _event("ROLLBACK_SAFETY_VERIFIED",sample=rollback_sample)
+            except Exception as recovery:
+                _event("ROLLBACK_ACCEPTANCE_FAILED",predicate=str(recovery)
+                       if isinstance(recovery,RuntimeError) else type(recovery).__name__)
+                raise RuntimeError("ENTRY_OBSERVER_865_ROLLBACK_ACCEPTANCE_FAILED:"+safe_code) from recovery
             raise RuntimeError("ENTRY_OBSERVER_865_FAILED_ROLLED_BACK_INACTIVE:"+safe_code) from exc
         finally:
             if identity is not None and identity[2] is not None:
