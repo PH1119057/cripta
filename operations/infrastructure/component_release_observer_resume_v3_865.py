@@ -580,8 +580,26 @@ def _process_ticks(pid: int) -> int:
     return int(fields[19])
 
 
-def _unit_pid(rail: Any) -> int:
-    state=rail._systemd_state(_UNIT)
+def _startup_unit_state(rail: Any, deadline: float) -> dict[str,Any]:
+    remaining=deadline-time.monotonic()
+    if remaining<=0:
+        _deny("OBSERVER_EXEC_IDENTITY_TIMEOUT")
+    try:
+        raw=rail._command("/usr/bin/systemctl","show",_UNIT,
+            "-p","MainPID","-p","NRestarts","-p","ActiveState","-p","SubState",
+            timeout=remaining)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ENTRY_OBSERVER_865_OBSERVER_EXEC_IDENTITY_TIMEOUT") from exc
+    fields=dict(line.split("=",1) for line in raw.splitlines() if "=" in line)
+    try:
+        return {"pid":int(fields["MainPID"]),"restarts":int(fields["NRestarts"]),
+                "active":fields["ActiveState"],"sub":fields["SubState"]}
+    except (ValueError,KeyError) as exc:
+        raise RuntimeError("ENTRY_OBSERVER_865_OBSERVER_SYSTEMD_IDENTITY_INVALID") from exc
+
+
+def _unit_pid(rail: Any, deadline: float | None = None) -> int:
+    state=rail._systemd_state(_UNIT) if deadline is None else _startup_unit_state(rail,deadline)
     if (state["active"]!="active" or state["sub"]!="running"
             or state["restarts"]!=0 or state["pid"]<=0):
         _event("EXEC_IDENTITY_REJECTED",predicate="unit_active_running_zero_restarts",
@@ -602,8 +620,9 @@ def _pidfd(pid: int) -> int | None:
         raise
 
 
-def _check_process(rail: Any, pid: int, ticks: int, fd: int | None) -> None:
-    current=_unit_pid(rail)
+def _check_process(rail: Any, pid: int, ticks: int, fd: int | None,
+                   deadline: float | None = None) -> None:
+    current=_unit_pid(rail,deadline)
     if current!=pid:
         _event("EXEC_IDENTITY_REJECTED",predicate="pid",pid=pid,start_ticks=ticks,observed_pid=current)
         _deny("OBSERVER_PID_CHANGED")
@@ -659,20 +678,26 @@ def _identity_sample(pid: int, ticks: int, elapsed: float) -> dict[str,Any]:
 
 def _converge(rail: Any) -> tuple[int,int,int|None]:
     started=time.monotonic()
-    pid=_unit_pid(rail)
-    ticks=_process_ticks(pid)
-    fd=_pidfd(pid)
+    deadline=started+_EXEC_WAIT_SECONDS
+    sample: dict[str,Any]={"pid":None,"start_ticks":None,"cwd":None,"exe":None,
+                           "cmdline_sha256":None,"argv_elements_present":[False]*3,
+                           "expected_environment":{}}
+    fd=None
     accepted=False
     consecutive=0
     try:
+        pid=_unit_pid(rail,deadline)
+        sample["pid"]=pid
+        ticks=_process_ticks(pid)
+        sample["start_ticks"]=ticks
+        fd=_pidfd(pid)
         while True:
-            _check_process(rail,pid,ticks,fd)
+            _check_process(rail,pid,ticks,fd,deadline)
             sample=_identity_sample(pid,ticks,time.monotonic()-started)
-            _check_process(rail,pid,ticks,fd)
+            _check_process(rail,pid,ticks,fd,deadline)
             elapsed=time.monotonic()-started
             sample["elapsed_ms"]=round(elapsed*1000,3)
-            if elapsed>=_EXEC_WAIT_SECONDS:
-                _event("EXEC_IDENTITY_TIMEOUT",**sample)
+            if time.monotonic()>=deadline:
                 _deny("OBSERVER_EXEC_IDENTITY_TIMEOUT")
             if sample["verified"]:
                 consecutive+=1
@@ -683,7 +708,16 @@ def _converge(rail: Any) -> tuple[int,int,int|None]:
             else:
                 consecutive=0
                 _event("WAITING_FOR_EXEC_IDENTITY",**sample)
-            time.sleep(min(_EXEC_POLL_SECONDS,max(0,_EXEC_WAIT_SECONDS-elapsed)))
+            time.sleep(min(_EXEC_POLL_SECONDS,max(0,deadline-time.monotonic())))
+    except Exception as exc:
+        sample["elapsed_ms"]=round((time.monotonic()-started)*1000,3)
+        timed_out=str(exc)=="ENTRY_OBSERVER_865_OBSERVER_EXEC_IDENTITY_TIMEOUT"
+        code=str(exc) if isinstance(exc,RuntimeError) else type(exc).__name__
+        if not re.fullmatch(r"(?:ENTRY_OBSERVER_865_[A-Z0-9_]+|[A-Za-z]+Error)",code):
+            code="UNCLASSIFIED"
+        _event("EXEC_IDENTITY_TIMEOUT" if timed_out else "EXEC_HANDSHAKE_FAILED",
+               **sample,failure_code=code)
+        raise
     finally:
         if not accepted and fd is not None:
             os.close(fd)

@@ -64,7 +64,9 @@ def test_real_pre_exec_same_pid_converges_without_rollback(monkeypatch, tmp_path
     try:
         rail = SimpleNamespace(_systemd_state=lambda _u: {
             "pid": child.pid, "active": "active", "sub": "running", "restarts": 0,
-        })
+        }, _command=lambda *_a, **_kw: (
+            f"MainPID={child.pid}\\nNRestarts=0\\nActiveState=active\\nSubState=running"
+        ).replace("\\n","\n"))
         monkeypatch.setattr(v2, "_ROOT", root)
         monkeypatch.setattr(v3, "_ROOT", root)
         # Reproduce v2's actual single immediate check while the child has
@@ -101,7 +103,11 @@ def fake_process(monkeypatch):
     state = {"pid": 100, "active": "active", "sub": "running", "restarts": 0}
     ticks = [1234]
     samples = []
-    rail = SimpleNamespace(_systemd_state=lambda _u: dict(state))
+    def command(*_args, timeout):
+        assert 0 < timeout <= 10
+        return (f"MainPID={state['pid']}\nNRestarts={state['restarts']}\n"
+                f"ActiveState={state['active']}\nSubState={state['sub']}")
+    rail = SimpleNamespace(_systemd_state=lambda _u: dict(state), _command=command)
     monkeypatch.setattr(v3, "_event", lambda phase, **data: events.append((phase, data)))
     monkeypatch.setattr(v3, "_process_ticks", lambda _p: ticks[0])
     monkeypatch.setattr(v3, "_pidfd", lambda _p: None)
@@ -158,7 +164,23 @@ def test_process_replacement_or_exit_is_not_a_retry(monkeypatch, fault):
     with pytest.raises(RuntimeError, match="PID_CHANGED|PROCESS_NOT_STABLE|START_TICKS_CHANGED"):
         v3._converge(rail)
     assert clock[0] < 1
-    assert events[-1][0] == "EXEC_IDENTITY_REJECTED"
+    assert events[-1][0] == "EXEC_HANDSHAKE_FAILED"
+    assert events[-1][1]["start_ticks"] == 1234
+
+
+def test_systemd_query_timeout_is_bounded_by_same_deadline(monkeypatch):
+    rail, clock, events, _, _, _ = fake_process(monkeypatch)
+
+    def timeout(*args, timeout):
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    rail._command = timeout
+    with pytest.raises(RuntimeError, match="OBSERVER_EXEC_IDENTITY_TIMEOUT"):
+        v3._converge(rail)
+    assert clock[0] == 10
+    assert events[-1][0] == "EXEC_IDENTITY_TIMEOUT"
+    assert events[-1][1]["elapsed_ms"] == 10000
 
 
 def test_two_consecutive_successes_required(monkeypatch):
