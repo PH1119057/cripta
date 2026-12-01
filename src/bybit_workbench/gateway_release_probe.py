@@ -222,3 +222,36 @@ def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
                 "GATEWAY_RECEIPT_READER:" + label)
     require(len({(r["publication_id"], r["pin_digest"]) for r in readers.values()}) == 1,
             "GATEWAY_RECEIPT_PIN_DRIFT")
+
+
+def r06_baseline_snapshot() -> dict[str, Any]:
+    """Prove the existing account-owned baselines using the candidate policy.
+
+    No baseline writer, registration, financial gate or command is invoked.
+    A policy/cohort mismatch is a candidate rejection, not a reason to
+    synthesize a compatibility row.
+    """
+    import psycopg
+
+    from bybit_workbench.universal_entry.r06_financial_promotion import (
+        require_disarmed_baseline,
+    )
+
+    with psycopg.connect(DSN, options=OPTIONS) as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        require(db.execute("SHOW transaction_read_only").fetchone() == ("on",),
+                "GATEWAY_R06_PROBE_READONLY")
+        require(db.execute("SELECT session_user,current_user").fetchone()
+                == ("cripta", "cripta"), "GATEWAY_R06_PROBE_ACTOR")
+        require(db.execute("SELECT enabled FROM control.execution_gates "
+                           "WHERE mode='mainnet'").fetchone() == (False,),
+                "GATEWAY_R06_PROBE_MAINNET")
+        now = datetime.now(UTC)
+        result = {
+            label: require_disarmed_baseline(
+                db, trading_account_id=account, loaded_release_commit=GLOBAL, now=now)
+            for label, (account, _) in ACCOUNTS.items()
+        }
+        db.rollback()
+    return {"checked_at": now.isoformat(), "read_only": True,
+            "consumer_cohort": GLOBAL, "baselines": result}
