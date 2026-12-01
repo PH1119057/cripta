@@ -30,6 +30,10 @@ def db():
 
 
 class StartOnlyTests(unittest.TestCase):
+    def test_preflight_helper_can_resolve_runuser(self):
+        # The canonical shell helper invokes runuser by name, not absolute path.
+        self.assertEqual(rail.ENV['PATH'], '/usr/sbin:/usr/bin:/sbin:/bin')
+
     def test_unit_contract(self):
         for key, value in (("ActiveState", "failed"), ("UnitFileState", "enabled"),
                            ("User", "root"), ("DropInPaths", "injected"),
