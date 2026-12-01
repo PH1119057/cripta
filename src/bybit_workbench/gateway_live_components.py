@@ -385,7 +385,7 @@ def verify_entry_r06_manifest(
         expected[name.decode()] = blob
     files = row["source_files"]
     require(isinstance(files, dict) and set(files) == set(expected)
-            and R06_POLICY_PATHS <= set(files), "R06_POLICY_SOURCE_CLOSURE")
+            and R06_POLICY_PATHS.issubset(files), "R06_POLICY_SOURCE_CLOSURE")
     actual = {path.relative_to(root).as_posix() for path in root.rglob("*")
               if path.is_file() or path.is_symlink()}
     require(actual == set(expected) | {ENTRY_R06_MANIFEST}, "R06_POLICY_EXTRA_OR_MISSING_FILE")
