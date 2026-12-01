@@ -189,6 +189,71 @@ def prepare(commit: str, tree: str, gid: int) -> tuple[Path, str]:
     return root, digest(manifest)
 
 
+ENTRY_POLICY_COMMIT = "8928e599d8b778ea8223e1119bda27b828017b01"
+ENTRY_POLICY_BASE = Path("/srv/cripta/components/entry_r06")
+ENTRY_POLICY_ROOT = ENTRY_POLICY_BASE / "releases" / ENTRY_POLICY_COMMIT
+ENTRY_POLICY_MANIFEST = "ENTRY_R06_POLICY_MANIFEST.json"
+
+
+def prepare_entry_policy(gid: int, *, verifier_root: Path) -> Path:
+    """Build the independent policy closure from exact Git objects only.
+
+    Preparation never updates a live marker, global runtime or a loaded worker.
+    A retained candidate is not activated merely because this function returns.
+    """
+    root = ENTRY_POLICY_ROOT
+    need(not root.exists() and not root.is_symlink(), "R06_POLICY_RELEASE_ALREADY_EXISTS")
+    for directory in (ENTRY_POLICY_BASE, ENTRY_POLICY_BASE / "releases"):
+        directory.mkdir(exist_ok=True)
+        need(directory.resolve() == directory and directory.is_dir(),
+             "R06_POLICY_RELEASE_PARENT")
+        os.chown(directory, 0, gid)
+        directory.chmod(0o550)
+    root.mkdir(mode=0o700)
+    files: dict[str, str] = {}
+    with tarfile.open(fileobj=io.BytesIO(git("archive", ENTRY_POLICY_COMMIT, "src"))) as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            name = Path(member.name)
+            need(member.isfile() and name.parts[0] == "src" and not name.is_absolute()
+                 and ".." not in name.parts and member.name not in files,
+                 "R06_POLICY_ARCHIVE_MEMBER")
+            stream = archive.extractfile(member)
+            need(stream is not None, "R06_POLICY_ARCHIVE_READ")
+            assert stream is not None
+            raw = stream.read()
+            blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            need(git("rev-parse", ENTRY_POLICY_COMMIT + ":" + member.name).decode().strip()
+                 == blob, "R06_POLICY_ARCHIVE_GIT_BYTES")
+            target = root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            files[member.name] = digest(raw)
+    for item in [root, *root.rglob("*")]:
+        need(not item.is_symlink(), "R06_POLICY_UNEXPECTED_LINK")
+        os.chown(item, 0, gid)
+        item.chmod(0o550 if item.is_dir() or item.stat().st_mode & 0o111 else 0o440)
+    code = (
+        "import json,sys; from pathlib import Path; "
+        "from bybit_workbench.gateway_live_components import tree_digest; "
+        "print(json.dumps(tree_digest(Path(sys.argv[1]),skip=sys.argv[2])))"
+    )
+    tree_hash, count = json.loads(subprocess.check_output([
+        "runuser", "-u", "cripta", "--", "env",
+        "PYTHONPATH=" + str(verifier_root / "src"), "PYTHONNOUSERSITE=1",
+        str(verifier_root / ".venv/bin/python"), "-B", "-c", code,
+        str(root), ENTRY_POLICY_MANIFEST,
+    ], cwd=verifier_root, timeout=60))
+    write(root / ENTRY_POLICY_MANIFEST, sealed({
+        "schema": "CRIPTA_ENTRY_R06_POLICY_V1", "source_commit": ENTRY_POLICY_COMMIT,
+        "source_tree": git("rev-parse", ENTRY_POLICY_COMMIT + "^{tree}").decode().strip(),
+        "consumer_cohort": GLOBAL, "owner": "ENTRY_R06", "financial_authority": False,
+        "source_files": files, "tree_sha256": tree_hash, "tree_entries": count,
+    }), gid, 0o440)
+    return root
+
+
 def candidate_probe(root: Path, expression: str) -> dict[str, Any]:
     program = ("import json; from pathlib import Path; "
                "from bybit_workbench.gateway_release_probe import "
