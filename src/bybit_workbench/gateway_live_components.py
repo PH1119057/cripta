@@ -386,6 +386,9 @@ def verify_entry_r06_manifest(
     files = row["source_files"]
     require(isinstance(files, dict) and set(files) == set(expected)
             and R06_POLICY_PATHS <= set(files), "R06_POLICY_SOURCE_CLOSURE")
+    actual = {path.relative_to(root).as_posix() for path in root.rglob("*")
+              if path.is_file() or path.is_symlink()}
+    require(actual == set(expected) | {ENTRY_R06_MANIFEST}, "R06_POLICY_EXTRA_OR_MISSING_FILE")
     policy = contract["files"]
     require(isinstance(policy, dict) and set(policy) == R06_POLICY_PATHS,
             "R06_POLICY_PATH_SET")
@@ -410,8 +413,12 @@ def build_r06_pair_receipt(
     consumers: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     """Bind the two verified immutable closures to actual global consumers."""
-    from bybit_workbench.component_identity_planner import git_read
+    from bybit_workbench.component_identity_planner import DIGEST, git_read
 
+    require(gateway_root.parent == BASE / "components/gateway/releases"
+            and gateway_root.resolve() == gateway_root
+            and DIGEST.fullmatch(gateway_manifest_sha256) is not None,
+            "R06_POLICY_GATEWAY_MANIFEST_IDENTITY")
     entry_files, manifest_hash = verify_entry_r06_manifest(
         root=ENTRY_R06_ROOT, source=source, contract=contract)
     source_files = {path: digest(git_read(source, "show", R06_POLICY_COMMIT + ":" + path))
