@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import time
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -311,7 +312,27 @@ def main() -> None:
 
 def cutover(*, root: Path, commit: str, gid: int, old: bytes, backup: Path,
             manifest_hash: str, dashboard_raw: bytes, prearm_raw: bytes, operator_raw: bytes,
-            before: dict[str, str], safety: dict[str, Any]) -> None:
+            before: dict[str, str], safety: dict[str, Any],
+            prior_files: dict[Path, bytes] | None = None,
+            verify_prior: Callable[[], None] | None = None) -> None:
+    # A caller updating an existing component must supply its complete,
+    # independently verified rollback closure. Initial install is unchanged.
+    targets = {UNIT: (0, 0o644), PREARM_UNIT: (0, 0o644),
+               OPERATOR: (0, 0o755), MARKER: (gid, 0o640)}
+    if prior_files is not None or verify_prior is not None:
+        need(prior_files is not None and verify_prior is not None
+             and set(prior_files) == set(targets), "GATEWAY_UPDATE_ROLLBACK_CONTRACT")
+        assert prior_files is not None
+        need(prior_files[UNIT] == old and all(
+            path.is_file() and not path.is_symlink() and path.read_bytes() == raw
+            for path, raw in prior_files.items()), "GATEWAY_UPDATE_BASELINE_DRIFT")
+        for path, raw in prior_files.items():
+            saved = backup / ("prior-" + path.name)
+            write(saved, raw, 0, 0o600)
+            need(digest(saved.read_bytes()) == digest(raw), "GATEWAY_UPDATE_BACKUP_DRIFT")
+        write(backup / "prior-checksums.json", sealed({
+            str(path): digest(raw) for path, raw in prior_files.items()
+        }), 0, 0o600)
     try:
         write(UNIT, dashboard_raw, 0, 0o644)
         write(PREARM_UNIT, prearm_raw, 0, 0o644)
@@ -350,14 +371,28 @@ def cutover(*, root: Path, commit: str, gid: int, old: bytes, backup: Path,
         print("GATEWAY_INSTALL_CHECK_PASS", commit, manifest_hash, flush=True)
     except BaseException:
         # The new component is retained as immutable forensic evidence.
-        UNIT.with_name(UNIT.name + ".gateway-pending").unlink(missing_ok=True)
-        write(UNIT, old, 0, 0o644)
-        for path in (MARKER, OPERATOR, PREARM_UNIT):
-            path.unlink(missing_ok=True)
+        for path in targets:
             path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
+        if prior_files is None:
+            write(UNIT, old, 0, 0o644)
+            for path in (MARKER, OPERATOR, PREARM_UNIT):
+                path.unlink(missing_ok=True)
+        else:
+            # Restore the previous immutable release, not the legacy baseline.
+            # Publish its marker last, after the previous bindings are restored.
+            for path, (owner_gid, mode) in targets.items():
+                saved = backup / ("prior-" + path.name)
+                need(saved.read_bytes() == prior_files[path], "GATEWAY_UPDATE_BACKUP_DRIFT")
+                write(path, saved.read_bytes(), owner_gid, mode)
+            need(all(path.read_bytes() == raw for path, raw in prior_files.items()),
+                 "GATEWAY_UPDATE_ROLLBACK_BYTES")
         ctl("daemon-reload")
         ctl("restart", "cripta-dashboard.service")
-        old_dashboard_loaded()
+        if prior_files is None:
+            old_dashboard_loaded()
+        else:
+            assert verify_prior is not None
+            verify_prior()
         safety_equal(safety, candidate_probe(root, "safety_snapshot()"))
         need(protected() == before, "ROLLBACK_PROTECTED_DRIFT")
         print("GATEWAY_ROLLBACK_VERIFIED", backup, flush=True)
