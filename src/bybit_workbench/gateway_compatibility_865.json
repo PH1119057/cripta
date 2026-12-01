@@ -259,5 +259,15 @@
     "operations/systemd/cripta-gateway-prearm@.service.in",
     "src/bybit_workbench/p90_readiness_view.py",
     "src/bybit_workbench/gateway_release_probe.py"
-  ]
+  ],
+  "entry_r06_policy": {
+    "source_commit": "8928e599d8b778ea8223e1119bda27b828017b01",
+    "consumer_cohort": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+    "owner": "ENTRY_R06",
+    "financial_authority": false,
+    "files": {
+      "src/bybit_workbench/universal_entry/r06_financial_promotion.py": "ff63a1ac6f854dc1e47b509cec852ac6820777363d68024d5fee0dc6c5af73b6",
+      "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py": "8b63db3ab98f60ad9103400990c99999002a7c5d84eff06e6f25c6c7bf53662d"
+    }
+  }
 }
