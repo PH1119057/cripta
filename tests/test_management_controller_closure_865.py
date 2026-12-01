@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import copy
 import unittest
+from pathlib import PureWindowsPath
 from unittest.mock import patch
 
 from operations.infrastructure import management_controller_closure_865 as rail
 
 
 def props():
-    exe = str(rail.DIR / "cripta-release-controller")
+    exe = (rail.DIR / "cripta-release-controller").as_posix()
     return {"Id": rail.SERVICE, "User": "root", "Group": "root", "ProtectSystem": "strict",
             "NoNewPrivileges": "yes", "WorkingDirectory": "", "ActiveState": "inactive",
-            "MainPID": "0", "NRestarts": "0", "FragmentPath": str(rail.UNIT),
+            "MainPID": "0", "NRestarts": "0", "FragmentPath": rail.UNIT.as_posix(),
             "DropInPaths": "", "NeedDaemonReload": "no", "Type": "oneshot",
             "ExecStart": "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 " + exe
                          + " ; ignore_errors=no ; }",
@@ -35,6 +36,13 @@ class ClosureTests(unittest.TestCase):
         self.assertEqual(args[4::2], ["create-child:" + str(path) for path in
                                        (rail.DIR.parent, rail.UNIT.parent,
                                         rail.STATE, rail.BACKUPS)])
+
+    def test_systemd_contract_uses_literal_posix_paths(self):
+        self.assertEqual(PureWindowsPath("/var/lib/cripta/release").as_posix(),
+                         "/var/lib/cripta/release")
+        self.assertIn("/var/lib/cripta/release", rail.RW)
+        self.assertIn("/usr/local/libexec/cripta-release-controller", rail.RW)
+        self.assertTrue(all(p.startswith("/") and "\\\\" not in p for p in rail.RW))
 
     def test_exact_closure(self):
         rail.check_record(self.proof, self.proof)

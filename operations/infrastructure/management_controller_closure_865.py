@@ -43,9 +43,9 @@ RW = frozenset((
     "/srv/cripta/source_checkout", "/srv/cripta/runtime", "/srv/cripta/components",
     "/srv/cripta/dashboard-ui", "/data/cripta/research/tooling",
     "/data/cripta/script_archive/release_backups",
-    "/data/cripta/datasets/raw/bybit_public_trades_daily_v1", str(STATE),
+    "/data/cripta/datasets/raw/bybit_public_trades_daily_v1", STATE.as_posix(),
     "/var/lib/cripta/release-controller", "/etc/cripta", "/etc/systemd/system",
-    "/usr/local/sbin", str(DIR), "/run/lock",
+    "/usr/local/sbin", DIR.as_posix(), "/run/lock",
 ))
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
 UNIT_FIELDS = (
@@ -141,10 +141,10 @@ def show(unit: str, fields: tuple[str, ...]) -> dict[str, str]:
 def normalize_unit(row: dict[str, str]) -> dict:
     fixed = {"Id": SERVICE, "User": "root", "Group": "root", "ProtectSystem": "strict",
              "NoNewPrivileges": "yes", "WorkingDirectory": "", "ActiveState": "inactive",
-             "MainPID": "0", "NRestarts": "0", "FragmentPath": str(UNIT),
+             "MainPID": "0", "NRestarts": "0", "FragmentPath": UNIT.as_posix(),
              "DropInPaths": "", "NeedDaemonReload": "no", "Type": "oneshot"}
     require(all(row.get(k) == v for k, v in fixed.items()), "MANAGEMENT_UNIT_PROPERTIES")
-    argv = ["/usr/bin/python3", str(DIR / "cripta-release-controller")]
+    argv = ["/usr/bin/python3", (DIR / "cripta-release-controller").as_posix()]
     prefix = "{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ;"
     require(row.get("ExecStart", "").startswith(prefix)
             and row["ExecStart"].count("argv[]=") == 1, "MANAGEMENT_EXECSTART")
@@ -179,13 +179,13 @@ def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes
         require(material[source] == live[source], "INSTALLED_BYTES_DRIFT:" + source)
         objects[source] = {
             "source_commit": commit, "source_blob": blob(material[source]),
-            "installed_sha256": digest(live[source]), "installed_path": str(installed),
+            "installed_sha256": digest(live[source]), "installed_path": installed.as_posix(),
             "owner": "root", "group": "root", "uid": 0, "gid": 0, "mode": f"{mode:04o}",
         }
     proof = {"schema_version": 2, "management_controller_commit": commit,
              "source_tree": tree, "reviewed_head": reviewed_head, "objects": objects,
              "effective_systemd": normalize_unit(properties),
-             "sealing": {"result": "PASS", "directory": str(DIR), "directory_mode": "0755",
+             "sealing": {"result": "PASS", "directory": DIR.as_posix(), "directory_mode": "0755",
                          "bytecode_cache": "ABSENT_AND_DISABLED",
                          "controller_started": False}}
     return {**proof, "seal_sha256": digest(canonical(proof))}
