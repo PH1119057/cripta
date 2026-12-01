@@ -51,6 +51,37 @@ UNIT_FIELDS = (
 )
 
 
+PREARM_INSTANCES = frozenset({
+    "cripta-gateway-prearm@check.service", "cripta-gateway-prearm@evidence.service",
+})
+
+
+def _effective_properties(unit: str) -> dict[str, str]:
+    raw = subprocess.check_output(["systemctl", "show", "--no-pager",
+        *["--property=" + field for field in UNIT_FIELDS], unit], text=True, timeout=5)
+    props = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    if unit in PREARM_INSTANCES:
+        # systemctl show omits an empty EnvironmentFiles array, even with --all.
+        # Require positive typed evidence from the same live systemd manager.
+        # LoadUnit only resolves unit metadata; it does not start the unit.
+        obj = shlex.split(subprocess.check_output([
+            "busctl", "--system", "call", "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+            "LoadUnit", "s", unit], text=True, timeout=5))
+        escaped = "".join(ch if ch.isascii() and ch.isalnum() else f"_{ord(ch):02x}"
+                          for ch in unit)
+        expected_path = "/org/freedesktop/systemd1/unit/" + escaped
+        require(obj == ["o", expected_path], "GATEWAY_UNIT_DBUS_IDENTITY:" + unit)
+        env_files = subprocess.check_output([
+            "busctl", "--system", "get-property", "org.freedesktop.systemd1", expected_path,
+            "org.freedesktop.systemd1.Service", "EnvironmentFiles"], text=True, timeout=5)
+        require(env_files.strip() == "a(sb) 0", "GATEWAY_UNIT_ENVIRONMENT_FILES:" + unit)
+        # Only this specific absent property is normalized from its typed readback.
+        props.setdefault("EnvironmentFiles", "")
+    require(set(props) == set(UNIT_FIELDS), "GATEWAY_UNIT_FIELDS:" + unit)
+    return props
+
+
 def effective_units(root: Path) -> dict[str, dict[str, Any]]:
     """Normalize only volatile ExecStart execution metadata, not arguments or sandbox."""
     result: dict[str, dict[str, Any]] = {}
@@ -70,10 +101,7 @@ def effective_units(root: Path) -> dict[str, dict[str, Any]]:
         ("cripta-gateway-prearm@evidence.service", [str(OPERATOR), "evidence"]),
     ):
         dashboard = unit == "cripta-dashboard.service"
-        raw = subprocess.check_output(["systemctl", "show", "--no-pager",
-            *["--property=" + field for field in UNIT_FIELDS], unit], text=True, timeout=5)
-        props = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
-        require(set(props) == set(UNIT_FIELDS), "GATEWAY_UNIT_FIELDS:" + unit)
+        props = _effective_properties(unit)
         expected = {**common, "Type": "simple" if dashboard else "oneshot",
                     "Restart": "on-failure" if dashboard else "no",
                     "RestartUSec": "3s" if dashboard else "100ms",
