@@ -22,7 +22,7 @@ RUNTIME = Path("/srv/cripta/runtime/current")
 RELEASE = RUNTIME.parent / "releases" / GLOBAL
 AUDIT = Path("/data/cripta/script_archive/release_backups")
 LOCK = Path("/run/lock/cripta-install-verified-release.lock")
-ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C", "PGCONNECT_TIMEOUT": "5"}
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LANG": "C", "PGCONNECT_TIMEOUT": "5"}
 UNITS = (
     (f"cripta-lifecycle-account@{ACCOUNT}.service", "cripta-lifecycle-account@.service",
      "account_lifecycle_worker.py", "81b2b40b117d07717bac4c184f115c21d7c88e3bbef8e3bd55624563de214329",
