@@ -430,3 +430,172 @@ def test_update_journal_is_durable_and_recovery_is_not_skipped(
     events = [json.loads(line)["event"] for line in journal.read_text().splitlines()]
     assert events[-1] == "RECOVERY:VERIFY_PREVIOUS_IDENTITIES:PASS"
     assert "COMMIT_RELEASE:PASS" not in events
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pair bindings")
+@pytest.mark.parametrize("fault", [
+    None, "precheck", "candidate", "entry", "gateway", "reload",
+    "installed", "loaded", "gateway_check", "rollback_gateway",
+])
+def test_actual_pair_update_adapter(
+    fault: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run the real adapter on physical files, with an isolated systemd/probe fixture."""
+    import json
+
+    spec = importlib.util.spec_from_file_location(
+        "gateway_pair_adapter", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    base = tmp_path / "gateway"
+    old_root = base / "releases" / ("a" * 40)
+    new_root = base / "releases" / ("b" * 40)
+    old_root.mkdir(parents=True)
+    (old_root / "immutable").write_bytes(b"old")
+    entry = tmp_path / "entry"
+    entry.mkdir()
+    entry_root = entry / "releases" / rail.ENTRY_POLICY_COMMIT
+    entry_active = entry / "current"
+    entry_marker = tmp_path / "entry-marker.json"
+    backup_root = tmp_path / "backups"
+    backup_root.mkdir()
+    unit, prearm, operator, marker = (tmp_path / name for name in
+        ("dashboard.service", "prearm@.service", "operator", "gateway-marker.json"))
+    originals = {unit: b"old-dashboard", prearm: b"old-prearm", operator: b"old-operator"}
+    originals[marker] = rail.sealed({
+        "schema": "CRIPTA_GATEWAY_DEPLOY_V2", "loaded_path": str(old_root),
+        "component_commit": old_root.name, "dashboard_unit_sha256": rail.digest(originals[unit]),
+        "prearm_unit_sha256": rail.digest(originals[prearm]),
+        "operator_sha256": rail.digest(originals[operator]),
+    })
+    for file, raw in originals.items():
+        file.write_bytes(raw)
+    before = {"global_root": "/runtime/" + rail.GLOBAL, "release_env": "e" * 64,
+              "cripta-release-controller.service": "ActiveState=inactive\nMainPID=0"}
+    safety = {"mainnet": False, "permissions": 0, "arms": 0,
+              "commands": 0, "account_arms": 0}
+    pair = {"gateway_manifest_sha256": "f" * 64, "entry_root": str(entry_root),
+            "gateway_root": str(new_root), "compatibility": {"financial_authority": False}}
+    faults: set[str] = set()
+    loaded = old_root
+    reloaded = False
+    rollback_error = fault == "rollback_gateway"
+    backup = backup_root / ("gateway-pair-865-" + new_root.name)
+
+    def inject(name: str) -> None:
+        if name not in faults and (name == fault or
+                                   (rollback_error and name == "gateway_check")):
+            faults.add(name)
+            raise RuntimeError("injected:" + name)
+
+    def prior(file: Path, gid: int, mode: int) -> bytes:
+        inject("precheck")
+        return file.read_bytes()
+
+    def write(file: Path, raw: bytes, gid: int, mode: int) -> None:
+        file.write_bytes(raw)
+        if file == entry_marker:
+            inject("entry")
+        if file == prearm and raw != originals[prearm]:
+            inject("gateway")
+        if file == marker and raw != originals[marker]:
+            inject("installed")
+        if file == unit and raw == originals[unit]:
+            inject("rollback_gateway")
+
+    def prepare_entry(gid: int, *, verifier_root: Path) -> Path:
+        assert verifier_root == old_root
+        entry_root.mkdir(parents=True)
+        (entry_root / "immutable").write_bytes(b"policy")
+        return entry_root
+
+    def prepare_gateway(commit: str, tree: str, gid: int) -> tuple[Path, str]:
+        assert commit == new_root.name
+        templates = new_root / "operations/systemd"
+        templates.mkdir(parents=True)
+        (templates / "cripta-gateway-dashboard.service.in").write_text("new-dashboard")
+        (templates / "cripta-gateway-prearm@.service.in").write_text("new-prearm")
+        infra = new_root / "operations/infrastructure"
+        infra.mkdir()
+        (infra / "gateway_prearm_operator.py").write_text("new-operator")
+        return new_root, "f" * 64
+
+    def probe(root: Path, expression: str, **kwargs: Any) -> dict[str, Any]:
+        if expression == "safety_snapshot()":
+            return safety
+        if expression == "r06_baseline_snapshot()":
+            inject("candidate")
+            return {"read_only": True, "consumer_cohort": rail.GLOBAL,
+                    "baselines": {"MAIN": {}, "SUB": {}}}
+        if expression == "compatibility_snapshot()":
+            return {"checked_at": datetime.now(UTC).isoformat()}
+        if expression.startswith("effective_units("):
+            return {"verified": True}
+        if "inspect_gateway(" in expression:
+            inject("loaded")
+            return {"unknown": [], "gateway_commit": new_root.name,
+                    "gateway_loaded": {"root": str(new_root), "cohort": rail.GLOBAL}}
+        raise AssertionError(expression)
+
+    def wait(root: Path) -> dict[str, Any]:
+        assert loaded == root
+        assert json.loads(marker.read_bytes())["loaded_path"] == str(root)
+        return {"root": str(root), "cohort": rail.GLOBAL}
+
+    def ctl(*args: str) -> bytes:
+        nonlocal loaded, reloaded
+        if args[0] == "daemon-reload":
+            reloaded = True
+            inject("reload")
+        if args[0] == "restart":
+            assert reloaded
+            loaded = old_root if unit.read_bytes() == originals[unit] else new_root
+        return b""
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        if args[0][0] == "runuser":
+            inject("gateway_check")
+        return subprocess.CompletedProcess(args[0], 0)
+
+    def checked_pair(root: Path) -> dict[str, Any]:
+        assert root == new_root and entry_root.is_dir() and new_root.is_dir()
+        return pair
+
+    for name, value in {
+        "BASE": base, "BACKUP_ROOT": backup_root, "ENTRY_POLICY_BASE": entry,
+        "ENTRY_POLICY_ROOT": entry_root, "ENTRY_POLICY_ACTIVE": entry_active,
+        "ENTRY_POLICY_DEPLOY": entry_marker, "UNIT": unit, "PREARM_UNIT": prearm,
+        "OPERATOR": operator, "MARKER": marker, "read_prior_binding": prior,
+        "write": write, "prepare_entry_policy": prepare_entry, "prepare": prepare_gateway,
+        "candidate_probe": probe, "wait_gateway_binding": wait, "ctl": ctl,
+        "pair_receipt": checked_pair, "protected": lambda: before, "prearm_idle": lambda: None,
+    }.items():
+        monkeypatch.setattr(rail, name, value)
+    monkeypatch.setattr(rail.subprocess, "run", run)
+
+    if fault is None:
+        rail.update_existing_pair(new_root.name, "c" * 40, 0)
+        assert loaded == new_root
+        assert entry_active.resolve() == entry_root
+        assert json.loads(marker.read_bytes())["component_commit"] == new_root.name
+        assert entry_marker.read_bytes() == rail.sealed(pair)
+        assert (backup / "entry-installed.json").read_bytes() == entry_marker.read_bytes()
+    else:
+        with pytest.raises((RuntimeError, BaseExceptionGroup)):
+            rail.update_existing_pair(new_root.name, "c" * 40, 0)
+        assert fault in faults
+        assert loaded == old_root
+        assert all(file.read_bytes() == raw for file, raw in originals.items())
+        assert not entry_active.exists() and not entry_marker.exists()
+    events = [json.loads(line)["event"]
+              for line in (backup / "journal.jsonl").read_text().splitlines()]
+    assert ("COMMIT_RELEASE:PASS" in events) == (fault is None)
+    if fault == "rollback_gateway":
+        assert "RECOVERY:ROLLBACK_GATEWAY:FAIL" in events
+        assert "RECOVERY:ROLLBACK_ENTRY:PASS" in events
+    if fault in ("precheck", "candidate"):
+        assert "ACTIVATE_ENTRY:BEGIN" not in events
+    assert (old_root / "immutable").read_bytes() == b"old"
+    assert safety == {"mainnet": False, "permissions": 0, "arms": 0,
+                      "commands": 0, "account_arms": 0}
