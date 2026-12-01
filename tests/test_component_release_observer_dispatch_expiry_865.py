@@ -254,7 +254,8 @@ def mock_run(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "_neighbors", lambda *_a: {"Exit": 774})
     monkeypatch.setattr(controller, "_signed", lambda *_a: signed)
     monkeypatch.setattr(controller, "_event", lambda phase, **_kw: calls.append("journal:" + phase))
-    monkeypatch.setattr(controller, "_register", lambda: pytest.fail("repeat registration forbidden"))
+    monkeypatch.setattr(controller, "_register",
+                        lambda: pytest.fail("repeat registration forbidden"))
     monkeypatch.setattr(controller, "_replace_unit", lambda raw: unit.write_bytes(raw))
     monkeypatch.setattr(controller, "_converge", lambda *_a: (state["pid"], 123, None))
     monkeypatch.setattr(controller, "_loaded", lambda *_a: state["pid"])
@@ -490,7 +491,8 @@ def test_startup_handshake_immediate_failures(monkeypatch, fault, reason):
     events = []
     monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
     monkeypatch.setattr(controller.time, "monotonic", lambda: 0.0)
-    monkeypatch.setattr(controller.time, "sleep", lambda _: pytest.fail("fatal predicate must not wait"))
+    monkeypatch.setattr(controller.time, "sleep",
+                        lambda _: pytest.fail("fatal predicate must not wait"))
     with pytest.raises(RuntimeError, match=reason):
         controller._wait_startup(lambda: (sample, True), (100, 123, None), 30)
     assert events[-1][1]["predicate"] == reason
@@ -540,9 +542,43 @@ def test_socket_owner_resolution_uses_exact_backend_peer(monkeypatch):
               'users:(("postgres",pid=880,fd=10))\n'
               'u_str ESTAB 0 0 * 6045 * 6738 users:(("python",pid=771,fd=3))\n')
     monkeypatch.setattr(controller.subprocess, "check_output", lambda *_a, **_kw: output)
-    monkeypatch.setattr(controller.os, "readlink", lambda _: str(controller._ROOT))
-    monkeypatch.setattr(controller, "_process_ticks", lambda pid: pid+23)
+    monkeypatch.setattr(controller, "_advisory_process_identity", lambda pid: {
+        "pid":pid,"start_ticks":pid+23,"commit":controller.PAYLOAD})
     assert controller._socket_owners([746]) == [{
         "backend_pid":746,"pid":100,"start_ticks":123,"commit":controller.PAYLOAD}]
     assert controller._socket_owners([880])[0]["pid"] == 771
     assert controller._socket_owners([999])[0]["pid"] is None
+
+
+def test_startup_owner_disappears_after_acquisition(monkeypatch):
+    samples = iter([startup_sample(1, False), startup_sample(0, False)])
+    monkeypatch.setattr(controller.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(controller.time, "sleep", lambda _: None)
+    monkeypatch.setattr(controller, "_event", lambda *_a, **_kw: None)
+    with pytest.raises(RuntimeError, match="STARTUP_ADVISORY_OWNER_LOST"):
+        controller._wait_startup(lambda: (next(samples), False), (100,123,None), 30)
+
+
+def test_rollback_after_progress_preserves_bridge(monkeypatch, tmp_path):
+    rail, unit, old, calls = mock_run(monkeypatch, tmp_path)
+    sample = controller._sample
+    probe = controller._probe
+    before = probe(rail, controller._DB_PROBE)
+
+    def fail_after_progress(*args, **kwargs):
+        evidence, db = sample(*args, **kwargs)
+        evidence["financial"]["permissions"] = 1
+        return evidence, db
+
+    monkeypatch.setattr(controller, "_sample", fail_after_progress)
+    with pytest.raises(RuntimeError, match="FINANCIAL_PERMISSIONS"):
+        controller.run_once()
+    after = probe(rail, controller._DB_PROBE)
+    assert after["bridges"] == before["bridges"]
+    assert after["registrations"] == before["registrations"]
+    assert all(a[5] > b[5] for a,b in zip(after["rows"],before["rows"]))
+    assert all(a[8] > b[8] for a,b in zip(after["rows"],before["rows"]))
+    assert unit.read_bytes() == old
+    assert rail._systemd_state(controller._UNIT)["pid"] == 0
+    assert calls.count("systemctl:start") == 1
+    assert "journal:ROLLED_BACK_INACTIVE" in calls
