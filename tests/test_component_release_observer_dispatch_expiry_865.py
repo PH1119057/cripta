@@ -404,3 +404,76 @@ def test_gateway_installed_bytes_exact(tmp_path, monkeypatch):
     files[marker] += b" "
     with pytest.raises(RuntimeError, match="GATEWAY_INDEPENDENT_MANIFEST_DRIFT"):
         controller.verify_gateway_independent_bytes(Git())
+
+
+def startup_sample(owners=1, ready=True, *, pid=100, ticks=123):
+    return {
+        "monotonic_ns": 100,
+        "identity": {"pid": pid, "start_ticks": ticks, "commit": controller.PAYLOAD},
+        "owners": [{"backend_pid": 900+i, "pid": pid+i,
+                    "start_ticks": ticks+i, "commit": controller.PAYLOAD}
+                   for i in range(owners)],
+        "observer_ready": ready,
+        "financial": {"mainnet": False, "permissions": 0, "arms": 0,
+                      "account_arms": 0, "queued": 0, "running": 0},
+        "signed": {name: {"state": "FLAT", "positions": 0, "orders": 0, "commands": 0}
+                   for name in ("MAIN", "SUB")},
+    }
+
+
+@pytest.mark.parametrize("sequence", [
+    [(0, False), (1, False), (1, True)],
+    [(1, False), (1, True)],
+    [(0, True), (1, True)],
+])
+def test_startup_handshake_waits_for_both_conditions(monkeypatch, sequence):
+    tick = [0.0]
+    samples = iter(startup_sample(*args) for args in sequence)
+    events = []
+    monkeypatch.setattr(controller.time, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(controller.time, "sleep", lambda seconds: tick.__setitem__(0, tick[0]+seconds))
+    monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
+    result = controller._wait_startup(lambda: (next(samples), True), (100, 123, None), 30)
+    assert result["observer_ready"] is True
+    assert len(events) == len(sequence)
+    assert events[-1][1]["predicate"] == "STARTUP_READY"
+    assert all(event[1]["sample"]["financial"]["mainnet"] is False for event in events)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("dual", "ADVISORY_MULTIPLE_OWNERS"),
+    ("foreign", "ADVISORY_OWNER_IDENTITY_MISMATCH"),
+    ("financial", "FINANCIAL_MAINNET"),
+    ("orders", "SIGNED_MAIN_NOT_FLAT"),
+    ("ticks", "STARTUP_PROCESS_IDENTITY_DRIFT"),
+])
+def test_startup_handshake_immediate_failures(monkeypatch, fault, reason):
+    sample = startup_sample(2 if fault == "dual" else 1)
+    if fault == "foreign":
+        sample["owners"][0]["pid"] = 101
+    elif fault == "financial":
+        sample["financial"]["mainnet"] = True
+    elif fault == "orders":
+        sample["signed"]["MAIN"]["orders"] = 1
+    elif fault == "ticks":
+        sample["identity"]["start_ticks"] = 124
+    events = []
+    monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
+    monkeypatch.setattr(controller.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(controller.time, "sleep", lambda _: pytest.fail("fatal predicate must not wait"))
+    with pytest.raises(RuntimeError, match=reason):
+        controller._wait_startup(lambda: (sample, True), (100, 123, None), 30)
+    assert events[-1][1]["predicate"] == reason
+    assert events[-1][1]["sample"] == sample
+
+
+def test_startup_handshake_zero_owners_times_out(monkeypatch):
+    tick = [0.0]
+    events = []
+    monkeypatch.setattr(controller.time, "monotonic", lambda: tick[0])
+    monkeypatch.setattr(controller.time, "sleep", lambda seconds: tick.__setitem__(0, tick[0]+seconds))
+    monkeypatch.setattr(controller, "_event", lambda phase, **data: events.append((phase, data)))
+    with pytest.raises(RuntimeError, match="STARTUP_TIMEOUT_ADVISORY_OWNER"):
+        controller._wait_startup(lambda: (startup_sample(0, False), True), (100, 123, None), 2)
+    assert events[-1][1]["predicate"] == "STARTUP_TIMEOUT_ADVISORY_OWNER"
+    assert events[-1][1]["sample"]["owners"] == []
