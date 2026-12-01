@@ -341,3 +341,60 @@ def verify_r06_policy_pair(
     return {"owner": "ENTRY_R06", "source_commit": entry_commit,
             "gateway_commit": gateway_commit, "consumer_cohort": GLOBAL,
             "financial_authority": False, "files": dict(expected)}
+
+
+ENTRY_R06_ROOT = BASE / "components/entry_r06/releases" / R06_POLICY_COMMIT
+ENTRY_R06_MANIFEST = "ENTRY_R06_POLICY_MANIFEST.json"
+
+
+def verify_entry_r06_manifest(
+    *, root: Path, source: Path, contract: dict[str, Any],
+) -> tuple[dict[str, str], str]:
+    """Read-only verification of a separately sealed exact-source policy artifact."""
+    from bybit_workbench.component_identity_planner import canonical, git_blob, git_read
+
+    require(root == ENTRY_R06_ROOT, "R06_POLICY_ROOT")
+    directory(root, 0o550)
+    raw = read_root_file(root / ENTRY_R06_MANIFEST, gid=gid(), mode=0o440)
+    row = json.loads(raw)
+    require(isinstance(row, dict) and set(row) == {
+        "schema", "source_commit", "source_tree", "consumer_cohort", "owner",
+        "financial_authority", "source_files", "tree_sha256", "tree_entries", "seal_sha256",
+    }, "R06_POLICY_MANIFEST_SCHEMA")
+    payload = {key: value for key, value in row.items() if key != "seal_sha256"}
+    require(row["seal_sha256"] == digest(canonical(payload)), "R06_POLICY_MANIFEST_SEAL")
+    require(row["schema"] == "CRIPTA_ENTRY_R06_POLICY_V1"
+            and row["source_commit"] == R06_POLICY_COMMIT
+            and row["consumer_cohort"] == GLOBAL and row["owner"] == "ENTRY_R06"
+            and row["financial_authority"] is False,
+            "R06_POLICY_MANIFEST_IDENTITY")
+    require(git_read(source, "rev-parse", R06_POLICY_COMMIT + "^{tree}").decode().strip()
+            == row["source_tree"], "R06_POLICY_SOURCE_TREE")
+    tree, count = tree_digest(root, skip=ENTRY_R06_MANIFEST)
+    require((tree, count) == (row["tree_sha256"], row["tree_entries"]),
+            "R06_POLICY_TREE_DRIFT")
+    listing = git_read(source, "ls-tree", "-r", "-z", R06_POLICY_COMMIT, "--", "src")
+    expected = {}
+    for record in listing.split(b"\0"):
+        if not record:
+            continue
+        metadata, name = record.split(b"\t", 1)
+        mode, kind, blob = metadata.decode().split()
+        require(mode in ("100644", "100755") and kind == "blob",
+                "R06_POLICY_SOURCE_FILE_TYPE")
+        expected[name.decode()] = blob
+    files = row["source_files"]
+    require(isinstance(files, dict) and set(files) == set(expected)
+            and R06_POLICY_PATHS <= set(files), "R06_POLICY_SOURCE_CLOSURE")
+    policy = contract["files"]
+    require(isinstance(policy, dict) and set(policy) == R06_POLICY_PATHS,
+            "R06_POLICY_PATH_SET")
+    for name, blob in expected.items():
+        path = root / name
+        require(path.is_file() and not path.is_symlink(), "R06_POLICY_FILE:" + name)
+        content = path.read_bytes()
+        require(git_blob(content) == blob and digest(content) == files[name],
+                "R06_POLICY_SOURCE_BLOB:" + name)
+        if name in policy:
+            require(files[name] == policy[name], "R06_POLICY_REVIEWED_DIGEST:" + name)
+    return {str(key): str(value) for key, value in files.items()}, digest(raw)
