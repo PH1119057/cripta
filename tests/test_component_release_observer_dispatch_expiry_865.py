@@ -231,6 +231,7 @@ def mock_run(monkeypatch, tmp_path):
     monkeypatch.setattr(controller, "_event", lambda phase, **_kw: calls.append("journal:" + phase))
     monkeypatch.setattr(controller, "_register", lambda: {"state": "verified"})
     monkeypatch.setattr(controller, "_replace_unit", lambda raw: unit.write_bytes(raw))
+    monkeypatch.setattr(controller, "_converge", lambda *_a: (state["pid"], 123, None))
     monkeypatch.setattr(controller, "_loaded", lambda *_a: state["pid"])
     monkeypatch.setattr(controller.time, "monotonic", lambda: tick)
     monkeypatch.setattr(controller.time, "sleep", sleep)
@@ -241,6 +242,7 @@ def test_cutover_accepts_only_exact_observer_with_six_and_two_boundaries(monkeyp
     _, unit, old, calls = mock_run(monkeypatch, tmp_path)
     result = controller.run_once()
     assert result["state"] == "OBSERVER_DISPATCH_EXPIRY_RECOVERY_PASS"
+    assert result["process_start_ticks"] == 123
     assert result["stability_seconds"] >= 1800
     assert len(result["boundaries"]["5"]) >= 7
     assert len(result["boundaries"]["15"]) >= 3
@@ -255,7 +257,7 @@ def test_cutover_accepts_only_exact_observer_with_six_and_two_boundaries(monkeyp
 def test_known_failure_restores_exact_previous_failed_unit_inactive(monkeypatch, tmp_path):
     rail, unit, old, calls = mock_run(monkeypatch, tmp_path)
 
-    def fail(_rail):
+    def fail(*_args):
         raise RuntimeError("ENTRY_OBSERVER_865_TEST_PROCESS_FAULT")
 
     monkeypatch.setattr(controller, "_loaded", fail)
