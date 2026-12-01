@@ -309,7 +309,8 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
         (n, worker.VERSION, EPOCH, COMMIT) for n in worker._STRATEGIES
     ])
     monkeypatch.setattr(
-        worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(ready=True),
+        worker, "read_scoped_native_source", lambda *_a, **_kw: SimpleNamespace(
+            ready=True, session_id=EPOCH, producer_release_commit=COMMIT),
     )
     monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_kw: False)
     monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
