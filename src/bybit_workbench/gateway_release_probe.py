@@ -1,6 +1,7 @@
 """Fresh signed safety and shared read-only production publication proof."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import subprocess
 import sys
@@ -78,7 +79,24 @@ def safety_snapshot() -> dict[str, Any]:
             consumers[label] = {"account": account, "connector": connector, "cohort": GLOBAL,
                                 "state": "READY", "observed_at": row[3].isoformat()}
         db.rollback()
+    status = {}
+    for label, file, field, stamp, commit, state, max_age in (
+        ("observer", "/var/lib/cripta/universal_entry_observer/status.json", "source_commit",
+         "updated_at", ROOTS["OBSERVER"].name, "R06_PG_NO_ORDER_SOURCE_ONLY", 15),
+        ("exit", "/var/lib/cripta-p90-r06-exit/status.json", "release_commit",
+         "observed_at", GLOBAL, "P90_R06_EXIT_OWNER_READY_FLAT", 5),
+    ):
+        row = json.loads(Path(file).read_text())
+        observed = datetime.fromisoformat(row[stamp])
+        require(row[field] == commit and row["state"] == state
+                and 0 <= (datetime.now(UTC) - observed).total_seconds() <= max_age,
+                "GATEWAY_STATUS_NOT_READY:" + label)
+        require((row.get("observer_ready") is True if label == "observer" else
+                 row.get("error") is None and row.get("result") == state),
+                "GATEWAY_STATUS_NOT_READY:" + label)
+        status[label] = {"state": state, "commit": commit, "observed_at": observed.isoformat()}
     return {"checked_at": now.isoformat(), "signed": signed, "consumers": consumers,
+            "status": status,
             "mainnet": False, **counts}
 
 
@@ -105,7 +123,8 @@ with psycopg.connect('dbname=cripta user=cripta host=/var/run/postgresql connect
         symbols=('LTCUSDT','INJUSDT','DOTUSDT','ARBUSDT','APTUSDT'),intervals=('5','15'))
     assert pin.source_session_id==session
     raw=json.dumps(dataclasses.asdict(pin),sort_keys=True,default=str,separators=(',',':')).encode()
-    print(json.dumps({'publication_id':pin.publication_id,'pin_digest':hashlib.sha256(raw).hexdigest(),
+    print(json.dumps({'publication_id':pin.publication_id,
+        'pin_digest':hashlib.sha256(raw).hexdigest(),
         'root':str(Path(sys.prefix).resolve().parent),
         'reader_sha256':hashlib.sha256(Path(reader.__file__).read_bytes()).hexdigest(),
         'closed_scopes':sum(len(x) for x in pin.closed_refs.values())}))
@@ -124,14 +143,17 @@ with psycopg.connect('dbname=cripta user=cripta host=/var/run/postgresql connect
                            ).fetchone()
         require(index == (INDEX_DEF, True, True, True), "GATEWAY_PIN_INDEX")
         # Invoke independent interpreters with an identical exported snapshot.
-        readers = {}
-        for label, path in {**ROOTS, "GATEWAY": root}.items():
+        def run_reader(item: tuple[str, Path]) -> tuple[str, dict[str, Any]]:
+            label, path = item
             raw = subprocess.check_output([str(path / ".venv/bin/python"), "-I", "-B", "-c",
                 program, str(path), snap, now.isoformat(), sessions[0][0], MARKET], timeout=12)
             row = json.loads(raw)
             require(row["root"] == str(path) and row["reader_sha256"] ==
                     digest((path / READER).read_bytes()), "GATEWAY_READER_IDENTITY:" + label)
-            readers[label] = row
+            return label, dict(row)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            readers = dict(executor.map(run_reader, {**ROOTS, "GATEWAY": root}.items()))
         require(len({(v["publication_id"], v["pin_digest"]) for v in readers.values()}) == 1
                 and all(v["closed_scopes"] == 10 for v in readers.values()),
                 "GATEWAY_PUBLICATION_COMPATIBILITY")

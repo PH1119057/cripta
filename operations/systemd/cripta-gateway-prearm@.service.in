@@ -11,6 +11,7 @@ Environment=PYTHONPATH=@GATEWAY_ROOT@/src:@GATEWAY_ROOT@
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONNOUSERSITE=1
 ExecStart=/usr/local/libexec/cripta-gateway-prearm %i
+RestartSec=100ms
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

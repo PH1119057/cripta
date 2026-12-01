@@ -38,7 +38,8 @@ OPERATOR = Path("/usr/local/libexec/cripta-gateway-prearm")
 DEPLOY_KEYS = frozenset({
     "schema", "component_commit", "loaded_path", "manifest_sha256", "operator_sha256",
     "dashboard_unit_sha256", "prearm_unit_sha256", "backup", "global_cohort",
-    "effective_units", "compatibility_receipt", "safety_preflight", "seal_sha256",
+    "effective_units", "compatibility_receipt", "safety_preflight", "release_env_sha256",
+    "seal_sha256",
 })
 UNIT_FIELDS = (
     "ExecStart", "User", "Group", "WorkingDirectory", "ProtectSystem", "NoNewPrivileges",
@@ -111,6 +112,8 @@ def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None
             "@GATEWAY_ROOT@", str(root)).encode()
         require(digest(raw) == row.get(key), "GATEWAY_UNIT_HASH:" + key)
     require(row.get("effective_units") == effective_units(root), "GATEWAY_EFFECTIVE_UNIT_DRIFT")
+    require(row.get("release_env_sha256") == digest(read_root_file(
+        Path("/etc/cripta/release.env"), gid=gid(), mode=0o640)), "GATEWAY_RELEASE_ENV_DRIFT")
     from bybit_workbench.gateway_release_probe import validate_receipt
 
     validate_receipt(row["compatibility_receipt"], root=root)
@@ -185,4 +188,5 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
                            gateway_manifest_digest=manifest_hash, gateway_commit=root.name)
     result["gateway_loaded"] = loaded
     result["gateway_manifest_sha256"] = manifest_hash
+    result["compatibility_receipt"] = deploy["compatibility_receipt"]
     return result

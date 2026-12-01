@@ -105,7 +105,10 @@ def literal_runtime_paths(paths: set[str], *, gateway_root: Path | None = None) 
         for sub in ("src", "operations/connectivity", "operations/dashboard",
                     "operations/monitoring", "operations/implementation"):
             for file in (root / sub).rglob("*.py"):
-                tree = ast.parse(file.read_text(encoding="utf-8"))
+                raw = file.read_text(encoding="utf-8")
+                if not any(s in raw for literals in names.values() for s in literals):
+                    continue
+                tree = ast.parse(raw)
                 classification: set[int] = set()
                 for node in ast.walk(tree):
                     if isinstance(node, ast.Assign):

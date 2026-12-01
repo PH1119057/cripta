@@ -201,7 +201,7 @@ def safety_equal(before: dict[str, Any], after: dict[str, Any]) -> None:
     # Every snapshot independently checks freshness. Only timestamps advance.
     def stable(row: dict[str, Any]) -> dict[str, Any]:
         return {k: ({label: {a: b for a, b in v.items() if a != "observed_at"}
-                     for label, v in value.items()} if k in ("signed", "consumers") else value)
+                     for label, v in value.items()} if k in ("signed", "consumers", "status") else value)
                 for k, value in row.items() if k != "checked_at"}
     need(stable(before) == stable(after), "GATEWAY_FINANCIAL_STATE_DRIFT")
 
@@ -265,51 +265,61 @@ def main() -> None:
         safety = candidate_probe(root, "safety_snapshot()")
         write(backup / "safety-before.json", sealed(safety), 0, 0o600)
         need(protected() == before, "PROTECTED_DRIFT_BEFORE_CUTOVER")
-        try:
-            write(UNIT, dashboard_raw, 0, 0o644)
-            write(PREARM_UNIT, prearm_raw, 0, 0o644)
-            write(OPERATOR, operator_raw, 0, 0o755)
-            subprocess.run(["systemd-analyze", "verify", str(UNIT), str(PREARM_UNIT)],
-                           check=True, timeout=30)
-            ctl("daemon-reload")
-            ctl("restart", "cripta-dashboard.service")
-            compatibility = candidate_probe(root, "compatibility_snapshot()")
-            stamp = datetime.fromisoformat(compatibility["checked_at"])
-            need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
-                 "GATEWAY_COMPATIBILITY_NOT_FRESH")
-            effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
-            need(UNIT.read_bytes() == dashboard_raw and PREARM_UNIT.read_bytes() == prearm_raw,
-                 "GATEWAY_UNIT_BYTES_DRIFT")
-            write(MARKER, sealed({
-                "schema": "CRIPTA_GATEWAY_DEPLOY_V2",
-                "effective_units": effective, "compatibility_receipt": compatibility,
-                "safety_preflight": safety, "component_commit": args.commit,
-                "loaded_path": str(root), "manifest_sha256": manifest_hash,
-                "operator_sha256": digest(operator_raw),
-                "dashboard_unit_sha256": digest(dashboard_raw),
-                "prearm_unit_sha256": digest(prearm_raw),
-                "backup": str(backup), "global_cohort": GLOBAL,
-            }), gid, 0o640)
-            subprocess.run(["runuser", "-u", "cripta", "--", str(OPERATOR), "check"],
-                           timeout=90, check=True)
-            after = candidate_probe(root, "safety_snapshot()")
-            safety_equal(safety, after)
-            write(backup / "safety-after.json", sealed(after), 0, 0o600)
-            need(protected() == before, "PROTECTED_DRIFT_AFTER_CUTOVER")
-            write(backup / "installed.json", MARKER.read_bytes(), 0, 0o600)
-            print("GATEWAY_INSTALL_CHECK_PASS", args.commit, manifest_hash, flush=True)
-        except BaseException:
-            # The new component is retained as immutable forensic evidence.
-            write(UNIT, old, 0, 0o644)
-            for path in (MARKER, OPERATOR, PREARM_UNIT):
-                path.unlink(missing_ok=True)
-            ctl("daemon-reload")
-            ctl("restart", "cripta-dashboard.service")
-            old_dashboard_loaded()
-            safety_equal(safety, candidate_probe(root, "safety_snapshot()"))
-            need(protected() == before, "ROLLBACK_PROTECTED_DRIFT")
-            print("GATEWAY_ROLLBACK_VERIFIED", backup, flush=True)
-            raise
+        cutover(root=root, commit=args.commit, gid=gid, old=old, backup=backup,
+                manifest_hash=manifest_hash, dashboard_raw=dashboard_raw, prearm_raw=prearm_raw,
+                operator_raw=operator_raw, before=before, safety=safety)
+
+
+def cutover(*, root: Path, commit: str, gid: int, old: bytes, backup: Path,
+            manifest_hash: str, dashboard_raw: bytes, prearm_raw: bytes, operator_raw: bytes,
+            before: dict[str, str], safety: dict[str, Any]) -> None:
+    try:
+        write(UNIT, dashboard_raw, 0, 0o644)
+        write(PREARM_UNIT, prearm_raw, 0, 0o644)
+        write(OPERATOR, operator_raw, 0, 0o755)
+        subprocess.run(["systemd-analyze", "verify", str(UNIT), str(PREARM_UNIT)],
+                       check=True, timeout=30)
+        ctl("daemon-reload")
+        ctl("restart", "cripta-dashboard.service")
+        compatibility = candidate_probe(root, "compatibility_snapshot()")
+        stamp = datetime.fromisoformat(compatibility["checked_at"])
+        need(0 <= (datetime.now(UTC) - stamp).total_seconds() <= 30,
+             "GATEWAY_COMPATIBILITY_NOT_FRESH")
+        effective = candidate_probe(root, "effective_units(Path(" + repr(str(root)) + "))")
+        need(UNIT.read_bytes() == dashboard_raw and PREARM_UNIT.read_bytes() == prearm_raw,
+             "GATEWAY_UNIT_BYTES_DRIFT")
+        write(MARKER, sealed({
+            "schema": "CRIPTA_GATEWAY_DEPLOY_V2",
+            "effective_units": effective, "compatibility_receipt": compatibility,
+            "safety_preflight": safety, "release_env_sha256": before["release_env"], "component_commit": commit,
+            "loaded_path": str(root), "manifest_sha256": manifest_hash,
+            "operator_sha256": digest(operator_raw),
+            "dashboard_unit_sha256": digest(dashboard_raw),
+            "prearm_unit_sha256": digest(prearm_raw),
+            "backup": str(backup), "global_cohort": GLOBAL,
+        }), gid, 0o640)
+        subprocess.run(["runuser", "-u", "cripta", "--", str(OPERATOR), "check"],
+                       timeout=90, check=True)
+        after = candidate_probe(root, "safety_snapshot()")
+        safety_equal(safety, after)
+        write(backup / "safety-after.json", sealed(after), 0, 0o600)
+        need(protected() == before, "PROTECTED_DRIFT_AFTER_CUTOVER")
+        write(backup / "installed.json", MARKER.read_bytes(), 0, 0o600)
+        print("GATEWAY_INSTALL_CHECK_PASS", commit, manifest_hash, flush=True)
+    except BaseException:
+        # The new component is retained as immutable forensic evidence.
+        UNIT.with_name(UNIT.name + ".gateway-pending").unlink(missing_ok=True)
+        write(UNIT, old, 0, 0o644)
+        for path in (MARKER, OPERATOR, PREARM_UNIT):
+            path.unlink(missing_ok=True)
+            path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
+        ctl("daemon-reload")
+        ctl("restart", "cripta-dashboard.service")
+        old_dashboard_loaded()
+        safety_equal(safety, candidate_probe(root, "safety_snapshot()"))
+        need(protected() == before, "ROLLBACK_PROTECTED_DRIFT")
+        print("GATEWAY_ROLLBACK_VERIFIED", backup, flush=True)
+        raise
 
 
 if __name__ == "__main__":
