@@ -215,7 +215,6 @@ class R06PolicyPairTests(unittest.TestCase):
                   patch.object(g, "gid", return_value=0),
                   patch.object(g, "build_r06_pair_receipt", return_value=expected),
                   patch.object(g, "read_root_file", return_value=seal(expected)),
-                  patch.object(g.stat, "S_ISLNK", return_value=True),
                   patch.object(Path, "lstat", return_value=SimpleNamespace(
                       st_mode=0o120777, st_uid=0))):
                 result = g.verify_r06_pair_binding(**args)
@@ -224,8 +223,11 @@ class R06PolicyPairTests(unittest.TestCase):
                 with (patch.object(g, "read_root_file", return_value=seal(stale)),
                       self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_PAIR_MISMATCH")):
                     g.verify_r06_pair_binding(**args)
-                with (patch.object(g.os, "readlink", return_value=str(root / "other")),
-                      self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_ACTIVE_LINK")):
+                active.unlink()
+                other = root / "other"
+                other.mkdir()
+                active.symlink_to(other, target_is_directory=True)
+                with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_ACTIVE_LINK"):
                     g.verify_r06_pair_binding(**args)
 
 
