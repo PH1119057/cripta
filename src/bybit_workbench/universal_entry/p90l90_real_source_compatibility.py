@@ -274,10 +274,11 @@ _REVIEWED_R07_R10_PUBLIC_SOURCE_SHA256 = {
         "4ee56b05d03d440f2b0cd36264411fd3f2294f53f78f37b9b53b585336889797",
     "universal_entry/p90l90_real_contract_v3.py":
         "2bdd80448ae7cc6274078939f8b41ebd706b09e089824ec69c99052416395ac7",
-    # #642: account-scoped R06 financial promotion is a reviewed Universal
-    # Entry consumer. Its inclusion here does not grant LIVE or arm anything.
+    # #642/#865: account-scoped R06 financial promotion remains a reviewed
+    # Universal Entry consumer. An independently attested component may own the
+    # source checkpoint; this still grants no LIVE or arm authority.
     "universal_entry/r06_financial_promotion.py":
-        "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178",
+        "ff63a1ac6f854dc1e47b509cec852ac6820777363d68024d5fee0dc6c5af73b6",
     # #642: R06 promotion permits the exact publication containing the
     # native event to commit after event/request time, bounded to the same 5s
     # freshness window. This reviewed byte change grants no LIVE permission.

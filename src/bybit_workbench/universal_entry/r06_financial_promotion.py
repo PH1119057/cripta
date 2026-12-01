@@ -33,6 +33,10 @@ from .p90l90_legacy_strategy import MAIN_ID, SUB_ID
 from .p90l90_real_contract_v3 import VERSION
 from .p90l90_real_native_candidate_owner import P90L90RealNativeCandidateOwner
 from .p90l90_real_second48 import read_real_second48
+from .p90l90_real_source_compatibility import (
+    P90RealSourceCompatibilityUnverified,
+    inspect_real_source_identity,
+)
 from .p90l90_strategy_embargo import StrategyHardStopEmbargoPolicy
 from .r07_publication_provenance import require_r07_publication_provenance
 from .registry import ActivePlanRegistry
@@ -42,6 +46,9 @@ from .transport_continuity import TradeCursor
 
 _P90_IDS = frozenset({MAIN_ID, SUB_ID})
 _MAX_PROMOTION_AGE = timedelta(seconds=5)
+_APPROVED_CHECKPOINT_WRITERS_CACHE: dict[
+    tuple[str, str], frozenset[str]
+] = {}
 
 
 class R06FinancialPromotionBlocked(RuntimeError):
@@ -259,6 +266,54 @@ def _route_bundle(
     return matches[0]
 
 
+def _compatible_checkpoint_writers(
+    connection: Any,
+    *,
+    loaded_release_commit: str,
+    required_writer: str,
+) -> frozenset[str]:
+    """Verify a component writer against the loaded consumer contract."""
+    rows = connection.execute(
+        """SELECT epoch_id
+             FROM strategy_entry.p90l90_real_source_epochs
+            WHERE status='ACTIVE'
+            ORDER BY opened_at,epoch_id"""
+    ).fetchall()
+    if len(rows) != 1 or not isinstance(rows[0][0], str):
+        raise R06FinancialPromotionBlocked(
+            "R06_FINANCIAL_CURRENT_SOURCE_CHECKPOINT_MISSING"
+        )
+    epoch_id = str(rows[0][0])
+    cache_key = (epoch_id, loaded_release_commit)
+    cached = _APPROVED_CHECKPOINT_WRITERS_CACHE.get(cache_key)
+    if cached is not None and required_writer in cached:
+        return cached
+    bundles = tuple(
+        bundle
+        for bundle in load_active_strategy_bundles(connection)
+        if bundle.card.strategy_version == VERSION
+        and bundle.card.strategy_id in _P90_IDS
+    )
+    try:
+        identity = inspect_real_source_identity(
+            connection,
+            epoch_id=epoch_id,
+            loaded_commit=loaded_release_commit,
+            bundles=bundles,
+        )
+    except P90RealSourceCompatibilityUnverified as exc:
+        raise R06FinancialPromotionBlocked(
+            "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+        ) from exc
+    approved = frozenset(identity.approved_producers)
+    if required_writer not in approved:
+        raise R06FinancialPromotionBlocked(
+            "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+        )
+    _APPROVED_CHECKPOINT_WRITERS_CACHE[cache_key] = approved
+    return approved
+
+
 def _r06_checkpoint(
     connection: Any,
     *,
@@ -285,10 +340,16 @@ def _r06_checkpoint(
     if (
         str(row[4]) != bundle.entry_plan.entry_plan_fingerprint
         or str(row[5]) != bundle.exit_plan.exit_plan_fingerprint
-        or str(row[6]) != loaded_release_commit
         or row[3] is None
     ):
         raise R06FinancialPromotionBlocked("R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT")
+    checkpoint_writer = str(row[6])
+    if checkpoint_writer != loaded_release_commit:
+        _compatible_checkpoint_writers(
+            connection,
+            loaded_release_commit=loaded_release_commit,
+            required_writer=checkpoint_writer,
+        )
     return str(row[0]), int(row[1]), int(row[2]), int(row[3])
 
 
