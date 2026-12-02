@@ -1,6 +1,7 @@
 """Offline tests of exact embedded receipt code; never launch the shell command."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -252,3 +253,106 @@ def test_launcher_is_pinned_and_no_production_execution_in_tests():
     assert "systemctl" not in raw and "systemd-run" not in raw
     assert raw.count(".read_flat_account()") == 1
     assert ".read_recovery_account(" not in raw
+
+
+SIDE_EFFECT_SCHEMA = {
+    "environment": "production_signed_read",
+    "side_effect_class": "DIAGNOSTIC_STATUS_REFRESH_ONLY",
+    "exchange_mutation": False,
+    "postgresql_mutation": False,
+    "financial_gate_mutation": False,
+    "private_worker_status_refresh": True,
+}
+
+
+@pytest.mark.parametrize("failure", [None, "fake-main", "fake-sub"])
+def test_side_effect_schema_in_receipt_and_digest(program, failure):
+    row, calls, _ = run_fake(program, fail=failure)
+    assert calls == ["fake-main", "fake-sub"]
+    assert (row["rc"] == 0) is (failure is None)
+    assert row["result"].startswith("NOT_VERIFIED") is (failure is not None)
+    for key, expected in SIDE_EFFECT_SCHEMA.items():
+        assert type(row[key]) is type(expected)
+        assert row[key] == expected
+
+    original_digest = row.pop("receipt_sha256")
+
+    def digest(payload):
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        ).encode()).hexdigest()
+
+    assert digest(row) == original_digest
+    for key in SIDE_EFFECT_SCHEMA:
+        altered = dict(row)
+        del altered[key]
+        assert digest(altered) != original_digest
+        altered[key] = not row[key] if type(row[key]) is bool else "ALTERED"
+        assert digest(altered) != original_digest
+
+
+def test_side_effect_schema_even_on_identity_failure(program, capsys):
+    def blocked(_row):
+        raise RuntimeError(SECRET)
+
+    program["verify_identity"] = blocked
+    assert program["main"]() != 0
+    row = json.loads(capsys.readouterr().out)
+    for key, expected in SIDE_EFFECT_SCHEMA.items():
+        assert type(row[key]) is type(expected)
+        assert row[key] == expected
+    assert row["result"] == "NOT_VERIFIED_IDENTITY"
+    original_digest = row.pop("receipt_sha256")
+    assert original_digest == hashlib.sha256(json.dumps(
+        row, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+    ).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("failure", [None, "fake-main", "fake-sub"])
+def test_exact_flat_only_and_read_only_sql(program, failure):
+    _, calls, sql = run_fake(program, fail=failure)
+    assert calls == ["fake-main", "fake-sub"]
+    assert sql == [
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        "SELECT session_user,current_user",
+        "SHOW transaction_read_only",
+        "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'",
+        "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
+        "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
+        "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",
+        "SELECT count(*) FROM runtime.trade_commands WHERE state IN ('queued','running')",
+        "SELECT clock_timestamp()",
+        "ROLLBACK",
+    ]
+
+
+def test_only_canonical_flat_client_and_no_direct_exchange_transport():
+    raw = SCRIPT.read_text(encoding="utf-8")
+    body = raw.split("<<'PY'\n", 1)[1].rsplit("\nPY\n", 1)[0]
+    tree = ast.parse(body)
+    client_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "client"
+    ]
+    assert len(client_calls) == 1
+    client_methods = [
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.value is client_calls[0]
+    ]
+    assert client_methods == ["read_flat_account"]
+    imports = {
+        alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
+        for alias in node.names
+    }
+    imports.update(
+        node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+    )
+    assert imports == {
+        "contextlib", "hashlib", "json", "os", "sys", "datetime", "pathlib",
+        "pwd", "psycopg", "bybit_workbench", "bybit_workbench.universal_exit",
+    }
+    forbidden = {"post", "api_post", "place_order", "cancel_order", "amend_order", "commit"}
+    assert not forbidden.intersection(
+        node.attr.lower() for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+    )
