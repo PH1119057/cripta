@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "operations/infrastructure/cripta-865-human-receipt.sh"
+SCRIPT = (
+    Path(__file__).resolve().parents[1] / "operations/infrastructure/cripta-865-human-receipt.sh"
+)
 NOW = datetime(2026, 12, 3, tzinfo=UTC)
 SECRET = "synthetic-private-output-not-for-receipt"
 
@@ -121,7 +123,9 @@ def fixtures(program, *, fail=None, db_failure=None, count=0, gate=False, readon
 
 def run_fake(program, **kwargs):
     gateway, client, connect, calls, sql = fixtures(program, **kwargs)
-    now = lambda: NOW
+    def now():
+        return NOW
+
     receipt = program["new_receipt"](now)
     program["collect"](receipt, gateway, client, connect, now)
     return program["finalize"](receipt, now), calls, sql
