@@ -699,6 +699,29 @@ def verify_fresh_pair_backup() -> None:
     rail._verify_fresh_backup()
 
 
+def verify_entry_candidate_imports() -> dict[str, Any]:
+    """Import-only test of both policy call bindings under the staged interpreter."""
+    program = (
+        "import json; from pathlib import Path; "
+        "from operations.connectivity import entry_r06_component_worker as adapter,"
+        "universal_entry_consumer as worker; "
+        "from bybit_workbench.universal_entry import "
+        "r06_financial_promotion as promotion,p90l90_real_source_compatibility as compatibility; "
+        "print(json.dumps(adapter.loaded_receipt(Path(" + repr(str(ENTRY_POLICY_ROOT)) +
+        "),worker,promotion,compatibility),sort_keys=True))"
+    )
+    raw = subprocess.check_output(["runuser", "-u", "cripta", "--", "env",
+        "CRIPTA_RELEASE_COMMIT=" + GLOBAL,
+        "PYTHONPATH=" + str(ENTRY_POLICY_ROOT / "src") + ":" + str(ENTRY_POLICY_ROOT),
+        "PYTHONNOUSERSITE=1", str(ENTRY_POLICY_ROOT / ".venv/bin/python"),
+        "-B", "-c", program], cwd=ENTRY_POLICY_ROOT, timeout=30)
+    result = dict(json.loads(raw))
+    need(result.get("root") == str(ENTRY_POLICY_ROOT)
+         and result.get("component_commit") == ENTRY_POLICY_COMMIT
+         and result.get("cohort") == GLOBAL, "ENTRY_CANDIDATE_IMPORT_IDENTITY")
+    return result
+
+
 def validate_preservation(before: dict[str, Any], after: dict[str, Any]) -> None:
     for key in ("session", "bridges", "registrations", "counts", "gates"):
         need(before[key] == after[key], "ENTRY_PRESERVATION_DRIFT:" + key)
@@ -819,6 +842,12 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
 
     def verify_candidates() -> None:
         state["candidate"] = pair_receipt(root, candidate=True)
+        import_test = verify_entry_candidate_imports()
+        need(import_test["manifest_sha256"] == state["candidate"]["entry_manifest_sha256"]
+             and all(import_test["modules"][path]["sha256"] == sha
+                     for path, sha in state["candidate"]["compatibility"]["files"].items()),
+             "ENTRY_CANDIDATE_IMPORT_POLICY")
+        write(backup / "entry-import-only.json", sealed(import_test), 0, 0o600)
         need(state["candidate"]["gateway_manifest_sha256"] == state["manifest"],
              "GATEWAY_UPDATE_PAIR_MANIFEST")
         source = candidate_probe(root, "r06_candidate_source_snapshot()", imports=PAIR_IMPORTS)
