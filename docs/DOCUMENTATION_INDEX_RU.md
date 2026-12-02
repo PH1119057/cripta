@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 40535)
-Total output lines: 2107
-
 # CRIPTA — активный комплект документации
 
 **Версия:** 3.70
@@ -1338,7 +1335,45 @@ OWNER DECISION:
   main/subaccount/wallet and is not BYBIT:UNIFIED or another account type label;
 - StrategyCard remains independent of physical accounts;
 - REAL StrategyActivation resolves through StrategyExecutionBinding and one or
-  more named ExecutionLegs to…535 tokens truncated…e and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
+  more named ExecutionLegs to exact TradingAccounts;
+- DEDICATED_STRATEGY is the default REAL isolation: one TradingAccount is not
+  concurrently shared by independent REAL StrategyActivations;
+- one Strategy may use multiple TradingAccounts for explicit multi-leg
+  execution; this does not itself authorize arbitrage/hedge behavior;
+- public market data is stored once per MarketSource/Instrument/time, not once
+  per TradingAccount;
+- different Venues remain distinct market facts; cross-venue aggregates preserve
+  contributor lineage;
+- CEX and DEX use the same upper identity model while adapters/provenance remain
+  venue-specific;
+- order/fill/position uniqueness must be scoped by exact provider/account
+  semantics rather than assumed globally;
+- current BYBIT:UNIFIED single-account implementation is a migration finding,
+  not the target identity model.
+
+Canonical ownership:
+- ARCH §49 owns upper identity/cardinality and account-isolation invariants;
+- GLOSSARY §33 owns terminology;
+- TRADING_CONTOUR §7 owns Strategy/Entry/Exit/Execution consumption of bindings;
+- OBSERVATION_ANALYTICS §7 owns market-source vs account-data observation grain;
+- DEVELOPMENT_RELEASE §48 owns additive/cutover/destructive migration ordering;
+- RESEARCH_COMPUTE §20 owns research dataset identity/provenance rules;
+- SECURITY owns credential separation;
+- CURRENT_PROJECT_MAP §37 records implementation gaps/status only.
+
+Documentation maintenance gate:
+- active document set remains unchanged;
+- no file path, mandatory pre-read or routed-reading rule changes;
+- Project Source remains exactly 11 current documents;
+- existing section numbers are not renumbered;
+- README / AGENTS / Project Instructions topology update is not required;
+- this documentation revision contains no Python/SQL/runtime mutation;
+- DB migration, data deletion, deploy, LIVE arm and Exchange mutation remain
+  separate future implementation steps.
+
+## 2026-10-18 PostgreSQL storage emergency amendment
+
+ARCH §50 owns one-time bounded physical PostgreSQL storage exception; DEVELOPMENT_RELEASE §49 owns actor/preflight, quiesce, rollback, restore and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
 
 
 # 38. Per-instrument research measurement and analytical cube — OWNER DECISION 2026-10-18

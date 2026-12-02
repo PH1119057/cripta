@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 66363)
-Total output lines: 3411
-
 # CRIPTA — development / release / PostgreSQL rules
 
 **Версия:** 2.23 · 2026-12-02
@@ -1200,7 +1197,1332 @@ REMOTE_HEAD == SOURCE_HEAD
 
 ## 26. Production checkpoint различает четыре версии
 
-Нормальное сос…26363 tokens truncated…ть следующий пункт Fix list как
+Нормальное состояние обязано различать:
+
+```text
+REMOTE_HEAD
+SOURCE_HEAD
+INSTALLED_COMMIT
+LOADED_COMMIT
+```
+
+Нельзя писать просто «версия установлена», если не доказано, что реально загруженные сервисы соответствуют опубликованному source checkpoint.
+
+## 26.2 OWNER DECISION 2026-10-19 — trading-scoped R1 SOURCE_LIVE_IDENTITY
+
+Для R1 pre-arm торговый release identity определяется **установленным exact Git
+release и bytes исполняемого торгового контура**, а не требованием равенства
+постоянно меняющегося GitHub `main` установленному commit.
+
+- `REMOTE_HEAD == SOURCE_HEAD` проверяется отдельно; `INSTALLED_COMMIT == LOADED_COMMIT
+  == release state` обязателен и не подменяется документальным коммитом.
+- Delta между установленным release и GitHub `main` по `docs/**`,
+  `research/**`, `tests/**`, `README.md`,
+  `AGENTS.md` не запрещает новые входы **при сохранении прочих LIVE gates**.
+  Research не может непосредственно исполняться или загружаться trading runtime.
+- Любой delta в `src/**`, trading `operations/**`, release dependencies,
+  security, config и **неизвестном пути** — fail-closed до проверенного deploy.
+  Это консервативная граница, а не разрешение новых каталогов в обход gate.
+- Изменение исполняемого trading code, runtime control, зависимостей и effective
+  actor всегда проходит обычный release/CI/rollback. Разрешение документальных
+  commits **не** разрешает обойти `PAPER_REAL_DECISION_PARITY`, reconciliation,
+  position ownership, risk gates либо owner LIVE-arm.
+- Presentation-only Dashboard changes, затрагивающие auth/control/mutation,
+  не входят в исключение и требуют full release.
+- Delta в `operations/dashboard/**` допускается для `SOURCE_LIVE_IDENTITY=PASS`
+  только когда exact Dashboard path-set уже независимо прошёл DEV §8.1,
+  current production `DASHBOARD_UI_COMMIT` указывает на verified deployed commit,
+  этот commit достижим из current `SOURCE_HEAD/REMOTE_HEAD`, а после него до
+  current source нет нового undeployed Dashboard delta. Само наличие Dashboard
+  commit в GitHub main без deploy evidence не является исключением.
+- Любой undeployed/unknown Dashboard delta, auth/control/mutation Dashboard delta,
+  `src/**`, trading `operations/**`, release dependency, security/config или
+  неизвестный путь остаётся fail-closed. При сомнении классификации —
+  `HARD_STOP=YES`.
+
+Canonical owner классификации пути — этот раздел; Trading Contour §4.7
+использует результат gate и не дублирует allowlist.
+
+## 26.1 Operational delta не маскируется под full release
+
+Если отдельный verified file/unit/config был применён из Git commit без полного
+package/release deploy, `INSTALLED_COMMIT` не переписывается фиктивно на этот
+commit.
+
+Обязательно дополнительно фиксировать:
+
+```text
+OPERATIONAL_DELTA_COMMIT(S)
+AFFECTED_LIVE_PATHS
+SOURCE_HASH / LIVE_HASH или exact loaded unit content
+DEPLOYED_EVIDENCE
+LOADED_EVIDENCE [где применимо]
+```
+
+`LOADED_COMMIT` продолжает обозначать exact application/runtime build, если
+его bytes не менялись. Operational unit/config delta указывается отдельно.
+
+Состояние с operational delta допустимо как временный технический checkpoint,
+но для real-arm `SOURCE_LIVE_IDENTITY=PASS` запрещён, пока все
+decision/execution-affecting production artifacts не сведены обратно к одному
+exact verified release composition и не пройдены соответствующие tests/runtime
+checks.
+
+MAP/current runtime report обязан показывать четыре базовые identity и все
+активные operational deltas; фраза «installed/current release» без этого
+недостаточна.
+
+## 27. Installer rail
+
+Канонический ZIP root:
+
+```text
+MANIFEST.json
+install.sh
+SHA256SUMS.txt
+README_RU.md optional
+payload/...
+```
+
+Wrapper directory запрещён.
+
+cripta-apply-incoming является только transport/staging/install mechanism.
+Он:
+- не создаёт source authority;
+- не выбирает release commit;
+- не делает git push;
+- не превращает локальный ZIP в release;
+- обязан прочитать MANIFEST.release_commit;
+- обязан fail-closed проверить package/baseline/release identity;
+- обязан оставить INSTALLED_COMMIT равным exact verified release_commit.
+
+Production package запрещено применять, если release_commit missing, remote
+commit не verified, baseline mismatch либо payload нельзя доказуемо связать с
+release_commit.
+
+## 28. Final ZIP проверяется после последнего изменения
+
+После последней упаковки проверить:
+
+```text
+MANIFEST.release_commit
+MANIFEST.expected_baseline_commit
+release commit exists on approved remote ref
+release tree SHA
+payload <-> release_commit correspondence
+ZIP SHA256
+ZIP CRC
+internal SHA256SUMS
+root structure
+manifest version
+absence of wrapper/garbage
+executable bits
+```
+
+После вычисления final SHA архив больше не менять.
+
+## 28.1 Public repository / secret-scan gate
+
+Если repository public либо changeset затрагивает credentials/security/release
+infrastructure, security checkpoint требует full-history secret scan approved
+tool'ом (например gitleaks/trufflehog или эквивалентом).
+
+Scan должен охватывать Git history и текущие paths, включая config/,
+operations/, patch_backups/, archive/historical payloads.
+
+Отсутствие scanner/tooling = NOT CHECKED, а не PASS.
+
+Public/private visibility является owner decision. Operational state,
+credential identifiers/paths и security-sensitive details не публикуются в
+каноне без необходимости.
+
+## 29. После первого preparation failure проверять весь класс
+
+Пример: `Ruff missing` означает проверить весь toolchain, а не только Ruff. `DB permission denied` означает проверить owner/grants всех реально изменяемых DB objects. `Git ownership drift` означает проверить весь `.git`, root Git calls, copy semantics и diagnostics.
+
+## 30. После двух последовательных preparation failures — Preparation Freeze
+
+Если один и тот же logical patch дважды подряд не дошёл до green apply из-за ошибок подготовки:
+
+```text
+PREPARATION_FREEZE=YES
+```
+
+Запрещено немедленно выпускать следующий build.
+
+Сначала обязательны full environment matrix, full toolchain audit, full DB schema/permission audit, full Git transport/auth audit, full backup/rollback permission audit и все installer helper self-tests в exact interpreters.
+
+Только потом собирается следующий release candidate.
+
+## 31. Один forensic -> один repair
+
+Нельзя делать серию `repair V1 -> repair V2 -> repair V3 -> repair V4`, если нет нового независимого факта.
+
+Правильный порядок:
+
+```text
+READ-ONLY FORENSIC
+-> exact root cause
+-> class-wide evidence
+-> ONE fail-closed repair
+-> postcheck
+```
+
+## 32. Диагностика не должна сама создавать новый инцидент
+
+Перед выдачей diagnostic script разработчик обязан проверить:
+
+```text
+does git read mutate index?
+does command create cache?
+does command alter atime/mtime?
+does psql really run SELECT only?
+does systemctl command mutate?
+does temporary output affect source?
+does sudo change effective HOME / credentials?
+```
+
+Если read-only script способен изменить repository metadata, он не имеет права называться read-only.
+
+## 33. Дорогие проверки не отменяются, но инфраструктура должна кэшироваться
+
+Финальный ZIP всё равно проходит strongest practical gate.
+
+Но запрещено бесконечно заново скачивать одинаковый toolchain из-за каждой подготовительной опечатки.
+
+Разрешено и рекомендуется использовать content-addressed uv cache, stable tool bootstrap cache, download cache и immutable lockfile-based environment reuse при сохранении воспроизводимости final overlay.
+
+## 34. Пост-deploy completion chain фиксирован
+
+Commit/push/remote verification происходят ДО production deploy по §8. После
+deploy нельзя «догонять GitHub» тем же changeset.
+
+Стандартный post-deploy путь:
+
+```text
+loaded release identity
+-> source/live mapping + exact hashes
+-> DB/schema/grants evidence
+-> service/runtime evidence
+-> gate/permission state
+-> repeated runtime check
+-> RUNTIME LIVENESS VERIFIED / BEHAVIOR VERIFIED as applicable
+-> BLOCKED/FAILED if required evidence is absent
+-> STOP
+```
+
+Если после deploy требуется изменить source, это новый changeset и он снова
+проходит §8 от isolated worktree до GitHub до следующего deploy.
+
+Нельзя после стабильного checkpoint начинать новый произвольный аудит без
+отдельной причины.
+
+## 35. Re-arm никогда не является побочным эффектом patch
+
+Patch/install/commit/push не имеют права автоматически enable LIVE, re-arm gate, open position или enable symbols.
+
+После stabilization checkpoint `GATE=DISARMED` сохраняется до отдельного явного решения владельца.
+
+## 36. Тесты не подгонять под implementation
+
+Если test падает, определить: production wrong или test contract stale.
+
+Нельзя менять expectation только ради green и нельзя возвращать старую архитектуру ради старого теста. Если canonical docs изменились, architecture/governance tests должны быть осознанно приведены к текущему contract.
+
+## 37. Запрещённая production-логика не прячется под `if False`
+
+Если функция `NOT_PROVEN / DISABLED_BY_CONTRACT`, запрещённый исполняемый production path не должен просто лежать в коде «на будущее», если владелец отдельно это не утвердил.
+
+## 38. LF/CRLF не путать с code drift
+
+На сервере:
+
+```text
+core.autocrlf=false
+core.eol=lf
+```
+
+Различать `byte-identical`, `newline-only` и `real content drift`. Нельзя молча нормализовать source.
+
+## 39. Source/live mapping не угадывать
+
+Live paths берутся только из installer/deployment contract. Verifier использует тот же mapping. Нельзя сравнивать случайно похожие файлы и объявлять `SOURCE_LIVE=EQUAL`.
+
+## 40. После stable checkpoint остановиться
+
+Если доказано deploy PASS, post-deploy verify PASS, services в ожидаемом state, source/live match, DB contract PASS, GitHub synchronized, worktree clean и gate в requested state — этап завершён.
+
+Не начинать новый аудит, research или re-arm без отдельной команды владельца.
+
+---
+
+## 41. Статусы работы нельзя смешивать
+
+Канонические определения process-state terms
+`PREPARED / RUNNING / COMPLETE / FAILED / BLOCKED` находятся только в
+`docs/CRIPTA_GLOSSARY_RU*.md §15`.
+
+Для разработки, research, patch, миграции, длительного расчёта и установки
+использовать именно эти состояния без локального переопределения.
+
+Они не заменяют evidence/status vocabulary META:
+`CHECKED HERE / NOT CHECKED HERE / FINDING / RESEARCH RESULT / OWNER DECISION /
+CANON / IMPLEMENTED / DEPLOYED / RUNTIME VERIFIED`. Runtime verification при
+этом всегда раскладывается на LIVENESS и BEHAVIOR по GLOSSARY. Например
+`COMPLETE` для test run не означает `DEPLOYED`, а установленный файл не
+доказывает ни runtime liveness, ни runtime behavior.
+
+Запрещено считать PID оболочки доказательством вычисления, `exit_code=0` доказательством корректности данных, наличие output-файла доказательством полноты, а установленный файл — доказательством `LOADED/RUNNING`.
+
+
+## 42. SOURCE / RUNTIME / RESEARCH filesystem contours
+
+OWNER DECISION 2026-09-29 задаёт target physical layout:
+
+```text
+SOURCE_ROOT        = /srv/cripta/source_checkout
+RUNTIME_CODE_ROOT  = /srv/cripta/runtime
+RESEARCH_ROOT      = /data/cripta/research
+ARCHIVE_ROOT       = /data/cripta/script_archive
+```
+
+`SOURCE_ROOT` — synchronized operational mirror GitHub `main`: published source,
+docs и repository metadata. Он не является live runtime root и не является
+research output root.
+
+`RUNTIME_CODE_ROOT` — target root executable production release composition.
+До coordinated runtime migration legacy live paths остаются действительными
+только если перечислены в current MAP. Нельзя переносить active runtime
+каталоги простым `mv`; required path changes проходят обычный
+Git/test/release/deploy/runtime-evidence chain.
+
+`RESEARCH_ROOT` находится на `/data`. Новые research worktrees, run outputs,
+temporary outputs, source snapshots, manifests и research caches на системном
+диске запрещены. Raw/shared datasets могут находиться в другом exact approved
+root на `/data`.
+
+`ARCHIVE_ROOT` хранит historical/offloaded artifacts и не является executable
+source ни для runtime, ни для нового research run без явного restore/equivalence
+шага.
+
+Границы зависимостей:
+
+```text
+SOURCE -> RESEARCH     allowed read/copy with provenance
+SOURCE -> RUNTIME      only verified release/deploy
+RESEARCH -> SOURCE     only through reviewed Git changeset
+RESEARCH -> RUNTIME    direct dependency forbidden
+RUNTIME -> RESEARCH    import/load/execute forbidden
+ARCHIVE -> *           only explicit restore/forensic, never implicit
+```
+
+Filesystem migration обязана быть staged и reversible:
+
+```text
+CANON TARGET
+-> current-reference forensic
+-> actor/path preflight
+-> copy/rename with preservation
+-> byte/hash equivalence
+-> update consumers
+-> test
+-> deploy/reload where applicable
+-> runtime evidence
+-> only then remove legacy source path
+```
+
+Compatibility symlink разрешён только как explicitly dated migration bridge,
+с owner/path/expiry в MAP. Он не должен скрывать продолжающиеся новые writes в
+legacy contour.
+
+
+# Приложение A. Инцидент 2026-09-05/06 — обязательные уроки
+
+| № | Класс ошибки | Что произошло | Постоянное правило |
+|---:|---|---|---|
+| 1 | Baseline mismatch | ранний patch ожидал неверные file hashes | baseline/hash contract проверять до упаковки |
+| 2 | Transform fragility | patch-transform сломался на JS literal | transform self-test на exact baseline до ZIP |
+| 3 | Missing Ruff | installer впервые узнал, что Ruff недоступен | полный toolchain matrix до packaging |
+| 4 | Missing canonical test Python | окружение тестов определялось по ходу | interpreter contract фиксировать заранее |
+| 5 | uv parser | bootstrap/version parsing был подготовлен неверно | helper tests до ZIP |
+| 6 | Over-scoped Ruff | новый patch споткнулся о legacy dashboard debt | regression rule `NEW_DIAGNOSTICS=0` для unrelated debt |
+| 7 | ERR trap | ожидаемый Ruff non-zero превратился в аварийный installer failure | expected non-zero обрабатывать явно |
+| 8 | Stale tests | full pytest выявил stale re-arm/governance assumptions | сравнивать tests с текущими canonical docs |
+| 9 | Backup permissions | `pg_dump`/postgres не мог писать в root-only temp path | проверять effective writer до backup |
+| 10 | DB mutation role | migration запускалась ролью `cripta` без UPDATE | migration actor/privileges проверять заранее |
+| 11 | Git/source metadata | rollback/repair проходы оставляли ownership/index проблемы | metadata является частью postcondition |
+| 12 | Constraint incompatibility | `OWNER_MODIFIED_STOP` был правильным в code/protection truth, но запрещён DB CHECK | проверять canonical token по всей storage chain |
+| 13 | False read-only diagnostic | root `git status` переписал `.git/index` как `root:root` | read-only Git только repo owner + `GIT_OPTIONAL_LOCKS=0` |
+| 14 | Self-test dependency leak | pure DB helper self-test импортировал `psycopg` в overlay venv | self-test запускать в exact interpreter; dependency import lazy |
+| 15 | Git push actor confusion | commit был создан, а push впервые проверил неправильный auth context | push transport/auth preflight до commit |
+| 16 | Forgotten existing credential | отсутствие credential у одного principal ошибочно трактовалось как отсутствие рабочего transport вообще | сначала искать actual push principal и существующий approved transport |
+| 17 | Unneeded new credential proposal | был предложен новый credential, хотя рабочий transport уже существовал | не создавать credentials до полной инвентаризации существующих |
+| 18 | Too many package versions | preparation defects превратились в длинную V1.x цепочку | logical version отделять от RC/build revision |
+| 19 | Too many sequential repairs | состояние Git исправлялось серией repair-итераций | один forensic -> один доказанный repair |
+| 20 | Excessive wall-clock | малый production patch занял почти рабочий день | после двух prep failures — Preparation Freeze и full class audit |
+| 21 | Systemd sandbox != Unix permission | `ReadWritePaths` был открыт, но MAYAK report два дня падал на root-owned output parent | проверять sandbox + exact Unix actor/path permission до start |
+| 22 | Wrong write-root owner | research script получил `PermissionError` на root-owned `research_runs` | output/work root создаётся final writer'ом или получает exact owner/group/mode/ACL до workload |
+
+---
+
+# Приложение B. Обязательный pre-package checklist
+
+```text
+ARCHITECTURE_PRE_READ=PASS
+
+CURRENT_GITHUB_HEAD=<sha>
+SERVER_SOURCE_HEAD=<sha>
+REMOTE_SOURCE_EQUAL=YES
+
+RELEASE_REF=<ref>
+RELEASE_COMMIT=<sha>
+RELEASE_TREE_SHA=<sha>
+REMOTE_RELEASE_COMMIT_VERIFIED=YES
+
+MANIFEST_RELEASE_COMMIT=<sha>
+MANIFEST_RELEASE_COMMIT_MATCH=YES
+EXPECTED_BASELINE_COMMIT=<sha>
+BASELINE_MATCH=YES
+
+WORKTREE_EXPECTED=YES
+
+ENVIRONMENT_MATRIX=PASS
+TOOLCHAIN_MATRIX=PASS
+DB_SCHEMA_MATRIX=PASS
+DB_PRIVILEGE_MATRIX=PASS
+GIT_TRANSPORT_MATRIX=PASS
+BACKUP_PERMISSION_MATRIX=PASS
+EFFECTIVE_ACTOR_PERMISSION_MATRIX=PASS
+SYSTEMD_WRITE_PERMISSION_MATRIX=PASS
+SERVER_SCRIPT_PERMISSION_PREFLIGHT=PASS
+
+OVERLAY_TRANSFORM=PASS
+HELPER_SELFTESTS=PASS
+FINAL_OVERLAY_GATE=PASS
+
+PAYLOAD_MATCHES_RELEASE_COMMIT=PASS
+FINAL_ZIP_SHA256=PASS
+FINAL_ZIP_CRC=PASS
+INTERNAL_SHA256SUMS=PASS
+
+DEPLOY_HOST_GITHUB_WRITE_CREDENTIAL_REQUIRED=NO
+```
+
+Если хотя бы один обязательный пункт не проверен:
+NOT_READY_FOR_USER_INSTALL.
+
+---
+
+# Приложение C. Обязательный release/deploy checklist
+
+```text
+WORKTREE_CHANGESET=EXACT
+GIT_METADATA_OWNER=EXPECTED
+TESTS=PASS
+
+COMMIT=CREATED
+PUSH=PASS
+REMOTE_RELEASE_COMMIT_VERIFIED=PASS
+
+MANIFEST_RELEASE_COMMIT_MATCH=PASS      [если package rail используется]
+PAYLOAD_MATCHES_RELEASE_COMMIT=PASS     [если package rail используется]
+
+BACKUP=PASS
+EFFECTIVE_ACTOR_PERMISSION_PREFLIGHT=PASS
+DEPLOY_EXACT_VERIFIED_COMMIT=PASS
+
+INSTALLED_COMMIT=<release_commit>
+SOURCE_LIVE=EQUAL
+
+SERVICES=<explicit expected state>
+DB_CONTRACT=PASS
+RUNTIME_SMOKE=PASS
+LOADED_COMMIT=<exact runtime build/source commit>
+OPERATIONAL_DELTA_COMMITS=<NONE|explicit verified set>
+GATE=<explicit expected state>
+
+WORKTREE=CLEAN
+CHECKPOINT=STABLE
+STOP=YES
+```
+
+INSTALLED_COMMIT и LOADED_COMMIT не копируются из MANIFEST автоматически.
+Они подтверждаются отдельной post-deploy/runtime проверкой.
+
+## 43. Owner-visible incremental development checkpoints
+
+OWNER DECISION 2026-10-04: длительная development/release работа не выполняется
+как один непрерывный multi-hour проход без промежуточного owner-visible
+checkpoint.
+
+Обязательная единица работы:
+
+```text
+ONE STAGE
+-> exact goal
+-> bounded mutation scope
+-> exact verification
+-> owner-visible checkpoint
+-> only then NEXT STAGE
+```
+
+Правила:
+
+1. Один stage должен иметь одну понятную цель. Нельзя без необходимости
+   объединять в один непрерывный проход UI change, schema investigation,
+   migration authoring, service redesign, deployment и LIVE readiness.
+
+2. После завершения stage обязательно сообщить владельцу:
+   ```text
+   STAGE = PASS | BLOCKED | FAILED
+   CHANGED
+   CHECKED HERE
+   GITHUB / DEPLOY / RUNTIME status
+   NEXT STAGE
+   ```
+   Переход к следующему независимому stage не должен скрывать уже достигнутый
+   stable checkpoint.
+
+3. Потеря tool connection, timeout или delivery failure не означает, что stage
+   надо повторить. Сначала выполнить read-only recovery:
+   ```text
+   inspect authoritative state
+   -> classify what completed
+   -> resume from last proved checkpoint
+   ```
+   Mutation не повторяется вслепую.
+
+4. Git publication является отдельным checkpoint. После publication exact
+   `REMOTE_HEAD` проверяется до следующего operational stage.
+
+5. **Source sync + exact verified deploy являются одной operational stage** для
+   обычного Git-first release:
+   ```text
+   verify REMOTE_HEAD
+   -> sync operational mirror to exact commit
+   -> verify SOURCE_HEAD
+   -> deploy exact verified release
+   -> verify INSTALLED_COMMIT / LOADED_COMMIT
+   -> checkpoint
+   ```
+   Их нельзя искусственно растягивать на два owner-facing этапа, если между
+   ними нет реального blocker / owner decision.
+
+6. PostgreSQL migration выполняется как отдельная mutation только когда текущий
+   release действительно содержит schema/data migration. Уже доказанная
+   migration не является поводом заново исследовать DB во время несвязанного
+   UI change. Release installer всё равно обязан применить required idempotent
+   migration согласно exact release contract.
+
+7. Локальное UI изменение не расширяет scope автоматически. Если задача —
+   добавить/изменить кнопку, таблицу или отображение существующего control
+   contract, обязательны targeted UI/control tests и release verification.
+   Повторный research, redesign DB, изменение Strategy semantics или
+   архитектурная переработка разрешены только при найденном concrete blocker,
+   который кратко фиксируется владельцу до расширения scope.
+
+8. Если в ходе stage найден новый blocker, который требует другого
+   архитектурного/торгового решения, текущий stage получает `BLOCKED`;
+   нельзя молча уходить в многочасовую соседнюю разработку.
+
+9. После stable checkpoint применять §40: остановиться и сообщить результат.
+   Следующий stage начинается как новая bounded unit of work.
+
+Для текущего owner workflow нормальная крупная последовательность:
+
+```text
+CANON / DEVELOPMENT RULE
+-> IMPLEMENTATION + TARGETED TEST
+-> GITHUB PUBLICATION
+-> SYNC + DEPLOY [единый stage]
+-> REQUIRED MIGRATION [только если release её содержит]
+-> RUNTIME/UI VERIFICATION
+-> отдельный OWNER ARM, если он вообще требуется
+```
+
+Это process rule не изменяет trading policy и не ослабляет fail-closed
+release/LIVE gates.
+
+
+
+## 44. Installer и торговая независимость — OWNER DECISION 2026-10-08
+
+Installer имеет только release/backup/schema/service ответственность; наличие любых
+Exchange positions/orders, StrategyPosition и queued/running trading commands
+не запрещает deploy и не разрешает installer исполнять, исправлять или удалять
+торговые команды. Gate, execution permissions, live-arm sessions installer
+не открывает, не закрывает и не модифицирует.
+
+После переключения и запуска штатный private-runtime reconciliation получает
+актуальные позиции, ордера и protection **от Bybit к БД**. Никакого replay
+локального снимка на Bybit. Installer только наблюдает успешную свежую сверку
+и сообщает об отсутствии evidence как operational finding без вмешательства
+в торговые объекты. Сохранение transactional delivery/идемпотентности
+незавершённых команд — обязанность Execution/Lifecycle.
+
+Любой release по-прежнему требует exact Git commit, backup/rollback,
+совместимых DB migrations, import/runtime/schema tests и сохранения owner-arm
+state; сервисы нельзя считать защищёнными только потому, что они active.
+
+## 45. Routine restart recovery contract — OWNER DECISION 2026-10-08
+
+Installer installs exact verified software, regardless of positions/orders, without Exchange mutations. Restarted Execution/Lifecycle must reconcile current Exchange-to-DB inventory, paging all results, and historical order/execution events, then record a recovery epoch; installer only observes recovery. Tests must cover 60 concurrent positions, opens/closes during downtime, pagination, delayed WS events, duplicate recovery, two independent connectors, ambiguous pending mutations and partial Exchange read. Never infer an empty account from an incomplete snapshot.
+
+## 46. Release-bound REAL Entry admission and operator CRITICAL — OWNER DECISION 2026-10-09
+
+This section supplements §44 and §45. Existing Exchange positions/orders,
+StrategyPosition, pending execution commands, Exit and reconciliation **never**
+block the installer. Installer remains release/backup/schema/service-only and
+does not mutate mainnet gate, execution permissions, LIVE-arm sessions or trading
+objects as an implicit side effect.
+
+For an application/trading runtime release transition, the independent owner-
+authorized control plane must inhibit **new REAL Entry admission** before
+switching LOADED_COMMIT. The inhibition must not interrupt existing Exchange
+protection, Exit, position supervision, private-runtime reconciliation, or
+resolution of pending/ambiguous commands. It must not manufacture an Exchange
+mutation or relabel an open position as a deployment blocker.
+
+OWNER DECISION 2026-10-15 — historical flat-inventory retirement condition:
+**SUPERSEDED by OWNER DECISION 2026-10-21**. Requiring zero Exchange
+positions/orders, zero pending commands, zero reservations/slot claims or a
+current StrategyExecutionBinding before retiring a previous-release LIVE-arm
+session incorrectly coupled **new Entry authorization** to independent
+existing-position/Exit lifecycle. These conditions are not retirement gates.
+The former proven-flat criterion has no current normative effect.
+
+OWNER DECISION 2026-10-21 — superseded Entry authorization on release switch:
+Once a verified application LOADED_COMMIT changes, all prior-release ACTIVE
+LIVE-arm sessions are invalid for **new REAL Entry** immediately by exact
+release identity, irrespective of existing Exchange positions, protection,
+pending orders/commands, reservations, ownership, historical bindings or
+current account inventory. The independent Lifecycle/control plane (never
+the installer) retires these old ACTIVE rows to CLOSED when the global
+mainnet new-Entry gate is OFF and the current exact LOADED_COMMIT is proven.
+For each retirement it durably preserves the original session identity,
+old and current release hashes, timestamp and reason
+`RELEASE_SUPERSEDED_ENTRY_AUTHORIZATION_ONLY`. It neither assigns an
+unproven TradingAccount to a legacy Strategy-level arm nor claims that
+positions/orders were flat. UNKNOWN Exchange exposure does not prevent
+retirement of expired **Entry authorization**.
+
+Retirement is strictly a control-plane/archive action: it cannot close,
+cancel, change or reassign any Exchange order/position, protective stop,
+pending command, capital reservation, physical slot or Exit owner. Execution,
+Lifecycle and Universal Exit continue independent fresh authenticated Exchange
+reconciliation and exact position/ExitPlan recovery under §44–45 and ARCH §46.
+Recovery success or a closed historical arm never auto-enables mainnet,
+execution permissions or Strategy activation and never grants a new LIVE arm.
+Unproven fresh release readiness blocks **new REAL Entry only**, with an
+explicit, scope-specific reason; it does not roll back a successful installer
+merely because an Exchange position is open. No new polling service is added:
+the existing Lifecycle Supervisor performs retirement in its normal cycle.
+
+Once LOADED_COMMIT changes, release-bound LIVE-arm sessions from a different
+application commit are **not transferable**. Reopening new REAL Entry requires
+exact-release readiness evidence and a **new explicit OWNER ARM**, never silent
+installer re-arm. No prior owner approval or boolean mainnet gate alone
+authorizes Entry against a mismatched release.
+
+A persistent control-plane health invariant must independently check:
+- global mainnet gate and active Strategy/Execution permission;
+- exact installed/loaded application release identity;
+- release-bound ACTIVE LIVE-arm sessions for all effective REAL Strategy scopes;
+- the actual consumer's REAL Entry admission readiness (including explicit
+  `REAL_EXECUTION_SELECTED_BUT_NOT_ARM_READY` rejection).
+
+On mismatch, failure or unavailable prerequisite with new REAL Entry ostensibly
+enabled, fail closed for **new** Entry and emit durable operator CRITICAL with
+stable identity, actual reason, release/session IDs, affected symbols, detection
+time and recovery state. It must not wait for a new trading signal or require
+that a normal EntryDecision be recategorized as a lifecycle fault.
+
+The authenticated portal must show a conspicuous **red top-of-screen banner**
+while the CRITICAL remains active, irrespective of audio setting, tab, reload,
+browser session or acknowledgement. Acknowledgement records operator awareness,
+not fault resolution. Banner resolves only after independent fresh recovery
+evidence; it must state plainly that existing positions and Exit continue.
+Audio is supplemental and subject to browser policy.
+
+Release tests must cover: open position + pending order + deploy, commit
+mismatch with gate ON, silent/no-signal periods, stale/not-ready admission,
+durable CRITICAL creation/deduplication/recovery, banner after refresh with
+sound disabled, failed/incomplete reconciliation and preserved Exit. Never
+claim release readiness merely because systemd reports services active.
+
+
+### 46.1 Automatic post-deploy readiness with manual OWNER ARM — OWNER DECISION 2026-10-20
+
+The owner requires release completion to drive an automatic, bounded
+post-deploy verification using existing owners, rather than leaving stale
+LIVE-arm incidents for the operator to diagnose. Do not move trading-state
+mutation into the canonical installer: it remains release/backup/schema/
+service-only as specified above. Orchestrate through the independent
+owner-authorized control plane / Lifecycle Supervisor.
+
+Report a durable, operator-visible exact-release state:
+DEPLOYED, RECONCILING, BLOCKED(reason, scope, evidence, time), or
+READY_FOR_OWNER_ARM. Validate remote/source/installed/loaded identity,
+required services, schema and consumers, authenticated complete fresh
+Exchange inventory and identity, reconciliation, existing position/Exit
+continuity, ambiguous commands and claims, authorized account bindings,
+per-scope Strategy settings/permissions, release-bound admission and
+exchange/account capabilities before READY. Existing exposure is never a
+flat-account prerequisite and must not block the installer; the independent
+runtime may report a specific unresolved protection/Exit fault as BLOCKED
+for new-entry readiness while continuing Exit. Superseded Entry-only LIVE-arm
+sessions retire independently under §46, including with open positions and
+without a current legacy StrategyExecutionBinding. Do not clone, migrate or
+silently open new-release arm sessions.
+
+READY_FOR_OWNER_ARM is a technical pre-arm status, NOT approval of financial
+risk, not LIVE readiness for execution without owner action, and never
+automatically sets the mainnet gate or creates/extends OWNER ARM. The operator
+must explicitly authorize exact Strategy/account/release scopes; re-evaluate
+freshness and safety atomically at that action and reject stale or mismatched
+evidence. A partial, UNKNOWN or failed check is BLOCKED with precise cause;
+existing position protection, Exit and reconciliation continue unchanged.
+Readiness reporting/notifications may not claim delivery unless configured and
+verified. Implementation requires tests across stale arm, missing binding,
+multiple accounts, one-way/hedge policy, lost connection, exit ownership,
+restart, dashboard display and manual authorization boundaries.
+
+## 47. Parallel development and serialized production deploy — OWNER DECISION 2026-10-11
+
+Parallel development, independent feature branches, tests, review and publication
+of nonconflicting changes are allowed. GitHub `PH1119057/cripta:main` remains
+the sole source authority; a developer must verify the current remote base and
+reconcile concurrent upstream changes before publishing. Never force-push over
+another contributor's work or silently overwrite an intervening changeset.
+Conflicting modifications require explicit integration and applicable tests;
+a later commit must include already accepted changes rather than implicitly
+reverting them.
+
+**Publishing source is not deploying production.** Documentation-only changes
+may be published while another release is being prepared, provided they do not
+silently change active canon, mandatory routing, release content or LIVE rights.
+Such publication changes `REMOTE_HEAD` / `SOURCE_HEAD` and must not be
+misrepresented as a new `INSTALLED_COMMIT` or `LOADED_COMMIT`.
+
+Production deploy is a **single-writer operation** across all contributors,
+operator sessions, automations and deploy entrypoints targeting the same
+production environment. Before any filesystem, database schema, service or
+release-pointer mutation, the installer must acquire one effective exclusive
+cross-process deploy lock. The lock covers preparation-dependent state
+validation, installation, migrations, service restart, post-deploy verification
+and final completion/rollback. A second deploy must fail closed or wait visibly;
+it may not interleave with the first. Lock ownership, release SHA and lifecycle
+must be auditable. Stale/abandoned lock handling requires verified owner/process
+and state evidence, not blind removal. Lock correctness must be tested across
+two independent concurrent deploy invocations and failure/rollback paths.
+
+Each installation pins an exact GitHub-verified release composition. Immediately
+before acquiring mutation rights it rechecks `REMOTE_HEAD`, `SOURCE_HEAD`,
+expected baseline, `INSTALLED_COMMIT`, active operational deltas and any
+in-progress release; if assumptions changed, stop and require a fresh
+integration/release plan. Changes published after a release SHA was selected
+do not silently enter that release. Concurrent documentation updates do not
+justify bypassing exact application release composition checks.
+
+A deployment lock is **not** a trading lock and does not itself alter the
+mainnet gate, LIVE-arm, existing positions, protective orders or Exit owner.
+The §44–§46 separation and explicit owner re-arm rules remain mandatory.
+Until the effective lock rail and its concurrency tests are verified, report
+`DEPLOY_SERIALIZATION=NOT_VERIFIED` and do not claim concurrent deployment
+safety merely from this documentation decision.
+
+## 48. Identity/key/storage migration gate — OWNER DECISION 2026-10-16
+
+Any migration from the current single-account identities to ARCH §49 is treated
+as a major PostgreSQL/runtime contract change. Destructive cleanup is the final
+stage, never discovery.
+
+Required order:
+
+~~~text
+R0  READ-ONLY DB/source dependency map
+R1  additive identity schema/columns/registries
+R2  register current proven Venue/MarketSource/TradingAccount identities
+R3  proven-only backfill
+R4  preserve ambiguous legacy identity as UNKNOWN/LEGACY
+R5  account-scope private state / position / order / execution keys
+R6  introduce StrategyExecutionBinding / ExecutionLeg
+R7  market-source/instrument identity cutover
+R8  compact analytical representation + consumer migration
+R9  dual-read/parity/restart/recovery verification
+R10 new constraints + prove legacy writer/reader path unused
+R11 retention/deletion only after equivalence and backup gates
+R12 physical PostgreSQL space reclaim by an approved method
+R13 at least 7 days disk/runtime/research observation
+~~~
+
+### 48.1 Additive before destructive
+
+The first production migration must preserve the old readable path while new
+identities are introduced. Existing columns/keys/tables are not renamed,
+dropped or repurposed as the first step.
+
+Backfill may assign a concrete trading_account_id only when exact evidence proves
+the account. Historical NULL/ambiguous/BYBIT:UNIFIED-era facts that cannot be
+proven to a unique future account remain explicit LEGACY/UNKNOWN; symbol/time
+proximity is not sufficient.
+
+Dual compatibility must have one declared authority and deterministic parity.
+Uncontrolled permanent dual-write truth is forbidden. If temporary dual write
+is required, reconciliation/equality checks and retirement criteria are part of
+the migration.
+
+### 48.2 Consumer and key cutover gate
+
+Before enforcing new account-scoped keys, inventory and test all readers/writers
+including runtime, Dashboard, reports, archive/export, replay/research,
+Lifecycle Supervisor and release/pre-arm checks.
+
+Order/exec identifiers are scoped according to exact adapter/provider semantics.
+Do not globally widen/narrow uniqueness by guess.
+
+Before an ordinary in-service old-identity retirement, and before any REAL
+authorization following a staged cutover, all eight gates are mandatory:
+
+~~~text
+NEW_WRITER_PATH                 = PASS
+NEW_READER_PATH                 = PASS
+ACCOUNT_SCOPE_PARITY            = PASS
+MARKET_SOURCE_PARITY            = PASS
+RESTART_RECOVERY                = PASS
+REPORT_REPLAY_RESEARCH          = PASS
+LEGACY_REQUIRED_READERS         = 0
+BACKUP_ROLLBACK                 = PASS
+~~~
+
+A narrowly scoped offline migration exception follows. It does not turn the
+eight requirements into optional criteria for trading.
+
+### 48.2.1 Staged offline single-account-to-multi-account cutover — OWNER DECISION 2026-10-27
+
+The owner has authorized a **breaking infrastructure release** to replace
+historical single-account global primary keys with account-scoped unique
+identities, with REAL disabled. Production implementation is allowed to be
+verified **after** an atomic offline schema/software cutover rather than
+pretending that the old single-account system already meets all target
+two-account runtime gates. This is a temporary transition protocol, **not**
+the regular LIVE release procedure or permission to ship an untested migration.
+
+Bounded release intent:
+- Legacy R1 MAIN data remain historical, with their true existing
+  account/provenance; old strategies do not gain new binding/activation.
+  `LEGACY_UNKNOWN` remains explicitly unknown. Do not relabel, discard,
+  truncate, reconstruct arbitrary foreign keys or infer historic owners.
+- The new architecture is TradingAccount-isolated private state and
+  StrategyActivation -> ExecutionLeg -> TradingAccount binding. Reporting
+  aggregates net account-scoped executions into the exact Strategy result.
+  One Strategy using several SUB accounts is target capability, not a claim
+  that the current PRIMARY-only implementation already supports fan-out.
+- Registration of an operator-supplied provider UID with
+  `OWNER_ASSERTED_PENDING` is a provisional identity record. It is not
+  signed connector verification or REAL admission; do not silently promote
+  it to `SIGNED_VERIFIED`.
+
+Required **BEFORE** any staged production schema/service mutation:
+1. Fresh exact GitHub main/release composition, installed/loaded identities,
+   no uncertain concurrent publisher, dirty worktree, maintenance job or lock.
+   Source changes must be tested and published via the standard §8 Git-first
+   route; the installer must accept one exact verified approved release.
+2. Owner-authorized `STAGED_OFFLINE` plan and controlled maintenance window.
+   Independently check Exchange open positions/orders for every affected
+   account, plus local hot inventory, protective-order ownership and active
+   jobs. No unexplained open Exchange exposure may be left without a safe
+   ongoing Exit/reconciliation owner when the installer stops services.
+3. Global mainnet gate OFF; no enabled REAL execution permissions, active
+   LIVE-arm or real attempts. Keep new REAL/Entry disabled through migration
+   and all post-cutover checks; no automatic arm or trade smoke.
+4. Independently restore a consistent recent full production backup, with
+   owner/roles/WAL/dependent material needed for an actual rollback. Prove
+   exact backup/read/write actor, path, disk headroom and rollback steps from
+   that restore. Keep the archive immutable. An untested `pg_dump` command
+   or an old clone rehearsal alone is insufficient.
+5. Verify all five new account-scoped indexes, preserved PK/FK dependencies,
+   all existing row counts/provenance, old-writer quiescence and minimum
+   offline tested two-account writer/reader/schema/restart smoke. Verify the
+   installed candidate and its migration on an isolated copy. Do not run
+   a schema mutation against still-running old-code writers.
+6. Enumerate all currently active and restart-managed readers/writers; either
+   prove they tolerate the target schema or explicitly keep them stopped
+   until fixed and checked. Do not restart an unverified legacy writer.
+   Record the exact rollout/rollback decision point and owner.
+
+**DURING** the staged release:
+- Under the exact authorized PostgreSQL migration actor apply only the
+  versioned, fail-closed, transactional physical-key migration; keep
+  all original private rows, fees, trades, audit and legacy lineage intact.
+  Change no Strategy policy, Exchange order, secret, API account or LIVE arm.
+- Install source and schema as one exact composition; separate
+  `SOURCE_HEAD`, `INSTALLED_COMMIT`, `LOADED_COMMIT` and
+  `OPERATIONAL_DELTA_COMMIT(S)`. Do not mark cutover PASS merely because
+  systemd reports active.
+- Check row parity, ownership, source lineage, read compatibility and
+  restart/reconciliation separately for MAIN and SUB, with account-local
+  failure isolation. Verify the rollback point **before** enabling
+  dependent writers.
+- A failed mandatory post-check is not permission to guess ownership or
+  accumulate unbounded new data. Keep trading OFF; stop affected writers,
+  either repair within the explicitly protected reversible offline window
+  using a new exact reviewed changeset, or restore the verified baseline.
+  Do not claim deployed/runtime verified until behavior passes.
+
+**AFTER** staged installation, before ANY REAL/MICRO_LIVE:
+all eight §48.2 gates must be explicitly PASS for the exact loaded version;
+one Strategy-many-account fan-out needs separate consumer/e2e proof before
+claiming that feature. Owner arm and Exchange smoke remain separately gated
+by TRADING_CONTOUR, and are never implied by this cutover.
+
+### 48.3 Destructive retention/reclaim gate
+
+Retention/purge follows ARCH §48 only after the identity migration and compact
+analytics consumers are proven. Deleting rows is not proof of filesystem space
+reclaim. PostgreSQL reclaim method must be chosen from current table/index/free
+space/lock evidence and must not blindly use a rewrite operation when disk
+headroom is insufficient.
+
+Any irreversible deletion requires a verified restore path to the retained
+backup/cold evidence appropriate to that data class.
+
+All normal actor/path/DB-role, backup, release, service and LIVE-arm rules in
+this document still apply. Migration/deploy never re-arms LIVE automatically.
+
+## 49. One-time emergency PostgreSQL System SSD recovery — OWNER DECISION 2026-10-18
+
+ARCH §50 permits a one-time physical cold-copy and clean operational PostgreSQL rebuild before logical R10b/R11/R12 completion. Not permission for row deletion, strategy/source changes, identity/key reinterpretation or LIVE.
+
+Mandatory BEFORE mutations: fresh GitHub main; installed/loaded release and operational deltas; exact OS mount/volume/path inventory; all systemd service/timer/job writers and dependencies; independently verified Bybit open positions and orders with fail-closed Exit owner shutdown; mainnet gate=0 and zero active LIVE-arm; tested logical backup AND separately tested full physical cluster rollback including WAL, roles, configs, tablespaces, owner/mode/ACL; exact writer/path/sandbox permissions under §5.1 and §19.1–19.4; sufficient Data capacity with margin; explicit minimal operational DB table/role/consumer/recovery manifest and rollback trigger. Missing gate is HARD STOP.
+
+Sequence: (1) disarm writers and timers in dependency order; prove no writes/clients; stop production PostgreSQL cleanly. (2) remove only verified stopped validation PGDATA under /data/cripta/pg_restore_validation_20261018, retain checked logical archive. (3) copy full stopped production PGDATA from /var/lib/postgresql/16/main plus external configuration under /etc/postgresql/16/main and all required WAL/tablespaces to Data; preserve metadata, verify bytes/hashes and isolated boot/rollback. (4) only after complete recovery proof, retire original System SSD cluster reversibly and make room. (5) build new minimal operational PG on System SSD; transfer only fully inventoried indispensable state, irreplaceable history/fees/ownership/audit and correct roles, grants, constraints, triggers; test consumer equivalence and restart/recovery. (6) restart passive/read-only CRIPTA services in dependency order, verify liveness AND behavior, then remaining permitted services; observe storage for seven days. LIVE remains OFF pending separate explicit owner arm.
+
+Never move running PGDATA, drop unique history, change Strategy/Entry/Exit/analytics code, use uncontrolled root/recursive permission escalation or silently deploy a different release. Archive and new operational DB are distinct. Source sync is not deploy. R10b/R11/R12 status remains NOT COMPLETE until independent canonical gates PASS.
+## 50. Изоляция Git workstreams и границы публикации — OWNER DECISION 2026-10-22
+
+**Authority неизменен:** единственный канонический publisher — GitHub `PH1119057/cripta:main`. Research, docs, code и Dashboard остаются в одном репозитории; это разделение процесса, НЕ перенос capability, source roots или stores. Изолированные ветки/worktrees не дают отдельного authority; публикация в `main` не является deploy, а deploy не является LIVE-arm. Existing worktrees/branches/PRs не удаляются, не переписываются и не сливаются автоматически.
+
+### 50.0 Canonical repository root topology — OWNER DECISION 2026-11-15
+
+Target top-level project layout в GitHub repository:
+
+```text
+.github/     GitHub/system repository infrastructure
+docs/        current canonical/project documentation
+engine/      target root всего активного CORE engine/code/config/tests/operations
+research/    active Research source/methods/tests/tooling
+archive/     historical/retained non-current artifacts
+```
+
+Root files имеют точный active allowlist:
+`.gitattributes`, `.gitignore`, `.python-version`, `README.md`, `AGENTS.md`,
+`pyproject.toml`, `uv.lock`, `bybit_workbench.spec`. Последний остаётся
+активным Windows packaging input до отдельной packaging-path migration. Любой
+другой новый project file или directory в repository root запрещён: он должен
+иметь owner и жить в canonical/transitional root либо быть явно system-managed.
+
+Это **target topology**, а не утверждение о завершённой миграции. До отдельного
+tested path migration существующие `src/`, `operations/`, `scripts/`,
+`tests/`, `config/` остаются transitional physical CORE roots,
+потому что их используют imports/CI/package/release/runtime contracts.
+`research_tools/`, `patches/`, `patch_backups/` классифицированы как
+inactive legacy и уже перенесены в `archive/` owner-approved cleanup 2026-11-15. Нельзя переименовать активные roots ради красоты без
+одновременного обновления всех consumers и tests.
+
+Historical Pxx/EO/SE/ENTRY_BOT/PATCH-like directories, old root patch/readme/
+launcher/dashboard files и иные доказанно неактивные legacy artifacts не
+являются active project roots. После exact
+dependency/reference classification их штатное место — `archive/**`; такой move
+должен сохранять bytes/Git provenance и не превращать archive в executable
+dependency. Scope checker обязан распознавать canonical `archive/**` и exact
+approved legacy-root housekeeping, но остаётся fail-closed для любого иного
+unknown top-level path.
+
+Отдельный repository source root `production/` выведен из target/transitional topology owner-approved consolidation 2026-11-15: его current `dispatcher_v2` Python modules принадлежат единому `src/bybit_workbench/**`; retired profile-based `strategy_dispatcher` source сохраняется только под `archive/legacy_strategy_dispatcher_source/**` и не является active package. Installed runtime может сохранять старый release до отдельного verified deploy; source merge не доказывает runtime cutover.
+
+До завершения physical `engine/` migration branch/path scope ниже продолжает
+описывать текущие transitional physical roots; это migration compatibility, а
+не постоянное разрешение разрастаться корню.
+
+Каждая независимая работа начинается от проверенного актуального remote `main`, имеет ровно один task owner, отдельную тематическую ветку и isolated worktree. Перед публикацией проверить новый remote head, разрешить изменения upstream без force push и без перезаписи чужих изменений, явно перечислить изменённые пути, выполнить относящиеся к задаче тесты и сохранить research evidence. При совпадении изменяемых canonical файлов параллельных задач один editorial integration owner последовательно разрешает PR; изоляция веток не устраняет текстовые конфликты в одном файле автоматически.
+
+### 50.1 Три стандартных типа веток
+
+- `research/<task>`: только `research/**`, `tests/research/**`, `scripts/research/**`; source snapshot / manifests / large run outputs по RESEARCH_COMPUTE §17 — на data-disk, без vendor datasets и outputs в Git. Исключение: точный `operations/dashboard/instrument_research_catalog.json` допускается только с независимой владельческой регистрацией `owner-approved-ledger-registration`, отдельным QC и контрактом RESEARCH_COMPUTE §23. Это не разрешает менять Dashboard code.
+- `docs/<task>`: только `docs/**`, root `README.md`, `AGENTS.md` и точный derived `operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt`. Изменения по INDEX §17; authoring/верификация канона не равны patch или runtime release. Исследовательский исполнитель не вправе параллельно переписывать эти файлы своей research веткой.
+- `core/<task>`: executable `src/**`, `operations/**` за исключением каталога research JSON и derived Project Instructions, `tests/**` за исключением `tests/research/**`, `scripts/**` за исключением `scripts/research/**`, CI `.github/workflows/**` и `.github/scripts/**`, и exact active build root files (`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `.gitattributes`, `bybit_workbench.spec`). Canonical docs и чужие research outputs не менять. Любой опасный trading/control/mutation change сохраняет полные release, rollback и LIVE gates.
+
+Точный scope checker является **implementation**, а не вторым владельцем архитектуры. Неизвестные пути и переименования проверяются по обоим старым/новым путям и блокируются fail-closed. Смена имени ветки не может заменить approved cross-contour review.
+
+### 50.2 Межконтурные changesets
+
+Если один необходимый changeset затрагивает более одного контура (например, CANON UPDATE + CI implementation), используется `cross/<task>` с отдельным явным OWNER DECISION, `owner-approved-cross-contour` review marker и проверкой всех affected routes; это не general escape hatch. При касании research catalogue дополнительно нужен `owner-approved-ledger-registration` и record-level QC. Маркер не заменяет реальное подтверждение владельца, applicable canon update и GitHub review; другие неклассифицированные пути остаются запрещёнными.
+
+### 50.3 Merge gate / legacy / завершение
+
+GitHub scope check выполняется в trusted base context без выполнения кода из PR. Проверяется полный список changed paths, включая удалённые/renamed; partial/truncated GitHub file list = BLOCKED. PR в `main` проходит CI и scope; **обязательность** обеспечивается только после включения required check и защищённого `main` (GitHub branch protection/ruleset). Пока эти настройки не проверены, `MERGE_ENFORCEMENT=NOT VERIFIED`; успешный workflow не доказывает, что GitHub физически запрещает обход. Прямой push в `main` должен быть заблокирован настройками репозитория, а не только документом.
+
+Старые ветки, включая старые незавершённые PR, подчиняются новому gate при новой публикации: либо переводятся в scoped workflow через согласованную интеграцию, либо остаются на рассмотрении; **никакой автоматической очистки/force update**. После merge сохраняются Git SHA, результат QC, branch/run provenance и необходимые snapshots; удалять только по отдельному проверенному cleanup plan. Release identity и LIVE controls — DEVELOPMENT_RELEASE §26 и §35 без изменений.
+
+### 50.4 Новый чат: task continuity и запрет дублирующих веток — OWNER DECISION 2026-10-22
+
+При смене ChatGPT-чата незавершённая задача **НЕ становится новой задачей**. Новый исполнитель после mandatory/routed pre-read **до создания ветки, worktree, PR, server writer или повторного запуска job** обязан установить точную identity задачи и найти её предыдущее состояние. Этим пунктом владеет DEVELOPMENT_RELEASE; META/WORK/bootstrap дают только обязательные указатели.
+
+Discovery в порядке:
+1. Проверить актуальный GitHub `main`, открытые Issue/PR (включая draft и закрытые без merge), task ID/название/затрагиваемые пути, remote/local ветки и возможный уже опубликованный replacement/merge.
+2. Проверить через одобренный read-only rail зарегистрированные серверные `git worktree list --porcelain`, точные branch/HEAD/base, `git status`, staged/modified/untracked, применимый `git diff`, наличие source snapshots и непубликовавшихся коммитов. GitHub **НЕ видит незакоммиченные байты** локального worktree. Mirror `/srv/cripta/source_checkout` не превращается в writer и не используется как рабочий checkout.
+3. Проверить durable checkpoint задачи, реальный статус связанных research/replay/deploy jobs и возможного текущего writer/lock. Слова старого чата, память и имя ветки не доказывают, что job завершён либо worktree свободен. Известный `RUNNING` нельзя дублировать запуском.
+4. Сопоставить *точное* намерение, scope, changed paths, source SHA, owner, предыдущий результат и следующий шаг. Одинаковая тема без совпадения task identity не даёт права присваивать чужую ветку.
+
+Если найден **один доказанно совпадающий** незавершённый worktree и подтверждены writer/ownership/permission gates, продолжить **в нём же** с сохранением staged/unstaged/untracked файлов и точной source snapshot, не делать reset/rebase/checkout-clean/force push и не терять уже выполненную работу. Если есть только GitHub branch/PR, можно безопасно продолжить от неё в новом разрешённом isolated worktree только после проверки, что локальные dirty/untracked материалы отсутствуют либо отдельно сохранены и учтены. Для старой ветки с неправильным scope нужен отдельный owner-approved migration plan, а не скрытое переименование.
+
+Если найдено несколько кандидатов, неизвестен активный writer/job, невозможно прочитать server state при подозрении на dirty worktree, расходятся ветка и снимок либо есть конкурирующий publisher: `TASK_RESUME=AMBIGUOUS`, `HARD_STOP=YES`, `OWNER_DECISION_REQUIRED=YES` **для создания/изменения веток и повторного запуска работы**. Дать владельцу найденные exact task/branch/worktree/commit/job IDs и безопасные варианты. Не объявлять отсутствие доступа доказательством отсутствия работы.
+
+Только после `TASK_DISCOVERY=PASS` и `EXISTING_TASK_MATCH=NONE` (либо explicit owner decision о новой независимой работе после сохранения старого evidence) разрешено создать новую scoped branch по §50.1. Прежде чем начинать длительную работу или прерывать чат, оставить discoverable durable task checkpoint в связанном GitHub Issue либо существующем PR, с task ID, целью, контуром, branch, точным worktree path, base/HEAD SHA, staged/unstaged/untracked summary, writer/actor, job ID/status, evidence/backup location, проверенными результатами, blockers и **одним следующим действием**. Не класть secrets/raw большие datasets в GitHub. GitHub Issue/PR — указатель продолжения, **не** отдельный source authority и **не** резервная копия dirty files. При завершении закрыть task tracker и снять active status после независимого remote verification; cleanup отдельных worktrees/branches по §50.3.
+
+Новый чат начинает ответ по незавершённой задаче с `RESUME_FOUND / NEW_TASK_CONFIRMED / BLOCKED` и exact evidence, а не с молчаливого `git checkout -b`. Это инструкция исполнителю, **не утверждение**, что CI проверяет все server worktrees или что действует автоматическая межчатовая блокировка: такие дополнительные tools/locks потребуют отдельной implementation/release проверки.
+
+## 50.5 Permanent bounded Release Controller — OWNER DECISION 2026-10-30 / 2026-11-03; revised 2026-11-09 (#470)
+
+Permanent controller is the single approved no-argument management rail for an exact verified Git-first deployment. It does not give financial authorization, trading/Exchange permissions, LIVE or OWNER ARM. It must never start automatically as a side effect of CI, a new main commit or source mirror sync.
+
+**OWNER DECISION 2026-11-09:** Ordinary production code release must NOT require a second per-commit owner-authored GitHub Issue #291 comment/nonce/expiry. The deliberate authenticated management action via the existing scoped SentinelX rail is the deployment trigger; the controller independently validates the published artifact and environment. This replaces the earlier per-request GitHub comment requirement only for release operations. It does not remove or weaken financial approval or exchange-related safety gates.
+
+- Fixed no-argument entrypoint; no arbitrary shell, branch, SHA, path, environment variable or financial action from callers. Management identity/authorization belongs to the approved SentinelX/service-start rail, not a fabricated `--operator owner` flag. Do not add an automatic timer.
+- Target is the exact protected canonical GitHub `PH1119057/cripta:main` SHA/tree, with a merged scoped PR and independently PASS required GitHub CI including `scope` and `quality`; missing/incomplete checks block.
+- Full application release uses exact installed runtime+tooling baseline; Dashboard-only presentation release uses exact current Dashboard UI baseline. Source checkout must be clean and eligible for exact fast-forward to GitHub main; verify actual effective actor/path/ACL/sandbox and a free single release lock.
+- Mandatory backup/rollback integrity, immutable installer bytes, exact Git identity, failure recovery and durable audit of invocation, purpose, target/baseline/result. A failed/unknown mutation must be reconciled before any retry.
+- Deterministic release purpose from actual exact changed scope: `EXACT_VERIFIED_SOURCE_RELEASE` for ordinary full application/trading code; `DASHBOARD_PRESENTATION_RELEASE` for DEV §8.1 UI/read-model only; `NATIVE_MARKET_SOURCE_CODE_CUTOVER_RELEASE` for a genuinely changed running native writer ABI with the additional §50.5.1 checks. An ABI change can never fall back to ordinary FULL release.
+- Dashboard-only scope validation must exclude auth/control/mutation/Strategy/Entry/Exit/Execution changes, preserve trading service PIDs/NRestarts, mainnet gate, Strategy activation and permissions; only approved Dashboard backend may restart.
+- **OWNER DECISION 2026-11-20 (#871):** release purpose selection uses verified **operational executable changes**, not a raw blanket count of `tests/test_*.py` and `docs/*.md`. Reviewed non-production tests/docs may accompany a Dashboard-only change without causing `EXACT_VERIFIED_SOURCE_RELEASE`; the existing Dashboard verifier remains mandatory. Actual production-executable files under `operations/dashboard/` other than approved presentation/read-only surfaces, imported test artifacts, unknown/mixed changes or any code affecting another owner must fail closed for Dashboard and must not silently trigger a full trading-service restart. Pure docs/tests alone are not a deployment. Recheck current owner/SHA/path and required CI; never use an open LIVE gate as a reason to ask for DISARMED on a UI-only release.
+- The controller verifies REMOTE_HEAD, SOURCE_HEAD, INSTALLED_COMMIT, LOADED_COMMIT, deployed source/runtime mapping and behavior, not service liveness alone. It cannot silently alter mainnet gate, OWNER ARM, Strategy Activation, Execution permission or Exchange orders.
+- Tests must demonstrate a management trigger cannot be synthesized by source sync; wrong baseline/commit/tree/purpose, failed CI/scope, dirty source, moving main, actor/path denial, lock collision, wrong rollback, untrusted unit, injection and stale state all block. Tests must also prove a routine release succeeds *without* Issue #291 approval. Native and Dashboard negative cases remain mandatory.
+- Deployment authorization change follows OWNER DECISION -> CANON UPDATE -> IMPLEMENTATION -> TEST -> GITHUB -> DEPLOY -> RUNTIME EVIDENCE. A source merge or this documentation alone does not alter already installed Release Controller behavior.
+
+### 50.5.1 Exact native MarketSource producer cutover — OWNER DECISION 2026-11-09 (#470)
+
+Native producer ABI upgrade is a distinct controlled management operation, never an in-place module swap while an old writer is running. An exact reviewed changed-producer SHA on protected GitHub main, plus a deliberate management invocation, selects `NATIVE_MARKET_SOURCE_CODE_CUTOVER_RELEASE` deterministically. No second Issue #291 comment/nonce is required. The one-writer/GAP/rollback guarantees remain strict.
+
+BEFORE: one independent credential-free Bybit `publicTrade` producer with PG advisory lock and immutable original journal. AFTER: one new producer binary with different PID and WebSocket source session; the old session is durably `GAP`, not claimed seamless.
+
+Preflight must verify exact commit+tree/CI/scope/baseline, writer PID/source commit/session, actor/ACL/systemd sandbox, locked release, backup + additive PostgreSQL migrations and source/Exit parity. Only then stop one old producer PID, prove old lock released and record old source session as `GAP` before symlink/unit code cutover. Start one new writer; verify new loaded commit, new PID/session, ACTIVE source and five fresh original native-symbol cursors beyond the cutover watermark, and that the old writer is no longer active. Service-active status alone is insufficient.
+
+If failure is before code symlink cutover, restore the previous exact installed producer. If after cutover, perform verified code/unit rollback to retained baseline; record a NEW source GAP, preserve PostgreSQL original history and existing Exchange protections/Exit owners. Never create a second writer, synthesize missing native events, modify open positions, reopen financial LIVE or silently change strategy settings. Unknown physical outcome is BLOCKED.
+
+Negative tests: absent/wrong producer, wrong code delta, stale PID/session/commit, wrong Git baseline or CI, no GAP or advisory lock release, concurrent writers, empty/late/missing symbol events, PostgreSQL failure, source/Exit parity failure, before/after cutover rollback, moving main and unknown outcomes. Producer upgrade alone never proves per-scope P90 Entry/Exit readiness; ARCH §60, OBS §7.10 and TC §4.18 still own full consumer/Exit acceptance and owner financial gates.
+
+
+#### 50.5.1.1 P90_MINIMAL — controlled offline Native MarketSource cutover after disk containment — owner scope 2026-11-18 (#642)
+
+Норма §50.5.1 остаётся безусловной для **работающего** writer. Когда прежний семисимвольный MarketSource намеренно остановлен владельцем из-за подтверждённого риска `ENOSPC`, не разрешается временно запускать старый producer только ради выполнения проверки `ACTIVE old PID`. Для **единственного** временного профиля `P90_MINIMAL` (ARCH §60.5.1.2, OBS §7.10.5.8.1) допускается подготовить отдельный *offline old-source GAP → verified new-source* путь через тот же `NATIVE_MARKET_SOURCE_CODE_CUTOVER_RELEASE`, без нового произвольного CLI, без ослабления GitHub CI/scope/rollback и без финансовых прав.
+
+Перед файловым cutover Release Controller и точный installer должны независимо установить: старый systemd unit `inactive` с `MainPID=0`; последний фактический status-файл producer `STOPPED` с **исходным producer commit**; этот исходный Git commit должен быть предком установленного `INSTALLED_COMMIT`, а **все exact producer ABI paths — побайтово неизменными** между ним и установленным baseline. После отдельного обычного выпуска контроллера `INSTALLED_COMMIT` закономерно может быть новее остановленного producer. Последний durable MarketSource epoch должен принадлежать именно **исходному producer commit** и быть `GAP/OWNER_CONTROLLED_STOP`; нет `ACTIVE` исходной сессии; `mainnet=OFF`, активных Entry permissions и LIVE-arm sessions — 0; локальные hot Position/Order и OPEN/RECONCILIATION_REQUIRED ownership — 0. Эта совокупность **не заменяет** обязательный перед реальным допуском независимый signed MAIN/SUB Bybit exposure/protection proof. Новый exact Git-reviewed unit должен явно декларировать `CRIPTA_SOURCE_PROFILE=P90_MINIMAL` и оба R11 optional/anchors флага `0`; изменённый producer ABI проверяется между baseline и target Git SHA. Неизвестная исходная сессия, сломанный backup/rollback, неготовая защита позиций, чужой writer или расходящиеся source/config/status должны приводить к `BLOCKED`, а не к старту прежнего семисимвольного producer.
+
+Непосредственно перед symlink mutation повторно проверить `inactive/PID0`, отсутствие `ACTIVE` epoch и сохранённый старый `GAP`; старый процесс не стартовать и не «останавливать повторно» ради фиктивного cutover. После установки **один** новый Native MarketSource запускается штатно и обязан доказать новый PID, новый `source_session_id`, target loaded commit, все пять новых native cursors и сохранённый GAP старой сессии; затем отдельно доказать 5m/15m публикации, R06/Exit parity и реальные циклы. При pre-switch ошибке прежний поток **остаётся остановленным**; rollback после перехода проверяется по exact baseline и не запускает автоматически старый тяжёлый R11. Нельзя выдавать техническую readiness за OWNER ARM или подтверждение фактического Bybit Exit.
+
+Изменение release security contract требует `owner-approved-cross-contour`, негативных тестов (активный/другой writer, неверная история GAP, чужой release, LIVE или открытая позиция, неверный unit профиль, ошибочная доступность PG, partial deploy, rollback) и полного exact CI. `DOCS/CODE_MERGE` ≠ `DEPLOYED` ≠ `E2E_LIVE_VERIFIED`. Исключение действительно только для утверждённой стабилизации P90_MINIMAL; прочие Native source cutovers продолжают идти исключительно по §50.5.1.
+
+
+#### 50.5.1.2 P90_MINIMAL — verified post-cutover forward reconciliation of a partially recorded release — OWNER DECISION 2026-11-18 (#642)
+
+**Goal:** do not roll back a uniquely proven, already functioning five-LINEAR native producer merely because an installer failed *after* immutable runtime/tooling cutover and *before* persisting the final `/var/lib/cripta/release/INSTALLED_COMMIT`. This is a narrowly authorized alternative to the post-cutover rollback sentence in §50.5.1, **not** a generic bypass of release, rollback or financial safeguards. A failed release is not labelled successful retroactively.
+
+**PREPARE (independent read-only evidence required):**
+
+- `LAST_FAILED_RELEASE` identifies the exact interrupted target and timestamp. Both actual `runtime/current` and `research/tooling/current`, their in-directory `INSTALLED_COMMIT` and immutable Git-derived files agree on that target. The external official `INSTALLED_COMMIT` remains explicitly recorded as stale. Source mirror and GitHub main identities, provenance and clean worktree are independently checked; do not invent marker consistency.
+- The currently loaded native producer is the **one** actual writer with the interrupted target's exact `source_commit`, nonzero PID, unique `ACTIVE` source session, valid PG advisory-lock/epoch ownership and five advancing LINEAR original cursors. The previous session remains durably `GAP`; no synthetic event or source identity correction. Exact source ABI, P90 manifest and R11-disabled flags agree between the actual loaded writer and immutable candidate. If producer/source lineage or PostgreSQL facts are uncertain: stop, use the verified recovery plan, do **not** start legacy seven-symbol R11.
+- `mainnet=OFF`, enabled Entry permissions = 0, all global/account LIVE-arm sessions = 0; `runtime.hot_positions`, `runtime.hot_orders` and active position ownership are flat, with independent signed MAIN/SUB Exchange inventory/protection evidence as applicable. No entry/exit/Exchange mutation or LIVE re-arm is authorized by this recovery.
+- Retained exact pre-failure backup and rollback resources, host actors/permissions/sandbox, PostgreSQL schema contract, installer lock and available disk are verified. The interruption is classified as a **post-cutover service-state/recording failure**, not an unknown DB/producer mutation. No arbitrary root script or manual `INSTALLED_COMMIT` write.
+- The **next** protected GitHub main target is a reviewed, CI-PASS, scope-classified **ordinary FULL** delta from the actual physical immutable runtime baseline, with **no producer ABI changes**, no changes to Strategy/Entry/Exit/Execution or finance, and exact fix of the relevant systemd dependency. The installer must preserve the existing native PID/session and five-symbol source; intentionally paused MAYAK stays inactive **and disabled** through Dispatcher restart and reboot.
+
+**EXECUTE:** after every PREPARE fact is PASS, deliberately invoke the unchanged, approved no-argument Release Controller once. It uses the actual matching immutable runtime/tooling baseline, performs its usual backup, additive migrations, unit installation and full postcheck, and writes the official `INSTALLED_COMMIT` only on successful completion. Require exact target parity across GitHub/source/current runtime/current tooling/official marker, single-writer proof, mandatory consumer/Exit behavior, active/inactive unit states and stable source epoch. Keep failure and rollback evidence; note the prior failed release in the durable audit instead of erasing its history. An unknown outcome, moved main, missing evidence or another failure requires fresh reconciliation **before** further retry.
+
+This is an **owner-approved exact #642 P90_MINIMAL recovery path**. It does not permit skipping CI, deploying unmerged code, changing the native producer ABI silently, rewriting historical PostgreSQL facts, reactivating R11, wiping a disk, or opening financial gates. No repeat owner question for the same already confirmed scoped action is required.
+
+
+
+## 50.6 Independent component release method — OWNER DECISION 2026-11-18 (#849)
+
+ARCH §50.1 is the single architecture authority. The previous `EXACT_VERIFIED_SOURCE_RELEASE` / global `runtime/current`/single `.venv`/common `managed_services` lifecycle is a **legacy transitional implementation**, not the default target for independently owned processes. A full release remains available only when a shared dependency/ABI/schema upgrade is **proved** to need a coordinated cutover; component-only changes do not acquire authority to mutate other owners by being merged into `main`.
+
+For each service the deployment planner must publish a reviewed immutable **ComponentReleaseManifest**:
+
+```text
+component_id / unit instance / executable entrypoint
+source_commit + content digest + immutable artifact path
+dependency lock / imported API ABI / DB schema compatibility
+prior component installed+loaded identity / candidate identity
+READ / WRITE / CREATE / RENAME / DELETE targets, Unix actor, ACL, sandbox
+affected PIDs / untouched PIDs / restart expectations
+migration actor and migration scope (NONE unless explicitly justified)
+rollback candidate + active positions/Exit protection
+postcheck: identity, consumer input progression, security, behavior
+```
+
+**Path ownership:** exact source delta, including both sides of rename, maps to one or more component owners; shared library, executable security/finance/control, unit template, global dependency, unknown path or SQL requires explicit compatibility review and safe sequential/coordinated release. An unclassified path must **not** be treated as authorization for a blanket production restart. `docs/**`, research-owned outputs and tests are non-executable source changes unless a separately verified runtime dependency proves otherwise. Monorepo main/source synchronization does not install any component automatically.
+**Dashboard co-change clarification (#871):** a proven non-executable test/doc diff accompanies the UI candidate as reviewed CI evidence; it is not a new running trading component. A test imported by production or an unknown file is NOT exempt. Exact diff from `DASHBOARD_UI_COMMIT` must also reconcile independently installed component changes rather than either ignore them or force a blanket FULL. A standalone Dashboard update never rolls the global trading `INSTALLED_COMMIT` forward.
+
+**Preparation:** assemble a component-local immutable closure under a protected release root, separate from global mutable `runtime/current`. Verify byte hashes, dependency/ABI parity, clean exact source Git SHA, CI, disk headroom, effective actor/sandbox and all affected mount/parent paths. Packages have independent `COMPONENT_INSTALLED_COMMIT` / `COMPONENT_LOADED_COMMIT` records. The existing global installed release marker remains intact for legacy services. Source/live identity checks must understand a verified per-component release attestation rather than requiring all services to equal the newest Git commit or blindly exempting all component code.
+
+**Activation:** use one authorized no-argument management rail and one mutually exclusive release lock; it selects the target and exact scoped owner deterministically. No arbitrary service name, commit, path or shell from a dashboard/client. Only the component's owned units can be stopped/started; no common symlink swap, no common release.env overwrite, no all-service restart, and no migration batch. A shared ABI upgrade uses explicit compatibility stage with old/new reader+writer proofs and separate authorized migration role. An OPEN position is **not a deployment blocker** and never requires closing the position, clearing orders or waiting for FLAT (DEV §44–46). A release must nevertheless preserve the currently configured Exchange-resident protection, existing-position-first Exit/reconciliation and exact financial safety gates; neither a known OPEN position nor an uncertain outcome authorizes implicit ARM/DISARM, order mutation or abandoning required recovery evidence. Unknown outcome may block only a specific unsafe mutation/cutover, **not the installer solely because exposure exists**.
+
+**Read-model isolation:** `Dashboard presentation` uses existing §8.1 static UI rail. Split read-model queries and control handlers into separate service/runtime/process/DB identities before claiming independent Dashboard backend. Dedicated PostgreSQL SELECT-only role with `CONNECTION LIMIT`, timeouts and query budgets; separate cgroup limits and bounded request concurrency for read-model; control API retains authenticated, audited financial mutation capability; never grant Dashboard projection `postgres` role. Any dashboard-only update must demonstrate `PG_MAIN_PID/NRestarts`, Entry/Exit/MarketSource PIDs/NRestarts, gates/permissions, and schema fingerprint unchanged. Read-model resource exhaustion must degrade Dashboard, not PostgreSQL or trading.
+
+**Negative tests:** Exit-only change => only Exit candidate and zero Entry/ARM/DB mutations; Entry-only => no Exit restart; UI-only => presentation; read-model-only => no DDL/DML/control; unknown/shared path => explicit compatibility decision not implicit full deploy; live open positions; source/installed split; schema incompatible; partial cutover; stale PID; failed/unknown systemd; rollback; SQL actor/ACL denial; OOM, long query, timeout; wrong deployed component hash. Include canary and untouched-neighbor PID parity before moving each current unit off legacy runtime. Do not claim a new release rail DEPLOYED until these are proven in Linux CI, disposable PG and actual host inspection.
+
+**Implementation sequence:** (1) owner/changed-path inventory and pure fail-closed scope planner with tests; (2) immutable service bundle + per-unit pinned ExecStart and independent identity; (3) first safe bounded canary under LIVE-preserving gates; (4) generalize using the same mechanism to all service owners; (5) independent Dashboard projection/control isolation. An architectural document or planner alone cannot deploy and must be labelled `IMPLEMENTED_PARTIAL`.
+
+The current #849 architecture work is specifically **not** permission to change existing live Gateway, actual ARM sessions, Strategy settings, Exchange orders, PostgreSQL schema/roles, or deployed systemd units before each scoped stage has actor/path and rollback proof. Owner-approved architectural rewrite supersedes the former implicit assumption that every executable CORE delta requires a simultaneous full restart, without weakening baseline OpenAI/tool security, LIVE or Exchange protection.
+
+## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
+
+ARCH §52 owns capability boundaries. This section owns implementation, actor/path, release and recovery gates.
+
+### 51.1 Actors and privilege boundary
+
+`REAL Readiness Coordinator` executes as normal CRIPTA actor `cripta`. It may read service status, write only its approved durable control records and call the broker protocol. It has no general sudo/root/systemd mutation permission.
+
+`Service Start Broker` is the only new privileged owner. Target deployment contract:
+
+```text
+SERVICE                  cripta-real-service-broker.service
+EFFECTIVE_ACTOR          root:cripta
+READ                     exact runtime identity + /var/lib/cripta/release/INSTALLED_COMMIT
+WRITE/CREATE/DELETE      /run/cripta-real-readiness/broker.sock only
+SYSTEMD MUTATION         START only, exact source-allowlisted CRIPTA units
+DB_ROLE                  none
+EXCHANGE CREDENTIALS     none
+OWNER ARM / GATE         forbidden
+ARBITRARY SHELL/UNIT     forbidden
+```
+
+Before install, DEV §§5.1 and 19.1–19.4 must verify exact source/destination paths, owner/group/mode, socket parent, systemd sandbox and the real service users/write paths of every auto-startable unit. `ReadWritePaths=` is not permission evidence. No blanket sudoers rule, `chmod 777`, recursive chown/chmod or Dashboard-as-root is permitted.
+
+### 51.2 Broker protocol and fail-closed start semantics
+
+A request carries a bounded `request_id`, exact 40-hex release and a finite list of unit names already selected by trusted coordinator logic. The broker independently validates syntax, source allowlist and current installed/runtime identity. It invokes systemd without a shell. Only `inactive` + start-eligible may be started. `active` is returned unchanged; `failed`, `activating`, `deactivating`, `unknown`, masked/not-found, identity mismatch or unallowlisted unit returns BLOCKED and causes no other start. No automatic restart/stop/reset-failed/daemon-reload.
+
+Starts are dependency-ordered, bounded by count and deadline, and followed by exact ActiveState readback. `active` alone is not READY: coordinator separately verifies behavior/heartbeat and all trading safety evidence.
+
+### 51.3 Durable preparation and UI contract
+
+Preparation is idempotent by request ID and immutable scope. Reusing an ID with different operator/release/scope is rejected. Only one overlapping active preparation per account/scope is allowed. Persistent states are:
+`REQUESTED, CHECKING, STARTING_SERVICES, RECONCILING, VALIDATING, READY_FOR_OWNER_ARM, BLOCKED`.
+Each transition records timestamp; BLOCKED records stable reason, scope, evidence reference and whether a safe retry is eligible. Browser disconnect/refresh does not synthesize success/failure; UI reloads the server-side record. Unknown in-flight outcome is checked before retry.
+
+The authenticated Dashboard must disable duplicate submit while active and show plain-language phase/progress in the primary control surface. A terminal failure is visible without opening raw logs, with technical details available separately. Genuine DISARM is always reachable when any factual arm/permission/gate state exists.
+
+### 51.4 OWNER ARM remains separate
+
+Preparation, broker starts, daemon startup, reconnect and deploy never create/extend StrategyActivation, execution permissions, generic/account LIVE arms or mainnet gate. After `READY_FOR_OWNER_ARM`, the same owner-approved UI flow MAY immediately invoke the existing exact OWNER ARM transaction only because the owner explicitly clicked the action; final arm must re-check freshness atomically and fail closed. No persisted readiness is durable financial approval.
+
+### 51.4.1 Development-delegated P90 OWNER ARM rail — OWNER DECISION 2026-11-16
+
+TRADING_CONTOUR §4.15.1 authorizes one temporary exact P90 management rail for
+the current stabilization cycle. Implementation constraints are mandatory:
+
+- two separate static oneshot units, ARM and DISARM; they are installed by
+  exact verified full release but never enabled or added to managed services;
+- runtime actor is cripta; no root trading workflow, no arbitrary shell and no
+  Service Start Broker privilege expansion;
+- the control program accepts zero CLI arguments and no Strategy/symbol/account/
+  stake/leverage/cap input;
+- before importing the financial workflow it verifies cripta UID/GID, exact
+  unit cgroup, exact owner-decision marker, /srv/cripta/runtime/current
+  release identity and /var/lib/cripta/release/INSTALLED_COMMIT;
+- direct invocation outside the exact systemd unit is fail-closed;
+- ARM calls the same staged/final owner workflow as Dashboard; DISARM calls the
+  same canonical disarm owner; no duplicate gate/permission SQL is introduced;
+- SentinelX/tool authorization to start these exact units remains an independent
+  external security gate. Generic systemctl, shell or other unit start is not
+  authorized by this canon;
+- every invocation has a durable request/operator identity and is reconciled
+  after transport timeout before retry.
+
+Any scope/risk/account/version change invalidates this rail. It cannot be used
+to authorize another Strategy or future product behavior without a new owner
+decision.
+
+Для disarmed P90 release действует обязательный startup dependency barrier:
+сначала восстанавливаются все previously-active MAIN/SUB private runtimes,
+затем release ждёт новые после старта COMPLETE/PROVEN flat generations и
+credential-local signed private proof обоих аккаунтов, и только после этого
+запускает Universal Entry observer. Барьер read-only и не создаёт ARM,
+permission, gate или Exchange mutation. При фактически открытом LIVE он не
+подменяет существующий restart/recovery contract и не требует flat state.
+
+### 51.5 Tests and release
+
+Required before first production use: allowlist/argument-injection tests; dependency/cycle tests; inactive->start->behavior-ready; active/no-restart; failed/wrong-release/unknown/missing -> BLOCKED; permission denial without escalation; duplicate/concurrent IDs; browser refresh/disconnect; coordinator crash/stale operation recovery; multiple TradingAccounts; existing exposure + preserved Exit; degraded DISARM; no automatic OWNER authorization or fresh OWNER ARM except the exact temporary delegated rail in §51.4.1. Technical resume of an already owner-authorized exact scope is a separate §53 contract and is not implemented by this Service Start Broker. Full quality + disposable PostgreSQL + lifecycle CI must pass. Install uses the verified release process; deploy does not arm. Production verification distinguishes service liveness from behavior and records exact release composition.
+
+## 52. Surgical Change Rule и защита Stable Control Core — OWNER DECISION 2026-11-04 (Issue #413)
+
+Работающий код не изменяется без доказанной необходимости. Для любого bugfix/
+feature changeset действует правило:
+
+```text
+ONE DEFECT
+-> ONE PROVEN OWNER
+-> ONE MINIMAL PHYSICAL PATCH SURFACE
+-> TARGETED REGRESSION
+-> IMPACTED CONTRACT TESTS
+-> DIFF AUDIT
+```
+
+### 52.1 Scope lock до первой source mutation
+
+До изменения кода исполнитель обязан письменно зафиксировать:
+- exact дефект/FINDING и воспроизводимое доказательство;
+- canonical owner capability/transition, где находится дефект;
+- минимальный expected changed-file set;
+- working surfaces, которые для этой задачи считаются PROTECTED / MUST NOT CHANGE;
+- targeted regression, который падает до исправления и проходит после;
+- условия, при которых scope действительно обязан расшириться.
+
+Если owner дефекта не установлен либо есть несколько физических трактовок,
+mutation = HARD STOP до owner/architecture resolution.
+
+### 52.2 Запрет попутного рефакторинга
+
+В bugfix запрещены без отдельного scope/decision:
+- opportunistic refactor «раз уж мы здесь»;
+- rename/move/split соседних классов, функций, modules или DB objects;
+- изменение working interfaces ради красоты;
+- замена соседнего алгоритма, который не участвует в defect path;
+- cleanup historical/legacy code, не необходимый для fix;
+- глобальный formatter/auto-fix, создающий unrelated diff.
+
+Второй найденный дефект фиксируется как отдельный FINDING/Issue/patch-set. Он
+не добавляется в текущий changeset, если без него исходный defect contract
+может быть исправлен.
+
+### 52.3 Protected Stable Core
+
+Stable Control Core из ARCH §53 после его реализации является protected
+architecture surface. Adapter/UI/Strategy/provider/readiness bugfix не имеет
+права менять Core. Если доказан defect именно Core contract, это отдельная
+архитектурная задача: OWNER DECISION -> CANON UPDATE -> CORE_CONTRACT_VERSION
+-> exhaustive transition/invariant tests -> cross-contour release.
+
+### 52.4 Formatting, Ruff и toolchain не расширяют функциональный scope
+
+Lint/format/type ошибки, вызванные текущим patch, исправляются минимально в
+затронутой поверхности. Existing unrelated warning/error не разрешает менять
+соседний working code в том же functional changeset. Глобальный auto-fix
+запрещён, если он изменяет файлы/строки вне утверждённого scope.
+
+Toolchain failure (`Ruff`, formatting, import, mypy, test harness) остаётся
+`PREPARATION_BUILD_FAILURE`, а не основанием переписать production logic.
+
+### 52.5 Mandatory diff audit
+
+Перед commit/PR обязательно сравнить фактический diff с scope lock:
+
+```text
+EXPECTED_CHANGED_FILES
+ACTUAL_CHANGED_FILES
+UNEXPECTED_FILES
+UNEXPECTED_RENAMES/MOVES
+UNEXPECTED_FORMAT_ONLY_DIFF
+CORE_TOUCHED
+```
+
+Любой unexpected production file = STOP до объяснения и явного расширения
+scope. Нельзя скрывать широкий diff тем, что CI зелёный.
+
+### 52.6 Regression-first и preservation tests
+
+Для воспроизводимого defect сначала добавляется минимальный regression test
+или executable evidence, который фиксирует broken transition. После fix
+обязательно доказать одновременно:
+
+```text
+DEFECT_PATH = PASS
+UNCHANGED_NEIGHBOR_CONTRACTS = PASS
+PROTECTED_SURFACES_DIFF = 0
+```
+
+Если полноценный pre-fix automated regression технически невозможен, причина
+фиксируется в Issue/PR, а replacement evidence должен быть воспроизводимым.
+
+### 52.7 Один changeset — один проверяемый эффект
+
+Размер changeset определяется не числом строк, а ownership boundary. Большой
+файл не является разрешением переписать его целиком: меняется конкретная
+функция/adapter/contract, владеющая defect. Расширение patch-set на соседние
+owners требует отдельного объяснения dependency до mutation.
+
+Это правило не запрещает planned architecture migration Stable Core: такая
+миграция выполняется фазами, каждая с отдельным bounded scope и preservation
+tests, без big-bang rewrite.
+
+### 52.8 Single-task causal repair invariant — OWNER DECISION 2026-11-17 (#829)
+
+Для одного исполнителя/ChatGPT в CORE mutation одновременно ведётся **одна
+активная repair/development задача**. Это не запрещает независимые workstreams
+других owners по §47; текущий исполнитель не переключается на второй repair без
+явной reprioritization владельца. До первой source/DB/service mutation
+обязательна task map:
+
+~~~text
+ACTIVE TASK / PRIMARY DEFECT
+ACCEPTANCE CRITERIA
+
+CAUSAL CHAIN
+EVENT
+-> PROCESS / OWNER
+-> INPUT / IPC / TABLE
+-> LOCK / GATE
+-> MUTATION
+-> OUTPUT / EVIDENCE
+-> NEXT OWNER
+
+EXPECTED CHANGED FILES / OBJECTS
+PROTECTED SURFACES = MUST NOT CHANGE
+RUNTIME PROOF REQUIRED
+STABILITY GATE
+~~~
+
+Исполнитель сначала доказывает, **почему** сломан именно этот переход, и только
+затем меняет owner этого перехода. Тест, PREARM, service active или отдельный
+зелёный слой не разрешают говорить «всё работает», если requested end-to-end
+causal chain ещё не доказана.
+
+Расширение текущего patch допустимо только когда новый факт доказывает
+непосредственную root cause / обязательную prerequisite **той же causal chain**,
+без которой исходные acceptance criteria физически не могут быть выполнены.
+Причина расширения и новый protected-surface diff фиксируются **до** mutation.
+Architecture/Strategy/financial contract expansion по-прежнему требует обычный
+CANON_CONFLICT / OWNER DECISION gate и не считается продолжением bugfix.
+
+### 52.9 Запрет попутных исправлений и Fix list / tech debt
+
+Любой второй defect, cleanup, warning, stale service, UI defect, refactor,
+permission smell или иной finding, который **не является доказанной root cause
+текущей causal chain**, в текущей задаче не исправляется.
+
+Максимально допустимое действие:
+
+~~~text
+FIX LIST / TECH DEBT
+- finding
+- evidence
+- impact / risk
+- component / owner
+- suggested next task
+- status: NOT IMPLEMENTED
+~~~
+
+До закрытия текущей задачи для такого finding запрещены:
+- source/SQL/config/systemd edit;
+- отдельный repair commit;
+- новая implementation branch/PR;
+- migration/backfill;
+- restart/release/deploy ради этого finding;
+- «раз уж мы здесь» cleanup.
+
+После COMPLETE текущей задачи owner может выбрать следующий пункт Fix list как
 новую самостоятельную задачу; он проходит новый §52.1/§52.8 scope lock.
 
 **Safety exception:** если попутно найден непосредственный риск открытой
