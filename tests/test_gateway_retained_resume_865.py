@@ -347,3 +347,102 @@ def test_actual_retained_resume_adapter(
     assert retained_inventory == {str(p): p.read_bytes() for root in (new_root, entry_root)
                                   for p in root.rglob("*") if p.is_file()}
 
+
+
+@pytest.mark.parametrize("fail_after_replace", [False, True])
+def test_management_resume_only_changes_its_owned_file_and_marker(
+    controller, monkeypatch, tmp_path, fail_after_replace,
+):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    root = tmp_path / "installed-management"
+    root.mkdir()
+    target = root / "cripta-release-controller"
+    marker = tmp_path / "management-marker.json"
+    gate = root / "release_controller_gate.py"
+    github = root / "release_controller_github.py"
+    unit = tmp_path / "management.service"
+    objects = [(controller._PAIR_RESUME_SOURCE, target, 0o755),
+               ("gate", gate, 0o644), ("github", github, 0o644),
+               ("unit", unit, 0o644)]
+    old_head, head = "a" * 40, "b" * 40
+    tree, reviewed = "c" * 40, "d" * 40
+    old = {name: b"old = True\n" for name, _, _ in objects}
+    new = dict(old)
+    new[controller._PAIR_RESUME_SOURCE] = b"new = True\n"
+
+    def canonical(row):
+        return json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+
+    for name, path, _ in objects:
+        path.write_bytes(old[name])
+
+    def inspect(commit, source_tree, reviewed_head, material):
+        assert {name: path.read_bytes() for name, path, _ in objects} == material
+        return {"management_controller_commit": commit, "source_tree": source_tree,
+                "reviewed_head": reviewed_head, "files": {
+                    name: sha256(raw).hexdigest() for name, raw in material.items()}}
+
+    old_record = inspect(old_head, tree, reviewed, old)
+    old_marker = canonical(old_record)
+    marker.write_bytes(old_marker)
+    monkeypatch.setattr(controller, "_PAIR_RESUME_OLD_MANAGEMENT",
+                        sha256(old_marker).hexdigest())
+
+    def read(path, mode, *, gid=0, sha=None):
+        raw = path.read_bytes()
+        assert sha is None or sha256(raw).hexdigest() == sha
+        return raw
+
+    def git(*args):
+        assert args[0] == "show"
+        commit, name = args[1].split(":", 1)
+        return (new if commit == head else old)[name]
+
+    def check_record(a, b):
+        assert a == b
+
+    def write(path, raw, *args):
+        assert not path.exists()
+        path.write_bytes(raw)
+
+    def replace_file(path, raw, mode):
+        assert path == target
+        path.write_bytes(raw)
+
+    def publish(path, raw, gid, mode):
+        assert path == marker
+        path.write_bytes(raw)
+        if fail_after_replace and raw != old_marker:
+            raise RuntimeError("injected marker publish failure")
+
+    monkeypatch.setattr(controller, "_pair_resume_read_865", read)
+    mgmt = SimpleNamespace(
+        MARKER=marker, DIR=root, FILES=objects, inactive=lambda: None,
+        git=git, inspect=inspect, check_record=check_record, canonical=canonical,
+        snapshot=lambda: {"neighbors": "unchanged", "gates": 0},
+        write=write, replace_file=replace_file,
+    )
+    rail = SimpleNamespace(write=publish)
+    backup = tmp_path / "management-backup"
+
+    def run():
+        controller._pair_resume_management_865(
+            rail, mgmt, head=head, tree=tree, reviewed=reviewed, gid=0,
+            backup=backup,
+        )
+
+    if fail_after_replace:
+        with pytest.raises(RuntimeError, match="injected marker publish failure"):
+            run()
+        assert target.read_bytes() == old[controller._PAIR_RESUME_SOURCE]
+        assert marker.read_bytes() == old_marker
+    else:
+        run()
+        assert target.read_bytes() == new[controller._PAIR_RESUME_SOURCE]
+        assert json.loads(marker.read_bytes()) == inspect(head, tree, reviewed, new)
+    assert all(path.read_bytes() == old[name] for name, path, _ in objects
+               if name != controller._PAIR_RESUME_SOURCE)
+    assert (backup / "prior-controller").read_bytes() == old[controller._PAIR_RESUME_SOURCE]
+    assert (backup / "prior-marker.json").read_bytes() == old_marker
