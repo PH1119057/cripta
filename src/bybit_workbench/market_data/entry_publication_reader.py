@@ -61,12 +61,22 @@ class ClosedRefTemporarilyUnavailable(EntryPublicationUnavailable):
 
 
 class ObserverPublicationPending(EntryPublicationUnavailable):
-    """Only a previously verified incomplete pin may age while waiting."""
+    """Publication identity passed, but its UTC age exceeds the strict bound."""
 
-    def __init__(self, publication_id: int, source_session_id: str):
+    def __init__(
+        self, publication_id: int, source_session_id: str, *,
+        producer_release_commit: str | None = None,
+        publication_as_of: datetime | None = None,
+        observed_at: datetime | None = None,
+        max_age: timedelta | None = None,
+    ):
         super().__init__("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
         self.publication_id = publication_id
         self.source_session_id = source_session_id
+        self.producer_release_commit = producer_release_commit
+        self.publication_as_of = publication_as_of
+        self.observed_at = observed_at
+        self.max_age = max_age
 
 
 # Exact required feed contract for the five P90 LINEAR instruments.
@@ -179,7 +189,10 @@ def read_entry_publication_pin(
         raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
     if now - pub_at > max_publication_age:
         if observer_closed_ref_wait:
-            raise ObserverPublicationPending(pid, source_session_id)
+            raise ObserverPublicationPending(
+                pid, source_session_id, producer_release_commit=producer,
+                publication_as_of=pub_at, observed_at=now, max_age=max_publication_age,
+            )
         raise EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
 
     approved_native: dict[str, dict[str, object]] = {}
