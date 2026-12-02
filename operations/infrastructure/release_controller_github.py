@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -72,8 +73,37 @@ def _parse_time(value: object) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+def _github_headers(headers: Any) -> tuple[str | None, float, str]:
+    if headers is None:
+        return None, 0, ""
+    request_id = headers.get("X-GitHub-Request-Id")
+    retry_after = headers.get("Retry-After")
+    delay = 0.0
+    if retry_after is not None:
+        try:
+            delay = float(retry_after)
+        except (TypeError, ValueError):
+            try:
+                at = parsedate_to_datetime(retry_after)
+                delay = (at - datetime.now(UTC)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0
+        if not math.isfinite(delay):
+            delay = 0
+    code = "rate_limit_error" if headers.get("X-RateLimit-Remaining") == "0" else ""
+    return request_id, max(0, delay), code
+
+
+def _get_json_http(
+    path: str, params: dict[str, object] | None = None, *,
+    observe: Callable[[ToolResult], None] | None = None,
+) -> Any:
+    def report(response: ToolResult) -> None:
+        if observe is not None:
+            observe(response)
+
     if not path.startswith("/") or "://" in path or "\\" in path:
+        report(ToolResult(returncode=1, host_reached="NO", code="invalid_request"))
         raise GitHubEvidenceError("GITHUB_PATH_INVALID")
     query = urllib.parse.urlencode(params or {})
     url = API_ROOT + path + (f"?{query}" if query else "")
@@ -88,20 +118,65 @@ def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
+            request_id, delay, code = _github_headers(getattr(response, "headers", None))
             if response.status != 200:
+                report(ToolResult(
+                    http_status=response.status, host_reached="YES",
+                    request_id=request_id, retry_after_seconds=delay, code=code,
+                ))
                 raise GitHubEvidenceError(f"GITHUB_HTTP_{response.status}")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        request_id, delay, code = _github_headers(exc.headers)
+        report(ToolResult(
+            http_status=exc.code, host_reached="YES", request_id=request_id,
+            retry_after_seconds=delay, code=code,
+        ))
         raise GitHubEvidenceError(f"GITHUB_HTTP_{exc.code}") from exc
     except urllib.error.URLError as exc:
+        report(ToolResult(code="network_error"))
         raise GitHubEvidenceError("GITHUB_NETWORK_ERROR") from exc
     if len(raw) > MAX_RESPONSE_BYTES:
+        report(ToolResult(returncode=1, host_reached="YES", request_id=request_id))
         raise GitHubEvidenceError("GITHUB_RESPONSE_TOO_LARGE")
     try:
-        return json.loads(raw)
+        value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        report(ToolResult(returncode=1, host_reached="YES", request_id=request_id))
         raise GitHubEvidenceError("GITHUB_JSON_INVALID") from exc
+    report(ToolResult(
+        http_status=200, returncode=0, output_valid=True, host_reached="YES",
+        request_id=request_id,
+    ))
+    return value
 
+
+def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+    ledger = configured_operation_ledger()
+    if ledger is None:
+        return _get_json_http(path, params)
+    payload = {"method": "GET", "path": path, "params": params or {}}
+    safe, _ = _redact(payload)
+    operation = OperationSpec(
+        logical_id="github-get:" + _digest(safe),
+        tool="urllib.request.urlopen", surface="github-public-api",
+        actor="root:public-unauthenticated", transport="https", encoding="json",
+        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+    )
+    ticket = ledger.begin(operation, fresh_read=True)
+    responses: list[ToolResult] = []
+    try:
+        value = _get_json_http(path, params, observe=responses.append)
+    except Exception as exc:
+        result = responses[-1] if responses else ToolResult(
+            code="internal_error", message=str(exc),
+        )
+        ledger.finish(operation, ticket["attempt"], result)
+        raise
+    result = ledger.finish(operation, ticket["attempt"], responses[-1])
+    if result["result"] != "COMPLETED":
+        raise GitHubEvidenceError(result["result"])
+    return value
 
 def _pages(
     path: str,
@@ -457,7 +532,7 @@ class OperationSpec:
         }
         return {
             "operation_id": self.operation_id, **route,
-            "exact_path_hash": _digest(route),
+            "exact_path_hash": _digest({k: v for k, v in route.items() if k != "side_effect"}),
         }
 
 
@@ -486,6 +561,7 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
     if (
         code in {"blocked_upstream_openai", "security_denied", "openai_security_denial"}
         or "blocked_upstream_openai" in message
+        or "security_denied" in message
         or "заблокирован системами безопасности openai" in message
         or "blocked by openai" in message and "security" in message
     ):
@@ -683,7 +759,11 @@ class OperationLedger:
                 remaining = previous["retry_budget_remaining"]["transient"]
                 owner_used = previous["owner_retry_used"]
                 result = previous["result"]
-                if result == "COMPLETED" and fresh_read and operation.side_effect == "READ_ONLY":
+                if (
+                    result == "COMPLETED" and fresh_read
+                    and operation.side_effect == "READ_ONLY" and denied is None
+                    and owner_instruction is None
+                ):
                     # A new successful read cycle is not a retry or a mutation.
                     remaining = len(RETRY_DELAYS)
                     owner_used = False
@@ -698,6 +778,7 @@ class OperationLedger:
                 elif result == "SECURITY_DENIED":
                     if (
                         owner_instruction is None or owner_used or denied is None
+                        or previous["retry_budget_remaining"]["owner"] != 1
                         or identity["payload_redacted"]
                         or operation.side_effect == "MUTATION" and not previous["retry_reconciled"]
                         or self.verify_owner_retry is None
@@ -811,7 +892,11 @@ class OperationLedger:
             if record["finished_monotonic_ns"] is None:
                 record["finished_monotonic_ns"] = now
             if proof.disposition == "COMPLETED":
-                record["result"] = "COMPLETED"
+                # The denial remains an observed denial, even if independent
+                # evidence later establishes that the operation had completed.
+                if record["result"] != "SECURITY_DENIED":
+                    record["result"] = "COMPLETED"
+                record["reconciled_completed"] = True
                 record["retry_budget_remaining"] = {"transient": 0, "owner": 0}
             elif proof.repeatable is True and proof.gates_passed is True:
                 if record["result"] == "SECURITY_DENIED":
@@ -893,6 +978,8 @@ def validate_receipt(
         raise OperationDenied("RECEIPT_SECRET_MATERIAL")
     for key in ("operation", "environment", "attestor"):
         _id(body[key])
+        if "/" in body[key]:
+            raise OperationDenied("RECEIPT_METADATA_INVALID")
     if (
         body["operation"] != policy.operation or body["environment"] != policy.environment
         or body["attestor"] not in policy.approved_attestors
@@ -925,6 +1012,8 @@ def validate_receipt(
         raise OperationDenied("RECEIPT_ACCOUNTS_INVALID")
     for account in accounts:
         _id(account)
+        if "/" in account:
+            raise OperationDenied("RECEIPT_ACCOUNT_ID_INVALID")
     for key in ("positions", "open_orders", "pending_commands"):
         counts = body[key]
         if (
@@ -951,6 +1040,7 @@ def validate_receipt(
         if (
             not isinstance(signature, str)
             or not re.fullmatch(r"[A-Za-z0-9+/=_-]{16,4096}", signature)
+            or _SECRET_VALUE.search(signature)
             or policy.signature_verifier is None
             or policy.signature_verifier(body["attestor"], raw, signature) is not True
         ):
