@@ -328,7 +328,7 @@ def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
                 "STALE_COMPONENT_STATUS:" + label)
 
 
-R06_POLICY_COMMIT = "0588457f4637a445e889c55114962359a623fb8b"
+R06_POLICY_COMMIT = "bf5016070468c524246ac132fbc8fc8bafeada58"
 R06_POLICY_PATHS = frozenset({
     "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
     "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py",
