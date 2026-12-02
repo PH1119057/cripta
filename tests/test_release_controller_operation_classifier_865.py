@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
+import subprocess
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-MODULE = Path(__file__).resolve().parents[1] / "operations/infrastructure/release_controller_github.py"
+INFRA = Path(__file__).resolve().parents[1] / "operations/infrastructure"
+MODULE = INFRA / "release_controller_github.py"
 spec = importlib.util.spec_from_file_location("release_controller_operation_tests", MODULE)
 assert spec is not None and spec.loader is not None
 controller = importlib.util.module_from_spec(spec)
@@ -52,8 +56,9 @@ def ledger(tmp_path, clock, **kwargs):
     (dict(message="The tool failed internally"), "OUTCOME_UNKNOWN"),
     (dict(message="agent did not respond", job_id="job-123"), "OUTCOME_UNKNOWN"),
     (dict(message="BLOCKED_UPSTREAM_OPENAI"), "SECURITY_DENIED"),
-    (dict(http_status=503, message="Этот вызов инструмента был заблокирован системами безопасности OpenAI"),
-     "SECURITY_DENIED"),
+    (dict(http_status=503, message=(
+        "Этот вызов инструмента был заблокирован системами безопасности OpenAI"
+    )), "SECURITY_DENIED"),
     (dict(http_status=429, code="credit_balance_exhausted"), "APPLICATION_BLOCKED"),
     (dict(http_status=429, code="rate_limit_error"), "TOOL_TRANSIENT"),
     (dict(code="command_not_allowed"), "SECURITY_DENIED"),
@@ -222,3 +227,175 @@ def test_receipt_validation():
     for invalid, at in cases:
         with pytest.raises(C.OperationDenied):
             C.validate_receipt(invalid, policy, now=at)
+
+
+
+def test_job_ack_and_application_timeout_not_transport():
+    assert C.classify_result(C.ToolResult(
+        http_status=200, job_id="job-123", output_valid=True,
+    ))[0] == "OUTCOME_UNKNOWN"
+    assert C.classify_result(C.ToolResult(
+        host_reached="YES", returncode=42, message="application timeout while computing",
+    ))[0] == "APPLICATION_BLOCKED"
+
+
+def test_retry_driver_and_retry_after(tmp_path):
+    clock = Clock()
+    journal = ledger(tmp_path, clock, verify_reconciliation=lambda proof: True)
+    op = operation("driver")
+    calls = []
+    waits = []
+
+    def call():
+        calls.append(clock())
+        if len(calls) == 1:
+            return C.ToolResult(message="The tool failed internally")
+        if len(calls) == 2:
+            return C.ToolResult(http_status=503, retry_after_seconds=75)
+        return C.ToolResult(returncode=0, output_valid=True, host_reached="YES")
+
+    def evidence(row):
+        return C.Reconciliation(
+            row["operation_id"], row["attempt"], row["request_id"], row["job_id"],
+            True, True, True, "NOT_PERFORMED", True, True, True, "a" * 64,
+        )
+
+    def wait(seconds):
+        waits.append(seconds)
+        clock.advance(int(seconds))
+
+    result = journal.run_with_retries(op, call, reconcile_attempt=evidence, wait=wait)
+    assert result["result"] == "COMPLETED"
+    assert waits == [10, 75]
+    assert len(calls) == 3
+    assert journal.run_with_retries(
+        op, call, reconcile_attempt=evidence, wait=wait,
+    )["result"] == "COMPLETED"
+    assert len(calls) == 3
+
+
+def test_receipt_requires_independent_authentication_and_keeps_denial(tmp_path):
+    now = datetime(2026, 12, 2, 15, 0, tzinfo=UTC)
+    receipt = make_receipt(now)
+    policy = C.ReceiptPolicy(
+        operation="signed-flat", environment="production",
+        account_identity_fingerprints={"MAIN": "a" * 64},
+        executable_commit="b" * 40, executable_sha256="c" * 64,
+        approved_attestors=frozenset({"approved-human"}),
+        trusted_receipt_digests=frozenset({receipt["receipt_sha256"]}), max_age_seconds=60,
+    )
+    with pytest.raises(C.OperationDenied):
+        C.validate_receipt(
+            receipt, replace(policy, trusted_receipt_digests=frozenset()), now=now,
+        )
+    signature = "A" * 64
+    signed_policy = replace(
+        policy, trusted_receipt_digests=frozenset(),
+        signature_verifier=lambda attestor, raw, sig: (
+            attestor == "approved-human" and sig == signature
+            and hashlib.sha256(raw).hexdigest() == receipt["receipt_sha256"]
+        ),
+    )
+    assert C.validate_receipt(
+        {**receipt, "approved_signature": signature}, signed_policy, now=now,
+    ) == receipt["receipt_sha256"]
+    with pytest.raises(C.OperationDenied):
+        C.validate_receipt(
+            {**receipt, "approved_signature": "B" * 64}, signed_policy, now=now,
+        )
+    journal = ledger(tmp_path, Clock(), verify_owner_retry=lambda *args: True)
+    op = operation("signed-flat")
+    first = journal.run(op, lambda: C.ToolResult(code="security_denied"))
+    assert first["result"] == "SECURITY_DENIED"
+    second = journal.run(
+        op, lambda: C.ToolResult(code="security_denied"), owner_instruction="owner-approval",
+    )
+    assert second["retry_budget_remaining"]["owner"] == 0
+    assert journal.accept_replacement_receipt(
+        op, receipt, policy, now=now,
+    ) == receipt["receipt_sha256"]
+    assert journal.state(op)["result"] == "SECURITY_DENIED"
+    assert journal.state(op)["replacement_receipt_sha256"] == receipt["receipt_sha256"]
+    with pytest.raises(C.OperationDenied):
+        journal.begin(op, owner_instruction="third")
+
+
+def test_actual_github_adapter_records_request_and_independent_calls(tmp_path, monkeypatch):
+    journal = ledger(tmp_path, Clock())
+    monkeypatch.setattr(C, "_operation_ledger", journal)
+    calls = []
+
+    def fake_http(path, params, *, observe):
+        calls.append(path)
+        if path == "/denied":
+            observe(C.ToolResult(
+                http_status=503, message="BLOCKED_UPSTREAM_OPENAI", request_id="req-denied",
+            ))
+            raise C.GitHubEvidenceError("explicit denial")
+        observe(C.ToolResult(
+            http_status=200, returncode=0, output_valid=True, request_id="req-ok",
+            host_reached="YES",
+        ))
+        return {"sha": "a" * 40}
+
+    monkeypatch.setattr(C, "_get_json_http", fake_http)
+    with pytest.raises(C.GitHubEvidenceError):
+        C._get_json("/denied")
+    with pytest.raises(C.OperationDenied):
+        C._get_json("/denied")
+    assert C._get_json("/commits/main") == {"sha": "a" * 40}
+    assert calls == ["/denied", "/commits/main"]
+    payload = {"method": "GET", "path": "/denied", "params": {}}
+    op = C.OperationSpec(
+        logical_id="github-get:" + C.safe_payload_hash(payload),
+        tool="urllib.request.urlopen", surface="github-public-api",
+        actor="root:public-unauthenticated", transport="https", encoding="json",
+        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+    )
+    row = journal.state(op)
+    assert row["result"] == "SECURITY_DENIED"
+    assert row["request_id"] == "req-denied"
+    assert row["host_reached"] == "UNKNOWN"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux management controller")
+def test_actual_management_subprocess_claim_prevents_duplicate(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(INFRA))
+    loader = importlib.machinery.SourceFileLoader(
+        "classifier_management_controller", str(INFRA / "cripta-release-controller"),
+    )
+    module_spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert module_spec is not None
+    management = importlib.util.module_from_spec(module_spec)
+    monkeypatch.setitem(sys.modules, loader.name, management)
+    loader.exec_module(management)
+    journal = management.OperationLedger(tmp_path / "operations.sqlite3", clock=Clock())
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, stdout="fixture")
+
+    monkeypatch.setattr(management.subprocess, "run", fake_run)
+    management.configure_operation_ledger(journal)
+    try:
+        read = ["/usr/bin/systemctl", "show", "fixture.service"]
+        mutation = ["/usr/bin/systemctl", "start", "fixture.service"]
+        assert management._run(read) == "fixture"
+        assert management._run(mutation, operation_key="fixture-mutation") == "fixture"
+        with pytest.raises(management.OperationDenied):
+            management._run(mutation, operation_key="fixture-mutation")
+        assert management._run(read) == "fixture"
+        with pytest.raises(management.ControllerError, match="SCOPE_UNCLASSIFIED"):
+            management._run(mutation)
+        assert len(calls) == 3
+        assert [call[0] for call in calls] == [read, mutation, read]
+    finally:
+        management.configure_operation_ledger(None)
+
+
+def test_secret_argument_values_not_hashed():
+    first = operation(payload=["--api-key", "example-key-one", "--query", "x"])
+    second = operation(payload=["--api-key", "example-key-two", "--query", "x"])
+    assert first.identity()["payload_redacted"] is True
+    assert first.identity()["payload_hash"] == second.identity()["payload_hash"]
