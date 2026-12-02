@@ -732,6 +732,9 @@ def run_pg_only(
     }
     write_status(**status)
     closed_wait = ClosedRefWait()
+    publication_wait_started: float | None = None
+    publication_wait_id = 0
+    publication_wait_evidence: dict[str, object] | None = None
     try:
         with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as writer, \
              psycopg.connect(dsn,autocommit=True,connect_timeout=5) as reader:
@@ -751,10 +754,14 @@ def run_pg_only(
             last_status = 0.0
             first_cursor_accepted = False
             accepted_epoch: str | None = None
+            accepted_producer: str | None = None
             last_closed_recovery: dict[str, object] | None = None
             bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)
             while not stopping:
                 at = datetime.now(UTC)
+                if (publication_wait_started is not None
+                        and time.monotonic()-publication_wait_started >= _DISPATCH_PIN_WAIT_SECONDS):
+                    raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED")
                 if (pin_retry_started is not None
                         and time.monotonic()-pin_retry_started >= _DISPATCH_PIN_WAIT_SECONDS):
                     raise R06PublishedEntryBlocked("R06_DISPATCH_PIN_WAIT_EXPIRED")
@@ -788,6 +795,53 @@ def run_pg_only(
                         ):
                             raise
                         time.sleep(1.0)
+                        continue
+                    if (isinstance(exc, ObserverPublicationPending)
+                            and closed_wait.last is None and expired_pin is None
+                            and prior_pub > 0 and accepted_producer is not None):
+                        # A committed cursor is not permission to consume stale
+                        # market evidence. Hold both cursors and the same owner
+                        # while a bounded new-publication wait is in progress.
+                        # Only the reader's typed age rejection is eligible;
+                        # structural/foreign/regressing evidence remains fatal.
+                        as_of = exc.publication_as_of
+                        observed = exc.observed_at
+                        if (
+                            exc.source_session_id != accepted_epoch
+                            or exc.producer_release_commit != accepted_producer
+                            or type(exc.publication_id) is not int
+                            or exc.publication_id < max(prior_pub, publication_wait_id)
+                            or as_of is None or observed is None or exc.max_age != _FRESH
+                            or as_of.utcoffset() != timedelta(0)
+                            or observed.utcoffset() != timedelta(0)
+                            or observed - as_of <= _FRESH
+                        ):
+                            raise
+                        if publication_wait_started is None:
+                            publication_wait_started = time.monotonic()
+                        publication_wait_id = exc.publication_id
+                        publication_wait_evidence = {
+                            "publication_id": publication_wait_id,
+                            "source_session_id": accepted_epoch,
+                            "producer_release_commit": accepted_producer,
+                            "publication_as_of": as_of.isoformat(),
+                            "observed_at": observed.isoformat(),
+                            "age_seconds": (observed-as_of).total_seconds(),
+                            "max_age_seconds": _FRESH.total_seconds(),
+                            "wait_elapsed_seconds": time.monotonic()-publication_wait_started,
+                        }
+                        write_status(
+                            state="R06_PG_NO_ORDER_DEGRADED", epoch_id=accepted_epoch,
+                            active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
+                            reason="R06_PUBLICATION_AGE_WAIT",
+                            sensor_status={
+                                "native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY",
+                                "financial_ready":False,
+                                "publication_age_wait":publication_wait_evidence,
+                                "last_accepted_publication_id":prior_pub,
+                            },
+                        )
+                        time.sleep(0.15)
                         continue
                     if isinstance(exc, ObserverPublicationPending):
                         # No fresh publication has replaced the EXACT already
@@ -839,6 +893,12 @@ def run_pg_only(
                     continue
                 if first_cursor_accepted and accepted_epoch is not None and pin.source_session_id != accepted_epoch:
                     raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
+                if publication_wait_started is not None:
+                    if (
+                        pin.producer_release_commit != accepted_producer
+                        or pin.publication_id <= publication_wait_id
+                    ):
+                        raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_RECOVERY_IDENTITY_INVALID")
                 recovered = closed_wait.recovered(pin, now=time.monotonic())
                 if recovered is not None:
                     last_closed_recovery = {
@@ -968,6 +1028,16 @@ def run_pg_only(
                 pin_retry_started = None
                 expired_pin = None
                 prior_pub = pin.publication_id
+                accepted_producer = pin.producer_release_commit
+                if publication_wait_started is not None:
+                    print("R06_PUBLICATION_AGE_RECOVERED " + json.dumps({
+                        "last_rejected": publication_wait_evidence,
+                        "recovery_publication_id": pin.publication_id,
+                        "wait_elapsed_seconds": time.monotonic()-publication_wait_started,
+                    }, sort_keys=True), flush=True)
+                    publication_wait_started = None
+                    publication_wait_id = 0
+                    publication_wait_evidence = None
                 first_cursor_accepted = True
                 if recovered is not None or time.monotonic()-last_status > 2.0:
                     write_status(
@@ -1014,6 +1084,7 @@ def run_pg_only(
             fact_source_id=_SOURCE,
             reason="R06_PG_ONLY_BLOCKED:"+type(exc).__name__+":"+code,
             sensor_status={"native_pg_delivery_scope":"R06_BLOCKED_NO_ORDERS",
-                           "closed_ref_diagnostic":diagnostic},
+                           "closed_ref_diagnostic":diagnostic,
+                           "publication_age_wait":publication_wait_evidence},
         )
         raise SystemExit(_worker_exit_status(exc)) from exc
