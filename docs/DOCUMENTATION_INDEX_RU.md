@@ -1,7 +1,10 @@
+Warning: truncated output (original token count: 40535)
+Total output lines: 2107
+
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.69
-**Дата:** 2026-11-20
+**Версия:** 3.70
+**Дата:** 2026-12-02
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -342,6 +345,15 @@ Strategy/Entry/Exit policy и не разрешает real execution.
 Owner for refusal classification, correct actor/tool path and retry policy: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5–19.6`. Research execution/checkpoint discipline: `docs/RESEARCH_COMPUTE_RULES_RU.md`. Owner-facing communication: `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`. Current dated server actor snapshot: `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. This documentation cycle adds no files to the 11-member Project Source set and changes no role, allowlist, permissions, LIVE or architecture ownership.
 
 **Уточнение OWNER DECISION 2026-10-24:** `DEVELOPMENT_RELEASE §19.5–19.6.1` владеет точной проверкой SentinelX command-prefix allowlist и отдельной однократной попыткой после явного распоряжения владельца при сохранении platform/tool gates. Датированное evidence агента — `CURRENT_PROJECT_MAP §1.4`; owner-facing формулировки — `CHATGPT_INTERACTION_RULES §11.1`. `git` и `sudo -u cripta git` — разные разрешения; success GitHub connector не устраняет локальный Git actor gate. Правка в действующем `docs/owner-directed-tool-retry-20261024` / PR #186 не изменяет source paths, active Source set, mandatory pre-read или trade/runtime/LIVE. README, AGENTS и derived Project Instructions синхронизируются в том же documentation changeset; фактическая ChatGPT UI-копия должна быть отдельно обновлена владельцем.
+
+**Уточнение OWNER DECISION 2026-12-02:** `DEVELOPMENT_RELEASE §19.6.3`
+вводит machine-readable failure tokens, operation-scoped meaning повторного
+OpenAI security denial и проверяемое human/attestor evidence. Denial exact tool
+path не является общим запретом продолжать независимые read-only/code/test
+этапы. Actor/tool/transport/payload нельзя менять ради обхода. META §11.1,
+README, AGENTS и derived Project Instructions синхронизированы; active set,
+routing, permissions, architecture, Strategy, LIVE и Project Source size не
+изменяются.
 
 ## 17.1.2 Controlled offline R10 transition — OWNER DECISION 2026-10-27
 
@@ -1326,45 +1338,7 @@ OWNER DECISION:
   main/subaccount/wallet and is not BYBIT:UNIFIED or another account type label;
 - StrategyCard remains independent of physical accounts;
 - REAL StrategyActivation resolves through StrategyExecutionBinding and one or
-  more named ExecutionLegs to exact TradingAccounts;
-- DEDICATED_STRATEGY is the default REAL isolation: one TradingAccount is not
-  concurrently shared by independent REAL StrategyActivations;
-- one Strategy may use multiple TradingAccounts for explicit multi-leg
-  execution; this does not itself authorize arbitrage/hedge behavior;
-- public market data is stored once per MarketSource/Instrument/time, not once
-  per TradingAccount;
-- different Venues remain distinct market facts; cross-venue aggregates preserve
-  contributor lineage;
-- CEX and DEX use the same upper identity model while adapters/provenance remain
-  venue-specific;
-- order/fill/position uniqueness must be scoped by exact provider/account
-  semantics rather than assumed globally;
-- current BYBIT:UNIFIED single-account implementation is a migration finding,
-  not the target identity model.
-
-Canonical ownership:
-- ARCH §49 owns upper identity/cardinality and account-isolation invariants;
-- GLOSSARY §33 owns terminology;
-- TRADING_CONTOUR §7 owns Strategy/Entry/Exit/Execution consumption of bindings;
-- OBSERVATION_ANALYTICS §7 owns market-source vs account-data observation grain;
-- DEVELOPMENT_RELEASE §48 owns additive/cutover/destructive migration ordering;
-- RESEARCH_COMPUTE §20 owns research dataset identity/provenance rules;
-- SECURITY owns credential separation;
-- CURRENT_PROJECT_MAP §37 records implementation gaps/status only.
-
-Documentation maintenance gate:
-- active document set remains unchanged;
-- no file path, mandatory pre-read or routed-reading rule changes;
-- Project Source remains exactly 11 current documents;
-- existing section numbers are not renumbered;
-- README / AGENTS / Project Instructions topology update is not required;
-- this documentation revision contains no Python/SQL/runtime mutation;
-- DB migration, data deletion, deploy, LIVE arm and Exchange mutation remain
-  separate future implementation steps.
-
-## 2026-10-18 PostgreSQL storage emergency amendment
-
-ARCH §50 owns one-time bounded physical PostgreSQL storage exception; DEVELOPMENT_RELEASE §49 owns actor/preflight, quiesce, rollback, restore and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
+  more named ExecutionLegs to…535 tokens truncated…e and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
 
 
 # 38. Per-instrument research measurement and analytical cube — OWNER DECISION 2026-10-18
