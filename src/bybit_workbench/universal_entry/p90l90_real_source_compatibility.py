@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import stat
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from functools import lru_cache
