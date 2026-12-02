@@ -323,7 +323,251 @@ def inventory(root: Path) -> dict:
     return out
 
 
+
+
+# Existing v2 installations are updated as one directory generation. The
+# systemd unit and the gate helper are deliberately outside the changed scope.
+UPDATE_FILES = frozenset({
+    "operations/infrastructure/cripta-release-controller",
+    "operations/infrastructure/release_controller_github.py",
+})
+
+
+def exchange_directories(left: Path, right: Path) -> None:
+    """Linux RENAME_EXCHANGE: both names always designate whole directories."""
+    import ctypes
+
+    require(sys.platform == "linux" and left.parent == right.parent,
+            "ATOMIC_EXCHANGE_UNSUPPORTED")
+    require(left.is_dir() and right.is_dir() and not left.is_symlink()
+            and not right.is_symlink(), "EXCHANGE_DIRECTORY_INVALID")
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = getattr(libc, "renameat2", None)
+    require(exchange is not None, "ATOMIC_EXCHANGE_UNSUPPORTED")
+    exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                         ctypes.c_char_p, ctypes.c_uint]
+    exchange.restype = ctypes.c_int
+    if exchange(-100, os.fsencode(left), -100, os.fsencode(right), 2) != 0:
+        raise OSError(ctypes.get_errno(), "ATOMIC_EXCHANGE_FAILED")
+    syncdir(left.parent)
+
+
+def replace_marker(path: Path, raw: bytes, mode: int, gid: int = 0) -> None:
+    """Fsynced replacement for an already attested, existing marker."""
+    fd, name = tempfile.mkstemp(prefix=".management-update-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchown(stream.fileno(), 0, gid)
+            os.fchmod(stream.fileno(), mode)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        syncdir(path.parent)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def journal_event(backup: Path, event: str, **detail: object) -> None:
+    existing = sorted(backup.glob("event-*.json"))
+    target = backup / f"event-{len(existing):06d}.json"
+    require(not target.exists(), "UPDATE_JOURNAL_SEQUENCE")
+    replace_marker(target, canonical({"event": event, **detail}), 0o600)
+
+
+def last_event(backup: Path) -> str | None:
+    existing = sorted(backup.glob("event-*.json"))
+    if not existing:
+        return None
+    return json.loads(read_exact(existing[-1], 0, 0, 0o600))["event"]
+
+
+def closure_material(root: Path) -> dict[str, bytes]:
+    directory(root, 0, 0, 0o755)
+    require({p.name for p in root.iterdir()} == NAMES, "UPDATE_CLOSURE_FILE_SET")
+    return {source: read_exact(UNIT if target == UNIT else root / target.name, 0, 0, mode)
+            for source, target, mode in FILES}
+
+
+def verify_controller_imports(material: dict[str, bytes]) -> None:
+    """Verify isolated loaded module identities without executing controller main.
+
+    The service is intentionally inactive; this is import/entrypoint identity
+    and systemd configuration proof, not running controller behavior.
+    """
+    expected = {target.name: digest(material[source])
+                for source, target, _ in FILES if target != UNIT}
+    probe = """import hashlib, json, pathlib, runpy, sys
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+import release_controller_gate, release_controller_github
+entry = root / 'cripta-release-controller'
+runpy.run_path(str(entry), run_name='cripta_management_identity_probe')
+paths = [entry, pathlib.Path(release_controller_gate.__file__),
+         pathlib.Path(release_controller_github.__file__)]
+assert all(p.parent == root and p.resolve() == p for p in paths)
+print(json.dumps({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}))
+"""
+    actual = json.loads(run(["/usr/bin/python3", "-I", "-B", "-c", probe, str(DIR)]))
+    require(actual == expected, "LOADED_IDENTITY_DRIFT")
+    inactive()
+
+
+def prior_material(marker: dict) -> dict[str, bytes]:
+    commit = marker.get("management_controller_commit")
+    require(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit) is not None,
+            "UPDATE_PRIOR_COMMIT_INVALID")
+    return {source: git("show", commit + ":" + source) for source, _, _ in FILES}
+
+
+def verify_prior(marker: dict, material: dict[str, bytes], live: dict[str, bytes]) -> None:
+    check_record(marker, record(marker["management_controller_commit"], marker["source_tree"],
+                                marker["reviewed_head"], material, live, show(SERVICE, UNIT_FIELDS)))
+
+
+def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, bytes],
+                    gid: int, *, fault=None) -> dict:
+    """Exact two-file update under the existing exclusive release lock.
+
+    Backup and intent precede staging. A crash can leave either entire old
+    or entire new closure, never a per-file mix. A nonterminal intent is
+    reconciled before a new attempt; rollback is itself one atomic exchange.
+    The immutable old generation remains retained, not deleted.
+    """
+    inject = fault if fault is not None else lambda point: None
+    inactive()
+    directory(STATE, 0, gid, 0o750)
+    directory(BACKUPS, 0, 0, 0o700)
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "UPDATE_COMMIT_INVALID")
+    backup = BACKUPS / ("management-closure-update-865-" + commit)
+    stage = DIR.parent / (".management-865-update-" + commit)
+    intent_path = backup / "intent.json"
+    before = snapshot()
+
+    def restore(old_marker: dict, old: dict[str, bytes]) -> None:
+        inactive()
+        current = closure_material(DIR)
+        if current == material:
+            require(closure_material(stage) == old, "ROLLBACK_GENERATION_DRIFT")
+            inject("rollback_before_exchange")
+            exchange_directories(DIR, stage)
+            inject("rollback_after_exchange")
+        else:
+            require(current == old, "ROLLBACK_MIXED_GENERATION")
+        verify_prior(old_marker, old, closure_material(DIR))
+        replace_marker(MARKER, canonical(old_marker), 0o640, gid)
+        check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
+        inactive()
+        require(snapshot() == before, "ROLLBACK_PROTECTED_SURFACE_DRIFT")
+        journal_event(backup, "ROLLED_BACK")
+
+    if backup.exists() or backup.is_symlink():
+        directory(backup, 0, 0, 0o700)
+        # A missing intent means there was no authorized directory exchange.
+        require(intent_path.exists(), "UPDATE_INCOMPLETE_BACKUP_NO_SWITCH")
+        intent = json.loads(read_exact(intent_path, 0, 0, 0o600))
+        old_marker = json.loads(read_exact(backup / "prior-marker.json", 0, 0, 0o600))
+        old = prior_material(old_marker)
+        require(intent == {
+            "commit": commit, "tree": tree, "reviewed": reviewed,
+            "prior_marker_sha256": digest(canonical(old_marker)),
+            "old_sha256": {k: digest(v) for k, v in old.items()},
+            "new_sha256": {k: digest(v) for k, v in material.items()},
+        }, "UPDATE_INTENT_DRIFT")
+        for source, target, mode in FILES:
+            require(read_exact(backup / target.name, 0, 0, 0o600) == old[source],
+                    "UPDATE_BACKUP_DRIFT")
+        state = last_event(backup)
+        if state == "COMMITTED":
+            proof = inspect(commit, tree, reviewed, material)
+            check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), proof)
+            verify_controller_imports(material)
+            return proof
+        if state == "ROLLED_BACK":
+            verify_prior(old_marker, old, closure_material(DIR))
+            check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
+            raise Blocked("UPDATE_RECOVERED_REVIEW_REQUIRED")
+        journal_event(backup, "RECOVERY_STARTED")
+        try:
+            restore(old_marker, old)
+        except Exception as rollback:
+            journal_event(backup, "ROLLBACK_FAILED", error=type(rollback).__name__)
+            raise Blocked("UPDATE_ROLLBACK_UNVERIFIED") from rollback
+        raise Blocked("UPDATE_RECOVERED_REVIEW_REQUIRED")
+
+    old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+    old = prior_material(old_marker)
+    verify_prior(old_marker, old, closure_material(DIR))
+    require({p for p in material if material[p] != old[p]} == UPDATE_FILES,
+            "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
+    for source in UPDATE_FILES:
+        compile(material[source], source, "exec")
+    require(not stage.exists() and not stage.is_symlink(), "UPDATE_STAGE_EXISTS")
+    backup.mkdir(mode=0o700)
+    syncdir(backup.parent)
+    write(backup / "prior-marker.json", canonical(old_marker), 0o600)
+    for source, target, mode in FILES:
+        write(backup / target.name, old[source], 0o600)
+        require(read_exact(backup / target.name, 0, 0, 0o600) == old[source],
+                "UPDATE_BACKUP_DRIFT")
+    intent = {
+        "commit": commit, "tree": tree, "reviewed": reviewed,
+        "prior_marker_sha256": digest(canonical(old_marker)),
+        "old_sha256": {k: digest(v) for k, v in old.items()},
+        "new_sha256": {k: digest(v) for k, v in material.items()},
+    }
+    replace_marker(intent_path, canonical(intent), 0o600)
+    journal_event(backup, "PREPARED")
+    try:
+        inject("before_stage")
+        stage.mkdir(mode=0o755)
+        syncdir(stage.parent)
+        changed = 0
+        for source, target, mode in FILES:
+            if target == UNIT:
+                continue
+            write(stage / target.name, material[source], mode)
+            if source in UPDATE_FILES:
+                changed += 1
+                inject("after_first_file" if changed == 1 else "after_second_file")
+        require(closure_material(stage) == material, "UPDATE_CANDIDATE_DRIFT")
+        syncdir(stage)
+        inactive()
+        verify_prior(old_marker, old, closure_material(DIR))
+        check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
+        journal_event(backup, "EXCHANGE_INTENT")
+        inject("before_exchange")
+        exchange_directories(DIR, stage)
+        inject("after_exchange")
+        journal_event(backup, "EXCHANGED")
+        inject("before_identity")
+        proof = inspect(commit, tree, reviewed, material)
+        verify_controller_imports(material)
+        require(snapshot() == before, "UPDATE_PROTECTED_SURFACE_DRIFT")
+        replace_marker(MARKER, canonical(proof), 0o640, gid)
+        inject("after_marker")
+        check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)),
+                     inspect(commit, tree, reviewed, material))
+        require(snapshot() == before, "UPDATE_FINAL_PROTECTED_SURFACE_DRIFT")
+        journal_event(backup, "COMMITTED", seal_sha256=proof["seal_sha256"])
+        return proof
+    except Exception as exc:
+        journal_event(backup, "FAILED", error=type(exc).__name__,
+                      reason=str(exc) if isinstance(exc, Blocked) else type(exc).__name__)
+        try:
+            restore(old_marker, old)
+        except Exception as rollback:
+            journal_event(backup, "ROLLBACK_FAILED", error=type(rollback).__name__,
+                          reason=str(rollback) if isinstance(rollback, Blocked)
+                          else type(rollback).__name__)
+            raise Blocked("UPDATE_ROLLBACK_UNVERIFIED") from rollback
+        raise
+
+
 def deploy(commit: str, tree: str, reviewed: str, material: dict[str, bytes], gid: int) -> dict:
+    if MARKER.exists() or MARKER.is_symlink():
+        return update_existing(commit, tree, reviewed, material, gid)
     inactive()
     directory(DIR, 0, 0, 0o755)
     directory(STATE, 0, gid, 0o750)
