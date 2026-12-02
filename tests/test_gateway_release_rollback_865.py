@@ -661,6 +661,7 @@ def test_actual_pair_update_adapter(
 
 
 @pytest.mark.parametrize("key", ["session", "bridges", "registrations", "counts", "gates"])
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux installer")
 def test_preservation_rejects_durable_drift(key):
     from copy import deepcopy
 
