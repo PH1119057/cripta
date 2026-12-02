@@ -140,6 +140,12 @@
       "blob": "0468c5a2b5e3bb0b92da000d0cfae4ebe3d65633",
       "role": "SOURCE_ONLY_SCOPE_PLANNER",
       "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE"
+    },
+    "operations/infrastructure/component_release_observer_dispatch_expiry_865.py": {
+      "blob": "808d89bb57f828a7d1f382be757319a714019ffe",
+      "role": "OBSERVER_ACCEPTANCE_RAIL",
+      "proof": "EXACT_REVIEWED_GIT_BLOB_AND_NO_ACTIVE_APPLICATION_REFERENCE",
+      "reviewed_commit": "278953b47024322628a37eaafb311b211f7f3897"
     }
   },
   "component_paths": {
@@ -261,13 +267,17 @@
     "src/bybit_workbench/gateway_release_probe.py"
   ],
   "entry_r06_policy": {
-    "source_commit": "8928e599d8b778ea8223e1119bda27b828017b01",
+    "source_commit": "0588457f4637a445e889c55114962359a623fb8b",
     "consumer_cohort": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
     "owner": "ENTRY_R06",
     "financial_authority": false,
     "files": {
-      "src/bybit_workbench/universal_entry/r06_financial_promotion.py": "ff63a1ac6f854dc1e47b509cec852ac6820777363d68024d5fee0dc6c5af73b6",
-      "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py": "8b63db3ab98f60ad9103400990c99999002a7c5d84eff06e6f25c6c7bf53662d"
+      "src/bybit_workbench/universal_entry/r06_financial_promotion.py": "b36e00829de6405cdfcebbf4aa881fca757f5e7f8bcec62968e7c4bd688c9aab",
+      "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py": "410333b09a2a1ae2b8957fbff018ebbaa121b4f23b030521610f61427a1076c2"
     }
+  },
+  "entry_worker": {
+    "path": "operations/connectivity/entry_r06_component_worker.py",
+    "sha256": "d1ebb373aada057e3e543423f4cc39a682bf84ce73374851325c99d764cbe78d"
   }
 }
