@@ -361,13 +361,16 @@ def r06_preservation_snapshot() -> dict[str, Any]:
             "SELECT strategy_id,strategy_version,entry_plan_fingerprint,exit_plan_fingerprint,"
             "source_session_id,producer_release_commit,consumer_release_commit,"
             "bootstrap_publication_id,bootstrap_source_at,frame_number,frame_index,"
-            "last_publication_id,last_exec_id FROM strategy_entry.p90_scoped_native_consumer_checkpoints "
+            "last_publication_id,last_exec_id FROM "
+            "strategy_entry.p90_scoped_native_consumer_checkpoints "
             "WHERE source_session_id=%s ORDER BY strategy_id,strategy_version", (session,))
         require(len(observer) == 2 and all(r[5] == MARKET and r[6] == ROOTS["OBSERVER"].name
                                          for r in observer), "R06_PRESERVE_OBSERVER")
         bridges = rows("SELECT * FROM strategy_entry.p90_r06_checkpoint_release_bridges "
-                       "ORDER BY strategy_id,strategy_version,source_session_id,consumer_release_commit")
-        registrations = rows("SELECT * FROM strategy_entry.p90l90_real_source_release_compatibility "
+                       "ORDER BY strategy_id,strategy_version,source_session_id,"
+                       "consumer_release_commit")
+        registrations = rows("SELECT * FROM "
+                             "strategy_entry.p90l90_real_source_release_compatibility "
                              "ORDER BY epoch_id,loaded_commit")
         promotion = rows(
             "SELECT trading_account_id,strategy_id,strategy_version,strategy_activation_id,"
@@ -381,10 +384,12 @@ def r06_preservation_snapshot() -> dict[str, Any]:
             "runtime.trade_commands")}
         gates = rows("SELECT (SELECT count(*) FROM strategy_entry.execution_permissions "
                      "WHERE enabled=true),(SELECT count(*) FROM control.live_arm_sessions "
-                     "WHERE state='ACTIVE'),(SELECT count(*) FROM control.account_live_arm_sessions "
+                     "WHERE state='ACTIVE'),(SELECT count(*) FROM "
+                     "control.account_live_arm_sessions "
                      "WHERE state='ACTIVE'),(SELECT count(*) FROM runtime.trade_commands "
                      "WHERE state IN ('queued','running'))")
         require(gates == [[0, 0, 0, 0]], "R06_PRESERVE_GATES")
         db.rollback()
     return {"session": session, "observer": observer, "bridges": bridges,
-            "registrations": registrations, "promotion": promotion, "counts": counts, "gates": gates}
+            "registrations": registrations, "promotion": promotion,
+            "counts": counts, "gates": gates}
