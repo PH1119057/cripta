@@ -438,7 +438,7 @@ def test_update_journal_is_durable_and_recovery_is_not_skipped(
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pair bindings")
 @pytest.mark.parametrize("fault", [
     None, "precheck", "candidate", "entry", "gateway", "reload",
-    "installed", "loaded", "gateway_check", "rollback_gateway",
+    "installed", "loaded", "gateway_check", "second_start", "rollback_gateway",
 ])
 def test_actual_pair_update_adapter(
     fault: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -465,7 +465,9 @@ def test_actual_pair_update_adapter(
     backup_root.mkdir()
     unit, prearm, operator, marker = (tmp_path / name for name in
         ("dashboard.service", "prearm@.service", "operator", "gateway-marker.json"))
-    originals = {unit: b"old-dashboard", prearm: b"old-prearm", operator: b"old-operator"}
+    entry_units = (tmp_path / "entry-main.service", tmp_path / "entry-sub@.service")
+    originals = {unit: b"old-dashboard", prearm: b"old-prearm", operator: b"old-operator",
+                 **{p: b"old-entry" for p in entry_units}}
     originals[marker] = rail.sealed({
         "schema": "CRIPTA_GATEWAY_DEPLOY_V2", "loaded_path": str(old_root),
         "component_commit": old_root.name, "dashboard_unit_sha256": rail.digest(originals[unit]),
@@ -481,6 +483,15 @@ def test_actual_pair_update_adapter(
     pair = {"gateway_manifest_sha256": "f" * 64, "entry_root": str(entry_root),
             "gateway_root": str(new_root), "compatibility": {"financial_authority": False,
                 "files": {"r06": "f" * 64}}}
+    pair["entry_manifest_sha256"] = "e" * 64
+    receipts = {"MAIN_CONSUMER": {"pid": 21}, "SUB_CONSUMER": {"pid": 22}}
+    pair["consumers"] = receipts
+    process = {name: "legacy" for name in rail.ENTRY_UNITS}
+    durable = {"session": "current", "bridges": [], "registrations": [], "counts": {},
+               "gates": [[0, 0, 0, 0]],
+               "observer": [[*([i] * 9), 1, 0, 1, "exec"] for i in (1, 2)],
+               "promotion": [[*([i] * 5), "current", 1, 0, 1, rail.GLOBAL,
+                              "DISARMED_BASELINE", "stamp"] for i in (1, 2)]}
     faults: set[str] = set()
     loaded = old_root
     reloaded = False
@@ -528,11 +539,22 @@ def test_actual_pair_update_adapter(
     def probe(root: Path, expression: str, **kwargs: Any) -> dict[str, Any]:
         if expression == "safety_snapshot()":
             return safety
-        if expression == "r06_baseline_snapshot()":
+        if expression == "r06_candidate_source_snapshot()":
             inject("candidate")
             return {"read_only": True, "consumer_cohort": rail.GLOBAL,
-                    "policy_root": str(new_root), "policy_files": {"r06": "f" * 64},
-                    "baselines": {"MAIN": {}, "SUB": {}}}
+                    "policy_files": {"r06": "f" * 64},
+                    "scopes": {a: {"source_session_id": "current"} for a in ("MAIN", "SUB")}}
+        if expression == "r06_preservation_snapshot()":
+            return durable
+        if expression == "r06_baseline_snapshot()":
+            inject("gateway_check")
+            assert set(process.values()) == {"candidate"}
+            return {"read_only": True, "consumer_cohort": rail.GLOBAL,
+                    "policy_root": str(entry_root), "gateway_policy_root": str(new_root),
+                    "policy_files": {"r06": "f" * 64}, "consumers": receipts,
+                    "baselines": {a: {"source_session_id": "current",
+                                      "updated_at": datetime.now(UTC).isoformat()}
+                                  for a in ("MAIN", "SUB")}}
         if expression == "compatibility_snapshot()":
             return {"checked_at": datetime.now(UTC).isoformat()}
         if expression.startswith("effective_units("):
@@ -550,6 +572,16 @@ def test_actual_pair_update_adapter(
 
     def ctl(*args: str) -> bytes:
         nonlocal loaded, reloaded
+        if args[0] == "list-units":
+            return (rail.ENTRY_UNITS[1] + " loaded active running\n").encode()
+        if args[0] == "start":
+            assert process[args[1]] == "stopped"
+            path = entry_units[rail.ENTRY_UNITS.index(args[1])]
+            if args[1] == rail.ENTRY_UNITS[1] and path.read_bytes() != originals[path]:
+                inject("second_start")
+            process[args[1]] = "legacy" if path.read_bytes() == originals[path] else "candidate"
+        if args[0] == "stop":
+            process[args[1]] = "stopped"
         if args[0] == "daemon-reload":
             reloaded = True
             inject("reload")
@@ -563,9 +595,29 @@ def test_actual_pair_update_adapter(
             inject("gateway_check")
         return subprocess.CompletedProcess(args[0], 0)
 
-    def checked_pair(root: Path) -> dict[str, Any]:
+    def checked_pair(root: Path, *, candidate: bool = False,
+                     receipts: dict[str, Any] | None = None) -> dict[str, Any]:
         assert root == new_root and entry_root.is_dir() and new_root.is_dir()
+        if not candidate:
+            assert set(process.values()) == {"candidate"}
         return pair
+
+    def legacy(root: Path) -> dict[str, Any]:
+        assert set(process.values()) == {"legacy"}
+        return {"source_files": {"old": "hash"}, "module_resolution": {"old": "hash"}}
+
+    def state(name: str) -> dict[str, str]:
+        stopped = process[name] == "stopped"
+        return {"MainPID": "0" if stopped else "21",
+                "ActiveState": "inactive" if stopped else "active"}
+
+    def stop_pair() -> None:
+        for name in process:
+            process[name] = "stopped"
+
+    def collect() -> dict[str, Any]:
+        assert set(process.values()) == {"candidate"}
+        return receipts
 
     for name, value in {
         "BASE": base, "BACKUP_ROOT": backup_root, "ENTRY_POLICY_BASE": entry,
@@ -575,6 +627,10 @@ def test_actual_pair_update_adapter(
         "write": write, "prepare_entry_policy": prepare_entry, "prepare": prepare_gateway,
         "candidate_probe": probe, "wait_gateway_binding": wait, "ctl": ctl,
         "pair_receipt": checked_pair, "protected": lambda: before, "prearm_idle": lambda: None,
+        "ENTRY_UNIT_FILES": entry_units, "entry_unit_candidate": lambda raw, i: b"new-entry",
+        "legacy_entry_identity": legacy, "untouched_snapshot": lambda: before,
+        "_stop_entry_pair": stop_pair, "_unit_state": state,
+        "collect_entry_receipts": collect, "verify_fresh_pair_backup": lambda: None,
     }.items():
         monkeypatch.setattr(rail, name, value)
     monkeypatch.setattr(rail.subprocess, "run", run)
@@ -582,6 +638,7 @@ def test_actual_pair_update_adapter(
     if fault is None:
         rail.update_existing_pair(new_root.name, "c" * 40, 0)
         assert loaded == new_root
+        assert set(process.values()) == {"candidate"}
         assert entry_active.resolve() == entry_root
         assert json.loads(marker.read_bytes())["component_commit"] == new_root.name
         assert entry_marker.read_bytes() == rail.sealed(pair)
@@ -591,6 +648,7 @@ def test_actual_pair_update_adapter(
             rail.update_existing_pair(new_root.name, "c" * 40, 0)
         assert fault in faults
         assert loaded == old_root
+        assert set(process.values()) == {"legacy"}
         assert all(file.read_bytes() == raw for file, raw in originals.items())
         assert not entry_active.exists() and not entry_marker.exists()
     events = [json.loads(line)["event"]
