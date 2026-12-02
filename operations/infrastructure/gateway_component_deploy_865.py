@@ -199,7 +199,7 @@ def prepare(commit: str, tree: str, gid: int) -> tuple[Path, str]:
     return root, digest(manifest)
 
 
-ENTRY_POLICY_COMMIT = "0588457f4637a445e889c55114962359a623fb8b"
+ENTRY_POLICY_COMMIT = "bf5016070468c524246ac132fbc8fc8bafeada58"
 ENTRY_POLICY_BASE = Path("/srv/cripta/components/entry_r06")
 ENTRY_POLICY_ROOT = ENTRY_POLICY_BASE / "releases" / ENTRY_POLICY_COMMIT
 ENTRY_POLICY_MANIFEST = "ENTRY_R06_POLICY_MANIFEST.json"
