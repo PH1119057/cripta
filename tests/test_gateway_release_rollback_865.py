@@ -627,6 +627,9 @@ def test_actual_pair_update_adapter(
         "legacy_entry_identity": legacy, "untouched_snapshot": lambda: before,
         "_unit_state": state,
         "collect_entry_receipts": collect, "verify_fresh_pair_backup": lambda: None,
+        "verify_entry_candidate_imports": lambda: {
+            "manifest_sha256": pair["entry_manifest_sha256"],
+            "modules": {"r06": {"sha256": "f" * 64}}},
     }.items():
         monkeypatch.setattr(rail, name, value)
     monkeypatch.setattr(rail.subprocess, "run", run)
