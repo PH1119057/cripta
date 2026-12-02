@@ -611,10 +611,6 @@ def test_actual_pair_update_adapter(
         return {"MainPID": "0" if stopped else "21",
                 "ActiveState": "inactive" if stopped else "active"}
 
-    def stop_pair() -> None:
-        for name in process:
-            process[name] = "stopped"
-
     def collect() -> dict[str, Any]:
         assert set(process.values()) == {"candidate"}
         return receipts
@@ -629,7 +625,7 @@ def test_actual_pair_update_adapter(
         "pair_receipt": checked_pair, "protected": lambda: before, "prearm_idle": lambda: None,
         "ENTRY_UNIT_FILES": entry_units, "entry_unit_candidate": lambda raw, i: b"new-entry",
         "legacy_entry_identity": legacy, "untouched_snapshot": lambda: before,
-        "_stop_entry_pair": stop_pair, "_unit_state": state,
+        "_unit_state": state,
         "collect_entry_receipts": collect, "verify_fresh_pair_backup": lambda: None,
     }.items():
         monkeypatch.setattr(rail, name, value)
@@ -662,3 +658,30 @@ def test_actual_pair_update_adapter(
     assert (old_root / "immutable").read_bytes() == b"old"
     assert safety == {"mainnet": False, "permissions": 0, "arms": 0,
                       "commands": 0, "account_arms": 0}
+
+
+@pytest.mark.parametrize("key", ["session", "bridges", "registrations", "counts", "gates"])
+def test_preservation_rejects_durable_drift(key):
+    from copy import deepcopy
+
+    spec = importlib.util.spec_from_file_location(
+        "gateway_preservation", Path("operations/infrastructure/gateway_component_deploy_865.py"))
+    assert spec is not None and spec.loader is not None
+    rail = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rail)
+    before = {"session": "source", "bridges": ["bridge"], "registrations": ["registered"],
+              "counts": {"trade_commands": 10}, "gates": [[0, 0, 0, 0]],
+              "observer": [[*([i] * 9), 1, 0, 1, "exec"] for i in (1, 2)],
+              "promotion": [[*([i] * 5), "source", 1, 0, 1, rail.GLOBAL,
+                             "DISARMED_BASELINE", "stamp"] for i in (1, 2)]}
+    after = deepcopy(before)
+    for row in after["observer"]:
+        row[9] += 1
+        row[11] += 1
+    for row in after["promotion"]:
+        row[6] += 1
+        row[8] += 1
+    rail.validate_preservation(before, after)
+    after[key] = None
+    with pytest.raises(RuntimeError, match="ENTRY_PRESERVATION_DRIFT:" + key):
+        rail.validate_preservation(before, after)
