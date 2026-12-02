@@ -46,7 +46,12 @@ def empty_account():
 def new_receipt(now):
     return {
         'operation': 'HUMAN_CANONICAL_SIGNED_FLAT_RECEIPT_865',
-        'environment': 'production_read_only',
+        'environment': 'production_signed_read',
+        'side_effect_class': 'DIAGNOSTIC_STATUS_REFRESH_ONLY',
+        'exchange_mutation': False,
+        'postgresql_mutation': False,
+        'financial_gate_mutation': False,
+        'private_worker_status_refresh': True,
         'executable_commit': None,
         'executable_sha256': dict.fromkeys(EXPECTED),
         'accounts': {k: empty_account() for k in ACCOUNTS},
