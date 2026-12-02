@@ -11,6 +11,10 @@ from typing import Any
 
 import pytest
 
+from operations.infrastructure.market_source_stall_successor_865 import (
+    normalize_historical_blob,
+)
+
 if sys.platform != "linux":
     pytest.skip("root-owned systemd component recovery requires Linux", allow_module_level=True)
 
@@ -29,7 +33,7 @@ def _old_unit() -> bytes:
 
 
 def test_recovery_pins_only_the_exact_clock_delta_and_existing_component_unit() -> None:
-    adapter = (ROOT / recovery._ADAPTER).read_bytes()
+    adapter = normalize_historical_blob(recovery._ADAPTER, (ROOT / recovery._ADAPTER).read_bytes())
     old = adapter.replace(b"observed_at=current,", b"observed_at=current_second,", 1)
     recovery._clock_delta(old, adapter)
     assert recovery._hash(old) == v2.NEW_ADAPTER_SHA

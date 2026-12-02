@@ -81,6 +81,11 @@ from bybit_workbench.market_data.source_required_feed_manifest import (
     SourceManifestInvalid,
     union_public_feed_requirements,
 )
+from bybit_workbench.market_data.source_stall_diagnostics import (
+    SourceStallDiagnostics,
+    diagnostic_event,
+    start_source_stall_diagnostics,
+)
 from bybit_workbench.market_identity import (
     BYBIT_PUBLIC_MARKET_SOURCE_ID,
     bybit_instrument_id,
@@ -1125,6 +1130,8 @@ def run_source_union(
         tuple[_ClosedRepairTask, tuple[tuple[Candle, ...], ...], str]
     ] = queue.Queue(maxsize=1)
 
+    diagnostics: SourceStallDiagnostics | None = None
+
     def read(product: str) -> None:
         pending = list(buffer.get(product, []))
         last_ping = time.monotonic()
@@ -1135,6 +1142,7 @@ def run_source_union(
             and item.dataset_topic.startswith("orderbook.50.")
         )
         while not done.is_set() and not source_stopping():
+            diagnostic_event(diagnostics, "stage", product, "READER_LOOP")
             try:
                 if product not in sock:
                     # Every reconnect is a NEW, independent transport epoch;
@@ -1184,8 +1192,10 @@ def run_source_union(
                         )
                         del book_states[stale_topic]
                 if pending:
+                    diagnostic_event(diagnostics, "stage", product, "BUFFERED_FRAME")
                     item = pending.pop(0)
                 else:
+                    diagnostic_event(diagnostics, "stage", product, "WS_RECEIVE")
                     try:
                         raw = sock[product].recv()
                     except websocket.WebSocketTimeoutException:
@@ -1194,7 +1204,10 @@ def run_source_union(
                         raise PublicSourceSecondUnavailable(
                             "PUBLIC_FEED_STREAM_CLOSED"
                         )
+                    diagnostic_event(diagnostics, "stage", product, "WS_JSON_DECODE")
                     item = json.loads(raw) if raw is not None else None
+                diagnostic_event(diagnostics, "receive", product, item)
+                diagnostic_event(diagnostics, "stage", product, "READER_LOOP")
                 now = time.monotonic()
                 if isinstance(item, dict):
                     if item.get("op") == "pong" or item.get("ret_msg") == "pong":
@@ -1236,10 +1249,14 @@ def run_source_union(
                             (product, topic) in required_topics
                             and (product, topic) not in scoped_topics
                         )
-                        if not _enqueue_source_frame(
+                        diagnostic_event(diagnostics, "stage", product, "ENQUEUE")
+                        diagnostic_event(diagnostics, "enqueue", frame)
+                        accepted = _enqueue_source_frame(
                             required_pipe, optional_pipe, frame,
                             required=frame_required,
-                        ):
+                        )
+                        diagnostic_event(diagnostics, "stage", product, "READER_LOOP")
+                        if not accepted:
                             note_quality(
                                 product=product, topic=topic,
                                 symbol=topic.rsplit(".", 1)[-1],
@@ -1540,9 +1557,16 @@ def run_source_union(
     # queue.empty() values then appear true. The owner thread must retain
     # a separate causal inflight gate until that precise result is handled.
     repair_inflight = False
+    if publish_seconds and not closed_only:
+        diagnostics = start_source_stall_diagnostics(
+            root=native.STATE_ROOT, session=session, release=producer_release_commit,
+            connection=connection, dsn=native.DATABASE_DSN,
+            required_queue=required_pipe, optional_queue=optional_pipe,
+        )
     try:
         r09_broker_owner = native._start_r09_postfill_broker(r09_mirror)
         while not done.is_set() and not source_stopping():
+            diagnostic_event(diagnostics, "stage", "WRITER", "LOOP_MAINTENANCE")
             # Retry a bounded topic-only snapshot request even when the
             # provider sends only deltas (which are intentionally ignored
             # until a fresh snapshot). Never wait for another decoder fault.
@@ -1556,7 +1580,10 @@ def run_source_union(
                         book_product, book_topic, received_at=since,
                     )
             consume_scoped_losses()
+            diagnostic_event(diagnostics, "stage", "WRITER", "DEQUEUE")
             frame = _next_source_frame(required_pipe, optional_pipe)
+            diagnostic_event(diagnostics, "dequeue", frame)
+            diagnostic_event(diagnostics, "stage", "WRITER", "FRAME_ROUTE")
             consume_scoped_losses()
             if frame is not None and _discard_scoped_stale_frame(
                 frame, scoped_loss_after=scoped_loss_after, aggregate=aggregate,
@@ -1585,14 +1612,18 @@ def run_source_union(
                     native_scope = frozenset((*p90_symbols, *r11_anchor_symbols))
                     if symbol in native_scope:
                         frame_index += 1
+                        diagnostic_event(diagnostics, "stage", "WRITER", "NATIVE_DECODE")
                         facts = native.decode_native_trades(
                             item, symbols=native_scope,
                             release=producer_release_commit,
                         )
+                        diagnostic_event(diagnostics, "native_decoded", facts)
                         native._persist_frame(
                             connection, session=session,
                             frame_number=frame_index, facts=facts,
+                            **({"diagnostics": diagnostics} if diagnostics is not None else {}),
                         )
+                        diagnostic_event(diagnostics, "stage", "WRITER", "R09_MIRROR")
                         native._record_r09_postfill_message(
                             r09_mirror, item, received_at=received,
                         )
@@ -1608,6 +1639,7 @@ def run_source_union(
                 if topic.startswith("kline.") and product in (
                     "LINEAR", "SPOT",
                 ):
+                    diagnostic_event(diagnostics, "stage", "WRITER", "CLOSED_KLINE_WRITE")
                     try:
                         native._persist_closed_kline_frame(
                             connection, message=item,
@@ -1636,6 +1668,7 @@ def run_source_union(
                     feed.product == product and feed.dataset_topic == topic
                     for feed in union.websocket_topics
                 )
+                diagnostic_event(diagnostics, "stage", "WRITER", "COMPACT_DECODE")
                 try:
                     events = (() if closed_only else decode_bybit_public_frame(
                         item, product=product,
@@ -1705,6 +1738,7 @@ def run_source_union(
                             reason="R11_ORIGINAL_FRAME_APPEND_UNVERIFIED",
                             epoch=frame_epoch,
                         )
+                diagnostic_event(diagnostics, "stage", "WRITER", "COMPACT_APPLY")
                 for event in events:
                     if event.kind == "FORMING_KLINE":
                         if (
@@ -1772,9 +1806,11 @@ def run_source_union(
                                     reason="PUBLIC_BOOK_SNAPSHOT_RESTORED",
                                     epoch=frame_epoch,
                                 )
+            diagnostic_event(diagnostics, "stage", "WRITER", "QUALITY_FLUSH")
             flush_quality()
             # Handle bounded REST receipts only on the one PG source writer.
             # Never insert the REST fact directly from its network worker.
+            diagnostic_event(diagnostics, "stage", "WRITER", "REST_WRITE")
             for _ in range(8):
                 try:
                     rest_fact = rest_pipe.get_nowait()
@@ -1825,6 +1861,7 @@ def run_source_union(
                             reason="CLOSED_REPAIR_BLOCKED:" + repair_reason[:120],
                         )
                     else:
+                        diagnostic_event(diagnostics, "stage", "WRITER", "CLOSED_REPAIR_COMMIT")
                         try:
                             commit_verified_closed_gap_pages(
                                 connection, key=task.window.key,
@@ -1866,6 +1903,7 @@ def run_source_union(
                 through = _last_settled_close(
                     current_utc, window.key.timeframe,
                 )
+                diagnostic_event(diagnostics, "stage", "WRITER", "CLOSED_REPAIR_PLAN")
                 try:
                     pages = plan_missing_closed_pages(
                         connection, key=window.key,
@@ -1889,9 +1927,11 @@ def run_source_union(
                     )
             # Commit only completed seconds and their source provenance.
             consume_scoped_losses()
+            diagnostic_event(diagnostics, "stage", "WRITER", "COMPACT_BUILD")
             current = datetime.now(UTC)
             ready = aggregate.ready_seconds(before=current)
             if ready:
+                diagnostic_event(diagnostics, "stage", "WRITER", "COMPACT_WRITE")
                 persist_compact_source_seconds(
                     connection, rows=ready,
                     producer_release_commit=producer_release_commit,
@@ -1905,6 +1945,8 @@ def run_source_union(
                     current_second = current.replace(microsecond=0)
                 else:
                     continue
+                if current_second != last_published_second:
+                    diagnostic_event(diagnostics, "stage", "WRITER", "OPTIONAL_ORIGINAL_FLUSH")
                 if current_second != last_published_second:
                     # Durable original optional rows must never trail the
                     # immutable publication that pins their exact refs.
@@ -1920,6 +1962,7 @@ def run_source_union(
                             else None
                         ),
                         observed_at=current,
+                        **({"diagnostics": diagnostics} if diagnostics is not None else {}),
                         **({"scoped_invalidated_after": scoped_invalidated_after}
                            if scoped_invalidated_after else {}),
                         **({
@@ -1929,11 +1972,13 @@ def run_source_union(
                     )
                     last_published_second = current_second
             except _ScopedPublicationRetry:
+                diagnostic_event(diagnostics, "publication_candidate", None)
                 # No publication committed, no native GAP, no advancing
                 # the one-per-second marker. Apply scoped loss and retry
                 # on the next normal writer iteration (native stays first).
                 consume_scoped_losses()
                 continue
+        diagnostic_event(diagnostics, "stage", "WRITER", "TERMINAL_CLEANUP")
         # A clean owner stop must durably flush frames already accepted by
         # the source loop before the epoch is closed.
         flush_r11_original_batch()
@@ -1968,6 +2013,7 @@ def run_source_union(
     finally:
         done.set()
         writer_finished.set()
+        diagnostic_event(diagnostics, "finish")
         native._stop_r09_postfill_broker(
             r09_mirror, r09_broker_owner,
         )

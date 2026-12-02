@@ -32,6 +32,10 @@ from bybit_workbench.market_data.r11_original_publication_refs import (
 from bybit_workbench.market_data.source_required_feed_manifest import (
     RequiredPublicFeed,
 )
+from bybit_workbench.market_data.source_stall_diagnostics import (
+    SourceStallDiagnostics,
+    diagnostic_event,
+)
 from bybit_workbench.market_identity import (
     BYBIT_PUBLIC_MARKET_SOURCE_ID,
     BYBIT_VENUE_ID,
@@ -61,6 +65,7 @@ def publish_market_source_second(
     publication_committed: Callable[
         [int, datetime, dict[str, dict[str, dict[str, object]]]], None
     ] | None = None,
+    diagnostics: SourceStallDiagnostics | None = None,
 ) -> int | None:
     """Publish at most ONE frozen snapshot per UTC second and source epoch.
 
@@ -102,7 +107,10 @@ def publish_market_source_second(
     second = now.replace(microsecond=0)
     # Enter the stack before the DB context so its guard exits only AFTER
     # the actual transaction COMMIT/rollback. No lock covers SQL reads/INSERT.
+    diagnostic_event(diagnostics, "transaction_start", "PUBLICATION")
+    diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_TRANSACTION_BEGIN")
     with ExitStack() as commit_guard, connection.transaction():
+        diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_BUILD")
         source = connection.execute(
             """SELECT state,market_source_id,producer_release_commit
                FROM analytics.native_public_trade_source_sessions
@@ -245,6 +253,7 @@ def publish_market_source_second(
                     as_of_second=second,
                 )
             )
+        diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_INSERT")
         if original_optional_transport_epochs is not None:
             row = connection.execute(
                 """INSERT INTO analytics.market_publications
@@ -294,12 +303,21 @@ def publish_market_source_second(
                     Jsonb(closed_instrument_refs), Jsonb(closed_instrument_coverage),
                 ),
             ).fetchone()
+        diagnostic_event(diagnostics, "publication_candidate", row)
         if publication_commit_guard is not None:
+            diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_GUARD_WAIT")
             commit_guard.enter_context(publication_commit_guard(compact_refs))
+        # The only work under the guard is the existing COMMIT and a
+        # non-I/O scalar marker. No ownership wrapper or extra SQL.
+        diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_COMMIT")
+    diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_COMMITTED")
+    diagnostic_event(diagnostics, "transaction_end", "PUBLICATION")
+    diagnostic_event(diagnostics, "publication_committed", row)
     if row is None:
         # ON CONFLICT is not evidence of a newly committed post-loss row.
         return None
     publication_id = int(row[0])
     if publication_committed is not None:
+        diagnostic_event(diagnostics, "stage", "WRITER", "PUBLICATION_RECEIPT")
         publication_committed(publication_id, second, compact_refs)
     return publication_id
