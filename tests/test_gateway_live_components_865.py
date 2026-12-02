@@ -168,7 +168,8 @@ class R06PolicyPairTests(unittest.TestCase):
             def git_read(_source, *args):
                 if args[0] == "rev-parse":
                     return tree.encode()
-                self.assertEqual(args, ("ls-tree", "-r", "-z", g.R06_POLICY_COMMIT, "--", *g.ENTRY_R06_SOURCE_PATHS))
+                self.assertEqual(args, ("ls-tree", "-r", "-z", g.R06_POLICY_COMMIT, "--",
+                                        *g.ENTRY_R06_SOURCE_PATHS))
                 return listing
 
             with (patch.object(g, "ENTRY_R06_ROOT", root),
