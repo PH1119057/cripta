@@ -35,7 +35,7 @@ from .p90l90_real_native_candidate_owner import P90L90RealNativeCandidateOwner
 from .p90l90_real_second48 import read_real_second48
 from .p90l90_real_source_compatibility import (
     P90RealSourceCompatibilityUnverified,
-    inspect_real_source_identity,
+    inspect_r06_checkpoint_writers,
 )
 from .p90l90_strategy_embargo import StrategyHardStopEmbargoPolicy
 from .r07_publication_provenance import require_r07_publication_provenance
@@ -295,17 +295,16 @@ def _compatible_checkpoint_writers(
         and bundle.card.strategy_id in _P90_IDS
     )
     try:
-        identity = inspect_real_source_identity(
+        approved = inspect_r06_checkpoint_writers(
             connection,
             epoch_id=epoch_id,
-            loaded_commit=loaded_release_commit,
+            cohort=loaded_release_commit,
             bundles=bundles,
         )
     except P90RealSourceCompatibilityUnverified as exc:
         raise R06FinancialPromotionBlocked(
             "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
         ) from exc
-    approved = frozenset(identity.approved_producers)
     if required_writer not in approved:
         raise R06FinancialPromotionBlocked(
             "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
