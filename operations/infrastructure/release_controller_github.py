@@ -456,6 +456,12 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
 
 
+def safe_payload_hash(value: Any) -> str:
+    """Hash only the non-secret representation of an operation payload."""
+    safe, _ = _redact(value)
+    return _digest(safe)
+
+
 def _id(value: str) -> str:
     if (not isinstance(value, str) or not _SAFE_ID.fullmatch(value)
             or _SECRET_VALUE.search(value)):
@@ -555,8 +561,8 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
     """Classify only supplied facts; explicit security evidence has precedence."""
     if response.host_reached not in {"YES", "NO", "UNKNOWN"}:
         raise OperationDenied("HOST_REACHED_INVALID")
-    code = response.code.lower()
-    message = response.message.lower()
+    code = response.code.lower() if isinstance(response.code, str) else ""
+    message = response.message.lower() if isinstance(response.message, str) else ""
     status = response.http_status
     if (
         code in {"blocked_upstream_openai", "security_denied", "openai_security_denial"}
@@ -572,6 +578,13 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
         return "SECURITY_DENIED", "EFFECTIVE_ACTOR_DENIED"
     if status in (401, 403):
         return "SECURITY_DENIED", "HTTP_AUTH_DENIED"
+    if (
+        status is not None and (type(status) is not int or not 100 <= status <= 599)
+        or response.returncode is not None and type(response.returncode) is not int
+        or type(response.output_valid) is not bool
+        or not isinstance(response.code, str) or not isinstance(response.message, str)
+    ):
+        return "OUTCOME_UNKNOWN", "INVALID_RESPONSE_SCHEMA"
     if (
         code in {"internal_error", "timeout", "connection_lost", "network_error"}
         or "the tool failed internally" in message
@@ -933,6 +946,65 @@ class OperationLedger:
                 else "internal_error",
             )
         return self.finish(operation, ticket["attempt"], response)
+
+
+    def run_with_retries(
+        self, operation: OperationSpec, call: Callable[[], ToolResult], *,
+        reconcile_attempt: Callable[[dict[str, Any]], Reconciliation | None],
+        wait: Callable[[float], None] = time.sleep,
+    ) -> dict[str, Any]:
+        """Bounded retry driver. No retry adapter is manufactured here.
+
+        Reconciliation must be independently verified, including on restarts.
+        A scheduler that cannot wait may retain state and resume via begin()
+        after the recorded deadline. Security/application failures are returned
+        immediately; unrelated stages remain independently callable.
+        """
+        result = self.state(operation)
+        if result is None:
+            result = self.run(operation, call)
+        while result["result"] in {"OUTCOME_UNKNOWN", "TOOL_TRANSIENT"}:
+            if not result["retry_reconciled"]:
+                proof = reconcile_attempt(result)
+                if proof is None:
+                    return result
+                result = self.reconcile(operation, proof)
+            if (
+                result["result"] != "TOOL_TRANSIENT" or not result["retry_reconciled"]
+                or result["retry_budget_remaining"]["transient"] <= 0
+            ):
+                return result
+            delay = max(0, result["retry_not_before_monotonic_ns"] - self.clock())
+            if delay:
+                wait(delay / 1e9)
+            result = self.run(operation, call)
+        return result
+
+    def accept_replacement_receipt(
+        self, operation: OperationSpec, receipt: dict[str, Any],
+        policy: ReceiptPolicy, *, now: datetime,
+    ) -> str:
+        """Accept evidence only; never reopen a denied path or authorize writes."""
+        if operation.side_effect != "READ_ONLY" or policy.operation != operation.logical_id:
+            raise OperationDenied("RECEIPT_OPERATION_SCOPE_INVALID")
+        digest = validate_receipt(receipt, policy, now=now)
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            denied = db.execute(
+                "SELECT operation_id,count FROM denied_paths WHERE path_hash=?",
+                (identity["exact_path_hash"],),
+            ).fetchone()
+            if (
+                record is None or record["result"] != "SECURITY_DENIED"
+                or denied is None or denied[0] != operation.operation_id or denied[1] < 2
+            ):
+                raise OperationDenied("RECEIPT_REPLACEMENT_NOT_APPLICABLE")
+            self._same(record, identity)
+            record["replacement_receipt_sha256"] = digest
+            record["replacement_receipt_generated_at_utc"] = receipt["generated_at_utc"]
+            self._store(db, record)
+        return digest
 
 
 @dataclass(frozen=True, slots=True)
