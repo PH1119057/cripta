@@ -450,3 +450,44 @@ def test_r14_r10_historical_99_consumer_git_objects_exact(
         digest.update(relative.encode() + b"\0")
         digest.update(hashlib.sha256(inventory[relative]).digest())
     assert digest.hexdigest() == _R06_PRE_R10_HISTORICAL_DIGEST
+
+
+def test_r06_component_uses_verified_cohort_without_relabelling_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    root = tmp_path / ("a" * 40)
+    module = root / "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py"
+    monkeypatch.setattr(compat, "__file__", str(module))
+    monkeypatch.setattr(compat, "_R06_COMPONENT_PARENTS", {tmp_path: "manifest.json"})
+    cohort = compat._R06_SOURCE_COHORT
+    producer = "b" * 40
+    checks: list[object] = []
+
+    def verify(path, actual_cohort):
+        assert path == root and actual_cohort == cohort
+        checks.append("component_bytes")
+        return compat._R06_SOURCE_DIGEST
+
+    def inspect(connection, **kwargs):
+        assert checks == ["component_bytes"]
+        assert kwargs["loaded_commit"] == cohort
+        assert kwargs["cohort_digest"] == compat._R06_SOURCE_DIGEST
+        checks.append("registered_cohort")
+        return compat.P90RealSourceIdentity(kwargs["epoch_id"], producer, cohort,
+                                             frozenset({producer}))
+
+    monkeypatch.setattr(compat, "_registered_r06_cohort_digest", verify)
+    monkeypatch.setattr(compat, "_inspect_real_source_contract", inspect)
+    assert compat.inspect_r06_checkpoint_writers(
+        object(), epoch_id="epoch", cohort=cohort, bundles=()) == frozenset({producer})
+    assert checks == ["component_bytes", "registered_cohort"]
+
+    def reject(*args):
+        raise compat.P90RealSourceCompatibilityUnverified("COMPONENT_BYTES_CHANGED")
+
+    monkeypatch.setattr(compat, "_registered_r06_cohort_digest", reject)
+    with pytest.raises(compat.P90RealSourceCompatibilityUnverified,
+                       match="COMPONENT_BYTES_CHANGED"):
+        compat.inspect_r06_checkpoint_writers(
+            object(), epoch_id="epoch", cohort=cohort, bundles=())
+    assert checks == ["component_bytes", "registered_cohort"]
