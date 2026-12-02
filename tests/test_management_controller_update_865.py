@@ -162,3 +162,83 @@ def test_loaded_verification_failure_rollback(fixture, monkeypatch):
     with pytest.raises(rail.Blocked, match="LOADED_IDENTITY_DRIFT"):
         invoke(fixture)
     assert_material(fixture, fixture[-2])
+
+
+
+def test_real_exchange_same_filesystem_and_no_renameat2(tmp_path, monkeypatch):
+    import ctypes
+    from types import SimpleNamespace
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    left.mkdir()
+    right.mkdir()
+    (left / "first").write_bytes(b"old")
+    (right / "first").write_bytes(b"new")
+    assert left.stat().st_dev == right.stat().st_dev
+    rail.exchange_directories(left, right)
+    assert (left / "first").read_bytes() == b"new"
+    assert (right / "first").read_bytes() == b"old"
+    rail.exchange_directories(left, right)
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace())
+    with pytest.raises(rail.Blocked, match="ATOMIC_EXCHANGE_UNSUPPORTED"):
+        rail.exchange_directories(left, right)
+    assert (left / "first").read_bytes() == b"old"
+    assert (right / "first").read_bytes() == b"new"
+
+
+def test_restrictive_umask_candidate_and_marker_modes(fixture):
+    previous = os.umask(0o077)
+    try:
+        proof = invoke(fixture)
+    finally:
+        os.umask(previous)
+    assert fixture[0].stat().st_mode & 0o777 == 0o755
+    assert fixture[1].stat().st_mode & 0o777 == 0o640
+    for _, path, mode in fixture[3]:
+        assert path.stat().st_mode & 0o777 == mode
+    assert json.loads(fixture[1].read_text()) == proof
+    assert_material(fixture, fixture[-1])
+
+
+def test_actual_candidate_import_identity(tmp_path, monkeypatch):
+    # Copy exact checked-out executable bytes, not synthetic module stubs.
+    root = Path(__file__).resolve().parents[1]
+    live = tmp_path / "controller"
+    live.mkdir()
+    material = {source: (root / source).read_bytes() for source, _, _ in rail.FILES}
+    for source, target, mode in rail.FILES:
+        if target != rail.UNIT:
+            dest = live / target.name
+            dest.write_bytes(material[source])
+            dest.chmod(mode)
+    monkeypatch.setattr(rail, "DIR", live)
+    monkeypatch.setattr(rail, "inactive", lambda: None)
+    rail.verify_controller_imports(material)
+    assert not (live / "__pycache__").exists()
+    helper = live / "release_controller_github.py"
+    helper.write_bytes(helper.read_bytes() + b"\n# drift\n")
+    with pytest.raises(rail.Blocked, match="LOADED_IDENTITY_DRIFT"):
+        rail.verify_controller_imports(material)
+
+
+def test_journal_recovers_after_real_process_exit(fixture):
+    # Child dies after atomic exchange, without exception unwinding. Recovery
+    # in the parent has no child process-local state, only durable files.
+    pid = os.fork()
+    if pid == 0:
+        def fault(point):
+            if point == "after_exchange":
+                os._exit(73)
+        try:
+            invoke(fixture, fault)
+        except BaseException:
+            os._exit(74)
+        os._exit(75)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 73
+    assert_material(fixture, fixture[-1])
+    assert journal(fixture)[-1]["event"] == "EXCHANGE_INTENT"
+    with pytest.raises(rail.Blocked, match="RECOVERED"):
+        invoke(fixture)
+    assert_material(fixture, fixture[-2])
+    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
