@@ -40,6 +40,10 @@ from bybit_workbench.market_data.shared_closed_candles import (
     MarketCandleKey,
     SharedClosedCandleStore,
 )
+from bybit_workbench.market_data.source_stall_diagnostics import (
+    SourceStallDiagnostics,
+    diagnostic_event,
+)
 from bybit_workbench.market_identity import (
     BYBIT_PUBLIC_MARKET_SOURCE_ID,
     bybit_instrument_id,
@@ -430,11 +434,15 @@ def _session_gap(
 def _persist_frame(
     connection: psycopg.Connection[Any], *, session: str,
     frame_number: int, facts: tuple[NativeTradeEvidence, ...],
+    diagnostics: SourceStallDiagnostics | None = None,
 ) -> None:
     """Native evidence and exact source cursor commit atomically."""
     if not facts:
         return
+    diagnostic_event(diagnostics, "transaction_start", "NATIVE")
+    diagnostic_event(diagnostics, "stage", "WRITER", "NATIVE_TRANSACTION_BEGIN")
     with connection.transaction():
+        diagnostic_event(diagnostics, "stage", "WRITER", "NATIVE_FRAME_INSERT")
         journal = NativePublicTradeJournal(connection)
         for index, event in enumerate(facts):
             prior = connection.execute(
@@ -501,6 +509,10 @@ def _persist_frame(
                WHERE source_session_id=%s AND state='ACTIVE'""",
             (session,),
         )
+        diagnostic_event(diagnostics, "stage", "WRITER", "NATIVE_COMMIT")
+    diagnostic_event(diagnostics, "stage", "WRITER", "NATIVE_COMMITTED")
+    diagnostic_event(diagnostics, "transaction_end", "NATIVE")
+    diagnostic_event(diagnostics, "native_committed", facts)
 
 
 def _persist_closed_kline_frame(

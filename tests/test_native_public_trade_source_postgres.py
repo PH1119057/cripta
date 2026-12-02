@@ -583,3 +583,126 @@ def test_pg_parent_fk_unique_reorder_is_idempotent_and_writer_compatible() -> No
             (session,),
         ).fetchone() == (1,)
 
+
+
+
+@pytest.mark.parametrize("mode", ["lock_19s", "slow_commit"])
+def test_stall_diagnostics_actual_pg_wait_and_commit(monkeypatch, tmp_path, mode):
+    """Actual owner transaction on disposable PG16; never a live source."""
+    import json
+    import queue
+    import threading
+    import time
+
+    from psycopg import sql
+
+    from bybit_workbench.market_data.source_stall_diagnostics import SourceStallDiagnostics
+
+    if os.name != "posix":
+        pytest.skip("Linux disposable PG diagnostics")
+    session = uuid4().hex
+    suffix = uuid4().hex[:12]
+    name = sql.Identifier("stall_865_" + suffix)
+    event = _event("ci-stall-865-" + suffix)
+    follow = replace(event, exec_id=event.exec_id + "-next",
+                     exchange_sequence=event.exchange_sequence + 1,
+                     event_at=event.event_at + timedelta(seconds=1))
+    failures = []
+    result = threading.Event()
+    with _db() as writer, _db() as blocker:
+        _acquire_exclusive_producer(writer)
+        _session_start(writer, session)
+        _persist_frame(writer, session=session, frame_number=1, facts=(event,))
+        witness = SourceStallDiagnostics(
+            root=tmp_path, session=session, release="a"*40,
+            backend_pid=writer.info.backend_pid,
+            required_queue=queue.Queue(maxsize=2), optional_queue=queue.Queue(maxsize=2),
+            dsn=DSN,
+        )
+
+        def persist():
+            try:
+                _persist_frame(writer, session=session, frame_number=2, facts=(follow,),
+                               diagnostics=witness)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                result.set()
+
+        def wait_for(predicate, seconds=8):
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                if result.is_set() and failures:
+                    raise failures[0]
+                time.sleep(0.05)
+            pytest.fail("diagnostic evidence not observed")
+
+        if mode == "slow_commit":
+            # A deferred constraint trigger runs at actual transaction exit,
+            # not at INSERT. Scoped to this disposable synthetic source session.
+            blocker.execute(sql.SQL(
+                "CREATE FUNCTION public.{}() RETURNS trigger LANGUAGE plpgsql "
+                "AS $$BEGIN PERFORM pg_sleep(4); RETURN NEW; END$$"
+            ).format(name))
+            blocker.execute(sql.SQL(
+                "CREATE CONSTRAINT TRIGGER {} AFTER INSERT ON "
+                "analytics.native_public_trade_source_events DEFERRABLE INITIALLY DEFERRED "
+                "FOR EACH ROW WHEN (NEW.source_session_id = {}) EXECUTE FUNCTION public.{}()"
+            ).format(name, sql.Literal(session), name))
+        witness.start()
+        thread = threading.Thread(target=persist, daemon=True)
+        try:
+            if mode == "lock_19s":
+                with blocker.transaction():
+                    assert blocker.execute(
+                        "SELECT frame_number FROM analytics.native_public_trade_source_cursors "
+                        "WHERE source_session_id=%s FOR UPDATE", (session,),
+                    ).fetchone() == (1,)
+                    thread.start()
+                    wait_for(lambda: witness.pg.get("wait_event_type") == "Lock")
+                    # Hold the actual row lock for 19 seconds AFTER independently
+                    # observing the exact writer backend in PostgreSQL lock wait.
+                    time.sleep(19.0)
+                    stall = witness.stalls_by_stage["NATIVE_FRAME_INSERT"]
+                    assert stall["PG_WAIT_EVENT_TYPE"] == "Lock"
+                    assert stall["PG_WAIT_EVENT"] in {"transactionid", "tuple"}
+                    assert stall["PG_LOCK_WAIT_SAMPLED_SECONDS_LOWER_BOUND"] >= 18
+                    assert not result.is_set()
+                    assert witness.last_committed is None
+            else:
+                thread.start()
+                wait_for(lambda: "NATIVE_COMMIT" in witness.stalls_by_stage)
+                stall = witness.stalls_by_stage["NATIVE_COMMIT"]
+                assert stall["PG_WAIT_EVENT"] == "PgSleep"
+                assert witness.last_committed is None
+            assert result.wait(15)
+            assert not failures
+            thread.join(timeout=1)
+            assert writer.execute(
+                "SELECT frame_number FROM analytics.native_public_trade_source_cursors "
+                "WHERE source_session_id=%s", (session,),
+            ).fetchone() == (2,)
+            completed = witness.lanes["WRITER"].last
+            stage = "NATIVE_FRAME_INSERT" if mode == "lock_19s" else "NATIVE_COMMIT"
+            duration = (completed[stage][2] - completed[stage][0]) / 1e9
+            assert duration >= (19 if mode == "lock_19s" else 4)
+            assert witness.last_committed[2] == 1
+            print("ACTUAL_PG_STALL", mode, "stage", stage, "duration", duration,
+                  "wait_event", stall["PG_WAIT_EVENT"])
+        finally:
+            # The blocker transaction exits before cleanup, releasing its row
+            # lock. No repeated writer mutation on unknown outcome.
+            if thread.ident is not None:
+                thread.join(timeout=15)
+            witness.finish()
+            if mode == "slow_commit":
+                blocker.execute(sql.SQL(
+                    "DROP TRIGGER {} ON analytics.native_public_trade_source_events"
+                ).format(name))
+                blocker.execute(sql.SQL("DROP FUNCTION public.{}()").format(name))
+        terminal = json.loads((tmp_path / "stall_terminal.json").read_text())
+        assert terminal["terminal"] is True
+        assert terminal["backend_pid"] == writer.info.backend_pid
+        assert terminal["trading_effect"] == "NONE"
