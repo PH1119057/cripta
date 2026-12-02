@@ -84,29 +84,28 @@ class ControllerError(RuntimeError):
     pass
 
 
-def _process(
-    args: list[str], *, env: dict[str, str] | None = None,
-    operation_key: str | None = None, **options: Any,
-) -> subprocess.CompletedProcess[Any]:
-    """Actual management call boundary; stable mutation key is mandatory.
-
-    The existing root-owned controller state directory is the only journal
-    location. No alternate actor, command, credentials or transport is selected.
-    """
-    effective_env = env or SAFE_ENV
-    ledger = configured_operation_ledger()
-    if ledger is None:
-        # Direct isolated helper tests do not initialize the installed state.
-        return subprocess.run(args, env=effective_env, **options)
+def _management_operation(
+    args: list[str], effective_env: dict[str, str], options: dict[str, Any],
+    *, operation_key: str | None, read_key: str | None = None,
+) -> OperationSpec:
+    if not args:
+        raise ControllerError("MANAGEMENT_OPERATION_SCOPE_UNCLASSIFIED")
     if operation_key is None:
+        git_at = args.index("/usr/bin/git") if "/usr/bin/git" in args else -1
+        git_read = (
+            git_at >= 0 and args[0] == "/usr/bin/systemd-run"
+            and args[git_at + 1:git_at + 3] == ["-C", str(SOURCE)]
+            and args[git_at + 3:git_at + 4] in [
+                [name] for name in (
+                    "symbolic-ref", "rev-parse", "status", "ls-remote",
+                    "merge-base", "diff", "cat-file", "show",
+                )
+            ]
+        )
         read_only = (
             args[:2] in (["/usr/bin/systemctl", "show"], ["/usr/bin/systemctl", "is-active"])
             or "/usr/bin/test" in args and args[0] == "/usr/bin/systemd-run"
-            or "/usr/bin/git" in args and args[0] == "/usr/bin/systemd-run"
-            and any(arg in {
-                "symbolic-ref", "rev-parse", "status", "ls-remote",
-                "merge-base", "diff", "cat-file", "show",
-            } for arg in args[args.index("/usr/bin/git") + 1:])
+            or git_read
             or args[0] == "/usr/bin/systemd-run"
             and "CRIPTA_DASHBOARD_UI_VERIFY_ONLY=1" in args
             and args[-1] == "/usr/local/sbin/cripta-deploy-dashboard-ui"
@@ -120,13 +119,32 @@ def _process(
             "root",
         )
     payload = {"argv": args, "environment": effective_env, "options": options}
-    operation = OperationSpec(
-        logical_id=operation_key or "local-read:" + safe_payload_hash(payload),
+    return OperationSpec(
+        logical_id=operation_key or read_key or "local-read:" + safe_payload_hash(payload),
         tool="subprocess.run", surface="release-controller", actor=actor,
         transport="local-systemd" if args[0] == "/usr/bin/systemd-run" else "local-exec",
         encoding="argv-utf8", credential_ref="existing-unit-identity",
         side_effect="MUTATION" if operation_key is not None else "READ_ONLY",
         payload=payload,
+    )
+
+
+def _process(
+    args: list[str], *, env: dict[str, str] | None = None,
+    operation_key: str | None = None, read_key: str | None = None, **options: Any,
+) -> subprocess.CompletedProcess[Any]:
+    """Actual management call boundary; stable mutation key is mandatory.
+
+    The existing root-owned controller state directory is the only journal
+    location. No alternate actor, command, credentials or transport is selected.
+    """
+    effective_env = env or SAFE_ENV
+    ledger = configured_operation_ledger()
+    if ledger is None:
+        # Direct isolated helper tests do not initialize the installed state.
+        return subprocess.run(args, env=effective_env, **options)
+    operation = _management_operation(
+        args, effective_env, options, operation_key=operation_key, read_key=read_key,
     )
     ticket = ledger.begin(operation, fresh_read=operation_key is None)
     unit = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--unit=")), None)
@@ -144,16 +162,21 @@ def _process(
     message = (
         output.decode("utf-8", errors="replace") if isinstance(output, bytes) else output
     ) if result.returncode != 0 else ""
-    ledger.finish(operation, ticket["attempt"], ToolResult(
-        returncode=result.returncode, output_valid=result.returncode == 0,
+    valid = result.returncode == 0 and (
+        options.get("stdout") != subprocess.PIPE or isinstance(output, (str, bytes))
+    )
+    record = ledger.finish(operation, ticket["attempt"], ToolResult(
+        returncode=result.returncode, output_valid=valid,
         host_reached="YES", request_id=unit, message=message or "",
     ))
+    if result.returncode == 0 and record["result"] != "COMPLETED":
+        raise ControllerError("MANAGEMENT_COMMAND_RESULT_INVALID")
     return result
 
 
 def _run(
     args: list[str], *, env: dict[str, str] | None = None,
-    operation_key: str | None = None,
+    operation_key: str | None = None, read_key: str | None = None,
 ) -> str:
     result = _process(
         args,
@@ -162,7 +185,7 @@ def _run(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         env=env,
-        operation_key=operation_key,
+        operation_key=operation_key, read_key=read_key,
     )
     if result.returncode != 0:
         # stdout can contain provider/credential material. The durable journal
@@ -461,14 +484,27 @@ def _claim_nonce(
 
 
 def _sync_source(target: str) -> None:
-    _run(
-        ["/usr/bin/systemctl", "start", "cripta-source-sync.service"],
-        operation_key="source-sync:" + target,
-    )
+    args = ["/usr/bin/systemctl", "start", "cripta-source-sync.service"]
+    key = "source-sync:" + target
+    ledger = configured_operation_ledger()
+    if ledger is not None:
+        operation = _management_operation(
+            args, SAFE_ENV,
+            {"check": False, "text": True, "stdout": subprocess.PIPE,
+             "stderr": subprocess.STDOUT},
+            operation_key=key,
+        )
+        prior = ledger.state(operation)
+        if prior is not None and prior["result"] == "COMPLETED":
+            # A completed mutation is not replayed. Revalidate its exact
+            # postcondition before the dependent controller stage continues.
+            if _source_state() != (target, True):
+                raise ControllerError("SOURCE_SYNC_POSTCONDITION_FAILED")
+            return
+    _run(args, operation_key=key)
     head, clean = _source_state()
     if head != target or not clean:
         raise ControllerError("SOURCE_SYNC_POSTCONDITION_FAILED")
-
 
 def _exact_installer_bytes(target: str) -> bytes:
     args = _as_user(
@@ -563,7 +599,10 @@ def _run_dashboard_unit(
     if verify_only:
         argv.append("CRIPTA_DASHBOARD_UI_VERIFY_ONLY=1")
     argv.append("/usr/local/sbin/cripta-deploy-dashboard-ui")
-    _run(argv, operation_key=None if verify_only else "dashboard-deploy:" + target)
+    _run(
+        argv, operation_key=None if verify_only else "dashboard-deploy:" + target,
+        read_key="dashboard-verify:" + target if verify_only else None,
+    )
 
 
 def _deploy_dashboard(*, target: str, nonce: str) -> None:
