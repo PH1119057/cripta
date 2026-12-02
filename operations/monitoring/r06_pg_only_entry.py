@@ -12,7 +12,8 @@ import os
 import re
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -77,10 +78,71 @@ _FRESH = timedelta(seconds=5)
 _MAX_LATE_SIGNAL = timedelta(seconds=5)
 _CLOSED_REF_WAIT_SECONDS = 30.0
 _DISPATCH_PIN_WAIT_SECONDS = 30.0
+_PUBLICATION_AGE_WAIT_SECONDS = 30.0
 _DATETIME_TYPE = datetime
 
 class R06PublishedEntryBlocked(RuntimeError):
     """A no-order PG-only Entry consumer has no verified current contract."""
+
+
+def _require_publication_wait_budget(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED")
+
+
+class _PublicationWaitDB:
+    """Keep each SQL statement inside the remaining absolute read budget.
+
+    PostgreSQL 16 statement_timeout is per statement, not per transaction.
+    Recompute it before every query in the existing read/decision transaction,
+    including nested dispatcher checkpoint updates. No change outside recovery.
+    Unrelated cancellations/errors retain their original classification.
+    """
+
+    def __init__(self, connection: Any, deadline: float):
+        self.connection = connection
+        self.deadline = deadline
+
+    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        _require_publication_wait_budget(self.deadline)
+        remaining_ms = int((self.deadline-time.monotonic())*1000)
+        if remaining_ms < 1:
+            raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED")
+        budget = min(20000, remaining_ms)
+        try:
+            self.connection.execute(f"SET LOCAL statement_timeout={budget}")
+            _require_publication_wait_budget(self.deadline)
+            result = self.connection.execute(sql, *args, **kwargs)
+        except psycopg.errors.QueryCanceled as exc:
+            # SQLSTATE 57014 also covers user cancellation, so do not
+            # classify every QueryCanceled as a wait-budget expiration.
+            message = exc.diag.message_primary or str(exc)
+            if (message == "canceling statement due to statement timeout"
+                    and (budget < 20000 or time.monotonic() >= self.deadline)):
+                raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED") from exc
+            raise
+        _require_publication_wait_budget(self.deadline)
+        return result
+
+    @contextmanager
+    def transaction(self) -> Iterator[Any]:
+        _require_publication_wait_budget(self.deadline)
+        with self.connection.transaction():
+            yield self
+            _require_publication_wait_budget(self.deadline)
+
+
+@contextmanager
+def _publication_wait_lookup(connection: Any, deadline: float | None) -> Iterator[Any]:
+    """Bound recovery-only SELECTs on the checkpoint owner's connection."""
+    if deadline is None:
+        yield connection
+        return
+    _require_publication_wait_budget(deadline)
+    with connection.transaction():
+        yield _PublicationWaitDB(connection, deadline)
+        _require_publication_wait_budget(deadline)
+    _require_publication_wait_budget(deadline)
 
 
 class DispatchPinExpired(R06PublishedEntryBlocked):
@@ -298,15 +360,21 @@ def _engines(bundles: tuple[Any, ...]) -> dict[str, UniversalEntryEngine]:
         engines[b.card.strategy_id] = UniversalEntryEngine(registry)
     return engines
 
-def _one_pin(readonly: Any, *, at: datetime, loaded: str) -> tuple[
+def _one_pin(readonly: Any, *, at: datetime, loaded: str,
+             publication_wait_deadline: float | None = None,
+             expected_session: str | None = None,
+             expected_producer: str | None = None) -> tuple[
     EntryPublicationPin, dict[str, dict[str, tuple[Any, ...]]], frozenset[str],
 ]:
+    _require_publication_wait_budget(publication_wait_deadline)
     with readonly.transaction():
         readonly.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         readonly.execute("SET LOCAL statement_timeout=20000")
-        if verify_current_entry_plan_scope(readonly) != FIVE:
+        db = (readonly if publication_wait_deadline is None else
+              _PublicationWaitDB(readonly, publication_wait_deadline))
+        if verify_current_entry_plan_scope(db) != FIVE:
             raise R06PublishedEntryBlocked("R06_PLAN_SCOPE_UNVERIFIED")
-        sessions = readonly.execute(
+        sessions = db.execute(
             "SELECT source_session_id,producer_release_commit "
             "FROM analytics.native_public_trade_source_sessions "
             "WHERE market_source_id=%s AND state='ACTIVE' "
@@ -317,13 +385,17 @@ def _one_pin(readonly: Any, *, at: datetime, loaded: str) -> tuple[
             raise R06PublishedEntryBlocked("R06_SOURCE_EPOCH_UNAVAILABLE")
         if len(sessions) != 1:
             raise R06PublishedEntryBlocked("R06_SOURCE_EPOCH_AMBIGUOUS")
+        if publication_wait_deadline is not None and (
+            sessions[0][0] != expected_session or sessions[0][1] != expected_producer
+        ):
+            raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_RECOVERY_IDENTITY_INVALID")
         accepted = verify_native_producer_code_compatibility(
             source_checkout=_SOURCE_CHECKOUT,
             claimed_producer_commit=sessions[0][1],
             loaded_consumer_commit=loaded,
         )
         pin = read_entry_publication_pin(
-            readonly, observed_at=at, accepted_producer_commits=accepted,
+            db, observed_at=at, accepted_producer_commits=accepted,
             max_publication_age=_FRESH, symbols=FIVE, intervals=("5", "15"),
             observer_closed_ref_wait=True,
         )
@@ -331,14 +403,15 @@ def _one_pin(readonly: Any, *, at: datetime, loaded: str) -> tuple[
             raise R06PublishedEntryBlocked("R06_MIXED_SOURCE_EPOCH")
         history = {
             sym: read_pinned_closed_seed(
-                readonly, pin=pin, symbol=sym,
+                db, pin=pin, symbol=sym,
                 required_counts=recovery_counts(
-                    readonly, session=pin.source_session_id, symbol=sym,
+                    db, session=pin.source_session_id, symbol=sym,
                     closed_at=datetime.fromisoformat(pin.closed_refs[sym]["5"]),
                     counts=dict(EXISTING_P90_COLD_COUNTS),
                 ),
             ) for sym in FIVE
         }
+    _require_publication_wait_budget(publication_wait_deadline)
     return pin, history, accepted
 
 def _checkpoints(
@@ -404,8 +477,9 @@ def _operator_geometry_projection(automata: dict[str, Any]) -> dict[str, dict[st
 def _observe_one(
     writer: Any, *, pin: EntryPublicationPin, history: dict[str, dict[str, tuple[Any, ...]]],
     source: Any, bundle: Any, engine: UniversalEntryEngine,
-    loaded: str, at: datetime,
+    loaded: str, at: datetime, publication_wait_deadline: float | None = None,
 ) -> int:
+    _require_publication_wait_budget(publication_wait_deadline)
     name = bundle.card.strategy_id
     saved = writer.execute(
         "SELECT causal_state,last_publication_id,bootstrap_source_at FROM "
@@ -439,6 +513,7 @@ def _observe_one(
     seed_windows: dict[tuple[str, datetime], dict[str, tuple[Any, ...]]] = {}
     def evaluate(event: Any, publication_id: int) -> None:
         nonlocal new_count
+        _require_publication_wait_budget(publication_wait_deadline)
         sym = event.symbol
         if sym not in automata or publication_id != pin.publication_id:
             raise R06PublishedEntryBlocked("R06_PUBLICATION_SYMBOL_OR_ID_MISMATCH")
@@ -487,6 +562,7 @@ def _observe_one(
                        != bundle.entry_plan.entry_plan_fingerprint
                 ):
                     raise R06PublishedEntryBlocked("R06_FINANCIAL_OR_CROSS_PLAN_EFFECT_FORBIDDEN")
+                _require_publication_wait_budget(publication_wait_deadline)
                 writer.execute(
                     "INSERT INTO strategy_entry.p90_r06_publication_observations "
                     "(strategy_id,strategy_version,source_session_id,"
@@ -501,6 +577,7 @@ def _observe_one(
                      encode_candidate_fact(signal_fact)),
                 )
                 new_count += 1
+    _require_publication_wait_budget(publication_wait_deadline)
     consumed = consume_pinned_entry_native_batch(
         writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
         strategy_id=name, strategy_version=VERSION,
@@ -524,6 +601,7 @@ def _observe_one(
     # Advancing its ID without moving native cursor is safe ONLY after the
     # pinned dispatcher proved there were no published native rows to commit.
     expected_id = pin.publication_id if consumed else saved[1]
+    _require_publication_wait_budget(publication_wait_deadline)
     result = writer.execute(
         "UPDATE strategy_entry.p90_scoped_native_consumer_checkpoints "
         "SET causal_state=%s::jsonb,last_publication_id=%s,checked_at=clock_timestamp() "
@@ -540,7 +618,7 @@ def _process_publication(
     writer: Any, *, pin: EntryPublicationPin,
     history: dict[str, dict[str, tuple[Any, ...]]], bundles: tuple[Any, ...],
     engines: dict[str, Any], commits: frozenset[str], loaded: str,
-    ttls: dict[str, timedelta],
+    ttls: dict[str, timedelta], publication_wait_deadline: float | None = None,
 ) -> tuple[int, dict[str, str]]:
     """Keep quiet/stale scopes stationary; never kill an unrelated scope.
 
@@ -549,17 +627,21 @@ def _process_publication(
     """
     signals = 0
     blocked: dict[str, str] = {}
+    _require_publication_wait_budget(publication_wait_deadline)
     with writer.transaction():
+        db = (writer if publication_wait_deadline is None else
+              _PublicationWaitDB(writer, publication_wait_deadline))
         # R06 remains SOURCE_ONLY/NO-ORDER, but after its future-only cursor is
         # established it must coexist with the separate Universal Entry
         # financial owner. The no-arm/no-exposure requirement is a cutover
         # gate, not a permanent prohibition on downstream Entry lifecycle.
         for bundle in bundles:
+            _require_publication_wait_budget(publication_wait_deadline)
             name = bundle.card.strategy_id
             symbols = tuple(sorted(ALLOWED_SYMBOLS[name]))
             at = datetime.now(UTC)
             source = read_scoped_native_source(
-                writer, symbols=symbols, accepted_producer_commits=commits,
+                db, symbols=symbols, accepted_producer_commits=commits,
                 observed_at=at, max_lag=min(ttls[sym] for sym in symbols),
             )
             if not source.ready:
@@ -571,18 +653,24 @@ def _process_publication(
             from operations.monitoring.r06_entry_resume import scope_waits_at_bootstrap
 
             if scope_waits_at_bootstrap(
-                writer, pin=pin, strategy=name, version=VERSION, symbols=symbols,
+                db, pin=pin, strategy=name, version=VERSION, symbols=symbols,
             ):
                 blocked[name] = "R06_SCOPE_AWAITING_POST_BOOTSTRAP_NATIVE_EVENT"
                 continue
             if not scope_geometry_ready(pin, symbols):
                 blocked[name] = "R06_SCOPE_AWAITING_CONFIRMED_CANDLE"
                 continue
+            _require_publication_wait_budget(publication_wait_deadline)
             _require_current_dispatch_pin(pin, source=source, at=at)
             signals += _observe_one(
-                writer, pin=pin, history=history, source=source, bundle=bundle,
+                db, pin=pin, history=history, source=source, bundle=bundle,
                 engine=engines[name], loaded=loaded, at=at,
+                **({"publication_wait_deadline": publication_wait_deadline}
+                   if publication_wait_deadline is not None else {}),
             )
+        # Both strategy updates are in this transaction. An expired wait
+        # rolls back the whole batch instead of advancing either cursor.
+        _require_publication_wait_budget(publication_wait_deadline)
     return signals, blocked
 
 
@@ -733,6 +821,7 @@ def run_pg_only(
     write_status(**status)
     closed_wait = ClosedRefWait()
     publication_wait_started: float | None = None
+    publication_wait_deadline: float | None = None
     publication_wait_id = 0
     publication_wait_evidence: dict[str, object] | None = None
     try:
@@ -759,9 +848,7 @@ def run_pg_only(
             bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)
             while not stopping:
                 at = datetime.now(UTC)
-                if (publication_wait_started is not None
-                        and time.monotonic()-publication_wait_started >= _DISPATCH_PIN_WAIT_SECONDS):
-                    raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED")
+                _require_publication_wait_budget(publication_wait_deadline)
                 if (pin_retry_started is not None
                         and time.monotonic()-pin_retry_started >= _DISPATCH_PIN_WAIT_SECONDS):
                     raise R06PublishedEntryBlocked("R06_DISPATCH_PIN_WAIT_EXPIRED")
@@ -769,11 +856,40 @@ def run_pg_only(
                     raise ClosedRefWaitExpired(closed_wait.evidence(time.monotonic()))
                 if not first_cursor_accepted and bootstrap_requires_safety:
                     _require_no_exposure_or_requests(writer)
-                if tuple(_exact_scope_identity(b) for b in _bundles(writer)) != original_scope:
-                    raise R06PublishedEntryBlocked("R06_ACTIVATION_OR_PLAN_IDENTITY_DRIFT")
+                with _publication_wait_lookup(writer, publication_wait_deadline) as db:
+                    if tuple(_exact_scope_identity(b) for b in _bundles(db)) != original_scope:
+                        raise R06PublishedEntryBlocked("R06_ACTIVATION_OR_PLAN_IDENTITY_DRIFT")
                 try:
-                    pin, history, commits = _one_pin(reader,at=at,loaded=loaded_commit)
+                    _require_publication_wait_budget(publication_wait_deadline)
+                    pin, history, commits = _one_pin(
+                        reader, at=at, loaded=loaded_commit,
+                        **({
+                            "publication_wait_deadline": publication_wait_deadline,
+                            "expected_session": accepted_epoch,
+                            "expected_producer": accepted_producer,
+                        } if publication_wait_deadline is not None else {}),
+                    )
+                    _require_publication_wait_budget(publication_wait_deadline)
+                    if publication_wait_deadline is not None:
+                        # A fresh-at-read-start pin may have aged during the
+                        # snapshot. Never accept it using the older wall clock.
+                        observed = datetime.now(UTC)
+                        if observed < pin.as_of_second:
+                            raise R06PublishedEntryBlocked("R06_PUBLICATION_RECOVERY_CLOCK_INVALID")
+                        if observed - pin.as_of_second > _FRESH:
+                            raise ObserverPublicationPending(
+                                pin.publication_id, pin.source_session_id,
+                                producer_release_commit=pin.producer_release_commit,
+                                publication_as_of=pin.as_of_second, observed_at=observed,
+                                max_age=_FRESH,
+                            )
                 except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending) as exc:
+                    _require_publication_wait_budget(publication_wait_deadline)
+                    if (publication_wait_deadline is not None
+                            and isinstance(exc, ObserverPublicationPending)
+                            and (exc.source_session_id != accepted_epoch
+                                 or exc.producer_release_commit != accepted_producer)):
+                        raise
                     if (isinstance(exc, ObserverPublicationPending)
                             and expired_pin is not None and pin_retry_started is not None
                             and exc.source_session_id == accepted_epoch
@@ -819,6 +935,9 @@ def run_pg_only(
                             raise
                         if publication_wait_started is None:
                             publication_wait_started = time.monotonic()
+                            publication_wait_deadline = (
+                                publication_wait_started + _PUBLICATION_AGE_WAIT_SECONDS
+                            )
                         publication_wait_id = exc.publication_id
                         publication_wait_evidence = {
                             "publication_id": publication_wait_id,
@@ -830,6 +949,7 @@ def run_pg_only(
                             "max_age_seconds": _FRESH.total_seconds(),
                             "wait_elapsed_seconds": time.monotonic()-publication_wait_started,
                         }
+                        _require_publication_wait_budget(publication_wait_deadline)
                         write_status(
                             state="R06_PG_NO_ORDER_DEGRADED", epoch_id=accepted_epoch,
                             active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
@@ -891,23 +1011,32 @@ def run_pg_only(
                         raise
                     time.sleep(1.0)
                     continue
+                _require_publication_wait_budget(publication_wait_deadline)
+                if publication_wait_deadline is not None and (
+                    pin.source_session_id != accepted_epoch
+                    or pin.producer_release_commit != accepted_producer
+                    or pin.publication_id <= publication_wait_id
+                ):
+                    raise R06PublishedEntryBlocked(
+                        "R06_PUBLICATION_AGE_RECOVERY_IDENTITY_INVALID"
+                    )
                 if first_cursor_accepted and accepted_epoch is not None and pin.source_session_id != accepted_epoch:
                     raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
-                if publication_wait_started is not None:
-                    if (
-                        pin.producer_release_commit != accepted_producer
-                        or pin.publication_id <= publication_wait_id
-                    ):
-                        raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_RECOVERY_IDENTITY_INVALID")
                 recovered = closed_wait.recovered(pin, now=time.monotonic())
                 if recovered is not None:
                     last_closed_recovery = {
                         **recovered, "recovery_publication_id": pin.publication_id,
                     }
                     _log_closed_ref("WAIT_RECOVERED", last_closed_recovery)
-                checkpoints = _checkpoints(
-                    writer,pin=pin,allow_new_epoch=not first_cursor_accepted,
-                )
+                with _publication_wait_lookup(writer, publication_wait_deadline) as db:
+                    checkpoints = _checkpoints(
+                        db,pin=pin,allow_new_epoch=not first_cursor_accepted,
+                    )
+                _require_publication_wait_budget(publication_wait_deadline)
+                if publication_wait_deadline is not None and (
+                    not checkpoints or any(r[3] != loaded_commit for r in checkpoints)
+                ):
+                    raise R06PublishedEntryBlocked("R06_PUBLICATION_AGE_RECOVERY_CHECKPOINT_DRIFT")
                 if not checkpoints:
                     # The no-arm/no-exposure gate is required only when a new
                     # future-only R06 decision epoch is being bootstrapped.
@@ -998,11 +1127,15 @@ def run_pg_only(
                     time.sleep(0.15)
                     continue
                 try:
+                    _require_publication_wait_budget(publication_wait_deadline)
                     signals, blocked = _process_publication(
                         writer, pin=pin, history=history, bundles=bundles,
                         engines=engines, commits=commits, loaded=loaded_commit, ttls=ttls,
+                        **({"publication_wait_deadline": publication_wait_deadline}
+                           if publication_wait_deadline is not None else {}),
                     )
                 except DispatchPinExpired as exc:
+                    _require_publication_wait_budget(publication_wait_deadline)
                     # The outer writer.transaction() has rolled back both
                     # strategy scopes, including source-only observations.
                     # Restore process-local engines from the unchanged plans.
@@ -1025,21 +1158,15 @@ def run_pg_only(
                     )
                     time.sleep(0.15)
                     continue
+                _require_publication_wait_budget(publication_wait_deadline)
                 pin_retry_started = None
                 expired_pin = None
                 prior_pub = pin.publication_id
                 accepted_producer = pin.producer_release_commit
-                if publication_wait_started is not None:
-                    print("R06_PUBLICATION_AGE_RECOVERED " + json.dumps({
-                        "last_rejected": publication_wait_evidence,
-                        "recovery_publication_id": pin.publication_id,
-                        "wait_elapsed_seconds": time.monotonic()-publication_wait_started,
-                    }, sort_keys=True), flush=True)
-                    publication_wait_started = None
-                    publication_wait_id = 0
-                    publication_wait_evidence = None
                 first_cursor_accepted = True
-                if recovered is not None or time.monotonic()-last_status > 2.0:
+                if (publication_wait_deadline is not None or recovered is not None
+                        or time.monotonic()-last_status > 2.0):
+                    _require_publication_wait_budget(publication_wait_deadline)
                     write_status(
                         state=_published_r06_observer_state(
                             blocked, tuple(b.card.strategy_id for b in bundles),
@@ -1058,6 +1185,16 @@ def run_pg_only(
                         },
                     )
                     last_status=time.monotonic()
+                if publication_wait_started is not None:
+                    print("R06_PUBLICATION_AGE_RECOVERED " + json.dumps({
+                        "last_rejected": publication_wait_evidence,
+                        "recovery_publication_id": pin.publication_id,
+                        "wait_elapsed_seconds": time.monotonic()-publication_wait_started,
+                    }, sort_keys=True), flush=True)
+                    publication_wait_started = None
+                    publication_wait_deadline = None
+                    publication_wait_id = 0
+                    publication_wait_evidence = None
                 time.sleep(0.15)
     except Exception as exc:
         # This status is a service/runtime log sink, not a secret store.

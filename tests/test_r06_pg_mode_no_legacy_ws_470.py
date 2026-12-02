@@ -1,5 +1,6 @@
 """R06 guard against still-connected legacy WebSocket in the PG-only route."""
 
+import ast
 import inspect
 
 from operations.monitoring import universal_entry_shadow
@@ -34,8 +35,44 @@ def test_r06_pg_only_status_reports_shared_market_source(monkeypatch):
 
     pg_source = inspect.getsource(r06_pg_only_entry.run_pg_only)
     assert '"fact_source_id":_SOURCE' in pg_source
-    # READY, both bounded waits, and terminal BLOCKED identify
-    # the same shared source; no additional WebSocket owner is introduced.
-    assert pg_source.count("fact_source_id=_SOURCE") == 4
-    assert 'reason="R06_DISPATCH_PIN_EXPIRED"' in pg_source
-    assert 'state="DEGRADED_WAITING_CLOSED_REF"' in pg_source
+    # Verify status semantics rather than a fragile literal occurrence count.
+    # Every direct transition must carry the same shared MarketSource identity.
+    calls = [
+        node for node in ast.walk(ast.parse(pg_source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "write_status" and any(k.arg == "state" for k in node.keywords)
+    ]
+    transitions = {}
+    for call in calls:
+        fields = {kw.arg: kw.value for kw in call.keywords}
+        assert ast.unparse(fields["fact_source_id"]) == "_SOURCE"
+        reason = fields["reason"]
+        key = reason.value if isinstance(reason, ast.Constant) else "terminal"
+        assert key not in transitions
+        transitions[key] = ast.unparse(fields["state"])
+    assert transitions == {
+        "R06_PUBLICATION_AGE_WAIT": "'R06_PG_NO_ORDER_DEGRADED'",
+        "R06_DISPATCH_PIN_EXPIRED": "'R06_PG_NO_ORDER_DEGRADED'",
+        "R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE": "'DEGRADED_WAITING_CLOSED_REF'",
+        "verified PG-only; NO financial Entry/Exit permissions":
+            "_published_r06_observer_state(blocked, tuple((b.card.strategy_id for b in bundles)))",
+        "terminal": "'BLOCKED'",
+    }
+    # Actual serializer, not a fabricated ready flag in a mock callback.
+    universal_entry_shadow._observer_status(
+        state="R06_PG_NO_ORDER_DEGRADED", epoch_id="epoch",
+        active_bundles=(), symbols=(), fact_source_id=r06_pg_only_entry._SOURCE,
+        reason="R06_PUBLICATION_AGE_WAIT",
+        sensor_status={"financial_ready": False, "last_accepted_publication_id": 17,
+                       "publication_age_wait": {
+                           "publication_as_of": "2026-12-02T12:08:25+00:00",
+                           "observed_at": "2026-12-02T12:08:31+00:00",
+                           "age_seconds": 6}},
+    )
+    assert captured["state"] == "R06_PG_NO_ORDER_DEGRADED"
+    assert captured["reason"] == "R06_PUBLICATION_AGE_WAIT"
+    assert captured["fact_source_id"] == "ms-bybit-mainnet-public-v1"
+    assert captured["observer_ready"] is False
+    assert captured["sensor_status"]["financial_ready"] is False
+    assert captured["sensor_status"]["last_accepted_publication_id"] == 17
+    assert captured["sensor_status"]["publication_age_wait"]["age_seconds"] == 6
