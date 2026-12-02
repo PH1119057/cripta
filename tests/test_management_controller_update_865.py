@@ -1,0 +1,164 @@
+"""Management closure upgrade: fault injection on disposable directories."""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from operations.infrastructure import management_controller_closure_865 as rail
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux directory exchange")
+
+
+class Crash(BaseException):
+    """Simulate loss of process without normal exception rollback."""
+
+
+@pytest.fixture
+def fixture(tmp_path, monkeypatch):
+    live = tmp_path / "controller"
+    live.mkdir()
+    state = tmp_path / "state"
+    state.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    unit = tmp_path / "controller.service"
+    marker = state / "MANAGEMENT_CONTROLLER_DEPLOY.json"
+    files = tuple(
+        (src, unit if dest == rail.UNIT else live / dest.name, mode)
+        for src, dest, mode in rail.FILES
+    )
+    old = {src: ("old:" + src).encode() for src, _, _ in files}
+    new = dict(old)
+    for src, _, _ in files:
+        if src in rail.UPDATE_FILES:
+            new[src] = ("# new:" + src).encode()
+    for src, dest, mode in files:
+        dest.write_bytes(old[src])
+        dest.chmod(mode)
+    monkeypatch.setattr(rail, "DIR", live)
+    monkeypatch.setattr(rail, "STATE", state)
+    monkeypatch.setattr(rail, "BACKUPS", backups)
+    monkeypatch.setattr(rail, "UNIT", unit)
+    monkeypatch.setattr(rail, "MARKER", marker)
+    monkeypatch.setattr(rail, "FILES", files)
+    monkeypatch.setattr(rail, "inactive", lambda: None)
+    monkeypatch.setattr(rail, "snapshot", lambda: {"protected": True})
+    monkeypatch.setattr(rail, "directory", lambda *args: None)
+    monkeypatch.setattr(rail, "normalize_unit", lambda props: {"unit": "inactive"})
+    monkeypatch.setattr(rail, "show", lambda *args: {})
+    monkeypatch.setattr(rail, "read_exact", lambda path, *args: path.read_bytes())
+
+    def write(path, raw, mode, gid=0):
+        with path.open("xb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        path.chmod(mode)
+        rail.syncdir(path.parent)
+
+    def replace_file(path, raw, mode, gid=0):
+        temp = path.with_name(path.name + ".test-tmp")
+        write(temp, raw, mode, gid)
+        os.replace(temp, path)
+        rail.syncdir(path.parent)
+
+    monkeypatch.setattr(rail, "write", write)
+    monkeypatch.setattr(rail, "replace_marker", replace_file)
+    monkeypatch.setattr(rail, "verify_controller_imports", lambda material: None)
+    monkeypatch.setattr(rail, "git", lambda *args: old[args[-1].split(":", 1)[1]])
+    proof = rail.record("a"*40, "b"*40, "c"*40, old, old, {})
+    write(marker, rail.canonical(proof), 0o640)
+    return live, marker, backups, files, old, new
+
+
+def invoke(fixture, fault=lambda point: None):
+    return rail.update_existing("d"*40, "e"*40, "f"*40, fixture[-1], 0, fault=fault)
+
+
+def assert_material(fixture, expected):
+    for src, path, _ in fixture[3]:
+        assert path.read_bytes() == expected[src]
+
+
+def journal(fixture):
+    return [json.loads(p.read_text()) for p in sorted(
+        (fixture[2] / ("management-closure-update-865-" + "d"*40)).glob("event-*.json")
+    )]
+
+
+def test_two_file_update_existing_marker(fixture):
+    result = invoke(fixture)
+    assert result["management_controller_commit"] == "d"*40
+    assert_material(fixture, fixture[-1])
+    assert json.loads(fixture[1].read_text()) == result
+    assert journal(fixture)[-1]["event"] == "COMMITTED"
+    assert invoke(fixture) == result
+
+
+@pytest.mark.parametrize("point", ["before_stage", "after_first_file", "after_second_file",
+                                   "before_exchange", "after_exchange", "before_identity",
+                                   "after_marker"])
+def test_fault_restores_whole_old_closure(fixture, point):
+    def fault(at):
+        if at == point:
+            raise OSError("fixture fault")
+    with pytest.raises(OSError):
+        invoke(fixture, fault)
+    assert_material(fixture, fixture[-2])
+    assert json.loads(fixture[1].read_text())["management_controller_commit"] == "a"*40
+    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+
+
+@pytest.mark.parametrize("point", ["after_first_file", "after_second_file", "after_exchange",
+                                   "after_marker"])
+def test_process_crash_reconciles_without_replaying(fixture, point):
+    def fault(at):
+        if at == point:
+            raise Crash()
+    with pytest.raises(Crash):
+        invoke(fixture, fault)
+    # At every boundary the live directory is an entire generation.
+    old, new = fixture[-2:]
+    observed = {src: path.read_bytes() for src, path, _ in fixture[3]}
+    assert observed in (old, new)
+    with pytest.raises(rail.Blocked, match="RECOVERED"):
+        invoke(fixture)
+    assert_material(fixture, old)
+    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+
+
+@pytest.mark.parametrize("point", ["rollback_before_exchange", "rollback_after_exchange"])
+def test_rollback_error_preserves_both_errors_and_recovery(fixture, point):
+    def fault(at):
+        if at in ("before_identity", point):
+            raise OSError(at)
+    with pytest.raises(rail.Blocked, match="ROLLBACK"):
+        invoke(fixture, fault)
+    events = journal(fixture)
+    assert any(e["event"] == "FAILED" for e in events)
+    assert events[-1]["event"] == "ROLLBACK_FAILED"
+    with pytest.raises(rail.Blocked, match="RECOVERED"):
+        invoke(fixture)
+    assert_material(fixture, fixture[-2])
+
+
+def test_mixed_live_generation_rejected_without_overwrite(fixture):
+    for src, path, _ in fixture[3]:
+        if src == sorted(rail.UPDATE_FILES)[0]:
+            path.write_bytes(fixture[-1][src])
+    with pytest.raises(rail.Blocked):
+        invoke(fixture)
+    assert json.loads(fixture[1].read_text())["management_controller_commit"] == "a"*40
+
+
+def test_loaded_verification_failure_rollback(fixture, monkeypatch):
+    def reject(material):
+        raise rail.Blocked("LOADED_IDENTITY_DRIFT")
+    monkeypatch.setattr(rail, "verify_controller_imports", reject)
+    with pytest.raises(rail.Blocked, match="LOADED_IDENTITY_DRIFT"):
+        invoke(fixture)
+    assert_material(fixture, fixture[-2])
