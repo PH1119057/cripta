@@ -69,15 +69,21 @@ class R06PolicyPairTests(unittest.TestCase):
             "contract": {"source_commit": g.R06_POLICY_COMMIT,
                          "consumer_cohort": g.GLOBAL, "owner": "ENTRY_R06",
                          "financial_authority": False, "files": dict(self.files)},
-            "consumers": {owner: {"component_commit": g.GLOBAL,
-                                  "cohort": g.GLOBAL, "root": str(g.GLOBAL_ROOT)}
-                          for owner in ("MAIN_CONSUMER", "SUB_CONSUMER")},
+            "consumers": {},
             "entry_commit": g.R06_POLICY_COMMIT,
             "gateway_commit": "a" * 40,
             "entry_files": dict(self.files),
             "gateway_files": dict(self.files),
             "source_files": dict(self.files),
         }
+
+        for pid, owner in enumerate(("MAIN_CONSUMER", "SUB_CONSUMER"), 10):
+            proof = {"pid": pid, "start_ticks": pid * 100,
+                     "component_commit": g.R06_POLICY_COMMIT, "cohort": g.GLOBAL,
+                     "root": str(g.ENTRY_R06_ROOT),
+                     "modules": {path: {"path": str(g.ENTRY_R06_ROOT / path), "sha256": sha}
+                                 for path, sha in self.files.items()}}
+            self.args["consumers"][owner] = {**proof, "loaded_policy": proof}
 
     def test_verified_pair_preserves_consumer_identity(self):
         before = deepcopy(self.args)
@@ -88,6 +94,9 @@ class R06PolicyPairTests(unittest.TestCase):
         self.assertIs(result["financial_authority"], False)
 
     def test_marker_only_pair_is_not_a_loaded_policy(self):
+        for owner in self.args["consumers"]:
+            self.args["consumers"][owner] = {"component_commit": g.GLOBAL,
+                                             "cohort": g.GLOBAL, "root": str(g.GLOBAL_ROOT)}
         with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_CONSUMER_IDENTITY"):
             g.verify_r06_policy_pair(**self.args)
 
@@ -110,7 +119,7 @@ class R06PolicyPairTests(unittest.TestCase):
                             g.verify_r06_policy_pair(**args)
 
     def test_consumer_identity_cannot_be_relabelled(self):
-        self.args["consumers"]["MAIN_CONSUMER"]["component_commit"] = g.R06_POLICY_COMMIT
+        self.args["consumers"]["MAIN_CONSUMER"]["component_commit"] = g.GLOBAL
         with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_CONSUMER_IDENTITY"):
             g.verify_r06_policy_pair(**self.args)
 
@@ -132,6 +141,8 @@ class R06PolicyPairTests(unittest.TestCase):
             root = Path(temp)
             payloads = {name: name.encode() for name in g.R06_POLICY_PATHS}
             payloads["src/bybit_workbench/__init__.py"] = b""
+            payloads[g.ENTRY_R06_WORKER] = b"worker"
+            payloads[g.ENTRY_R06_LEGACY_SCRIPT] = b"consumer"
             for name, payload in payloads.items():
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -157,7 +168,7 @@ class R06PolicyPairTests(unittest.TestCase):
             def git_read(_source, *args):
                 if args[0] == "rev-parse":
                     return tree.encode()
-                self.assertEqual(args, ("ls-tree", "-r", "-z", g.R06_POLICY_COMMIT, "--", "src"))
+                self.assertEqual(args, ("ls-tree", "-r", "-z", g.R06_POLICY_COMMIT, "--", *g.ENTRY_R06_SOURCE_PATHS))
                 return listing
 
             with (patch.object(g, "ENTRY_R06_ROOT", root),
