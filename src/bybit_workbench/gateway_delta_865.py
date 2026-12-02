@@ -26,11 +26,14 @@ from bybit_workbench.component_identity_planner import (
     require,
 )
 from bybit_workbench.gateway_live_components import (
+    ENTRY_R06_ROOT,
+    ENTRY_R06_WORKER,
     EXIT_ROOT,
     GLOBAL,
     GLOBAL_ROOT,
     MARKET_ROOT,
     OBSERVER_ROOT,
+    R06_POLICY_COMMIT,
     R06_POLICY_PATHS,
     RELEASE_STATE,
     gid,
@@ -236,7 +239,12 @@ def observe_delta(*, source: Path, head: str,
             continue
         if Path(path).stem in hits:
             continue
-        raw = git_read(source, "show", REVIEW_BASE + ":" + path)
+        reviewed_commit = row.get("reviewed_commit", REVIEW_BASE)
+        require(reviewed_commit == REVIEW_BASE or (
+            path == "operations/infrastructure/component_release_observer_dispatch_expiry_865.py"
+            and reviewed_commit == "278953b47024322628a37eaafb311b211f7f3897"),
+            "REVIEWED_SOURCE_RAIL_COMMIT:" + path)
+        raw = git_read(source, "show", reviewed_commit + ":" + path)
         require(git_blob(raw) == row["blob"], "REVIEWED_SOURCE_BLOB:" + path)
         reviewed[path] = row["blob"]
     for path, owner in contract["component_paths"].items():
@@ -277,8 +285,9 @@ def observe_delta(*, source: Path, head: str,
         require(gateway_files is not None and gateway_manifest_digest is not None
                 and gateway_commit is not None, "GATEWAY_ATTESTATION_MISSING")
         assert gateway_files is not None and gateway_manifest_digest is not None
-        if R06_POLICY_PATHS & set(delta):
-            require(R06_POLICY_PATHS.issubset(delta), "R06_POLICY_DELTA_INCOMPLETE")
+        entry_paths = R06_POLICY_PATHS | {ENTRY_R06_WORKER}
+        if entry_paths & set(delta):
+            require(entry_paths.issubset(delta), "R06_POLICY_DELTA_INCOMPLETE")
             assert gateway_manifest_digest is not None
             pair = verify_r06_pair_binding(
                 source=source, gateway_root=gateway_root, gateway_files=gateway_files,
@@ -293,6 +302,17 @@ def observe_delta(*, source: Path, head: str,
                 observations[path] = PathObservation(
                     delta[path], "ENTRY_R06", "COMPONENT_OWNED", expected, expected,
                     pair["entry_manifest_sha256"], pair["receipt_sha256"])
+            worker = contract["entry_worker"]
+            raw = git_read(source, "show", head + ":" + ENTRY_R06_WORKER)
+            expected = digest(raw)
+            require(worker == {"path": ENTRY_R06_WORKER, "sha256": expected}
+                    and raw == git_read(source, "show", R06_POLICY_COMMIT + ":" + ENTRY_R06_WORKER)
+                    and git_blob(raw) == delta[ENTRY_R06_WORKER]
+                    and digest((ENTRY_R06_ROOT / ENTRY_R06_WORKER).read_bytes()) == expected,
+                    "R06_POLICY_WORKER_BYTES")
+            observations[ENTRY_R06_WORKER] = PathObservation(
+                delta[ENTRY_R06_WORKER], "ENTRY_R06", "COMPONENT_OWNED",
+                expected, expected, pair["entry_manifest_sha256"], pair["receipt_sha256"])
         for path in contract["gateway_owned_paths"]:
             if path not in delta:
                 continue
