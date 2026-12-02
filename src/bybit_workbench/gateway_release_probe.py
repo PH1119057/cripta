@@ -351,7 +351,10 @@ def r06_preservation_snapshot() -> dict[str, Any]:
         _r06_read(db)
 
         def rows(query: str, params: tuple[Any, ...] = ()) -> list[Any]:
-            return json.loads(json.dumps(db.execute(query, params).fetchall(), default=str))
+            value = json.loads(json.dumps(db.execute(query, params).fetchall(), default=str))
+            if not isinstance(value, list):
+                raise RuntimeError("R06_PRESERVE_ROW_SET_INVALID")
+            return value
 
         sessions = rows("SELECT source_session_id,producer_release_commit "
                         "FROM analytics.native_public_trade_source_sessions WHERE state='ACTIVE'")
