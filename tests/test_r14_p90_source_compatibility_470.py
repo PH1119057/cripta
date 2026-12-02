@@ -45,6 +45,18 @@ def test_r14_860_new_trail_exact_r06_origin_bytes_and_negative_paths(
         current_hashes=reviewed,
     ) == reviewed
 
+    # The historical #860 vector remains frozen. The independently reviewed
+    # component adapter changes exactly one member, not the origin or prior hash.
+    historical = reviewed
+    reviewed = compat._REVIEWED_R06_COMPONENT_POLICY_865_SHA256
+    assert set(reviewed) == set(historical)
+    assert {p for p in reviewed if reviewed[p] != historical[p]} == {
+        "universal_entry/r06_financial_promotion.py"}
+    assert compat._reviewed_delta_for_origin(
+        set(reviewed), origin_commit=compat._REVIEWED_R06_SOURCE_ORIGIN,
+        current_hashes=reviewed,
+    ) == reviewed
+
     # Windows worktrees may have CRLF while immutable Git blobs use LF.
     # R14 binds Git-object bytes, not platform-specific checkout bytes.
     git_root = Path(__file__).resolve().parents[1]
