@@ -26,7 +26,7 @@ from bybit_workbench.component_identity_planner import (
 
 GLOBAL = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 MARKET = "b41a00ebd84d1b9d46a8d35e8766c90600192992"
-OBSERVER = "f77943c3695f4d297d11c2053f4a720ffad33522"
+OBSERVER = "bcfeb2860e88deb38e0fa113ef136901459b8f4a"
 EXIT = "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869"
 BASE = Path("/srv/cripta")
 RELEASE_STATE = Path("/var/lib/cripta/release")
@@ -60,7 +60,7 @@ SPECS = (
         "operations/monitoring/native_public_trade_source.py", MARKET,
         str(MARKET_ROOT / "src") + ":" + str(MARKET_ROOT)),
     ComponentSpec("OBSERVER", OBSERVER, OBSERVER_ROOT, "COMPONENT_MANIFEST.json",
-        "a6799127cc3fc7200a5703a1b78ce06646c58998155192482a7064578b64be7f",
+        "77360f8461b8503e1ac0ec1c41e39b971758c1ae90e215aff34175a5fe79c4f7",
         0o550, 0o440, "cripta-universal-entry-observer.service",
         "operations/monitoring/universal_entry_shadow.py", OBSERVER,
         str(OBSERVER_ROOT / "src") + ":" + str(OBSERVER_ROOT), "source_sha256"),
@@ -231,7 +231,9 @@ def check_loaded(*, unit: str, root: Path, script: str, cohort: str,
             "cohort": cohort, "root": str(root), "entrypoint": script}
 
 
-def observe_components() -> dict[str, dict[str, Any]]:
+def observe_components(
+    *, entry_receipts: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Observe actual root-owned manifests and actual current processes."""
     result: dict[str, dict[str, Any]] = {}
     for spec in SPECS:
@@ -252,16 +254,45 @@ def observe_components() -> dict[str, dict[str, Any]]:
             and (current / "INSTALLED_COMMIT").read_text().strip() == GLOBAL
             and (RELEASE_STATE / "INSTALLED_COMMIT").read_text().strip() == GLOBAL,
             "GLOBAL_RUNTIME_IDENTITY")
+    if entry_receipts is None and (ENTRY_R06_DEPLOY.exists() or ENTRY_R06_DEPLOY.is_symlink()):
+        from bybit_workbench.component_identity_planner import canonical
+        receipt = json.loads(read_root_file(ENTRY_R06_DEPLOY, gid=gid(), mode=0o640))
+        payload = {k: v for k, v in receipt.items() if k != "seal_sha256"}
+        require(receipt.get("schema") == "CRIPTA_ENTRY_R06_PAIR_V2"
+                and receipt.get("seal_sha256") == digest(canonical(payload)),
+                "R06_POLICY_LOADED_RECEIPT_SEAL")
+        entry_receipts = receipt.get("consumers")
+        require(isinstance(entry_receipts, dict), "R06_POLICY_LOADED_RECEIPTS_MISSING")
+    if entry_receipts is None:
+        require(not ENTRY_R06_ACTIVE.exists() and not ENTRY_R06_ACTIVE.is_symlink(),
+                "R06_POLICY_LINK_WITHOUT_LOADED_RECEIPT")
+    else:
+        require(set(entry_receipts) == {"MAIN_CONSUMER", "SUB_CONSUMER"},
+                "R06_POLICY_LOADED_RECEIPT_SCOPE")
     for owner, unit in zip(("MAIN_CONSUMER", "SUB_CONSUMER"), UNITS, strict=True):
-        script = "operations/connectivity/universal_entry_consumer.py"
-        prefix = [str(current / ".venv/bin/python"), str(current / script)]
-        if owner == "SUB_CONSUMER":
-            prefix.append("--sub-account=" + SUB)
-        live = check_loaded(unit=unit, root=GLOBAL_ROOT, script=script, cohort=GLOBAL,
-                            component=None, pythonpath=str(current / "src") + ":" +
-                            str(current / ".venv/lib/python3.12/site-packages"),
-                            argv_prefix=prefix, command_prefix=prefix)
-        result[owner] = {**live, "component_commit": GLOBAL}
+        if entry_receipts is None:
+            script = "operations/connectivity/universal_entry_consumer.py"
+            prefix = [str(current / ".venv/bin/python"), str(current / script)]
+            if owner == "SUB_CONSUMER":
+                prefix.append("--sub-account=" + SUB)
+            live = check_loaded(unit=unit, root=GLOBAL_ROOT, script=script, cohort=GLOBAL,
+                                component=None, pythonpath=str(current / "src") + ":" +
+                                str(current / ".venv/lib/python3.12/site-packages"),
+                                argv_prefix=prefix, command_prefix=prefix)
+            result[owner] = {**live, "component_commit": GLOBAL}
+        else:
+            script = ENTRY_R06_WORKER
+            root = ENTRY_R06_ROOT
+            prefix = [str(root / ".venv/bin/python"), "-B", str(root / script)]
+            if owner == "SUB_CONSUMER":
+                prefix.append("--sub-account=" + SUB)
+            live = check_loaded(unit=unit, root=root, script=script, cohort=GLOBAL,
+                                component=None, pythonpath=str(root / "src") + ":" + str(root),
+                                argv_prefix=prefix, command_prefix=prefix)
+            proof = entry_receipts[owner]
+            validate_loaded_policy(live, proof, root=root)
+            result[owner] = {**live, "component_commit": R06_POLICY_COMMIT,
+                             "loaded_policy": proof}
     return result
 
 
@@ -270,8 +301,12 @@ def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
                   now: datetime) -> None:
     require(SHA.fullmatch(global_commit) is not None, "GLOBAL_COHORT_FORMAT")
     for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
-        require(identities.get(owner, {}).get("component_commit") == global_commit
-                and identities[owner].get("cohort") == global_commit,
+        row = identities.get(owner, {})
+        require(row.get("cohort") == global_commit
+                and (row.get("component_commit") == global_commit
+                     or (row.get("component_commit") == R06_POLICY_COMMIT
+                         and row.get("root") == str(ENTRY_R06_ROOT)
+                         and isinstance(row.get("loaded_policy"), dict))),
                 "CONSUMER_COHORT_MISMATCH:" + owner)
     observer = identities.get("OBSERVER", {})
     exit_owner = identities.get("EXIT", {})
@@ -293,7 +328,7 @@ def check_cohorts(identities: dict[str, dict[str, Any]], *, global_commit: str,
                 "STALE_COMPONENT_STATUS:" + label)
 
 
-R06_POLICY_COMMIT = "8928e599d8b778ea8223e1119bda27b828017b01"
+R06_POLICY_COMMIT = "0588457f4637a445e889c55114962359a623fb8b"
 R06_POLICY_PATHS = frozenset({
     "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
     "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py",
@@ -301,7 +336,7 @@ R06_POLICY_PATHS = frozenset({
 
 
 def verify_r06_policy_pair(
-    *, contract: dict[str, Any], consumers: dict[str, dict[str, Any]],
+    *, contract: dict[str, Any], consumers: dict[str, dict[str, Any]] | None,
     entry_commit: str, gateway_commit: str,
     entry_files: dict[str, str], gateway_files: dict[str, str],
     source_files: dict[str, str],
@@ -322,12 +357,26 @@ def verify_r06_policy_pair(
     require(entry_commit == R06_POLICY_COMMIT
             and SHA.fullmatch(gateway_commit) is not None,
             "R06_POLICY_COMPONENT_IDENTITY")
-    for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
-        row = consumers.get(owner, {})
-        require(row.get("cohort") == GLOBAL
-                and row.get("component_commit") == GLOBAL
-                and row.get("root") == str(GLOBAL_ROOT),
-                "R06_POLICY_CONSUMER_IDENTITY:" + owner)
+    if consumers is not None:
+        for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
+            row = consumers.get(owner, {})
+            proof = row.get("loaded_policy", {})
+            require(row.get("cohort") == GLOBAL
+                    and row.get("component_commit") == R06_POLICY_COMMIT
+                    and row.get("root") == str(ENTRY_R06_ROOT)
+                    and isinstance(proof, dict)
+                    and proof.get("pid") == row.get("pid") and type(row.get("pid")) is int
+                    and row["pid"] > 0
+                    and proof.get("start_ticks") == row.get("start_ticks")
+                    and type(row.get("start_ticks")) is int and row["start_ticks"] > 0
+                    and proof.get("component_commit") == R06_POLICY_COMMIT
+                    and proof.get("root") == str(ENTRY_R06_ROOT)
+                    and proof.get("cohort") == GLOBAL,
+                    "R06_POLICY_CONSUMER_IDENTITY:" + owner)
+            require(all(proof.get("modules", {}).get(path) ==
+                        {"path": str(ENTRY_R06_ROOT / path), "sha256": entry_files.get(path)}
+                        for path in R06_POLICY_PATHS),
+                    "R06_POLICY_CONSUMER_MODULE_BYTES:" + owner)
     expected = contract["files"]
     require(isinstance(expected, dict) and set(expected) == R06_POLICY_PATHS
             and set(source_files) == R06_POLICY_PATHS, "R06_POLICY_PATH_SET")
@@ -345,6 +394,27 @@ def verify_r06_policy_pair(
 
 ENTRY_R06_ROOT = BASE / "components/entry_r06/releases" / R06_POLICY_COMMIT
 ENTRY_R06_MANIFEST = "ENTRY_R06_POLICY_MANIFEST.json"
+ENTRY_R06_WORKER = "operations/connectivity/entry_r06_component_worker.py"
+ENTRY_R06_LEGACY_SCRIPT = "operations/connectivity/universal_entry_consumer.py"
+ENTRY_R06_SOURCE_PATHS = ("src", ENTRY_R06_WORKER, ENTRY_R06_LEGACY_SCRIPT)
+
+
+def validate_loaded_policy(live: dict[str, Any], proof: dict[str, Any], *, root: Path) -> None:
+    """Join a real process's startup evidence to immutable artifact bytes."""
+    require(set(proof) == {"component_commit", "cohort", "root", "pid", "start_ticks",
+                           "manifest_sha256", "modules"}
+            and proof["component_commit"] == root.name and proof["cohort"] == GLOBAL
+            and proof["root"] == str(root) and proof["pid"] == live["pid"]
+            and proof["start_ticks"] == live["start_ticks"]
+            and proof["manifest_sha256"] == file_digest(root / ENTRY_R06_MANIFEST, 0o440),
+            "R06_POLICY_LOADED_RECEIPT_IDENTITY")
+    paths = R06_POLICY_PATHS | {ENTRY_R06_LEGACY_SCRIPT}
+    require(isinstance(proof["modules"], dict) and set(proof["modules"]) == paths,
+            "R06_POLICY_LOADED_MODULE_SET")
+    for name in sorted(paths):
+        require(proof["modules"][name] == {"path": str(root / name),
+                "sha256": file_digest(root / name, 0o440)},
+                "R06_POLICY_LOADED_MODULE_BYTES:" + name)
 
 
 def verify_entry_r06_manifest(
@@ -373,7 +443,8 @@ def verify_entry_r06_manifest(
     tree, count = tree_digest(root, skip=ENTRY_R06_MANIFEST)
     require((tree, count) == (row["tree_sha256"], row["tree_entries"]),
             "R06_POLICY_TREE_DRIFT")
-    listing = git_read(source, "ls-tree", "-r", "-z", R06_POLICY_COMMIT, "--", "src")
+    listing = git_read(source, "ls-tree", "-r", "-z", R06_POLICY_COMMIT, "--",
+                       *ENTRY_R06_SOURCE_PATHS)
     expected: dict[str, str] = {}
     for record in listing.split(b"\0"):
         if not record:
@@ -385,9 +456,11 @@ def verify_entry_r06_manifest(
         expected[raw_name.decode()] = blob
     files = row["source_files"]
     require(isinstance(files, dict) and set(files) == set(expected)
-            and R06_POLICY_PATHS.issubset(files), "R06_POLICY_SOURCE_CLOSURE")
+            and (R06_POLICY_PATHS | {ENTRY_R06_WORKER, ENTRY_R06_LEGACY_SCRIPT}).issubset(files),
+            "R06_POLICY_SOURCE_CLOSURE")
     actual = {path.relative_to(root).as_posix() for path in root.rglob("*")
-              if path.is_file() or path.is_symlink()}
+              if (path.is_file() or path.is_symlink())
+              and ".venv" not in path.relative_to(root).parts}
     require(actual == set(expected) | {ENTRY_R06_MANIFEST}, "R06_POLICY_EXTRA_OR_MISSING_FILE")
     policy = contract["files"]
     require(isinstance(policy, dict) and set(policy) == R06_POLICY_PATHS,
@@ -410,9 +483,9 @@ ENTRY_R06_DEPLOY = RELEASE_STATE / "ENTRY_R06_POLICY_DEPLOY.json"
 def build_r06_pair_receipt(
     *, source: Path, gateway_root: Path, gateway_files: dict[str, str],
     gateway_manifest_sha256: str, contract: dict[str, Any],
-    consumers: dict[str, dict[str, Any]],
+    consumers: dict[str, dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    """Bind the two verified immutable closures to actual global consumers."""
+    """Separate sealed candidate bytes from actually loaded pair evidence."""
     from bybit_workbench.component_identity_planner import DIGEST, git_read
 
     require(gateway_root.parent == BASE / "components/gateway/releases"
@@ -430,9 +503,14 @@ def build_r06_pair_receipt(
         contract=contract, consumers=consumers, entry_commit=R06_POLICY_COMMIT,
         gateway_commit=gateway_root.name, entry_files=entry_files,
         gateway_files=gateway_files, source_files=source_files)
-    return {"schema": "CRIPTA_ENTRY_R06_PAIR_V1", "entry_root": str(ENTRY_R06_ROOT),
-            "entry_manifest_sha256": manifest_hash, "gateway_root": str(gateway_root),
-            "gateway_manifest_sha256": gateway_manifest_sha256, "compatibility": pair}
+    result = {"schema": "CRIPTA_ENTRY_R06_CANDIDATE_V1" if consumers is None
+              else "CRIPTA_ENTRY_R06_PAIR_V2", "entry_root": str(ENTRY_R06_ROOT),
+              "entry_manifest_sha256": manifest_hash, "gateway_root": str(gateway_root),
+              "gateway_manifest_sha256": gateway_manifest_sha256, "compatibility": pair}
+    if consumers is not None:
+        result["consumers"] = {owner: consumers[owner]["loaded_policy"]
+                               for owner in ("MAIN_CONSUMER", "SUB_CONSUMER")}
+    return result
 
 
 def verify_r06_pair_binding(
