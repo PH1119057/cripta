@@ -8,6 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from operations.infrastructure.market_source_stall_successor_865 import (
+    normalize_historical_blob,
+)
+
 if sys.platform != "linux":
     pytest.skip("root-owned systemd component release requires Linux", allow_module_level=True)
 
@@ -110,7 +114,7 @@ def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
     }
     for relative, (old_sha, new_sha) in source._OVERLAYS.items():
         assert old_sha != new_sha
-        data = (ROOT / relative).read_bytes()
+        data = normalize_historical_blob(relative, (ROOT / relative).read_bytes())
         if relative == source._ADAPTER:
             # v2 remains pinned to b6fdfcfa. The sole reviewed subsequent
             # #865 clock fix must reverse to the exact original v2 bytes.

@@ -1,0 +1,420 @@
+{
+  "base_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "base_component_manifest_sha256": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
+  "base_component_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
+  "base_physical_overlay": {
+    "src/bybit_workbench/market_data/bybit_daily_price_archive_audit.py": {
+      "git": [
+        "100644",
+        "71aabdf17d6188adc4ff48d60a98b1b0c77b6f1a"
+      ],
+      "installed": [
+        "100644",
+        "0171218210c22e25b94f9a725147ddd295ffd215"
+      ]
+    }
+  },
+  "base_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
+  "dependency_sha256": "67578b30e48fb074d81d85d33a85ee2c9737b631c138654600d34d4fc6397484",
+  "inherited_git_delta": {
+    "operations/monitoring/r06_pg_only_entry.py": {
+      "new": [
+        "100644",
+        "79a43ceac2c44e920e22630f61d61df54178b57e"
+      ],
+      "old": [
+        "100644",
+        "9968400c4e4c5ef9447bf8c71a388a914ab3b983"
+      ]
+    },
+    "src/bybit_workbench/component_identity_planner.py": {
+      "new": [
+        "100644",
+        "55f8ceeb4f05313c0bf4aa482e961174dcba495c"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/gateway_compatibility_865.json": {
+      "new": [
+        "100644",
+        "a434b11c55fecba701045294f7b43f1813c62cde"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/gateway_component_manifest.py": {
+      "new": [
+        "100644",
+        "f989315ba6a0f6afa48fb5aa0a051d15d366b1ce"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/gateway_delta_865.py": {
+      "new": [
+        "100644",
+        "d6a80b47a21ec0c9b7bac6a30787954e37e4b2a1"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/gateway_live_components.py": {
+      "new": [
+        "100644",
+        "c050b802de24586ae668eb1e29d584b4c47f9f77"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/gateway_release_probe.py": {
+      "new": [
+        "100644",
+        "64e369686215fdb0e2b2259df7eec84d851d40bc"
+      ],
+      "old": null
+    },
+    "src/bybit_workbench/market_data/entry_publication_reader.py": {
+      "new": [
+        "100644",
+        "1405f183a37ebe88b774a82e082f7f6c6f348106"
+      ],
+      "old": [
+        "100644",
+        "5761520f0aa965192a4f03576e1d57d19b85862f"
+      ]
+    },
+    "src/bybit_workbench/p90l90_real_prearm_evidence.py": {
+      "new": [
+        "100644",
+        "dc9ecddf5eaaee2b0e01dd757e54700b809455aa"
+      ],
+      "old": [
+        "100644",
+        "9ba60ed992a6d57633525211ba702c01aa72916a"
+      ]
+    },
+    "src/bybit_workbench/source_live_identity.py": {
+      "new": [
+        "100644",
+        "4a9cdfc05366f1acf30e0fe3e8235a0c81620eb2"
+      ],
+      "old": [
+        "100644",
+        "2bbb01de9a67d19bc3f111e0c43c61a925412bac"
+      ]
+    },
+    "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py": {
+      "new": [
+        "100644",
+        "9528f5b85f9909ff80bd94d3700d868c20be3fb3"
+      ],
+      "old": [
+        "100644",
+        "bdc8a5c88ad86acf33e3a190b97a1c4f8b81385f"
+      ]
+    },
+    "src/bybit_workbench/universal_entry/r06_financial_promotion.py": {
+      "new": [
+        "100644",
+        "4460b9293733224712734bc3fbdaa5c6aeacb64a"
+      ],
+      "old": [
+        "100644",
+        "62c7fb38556f04f2df8727beaa62099946b45b6d"
+      ]
+    }
+  },
+  "pre_diagnostics_main": "ddec22ea796160dfa45a81fb60445b0e2e5d8ea6",
+  "runtime_delta": {
+    "operations/monitoring/native_public_trade_source.py": {
+      "new_blob": "ae01eb0e358b7bdc54c9bccd24e83dfffb8c17ff",
+      "old_blob": "c5da085817d2588252932bb5857835ed8ce7cb7a",
+      "reverse": [
+        {
+          "end": 45,
+          "new": ")\nfrom bybit_workbench.market_data.source_stall_diagnostics import (\n    SourceStallDiagnostics,\n    diagnostic_event,\n",
+          "old": "",
+          "start": 41
+        },
+        {
+          "end": 437,
+          "new": "    diagnostics: SourceStallDiagnostics | None = None,\n",
+          "old": "",
+          "start": 436
+        },
+        {
+          "end": 443,
+          "new": "    diagnostic_event(diagnostics, \"transaction_start\", \"NATIVE\")\n    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"NATIVE_TRANSACTION_BEGIN\")\n",
+          "old": "",
+          "start": 441
+        },
+        {
+          "end": 445,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"NATIVE_FRAME_INSERT\")\n",
+          "old": "",
+          "start": 444
+        },
+        {
+          "end": 515,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"NATIVE_COMMIT\")\n    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"NATIVE_COMMITTED\")\n    diagnostic_event(diagnostics, \"transaction_end\", \"NATIVE\")\n    diagnostic_event(diagnostics, \"native_committed\", facts)\n",
+          "old": "",
+          "start": 511
+        }
+      ]
+    },
+    "operations/monitoring/public_market_source_union_capture.py": {
+      "new_blob": "97a239ec72b13c837ac93682646d1b8164da570e",
+      "old_blob": "d22c3078e699430900c2e52ca451be2a5c5de916",
+      "reverse": [
+        {
+          "end": 87,
+          "new": ")\nfrom bybit_workbench.market_data.source_stall_diagnostics import (\n    SourceStallDiagnostics,\n    diagnostic_event,\n    start_source_stall_diagnostics,\n",
+          "old": "",
+          "start": 82
+        },
+        {
+          "end": 1134,
+          "new": "    diagnostics: SourceStallDiagnostics | None = None\n\n",
+          "old": "",
+          "start": 1132
+        },
+        {
+          "end": 1145,
+          "new": "            diagnostic_event(diagnostics, \"stage\", product, \"READER_LOOP\")\n",
+          "old": "",
+          "start": 1144
+        },
+        {
+          "end": 1195,
+          "new": "                    diagnostic_event(diagnostics, \"stage\", product, \"BUFFERED_FRAME\")\n",
+          "old": "",
+          "start": 1194
+        },
+        {
+          "end": 1198,
+          "new": "                    diagnostic_event(diagnostics, \"stage\", product, \"WS_RECEIVE\")\n",
+          "old": "",
+          "start": 1197
+        },
+        {
+          "end": 1207,
+          "new": "                    diagnostic_event(diagnostics, \"stage\", product, \"WS_JSON_DECODE\")\n",
+          "old": "",
+          "start": 1206
+        },
+        {
+          "end": 1210,
+          "new": "                diagnostic_event(diagnostics, \"receive\", product, item)\n                diagnostic_event(diagnostics, \"stage\", product, \"READER_LOOP\")\n",
+          "old": "",
+          "start": 1208
+        },
+        {
+          "end": 1254,
+          "new": "                        diagnostic_event(diagnostics, \"stage\", product, \"ENQUEUE\")\n                        diagnostic_event(diagnostics, \"enqueue\", frame)\n                        accepted = _enqueue_source_frame(\n",
+          "old": "                        if not _enqueue_source_frame(\n",
+          "start": 1251
+        },
+        {
+          "end": 1259,
+          "new": "                        )\n                        diagnostic_event(diagnostics, \"stage\", product, \"READER_LOOP\")\n                        if not accepted:\n",
+          "old": "                        ):\n",
+          "start": 1256
+        },
+        {
+          "end": 1565,
+          "new": "    if publish_seconds and not closed_only:\n        diagnostics = start_source_stall_diagnostics(\n            root=native.STATE_ROOT, session=session, release=producer_release_commit,\n            connection=connection, dsn=native.DATABASE_DSN,\n            required_queue=required_pipe, optional_queue=optional_pipe,\n        )\n",
+          "old": "",
+          "start": 1559
+        },
+        {
+          "end": 1569,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"LOOP_MAINTENANCE\")\n",
+          "old": "",
+          "start": 1568
+        },
+        {
+          "end": 1583,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"DEQUEUE\")\n",
+          "old": "",
+          "start": 1582
+        },
+        {
+          "end": 1586,
+          "new": "            diagnostic_event(diagnostics, \"dequeue\", frame)\n            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"FRAME_ROUTE\")\n",
+          "old": "",
+          "start": 1584
+        },
+        {
+          "end": 1615,
+          "new": "                        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"NATIVE_DECODE\")\n",
+          "old": "",
+          "start": 1614
+        },
+        {
+          "end": 1620,
+          "new": "                        diagnostic_event(diagnostics, \"native_decoded\", facts)\n",
+          "old": "",
+          "start": 1619
+        },
+        {
+          "end": 1624,
+          "new": "                            **({\"diagnostics\": diagnostics} if diagnostics is not None else {}),\n",
+          "old": "",
+          "start": 1623
+        },
+        {
+          "end": 1626,
+          "new": "                        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"R09_MIRROR\")\n",
+          "old": "",
+          "start": 1625
+        },
+        {
+          "end": 1642,
+          "new": "                    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"CLOSED_KLINE_WRITE\")\n",
+          "old": "",
+          "start": 1641
+        },
+        {
+          "end": 1671,
+          "new": "                diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"COMPACT_DECODE\")\n",
+          "old": "",
+          "start": 1670
+        },
+        {
+          "end": 1741,
+          "new": "                diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"COMPACT_APPLY\")\n",
+          "old": "",
+          "start": 1740
+        },
+        {
+          "end": 1809,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"QUALITY_FLUSH\")\n",
+          "old": "",
+          "start": 1808
+        },
+        {
+          "end": 1813,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"REST_WRITE\")\n",
+          "old": "",
+          "start": 1812
+        },
+        {
+          "end": 1864,
+          "new": "                        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"CLOSED_REPAIR_COMMIT\")\n",
+          "old": "",
+          "start": 1863
+        },
+        {
+          "end": 1906,
+          "new": "                diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"CLOSED_REPAIR_PLAN\")\n",
+          "old": "",
+          "start": 1905
+        },
+        {
+          "end": 1930,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"COMPACT_BUILD\")\n",
+          "old": "",
+          "start": 1929
+        },
+        {
+          "end": 1934,
+          "new": "                diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"COMPACT_WRITE\")\n",
+          "old": "",
+          "start": 1933
+        },
+        {
+          "end": 1949,
+          "new": "                if current_second != last_published_second:\n                    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"OPTIONAL_ORIGINAL_FLUSH\")\n",
+          "old": "",
+          "start": 1947
+        },
+        {
+          "end": 1965,
+          "new": "                        **({\"diagnostics\": diagnostics} if diagnostics is not None else {}),\n",
+          "old": "",
+          "start": 1964
+        },
+        {
+          "end": 1975,
+          "new": "                diagnostic_event(diagnostics, \"publication_candidate\", None)\n",
+          "old": "",
+          "start": 1974
+        },
+        {
+          "end": 1981,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"TERMINAL_CLEANUP\")\n",
+          "old": "",
+          "start": 1980
+        },
+        {
+          "end": 2016,
+          "new": "        diagnostic_event(diagnostics, \"finish\")\n",
+          "old": "",
+          "start": 2015
+        }
+      ]
+    },
+    "src/bybit_workbench/market_data/market_publication.py": {
+      "new_blob": "4afdd254a8d5d90f6a035a1d4f92a27ebe887bf8",
+      "old_blob": "56a7717cc0a4742bc3a6f5f30d6afa2ae4dbd0cd",
+      "reverse": [
+        {
+          "end": 38,
+          "new": "from bybit_workbench.market_data.source_stall_diagnostics import (\n    SourceStallDiagnostics,\n    diagnostic_event,\n)\n",
+          "old": "",
+          "start": 34
+        },
+        {
+          "end": 68,
+          "new": "    diagnostics: SourceStallDiagnostics | None = None,\n",
+          "old": "",
+          "start": 67
+        },
+        {
+          "end": 111,
+          "new": "    diagnostic_event(diagnostics, \"transaction_start\", \"PUBLICATION\")\n    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_TRANSACTION_BEGIN\")\n",
+          "old": "",
+          "start": 109
+        },
+        {
+          "end": 113,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_BUILD\")\n",
+          "old": "",
+          "start": 112
+        },
+        {
+          "end": 256,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_INSERT\")\n",
+          "old": "",
+          "start": 255
+        },
+        {
+          "end": 306,
+          "new": "        diagnostic_event(diagnostics, \"publication_candidate\", row)\n",
+          "old": "",
+          "start": 305
+        },
+        {
+          "end": 308,
+          "new": "            diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_GUARD_WAIT\")\n",
+          "old": "",
+          "start": 307
+        },
+        {
+          "end": 315,
+          "new": "        # The only work under the guard is the existing COMMIT and a\n        # non-I/O scalar marker. No ownership wrapper or extra SQL.\n        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_COMMIT\")\n    diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_COMMITTED\")\n    diagnostic_event(diagnostics, \"transaction_end\", \"PUBLICATION\")\n    diagnostic_event(diagnostics, \"publication_committed\", row)\n",
+          "old": "",
+          "start": 309
+        },
+        {
+          "end": 321,
+          "new": "        diagnostic_event(diagnostics, \"stage\", \"WRITER\", \"PUBLICATION_RECEIPT\")\n",
+          "old": "",
+          "start": 320
+        }
+      ]
+    },
+    "src/bybit_workbench/market_data/source_stall_diagnostics.py": {
+      "new_blob": "e7dad2efb00867de041fef7036e96d854c1c296b",
+      "old_blob": null,
+      "reverse": []
+    }
+  },
+  "schema": 1
+}

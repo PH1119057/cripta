@@ -6,6 +6,7 @@ import os
 import queue
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -292,3 +293,135 @@ def test_periodic_and_terminal_snapshots_are_bounded_and_replace_only(witness, t
         assert body["active_stall"]["STALL_DURATION"] == 20
         assert body["terminal"] == ("terminal" in path.name)
         assert body["trading_effect"] == "NONE"
+
+
+
+def test_platform_adapter_blocks_missing_posix_operations(tmp_path, monkeypatch):
+    monkeypatch.setenv(diag._ENABLED, "ENABLED")
+    monkeypatch.setattr(diag.os, "name", "nt")
+    assert diag._posix_file_ops() is None
+    assert diag.start_source_stall_diagnostics(
+        root=tmp_path, session=SESSION, release=RELEASE, connection=object(), dsn="unused",
+        required_queue=object(), optional_queue=object(),
+    ) is None
+
+
+def test_enabled_sampler_one_readonly_connection_and_no_ownership(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv(diag._ENABLED, "ENABLED")
+    if diag._posix_file_ops() is None:
+        assert diag.start_source_stall_diagnostics(
+            root=tmp_path, session=SESSION, release=RELEASE, connection=object(), dsn="unused",
+            required_queue=object(), optional_queue=object(),
+        ) is None
+        return
+    sample = threading.Event()
+    connections = []
+    commands = []
+
+    class ReadOnly:
+        def execute(self, sql, params=()):
+            commands.append(sql)
+            if sql == "SHOW transaction_read_only":
+                return Row(("on",))
+            assert sql == diag._PG_SAMPLE
+            assert params == (123,)
+            assert "pg_advisory_lock(" not in sql and "pg_try_advisory_lock(" not in sql
+            sample.set()
+            return Row((BASE, "idle", "Client", "ClientRead", None, None, 0))
+
+        def close(self):
+            pass
+
+    def connect(dsn, **kwargs):
+        assert dsn == "synthetic"
+        assert kwargs["autocommit"] is True
+        assert "default_transaction_read_only=on" in kwargs["options"]
+        connections.append(kwargs)
+        return ReadOnly()
+
+    monkeypatch.setattr(diag.importlib, "import_module", lambda _: SimpleNamespace(connect=connect))
+    params = dict(root=tmp_path, session=SESSION, release=RELEASE, dsn="synthetic",
+                  connection=SimpleNamespace(info=SimpleNamespace(backend_pid=123)),
+                  required_queue=queue.Queue(), optional_queue=queue.Queue())
+    monkeypatch.delenv(diag._ENABLED)
+    assert diag.start_source_stall_diagnostics(**params) is None
+    assert connections == [] and commands == [] and list(tmp_path.iterdir()) == []
+    monkeypatch.setenv(diag._ENABLED, "ENABLED")
+    obj = diag.start_source_stall_diagnostics(**params)
+    assert obj is not None
+    try:
+        assert sample.wait(3)
+        assert len(connections) == 1
+    finally:
+        obj.finish()
+    assert obj._thread is not None and not obj._thread.is_alive()
+    assert json.loads((tmp_path / "stall_terminal.json").read_bytes())["session"] == SESSION
+
+
+def test_diagnostic_error_never_replaces_native_writer_failure(monkeypatch):
+    errors = []
+    original = RuntimeError("original native failure")
+    calls = []
+
+    class DB:
+        @contextmanager
+        def transaction(self):
+            calls.append("begin")
+            try:
+                yield
+            except RuntimeError:
+                calls.append("rollback")
+                raise
+
+        def execute(self, *_a):
+            raise original
+
+    class Fault:
+        def __getattr__(self, _name):
+            def fail(*_a):
+                errors.append("diagnostic")
+                raise OSError("diagnostic failure")
+            return fail
+
+    monkeypatch.setattr(native, "NativePublicTradeJournal", lambda _db: object())
+    fact = SimpleNamespace(external_symbol="LTCUSDT", instrument_id="inst",
+                           market_source_id="ms", event_at=BASE, exec_id="e",
+                           exchange_sequence=1)
+    for witness in (None, Fault()):
+        calls.clear()
+        with pytest.raises(RuntimeError) as exc:
+            native._persist_frame(DB(), session=SESSION, frame_number=1, facts=(fact,),
+                                  diagnostics=witness)
+        assert exc.value is original
+        assert calls == ["begin", "rollback"]
+    assert errors
+
+
+def test_sigkill_preserves_only_completed_periodic_snapshot(tmp_path):
+    import subprocess
+    import sys
+
+    if diag._posix_file_ops() is None:
+        assert os.name != "posix" or diag._posix_file_ops() is None
+        return
+    root = Path(__file__).resolve().parents[1]
+    code = """
+import os, queue, signal, sys
+from pathlib import Path
+from bybit_workbench.market_data.source_stall_diagnostics import SourceStallDiagnostics
+obj = SourceStallDiagnostics(
+    root=Path(sys.argv[1]), session='b'*32, release='a'*40, backend_pid=123,
+    required_queue=queue.Queue(), optional_queue=queue.Queue(), dsn='synthetic',
+)
+obj.stage('WRITER', 'NATIVE_FRAME_INSERT')
+obj._write(terminal=False)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+    env = {**os.environ, "PYTHONPATH": str(root / "src"), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run([sys.executable, "-B", "-c", code, str(tmp_path)],
+                            env=env, capture_output=True, timeout=10, check=False)
+    assert result.returncode == -9
+    assert json.loads((tmp_path / "stall_latest.json").read_bytes())["terminal"] is False
+    assert not (tmp_path / "stall_terminal.json").exists()

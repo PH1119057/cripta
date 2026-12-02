@@ -1946,9 +1946,10 @@ def run_source_union(
                 else:
                     continue
                 if current_second != last_published_second:
+                    diagnostic_event(diagnostics, "stage", "WRITER", "OPTIONAL_ORIGINAL_FLUSH")
+                if current_second != last_published_second:
                     # Durable original optional rows must never trail the
                     # immutable publication that pins their exact refs.
-                    diagnostic_event(diagnostics, "stage", "WRITER", "OPTIONAL_ORIGINAL_FLUSH")
                     flush_r11_original_batch()
                     publish_market_source_second(
                         connection, source_session_id=session,

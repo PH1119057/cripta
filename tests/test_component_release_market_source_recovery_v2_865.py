@@ -11,6 +11,10 @@ from typing import Any
 
 import pytest
 
+from operations.infrastructure.market_source_stall_successor_865 import (
+    normalize_historical_blob,
+)
+
 if sys.platform != "linux":
     pytest.skip("root-owned systemd component recovery requires Linux", allow_module_level=True)
 
@@ -39,7 +43,7 @@ def test_recovery_pins_only_reviewed_three_file_delta_and_existing_unit() -> Non
     new = {**prior, **{p: ("100644", oid) for p, oid in recovery._OVERLAYS.items()}}
     assert recovery._checked_delta(prior, new, prior) == new
     for path, oid in recovery._OVERLAYS.items():
-        data = (ROOT / path).read_bytes()
+        data = normalize_historical_blob(path, (ROOT / path).read_bytes())
         assert hashlib.sha1(
             b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False,
         ).hexdigest() == oid

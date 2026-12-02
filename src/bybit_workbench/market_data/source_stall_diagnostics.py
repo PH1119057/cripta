@@ -7,6 +7,7 @@ scalar evidence; any diagnostic failure is deliberately non-fatal.
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import re
@@ -429,12 +430,16 @@ class SourceStallDiagnostics:
             return
         # No symlink following, no unbounded append/log rotation. Existing
         # source state directory only; sampler owns these two fixed names.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o640)
+        platform = _posix_file_ops()
+        if platform is None:
+            return
+        flags, owner, chmod = platform
+        fd = os.open(tmp, flags, 0o640)
         with os.fdopen(fd, "wb") as out:
             meta = os.fstat(out.fileno())
-            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.geteuid():
+            if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != owner:
                 return
-            os.fchmod(out.fileno(), 0o640)
+            chmod(out.fileno(), 0o640)
             os.ftruncate(out.fileno(), 0)
             out.write(data)
         os.replace(tmp, path)
@@ -444,7 +449,7 @@ class SourceStallDiagnostics:
         try:
             # Dedicated read-only session in the same DB role. It cannot
             # acquire producer ownership or perform any persistent write.
-            import psycopg
+            psycopg = importlib.import_module("psycopg")
 
             pg = psycopg.connect(
                 self._dsn, autocommit=True, connect_timeout=2,
@@ -497,6 +502,20 @@ def diagnostic_event(diagnostics: SourceStallDiagnostics | None, method: str, *a
             getattr(diagnostics, method)(*args)
 
 
+def _posix_file_ops() -> tuple[int, int, Any] | None:
+    """Require real POSIX no-follow and nonblocking file operations."""
+    if os.name != "posix":
+        return None
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    geteuid = getattr(os, "geteuid", None)
+    fchmod = getattr(os, "fchmod", None)
+    if (type(nofollow) is not int or type(nonblock) is not int
+            or not callable(geteuid) or not callable(fchmod)):
+        return None
+    return os.O_WRONLY | os.O_CREAT | nofollow | nonblock, geteuid(), fchmod
+
+
 def start_source_stall_diagnostics(
     *, root: Path, session: str, release: str, connection: Any, dsn: str,
     required_queue: Any, optional_queue: Any,
@@ -504,7 +523,7 @@ def start_source_stall_diagnostics(
     if os.environ.get(_ENABLED) != "ENABLED":
         return None
     try:
-        if os.name != "posix" or not root.is_dir() or root.is_symlink():
+        if _posix_file_ops() is None or not root.is_dir() or root.is_symlink():
             return None
         if not re.fullmatch(r"[a-f0-9]{32}", session) or not re.fullmatch(r"[a-f0-9]{40}", release):
             return None
