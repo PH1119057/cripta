@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.22 · 2026-11-29
+**Версия:** 2.23 · 2026-12-02
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -912,6 +912,7 @@ approval не расширяются. Detailed owner: RESEARCH_COMPUTE §8.1.
 | Наблюдаемый отказ | Доказанный уровень | Допустимое действие |
 |---|---|---|
 | `Этот вызов инструмента был заблокирован системами безопасности OpenAI` | OpenAI tool-security gate; host execution НЕ доказано | Записать факт; без обхода защит, без предположений о конкретном сработавшем правиле |
+| `The tool failed internally` / connector internal error без security-denial token | Outcome и достижение target неизвестны; кандидат на временный transport/orchestrator failure, но не доказанный security denial | Сначала reconcile job/result/live state; затем bounded retry §19.6.1 только при безопасной повторяемости |
 | `command_not_allowed` | SentinelX command allowlist / parser | Проверить capabilities/§19.5 и точную форму уже разрешённой команды; не расширять policy самостоятельно |
 | `Permission denied` / `EACCES` из реального host stdout/stderr | Unix filesystem gate для конкретного effective actor/path | Read-only actor/path preflight; до mutation §5.1, §19.1–19.4 |
 | `agent did not respond` / timeout / job_id | Неопределённый транспорт/исполнение; не доказан ни отказ Unix, ни падение host | Проверить job notifications, host/PID/result manifest; не дублировать тяжёлый job |
@@ -925,6 +926,11 @@ approval не расширяются. Detailed owner: RESEARCH_COMPUTE §8.1.
 монетах, не считается неисправной только по одному отказу. Однако успех
 для других монет также не доказывает, что текущий отказ — именно сетевой:
 нужны точные tool/actor/path, код отказа и сведения о достижении host.
+
+Отказ классифицируется машинным токеном из §19.6.3, а не свободной
+формулировкой исполнителя. Пока exact class не установлен, mutation остаётся
+`OUTCOME UNKNOWN`; независимая read-only/code/test работа продолжается, если
+она не зависит от отклонённой операции и не меняет её actor/tool/transport.
 
 Если отказ классифицирован как **временный transport/API/service failure**
 (например подтверждённый временный rate limit `429`, HTTP `5xx`, network reset, временное отсутствие ответа),
@@ -1049,6 +1055,60 @@ backoff нельзя, сохранить checkpoint и использовать 
 [ChatGPT network](https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps),
 [OpenAI API errors](https://developers.openai.com/api/docs/guides/error-codes).
 
+
+### 19.6.3 Машиночитаемая классификация и замещающее evidence — OWNER DECISION 2026-12-02
+
+Controller/orchestrator обязан сохранять один из точных terminal tokens:
+
+```text
+TOOL_TRANSIENT
+APPLICATION_BLOCKED
+SECURITY_DENIED
+OUTCOME_UNKNOWN
+COMPLETED
+```
+
+Для каждого вызова сохраняются `operation_id`, tool/surface, exact actor,
+payload hash без secret values, attempt number, started/finished monotonic time,
+request/job ID, side-effect class, host reached (`YES/NO/UNKNOWN`) и result.
+Retry budget определяется token, а не общим словом `BLOCKED`:
+
+- `TOOL_TRANSIENT` — bounded backoff §19.6.1;
+- `APPLICATION_BLOCKED` — причинный ремонт приложения, не blind retry;
+- `SECURITY_DENIED` — без автоматического retry; после одной отдельно
+  приказанной неизменённой попытки exact tool path прекращается;
+- `OUTCOME_UNKNOWN` — только reconciliation, mutation не дублировать;
+- `COMPLETED` — PASS относится только к exact operation/actor/target.
+
+`SECURITY_DENIED` блокирует конкретную operation через конкретную tool surface,
+а не автоматически всю задачу. Исполнитель обязан продолжить независимые
+разрешённые read-only, forensic, source и test этапы. Нельзя менять actor,
+payload, encoding, credential, transport или дробить операцию для обхода.
+
+Если обязательное signed/read-only evidence недоступно агенту после повторного
+denial, допустим независимый human-operated canonical proof. Человек запускает
+утверждённую команду в каноническом runtime/venv; агент не управляет этим
+запуском и затем проверяет только обезличенный receipt. Минимум receipt:
+
+```text
+generated_at_utc
+operation / environment
+non-secret account identity fingerprints
+positions / open orders / pending commands
+permissions / ARM / mainnet state
+executable commit + executable SHA256
+return code
+receipt SHA256 / approved signature
+```
+
+Receipt не содержит API keys, secrets, auth headers, private-key material или
+credential paths. Screenshot допускается только как дополнительное evidence и
+не заменяет signed receipt. Заранее утверждённый narrow read-only attestor может
+выдавать тот же receipt. Создавать/перенастраивать attestor или service rail
+после denial исключительно для обхода exact block запрещено: это отдельный
+owner-approved implementation/review/release cycle. До receipt dependent
+production mutation остаётся `NOT VERIFIED`, но незатронутая работа не
+останавливается.
 
 ## 20. Git sync — только exact changeset
 

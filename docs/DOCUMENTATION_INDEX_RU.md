@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.69
-**Дата:** 2026-11-20
+**Версия:** 3.70
+**Дата:** 2026-12-02
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -342,6 +342,15 @@ Strategy/Entry/Exit policy и не разрешает real execution.
 Owner for refusal classification, correct actor/tool path and retry policy: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5–19.6`. Research execution/checkpoint discipline: `docs/RESEARCH_COMPUTE_RULES_RU.md`. Owner-facing communication: `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`. Current dated server actor snapshot: `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. This documentation cycle adds no files to the 11-member Project Source set and changes no role, allowlist, permissions, LIVE or architecture ownership.
 
 **Уточнение OWNER DECISION 2026-10-24:** `DEVELOPMENT_RELEASE §19.5–19.6.1` владеет точной проверкой SentinelX command-prefix allowlist и отдельной однократной попыткой после явного распоряжения владельца при сохранении platform/tool gates. Датированное evidence агента — `CURRENT_PROJECT_MAP §1.4`; owner-facing формулировки — `CHATGPT_INTERACTION_RULES §11.1`. `git` и `sudo -u cripta git` — разные разрешения; success GitHub connector не устраняет локальный Git actor gate. Правка в действующем `docs/owner-directed-tool-retry-20261024` / PR #186 не изменяет source paths, active Source set, mandatory pre-read или trade/runtime/LIVE. README, AGENTS и derived Project Instructions синхронизируются в том же documentation changeset; фактическая ChatGPT UI-копия должна быть отдельно обновлена владельцем.
+
+**Уточнение OWNER DECISION 2026-12-02:** `DEVELOPMENT_RELEASE §19.6.3`
+вводит machine-readable failure tokens, operation-scoped meaning повторного
+OpenAI security denial и проверяемое human/attestor evidence. Denial exact tool
+path не является общим запретом продолжать независимые read-only/code/test
+этапы. Actor/tool/transport/payload нельзя менять ради обхода. META §11.1,
+README, AGENTS и derived Project Instructions синхронизированы; active set,
+routing, permissions, architecture, Strategy, LIVE и Project Source size не
+изменяются.
 
 ## 17.1.2 Controlled offline R10 transition — OWNER DECISION 2026-10-27
 
