@@ -6,9 +6,12 @@ operation, preserving every existing epoch/checkpoint and the native-gap gates.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -341,10 +344,25 @@ _REVIEWED_R06_P90_TRAIL035_PERSISTENT_860_SHA256 = {
 }
 
 
+# Exact additional R06 component policy adapter. The previous reviewed
+# whole-release vector remains valid for historical, unchanged releases.
+_REVIEWED_R06_COMPONENT_POLICY_865_SHA256 = {
+    **_REVIEWED_R06_P90_TRAIL035_PERSISTENT_860_SHA256,
+    "universal_entry/r06_financial_promotion.py":
+        "b36e00829de6405cdfcebbf4aa881fca757f5e7f8bcec62968e7c4bd688c9aab",
+}
+
+
 def _reviewed_delta_for_origin(
     changed: set[str], *, origin_commit: str,
     current_hashes: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    if (origin_commit == _REVIEWED_R06_SOURCE_ORIGIN
+            and changed == set(_REVIEWED_R06_COMPONENT_POLICY_865_SHA256)
+            and current_hashes is not None
+            and all(current_hashes.get(k) == v
+                    for k, v in _REVIEWED_R06_COMPONENT_POLICY_865_SHA256.items())):
+        return _REVIEWED_R06_COMPONENT_POLICY_865_SHA256
     if (
         origin_commit == _REVIEWED_R06_SOURCE_ORIGIN
         and changed == set(_REVIEWED_R06_P90_TRAIL035_PERSISTENT_860_SHA256)
@@ -636,10 +654,11 @@ def checkpoint_evidence(connection: Any, *, epoch_id: str, origin: str,
     return result
 
 
-def inspect_real_source_identity(connection: Any, *, epoch_id: str,
-                                 loaded_commit: str,
-                                 bundles: tuple[object, ...]) -> P90RealSourceIdentity:
-    """SELECT-only; native replay, private inventory and ARM remain separate."""
+def _inspect_real_source_contract(
+    connection: Any, *, epoch_id: str, loaded_commit: str,
+    bundles: tuple[object, ...], cohort_digest: str | None = None,
+) -> P90RealSourceIdentity:
+    """Internal strict registry validator; caller owns actual code/cohort proof."""
     _require(_SHA.fullmatch(loaded_commit) is not None
              and _EPOCH.fullmatch(epoch_id) is not None, "IDENTITY_INVALID")
     row = connection.execute(
@@ -657,7 +676,7 @@ def inspect_real_source_identity(connection: Any, *, epoch_id: str,
                    plan_pair_digest,checkpoint_digest,checkpoint_evidence
               FROM {_TABLE} WHERE epoch_id=%s ORDER BY loaded_commit""", (epoch_id,),
     ).fetchall()
-    contract = consumer_contract_digest()
+    contract = consumer_contract_digest() if cohort_digest is None else cohort_digest
     plans = plan_pair_digest(bundles)
     approved = {origin}
     recorded_producers = {origin, *(r[0] for r in rows)}
@@ -697,6 +716,99 @@ def inspect_real_source_identity(connection: Any, *, epoch_id: str,
     checkpoint_evidence(connection, epoch_id=epoch_id, origin=origin,
                         approved=frozenset(approved))
     return P90RealSourceIdentity(epoch_id, origin, loaded_commit, frozenset(approved))
+
+
+def inspect_real_source_identity(connection: Any, *, epoch_id: str,
+                                 loaded_commit: str,
+                                 bundles: tuple[object, ...]) -> P90RealSourceIdentity:
+    """Strict original whole-release identity; never accepts another digest."""
+    return _inspect_real_source_contract(
+        connection, epoch_id=epoch_id, loaded_commit=loaded_commit, bundles=bundles,
+    )
+
+
+# #865: existing source producers/Exit/Observer remain on their already
+# registered compatibility cohort. The account promotion implementation is
+# a separately loaded component. Never append its digest to the shared source
+# registry: legacy independent owners validate that registry as a whole.
+# The two inventories below were computed independently from immutable Git
+# objects (101 consumer files), not from mutable checkout line endings or SQL.
+_R06_SOURCE_COHORT = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+_R06_SOURCE_DIGEST = "bf466358dae62ed940c0b7972c9397c57191a51fa15a9ea618bf27f1a9c459a8"
+_R06_COMPONENT_DIGEST = "b6fc5457dd7d19022188d777fc93041f68bff0ec1e0a0de92e5bdf3b5dad9c6d"
+_R06_COMPONENT_PARENTS = {
+    Path("/srv/cripta/components/entry_r06/releases"): "ENTRY_R06_POLICY_MANIFEST.json",
+    Path("/srv/cripta/components/gateway/releases"): "GATEWAY_COMPONENT_MANIFEST.json",
+}
+_R06_POLICY_FILES = (
+    "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
+    "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py",
+)
+
+
+def _sealed_r06_file(path: Path) -> bytes:
+    info = path.lstat()
+    _require(
+        path.resolve() == path and stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o440
+        and info.st_nlink == 1,
+        "R06_COMPONENT_FILE_IDENTITY",
+    )
+    return path.read_bytes()
+
+
+@lru_cache(maxsize=2)
+def _registered_r06_cohort_digest(root: Path, cohort: str) -> str:
+    """Verify the NEW code separately from the OLD source-registry identity.
+
+    Only root-owned, sealed, immutable component roots enter this path.
+    Full releases retain the original inspector; no caller-supplied digest,
+    arbitrary root, re-registration, or financial authorization is accepted.
+    """
+    _require(cohort == _R06_SOURCE_COHORT and root.parent in _R06_COMPONENT_PARENTS
+             and _SHA.fullmatch(root.name) is not None, "R06_COMPONENT_COHORT")
+    st = root.lstat()
+    _require(root.resolve() == root and stat.S_ISDIR(st.st_mode)
+             and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o550,
+             "R06_COMPONENT_ROOT_IDENTITY")
+    manifest = _R06_COMPONENT_PARENTS[root.parent]
+    row = json.loads(_sealed_r06_file(root / manifest))
+    payload = {k: v for k, v in row.items() if k != "seal_sha256"}
+    seal = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=True).encode()).hexdigest()
+    is_entry = manifest == "ENTRY_R06_POLICY_MANIFEST.json"
+    _require(row.get("seal_sha256") == seal and row.get("source_commit") == root.name
+             and row.get("schema") == ("CRIPTA_ENTRY_R06_POLICY_V1" if is_entry else
+                                      "CRIPTA_GATEWAY_COMPONENT_V1")
+             and row.get("consumer_cohort" if is_entry else "global_cohort") == cohort
+             and (not is_entry or row.get("financial_authority") is False),
+             "R06_COMPONENT_MANIFEST_IDENTITY")
+    files = row.get("source_files")
+    _require(isinstance(files, dict), "R06_COMPONENT_MANIFEST_FILES")
+    for name in _R06_POLICY_FILES:
+        _require(hashlib.sha256(_sealed_r06_file(root / name)).hexdigest() == files.get(name),
+                 "R06_COMPONENT_POLICY_BYTES")
+    _require(consumer_contract_digest(root) == _R06_COMPONENT_DIGEST,
+             "R06_COMPONENT_CONSUMER_DIGEST")
+    # Preserve the registered historical source cohort as such. It is NOT
+    # the loaded promotion component and may never be reported as that code.
+    return _R06_SOURCE_DIGEST
+
+
+def inspect_r06_checkpoint_writers(
+    connection: Any, *, epoch_id: str, cohort: str, bundles: tuple[object, ...],
+) -> frozenset[str]:
+    """R06 reader's approved source writers, not its executable identity."""
+    root = Path(__file__).resolve().parents[3]
+    if root.parent not in _R06_COMPONENT_PARENTS:
+        return inspect_real_source_identity(
+            connection, epoch_id=epoch_id, loaded_commit=cohort, bundles=bundles,
+        ).approved_producers
+    registered_digest = _registered_r06_cohort_digest(root, cohort)
+    return _inspect_real_source_contract(
+        connection, epoch_id=epoch_id, loaded_commit=cohort,
+        bundles=bundles, cohort_digest=registered_digest,
+    ).approved_producers
 
 
 def register_real_source_compatibility(

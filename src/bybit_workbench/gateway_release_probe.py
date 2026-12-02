@@ -222,3 +222,177 @@ def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
                 "GATEWAY_RECEIPT_READER:" + label)
     require(len({(r["publication_id"], r["pin_digest"]) for r in readers.values()}) == 1,
             "GATEWAY_RECEIPT_PIN_DRIFT")
+
+
+def _r06_policy_modules() -> tuple[Path, dict[str, str]]:
+    from bybit_workbench.universal_entry import (
+        p90l90_real_source_compatibility,
+        r06_financial_promotion,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    policy_files: dict[str, str] = {}
+    for module in (r06_financial_promotion, p90l90_real_source_compatibility):
+        require(module.__file__ is not None, "GATEWAY_R06_IMPORTED_MODULE_MISSING")
+        assert module.__file__ is not None
+        expected = root / "src/bybit_workbench/universal_entry" / (module.__name__.split(".")[-1]
+                                                                 + ".py")
+        actual = Path(module.__file__).resolve()
+        require(actual == expected and actual.is_file(), "GATEWAY_R06_IMPORTED_MODULE_DRIFT")
+        policy_files[actual.relative_to(root).as_posix()] = digest(actual.read_bytes())
+    return root, policy_files
+
+
+def _r06_read(db: Any) -> None:
+    db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    require(db.execute("SHOW transaction_read_only").fetchone() == ("on",),
+            "GATEWAY_R06_PROBE_READONLY")
+    require(db.execute("SELECT session_user,current_user").fetchone()
+            == ("cripta", "cripta"), "GATEWAY_R06_PROBE_ACTOR")
+    require(db.execute("SELECT enabled FROM control.execution_gates "
+                       "WHERE mode='mainnet'").fetchone() == (False,),
+            "GATEWAY_R06_PROBE_MAINNET")
+
+
+def r06_candidate_source_snapshot() -> dict[str, Any]:
+    """Candidate bytes may read a proven source; they cannot invent a baseline."""
+    import psycopg
+
+    from bybit_workbench.universal_entry import r06_financial_promotion as promotion
+
+    root, files = _r06_policy_modules()
+    with psycopg.connect(DSN, options=OPTIONS) as db:
+        _r06_read(db)
+        now = datetime.now(UTC)
+        scopes = {}
+        for label, (account, _) in ACCOUNTS.items():
+            route = promotion._route_bundle(db, trading_account_id=account, now=now)
+            require(route is not None, "GATEWAY_R06_ACCOUNT_ROUTE:" + label)
+            assert route is not None
+            bundle, _ = route
+            source = promotion._r06_checkpoint(
+                db, bundle=bundle, loaded_release_commit=GLOBAL, lock=False)
+            scopes[label] = {"strategy_id": bundle.card.strategy_id,
+                             "source_session_id": source[0], "frame_number": source[1],
+                             "frame_index": source[2], "last_publication_id": source[3]}
+        require(len({row["source_session_id"] for row in scopes.values()}) == 1,
+                "GATEWAY_R06_CANDIDATE_SOURCE_SESSION")
+        db.rollback()
+    return {"checked_at": now.isoformat(), "read_only": True, "consumer_cohort": GLOBAL,
+            "policy_root": str(root), "policy_files": files, "scopes": scopes}
+
+
+def r06_baseline_snapshot() -> dict[str, Any]:
+    """Only accept baselines written by the two actually loaded account owners."""
+    import time
+
+    import psycopg
+
+    from bybit_workbench.gateway_live_components import (
+        ENTRY_R06_ROOT,
+        R06_POLICY_COMMIT,
+        observe_components,
+    )
+    from bybit_workbench.universal_entry.r06_financial_promotion import (
+        R06FinancialPromotionBlocked,
+        require_disarmed_baseline,
+    )
+
+    root, policy_files = _r06_policy_modules()
+    identities = observe_components()
+    consumers = {}
+    for owner in ("MAIN_CONSUMER", "SUB_CONSUMER"):
+        row = identities[owner]
+        require(row.get("component_commit") == R06_POLICY_COMMIT
+                and row.get("root") == str(ENTRY_R06_ROOT)
+                and row.get("cohort") == GLOBAL
+                and all(row["loaded_policy"]["modules"][name]["sha256"] == sha
+                        for name, sha in policy_files.items()),
+                "GATEWAY_R06_ACTUAL_CONSUMER_POLICY:" + owner)
+        consumers[owner] = row["loaded_policy"]
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with psycopg.connect(DSN, options=OPTIONS) as db:
+                _r06_read(db)
+                now = datetime.now(UTC)
+                result = {
+                    label: require_disarmed_baseline(
+                        db, trading_account_id=account, loaded_release_commit=GLOBAL, now=now)
+                    for label, (account, _) in ACCOUNTS.items()
+                }
+                db.rollback()
+            break
+        except R06FinancialPromotionBlocked as exc:
+            # The observer may commit a new pin just before an account tails
+            # it. Retry only this known race, never weaken exact frame parity.
+            if str(exc) != "R06_FINANCIAL_DISARMED_BASELINE_NOT_CURRENT" or (
+                time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.25)
+    require(len({str(row["source_session_id"]) for row in result.values()}) == 1,
+            "GATEWAY_R06_BASELINE_SESSION")
+    require(all(0 <= (now - datetime.fromisoformat(str(row["updated_at"]))).total_seconds()
+                <= 8 for row in result.values()), "GATEWAY_R06_BASELINE_STALE")
+    current = observe_components()
+    require(all(current[owner]["loaded_policy"] == proof
+                for owner, proof in consumers.items()), "GATEWAY_R06_CONSUMER_CHANGED")
+    return {"checked_at": now.isoformat(), "read_only": True,
+            "consumer_cohort": GLOBAL, "policy_root": str(ENTRY_R06_ROOT),
+            "gateway_policy_root": str(root), "policy_files": policy_files,
+            "consumers": consumers, "baselines": result}
+
+def r06_preservation_snapshot() -> dict[str, Any]:
+    """Read one consistent snapshot; no repair or baseline write."""
+    import psycopg
+
+    with psycopg.connect(DSN, options=OPTIONS) as db:
+        _r06_read(db)
+
+        def rows(query: str, params: tuple[Any, ...] = ()) -> list[Any]:
+            value = json.loads(json.dumps(db.execute(query, params).fetchall(), default=str))
+            if not isinstance(value, list):
+                raise RuntimeError("R06_PRESERVE_ROW_SET_INVALID")
+            return value
+
+        sessions = rows("SELECT source_session_id,producer_release_commit "
+                        "FROM analytics.native_public_trade_source_sessions WHERE state='ACTIVE'")
+        require(len(sessions) == 1 and sessions[0][1] == MARKET, "R06_PRESERVE_SOURCE")
+        session = sessions[0][0]
+        observer = rows(
+            "SELECT strategy_id,strategy_version,entry_plan_fingerprint,exit_plan_fingerprint,"
+            "source_session_id,producer_release_commit,consumer_release_commit,"
+            "bootstrap_publication_id,bootstrap_source_at,frame_number,frame_index,"
+            "last_publication_id,last_exec_id FROM "
+            "strategy_entry.p90_scoped_native_consumer_checkpoints "
+            "WHERE source_session_id=%s ORDER BY strategy_id,strategy_version", (session,))
+        require(len(observer) == 2 and all(r[5] == MARKET and r[6] == ROOTS["OBSERVER"].name
+                                         for r in observer), "R06_PRESERVE_OBSERVER")
+        bridges = rows("SELECT * FROM strategy_entry.p90_r06_checkpoint_release_bridges "
+                       "ORDER BY strategy_id,strategy_version,source_session_id,"
+                       "consumer_release_commit")
+        registrations = rows("SELECT * FROM "
+                             "strategy_entry.p90l90_real_source_release_compatibility "
+                             "ORDER BY epoch_id,loaded_commit")
+        promotion = rows(
+            "SELECT trading_account_id,strategy_id,strategy_version,strategy_activation_id,"
+            "strategy_execution_binding_id,source_session_id,frame_number,frame_index,"
+            "last_publication_id,consumer_release_commit,state,updated_at "
+            "FROM strategy_entry.p90_r06_financial_promotion_checkpoints "
+            "ORDER BY trading_account_id,strategy_id,strategy_version")
+        counts = {table: rows("SELECT count(*) FROM " + table)[0][0] for table in (
+            "strategy_entry.execution_requests", "strategy_entry.execution_dispatches",
+            "strategy_exit.execution_requests", "strategy_exit.execution_dispatches",
+            "runtime.trade_commands")}
+        gates = rows("SELECT (SELECT count(*) FROM strategy_entry.execution_permissions "
+                     "WHERE enabled=true),(SELECT count(*) FROM control.live_arm_sessions "
+                     "WHERE state='ACTIVE'),(SELECT count(*) FROM "
+                     "control.account_live_arm_sessions "
+                     "WHERE state='ACTIVE'),(SELECT count(*) FROM runtime.trade_commands "
+                     "WHERE state IN ('queued','running'))")
+        require(gates == [[0, 0, 0, 0]], "R06_PRESERVE_GATES")
+        db.rollback()
+    return {"session": session, "observer": observer, "bridges": bridges,
+            "registrations": registrations, "promotion": promotion,
+            "counts": counts, "gates": gates}
