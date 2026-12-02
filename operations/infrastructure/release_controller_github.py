@@ -7,13 +7,24 @@ metadata and rechecked locally before any server mutation.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import math
+import os
 import re
+import sqlite3
+import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 
 REPOSITORY = "PH1119057/cripta"
@@ -62,8 +73,37 @@ def _parse_time(value: object) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+def _github_headers(headers: Any) -> tuple[str | None, float, str]:
+    if headers is None:
+        return None, 0, ""
+    request_id = headers.get("X-GitHub-Request-Id")
+    retry_after = headers.get("Retry-After")
+    delay = 0.0
+    if retry_after is not None:
+        try:
+            delay = float(retry_after)
+        except (TypeError, ValueError):
+            try:
+                at = parsedate_to_datetime(retry_after)
+                delay = (at - datetime.now(UTC)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0
+        if not math.isfinite(delay):
+            delay = 0
+    code = "rate_limit_error" if headers.get("X-RateLimit-Remaining") == "0" else ""
+    return request_id, max(0, delay), code
+
+
+def _get_json_http(
+    path: str, params: dict[str, object] | None = None, *,
+    observe: Callable[[ToolResult], None] | None = None,
+) -> Any:
+    def report(response: ToolResult) -> None:
+        if observe is not None:
+            observe(response)
+
     if not path.startswith("/") or "://" in path or "\\" in path:
+        report(ToolResult(returncode=1, host_reached="NO", code="invalid_request"))
         raise GitHubEvidenceError("GITHUB_PATH_INVALID")
     query = urllib.parse.urlencode(params or {})
     url = API_ROOT + path + (f"?{query}" if query else "")
@@ -78,20 +118,65 @@ def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
     )
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
+            request_id, delay, code = _github_headers(getattr(response, "headers", None))
             if response.status != 200:
+                report(ToolResult(
+                    http_status=response.status, host_reached="YES",
+                    request_id=request_id, retry_after_seconds=delay, code=code,
+                ))
                 raise GitHubEvidenceError(f"GITHUB_HTTP_{response.status}")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
+        request_id, delay, code = _github_headers(exc.headers)
+        report(ToolResult(
+            http_status=exc.code, host_reached="YES", request_id=request_id,
+            retry_after_seconds=delay, code=code,
+        ))
         raise GitHubEvidenceError(f"GITHUB_HTTP_{exc.code}") from exc
     except urllib.error.URLError as exc:
+        report(ToolResult(code="network_error"))
         raise GitHubEvidenceError("GITHUB_NETWORK_ERROR") from exc
     if len(raw) > MAX_RESPONSE_BYTES:
+        report(ToolResult(returncode=1, host_reached="YES", request_id=request_id))
         raise GitHubEvidenceError("GITHUB_RESPONSE_TOO_LARGE")
     try:
-        return json.loads(raw)
+        value = json.loads(raw)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        report(ToolResult(returncode=1, host_reached="YES", request_id=request_id))
         raise GitHubEvidenceError("GITHUB_JSON_INVALID") from exc
+    report(ToolResult(
+        http_status=200, returncode=0, output_valid=True, host_reached="YES",
+        request_id=request_id,
+    ))
+    return value
 
+
+def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+    ledger = configured_operation_ledger()
+    if ledger is None:
+        return _get_json_http(path, params)
+    payload = {"method": "GET", "path": path, "params": params or {}}
+    safe, _ = _redact(payload)
+    operation = OperationSpec(
+        logical_id="github-get:" + _digest(safe),
+        tool="urllib.request.urlopen", surface="github-public-api",
+        actor="root:public-unauthenticated", transport="https", encoding="json",
+        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+    )
+    ticket = ledger.begin(operation, fresh_read=True)
+    responses: list[ToolResult] = []
+    try:
+        value = _get_json_http(path, params, observe=responses.append)
+    except Exception as exc:
+        result = responses[-1] if responses else ToolResult(
+            code="internal_error", message=str(exc),
+        )
+        ledger.finish(operation, ticket["attempt"], result)
+        raise
+    result = ledger.finish(operation, ticket["attempt"], responses[-1])
+    if result["result"] != "COMPLETED":
+        raise GitHubEvidenceError(result["result"])
+    return value
 
 def _pages(
     path: str,
@@ -331,3 +416,747 @@ def approval_candidates(
             )
         ]
     return []
+
+
+# DEV 19.6.3: shared management/acceptance boundary. This lives in the
+# existing sealed controller helper, not in trading runtime or a new rail.
+TERMINAL_RESULTS = frozenset({
+    "TOOL_TRANSIENT", "APPLICATION_BLOCKED", "SECURITY_DENIED",
+    "OUTCOME_UNKNOWN", "COMPLETED",
+})
+RETRY_DELAYS = (10, 30, 60, 120, 300)
+_HASH256 = re.compile(r"[0-9a-f]{64}\Z")
+_SAFE_ID = re.compile(r"[A-Za-z0-9_.:@/+-]{1,192}\Z")
+_SECRET_KEY = re.compile(
+    r"secret|password|passwd|token|api[_-]?key|authorization|cookie|"
+    r"private[_-]?key|credential|auth[_-]?header", re.I,
+)
+_SECRET_VALUE = re.compile(
+    r"-----BEGIN [^-]*PRIVATE KEY-----|(?:bearer|basic)\s+\S+|"
+    r"(?:sk-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]{8,}|"
+    r"(?:password|passwd|secret|api[_-]?key|token|authorization|"
+    r"cookie|credential(?:_path)?)\s*[:=]\s*\S+|"
+    r"https?://[^/\s]+:[^/\s]+@",
+    re.I,
+)
+
+
+class OperationDenied(RuntimeError):
+    """A specific operation cannot advance; never a task-wide denial."""
+
+
+def _canonical(value: Any) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def safe_payload_hash(value: Any) -> str:
+    """Hash only the non-secret representation of an operation payload."""
+    safe, _ = _redact(value)
+    return _digest(safe)
+
+
+def _id(value: str) -> str:
+    if (not isinstance(value, str) or not _SAFE_ID.fullmatch(value)
+            or _SECRET_VALUE.search(value)):
+        raise OperationDenied("OPERATION_METADATA_INVALID")
+    return value
+
+
+def _optional_id(value: str | None) -> str | None:
+    return None if value is None else _id(value)
+
+
+def _redact(value: Any) -> tuple[Any, bool]:
+    """Never persist raw payload or hash an identified secret value."""
+    if isinstance(value, dict):
+        safe = {}
+        redacted = False
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise OperationDenied("PAYLOAD_KEY_INVALID")
+            if _SECRET_VALUE.search(key):
+                raise OperationDenied("PAYLOAD_KEY_SECRET")
+            if _SECRET_KEY.search(key):
+                safe[key] = "[REDACTED]"
+                redacted = True
+            else:
+                safe[key], changed = _redact(item)
+                redacted = redacted or changed
+        return safe, redacted
+    if isinstance(value, (list, tuple)):
+        children = []
+        redact_next = False
+        for item in value:
+            if redact_next:
+                children.append(("[REDACTED]", True))
+                redact_next = False
+            elif isinstance(item, str) and item.startswith("--") and _SECRET_KEY.search(item):
+                children.append(("[REDACTED]", True))
+                redact_next = "=" not in item
+            else:
+                children.append(_redact(item))
+        return [item for item, _ in children], any(changed for _, changed in children)
+    if isinstance(value, str):
+        if _SECRET_VALUE.search(value):
+            return "[REDACTED]", True
+        return value, False
+    if value is None or type(value) in (bool, int, float):
+        return value, False
+    raise OperationDenied("PAYLOAD_TYPE_INVALID")
+
+
+@dataclass(frozen=True, slots=True)
+class OperationSpec:
+    """logical_id is a stable controller-owned task/step, not an attempt UUID.
+
+    Credentials are represented only by an approved non-secret identity ref.
+    Redacted payloads cannot be retried: equality of their secret values is
+    deliberately not claimed. The caller must use the canonical credential rail.
+    """
+
+    logical_id: str
+    tool: str
+    surface: str
+    actor: str
+    transport: str
+    encoding: str
+    credential_ref: str
+    side_effect: str
+    payload: Any
+
+    @property
+    def operation_id(self) -> str:
+        return _digest(["CRIPTA_OPERATION_V1", _id(self.logical_id)])
+
+    def identity(self) -> dict[str, Any]:
+        if self.side_effect not in {"READ_ONLY", "MUTATION"}:
+            raise OperationDenied("SIDE_EFFECT_CLASS_INVALID")
+        safe, redacted = _redact(self.payload)
+        route = {
+            "tool": _id(self.tool), "surface": _id(self.surface),
+            "actor": _id(self.actor), "transport": _id(self.transport),
+            "encoding": _id(self.encoding), "credential_ref": _id(self.credential_ref),
+            "side_effect": self.side_effect, "payload_hash": _digest(safe),
+            "payload_redacted": redacted,
+        }
+        return {
+            "operation_id": self.operation_id, **route,
+            "exact_path_hash": _digest({k: v for k, v in route.items() if k != "side_effect"}),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    """Normalized adapter response. Raw message is examined, never journaled."""
+
+    message: str = ""
+    code: str = ""
+    http_status: int | None = None
+    returncode: int | None = None
+    output_valid: bool = False
+    host_reached: str = "UNKNOWN"
+    request_id: str | None = None
+    job_id: str | None = None
+    retry_after_seconds: float = 0
+
+
+def classify_result(response: ToolResult) -> tuple[str, str]:
+    """Classify only supplied facts; explicit security evidence has precedence."""
+    code = response.code.lower() if isinstance(response.code, str) else ""
+    message = response.message.lower() if isinstance(response.message, str) else ""
+    status = response.http_status
+    if (
+        code in {"blocked_upstream_openai", "security_denied", "openai_security_denial"}
+        or "blocked_upstream_openai" in message
+        or "security_denied" in message
+        or "заблокирован системами безопасности openai" in message
+        or "blocked by openai" in message and "security" in message
+    ):
+        return "SECURITY_DENIED", "UPSTREAM_OPENAI"
+    if code in {"command_not_allowed", "path_not_allowed"}:
+        return "SECURITY_DENIED", "TOOL_ALLOWLIST"
+    if code in {"eacces", "eperm", "permission_denied"} or (
+        response.host_reached == "YES" and response.returncode not in (None, 0)
+        and "permission denied" in message
+    ):
+        return "SECURITY_DENIED", "EFFECTIVE_ACTOR_DENIED"
+    if status in (401, 403):
+        return "SECURITY_DENIED", "HTTP_AUTH_DENIED"
+    if (
+        status is not None and (type(status) is not int or not 100 <= status <= 599)
+        or response.returncode is not None and type(response.returncode) is not int
+        or type(response.output_valid) is not bool
+        or not isinstance(response.code, str) or not isinstance(response.message, str)
+        or response.host_reached not in {"YES", "NO", "UNKNOWN"}
+    ):
+        return "OUTCOME_UNKNOWN", "INVALID_RESPONSE_SCHEMA"
+    if (
+        code in {"internal_error", "timeout", "connection_lost", "network_error"}
+        or "the tool failed internally" in message
+        or "agent did not respond" in message
+        or message.strip() in {"timeout", "timed out", "lost response", "network reset"}
+    ):
+        return "OUTCOME_UNKNOWN", "TRANSPORT_OUTCOME_UNPROVEN"
+    if response.job_id is not None and response.returncode is None:
+        return "OUTCOME_UNKNOWN", "JOB_OUTCOME_UNPROVEN"
+    if code in {
+        "credit_balance_exhausted", "organization_spend_limit_exceeded",
+        "project_spend_limit_exceeded", "organization_usage_limit_exceeded",
+        "insufficient_quota", "billing_hard_limit_reached",
+    }:
+        return "APPLICATION_BLOCKED", "QUOTA_OR_BILLING"
+    if status in (500, 502, 503, 504) or (
+        status == 429 and code in {"rate_limit_error", "slow_down", "rate_limit_exceeded"}
+    ):
+        return "TOOL_TRANSIENT", "CONFIRMED_TRANSIENT_HTTP"
+    if status == 429:
+        return "OUTCOME_UNKNOWN", "RATE_LIMIT_KIND_UNPROVEN"
+    if status is not None and status >= 400:
+        return "APPLICATION_BLOCKED", "HTTP_APPLICATION_FAILURE"
+    if response.returncode is not None:
+        if response.returncode == 0 and response.output_valid:
+            return "COMPLETED", "VALID_RESULT"
+        return "APPLICATION_BLOCKED", "INVALID_OR_NONZERO_RESULT"
+    if response.output_valid and status == 200:
+        return "COMPLETED", "VALID_RESULT"
+    return "OUTCOME_UNKNOWN", "MISSING_TERMINAL_EVIDENCE"
+
+
+@dataclass(frozen=True, slots=True)
+class Reconciliation:
+    """Evidence from an independently approved reconciliation adapter.
+
+    Checks refer to the exact attempt and request/job identity. An adapter may
+    establish that a check is inapplicable (e.g. a GET cannot create a host job),
+    but must prove that fact rather than silently omit it.
+    """
+
+    operation_id: str
+    attempt: int
+    request_id: str | None
+    job_id: str | None
+    job_checked: bool
+    result_checked: bool
+    live_state_checked: bool
+    disposition: str
+    repeatable: bool
+    gates_passed: bool
+    temporary: bool
+    evidence_sha256: str
+
+
+class OperationLedger:
+    """Durable, operation-scoped attempt gate using an existing private state root.
+
+    No network, service, Exchange or PostgreSQL actions are performed here.
+    The controller supplies approved adapters; no alternate transport is chosen.
+    BEGIN IMMEDIATE serializes claims across processes. An unfinished attempt is
+    OUTCOME_UNKNOWN even after a crash. The database contains only safe metadata.
+    """
+
+    def __init__(
+        self, path: Path, *, clock: Callable[[], int] = time.monotonic_ns,
+        verify_reconciliation: Callable[[Reconciliation], bool] | None = None,
+        verify_owner_retry: Callable[[OperationSpec, int, str], bool] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self.clock = clock
+        self.verify_reconciliation = verify_reconciliation
+        self.verify_owner_retry = verify_owner_retry
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        # The existing controller's root gate owns the parent. Never mkdir,
+        # change permissions of an existing file, or follow a symlink.
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        if self.path.is_symlink():
+            raise OperationDenied("LEDGER_PATH_INVALID")
+        fd = os.open(self.path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OperationDenied("LEDGER_FILE_INVALID")
+            if os.name == "posix" and (
+                info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+            ):
+                raise OperationDenied("LEDGER_OWNER_MODE_INVALID")
+        finally:
+            os.close(fd)
+        with closing(sqlite3.connect(self.path, timeout=5)) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS operations "
+                "(operation_id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS attempts "
+                "(operation_id TEXT, attempt INTEGER, record TEXT NOT NULL, "
+                "PRIMARY KEY(operation_id, attempt))"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS denied_paths "
+                "(path_hash TEXT PRIMARY KEY, operation_id TEXT NOT NULL, count INTEGER NOT NULL)"
+            )
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+    @staticmethod
+    def _load(db: sqlite3.Connection, operation_id: str) -> dict[str, Any] | None:
+        row = db.execute(
+            "SELECT record FROM operations WHERE operation_id=?", (operation_id,),
+        ).fetchone()
+        return None if row is None else json.loads(row[0])
+
+    @staticmethod
+    def _same(record: dict[str, Any], identity: dict[str, Any]) -> None:
+        if any(record.get(key) != value for key, value in identity.items()):
+            raise OperationDenied("OPERATION_IDENTITY_CHANGED")
+
+    @staticmethod
+    def _store(db: sqlite3.Connection, record: dict[str, Any]) -> None:
+        raw = _canonical(record).decode("utf-8")
+        db.execute(
+            "INSERT INTO operations VALUES(?,?) ON CONFLICT(operation_id) "
+            "DO UPDATE SET record=excluded.record", (record["operation_id"], raw),
+        )
+        db.execute(
+            "INSERT INTO attempts VALUES(?,?,?) ON CONFLICT(operation_id,attempt) "
+            "DO UPDATE SET record=excluded.record",
+            (record["operation_id"], record["attempt"], raw),
+        )
+
+    def state(self, operation: OperationSpec) -> dict[str, Any] | None:
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            if record is not None:
+                self._same(record, identity)
+            return record
+
+    def history(self, operation: OperationSpec) -> list[dict[str, Any]]:
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            if record is not None:
+                self._same(record, identity)
+            return [
+                json.loads(row[0]) for row in db.execute(
+                    "SELECT record FROM attempts WHERE operation_id=? ORDER BY attempt",
+                    (operation.operation_id,),
+                )
+            ]
+
+    def begin(
+        self, operation: OperationSpec, *, owner_instruction: str | None = None,
+        fresh_read: bool = False,
+    ) -> dict[str, Any]:
+        """Durably claim before dispatch; never infer permission from a token."""
+        identity = operation.identity()
+        now = self.clock()
+        with self._transaction() as db:
+            previous = self._load(db, operation.operation_id)
+            denied = db.execute(
+                "SELECT operation_id,count FROM denied_paths WHERE path_hash=?",
+                (identity["exact_path_hash"],),
+            ).fetchone()
+            if denied is not None and (denied[0] != operation.operation_id or denied[1] >= 2):
+                raise OperationDenied("EXACT_TOOL_PATH_CLOSED")
+            remaining = len(RETRY_DELAYS)
+            owner_used = False
+            attempt = 1
+            approval_hash = None
+            if previous is not None:
+                fresh_cycle = (
+                    previous["result"] == "COMPLETED" and fresh_read
+                    and operation.side_effect == "READ_ONLY" and denied is None
+                    and owner_instruction is None
+                )
+                if fresh_cycle:
+                    # A completed read can start a new observation with a new
+                    # correlation argument. This is never allowed after denial
+                    # or an unknown outcome, and the exact prior attempt stays.
+                    fixed = {k: v for k, v in identity.items() if k not in {
+                        "payload_hash", "payload_redacted", "exact_path_hash",
+                    }}
+                    self._same(previous, fixed)
+                else:
+                    self._same(previous, identity)
+                attempt = previous["attempt"] + 1
+                remaining = previous["retry_budget_remaining"]["transient"]
+                owner_used = previous["owner_retry_used"]
+                result = previous["result"]
+                if fresh_cycle:
+                    # A new successful read cycle is not a retry or a mutation.
+                    remaining = len(RETRY_DELAYS)
+                    owner_used = False
+                elif result == "TOOL_TRANSIENT":
+                    if (
+                        owner_instruction is not None or identity["payload_redacted"]
+                        or remaining <= 0 or not previous["retry_reconciled"]
+                        or now < previous["retry_not_before_monotonic_ns"]
+                    ):
+                        raise OperationDenied("TRANSIENT_RETRY_NOT_PROVEN_OR_DUE")
+                    remaining -= 1
+                elif result == "SECURITY_DENIED":
+                    if (
+                        owner_instruction is None or owner_used or denied is None
+                        or previous["retry_budget_remaining"]["owner"] != 1
+                        or identity["payload_redacted"]
+                        or operation.side_effect == "MUTATION" and not previous["retry_reconciled"]
+                        or self.verify_owner_retry is None
+                        or self.verify_owner_retry(
+                            operation, previous["attempt"], owner_instruction,
+                        ) is not True
+                    ):
+                        raise OperationDenied("OWNER_RETRY_NOT_PROVEN")
+                    approval_hash = _digest(_id(owner_instruction))
+                    owner_used = True
+                    remaining = 0
+                else:
+                    raise OperationDenied("OPERATION_REQUIRES_RECONCILIATION_OR_REPAIR")
+            elif denied is not None or owner_instruction is not None:
+                raise OperationDenied("UNEXPECTED_RETRY")
+            record = {
+                **identity, "attempt": attempt, "started_monotonic_ns": now,
+                "finished_monotonic_ns": None, "request_id": None, "job_id": None,
+                "host_reached": "UNKNOWN", "result": "OUTCOME_UNKNOWN",
+                "reason": "DISPATCH_CLAIMED", "observed_result": None,
+                "returncode": None, "http_status": None, "retry_after_seconds": 0,
+                "owner_retry_used": owner_used, "owner_instruction_hash": approval_hash,
+                "retry_budget_remaining": {"transient": remaining, "owner": 0},
+                "retry_reconciled": False, "retry_not_before_monotonic_ns": None,
+                "reconciliation_sha256": None,
+            }
+            self._store(db, record)
+            return record
+
+    def finish(
+        self, operation: OperationSpec, attempt: int, response: ToolResult,
+    ) -> dict[str, Any]:
+        result, reason = classify_result(response)
+        if not math.isfinite(response.retry_after_seconds) or response.retry_after_seconds < 0:
+            raise OperationDenied("RETRY_AFTER_INVALID")
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            if (record is None or record["attempt"] != attempt
+                    or record["finished_monotonic_ns"] is not None):
+                raise OperationDenied("ATTEMPT_NOT_IN_FLIGHT")
+            self._same(record, identity)
+            now = self.clock()
+            if now < record["started_monotonic_ns"]:
+                raise OperationDenied("MONOTONIC_CLOCK_REGRESSED")
+            record.update(
+                result=result, observed_result=result, reason=reason,
+                finished_monotonic_ns=now,
+                host_reached=response.host_reached if response.host_reached in {
+                    "YES", "NO", "UNKNOWN",
+                } else "UNKNOWN",
+                request_id=_optional_id(response.request_id), job_id=_optional_id(response.job_id),
+                returncode=response.returncode if type(response.returncode) is int else None,
+                http_status=response.http_status if type(response.http_status) is int else None,
+                retry_after_seconds=response.retry_after_seconds,
+            )
+            budget = record["retry_budget_remaining"]
+            if result == "SECURITY_DENIED":
+                row = db.execute(
+                    "SELECT count FROM denied_paths WHERE path_hash=?",
+                    (identity["exact_path_hash"],),
+                ).fetchone()
+                count = 1 if row is None else row[0] + 1
+                db.execute(
+                    "INSERT INTO denied_paths VALUES(?,?,?) ON CONFLICT(path_hash) "
+                    "DO UPDATE SET count=excluded.count",
+                    (identity["exact_path_hash"], operation.operation_id, count),
+                )
+                budget["transient"] = 0
+                budget["owner"] = int(count == 1 and not record["owner_retry_used"]
+                                      and not identity["payload_redacted"])
+            elif result in {"APPLICATION_BLOCKED", "COMPLETED"}:
+                budget["transient"] = 0
+                if result == "COMPLETED" and record["owner_retry_used"]:
+                    db.execute(
+                        "DELETE FROM denied_paths WHERE path_hash=? AND count=1",
+                        (identity["exact_path_hash"],),
+                    )
+            self._store(db, record)
+            return record
+
+    def reconcile(
+        self, operation: OperationSpec, proof: Reconciliation,
+    ) -> dict[str, Any]:
+        """Promote UNKNOWN only on independently verified exact-attempt evidence."""
+        if (
+            self.verify_reconciliation is None
+            or not _HASH256.fullmatch(proof.evidence_sha256)
+            or not all(flag is True for flag in (
+                proof.job_checked, proof.result_checked, proof.live_state_checked,
+            ))
+            or proof.disposition not in {"COMPLETED", "NOT_PERFORMED"}
+            or self.verify_reconciliation(proof) is not True
+        ):
+            raise OperationDenied("RECONCILIATION_NOT_PROVEN")
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            if (
+                record is None or proof.operation_id != operation.operation_id
+                or proof.attempt != record["attempt"]
+                or proof.request_id != record["request_id"] or proof.job_id != record["job_id"]
+                or record["result"] not in {
+                    "OUTCOME_UNKNOWN", "TOOL_TRANSIENT", "SECURITY_DENIED",
+                }
+                or record["reconciliation_sha256"] is not None
+            ):
+                raise OperationDenied("RECONCILIATION_ATTEMPT_MISMATCH")
+            self._same(record, identity)
+            now = self.clock()
+            if now < record["started_monotonic_ns"]:
+                raise OperationDenied("MONOTONIC_CLOCK_REGRESSED")
+            record["reconciliation_sha256"] = proof.evidence_sha256
+            record["reconciled_monotonic_ns"] = now
+            if record["finished_monotonic_ns"] is None:
+                record["finished_monotonic_ns"] = now
+            if proof.disposition == "COMPLETED":
+                # The denial remains an observed denial, even if independent
+                # evidence later establishes that the operation had completed.
+                if record["result"] != "SECURITY_DENIED":
+                    record["result"] = "COMPLETED"
+                record["reconciled_completed"] = True
+                record["retry_budget_remaining"] = {"transient": 0, "owner": 0}
+            elif proof.repeatable is True and proof.gates_passed is True:
+                if record["result"] == "SECURITY_DENIED":
+                    # Never turn an explicit denial into a transient failure.
+                    record["retry_reconciled"] = True
+                elif proof.temporary is True and not identity["payload_redacted"]:
+                    record["result"] = "TOOL_TRANSIENT"
+                    remaining = record["retry_budget_remaining"]["transient"]
+                    if remaining > 0:
+                        delay = max(
+                            RETRY_DELAYS[len(RETRY_DELAYS) - remaining],
+                            record["retry_after_seconds"],
+                        )
+                        record["retry_not_before_monotonic_ns"] = now + int(delay * 1e9)
+                        record["retry_reconciled"] = True
+            self._store(db, record)
+            return record
+
+    def run(
+        self, operation: OperationSpec, call: Callable[[], ToolResult], *,
+        owner_instruction: str | None = None, fresh_read: bool = False,
+    ) -> dict[str, Any]:
+        """Execute one exact adapter call, no implicit retry or alternate rail."""
+        ticket = self.begin(
+            operation, owner_instruction=owner_instruction, fresh_read=fresh_read,
+        )
+        try:
+            response = call()
+        except Exception as exc:
+            # An exception is not evidence of non-execution. Inspect only for
+            # explicit security denial; the raw message is never written.
+            response = ToolResult(
+                message=str(exc), code="eacces" if isinstance(exc, PermissionError)
+                else "internal_error",
+            )
+        return self.finish(operation, ticket["attempt"], response)
+
+
+    def run_with_retries(
+        self, operation: OperationSpec, call: Callable[[], ToolResult], *,
+        reconcile_attempt: Callable[[dict[str, Any]], Reconciliation | None],
+        wait: Callable[[float], None] = time.sleep,
+    ) -> dict[str, Any]:
+        """Bounded retry driver. No retry adapter is manufactured here.
+
+        Reconciliation must be independently verified, including on restarts.
+        A scheduler that cannot wait may retain state and resume via begin()
+        after the recorded deadline. Security/application failures are returned
+        immediately; unrelated stages remain independently callable.
+        """
+        result = self.state(operation)
+        if result is None:
+            result = self.run(operation, call)
+        while result["result"] in {"OUTCOME_UNKNOWN", "TOOL_TRANSIENT"}:
+            if not result["retry_reconciled"]:
+                proof = reconcile_attempt(result)
+                if proof is None:
+                    return result
+                result = self.reconcile(operation, proof)
+            if (
+                result["result"] != "TOOL_TRANSIENT" or not result["retry_reconciled"]
+                or result["retry_budget_remaining"]["transient"] <= 0
+            ):
+                return result
+            delay = max(0, result["retry_not_before_monotonic_ns"] - self.clock())
+            if delay:
+                wait(delay / 1e9)
+            result = self.run(operation, call)
+        return result
+
+    def accept_replacement_receipt(
+        self, operation: OperationSpec, receipt: dict[str, Any],
+        policy: ReceiptPolicy, *, now: datetime,
+    ) -> str:
+        """Accept evidence only; never reopen a denied path or authorize writes."""
+        if operation.side_effect != "READ_ONLY" or policy.operation != operation.logical_id:
+            raise OperationDenied("RECEIPT_OPERATION_SCOPE_INVALID")
+        digest = validate_receipt(receipt, policy, now=now)
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            denied = db.execute(
+                "SELECT operation_id,count FROM denied_paths WHERE path_hash=?",
+                (identity["exact_path_hash"],),
+            ).fetchone()
+            if (
+                record is None or record["result"] != "SECURITY_DENIED"
+                or denied is None or denied[0] != operation.operation_id or denied[1] < 2
+            ):
+                raise OperationDenied("RECEIPT_REPLACEMENT_NOT_APPLICABLE")
+            self._same(record, identity)
+            record["replacement_receipt_sha256"] = digest
+            record["replacement_receipt_generated_at_utc"] = receipt["generated_at_utc"]
+            self._store(db, record)
+        return digest
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptPolicy:
+    """Trusted expectation supplied before denial; not self-asserted by a receipt."""
+
+    operation: str
+    environment: str
+    account_identity_fingerprints: dict[str, str]
+    executable_commit: str
+    executable_sha256: str
+    approved_attestors: frozenset[str]
+    trusted_receipt_digests: frozenset[str]
+    max_age_seconds: int
+    signature_verifier: Callable[[str, bytes, str], bool] | None = None
+    require_flat: bool = True
+
+
+_RECEIPT_FIELDS = frozenset({
+    "generated_at_utc", "operation", "environment", "attestor",
+    "account_identity_fingerprints", "positions", "open_orders", "pending_commands",
+    "permissions", "arm", "mainnet", "executable_commit", "executable_sha256", "return_code",
+})
+
+
+def validate_receipt(
+    receipt: dict[str, Any], policy: ReceiptPolicy, *, now: datetime,
+) -> str:
+    """Validate independent human/attestor evidence, never authorize a new rail."""
+    proof_fields = {"receipt_sha256", "approved_signature"}
+    if (
+        not isinstance(receipt, dict)
+        or not _RECEIPT_FIELDS <= receipt.keys()
+        or not receipt.keys() <= _RECEIPT_FIELDS | proof_fields
+        or not receipt.keys() & proof_fields
+    ):
+        raise OperationDenied("RECEIPT_SCHEMA_INVALID")
+    # The schema is deliberately closed: no free-form metadata, secret fields,
+    # credential paths, screenshots or raw provider logs.
+    body = {key: receipt[key] for key in _RECEIPT_FIELDS}
+    _, redacted = _redact(body)
+    if redacted:
+        raise OperationDenied("RECEIPT_SECRET_MATERIAL")
+    for key in ("operation", "environment", "attestor"):
+        _id(body[key])
+        if "/" in body[key]:
+            raise OperationDenied("RECEIPT_METADATA_INVALID")
+    if (
+        body["operation"] != policy.operation or body["environment"] != policy.environment
+        or body["attestor"] not in policy.approved_attestors
+        or body["executable_commit"] != policy.executable_commit
+        or body["executable_sha256"] != policy.executable_sha256
+        or not isinstance(body["executable_commit"], str)
+        or not SHA.fullmatch(body["executable_commit"])
+        or not isinstance(body["executable_sha256"], str)
+        or not _HASH256.fullmatch(body["executable_sha256"])
+        or type(body["return_code"]) is not int or body["return_code"] != 0
+    ):
+        raise OperationDenied("RECEIPT_IDENTITY_OR_RC_INVALID")
+    try:
+        at = datetime.fromisoformat(body["generated_at_utc"])
+    except (ValueError, TypeError) as exc:
+        raise OperationDenied("RECEIPT_TIMESTAMP_INVALID") from exc
+    if (
+        at.utcoffset() != timedelta(0) or now.utcoffset() != timedelta(0)
+        or type(policy.max_age_seconds) is not int or policy.max_age_seconds <= 0
+        or not 0 <= (now-at).total_seconds() <= policy.max_age_seconds
+    ):
+        raise OperationDenied("RECEIPT_STALE_OR_CLOCK_INVALID")
+    accounts = body["account_identity_fingerprints"]
+    if (
+        not isinstance(accounts, dict) or not accounts
+        or accounts != policy.account_identity_fingerprints
+        or any(not isinstance(value, str) or not _HASH256.fullmatch(value)
+               for value in accounts.values())
+    ):
+        raise OperationDenied("RECEIPT_ACCOUNTS_INVALID")
+    for account in accounts:
+        _id(account)
+        if "/" in account:
+            raise OperationDenied("RECEIPT_ACCOUNT_ID_INVALID")
+    for key in ("positions", "open_orders", "pending_commands"):
+        counts = body[key]
+        if (
+            not isinstance(counts, dict) or counts.keys() != accounts.keys()
+            or any(type(count) is not int or count < 0 for count in counts.values())
+            or policy.require_flat and any(counts.values())
+        ):
+            raise OperationDenied("RECEIPT_ACCOUNT_COUNTS_INVALID")
+    if (
+        type(body["permissions"]) is not int or body["permissions"] < 0
+        or type(body["arm"]) is not bool or type(body["mainnet"]) is not bool
+        or policy.require_flat and (body["permissions"] or body["arm"] or body["mainnet"])
+    ):
+        raise OperationDenied("RECEIPT_GATE_STATE_INVALID")
+    raw = _canonical(body)
+    digest = hashlib.sha256(raw).hexdigest()
+    if "receipt_sha256" in receipt and (
+        not isinstance(receipt["receipt_sha256"], str)
+        or not hmac.compare_digest(receipt["receipt_sha256"], digest)
+    ):
+        raise OperationDenied("RECEIPT_DIGEST_INVALID")
+    if "approved_signature" in receipt:
+        signature = receipt["approved_signature"]
+        if (
+            not isinstance(signature, str)
+            or not re.fullmatch(r"[A-Za-z0-9+/=_-]{16,4096}", signature)
+            or _SECRET_VALUE.search(signature)
+            or policy.signature_verifier is None
+            or policy.signature_verifier(body["attestor"], raw, signature) is not True
+        ):
+            raise OperationDenied("RECEIPT_SIGNATURE_INVALID")
+    elif digest not in policy.trusted_receipt_digests:
+        # A self-computed hash alone is integrity, not attestor authentication.
+        raise OperationDenied("RECEIPT_ATTESTOR_EVIDENCE_UNAPPROVED")
+    return digest
+
+
+# The normal controller opts in only after its existing private state-root gate.
+# Direct module imports and isolated tests never initialize production state.
+_operation_ledger: OperationLedger | None = None
+
+
+def configure_operation_ledger(ledger: OperationLedger | None) -> None:
+    global _operation_ledger
+    _operation_ledger = ledger
+
+
+def configured_operation_ledger() -> OperationLedger | None:
+    return _operation_ledger
