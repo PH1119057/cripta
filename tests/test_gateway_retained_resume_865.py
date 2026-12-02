@@ -12,6 +12,10 @@ from typing import Any
 
 import pytest
 
+# The installed management controller imports Unix fcntl and systemd primitives.
+# Its actual controller and rollback tests run in full Linux CI.
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux management rail")
+
 ROOT = Path(__file__).resolve().parents[1]
 INFRA = ROOT / "operations/infrastructure"
 
