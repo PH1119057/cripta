@@ -522,6 +522,7 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
     try:
         inject("before_stage")
         stage.mkdir(mode=0o755)
+        stage.chmod(0o755)
         syncdir(stage.parent)
         changed = 0
         for source, target, mode in FILES:
