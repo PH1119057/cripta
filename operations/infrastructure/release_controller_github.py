@@ -491,7 +491,17 @@ def _redact(value: Any) -> tuple[Any, bool]:
                 redacted = redacted or changed
         return safe, redacted
     if isinstance(value, (list, tuple)):
-        children = [_redact(item) for item in value]
+        children = []
+        redact_next = False
+        for item in value:
+            if redact_next:
+                children.append(("[REDACTED]", True))
+                redact_next = False
+            elif isinstance(item, str) and item.startswith("--") and _SECRET_KEY.search(item):
+                children.append(("[REDACTED]", True))
+                redact_next = "=" not in item
+            else:
+                children.append(_redact(item))
         return [item for item, _ in children], any(changed for _, changed in children)
     if isinstance(value, str):
         if _SECRET_VALUE.search(value):
@@ -559,8 +569,6 @@ class ToolResult:
 
 def classify_result(response: ToolResult) -> tuple[str, str]:
     """Classify only supplied facts; explicit security evidence has precedence."""
-    if response.host_reached not in {"YES", "NO", "UNKNOWN"}:
-        raise OperationDenied("HOST_REACHED_INVALID")
     code = response.code.lower() if isinstance(response.code, str) else ""
     message = response.message.lower() if isinstance(response.message, str) else ""
     status = response.http_status
@@ -574,7 +582,10 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
         return "SECURITY_DENIED", "UPSTREAM_OPENAI"
     if code in {"command_not_allowed", "path_not_allowed"}:
         return "SECURITY_DENIED", "TOOL_ALLOWLIST"
-    if code in {"eacces", "eperm", "permission_denied"}:
+    if code in {"eacces", "eperm", "permission_denied"} or (
+        response.host_reached == "YES" and response.returncode not in (None, 0)
+        and "permission denied" in message
+    ):
         return "SECURITY_DENIED", "EFFECTIVE_ACTOR_DENIED"
     if status in (401, 403):
         return "SECURITY_DENIED", "HTTP_AUTH_DENIED"
@@ -583,17 +594,17 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
         or response.returncode is not None and type(response.returncode) is not int
         or type(response.output_valid) is not bool
         or not isinstance(response.code, str) or not isinstance(response.message, str)
+        or response.host_reached not in {"YES", "NO", "UNKNOWN"}
     ):
         return "OUTCOME_UNKNOWN", "INVALID_RESPONSE_SCHEMA"
     if (
         code in {"internal_error", "timeout", "connection_lost", "network_error"}
         or "the tool failed internally" in message
         or "agent did not respond" in message
-        or "timeout" in message
-        or "lost response" in message
+        or message.strip() in {"timeout", "timed out", "lost response", "network reset"}
     ):
         return "OUTCOME_UNKNOWN", "TRANSPORT_OUTCOME_UNPROVEN"
-    if response.job_id is not None and response.returncode is None and not response.output_valid:
+    if response.job_id is not None and response.returncode is None:
         return "OUTCOME_UNKNOWN", "JOB_OUTCOME_UNPROVEN"
     if code in {
         "credit_balance_exhausted", "organization_spend_limit_exceeded",
@@ -767,16 +778,26 @@ class OperationLedger:
             attempt = 1
             approval_hash = None
             if previous is not None:
-                self._same(previous, identity)
+                fresh_cycle = (
+                    previous["result"] == "COMPLETED" and fresh_read
+                    and operation.side_effect == "READ_ONLY" and denied is None
+                    and owner_instruction is None
+                )
+                if fresh_cycle:
+                    # A completed read can start a new observation with a new
+                    # correlation argument. This is never allowed after denial
+                    # or an unknown outcome, and the exact prior attempt stays.
+                    fixed = {k: v for k, v in identity.items() if k not in {
+                        "payload_hash", "payload_redacted", "exact_path_hash",
+                    }}
+                    self._same(previous, fixed)
+                else:
+                    self._same(previous, identity)
                 attempt = previous["attempt"] + 1
                 remaining = previous["retry_budget_remaining"]["transient"]
                 owner_used = previous["owner_retry_used"]
                 result = previous["result"]
-                if (
-                    result == "COMPLETED" and fresh_read
-                    and operation.side_effect == "READ_ONLY" and denied is None
-                    and owner_instruction is None
-                ):
+                if fresh_cycle:
                     # A new successful read cycle is not a retry or a mutation.
                     remaining = len(RETRY_DELAYS)
                     owner_used = False
@@ -839,9 +860,13 @@ class OperationLedger:
                 raise OperationDenied("MONOTONIC_CLOCK_REGRESSED")
             record.update(
                 result=result, observed_result=result, reason=reason,
-                finished_monotonic_ns=now, host_reached=response.host_reached,
+                finished_monotonic_ns=now,
+                host_reached=response.host_reached if response.host_reached in {
+                    "YES", "NO", "UNKNOWN",
+                } else "UNKNOWN",
                 request_id=_optional_id(response.request_id), job_id=_optional_id(response.job_id),
-                returncode=response.returncode, http_status=response.http_status,
+                returncode=response.returncode if type(response.returncode) is int else None,
+                http_status=response.http_status if type(response.http_status) is int else None,
                 retry_after_seconds=response.retry_after_seconds,
             )
             budget = record["retry_budget_remaining"]
