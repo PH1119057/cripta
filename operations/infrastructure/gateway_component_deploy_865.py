@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""#865 scoped Gateway installer. Explicit root actor, exact reviewed main.
-No global, management controller, trading worker, gate or financial mutation.
-Rollback affects only the Dashboard unit and new Gateway entrypoints.
+"""#865 scoped ENTRY_R06/Gateway installer, exact reviewed main.
+Only the two account Consumers and Dashboard are coordinated cutover targets.
+No global release, Strategy, gate, schema or Exchange mutation.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ LOCK = Path("/run/lock/cripta-install-verified-release.lock")
 BACKUP_ROOT = Path("/data/cripta/script_archive/release_backups")
 GLOBAL = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 OBSERVER = Path("/srv/cripta/components/entry_observer/releases/"
-                "f77943c3695f4d297d11c2053f4a720ffad33522")
+                "bcfeb2860e88deb38e0fa113ef136901459b8f4a")
 FINGERPRINT = "a669bcdde8ec24410e4efe98d65b0405a221203ff46215503f8051909cde31e3"
 OLD_UNIT = "1f4b5d6c1c2f907b537ad8f76491cadd89b1672597500a8cf74b29f5db8e5d1f"
 PATHS = (
@@ -199,10 +199,19 @@ def prepare(commit: str, tree: str, gid: int) -> tuple[Path, str]:
     return root, digest(manifest)
 
 
-ENTRY_POLICY_COMMIT = "8928e599d8b778ea8223e1119bda27b828017b01"
+ENTRY_POLICY_COMMIT = "0588457f4637a445e889c55114962359a623fb8b"
 ENTRY_POLICY_BASE = Path("/srv/cripta/components/entry_r06")
 ENTRY_POLICY_ROOT = ENTRY_POLICY_BASE / "releases" / ENTRY_POLICY_COMMIT
 ENTRY_POLICY_MANIFEST = "ENTRY_R06_POLICY_MANIFEST.json"
+ENTRY_WORKER = "operations/connectivity/entry_r06_component_worker.py"
+ENTRY_SCRIPT = "operations/connectivity/universal_entry_consumer.py"
+ENTRY_SOURCE_PATHS = ("src", ENTRY_WORKER, ENTRY_SCRIPT)
+ENTRY_UNITS = ("cripta-universal-entry-consumer.service",
+               "cripta-universal-entry-consumer@ta-853ac5fcd58185697396d33cd57459fa.service")
+ENTRY_UNIT_FILES = (Path("/etc/systemd/system/cripta-universal-entry-consumer.service"),
+                    Path("/etc/systemd/system/cripta-universal-entry-consumer@.service"))
+ENTRY_OLD_UNIT_SHA = ("abc734aedaf8184797be6da6ad66b19034fdc51679b9dc8b4f1a01bbdd3f975a",
+                      "88254f8ee4cdfa00b2974b4b4dfe5be1200390ca7ce1fc8f957b95315b8de9df")
 
 
 def prepare_entry_policy(gid: int, *, verifier_root: Path) -> Path:
@@ -221,13 +230,13 @@ def prepare_entry_policy(gid: int, *, verifier_root: Path) -> Path:
         directory.chmod(0o550)
     root.mkdir(mode=0o700)
     files: dict[str, str] = {}
-    with tarfile.open(fileobj=io.BytesIO(git("archive", ENTRY_POLICY_COMMIT, "src"))) as archive:
+    with tarfile.open(fileobj=io.BytesIO(git("archive", ENTRY_POLICY_COMMIT, *ENTRY_SOURCE_PATHS))) as archive:
         for member in archive:
             if member.isdir():
                 continue
             name = Path(member.name)
-            need(member.isfile() and name.parts[0] == "src" and not name.is_absolute()
-                 and ".." not in name.parts and member.name not in files,
+            need(member.isfile() and (name.parts[0] == "src" or member.name in ENTRY_SOURCE_PATHS)
+                 and not name.is_absolute() and ".." not in name.parts and member.name not in files,
                  "R06_POLICY_ARCHIVE_MEMBER")
             stream = archive.extractfile(member)
             need(stream is not None, "R06_POLICY_ARCHIVE_READ")
@@ -240,10 +249,15 @@ def prepare_entry_policy(gid: int, *, verifier_root: Path) -> Path:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(raw)
             files[member.name] = digest(raw)
+    need(fingerprint(OBSERVER / ".venv") == FINGERPRINT, "ENTRY_DEPENDENCY_ORIGIN_DRIFT")
+    shutil.copytree(OBSERVER / ".venv", root / ".venv", symlinks=True)
+    need(fingerprint(root / ".venv") == FINGERPRINT, "ENTRY_DEPENDENCY_COPY_DRIFT")
     for item in [root, *root.rglob("*")]:
-        need(not item.is_symlink(), "R06_POLICY_UNEXPECTED_LINK")
-        os.chown(item, 0, gid)
-        item.chmod(0o550 if item.is_dir() or item.stat().st_mode & 0o111 else 0o440)
+        need(not item.is_symlink() or ".venv" in item.relative_to(root).parts,
+             "R06_POLICY_UNEXPECTED_LINK")
+        os.chown(item, 0, gid, follow_symlinks=False)
+        if not item.is_symlink():
+            item.chmod(0o550 if item.is_dir() or item.stat().st_mode & 0o111 else 0o440)
     code = (
         "import json,sys; from pathlib import Path; "
         "from bybit_workbench.gateway_live_components import tree_digest; "
@@ -444,7 +458,8 @@ PAIR_IMPORTS = (
     "from bybit_workbench.gateway_live_components import "
     "build_r06_pair_receipt, observe_components; "
     "from bybit_workbench.gateway_component_manifest import verify_manifest, inspect_gateway; "
-    "from bybit_workbench.gateway_release_probe import r06_baseline_snapshot; "
+    "from bybit_workbench.gateway_release_probe import "
+    "r06_baseline_snapshot, r06_candidate_source_snapshot, r06_preservation_snapshot; "
 )
 
 
@@ -504,17 +519,184 @@ def prearm_idle() -> None:
              and properties.get("MainPID") == "0", "GATEWAY_UPDATE_PREARM_BUSY:" + unit)
 
 
-def pair_receipt(root: Path) -> dict[str, Any]:
+def pair_receipt(root: Path, *, candidate: bool = False,
+                 receipts: dict[str, Any] | None = None) -> dict[str, Any]:
+    identities = ("None" if candidate else "observe_components()" if receipts is None else
+                  "observe_components(entry_receipts=json.loads(" + repr(json.dumps(receipts)) + "))")
     expression = (
         "(lambda vm: build_r06_pair_receipt(source=Path(" + repr(str(SOURCE)) + "),"
         "gateway_root=Path(" + repr(str(root)) + "),gateway_files=vm[0]['source_files'],"
-        "gateway_manifest_sha256=vm[1],consumers=observe_components(),"
+        "gateway_manifest_sha256=vm[1],consumers=" + identities + ","
         "contract=json.loads((Path(" + repr(str(root)) + ")/"
         "'src/bybit_workbench/gateway_compatibility_865.json').read_text())"
         "['entry_r06_policy']))(verify_manifest(Path(" + repr(str(root)) + "),"
         "Path(" + repr(str(SOURCE)) + ")))"
     )
     return candidate_probe(root, expression, imports=PAIR_IMPORTS)
+
+
+def entry_unit_candidate(old: bytes, index: int) -> bytes:
+    """Only the pinned executable root/import path changes, not account scope."""
+    need(digest(old) == ENTRY_OLD_UNIT_SHA[index], "ENTRY_PREVIOUS_UNIT_DRIFT")
+    text = old.decode()
+    legacy = "/srv/cripta/runtime/current"
+    root = str(ENTRY_POLICY_ROOT)
+    pairs = {
+        "WorkingDirectory=" + legacy: "WorkingDirectory=" + root,
+        "Environment=PYTHONPATH=" + legacy + "/src:" + legacy +
+        "/.venv/lib/python3.12/site-packages":
+            "Environment=PYTHONPATH=" + root + "/src:" + root +
+            "\nEnvironment=PYTHONDONTWRITEBYTECODE=1\nEnvironment=PYTHONNOUSERSITE=1",
+        "ExecStart=" + legacy + "/.venv/bin/python " + legacy + "/" + ENTRY_SCRIPT:
+            "ExecStart=" + root + "/.venv/bin/python -B " + root + "/" + ENTRY_WORKER,
+    }
+    for source, target in pairs.items():
+        need(text.count(source) == 1, "ENTRY_UNIT_TEMPLATE_DRIFT")
+        text = text.replace(source, target, 1)
+    need(legacy not in text, "ENTRY_UNIT_LEGACY_PATH_REMAINS")
+    return text.encode()
+
+
+def _unit_state(unit: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in ctl(
+        "show", unit, "-p", "MainPID", "-p", "ActiveState", "-p", "SubState",
+        "-p", "NRestarts").decode().splitlines())
+
+
+def _stop_entry_pair() -> None:
+    errors: list[BaseException] = []
+    for unit in ENTRY_UNITS:
+        try:
+            state = _unit_state(unit)
+            if state.get("MainPID") != "0" or state.get("ActiveState") != "inactive":
+                ctl("stop", unit)
+            stopped = _unit_state(unit)
+            need(stopped.get("MainPID") == "0" and stopped.get("ActiveState") == "inactive",
+                 "ENTRY_PAIR_STOP_UNVERIFIED:" + unit)
+        except BaseException as exc:
+            errors.append(exc)
+    if errors:
+        raise BaseExceptionGroup("ENTRY_PAIR_STOP_FAILED", errors)
+
+
+def collect_entry_receipts() -> dict[str, Any]:
+    """Journal is the real process's evidence, joined to current PID/start ticks.
+
+    Root reads journal metadata; Gateway only reads the later root-owned seal.
+    No access-group or service privilege expansion is necessary.
+    """
+    deadline = time.monotonic() + 30
+    result: dict[str, Any] = {}
+    for owner, unit in zip(("MAIN_CONSUMER", "SUB_CONSUMER"), ENTRY_UNITS, strict=True):
+        while True:
+            state = _unit_state(unit)
+            pid = int(state.get("MainPID", "0"))
+            need(state.get("ActiveState") == "active" and state.get("SubState") == "running"
+                 and state.get("NRestarts") == "0" and pid > 0,
+                 "ENTRY_PAIR_PROCESS_NOT_RUNNING:" + unit)
+            ticks = int((Path("/proc") / str(pid) / "stat").read_text()
+                        .rsplit(")", 1)[1].split()[19])
+            raw = subprocess.check_output(["journalctl", "-b", "-u", unit,
+                "_PID=" + str(pid), "--no-pager", "-o", "json",
+                "--output-fields=MESSAGE,_PID,_UID,_SYSTEMD_UNIT"], timeout=5)
+            matches = []
+            for line in raw.splitlines():
+                row = json.loads(line)
+                message = row.get("MESSAGE")
+                if (row.get("_PID") != str(pid) or row.get("_UID") != "107"
+                        or row.get("_SYSTEMD_UNIT") != unit or not isinstance(message, str)
+                        or not message.startswith("ENTRY_R06_LOADED ")):
+                    continue
+                proof = json.loads(message.removeprefix("ENTRY_R06_LOADED "))
+                if proof.get("pid") == pid and proof.get("start_ticks") == ticks:
+                    matches.append(proof)
+            if matches:
+                need(len(matches) == 1 and _unit_state(unit) == state,
+                     "ENTRY_PAIR_PROCESS_RECEIPT_AMBIGUOUS:" + unit)
+                result[owner] = matches[0]
+                break
+            need(time.monotonic() < deadline, "ENTRY_PAIR_LOAD_RECEIPT_TIMEOUT:" + unit)
+            time.sleep(0.25)
+    return result
+
+
+def legacy_entry_identity(root: Path) -> dict[str, Any]:
+    """Observe the original exact systemd/root/argv plus fresh import resolution.
+
+    Old executables have no in-process receipt; do not relabel this legacy
+    proof as a new loaded policy. Both original units and code must be retained.
+    """
+    global_root = Path("/srv/cripta/runtime/releases") / GLOBAL
+    current = Path("/srv/cripta/runtime/current")
+    need(current.resolve() == global_root, "ENTRY_LEGACY_GLOBAL_ROOT")
+    imports = "from bybit_workbench.gateway_live_components import check_loaded; "
+    expressions = {}
+    for owner, unit in zip(("MAIN_CONSUMER", "SUB_CONSUMER"), ENTRY_UNITS, strict=True):
+        argv = [str(current / ".venv/bin/python"), str(current / ENTRY_SCRIPT)]
+        if owner == "SUB_CONSUMER":
+            argv.append("--sub-account=ta-853ac5fcd58185697396d33cd57459fa")
+        expressions[owner] = ("check_loaded(unit=" + repr(unit) +
+            ",root=Path(" + repr(str(global_root)) + "),script=" + repr(ENTRY_SCRIPT) +
+            ",cohort=" + repr(GLOBAL) + ",component=None,pythonpath=" +
+            repr(str(current / "src") + ":" +
+                 str(current / ".venv/lib/python3.12/site-packages")) +
+            ",argv_prefix=" + repr(argv) + ",command_prefix=" + repr(argv) + ")")
+    expression = "{" + ",".join(repr(k) + ":" + v for k,v in expressions.items()) + "}"
+    live = candidate_probe(root, expression, imports=imports)
+    paths = (
+        "src/bybit_workbench/universal_entry/r06_financial_promotion.py",
+        "src/bybit_workbench/universal_entry/p90l90_real_source_compatibility.py",
+        ENTRY_SCRIPT,
+    )
+    files = {}
+    for name in paths:
+        raw = git("show", GLOBAL + ":" + name)
+        need((global_root / name).read_bytes() == raw, "ENTRY_LEGACY_BYTES:" + name)
+        files[name] = digest(raw)
+    program = """import hashlib,json
+from pathlib import Path
+from bybit_workbench.universal_entry import r06_financial_promotion as p
+from bybit_workbench.universal_entry import p90l90_real_source_compatibility as c
+print(json.dumps({Path(m.__file__).resolve().as_posix():
+                  hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest() for m in (p,c)}))
+"""
+    actual = json.loads(subprocess.check_output(["runuser", "-u", "cripta", "--", "env",
+        "PYTHONPATH=" + str(current / "src") + ":" +
+        str(current / ".venv/lib/python3.12/site-packages"), "PYTHONNOUSERSITE=1",
+        str(current / ".venv/bin/python"), "-B", "-c", program], cwd=global_root, timeout=20))
+    need(actual == {str(global_root / path): files[path] for path in paths[:2]},
+         "ENTRY_LEGACY_IMPORT_RESOLUTION")
+    return {"processes": live, "source_files": files, "module_resolution": actual,
+            "proof_kind": "LEGACY_PINNED_PROCESS_AND_FRESH_IMPORT_RESOLUTION"}
+
+
+def untouched_snapshot() -> dict[str, str]:
+    result = {k: v for k,v in protected().items() if k not in ENTRY_UNITS}
+    for unit in ("cripta-private-runtime.service",
+                 "cripta-private-runtime@ta-853ac5fcd58185697396d33cd57459fa.service",
+                 "cripta-lifecycle-supervisor.service", "cripta-position-supervisor.service",
+                 "cripta-safety-observer.service", "cripta-universal-exit-shadow.service"):
+        result[unit] = ctl("show", unit, "-p", "MainPID", "-p", "NRestarts",
+                           "-p", "ExecMainStartTimestampMonotonic", "-p", "ActiveState",
+                           "-p", "SubState").decode()
+    return result
+
+
+def verify_fresh_pair_backup() -> None:
+    path = Path("/srv/cripta/components/market_source/.owner-controller-865-v2/"
+                "component_release_market_source_transition.py")
+    need(path.resolve() == path and digest(path.read_bytes()) ==
+         "43fec5ea0344138719aa1a117da73d155627bba7330ef957bc81ba8f33be3779",
+         "ENTRY_GATEWAY_BACKUP_HELPER_DRIFT")
+    import sys
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(path.parent))
+    try:
+        rail = importlib.import_module("component_release_market_source_transition")
+    finally:
+        sys.path.pop(0)
+    need(Path(rail.__file__).resolve() == path, "ENTRY_GATEWAY_BACKUP_HELPER_IMPORT")
+    rail._verify_fresh_backup()
 
 
 def update_existing_pair(commit: str, tree: str, gid: int) -> None:
