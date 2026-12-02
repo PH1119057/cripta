@@ -309,7 +309,8 @@ def test_actual_retained_resume_adapter(
     monkeypatch.setattr(rail, "prepare", forbidden)
     monkeypatch.setattr(controller, "_PAIR_RESUME_PAYLOAD", new_root.name)
     monkeypatch.setattr(controller, "_PAIR_RESUME_ENTRY_MANIFEST", pair["entry_manifest_sha256"])
-    monkeypatch.setattr(controller, "_PAIR_RESUME_GATEWAY_MANIFEST", pair["gateway_manifest_sha256"])
+    monkeypatch.setattr(controller, "_PAIR_RESUME_GATEWAY_MANIFEST",
+                        pair["gateway_manifest_sha256"])
 
     def resume():
         controller._resume_pair_cutover_865(
