@@ -1,0 +1,35 @@
+name: human-receipt-static
+
+on:
+  pull_request:
+    paths:
+      - 'operations/infrastructure/cripta-865-human-receipt.sh'
+      - 'tests/test_cripta_865_human_receipt.py'
+      - '.github/workflows/human-receipt-static.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Parse/lint only. Do not execute the human receipt launcher.
+      - name: Bash syntax and ShellCheck
+        run: |
+          bash -n operations/infrastructure/cripta-865-human-receipt.sh
+          shellcheck --version
+          shellcheck operations/infrastructure/cripta-865-human-receipt.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Locked test dependencies
+        run: |
+          python -m pip install uv==0.11.33
+          uv sync --locked --all-extras --python 3.12
+      - name: Fake clients only
+        run: .venv/bin/python -m pytest -q tests/test_cripta_865_human_receipt.py
