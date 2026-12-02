@@ -87,6 +87,10 @@ class R06PolicyPairTests(unittest.TestCase):
         self.assertEqual(result["consumer_cohort"], g.GLOBAL)
         self.assertIs(result["financial_authority"], False)
 
+    def test_marker_only_pair_is_not_a_loaded_policy(self):
+        with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_CONSUMER_IDENTITY"):
+            g.verify_r06_policy_pair(**self.args)
+
     def test_unattested_entry_commit(self):
         self.args["entry_commit"] = "b" * 40
         with self.assertRaisesRegex(IdentityBlocked, "R06_POLICY_COMPONENT_IDENTITY"):
