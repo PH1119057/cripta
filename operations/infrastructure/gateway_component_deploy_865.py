@@ -699,15 +699,40 @@ def verify_fresh_pair_backup() -> None:
     rail._verify_fresh_backup()
 
 
+def validate_preservation(before: dict[str, Any], after: dict[str, Any]) -> None:
+    for key in ("session", "bridges", "registrations", "counts", "gates"):
+        need(before[key] == after[key], "ENTRY_PRESERVATION_DRIFT:" + key)
+    need(len(before["observer"]) == len(after["observer"]) == 2,
+         "ENTRY_PRESERVATION_OBSERVER_COUNT")
+    for old, new in zip(before["observer"], after["observer"], strict=True):
+        need(old[:9] == new[:9] and tuple(new[9:11]) >= tuple(old[9:11])
+             and new[11] >= old[11], "ENTRY_PRESERVATION_OBSERVER_CURSOR")
+        if tuple(new[9:11]) == tuple(old[9:11]):
+            need(new[12] == old[12], "ENTRY_PRESERVATION_OBSERVER_EXEC_ID")
+    need(len(before["promotion"]) == len(after["promotion"]) == 2,
+         "ENTRY_PRESERVATION_PROMOTION_COUNT")
+    for old, new in zip(before["promotion"], after["promotion"], strict=True):
+        need(old[:5] == new[:5] and old[9] == new[9] == GLOBAL
+             and new[10] == "DISARMED_BASELINE", "ENTRY_PRESERVATION_PROMOTION_IDENTITY")
+        if new[5] == old[5]:
+            need(tuple(new[6:8]) >= tuple(old[6:8]) and new[8] >= old[8],
+                 "ENTRY_PRESERVATION_PROMOTION_CURSOR")
+        else:
+            need(new[5] == after["session"] and old[5] != before["session"],
+                 "ENTRY_PRESERVATION_PROMOTION_SESSION")
+
+
 def update_existing_pair(commit: str, tree: str, gid: int) -> None:
     """First independent R06 policy binding + existing Gateway update.
 
-    The MAIN/SUB executable cohort remains the actual global runtime. The
-    independent policy proof must match both consumers' current baselines
-    before activation. No database write or financial enable is performed.
+    The global source cohort is retained while both account consumers load
+    the independently sealed policy. Only their normal disarmed loops may
+    advance financial promotion baselines. No financial enable is performed.
     """
-    targets = {UNIT: (0, 0o644), PREARM_UNIT: (0, 0o644),
-               OPERATOR: (0, 0o755), MARKER: (gid, 0o640)}
+    gateway_targets = {UNIT: (0, 0o644), PREARM_UNIT: (0, 0o644),
+                       OPERATOR: (0, 0o755), MARKER: (gid, 0o640)}
+    entry_targets = {path: (0, 0o644) for path in ENTRY_UNIT_FILES}
+    targets = {**gateway_targets, **entry_targets}
     state: dict[str, Any] = {}
     backup = BACKUP_ROOT / ("gateway-pair-865-" + commit)
     root = BASE / "releases" / commit
@@ -746,7 +771,14 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
              and "ActiveState=inactive" in state["before"]["cripta-release-controller.service"]
              and "MainPID=0" in state["before"]["cripta-release-controller.service"],
              "GATEWAY_UPDATE_PROTECTED_BASELINE")
-        state["safety"] = candidate_probe(previous_root, "safety_snapshot()")
+        state["untouched"] = untouched_snapshot()
+        state["legacy"] = legacy_entry_identity(previous_root)
+        state["entry_units"] = {path: entry_unit_candidate(originals[path], i)
+                                for i, path in enumerate(ENTRY_UNIT_FILES)}
+        instances = ctl("list-units", "--all", "--plain", "--no-legend",
+                        "cripta-universal-entry-consumer@*.service").decode()
+        need({line.split()[0] for line in instances.splitlines() if line.strip()}
+             == {ENTRY_UNITS[1]}, "ENTRY_UNEXPECTED_TEMPLATE_INSTANCE")
         for path, raw in originals.items():
             saved = backup / ("prior-" + path.name)
             write(saved, raw, 0, 0o600)
@@ -756,7 +788,7 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
             "entry_previous": GLOBAL, "gateway_previous": str(previous_root),
             "gateway_loaded": state["previous_loaded"], "protected": state["before"],
         }), 0, 0o600)
-        write(backup / "safety-before.json", sealed(state["safety"]), 0, 0o600)
+        write(backup / "entry-legacy.json", sealed(state["legacy"]), 0, 0o600)
 
     def prepare_entry() -> None:
         need(prepare_entry_policy(gid, verifier_root=state["previous_root"])
@@ -776,26 +808,42 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
     def verify_baseline(baseline: dict[str, Any]) -> None:
         need(baseline["read_only"] is True and baseline["consumer_cohort"] == GLOBAL
              and set(baseline["baselines"]) == {"MAIN", "SUB"}
-             and baseline["policy_root"] == str(root)
-             and baseline["policy_files"] == state["pair"]["compatibility"]["files"],
+             and baseline["policy_root"] == str(ENTRY_POLICY_ROOT)
+             and baseline["gateway_policy_root"] == str(root)
+             and baseline["policy_files"] == state["pair"]["compatibility"]["files"]
+             and baseline["consumers"] == state["entry_receipts"]
+             and all(row["source_session_id"] == state["durable_before"]["session"]
+                     and datetime.fromisoformat(row["updated_at"]) >= state["started_at"]
+                     for row in baseline["baselines"].values()),
              "GATEWAY_UPDATE_R06_BASELINE")
 
     def verify_candidates() -> None:
-        state["pair"] = pair_receipt(root)
-        need(state["pair"]["gateway_manifest_sha256"] == state["manifest"],
+        state["candidate"] = pair_receipt(root, candidate=True)
+        need(state["candidate"]["gateway_manifest_sha256"] == state["manifest"],
              "GATEWAY_UPDATE_PAIR_MANIFEST")
-        # A full read-only baseline proof is required: correct file hashes
-        # alone are not evidence of compatibility with the live account owners.
-        baseline = candidate_probe(root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
-        verify_baseline(baseline)
-        write(backup / "pair-candidate.json", sealed(state["pair"]), 0, 0o600)
-        write(backup / "baseline-before.json", sealed(baseline), 0, 0o600)
+        source = candidate_probe(root, "r06_candidate_source_snapshot()", imports=PAIR_IMPORTS)
+        need(source["read_only"] is True and source["consumer_cohort"] == GLOBAL
+             and source["policy_files"] == state["candidate"]["compatibility"]["files"]
+             and set(source["scopes"]) == {"MAIN", "SUB"}, "ENTRY_CANDIDATE_SOURCE")
+        state["durable_before"] = candidate_probe(
+            root, "r06_preservation_snapshot()", imports=PAIR_IMPORTS)
+        need(all(row["source_session_id"] == state["durable_before"]["session"]
+                 for row in source["scopes"].values()), "ENTRY_CANDIDATE_SESSION")
+        state["safety"] = candidate_probe(root, "safety_snapshot()")
+        write(backup / "pair-candidate.json", sealed(state["candidate"]), 0, 0o600)
+        write(backup / "source-before.json", sealed(source), 0, 0o600)
+        write(backup / "preservation-before.json", sealed(state["durable_before"]), 0, 0o600)
         unit_dir = backup / "candidate-units"
         unit_dir.mkdir(mode=0o700)
         write(unit_dir / UNIT.name, state["dashboard"], 0, 0o600)
         write(unit_dir / PREARM_UNIT.name, state["prearm"], 0, 0o600)
+        for path, raw in state["entry_units"].items():
+            write(unit_dir / path.name, raw, 0, 0o600)
         subprocess.run(["systemd-analyze", "verify", str(unit_dir / UNIT.name),
-                        str(unit_dir / PREARM_UNIT.name)], check=True, timeout=30)
+                        str(unit_dir / PREARM_UNIT.name),
+                        *(str(unit_dir / p.name) for p in ENTRY_UNIT_FILES)],
+                       check=True, timeout=30)
+        verify_fresh_pair_backup()
         latest_safety = candidate_probe(root, "safety_snapshot()")
         safety_equal(state["safety"], latest_safety)
         state["safety"] = latest_safety
@@ -810,11 +858,14 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         need(not any(path.exists() or path.is_symlink() for path in
                      (ENTRY_POLICY_ACTIVE, ENTRY_POLICY_DEPLOY)),
              "GATEWAY_UPDATE_ENTRY_RACE")
+        state["entry_touched"] = True
+        _stop_entry_pair()
+        for path, raw in state["entry_units"].items():
+            write(path, raw, 0, 0o644)
         pending = ENTRY_POLICY_ACTIVE.with_name("current.gateway-pending")
         pending.symlink_to(ENTRY_POLICY_ROOT)
         pending.replace(ENTRY_POLICY_ACTIVE)
         fsync_parent(ENTRY_POLICY_ACTIVE)
-        write(ENTRY_POLICY_DEPLOY, sealed(state["pair"]), gid, 0o640)
 
     def activate_gateway() -> None:
         state["gateway_touched"] = True
@@ -824,14 +875,29 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         write(OPERATOR, state["operator"], 0, 0o755)
 
     def reload_manager() -> None:
-        if state.get("gateway_touched"):
+        if state.get("gateway_touched") or state.get("entry_touched"):
             ctl("daemon-reload")
 
     def restore_service() -> None:
+        if state.get("entry_touched"):
+            state["started_at"] = datetime.now(UTC)
+            for unit in ENTRY_UNITS:
+                need(_unit_state(unit).get("MainPID") == "0", "ENTRY_START_DUPLICATE:" + unit)
+                ctl("start", unit)
+            if not state.get("rolling_back"):
+                state["entry_receipts"] = collect_entry_receipts()
         if state.get("gateway_touched"):
             ctl("restart", "cripta-dashboard.service")
 
     def verify_installed() -> None:
+        state["pair"] = pair_receipt(root, receipts=state["entry_receipts"])
+        need(all(state["pair"][key] == state["candidate"][key] for key in
+                 ("entry_manifest_sha256", "gateway_manifest_sha256", "compatibility")),
+             "ENTRY_CANDIDATE_LOADED_DRIFT")
+        need(state["pair"]["consumers"] == state["entry_receipts"], "ENTRY_RECEIPT_DRIFT")
+        write(ENTRY_POLICY_DEPLOY, sealed(state["pair"]), gid, 0o640)
+        need(all(p.read_bytes() == raw for p, raw in state["entry_units"].items()),
+             "ENTRY_UNIT_DRIFT")
         need(UNIT.read_bytes() == state["dashboard"] and PREARM_UNIT.read_bytes() == state["prearm"]
              and OPERATOR.read_bytes() == state["operator"]
              and ENTRY_POLICY_ACTIVE.resolve() == ENTRY_POLICY_ROOT
@@ -863,19 +929,20 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         need(not result["unknown"] and result["gateway_commit"] == commit
              and result["gateway_loaded"] == state["loaded"],
              "GATEWAY_UPDATE_LOADED_PAIR")
-        need(protected() == state["before"], "GATEWAY_UPDATE_CONSUMER_IDENTITY_CHANGED")
+        need(untouched_snapshot() == state["untouched"], "GATEWAY_UPDATE_UNTOUCHED_DRIFT")
 
     def verify_gateway() -> None:
         prearm_idle()
-        # Existing technical check is NOT B4 evidence or a financial action.
-        subprocess.run(["runuser", "-u", "cripta", "--", str(OPERATOR), "check"],
-                       timeout=90, check=True)
+        # B4 is a separate owner-authorized service gate after acceptance.
         state["after"] = candidate_probe(root, "safety_snapshot()")
         safety_equal(state["safety"], state["after"])
         state["baseline_after"] = candidate_probe(
             root, "r06_baseline_snapshot()", imports=PAIR_IMPORTS)
         verify_baseline(state["baseline_after"])
-        need(protected() == state["before"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
+        state["durable_after"] = candidate_probe(root, "r06_preservation_snapshot()",
+                                                 imports=PAIR_IMPORTS)
+        validate_preservation(state["durable_before"], state["durable_after"])
+        need(untouched_snapshot() == state["untouched"], "GATEWAY_UPDATE_PROTECTED_DRIFT")
 
     def commit_release() -> None:
         write(backup / "installed.json", MARKER.read_bytes(), 0, 0o600)
@@ -883,11 +950,14 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         write(backup / "safety-after.json", sealed(state["after"]), 0, 0o600)
         write(backup / "baseline-after.json", sealed(state["baseline_after"]), 0, 0o600)
         write(backup / "loaded.json", sealed(state["loaded"]), 0, 0o600)
+        write(backup / "entry-loaded.json", sealed(state["entry_receipts"]), 0, 0o600)
+        write(backup / "preservation-after.json", sealed(state["durable_after"]), 0, 0o600)
 
     def rollback_gateway() -> None:
+        state["rolling_back"] = True
         errors: list[BaseException] = []
         if state.get("gateway_touched"):
-            for path, (owner_gid, mode) in targets.items():
+            for path, (owner_gid, mode) in gateway_targets.items():
                 try:
                     path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
                     raw = (backup / ("prior-" + path.name)).read_bytes()
@@ -900,6 +970,13 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
             raise BaseExceptionGroup("GATEWAY_UPDATE_RESTORE_FILES", errors)
 
     def rollback_entry() -> None:
+        if state.get("entry_touched"):
+            _stop_entry_pair()
+            for path in entry_targets:
+                raw = (backup / ("prior-" + path.name)).read_bytes()
+                need(raw == state["originals"][path], "ENTRY_ROLLBACK_BACKUP_DRIFT")
+                path.with_name(path.name + ".gateway-pending").unlink(missing_ok=True)
+                write(path, raw, 0, 0o644)
         if ENTRY_POLICY_ACTIVE.is_symlink():
             need(os.readlink(ENTRY_POLICY_ACTIVE) == str(ENTRY_POLICY_ROOT),
                  "GATEWAY_UPDATE_ROLLBACK_ENTRY_LINK")
@@ -929,8 +1006,15 @@ def update_existing_pair(commit: str, tree: str, gid: int) -> None:
         need(loaded["root"] == state["previous_loaded"]["root"]
              and loaded["cohort"] == GLOBAL, "GATEWAY_UPDATE_ROLLBACK_IDENTITY")
         restore_bindings()
-        safety_equal(state["safety"], candidate_probe(previous, "safety_snapshot()"))
-        need(protected() == state["before"], "GATEWAY_UPDATE_ROLLBACK_PROTECTED")
+        legacy = legacy_entry_identity(previous)
+        need(legacy["source_files"] == state["legacy"]["source_files"]
+             and legacy["module_resolution"] == state["legacy"]["module_resolution"],
+             "ENTRY_ROLLBACK_LEGACY_BYTES")
+        safety_equal(state["safety"], candidate_probe(root, "safety_snapshot()"))
+        validate_preservation(state["durable_before"], candidate_probe(
+            root, "r06_preservation_snapshot()", imports=PAIR_IMPORTS))
+        need(untouched_snapshot() == state["untouched"], "GATEWAY_UPDATE_ROLLBACK_PROTECTED")
+        write(backup / "entry-rollback-loaded.json", sealed(legacy), 0, 0o600)
         write(backup / "rollback-loaded.json", sealed(loaded), 0, 0o600)
 
     # Creating the audit directory does not alter any active binding.
