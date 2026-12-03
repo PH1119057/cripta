@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.23 · 2026-12-02
+**Версия:** 2.24 · 2026-12-03
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -1084,6 +1084,18 @@ Retry budget определяется token, а не общим словом `BL
 а не автоматически всю задачу. Исполнитель обязан продолжить независимые
 разрешённые read-only, forensic, source и test этапы. Нельзя менять actor,
 payload, encoding, credential, transport или дробить операцию для обхода.
+
+Обычная разработка в локальном repository worktree и публикация проверенного
+Git changeset через GitHub являются штатным source-authoring route, а не
+обходом SentinelX/server-side denial. SentinelX управляет host operation;
+он не является обязательным редактором исходников. Если отклонён exact
+server-side write, запрещено тайно переупаковывать тот же payload и повторять
+его другим actor/tool/transport. Но разрешено продолжить самостоятельную
+разработку того же причинного исправления в обычном worktree, написать новый
+проверяемый changeset, пройти review/CI и только затем отдельно запросить
+разрешённый deploy. Security denial нельзя использовать как бессрочный запрет
+на GitHub development или как основание требовать ручного написания кода от
+владельца.
 
 Если обязательное signed/read-only evidence недоступно агенту после повторного
 denial, допустим независимый human-operated canonical proof. Человек запускает
@@ -2274,6 +2286,76 @@ postcheck: identity, consumer input progression, security, behavior
 **Implementation sequence:** (1) owner/changed-path inventory and pure fail-closed scope planner with tests; (2) immutable service bundle + per-unit pinned ExecStart and independent identity; (3) first safe bounded canary under LIVE-preserving gates; (4) generalize using the same mechanism to all service owners; (5) independent Dashboard projection/control isolation. An architectural document or planner alone cannot deploy and must be labelled `IMPLEMENTED_PARTIAL`.
 
 The current #849 architecture work is specifically **not** permission to change existing live Gateway, actual ARM sessions, Strategy settings, Exchange orders, PostgreSQL schema/roles, or deployed systemd units before each scoped stage has actor/path and rollback proof. Owner-approved architectural rewrite supersedes the former implicit assumption that every executable CORE delta requires a simultaneous full restart, without weakening baseline OpenAI/tool security, LIVE or Exchange protection.
+
+## 50.7 Lean owner-operated repair and component release — OWNER DECISION 2026-12-03
+
+Цель этого решения — убрать процессный fan-out, а не защиту денег. Для одной
+причинной CORE-задачи нормальный маршрут:
+
+```text
+ROOT CAUSE
+-> ONE COHESIVE CHANGESET / PR
+-> TARGETED + IMPACTED TESTS
+-> REQUIRED CI
+-> BACKUP
+-> ONE GENERIC COMPONENT DEPLOY
+-> RUNTIME ACCEPTANCE
+-> COMPLETE
+```
+
+**Одна задача — один changeset.** Обязательная causally dependent prerequisite
+того же E2E-пути добавляется в существующий changeset, если не меняет Strategy,
+financial semantics или architecture owner. Не создавать новый PR, новый
+инцидентный controller или новый task только потому, что очередной gate выявил
+исправимый defect. Отдельный changeset нужен лишь для независимого риска,
+другого owner boundary или реального безопасного порядка merge/deploy.
+
+**Один постоянный rail.** Целевой operator contract состоит из постоянных
+операций `status`, `backup`, `deploy component`, `rollback component`,
+`verify`, `disarm` и отдельно gated `arm`. Incident-specific release scripts,
+sealed controllers и одноразовые systemd units не являются нормальным способом
+ремонта. Новый одноразовый controller допускается только когда доказано, что
+generic rail не выражает требуемую безопасную операцию, и после явного owner
+decision. Transitional adapter обязан быть минимальным, reviewed и затем
+включён в generic rail либо удалён; он не создаёт новый постоянный release
+protocol.
+
+**Reuse verified evidence.** Exact immutable candidate, CI result, backup и
+compatibility receipt повторно используются, пока не изменились SHA/bytes,
+affected contract, target state или установленный freshness deadline.
+Не повторять полное чтение канона, сборку, аудит всех файлов, backup или
+30-минутную приёмку только ради нового чата/сообщения. Dynamic financial и
+Exchange evidence перепроверяется перед зависящей от него mutation; во время
+длинной acceptance используется bounded rolling refresh, а не искусственное
+требование, чтобы один снимок оставался свежим весь период.
+
+**Platform-relevant CI.** Linux production/release tests обязательны. Windows
+jobs обязательны только для затронутого cross-platform contract либо пока они
+являются required GitHub checks. Unrelated Windows/Node timeout допускает один
+rerun после проверки, что candidate code не затронул этот path. Нельзя менять
+Ubuntu production design ради случайного Windows-only test failure. Разделение
+required workflows по platform relevance — отдельная repository setting/CI
+implementation, а не разрешение обходить текущую branch protection.
+
+**Terminal execution instead of status ping-pong.** Исполнитель не завершает
+этап сообщением `CI RUNNING`, `JOB RUNNING`, `PREPARED` или `NOT VERIFIED`,
+если может безопасно дождаться terminal result и продолжить в текущем task.
+Исправимый application defect остаётся активной работой. Hard Stop относится
+только к exact небезопасной/запрещённой операции либо к отсутствующему решению
+владельца, которое действительно меняет scope; он не превращает временный
+tool failure в остановку всей задачи. Milestone job проверяется в текущей
+задаче, а не почасовой automation или множеством параллельных запусков.
+
+**Неприкосновенные safety gates:** exchange uncertainty reconciliation,
+credential/account identity, single writer/owner, duplicate prevention,
+backup+rollback, installed/loaded identity, сохранение существующей позиции и
+Exit protection, explicit ARM/DISARM и отдельное owner approval для реальной
+финансовой mutation. `SIGNED_FLAT_DISARMED` разрешает технический repair/deploy
+в пределах проверенного component scope; он сам по себе не включает торговлю.
+
+Это документационное решение не доказывает, что generic rail уже реализован.
+До его реализации использовать существующий проверенный путь без размножения
+новых controllers; статус обозначать `LEAN_RELEASE_RAIL=NOT IMPLEMENTED`.
 
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 

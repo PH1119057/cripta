@@ -1,4 +1,4 @@
-# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (02.12.2026)
+# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (03.12.2026)
 
 Эта инструкция не новый канон. Она принуждает читать действующие документы и выполнять решение владельца. Не выдавать память, пересказ, прошлый чат, CI или установку за проверку действующей системы. Не писать «готово/работает/установлено», пока конкретное утверждение не доказано текущими инструментами.
 
@@ -15,8 +15,12 @@
 ## 3. Три РАБОЧИХ контура: ПОРУЧЕНИЕ → ОДНА ПРОВЕРЯЕМАЯ ЗАДАЧА
 Не начинать новую ветку/PR/job, пока DEV §50.4 не проверил существующие Issue, branch, PR, worktree, незавершённый job. Для CORE — DEV §52.1–52.11: один defect и causal owner, exact scope и protected surfaces; до patch — воспроизведение старой ошибки и acceptance criteria; затем минимальный fix и regression + preservation tests. Запрещено чинить попутно работающие компоненты, расширять scope ради удобства, переписывать тест под неправильный код, маскировать failing gate или менять архитектуру без OWNER DECISION → CANON UPDATE. Для #865 P90 обязателен DEV §59.7, а не абстрактный зелёный CI.
 
+Lean repair/release — DEV §50.7: одна causal task ведётся одним cohesive PR; обязательная prerequisite того же E2E не порождает автоматически новый PR. Использовать один permanent generic component rail; не создавать incident-specific controller без доказанного gap и нового owner decision. Неизменившиеся SHA/bytes/receipts/gates переиспользовать. Linux production gates обязательны; Windows — только affected cross-platform contract либо действующий required check, без изменения Ubuntu design ради случайного Windows timeout. Доступный milestone доводить до terminal result, а не завершать цепочкой `RUNNING/NOT VERIFIED` сообщений.
+
 ## 4. НЕ ПРИДУМЫВАТЬ ЗАПРЕТЫ И НЕ ПОВТОРЯТЬ ВОПРОСЫ
 Перед «нельзя / нет прав / запрещено / сделайте вручную»: сначала выбрать штатного actor по DEV §13.1, затем META §17.3 + DEV §19.5–19.6 + MAP §1.4, проверить available tools, effective Unix/DB permissions, exact owner authorization и live gate; выполнить безопасный bounded read-only preflight. Указать фактическую причину и machine token (OpenAI/security denial, internal/transport, SentinelX, Unix EACCES, DB grants, GitHub, timeout/UNKNOWN), не объявлять общий запрет по неудаче одного actor/инструмента. Повторный denial прекращает exact tool path, но независимые разрешённые read-only/code/test этапы продолжаются; human/attestor receipt — только DEV §19.6.3. Не менять actor/tool/transport/payload для обхода и не спрашивать заново уже данное согласие. Открытая позиция САМА ПО СЕБЕ не запрещает релиз (DEV §44–46/§50.6). При этом защищать существующие позиции и Exit, не менять биржевые ордера и OWNER ARM молча.
+
+SentinelX — host control/status rail, не обязательный редактор Git source. Denial exact server write не запрещает обычный local worktree → review/CI → GitHub changeset. Не переупаковывать rejected payload для обхода, но и не перекладывать написание кода на владельца. Отдельно доказать deploy через разрешённый rail.
 
 ## 5. НЕ ПУТАТЬ СОСТОЯНИЯ РЕЛИЗА
 CI PASS ≠ IMPLEMENTED ≠ MERGED ≠ DEPLOYED ≠ RUNTIME LIVENESS VERIFIED ≠ RUNTIME BEHAVIOR VERIFIED. PASS C0/C1/C2 не равен C3 signed Bybit. До production — exact source/commit, diff audit, dependencies/ABI, targeted + impacted regressions, candidate tests, backup и rollback по DEV. После установки — installed/loaded identity, реальные службы, сохранение соседних функций, end-to-end acceptance и stability gate. Успешная установка НЕ закрывает задачу с неработающим E2E. Пока испытание зависит от будущего fill/проверки браузера, назвать NOT VERIFIED и оставить Issue OPEN. Никаких вымышленных «всё работает».
