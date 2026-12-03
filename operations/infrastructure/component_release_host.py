@@ -131,7 +131,8 @@ def archive_files(raw: bytes) -> dict[str, bytes]:
         for member in tar:
             path = PurePosixPath(member.name)
             name = path.as_posix()
-            _need(not path.is_absolute() and all(p not in ("", ".", "..") for p in path.parts)
+            _need(not path.is_absolute()
+                  and all(p not in ("", ".", "..") for p in member.name.rstrip("/").split("/"))
                   and name not in ("", ".") and "\\" not in name and name not in seen,
                   "ARCHIVE_PATH")
             seen.add(name)
@@ -339,13 +340,18 @@ def _loaded(unit: str, root: Path, entry: str, *, commit: str) -> dict[str, Any]
 
 def _dependent_identity(unit: str, legacy: Path, baseline: str) -> str:
     entry = "operations/connectivity/universal_entry_consumer.py"
-    _loaded(unit, legacy, entry, commit=baseline)
+    identity = _loaded(unit, legacy, entry, commit=baseline)
     fields = _unit(unit)
+    # ExecStart contains live PID/exit timestamps. Hash the effective static
+    # binding and exact loaded argv instead; a coordinated restart changes PID.
+    argv = (Path("/proc") / str(identity["pid"]) / "cmdline").read_bytes()
+    config = [fields["FragmentPath"], *fields["DropInPaths"].split()]
+    _need(all(path.startswith("/etc/systemd/system/") for path in config),
+          "DEPENDENT_BINDING_SCOPE")
     return _hash(_json({
-        "config": {key: fields[key] for key in (
-            "WorkingDirectory", "ExecStart", "FragmentPath", "DropInPaths",
-        )},
-        "unit": _hash(Path(fields["FragmentPath"]).read_bytes()),
+        "cwd": fields["WorkingDirectory"],
+        "config": {path: _hash(Path(path).read_bytes()) for path in config},
+        "argv": _hash(argv),
         "code": _hash((legacy / entry).read_bytes()),
         "commit": baseline,
     }))
@@ -406,19 +412,51 @@ def _fresh_backup() -> dict[str, Any]:
     return marker
 
 
-def _signed(root: Path) -> dict[str, Any]:
-    client = root / "signed-client"
+def _cripta_read(root: Path, pythonpath: str, args: list[str]) -> str:
     result = subprocess.run([
         "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
         "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
         "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
         "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
         "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-        "PYTHONPATH=" + str(client / "src") + ":" + str(client),
-        str(root / ".venv/bin/python"), "-B", str(client / _SIGNED_HELPERS[0]),
+        "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
     ], capture_output=True, text=True, timeout=45, env=_ENV)
-    _need(result.returncode == 0 and len(result.stdout) <= 16384, "SIGNED_READ_UNVERIFIED")
-    value = json.loads(result.stdout)
+    _need(result.returncode == 0 and len(result.stdout) <= 16384, "CRIPTA_READ_UNVERIFIED")
+    return result.stdout
+
+
+def _candidate_import(root: Path) -> None:
+    # Import only; do not call private_runtime.main or any Exchange transport.
+    # The exact startup schema contract is itself a read-only SELECT validator.
+    code = """
+import json, sys
+from pathlib import Path
+import psycopg, websocket, private_runtime, runtime_schema
+root = Path(sys.prefix)
+for m in (psycopg, websocket, private_runtime, runtime_schema):
+    if not Path(m.__file__).resolve().is_relative_to(root.parent):
+        raise RuntimeError("IMPORT_ROOT_DRIFT")
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=7000") as db:
+    if db.execute("SELECT current_user,current_database(),"
+                  "current_setting('transaction_read_only')").fetchone() != ("cripta","cripta","on"):
+        raise RuntimeError("DB_ACTOR")
+    runtime_schema.validate_runtime_schema_contract(db)
+print(json.dumps({"schema":runtime_schema.EXPECTED_RUNTIME_SCHEMA_VERSION,"ok":True}))
+"""
+    pythonpath = ":".join(str(root / p) for p in (
+        "src", "operations/connectivity", "research/server/connectivity",
+    ))
+    result = json.loads(_cripta_read(root, pythonpath, ["-c", code]))
+    _need(result.get("ok") is True and isinstance(result.get("schema"), str),
+          "CANDIDATE_IMPORT_SCHEMA")
+
+
+def _signed(root: Path) -> dict[str, Any]:
+    client = root / "signed-client"
+    value = json.loads(_cripta_read(
+        root, str(client / "src") + ":" + str(client), [str(client / _SIGNED_HELPERS[0])],
+    ))
     _need(isinstance(value, dict), "SIGNED_READ_FORMAT")
     return value
 
@@ -466,7 +504,8 @@ def _record(path: Path, phase: str, **fields: object) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
     try:
         with os.fdopen(fd, "ab", closefd=False) as out:
-            out.write(_json({"phase": phase, "at": datetime.now(UTC).isoformat(), **fields}) + b"\n")
+            event = {"phase": phase, "at": datetime.now(UTC).isoformat(), **fields}
+            out.write(_json(event) + b"\n")
             out.flush()
             os.fsync(fd)
     finally:
@@ -495,7 +534,12 @@ def run_component_release(
         if journal.exists():
             _protected(journal)
             last = json.loads(journal.read_bytes().splitlines()[-1])
-            _need(last["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "PRIOR_OUTCOME_RECONCILE_FIRST")
+            _need(last["phase"] == "COMPONENT_RELEASE_COMMITTED",
+                  "PRIOR_OUTCOME_RECONCILE_FIRST")
+            marker = component_release_root("PRIVATE_RUNTIME", plan["payload"]).parent.parent
+            installed = marker / "COMPONENT_INSTALLED_COMMIT"
+            _protected(installed)
+            _need(installed.read_text().strip() == plan["payload"], "INSTALLED_IDENTITY_DRIFT")
             root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
             for unit in units:
                 _loaded(unit, root, _PRIVATE, commit=plan["payload"])
@@ -511,7 +555,11 @@ def run_component_release(
                   "LEGACY_CODE_DRIFT")
         backup = _fresh_backup()
         root, files, manifest = prepare_candidate(plan, reviewed_main, git_bytes, gid)
+        _candidate_import(root)
         signed_before = _ready_signed(root, sub)
+        _, initial_at = _signed_state(signed_before)
+        rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
+                                        observed_at=initial_at)
         neighbors = _neighbors(sub, excluded)
         previous = {unit: SystemdComponentBindings._read(
             SystemdComponentBindings._path(unit),
@@ -551,11 +599,16 @@ def run_component_release(
             check_neighbors(neighbors)
             return neighbors
 
+        def signed_check() -> None:
+            proof = _ready_signed(root, sub)
+            _, at = _signed_state(proof)
+            rolling.refresh(proof["recovery_snapshot"], observed_at=at)
+
         io_binding = SystemdComponentBindings(
             component="PRIVATE_RUNTIME", units=units, commit=plan["payload"],
             previous=previous, previous_running=dict.fromkeys(units, True),
             preflight=preflight, loaded_check=loaded_check,
-            signed_check=lambda: _ready_signed(root, sub),
+            signed_check=signed_check,
             neighbor_check=check_neighbors, restart_dependents=dependents,
             dependent_identity=lambda unit: _dependent_identity(unit, legacy, plan["baseline"]),
         )
@@ -563,14 +616,9 @@ def run_component_release(
         def accept() -> None:
             identities = {unit: _loaded(unit, root, _PRIVATE, commit=plan["payload"])
                           for unit in units}
-            proof = _ready_signed(root, sub)
-            _, at = _signed_state(proof)
-            rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
-                                           observed_at=datetime.fromisoformat(
-                                               signed_before["observed_at"]))
-            rolling.refresh(proof["recovery_snapshot"], observed_at=at)
+            signed_check()
             started = time.monotonic()
-            window = started
+            window: float | None = started
             last = started
             blocked_since: float | None = None
             while time.monotonic() - started < 3300:
@@ -585,22 +633,33 @@ def run_component_release(
                 now = time.monotonic()
                 _need(now - last <= 45, "SIGNED_SAMPLE_GAP")
                 last = now
+                if blocked_since is not None:
+                    _need(now - blocked_since < 90, "SIGNED_WAIT_EXPIRED")
                 if state != "SIGNED_FLAT":
                     rolling.require_coverage(observed_at=at)
                     blocked_since = now if blocked_since is None else blocked_since
-                    _need(now - blocked_since < 90, "SIGNED_WAIT_EXPIRED")
-                    window = now
+                    window = None
                     continue
                 rolling.refresh(proof["recovery_snapshot"], observed_at=at)
-                if blocked_since is not None or not _status_ready(sub):
-                    window = now
                 blocked_since = None
-                if now - window >= 1800 and _status_ready(sub):
+                if not _status_ready(sub):
+                    window = None
+                    continue
+                if window is None:
+                    window = now
+                if now - window >= 1800:
                     _record(journal, "PRIVATE_STABILITY_PROVEN",
                             seconds=now-window, signed=rolling.receipt(), processes=identities)
                     return
             raise RuntimeError("COMPONENT_HOST_PRIVATE_STABILITY_TIMEOUT")
 
-        return transition_component(io_binding, record=record, accept=accept)
+        result = transition_component(io_binding, record=record, accept=accept)
+        _need(result == "COMPONENT_RUNTIME_ACCEPTED", "ACCEPTANCE_INCOMPLETE")
+        marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+        _write(marker, (plan["payload"] + "\n").encode("ascii"), gid)
+        _syncdir(marker.parent)
+        _record(journal, "COMPONENT_RELEASE_COMMITTED", installed=plan["payload"],
+                artifact_sha256=_hash(manifest), reviewed_main=reviewed_main)
+        return result
     finally:
         os.close(fd)

@@ -84,3 +84,10 @@ def test_controller_routes_component_before_legacy_installer():
         "_select_scoped_purpose("
     )
     assert "COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED" in source
+
+
+def test_reviewed_request_selects_exact_component_plan():
+    path = Path(__file__).resolve().parents[1] / "operations/infrastructure/component_release_request.json"
+    value = host.parse_request(path.read_bytes())
+    assert value["component"] == "PRIVATE_RUNTIME"
+    assert value["baseline"] != value["payload"]
