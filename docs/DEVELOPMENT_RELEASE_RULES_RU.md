@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.24 · 2026-12-03
+**Версия:** 2.25 · 2026-12-03
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2329,13 +2329,16 @@ Exchange evidence перепроверяется перед зависящей �
 длинной acceptance используется bounded rolling refresh, а не искусственное
 требование, чтобы один снимок оставался свежим весь период.
 
-**Platform-relevant CI.** Linux production/release tests обязательны. Windows
-jobs обязательны только для затронутого cross-platform contract либо пока они
-являются required GitHub checks. Unrelated Windows/Node timeout допускает один
-rerun после проверки, что candidate code не затронул этот path. Нельзя менять
-Ubuntu production design ради случайного Windows-only test failure. Разделение
-required workflows по platform relevance — отдельная repository setting/CI
-implementation, а не разрешение обходить текущую branch protection.
+**Platform-relevant CI.** Production и release target — Ubuntu/Linux с Python
+3.12. Default `push`/`pull_request` quality gates выполняются только на Linux.
+Windows runner, Windows Python matrix и Windows full pytest не являются
+обязательным merge/release evidence и не должны запускаться default workflow.
+Windows desktop packaging/compatibility проверяется только отдельным ручным
+owner-requested процессом, когда изменён именно Windows product surface; его
+результат не блокирует Ubuntu trading runtime release. Нельзя добавлять Windows
+job обратно в default CI без нового OWNER DECISION. Текущие branch protection
+и Release Controller проверяют `scope` и итог Linux workflow `quality`, а не
+исторические job names `test (3.12)` / `test (3.13)`.
 
 **Terminal execution instead of status ping-pong.** Исполнитель не завершает
 этап сообщением `CI RUNNING`, `JOB RUNNING`, `PREPARED` или `NOT VERIFIED`,
@@ -2921,7 +2924,7 @@ terms; INDEX §69 — routing. Эта секция управляет **проц
    global market transport/other consumers/Exit; first-fill
    partial fills and Bybit protection; source integrity/
    mutation ambiguity still fail-closed; exact release drift/
-   lack of OWNER ARM blocks. Linux+Windows CI, static
+   lack of OWNER ARM blocks. Linux CI, static
    scope/capability review, shadow comparison, RUNTIME
    BEHAVIOR independent of systemd liveness.
 8. **GitHub-first staged deploy**: CANON merge first →

@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.11 · 2026-12-03
+**Версия:** 3.12 · 2026-12-03
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -436,8 +436,9 @@ forensic/class-wide correction, not more blind iterations.
 - deployment выполняется постоянным generic component rail, а не новым
   controller на каждый инцидент;
 - неизменившиеся SHA/bytes/receipts/gates не проверяются заново без причины;
-- CI соответствует affected contract и production platform; текущие required
-  checks не обходятся, но случайный Windows-only failure не меняет Linux design;
+- default CI соответствует Ubuntu/Python 3.12 production platform; Windows
+  runner не является merge/release gate и запускается только вручную для
+  отдельно затронутого Windows product surface;
 - exact tool denial останавливает только exact operation/surface; обычная
   local/GitHub source development продолжается без маскировки denied payload;
 - доступный job/milestone доводится до terminal result, а не передаётся цепочкой
