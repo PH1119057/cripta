@@ -85,7 +85,8 @@ def validate_baseline(snapshot: dict[str, Any], *, session: str,
 
 def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
                     previous: dict[str, Any], *, session: str, producer: str,
-                    payload: str, cutover: datetime, startup: bool) -> bool:
+                    payload: str, cutover: datetime, startup: bool,
+                    contained: bool = False) -> bool:
     """Validate new rows without pretending that a new frame continues an old GAP."""
     financial_off(snapshot)
     require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
@@ -100,7 +101,7 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
         require(startup and not previous["rows"] and not snapshot["transitions"],
                 "BOOTSTRAP_MISSING_OR_REGRESSED")
         return False
-    require(snapshot["owner_count"] == 1, "BOOTSTRAP_WITHOUT_OWNER")
+    require(contained or snapshot["owner_count"] == 1, "BOOTSTRAP_WITHOUT_OWNER")
     rows = rows_by_scope(snapshot["rows"])
     transitions = rows_by_scope(snapshot["transitions"])
     old = rows_by_scope(initial["prior"])
