@@ -147,6 +147,10 @@ def test_systemd_inactive_observer_never_starts_prior_binding(monkeypatch):
             unit, {"ActiveState": "active", "SubState": "running",
                    "MainPID": "12", "NRestarts": "0"}, candidate=False,
         )
+    actor._loaded_check = lambda *_args: None
+    actor._state = lambda _unit: {
+        "ActiveState": "active", "SubState": "running", "MainPID": "12", "NRestarts": "0",
+    }
     actor.start_owned(candidate=True)
     assert calls == [("start", unit)]
 
@@ -227,6 +231,7 @@ def test_reviewed_dependent_restarts_with_unchanged_identity(monkeypatch):
     actor._dependent_baseline = {}
     identity = "c" * 64
     actor._dependent_identity = lambda _unit: identity
+    actor._loaded_check = lambda *_args: None
     states = dict.fromkeys((*UNITS, dependent), True)
     calls = []
 
@@ -302,3 +307,52 @@ def test_success_requires_behavior_receipt_and_final_checks():
     result = runtime.transition_component(actor, record=journal.append, accept=accept)
     assert result == "COMPONENT_RUNTIME_ACCEPTED"
     assert journal[-2:] == ["BEHAVIOR_PROVEN", "COMPONENT_RUNTIME_ACCEPTED"]
+
+
+def test_simple_service_waits_for_exec_without_restarting(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    actor._previous_running = dict.fromkeys(UNITS, True)
+    calls = []
+    attempts = dict.fromkeys(UNITS, 0)
+    actor._ctl = lambda *args: calls.append(args)
+    actor._state = lambda _unit: {
+        "ActiveState": "active", "SubState": "running", "MainPID": "12", "NRestarts": "0",
+    }
+
+    def loaded(unit, candidate):
+        assert candidate
+        attempts[unit] += 1
+        if attempts[unit] == 1:
+            raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT")
+
+    actor._loaded_check = loaded
+    monkeypatch.setattr(runtime.time, "sleep", lambda _seconds: None)
+    actor.start_owned(candidate=True)
+    assert calls == [("start", unit) for unit in UNITS]
+    assert all(n == 2 for n in attempts.values())
+
+
+def test_startup_wait_rejects_new_pid(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    pids = iter(("12", "12", "13"))
+    actor._state = lambda _unit: {
+        "ActiveState": "active", "MainPID": next(pids), "NRestarts": "0",
+    }
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="START_PROCESS_CHANGED"):
+        actor._await_started(UNITS[0], lambda: None)
+
+
+def test_primary_and_rollback_cause_are_not_lost():
+    actor = Actuator()
+    journal = []
+
+    def bad_start(*, candidate):
+        raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT" if candidate
+                           else "COMPONENT_HOST_PROCESS_RELEASE_COMMIT")
+
+    actor.start_owned = bad_start
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="ROLLBACK_NOT_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append)
+    assert "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_PROCESS_ENTRYPOINT" in journal
+    assert "COMPONENT_ROLLBACK_CAUSE:COMPONENT_HOST_PROCESS_RELEASE_COMMIT" in journal

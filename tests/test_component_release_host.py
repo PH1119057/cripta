@@ -96,3 +96,42 @@ def test_reviewed_request_selects_exact_component_plan():
     value = host.parse_request(path.read_bytes())
     assert value["component"] == "PRIVATE_RUNTIME"
     assert value["baseline"] != value["payload"]
+
+
+def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "_protected", lambda *args, **kwargs: None)
+    request_sha = "a" * 64
+    old = "b" * 40
+    new = "c" * 40
+    journal = tmp_path / "attempt.jsonl"
+    events = [
+        {"phase": "ADMISSION", "main": old, "request_sha256": request_sha},
+        {"phase": "ROLLBACK_START_INTENT"},
+    ]
+    journal.write_text("\n".join(json.dumps(row) for row in events) + "\n")
+    backup = host._attempt_backup(tmp_path, request_sha, 1)
+    backup.mkdir()
+    unit = "cripta-private-runtime.service"
+    neighbors = {"source": "same"}
+    (backup / "manifest.json").write_text(json.dumps({
+        "reviewed_main": old, "request_sha256": request_sha,
+        "candidate_sha256": "artifact", "neighbors": neighbors,
+        "dependent_identity": "identity",
+    }))
+    (backup / (unit + ".prior.json")).write_text(json.dumps({
+        "binding_hex": None, "unit": {"Id": unit},
+    }))
+    args = (journal, tmp_path, request_sha)
+    proof = ({unit: None}, neighbors, "identity", "artifact")
+    assert host._reconcile_prior_attempt(*args, new, *proof) == 2
+    with pytest.raises(RuntimeError, match="RETRY_REQUIRES_REPAIRED_SOURCE"):
+        host._reconcile_prior_attempt(*args, old, *proof)
+    with pytest.raises(RuntimeError, match="PRIOR_ROLLBACK_BINDING_DRIFT"):
+        host._reconcile_prior_attempt(
+            *args, new, {unit: b"changed"}, neighbors, "identity", "artifact",
+        )
+    journal.write_text("\n".join(json.dumps(row) for row in (
+        events[0], {"phase": "DEPLOY_START_INTENT"},
+    )))
+    with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_RECONCILE_FIRST"):
+        host._reconcile_prior_attempt(*args, new, *proof)
