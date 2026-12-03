@@ -356,3 +356,17 @@ def test_primary_and_rollback_cause_are_not_lost():
         runtime.transition_component(actor, record=journal.append)
     assert "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_PROCESS_ENTRYPOINT" in journal
     assert "COMPONENT_ROLLBACK_CAUSE:COMPONENT_HOST_PROCESS_RELEASE_COMMIT" in journal
+
+
+def test_signed_guard_error_keeps_safe_machine_code():
+    assert runtime._failure_code(RuntimeError("ENTRY_OBSERVER_865_SIGNED_MAIN_UNVERIFIED")) == (
+        "ENTRY_OBSERVER_865_SIGNED_MAIN_UNVERIFIED"
+    )
+    assert runtime._failure_code(RuntimeError("ENTRY_OBSERVER_865 secret text")) == "RuntimeError"
+
+
+def test_identity_and_signed_read_are_distinct_durable_phases():
+    actor = Actuator()
+    journal = []
+    runtime.transition_component(actor, record=journal.append)
+    assert journal.index("DEPLOY_IDENTITY_VERIFIED") < journal.index("DEPLOY_SIGNED_VERIFIED")

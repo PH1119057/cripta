@@ -135,3 +135,61 @@ def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_p
     )))
     with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_RECONCILE_FIRST"):
         host._reconcile_prior_attempt(*args, new, *proof)
+
+
+def _ws_status(connected, verified):
+    return {
+        "private": {
+            "state": "connected", "connected_at_epoch": connected,
+            "subscriptions_confirmed_at_epoch": connected,
+            "subscriptions_topics": ["order.linear", "execution.linear", "position.linear", "wallet"],
+            "last_verified_message_epoch": verified, "hot_positions": 0, "hot_orders": 0,
+        },
+        "trade": {"state": "authenticated-locked", "commands_sent": 0},
+        "schema": {"state": "READY"}, "identity": {"state": "READY"},
+    }
+
+
+def test_ready_status_must_belong_to_current_worker_generation(tmp_path, monkeypatch):
+    sub = "ta-" + "a" * 32
+    monkeypatch.setattr(host, "_STATUS", tmp_path)
+    directory = tmp_path / ("sub-" + sub)
+    directory.mkdir()
+    paths = (tmp_path / "status.json", directory / ("status-" + sub + ".json"))
+    now = int(host.time.time())
+    generation = ((12, 100, now - 5), (13, 101, now - 4))
+    for path in paths:
+        path.write_text(json.dumps(_ws_status(now - 60, now - 1)))
+    assert not host._status_ready(sub, generation)
+    for path in paths:
+        path.write_text(json.dumps(_ws_status(now - 3, now - 1)))
+    assert host._status_ready(sub, generation)
+    paths[1].write_text(json.dumps({"private": {"state": "starting"}}))
+    assert not host._status_ready(sub, generation)
+
+
+def test_wait_for_new_ws_without_calling_signed_ipc_early(monkeypatch):
+    generation = ((12, 100, 90), (13, 101, 91))
+    monkeypatch.setattr(host, "_private_generation", lambda _sub: generation)
+    readiness = iter((False, False, True, True))
+    monkeypatch.setattr(host, "_status_ready", lambda *_args: next(readiness))
+    calls = []
+    monkeypatch.setattr(host.time, "sleep", lambda _delay: calls.append("wait"))
+    at = host.datetime.fromtimestamp(100, host.UTC)
+    proof = {"signed": {label: {"observed_at": at.isoformat()} for label in ("MAIN", "SUB")}}
+    monkeypatch.setattr(host, "_signed", lambda _root: (calls.append("signed"), proof)[1])
+    monkeypatch.setattr(host, "_signed_state", lambda _proof: ("SIGNED_FLAT", at))
+    assert host._ready_signed(Path("/fixture"), "sub") == proof
+    assert calls == ["wait", "wait", "signed"]
+
+
+def test_generation_changes_during_signed_read_fail_closed(monkeypatch):
+    initial = ((12, 100, 90), (13, 101, 91))
+    other = ((14, 102, 95), (13, 101, 91))
+    generations = iter((initial, initial, other))
+    monkeypatch.setattr(host, "_private_generation", lambda _sub: next(generations))
+    monkeypatch.setattr(host, "_status_ready", lambda *_args: True)
+    monkeypatch.setattr(host, "_signed", lambda _root: {})
+    monkeypatch.setattr(host, "_signed_state", lambda _proof: ("SIGNED_FLAT", None))
+    with pytest.raises(RuntimeError, match="STARTUP_GENERATION_CHANGED"):
+        host._ready_signed(Path("/fixture"), "sub")

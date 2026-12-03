@@ -36,7 +36,8 @@ class ComponentTransitionBlocked(RuntimeError):
 def _failure_code(exc: Exception) -> str:
     # Only known machine-token namespaces, never traceback/HTTP/secret text.
     code = str(exc)
-    if re.fullmatch(r"COMPONENT_(?:HOST|TRANSITION)_[A-Z0-9_]{1,100}", code):
+    if re.fullmatch(r"(?:COMPONENT_(?:HOST|TRANSITION|SIGNED_EVIDENCE)_"
+                    r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,100}", code):
         return code
     return type(exc).__name__ if type(exc).__name__ in (
         "RuntimeError", "ValueError", "OSError", "FileNotFoundError",
@@ -163,7 +164,9 @@ def _switch(
     record(prefix + "START_INTENT")
     io.start_owned(candidate=to_candidate)
     io.verify(candidate=to_candidate)
+    record(prefix + "IDENTITY_VERIFIED")
     io.verify_signed()
+    record(prefix + "SIGNED_VERIFIED")
 
 
 def transition_component(
