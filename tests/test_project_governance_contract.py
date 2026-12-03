@@ -379,6 +379,22 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
     assert len(ACTIVE_PROJECT_SOURCE_FAMILIES) == 11
 
 
+def test_default_ci_workflows_do_not_run_windows_jobs() -> None:
+    for relative_path in (
+        ".github/workflows/quality.yml",
+        ".github/workflows/lifecycle-protection-validation.yml",
+        ".github/workflows/r07-universal-entry-consumer.yml",
+    ):
+        workflow = _read(relative_path)
+        assert "windows-latest" not in workflow
+
+    quality = _read(".github/workflows/quality.yml")
+    assert "runs-on: ubuntu-latest" in quality
+    assert "Ruff regression gate (NEW_DIAGNOSTICS=0)" in quality
+    assert "mypy regression gate (NEW_ERRORS=0)" in quality
+    assert ".venv/bin/python -m pytest" in quality
+
+
 def test_source_runtime_research_filesystem_contours_are_canonical() -> None:
     work = _read("docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md")
     glossary = _read("docs/CRIPTA_GLOSSARY_RU.md")

@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.71
+**Версия:** 3.72
 **Дата:** 2026-12-03
 **Статус:** канонический индекс документации
 
@@ -476,6 +476,21 @@ surface и не является обходом exact denied operation.
 permissions, active Source set, mandatory pre-read, routing, архитектурные
 слои или торговую семантику. Implementation status после merge:
 `LEAN_RELEASE_RAIL=NOT IMPLEMENTED` до отдельного CORE changeset.
+
+## 17.1.9 Linux-only default CI — OWNER DECISION 2026-12-03
+
+Canonical owner: `DEVELOPMENT_RELEASE §50.7`. Default GitHub
+`push`/`pull_request` CI использует Ubuntu/Linux и production Python 3.12.
+Windows runner/matrix/full pytest удаляются из `quality`, lifecycle protection
+и R07 workflows и не являются merge/release requirement. Windows desktop
+packaging остаётся отдельной ручной проверкой только при изменении Windows
+product surface. Ruleset `protect-main-workstreams` требует check `scope`;
+Release Controller требует успешный итог Linux workflow `quality`, а не
+исторические Windows job names.
+
+Изменение касается CI/process contract. Оно не меняет trading runtime,
+Strategy, Exchange, PostgreSQL, production services, active Project Source set
+или финансовые gates.
 
 
 ## 17.2 Нумерация и ссылки

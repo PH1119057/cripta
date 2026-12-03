@@ -44,8 +44,9 @@ Project Source <= 12 files; current bundle = 11. Не дробить current doc
 Lean CORE repair/release: DEV §50.7. Одна causal task → один cohesive PR →
 один generic component rail → terminal runtime acceptance. Не размножать
 incident-specific controllers, не повторять unchanged evidence и не менять
-Ubuntu production design ради unrelated Windows timeout. Safety/financial/
-Exchange/identity/backup/rollback/ARM gates остаются обязательными.
+Ubuntu production design ради unrelated Windows behavior. Default CI —
+Ubuntu/Python 3.12; Windows runner не является merge/release gate. Safety/
+financial/Exchange/identity/backup/rollback/ARM gates остаются обязательными.
 
 Затем по task route:
 
