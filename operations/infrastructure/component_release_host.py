@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import grp
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -449,7 +451,10 @@ def _fresh_backup() -> dict[str, Any]:
     return marker
 
 
-def _cripta_read(root: Path, pythonpath: str, args: list[str]) -> str:
+def _cripta_read(
+    root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
+) -> str:
+    _need(0 < output_limit <= 131072, "READ_OUTPUT_BOUNDS")
     result = subprocess.run([
         "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
         "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
@@ -458,7 +463,7 @@ def _cripta_read(root: Path, pythonpath: str, args: list[str]) -> str:
         "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
         "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
     ], capture_output=True, text=True, timeout=45, env=_ENV)
-    _need(result.returncode == 0 and len(result.stdout) <= 16384, "CRIPTA_READ_UNVERIFIED")
+    _need(result.returncode == 0 and len(result.stdout) <= output_limit, "CRIPTA_READ_UNVERIFIED")
     return result.stdout
 
 
@@ -653,6 +658,31 @@ def _reconcile_prior_attempt(
     return len(admissions) + 1
 
 
+def _load_observer_adapter(
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+) -> Any:
+    """Load fixed reviewed evidence/adapter modules in the controller's sealed closure."""
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "OBSERVER_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    names = (
+        "observer_gap_acceptance_865", "observer_retained_resume_865",
+        "component_release_observer_gap_recovery_865", "component_release_observer",
+    )
+    for name in names:
+        _need(name not in sys.modules, "OBSERVER_IMPORT_PREEXISTING")
+        data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+        _need(0 < len(data) <= 1024 * 1024, "OBSERVER_MODULE_BOUNDS")
+        compile(data, name, "exec")
+        _write(closure / (name + ".py"), data, 0, 0o400)
+    for name in names:
+        module = importlib.import_module(name)
+        _need(Path(module.__file__).resolve() == closure / (name + ".py"),
+              "OBSERVER_IMPORT_DRIFT")
+    return sys.modules[names[-1]]
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -673,6 +703,8 @@ def run_component_release(
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observer_path = "operations/infrastructure/component_release_observer_request.json"
+        observer_requested = bool(git_bytes("ls-tree", reviewed_main, "--", observer_path))
         if journal.exists():
             _protected(journal)
             last = json.loads(journal.read_bytes().splitlines()[-1])
@@ -685,7 +717,18 @@ def run_component_release(
                 for unit in units:
                     _loaded(unit, root, _PRIVATE, commit=plan["payload"])
                 _ready_signed(root, sub)
+                if observer_requested:
+                    _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
+                          == last["artifact_sha256"], "PRIVATE_ACCEPTED_ARTIFACT_DRIFT")
+                    adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
+                    return str(adapter.run_observer_release(
+                        git_bytes("show", reviewed_main + ":" + observer_path),
+                        reviewed_main=reviewed_main, git_bytes=git_bytes,
+                        source_check=source_check, state_root=state_root,
+                        backup_root=backup_root, private_root=root, sub=sub,
+                    ))
                 return "COMPONENT_ALREADY_ACCEPTED"
+        _need(not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
         legacy = _LEGACY / "releases" / plan["baseline"]
         _need((_LEGACY / "current").resolve() == legacy
               and _GLOBAL.read_text().strip() == plan["baseline"], "LEGACY_BASELINE_DRIFT")
