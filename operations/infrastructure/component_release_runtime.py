@@ -25,7 +25,7 @@ _UNIT_ROOT = Path("/etc/systemd/system")
 _SYSTEMCTL = "/usr/bin/systemctl"
 # Reverse dependencies which can propagate an explicit stop to another unit.
 _STOP_EDGES = ("BoundBy", "RequiredBy", "ConsistsOf", "PropagatesStopTo")
-_UNIT_NAME = re.compile(r"[A-Za-z0-9_.@:\\-]+\\Z")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9_.@:\\-]+\Z")
 
 
 class ComponentTransitionBlocked(RuntimeError):
