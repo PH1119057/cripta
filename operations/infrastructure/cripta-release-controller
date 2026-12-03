@@ -98,7 +98,7 @@ def _management_operation(
             and args[git_at + 3:git_at + 4] in [
                 [name] for name in (
                     "symbolic-ref", "rev-parse", "status", "ls-remote",
-                    "merge-base", "diff", "cat-file", "show",
+                    "merge-base", "diff", "cat-file", "show", "ls-tree", "archive",
                 )
             ]
         )
@@ -934,6 +934,100 @@ def _select_scoped_purpose(
                 raise ControllerError("NO_COMPONENT_DELTA_TO_DEPLOY")
     return FULL_PURPOSE, False
 
+_COMPONENT_REQUEST = "operations/infrastructure/component_release_request.json"
+_COMPONENT_MODULES = (
+    "component_release_host.py",
+    "component_release_runtime.py",
+    "component_release_exit_legacy_prepare.py",
+    "component_release_exit_root_bootstrap.py",
+    "component_release_exit_signed_preflight.py",
+    "observer_signed_stability_865.py",
+)
+
+
+def _component_git_bytes(*args: str) -> bytes:
+    result = _process(
+        _as_user("cripta", [
+            "/usr/bin/env", "GIT_OPTIONAL_LOCKS=0",
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "/usr/bin/git", "-C", str(SOURCE), *args,
+        ]),
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=SAFE_ENV, timeout=90,
+    )
+    if result.returncode != 0 or not isinstance(result.stdout, bytes):
+        raise ControllerError("COMPONENT_GIT_READ_FAILED")
+    if len(result.stdout) > 64 * 1024 * 1024:
+        raise ControllerError("COMPONENT_GIT_READ_BOUNDS")
+    return result.stdout
+
+
+def _run_reviewed_component(target: str, target_tree: str) -> str | None:
+    """Exact reviewed main selects a prepared component; never falls back to FULL.
+
+    Root executes only the fixed management modules read as immutable Git blobs
+    after common source/CI/actor admission. The mutable checkout is not imported.
+    """
+    listing = _git("ls-tree", target, "--", _COMPONENT_REQUEST)
+    if not listing:
+        return None
+    if not re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(_COMPONENT_REQUEST), listing):
+        raise ControllerError("COMPONENT_REQUEST_GIT_IDENTITY")
+    if _git("rev-parse", target + "^{tree}") != target_tree:
+        raise ControllerError("COMPONENT_REQUEST_TREE_MISMATCH")
+    if _source_state() != (target, True) or current_main() != (target, target_tree):
+        raise ControllerError("COMPONENT_REQUEST_SOURCE_MOVED")
+    raw = _component_git_bytes("show", target + ":" + _COMPONENT_REQUEST)
+    # The existing service's 30-minute deadline is shorter than the minimum
+    # 30-minute behavior acceptance plus rollback. Never begin a cutover
+    # unless a reviewed management service has a sufficient bounded budget.
+    timeout = _run([
+        "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "TimeoutStartUSec",
+    ])
+    if timeout not in ("1h 15min", "1h 20min", "1h 30min"):
+        raise ControllerError("COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED")
+    import importlib
+
+    with tempfile.TemporaryDirectory(prefix="component-verified-", dir=CONTROLLER_STATE) as tmp:
+        closure = Path(tmp)
+        for name in _COMPONENT_MODULES:
+            data = _component_git_bytes(
+                "show", target + ":operations/infrastructure/" + name,
+            )
+            compile(data, name, "exec")
+            file = closure / name
+            with file.open("xb") as handle:
+                handle.write(data)
+            file.chmod(0o400)
+        sys.path.insert(0, str(closure))
+        old_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            host = importlib.import_module("component_release_host")
+            if Path(host.__file__).resolve() != closure / "component_release_host.py":
+                raise ControllerError("COMPONENT_HOST_IMPORT_DRIFT")
+
+            def source_check() -> None:
+                if (
+                    _source_state() != (target, True)
+                    or current_main() != (target, target_tree)
+                    or _git_remote_main() != target
+                ):
+                    raise ControllerError("COMPONENT_SOURCE_MOVED")
+
+            result = host.run_component_release(
+                raw, reviewed_main=target, git_bytes=_component_git_bytes,
+                source_check=source_check, state_root=CONTROLLER_STATE,
+                backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK,
+            )
+            if result not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"):
+                raise ControllerError("COMPONENT_ACCEPTANCE_NOT_TERMINAL")
+            return str(result)
+        finally:
+            sys.dont_write_bytecode = old_bytecode
+            sys.path.remove(str(closure))
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         print("RELEASE_CONTROLLER=BLOCKED reason=NO_ARGUMENTS_ALLOWED", file=sys.stderr)
@@ -990,6 +1084,13 @@ def main() -> int:
 
         # This is only source-mirror fast-forward, never runtime deployment.
         _sync_source(remote_main)
+        component_result = _run_reviewed_component(remote_main, remote_tree)
+        if component_result is not None:
+            _audit(component_result, target=remote_main, global_runtime=runtime_baseline)
+            print("RELEASE_CONTROLLER=" + component_result)
+            print("INSTALLED_COMMIT_UNCHANGED=" + runtime_baseline)
+            print("OWNER_ARM=UNCHANGED")
+            return 0
         purpose, native_changed = _select_scoped_purpose(
             target=remote_main, runtime_baseline=runtime_baseline,
             dashboard_baseline=dashboard_baseline,
@@ -1103,7 +1204,7 @@ def main() -> int:
         print("OWNER_ARM=UNCHANGED")
         return 0
     except (ControllerError, ReleaseDenied, GitHubEvidenceError, OperationDenied,
-            OSError, ValueError, json.JSONDecodeError) as exc:
+            OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         _audit("BLOCKED_OR_FAILED", purpose=purpose, reason=str(exc)[:1000])
         print(f"RELEASE_CONTROLLER=BLOCKED reason={str(exc)[:1000]}", file=sys.stderr)
         return 20

@@ -188,3 +188,22 @@ def test_git_renamed_file_exposes_both_owned_sides(tmp_path: Path) -> None:
         "SHARED_OR_UNMAPPED_OPERATION:operations/connectivity/new_implementation.py"
         in classified.requires_review
     )
+
+
+def test_private_producer_has_explicit_owner_but_shared_ipc_requires_review() -> None:
+    from component_release_plan import PRIVATE_ENTRYPOINT, PRIVATE_SHARED_ABI
+
+    result = plan_paths([PRIVATE_ENTRYPOINT])
+    assert result.components == ("PRIVATE_RUNTIME",)
+    assert result.release_scope == "COMPONENT_CANDIDATE"
+    assert set(result.candidate_units) == {
+        "cripta-private-runtime.service", "cripta-private-runtime@*.service",
+    }
+    result = plan_paths([PRIVATE_ENTRYPOINT, *PRIVATE_SHARED_ABI])
+    assert result.components == ("PRIVATE_RUNTIME",)
+    assert result.release_scope == "COMPATIBILITY_REVIEW_REQUIRED"
+    assert set(result.requires_review) == {
+        "PRIVATE_IPC_SHARED_ABI:" + path for path in PRIVATE_SHARED_ABI
+    }
+    assert not result.install_authorized
+    assert "cripta-universal-exit-consumer.service" not in result.candidate_units

@@ -1,0 +1,476 @@
+"""Permanent component-scoped mechanical deployment and rollback.
+
+This module is an actuator, not release authorization. Its caller is the
+verified management Release Controller, which owns exact Git/CI/ABI, fresh
+signed inventory, backup, exclusive release lock and artifact attestation.
+Only declared component units may be changed. No financial or DB mutation.
+"""
+from __future__ import annotations
+
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_SUB = re.compile(r"cripta-private-runtime@(ta-[0-9a-f]{32})\.service\Z")
+_BINDING = "99-cripta-component-release.conf"
+_COMPONENT_ROOT = Path("/srv/cripta/components")
+_UNIT_ROOT = Path("/etc/systemd/system")
+_SYSTEMCTL = "/usr/bin/systemctl"
+# Reverse dependencies which can propagate an explicit stop to another unit.
+_STOP_EDGES = ("BoundBy", "RequiredBy", "ConsistsOf", "PropagatesStopTo")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9_.@:\\-]+\Z")
+
+
+class ComponentTransitionBlocked(RuntimeError):
+    pass
+
+
+class _JournalUnavailable(RuntimeError):
+    pass
+
+
+def _need(ok: bool, code: str) -> None:
+    if not ok:
+        raise ComponentTransitionBlocked("COMPONENT_TRANSITION_" + code)
+
+
+def private_units(units: tuple[str, ...]) -> tuple[str, ...]:
+    """A reviewed MAIN/SUB pair, not a wildcard or all service instances."""
+    _need(len(units) == 2 and units[0] == "cripta-private-runtime.service"
+          and _SUB.fullmatch(units[1]) is not None, "PRIVATE_UNIT_SET")
+    return units
+
+
+def component_units(component: str, units: tuple[str, ...]) -> tuple[str, ...]:
+    if component == "PRIVATE_RUNTIME":
+        return private_units(units)
+    fixed = {
+        "EXIT": ("cripta-universal-exit-consumer.service",),
+        "ENTRY_OBSERVER": ("cripta-universal-entry-observer.service",),
+    }
+    _need(component in fixed and units == fixed.get(component), "UNIT_SCOPE")
+    return units
+
+
+def coordinated_restart_units(
+    component: str, units: tuple[str, ...], dependents: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Exact reviewed dependent restarts, never dependent code installation."""
+    component_units(component, units)
+    if not dependents:
+        return ()
+    _need(component == "PRIVATE_RUNTIME", "DEPENDENT_RESTART_SCOPE")
+    sub = _SUB.fullmatch(units[1])
+    assert sub is not None
+    allowed = ("cripta-universal-entry-consumer@" + sub.group(1) + ".service",)
+    _need(dependents == allowed, "DEPENDENT_RESTART_SCOPE")
+    return dependents
+
+
+def component_release_root(component: str, commit: str) -> Path:
+    roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
+             "ENTRY_OBSERVER": "entry_observer"}
+    _need(component in roots and _SHA.fullmatch(commit) is not None, "RELEASE_IDENTITY")
+    return _COMPONENT_ROOT / roots[component] / "releases" / commit
+
+
+def pinned_binding(component: str, unit: str, commit: str) -> bytes:
+    root = component_release_root(component, commit)
+    entry = {
+        "PRIVATE_RUNTIME": "operations/connectivity/private_runtime.py",
+        "EXIT": "operations/connectivity/universal_exit_consumer.py",
+        "ENTRY_OBSERVER": "operations/monitoring/universal_entry_shadow.py",
+    }[component]
+    if component == "PRIVATE_RUNTIME":
+        sub = _SUB.fullmatch(unit)
+        _need(unit == "cripta-private-runtime.service" or sub is not None, "UNIT_SCOPE")
+        args = " --sub-account=" + sub.group(1) if sub else ""
+        pythonpath = ":".join(str(root / p) for p in (
+            "src", "operations/connectivity", "research/server/connectivity",
+        ))
+    else:
+        component_units(component, (unit,))
+        args = ""
+        pythonpath = ":".join(str(root / p) for p in (
+            "src", "operations/connectivity", "operations/monitoring",
+        ))
+    # EnvironmentFile is appended after the legacy shared env: exact component
+    # commit and PYTHONPATH are carried by its immutable non-secret release.env.
+    # No credentials, user, privileges, service dependencies or sandbox change.
+    return (
+        "[Service]\n"
+        f"WorkingDirectory={root}\n"
+        f"Environment=PYTHONPATH={pythonpath}\n"
+        f"EnvironmentFile={root / 'release.env'}\n"
+        "ExecStart=\n"
+        f"ExecStart={root / '.venv/bin/python'} -B {root / entry}{args}\n"
+    ).encode("ascii")
+
+
+@dataclass(frozen=True)
+class UnitBinding:
+    unit: str
+    prior: bytes | None
+    candidate: bytes
+
+    def __post_init__(self) -> None:
+        _need(self.prior != self.candidate and bool(self.candidate), "BINDING_DELTA")
+
+
+class ComponentActuator(Protocol):
+    def before(self) -> object: ...
+    def reconcile(self) -> bool: ...
+    def stop_owned(self) -> None: ...
+    def prove_stopped(self) -> None: ...
+    def switch(self, *, to_candidate: bool) -> None: ...
+    def reload(self) -> None: ...
+    def start_owned(self, *, candidate: bool) -> None: ...
+    def verify(self, *, candidate: bool) -> None: ...
+    def verify_signed(self) -> None: ...
+    def verify_neighbors(self, prior: object) -> None: ...
+
+
+def _switch(
+    io: ComponentActuator, record: Callable[[str], None], *, to_candidate: bool,
+) -> None:
+    prefix = "DEPLOY_" if to_candidate else "ROLLBACK_"
+    record(prefix + "STOP_INTENT")
+    io.stop_owned()
+    io.prove_stopped()
+    record(prefix + "BINDING_INTENT")
+    io.switch(to_candidate=to_candidate)
+    record(prefix + "RELOAD_INTENT")
+    io.reload()
+    record(prefix + "START_INTENT")
+    io.start_owned(candidate=to_candidate)
+    io.verify(candidate=to_candidate)
+    io.verify_signed()
+
+
+def transition_component(
+    io: ComponentActuator,
+    *,
+    record: Callable[[str], None],
+    exercise_rollback: bool = True,
+    accept: Callable[[], None] | None = None,
+) -> str:
+    """One bounded deploy/rollback transaction; unknown state never retried.
+
+    before() must independently verify the prepared candidate, exact prior
+    unit identities, fresh backup, release lock and actual signed admission.
+    record() must be durable before each side effect. When supplied, accept()
+    runs the real component behavior/stability proof under the same transaction.
+    Acceptance failure must restore the exact prior binding and activity state.
+    Omitting it is preparation/testing only, never a completed release.
+    """
+    def durable(phase: str) -> None:
+        try:
+            record(phase)
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    prior = io.before()
+    durable("COMPONENT_PREPARED")
+    try:
+        _switch(io, durable, to_candidate=True)
+        io.verify_neighbors(prior)
+        if exercise_rollback:
+            _switch(io, durable, to_candidate=False)
+            io.verify_neighbors(prior)
+            durable("COMPONENT_ROLLBACK_EXERCISED")
+            _switch(io, durable, to_candidate=True)
+            io.verify_neighbors(prior)
+        durable("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
+        if accept is None:
+            return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+        accept()
+        io.verify(candidate=True)
+        io.verify_signed()
+        io.verify_neighbors(prior)
+        durable("COMPONENT_RUNTIME_ACCEPTED")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+    except _JournalUnavailable:
+        # Losing the durable intent ledger is not permission to issue another
+        # service command. Preserve the physical state for reconciliation.
+        raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
+    except Exception:
+        # Exact unit bytes and service state must be re-read, not inferred
+        # from a timeout or the last attempted action.
+        if not io.reconcile():
+            raise ComponentTransitionBlocked("COMPONENT_OUTCOME_UNKNOWN_RECONCILE_FIRST") from None
+        try:
+            durable("COMPONENT_FAILURE_RECONCILED")
+            _switch(io, durable, to_candidate=False)
+            io.verify_neighbors(prior)
+            durable("COMPONENT_ROLLBACK_VERIFIED")
+        except Exception:
+            raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
+        raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
+
+
+class SystemdComponentBindings:
+    """Actual fixed-target binding operations used by a verified release owner.
+
+    No generic shell, arbitrary service argument or unit file path. The
+    enclosing controller holds the existing shared release lock and provides
+    independent artifact/signed/neighbor gates and a durable backup journal.
+    """
+
+    restart_dependents: tuple[str, ...] = ()
+
+    def __init__(
+        self, *, component: str, units: tuple[str, ...], commit: str,
+        previous: Mapping[str, bytes | None],
+        previous_running: Mapping[str, bool],
+        preflight: Callable[[], object],
+        loaded_check: Callable[[str, bool], None],
+        signed_check: Callable[[], None],
+        neighbor_check: Callable[[object], None],
+        restart_dependents: tuple[str, ...] = (),
+        dependent_identity: Callable[[str], str] | None = None,
+    ) -> None:
+        _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
+        self.units = component_units(component, units)
+        _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
+        _need(set(previous_running) == set(self.units)
+              and all(type(v) is bool for v in previous_running.values()), "PRIOR_STATE_SET")
+        self._previous_running = dict(previous_running)
+        self.restart_dependents = coordinated_restart_units(
+            component, self.units, restart_dependents,
+        )
+        _need(not self.restart_dependents or (
+            dependent_identity is not None and all(previous_running.values())
+        ), "DEPENDENT_RESTART_PROOF_MISSING")
+        self._dependent_identity = dependent_identity
+        self._dependent_baseline: dict[str, str] = {}
+        self.bindings = tuple(UnitBinding(
+            unit, previous[unit], pinned_binding(component, unit, commit)
+        ) for unit in self.units)
+        self._preflight = preflight
+        self._loaded_check = loaded_check
+        self._signed_check = signed_check
+        self._neighbor_check = neighbor_check
+
+    @staticmethod
+    def _ctl(*args: str) -> str:
+        result = subprocess.run(
+            [_SYSTEMCTL, *args], capture_output=True, text=True, timeout=30,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+        )
+        _need(result.returncode == 0, "SYSTEMD_OPERATION_FAILED")
+        return result.stdout
+
+    @staticmethod
+    def _path(unit: str) -> Path:
+        return _UNIT_ROOT / (unit + ".d") / _BINDING
+
+    @staticmethod
+    def _read(path: Path) -> bytes | None:
+        if not path.exists() and not path.is_symlink():
+            return None
+        z = path.lstat()
+        _need(stat.S_ISREG(z.st_mode) and z.st_uid == 0 and z.st_nlink == 1
+              and z.st_mode & 0o022 == 0 and z.st_size <= 16384
+              and path.resolve() == path, "BINDING_FILE_IDENTITY")
+        return path.read_bytes()
+
+    def _state(self, unit: str) -> dict[str, str]:
+        raw = self._ctl("show", unit, "-p", "Id", "-p", "ActiveState",
+                        "-p", "SubState", "-p", "MainPID", "-p", "NRestarts")
+        fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        _need(fields.get("Id") == unit and fields.get("MainPID", "").isdigit()
+              and fields.get("NRestarts", "").isdigit(), "UNIT_STATE_IDENTITY")
+        return fields
+
+    def _verify_stop_scope(self) -> None:
+        """Validate the physical stop graph against the reviewed restart scope."""
+        owned = set(self.units)
+        permitted = owned | set(self.restart_dependents)
+        observed_dependents = set()
+        for unit in (*self.units, *self.restart_dependents):
+            args = ["show", unit, "-p", "Id"]
+            for field in _STOP_EDGES:
+                args.extend(("-p", field))
+            raw = self._ctl(*args)
+            fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+            _need(fields.get("Id") == unit and all(k in fields for k in _STOP_EDGES),
+                  "STOP_DEPENDENCY_GRAPH_UNVERIFIED")
+            for field in _STOP_EDGES:
+                for dependent in fields[field].split():
+                    _need(_UNIT_NAME.fullmatch(dependent) is not None,
+                          "STOP_DEPENDENCY_IDENTITY")
+                    if dependent in permitted:
+                        if unit in owned and dependent in self.restart_dependents:
+                            observed_dependents.add(dependent)
+                        continue
+                    state = self._state(dependent)
+                    _need(state["ActiveState"] == "inactive" and state["MainPID"] == "0",
+                          "STOP_DEPENDENCY_OUTSIDE_SCOPE:" + unit + ":" + dependent)
+        _need(observed_dependents == set(self.restart_dependents), "DEPENDENT_GRAPH_DRIFT")
+
+    def _check_dependent(self, unit: str, *, capture: bool = False) -> None:
+        state = self._state(unit)
+        _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+              and int(state["MainPID"]) > 0, "DEPENDENT_NOT_RUNNING")
+        reader = self._dependent_identity
+        _need(reader is not None, "DEPENDENT_RESTART_PROOF_MISSING")
+        assert reader is not None
+        identity = reader(unit)
+        _need(re.fullmatch(r"[0-9a-f]{64}", identity) is not None,
+              "DEPENDENT_IDENTITY_UNVERIFIED")
+        if capture:
+            self._dependent_baseline[unit] = identity
+        else:
+            _need(self._dependent_baseline.get(unit) == identity, "DEPENDENT_IDENTITY_DRIFT")
+
+    def before(self) -> object:
+        self._verify_stop_scope()
+        prior = self._preflight()
+        for binding in self.bindings:
+            _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
+            state = self._state(binding.unit)
+            self._verify_service_state(binding.unit, state, candidate=False, initial=True)
+        for unit in self.restart_dependents:
+            self._check_dependent(unit, capture=True)
+        self._signed_check()
+        return prior
+
+    def reconcile(self) -> bool:
+        try:
+            for binding in self.bindings:
+                disk = self._read(self._path(binding.unit))
+                if disk not in (binding.prior, binding.candidate):
+                    return False
+                state = self._state(binding.unit)
+                if state["ActiveState"] not in ("active", "inactive", "failed"):
+                    return False
+                if (state["ActiveState"] == "active") != (int(state["MainPID"]) > 0):
+                    return False
+                if state["ActiveState"] == "active":
+                    self._loaded_check(binding.unit, disk == binding.candidate)
+            self._verify_stop_scope()
+            for unit in self.restart_dependents:
+                if unit not in self._dependent_baseline:
+                    return False
+                state = self._state(unit)
+                if state["ActiveState"] == "active":
+                    self._check_dependent(unit)
+                elif state["ActiveState"] not in ("inactive", "failed") or state["MainPID"] != "0":
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def stop_owned(self) -> None:
+        # Re-read the physical dependency graph immediately before any stop.
+        # A successful prior PID check alone cannot prove isolation.
+        self._verify_stop_scope()
+        # Stop the declared dependent first; BindsTo is no longer an implicit
+        # side effect. Verify the old code identity before an explicit stop.
+        for unit in self.restart_dependents:
+            state = self._state(unit)
+            _need(unit in self._dependent_baseline, "DEPENDENT_BASELINE_MISSING")
+            if state["ActiveState"] == "active":
+                self._check_dependent(unit)
+            else:
+                _need(state["ActiveState"] in ("inactive", "failed") and state["MainPID"] == "0",
+                      "DEPENDENT_STOP_OUTCOME_UNKNOWN")
+            self._ctl("stop", unit)
+        for unit in self.units:
+            self._ctl("stop", unit)
+
+    def prove_stopped(self) -> None:
+        for unit in (*self.units, *self.restart_dependents):
+            state = self._state(unit)
+            _need(state["ActiveState"] in ("inactive", "failed")
+                  and state["MainPID"] == "0", "UNIT_STOP_UNKNOWN")
+
+    def switch(self, *, to_candidate: bool) -> None:
+        self.prove_stopped()
+        for binding in self.bindings:
+            path = self._path(binding.unit)
+            before = self._read(path)
+            _need(before in (binding.prior, binding.candidate), "BINDING_OUTCOME_UNKNOWN")
+            target = binding.candidate if to_candidate else binding.prior
+            if before == target:
+                continue
+            if not path.parent.exists():
+                path.parent.mkdir(mode=0o755)
+            z = path.parent.lstat()
+            _need(path.parent.resolve() == path.parent and stat.S_ISDIR(z.st_mode)
+                  and z.st_uid == 0 and z.st_mode & 0o022 == 0, "BINDING_PARENT_IDENTITY")
+            if target is None:
+                _need(self._read(path) == before, "BINDING_COMPARE_AND_SWAP")
+                path.unlink()
+            else:
+                fd, name = tempfile.mkstemp(prefix=".component-binding-", dir=path.parent)
+                tmp = Path(name)
+                try:
+                    with os.fdopen(fd, "wb") as file:
+                        os.fchmod(file.fileno(), 0o644)
+                        file.write(target)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    _need(self._read(path) == before, "BINDING_COMPARE_AND_SWAP")
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            _need(self._read(path) == target, "BINDING_WRITE_READBACK")
+
+    def reload(self) -> None:
+        self._ctl("daemon-reload")
+
+    def _expected_running(self, unit: str, *, candidate: bool) -> bool:
+        return candidate or self._previous_running[unit]
+
+    def start_owned(self, *, candidate: bool) -> None:
+        for unit in self.units:
+            if self._expected_running(unit, candidate=candidate):
+                self._ctl("start", unit)
+        for unit in self.restart_dependents:
+            _need(unit in self._dependent_baseline, "DEPENDENT_BASELINE_MISSING")
+            self._ctl("start", unit)
+            self._check_dependent(unit)
+
+    def _verify_service_state(
+        self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
+    ) -> None:
+        if self._expected_running(unit, candidate=candidate):
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0
+                  and (initial or state["NRestarts"] == "0"), "UNIT_LIVENESS")
+            self._loaded_check(unit, candidate)
+        else:
+            # A reviewed inactive baseline is restored as inactive, not started
+            # merely to demonstrate rollback. Its installed identity is checked
+            # by the controller's preflight; no loaded PID can exist.
+            _need(state["ActiveState"] == "inactive" and state["SubState"] == "dead"
+                  and state["MainPID"] == "0", "PRIOR_INACTIVE_STATE_DRIFT")
+
+    def verify(self, *, candidate: bool) -> None:
+        for binding in self.bindings:
+            _need(self._read(self._path(binding.unit)) ==
+                  (binding.candidate if candidate else binding.prior), "LOADED_BINDING_DRIFT")
+            self._verify_service_state(
+                binding.unit, self._state(binding.unit), candidate=candidate,
+            )
+        for unit in self.restart_dependents:
+            self._check_dependent(unit)
+
+    def verify_signed(self) -> None:
+        self._signed_check()
+
+    def verify_neighbors(self, prior: object) -> None:
+        self._neighbor_check(prior)

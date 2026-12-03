@@ -1,0 +1,304 @@
+"""Generic mechanical component cutover and rollback; synthetic actuator only."""
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+runtime = importlib.import_module("component_release_runtime")
+UNITS = ("cripta-private-runtime.service", "cripta-private-runtime@ta-" + "a" * 32 + ".service")
+
+
+class Actuator:
+    def __init__(self, fail=False, known=True, prior_running=True):
+        self.prior_running = prior_running
+        self.running = prior_running
+        self.candidate = False
+        self.calls = []
+        self.fail = fail
+        self.known = known
+
+    def before(self):
+        self.calls.append("before")
+        return {"untouched": 17}
+
+    def reconcile(self):
+        self.calls.append("reconcile")
+        return self.known
+
+    def stop_owned(self):
+        self.calls.append("stop")
+        self.running = False
+
+    def prove_stopped(self):
+        assert not self.running
+
+    def switch(self, *, to_candidate):
+        assert not self.running
+        self.calls.append(("switch", to_candidate))
+        self.candidate = to_candidate
+
+    def reload(self):
+        assert not self.running
+
+    def start_owned(self, *, candidate):
+        self.running = candidate or self.prior_running
+
+    def verify(self, *, candidate):
+        assert self.running == (candidate or self.prior_running)
+        assert self.candidate is candidate
+        if candidate and self.fail:
+            self.fail = False
+            raise RuntimeError("candidate failed")
+
+    def verify_signed(self):
+        assert self.running == (self.candidate or self.prior_running)
+
+    def verify_neighbors(self, prior):
+        assert prior == {"untouched": 17}
+
+
+def test_component_transition_exercises_rollback_before_acceptance():
+    actor = Actuator()
+    journal = []
+    result = runtime.transition_component(actor, record=journal.append)
+    assert result == "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+    assert actor.candidate is True and actor.running
+    assert [v for v in actor.calls if isinstance(v, tuple)] == [
+        ("switch", True), ("switch", False), ("switch", True),
+    ]
+    assert "COMPONENT_ROLLBACK_EXERCISED" in journal
+    assert journal[-1] == "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+
+
+def test_component_failure_reconciles_and_restores_only_exact_owner():
+    actor = Actuator(fail=True)
+    journal = []
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append)
+    assert actor.running and actor.candidate is False
+    assert actor.calls.count("reconcile") == 1
+    assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+
+
+def test_unknown_outcome_never_repeats_mutation():
+    actor = Actuator(fail=True, known=False)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="OUTCOME_UNKNOWN"):
+        runtime.transition_component(actor, record=lambda _phase: None)
+    assert actor.calls.count("stop") == 1
+
+
+def test_private_binding_only_pins_owned_exec_and_keeps_financial_contract():
+    assert runtime.component_units("PRIVATE_RUNTIME", UNITS) == UNITS
+    for unit in UNITS:
+        raw = runtime.pinned_binding("PRIVATE_RUNTIME", unit, "b" * 40).decode()
+        assert "/srv/cripta/components/private_runtime/releases/" + "b" * 40 in raw
+        assert "/runtime/current" not in raw
+        assert "ExecStart=\n" in raw
+        assert "LoadCredential" not in raw and "User=" not in raw
+    assert "--sub-account=ta-" + "a" * 32 in runtime.pinned_binding(
+        "PRIVATE_RUNTIME", UNITS[1], "b" * 40
+    ).decode()
+    with pytest.raises(runtime.ComponentTransitionBlocked):
+        runtime.component_units("PRIVATE_RUNTIME", (UNITS[0], "postgresql.service"))
+
+
+def test_journal_failure_before_first_stop_never_restarts_component():
+    actor = Actuator()
+
+    def record(phase):
+        if phase == "DEPLOY_STOP_INTENT":
+            raise OSError("journal failed")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="JOURNAL_UNVERIFIED"):
+        runtime.transition_component(actor, record=record)
+    assert actor.calls == ["before"]
+    assert actor.running and not actor.candidate
+
+
+def test_inactive_observer_rollback_preserves_inactive_prior():
+    actor = Actuator(fail=True, prior_running=False)
+    journal = []
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append)
+    assert not actor.running and not actor.candidate
+    assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+
+
+def test_systemd_inactive_observer_never_starts_prior_binding(monkeypatch):
+    unit = "cripta-universal-entry-observer.service"
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = (unit,)
+    actor._previous_running = {unit: False}
+    calls = []
+    monkeypatch.setattr(actor, "_ctl", lambda *args: calls.append(args))
+    actor._loaded_check = lambda *args: pytest.fail("inactive owner has no loaded PID")
+    actor.start_owned(candidate=False)
+    assert calls == []
+    actor._verify_service_state(
+        unit, {"ActiveState": "inactive", "SubState": "dead",
+               "MainPID": "0", "NRestarts": "0"}, candidate=False,
+    )
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="PRIOR_INACTIVE_STATE_DRIFT"):
+        actor._verify_service_state(
+            unit, {"ActiveState": "active", "SubState": "running",
+                   "MainPID": "12", "NRestarts": "0"}, candidate=False,
+        )
+    actor.start_owned(candidate=True)
+    assert calls == [("start", unit)]
+
+
+def test_private_sub_bound_consumer_blocks_before_any_stop(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    consumer = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        assert args[0] == "show"
+        unit = args[1]
+        bound = consumer if unit == UNITS[1] else ""
+        return (f"Id={unit}\nBoundBy={bound}\nRequiredBy=\n"
+                "ConsistsOf=\nPropagatesStopTo=\n")
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    monkeypatch.setattr(actor, "_state", lambda _unit: {
+        "ActiveState": "active", "MainPID": "1691893",
+    })
+    actor._preflight = lambda: pytest.fail("preflight must not enter a forbidden stop scope")
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_OUTSIDE_SCOPE"):
+        actor.before()
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_OUTSIDE_SCOPE"):
+        actor.stop_owned()
+    assert all(call[0] == "show" for call in calls)
+
+
+def test_stop_scope_rejects_unavailable_dependency_graph(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    monkeypatch.setattr(actor, "_ctl", lambda *args: "Id=" + args[1])
+    with pytest.raises(
+        runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_GRAPH_UNVERIFIED"
+    ):
+        actor.stop_owned()
+
+
+def test_no_active_foreign_dependents_allows_exact_owned_stop(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        if args[0] == "show":
+            return (f"Id={args[1]}\nBoundBy=\nRequiredBy=\n"
+                    "ConsistsOf=\nPropagatesStopTo=\n")
+        assert args[0] == "stop" and args[1] in UNITS
+        return ""
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    actor.stop_owned()
+    assert [call for call in calls if call[0] == "stop"] == [
+        ("stop", unit) for unit in UNITS
+    ]
+
+
+def test_coordinated_restart_exact_same_sub_only():
+    dependent = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    assert runtime.coordinated_restart_units("PRIVATE_RUNTIME", UNITS, (dependent,)) == (
+        dependent,
+    )
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_RESTART_SCOPE"):
+        runtime.coordinated_restart_units(
+            "PRIVATE_RUNTIME", UNITS, ("cripta-universal-entry-consumer.service",),
+        )
+
+
+def test_reviewed_dependent_restarts_with_unchanged_identity(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    dependent = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    actor.restart_dependents = (dependent,)
+    actor._previous_running = dict.fromkeys(UNITS, True)
+    actor._dependent_baseline = {}
+    identity = "c" * 64
+    actor._dependent_identity = lambda _unit: identity
+    states = dict.fromkeys((*UNITS, dependent), True)
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        unit = args[1]
+        if args[0] == "show":
+            bound = dependent if unit == UNITS[1] else ""
+            return (f"Id={unit}\nBoundBy={bound}\nRequiredBy=\n"
+                    "ConsistsOf=\nPropagatesStopTo=\n")
+        states[unit] = args[0] == "start"
+        return ""
+
+    def state(unit):
+        return {"ActiveState": "active" if states[unit] else "inactive",
+                "SubState": "running" if states[unit] else "dead",
+                "MainPID": "12" if states[unit] else "0", "NRestarts": "0"}
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    monkeypatch.setattr(actor, "_state", state)
+    actor._verify_stop_scope()
+    actor._check_dependent(dependent, capture=True)
+    actor.stop_owned()
+    actor.prove_stopped()
+    actor.start_owned(candidate=True)
+    assert [call for call in calls if call[0] != "show"] == [
+        ("stop", dependent), ("stop", UNITS[0]), ("stop", UNITS[1]),
+        ("start", UNITS[0]), ("start", UNITS[1]), ("start", dependent),
+    ]
+    actor._dependent_identity = lambda _unit: "d" * 64
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_IDENTITY_DRIFT"):
+        actor.stop_owned()
+    assert all(states.values())
+
+
+def test_declared_dependent_not_in_actual_graph_is_rejected(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    actor.restart_dependents = (
+        "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service",
+    )
+    monkeypatch.setattr(actor, "_ctl", lambda *args: (
+        f"Id={args[1]}\nBoundBy=\nRequiredBy=\nConsistsOf=\nPropagatesStopTo=\n"
+    ))
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_GRAPH_DRIFT"):
+        actor.stop_owned()
+
+
+def test_acceptance_is_inside_cutover_and_rolls_back_on_behavior_failure():
+    actor = Actuator()
+    journal = []
+
+    def reject():
+        assert actor.candidate and actor.running
+        assert journal[-1] == "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+        raise RuntimeError("behavior failed after start")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append, accept=reject)
+    assert actor.running and not actor.candidate
+    assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    assert "COMPONENT_RUNTIME_ACCEPTED" not in journal
+
+
+def test_success_requires_behavior_receipt_and_final_checks():
+    actor = Actuator()
+    journal = []
+
+    def accept():
+        assert actor.candidate and actor.running
+        journal.append("BEHAVIOR_PROVEN")
+
+    result = runtime.transition_component(actor, record=journal.append, accept=accept)
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert journal[-2:] == ["BEHAVIOR_PROVEN", "COMPONENT_RUNTIME_ACCEPTED"]

@@ -242,3 +242,59 @@ def test_journal_recovers_after_real_process_exit(fixture):
         invoke(fixture)
     assert_material(fixture, fixture[-2])
     assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+
+
+
+def component_fixture(fixture, monkeypatch):
+    old, new = fixture[-2:]
+    unit_source = rail._unit_source()
+    source = next(p for p, _, _ in rail.FILES if p.endswith("/cripta-release-controller"))
+    old[unit_source] = b"[Service]\nTimeoutStartSec=1800\n"
+    new.clear()
+    new.update(old)
+    new[source] = b"# reviewed component controller\n"
+    new[unit_source] = old[unit_source].replace(b"1800", b"5400")
+    rail.UNIT.write_bytes(old[unit_source])
+    proof = rail.record("a"*40, "b"*40, "c"*40, old, old, {})
+    fixture[1].write_bytes(rail.canonical(proof))
+    monkeypatch.setattr(rail, "_inactive_reconcile", lambda: None)
+    monkeypatch.setattr(rail, "run", lambda *args, **kwargs: b"")
+    monkeypatch.setattr(rail, "show", lambda *args: {"TimeoutStartUSec": "1h 30min"})
+
+    def replace(path, raw, mode):
+        path.write_bytes(raw)
+        path.chmod(mode)
+
+    monkeypatch.setattr(rail, "replace_file", replace)
+
+
+def test_component_timeout_update_preserves_old_worker_scope(fixture, monkeypatch):
+    component_fixture(fixture, monkeypatch)
+    result = invoke(fixture)
+    assert result["management_controller_commit"] == "d"*40
+    assert_material(fixture, fixture[-1])
+    assert journal(fixture)[-1]["event"] == "COMMITTED"
+
+
+@pytest.mark.parametrize("point", ["after_exchange", "after_unit_replace", "after_unit_reload"])
+def test_component_timeout_crash_reconciles_exact_unit_and_code(fixture, monkeypatch, point):
+    component_fixture(fixture, monkeypatch)
+
+    def fault(at):
+        if at == point:
+            raise Crash()
+
+    with pytest.raises(Crash):
+        invoke(fixture, fault)
+    with pytest.raises(rail.Blocked, match="RECOVERED"):
+        invoke(fixture)
+    assert_material(fixture, fixture[-2])
+    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+
+
+def test_component_unit_change_cannot_extend_privileges(fixture, monkeypatch):
+    component_fixture(fixture, monkeypatch)
+    fixture[-1][rail._unit_source()] += b"ReadWritePaths=/\n"
+    with pytest.raises(rail.Blocked, match="UPDATE_UNIT_TIMEOUT_SCOPE"):
+        invoke(fixture)
+    assert_material(fixture, fixture[-2])
