@@ -95,7 +95,8 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
             "HISTORICAL_ROWS_DRIFT")
     require(snapshot["registrations"] == initial["registrations"], "REGISTRATION_DRIFT")
     require(type(snapshot["owner_count"]) is int and snapshot["owner_count"] in (0, 1)
-            and (startup or snapshot["owner_count"] == 1),
+            and (startup or snapshot["owner_count"] == 1)
+            and (not contained or (startup and snapshot["owner_count"] == 0)),
             "OWNER_COUNT_DRIFT")
     if not snapshot["rows"]:
         require(startup and not previous["rows"] and not snapshot["transitions"],
