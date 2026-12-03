@@ -20,6 +20,9 @@ def plan():
         "payload": "b" * 40, "client_baseline": "c" * 40, "client_payload": "d" * 40,
         "dependency_commit": "e" * 40, "dependency_fingerprint": "f" * 64,
         "dependency_lock_sha256": "0" * 64, "sub_account": "ta-" + "a" * 32,
+        "rehearsal_commit": "1" * 40, "rehearsal_sha256": "2" * 64,
+        "rehearsal_log_sha256": "3" * 64,
+        "rehearsal_receipt": "fixture/runs/20261203T141550Z_6e02ef40e5.json",
     }
 
 
@@ -28,6 +31,7 @@ def test_request_rejects_arbitrary_owner_and_commands():
     for patch in (
         {"component": "OTHER"}, {"sub_account": "../etc"}, {"command": "arbitrary"},
         {"payload": "not a commit"}, {"dependency_fingerprint": "unknown"},
+        {"rehearsal_receipt": "../runs/20261203T141550Z_6e02ef40e5.json"},
     ):
         with pytest.raises(RuntimeError, match="COMPONENT_HOST_REQUEST"):
             host.parse_request(json.dumps({**plan(), **patch}).encode())
@@ -87,7 +91,8 @@ def test_controller_routes_component_before_legacy_installer():
 
 
 def test_reviewed_request_selects_exact_component_plan():
-    path = Path(__file__).resolve().parents[1] / "operations/infrastructure/component_release_request.json"
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/component_release_request.json")
     value = host.parse_request(path.read_bytes())
     assert value["component"] == "PRIVATE_RUNTIME"
     assert value["baseline"] != value["payload"]

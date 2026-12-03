@@ -57,7 +57,8 @@ _SIGNED_HELPERS = (
 _FIELDS = {
     "schema_version", "component", "baseline", "payload", "client_baseline",
     "client_payload", "sub_account", "dependency_commit",
-    "dependency_fingerprint", "dependency_lock_sha256",
+    "dependency_fingerprint", "dependency_lock_sha256", "rehearsal_commit",
+    "rehearsal_receipt", "rehearsal_sha256", "rehearsal_log_sha256",
 }
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 _COMPONENTS = Path("/srv/cripta/components")
@@ -90,9 +91,14 @@ def parse_request(raw: bytes) -> dict[str, Any]:
           and plan["component"] == "PRIVATE_RUNTIME", "REQUEST_OWNER")
     _need(all(isinstance(plan[k], str) and _SHA.fullmatch(plan[k]) is not None
               for k in ("baseline", "payload", "client_baseline",
-                        "client_payload", "dependency_commit")), "REQUEST_SHA")
+                        "client_payload", "dependency_commit", "rehearsal_commit")), "REQUEST_SHA")
     _need(all(isinstance(plan[k], str) and _DIGEST.fullmatch(plan[k]) is not None
-              for k in ("dependency_fingerprint", "dependency_lock_sha256")), "REQUEST_DIGEST")
+              for k in ("dependency_fingerprint", "dependency_lock_sha256",
+                        "rehearsal_sha256", "rehearsal_log_sha256")), "REQUEST_DIGEST")
+    _need(isinstance(plan["rehearsal_receipt"], str) and re.fullmatch(
+        r"[A-Za-z0-9_-]+/runs/[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}\.json",
+        plan["rehearsal_receipt"],
+    ) is not None, "REQUEST_REHEARSAL_PATH")
     _need(isinstance(plan["sub_account"], str)
           and _SUB.fullmatch(plan["sub_account"]) is not None, "REQUEST_SUB_ACCOUNT")
     _need(plan["baseline"] != plan["payload"]
@@ -105,7 +111,7 @@ def verify_source_scope(
 ) -> None:
     _need(_SHA.fullmatch(main) is not None, "MAIN_SHA")
     for key in ("baseline", "payload", "client_baseline", "client_payload",
-                "dependency_commit"):
+                "dependency_commit", "rehearsal_commit"):
         git_bytes("merge-base", "--is-ancestor", plan[key], main)
     for old, new, expected in (
         ("baseline", "payload", {_PRIVATE, *_SHARED}),
@@ -119,6 +125,37 @@ def verify_source_scope(
         for path in expected:
             _need(git_bytes("show", plan[new] + ":" + path)
                   == git_bytes("show", main + ":" + path), "REVIEWED_PAYLOAD_DRIFT")
+
+
+def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> None:
+    """Reuse the pinned offline C0/C1/C2 only for unchanged worker/IPC bytes."""
+    parent = Path("/data/cripta/research/testenvs")
+    path = parent / plan["rehearsal_receipt"]
+    _need(path.resolve() == path and path.is_relative_to(parent)
+          and path.stat().st_size <= 65536, "REHEARSAL_RECEIPT_PATH")
+    raw = path.read_bytes()
+    _need(_hash(raw) == plan["rehearsal_sha256"], "REHEARSAL_RECEIPT_DIGEST")
+    receipt = json.loads(raw)
+    _need(receipt.get("expected_commit") == plan["rehearsal_commit"]
+          and receipt.get("state") == "PASS" and receipt.get("test_cluster_stopped") is True
+          and receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+          and all(receipt.get(k) is False for k in (
+              "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+              "exchange_mutation",
+          )), "REHEARSAL_RECEIPT_STATE")
+    log = path.with_suffix(".preflight.log")
+    _need(log.resolve() == log and log.stat().st_size <= 1024 * 1024
+          and receipt.get("preflight_log") == str(log), "REHEARSAL_LOG_PATH")
+    log_bytes = log.read_bytes()
+    _need(_hash(log_bytes) == plan["rehearsal_log_sha256"], "REHEARSAL_LOG_DIGEST")
+    _need(all(token in log_bytes for token in (
+        b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+        b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+    )), "REHEARSAL_LEVELS")
+    for file in (_PRIVATE, *_SHARED):
+        _need(git_bytes("show", plan["rehearsal_commit"] + ":" + file)
+              == git_bytes("show", plan["payload"] + ":" + file), "REHEARSAL_PAYLOAD_DRIFT")
 
 
 def archive_files(raw: bytes) -> dict[str, bytes]:
@@ -521,6 +558,7 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     plan = parse_request(raw)
     verify_source_scope(plan, reviewed_main, git_bytes)
+    verify_rehearsal(plan, git_bytes)
     source_check()
     gid = grp.getgrnam("cripta").gr_gid
     sub = plan["sub_account"]
