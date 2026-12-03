@@ -273,3 +273,32 @@ def test_declared_dependent_not_in_actual_graph_is_rejected(monkeypatch):
     ))
     with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_GRAPH_DRIFT"):
         actor.stop_owned()
+
+
+def test_acceptance_is_inside_cutover_and_rolls_back_on_behavior_failure():
+    actor = Actuator()
+    journal = []
+
+    def reject():
+        assert actor.candidate and actor.running
+        assert journal[-1] == "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+        raise RuntimeError("behavior failed after start")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append, accept=reject)
+    assert actor.running and not actor.candidate
+    assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    assert "COMPONENT_RUNTIME_ACCEPTED" not in journal
+
+
+def test_success_requires_behavior_receipt_and_final_checks():
+    actor = Actuator()
+    journal = []
+
+    def accept():
+        assert actor.candidate and actor.running
+        journal.append("BEHAVIOR_PROVEN")
+
+    result = runtime.transition_component(actor, record=journal.append, accept=accept)
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert journal[-2:] == ["BEHAVIOR_PROVEN", "COMPONENT_RUNTIME_ACCEPTED"]

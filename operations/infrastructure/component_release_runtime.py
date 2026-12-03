@@ -159,13 +159,16 @@ def transition_component(
     *,
     record: Callable[[str], None],
     exercise_rollback: bool = True,
+    accept: Callable[[], None] | None = None,
 ) -> str:
     """One bounded deploy/rollback transaction; unknown state never retried.
 
     before() must independently verify the prepared candidate, exact prior
     unit identities, fresh backup, release lock and actual signed admission.
-    record() must be durable before each side effect. The caller separately
-    owns the full runtime acceptance and publication of installed identity.
+    record() must be durable before each side effect. When supplied, accept()
+    runs the real component behavior/stability proof under the same transaction.
+    Acceptance failure must restore the exact prior binding and activity state.
+    Omitting it is preparation/testing only, never a completed release.
     """
     def durable(phase: str) -> None:
         try:
@@ -185,7 +188,14 @@ def transition_component(
             _switch(io, durable, to_candidate=True)
             io.verify_neighbors(prior)
         durable("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
-        return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+        if accept is None:
+            return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+        accept()
+        io.verify(candidate=True)
+        io.verify_signed()
+        io.verify_neighbors(prior)
+        durable("COMPONENT_RUNTIME_ACCEPTED")
+        return "COMPONENT_RUNTIME_ACCEPTED"
     except _JournalUnavailable:
         # Losing the durable intent ledger is not permission to issue another
         # service command. Preserve the physical state for reconciliation.
