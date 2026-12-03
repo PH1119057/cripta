@@ -5,6 +5,7 @@ import ast
 import hashlib
 import json
 import os
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -230,6 +231,8 @@ def test_identity_failure_emits_null_receipt_without_collection(program, capsys)
     row = json.loads(captured.out)
     assert row["rc"] != 0 and row["executable_commit"] is None
     assert all(v is None for v in row["executable_sha256"].values())
+    assert row["interpreter"]["package"] == "python3.12-minimal"
+    assert row["interpreter"]["package_verification"] is None
     assert all(a == program["empty_account"]() for a in row["accounts"].values())
     assert SECRET not in captured.out + captured.err
 
@@ -253,6 +256,75 @@ def test_launcher_is_pinned_and_no_production_execution_in_tests():
     assert "systemctl" not in raw and "systemd-run" not in raw
     assert raw.count(".read_flat_account()") == 1
     assert ".read_recovery_account(" not in raw
+
+
+class PackageResult:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def package_runner(program, runtime, *, owner=None, verify="", version="3.12.3-1ubuntu0.18"):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[1] == "--show":
+            return PackageResult(stdout=f"{program['PYTHON_PACKAGE']}\t{version}\n")
+        if argv[1] == "--search":
+            found = owner if owner is not None else program["PYTHON_PACKAGE"]
+            return PackageResult(stdout=f"{found}: {runtime}\n")
+        if argv[1] == "--verify":
+            return PackageResult(stdout=verify)
+        pytest.fail(f"Unexpected package command: {argv}")
+
+    return run, calls
+
+
+def root_owned_regular(_path):
+    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o755)
+
+
+def test_python_identity_uses_clean_dpkg_package_not_frozen_hash(program, tmp_path):
+    runtime = tmp_path / "python3.12"
+    runtime.write_bytes(b"security-updated-python")
+    run, calls = package_runner(program, runtime)
+    row = program["attest_packaged_python"](
+        runtime, run=run, stat_fn=root_owned_regular,
+    )
+    assert row == {
+        "sha256": hashlib.sha256(runtime.read_bytes()).hexdigest(),
+        "package_version": "3.12.3-1ubuntu0.18",
+        "package_verification": "DPKG_VERIFY_CLEAN",
+    }
+    assert [call[0][1] for call in calls] == ["--show", "--search", "--verify"]
+    assert all(call[1] == {
+        "capture_output": True, "text": True, "timeout": 5, "cwd": "/",
+        "env": {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"},
+        "check": False,
+    } for call in calls)
+    raw = SCRIPT.read_text(encoding="utf-8")
+    assert "e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f" not in raw
+
+
+@pytest.mark.parametrize("fault", ["owner", "verify", "version", "writable"])
+def test_python_package_identity_fail_closed(program, tmp_path, fault):
+    runtime = tmp_path / "python3.12"
+    runtime.write_bytes(b"python")
+    run, _ = package_runner(
+        program, runtime,
+        owner="untrusted-package" if fault == "owner" else None,
+        verify="??5??????  /usr/bin/python3.12\n" if fault == "verify" else "",
+        version="3.11.0-untrusted" if fault == "version" else "3.12.3-1ubuntu0.18",
+    )
+
+    def metadata(_path):
+        mode = stat.S_IFREG | (0o775 if fault == "writable" else 0o755)
+        return SimpleNamespace(st_uid=0, st_mode=mode)
+
+    with pytest.raises(RuntimeError, match="UNVERIFIED"):
+        program["attest_packaged_python"](runtime, run=run, stat_fn=metadata)
 
 
 SIDE_EFFECT_SCHEMA = {
@@ -349,8 +421,9 @@ def test_only_canonical_flat_client_and_no_direct_exchange_transport():
         node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
     )
     assert imports == {
-        "contextlib", "hashlib", "json", "os", "sys", "datetime", "pathlib",
-        "pwd", "psycopg", "bybit_workbench", "bybit_workbench.universal_exit",
+        "contextlib", "hashlib", "json", "os", "re", "stat", "subprocess",
+        "sys", "datetime", "pathlib", "pwd", "psycopg", "bybit_workbench",
+        "bybit_workbench.universal_exit",
     }
     forbidden = {"post", "api_post", "place_order", "cancel_order", "amend_order", "commit"}
     assert not forbidden.intersection(

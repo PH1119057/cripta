@@ -7,17 +7,25 @@ import contextlib
 import hashlib
 import json
 import os
+import re
+import stat
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 COMMIT = 'a0a9eca0b68fd62c63fe2fae72674cd5052cab1a'
 ROOT = Path('/srv/cripta/components/gateway/releases') / COMMIT
+PYTHON_LAUNCHER = ROOT / '.venv/bin/python'
+PYTHON_RUNTIME = Path('/usr/bin/python3.12')
+PYTHON_PACKAGE = 'python3.12-minimal'
+DPKG_QUERY = Path('/usr/bin/dpkg-query')
+DPKG = Path('/usr/bin/dpkg')
 EXPECTED = {
-    'python': (ROOT / '.venv/bin/python', 'e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f'),
     'gateway_probe': (ROOT / 'src/bybit_workbench/gateway_release_probe.py', 'd24745487ac3e17dda573999e94f7f11b87b709adc93a63eadeb7a8ac7eb0574'),
     'private_ipc': (ROOT / 'src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py', '5bf3fab7a9d4fb3efa347d704a65083d3eac978701413aa65476bcb58239d5db'),
 }
+EXECUTABLES = ('python', *EXPECTED)
 ACCOUNTS = ('MAIN', 'SUB')
 COUNTS = ('open_positions', 'open_orders', 'pending_commands')
 QUERIES = {
@@ -53,7 +61,16 @@ def new_receipt(now):
         'financial_gate_mutation': False,
         'private_worker_status_refresh': True,
         'executable_commit': None,
-        'executable_sha256': dict.fromkeys(EXPECTED),
+        'executable_sha256': dict.fromkeys(EXECUTABLES),
+        'interpreter': {
+            'venv_path': str(PYTHON_LAUNCHER),
+            'resolved_path': None,
+            'implementation': None,
+            'version': None,
+            'package': PYTHON_PACKAGE,
+            'package_version': None,
+            'package_verification': None,
+        },
         'accounts': {k: empty_account() for k in ACCOUNTS},
         'mainnet': None, **dict.fromkeys(QUERIES), 'db_observed_at_utc': None,
         'started_at_utc': now().isoformat(),
@@ -66,13 +83,63 @@ def fresh(observed, now):
             and 0 <= (now() - observed).total_seconds() <= 15)
 
 
+def attest_packaged_python(runtime_path, run=subprocess.run, stat_fn=os.stat):
+    """Bind Python to a clean root-owned Ubuntu package, not one update's bytes."""
+    initial_sha256 = sha(runtime_path.read_bytes())
+    for path in (runtime_path, DPKG_QUERY, DPKG):
+        metadata = stat_fn(path)
+        require(stat.S_ISREG(metadata.st_mode))
+        require(metadata.st_uid == 0)
+        require(metadata.st_mode & (stat.S_IWGRP | stat.S_IWOTH) == 0)
+
+    def checked(argv):
+        result = run(
+            argv, capture_output=True, text=True, timeout=5, cwd='/',
+            env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'LANG': 'C'},
+            check=False,
+        )
+        require(result.returncode == 0 and result.stderr == '')
+        require(len(result.stdout) <= 512 and result.stdout.isascii())
+        return result.stdout
+
+    shown = checked([str(DPKG_QUERY), '--show', PYTHON_PACKAGE]).strip().split('\t')
+    require(len(shown) == 2 and shown[0] == PYTHON_PACKAGE)
+    version = shown[1]
+    require(version.startswith('3.12.'))
+    require(re.fullmatch(r'[0-9A-Za-z.+:~_-]{1,80}', version) is not None)
+    owner = checked([str(DPKG_QUERY), '--search', str(runtime_path)]).strip()
+    require(owner == f'{PYTHON_PACKAGE}: {runtime_path}')
+    require(checked([str(DPKG), '--verify', PYTHON_PACKAGE]) == '')
+    final_sha256 = sha(runtime_path.read_bytes())
+    require(final_sha256 == initial_sha256)
+    return {
+        'sha256': final_sha256,
+        'package_version': version,
+        'package_verification': 'DPKG_VERIFY_CLEAN',
+    }
+
+
 def verify_identity(receipt):
     import pwd
 
     require(os.geteuid() == pwd.getpwnam('cripta').pw_uid)
     require(ROOT.resolve() == ROOT and Path(sys.prefix).resolve() == ROOT / '.venv')
-    require(Path(sys.executable) == EXPECTED['python'][0])
-    require(Path(sys.executable).resolve() == EXPECTED['python'][0].resolve())
+    require(Path(sys.executable) == PYTHON_LAUNCHER)
+    require(PYTHON_LAUNCHER.resolve() == PYTHON_RUNTIME)
+    require(Path(sys.executable).resolve() == PYTHON_RUNTIME)
+    require(sys.implementation.name == 'cpython' and sys.version_info[:2] == (3, 12))
+    python = attest_packaged_python(PYTHON_RUNTIME)
+    require(python['package_version'].startswith(
+        '.'.join(str(value) for value in sys.version_info[:3]) + '-'
+    ))
+    receipt['executable_sha256']['python'] = python['sha256']
+    receipt['interpreter'].update({
+        'resolved_path': str(PYTHON_RUNTIME),
+        'implementation': sys.implementation.name,
+        'version': '.'.join(str(value) for value in sys.version_info[:3]),
+        'package_version': python['package_version'],
+        'package_verification': python['package_verification'],
+    })
     for label, (path, expected) in EXPECTED.items():
         actual = sha(path.read_bytes())
         require(actual == expected)
