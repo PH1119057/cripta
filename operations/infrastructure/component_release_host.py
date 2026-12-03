@@ -439,7 +439,9 @@ for m in (psycopg, websocket, private_runtime, runtime_schema):
 with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
     options="-c default_transaction_read_only=on -c statement_timeout=7000") as db:
     if db.execute("SELECT current_user,current_database(),"
-                  "current_setting('transaction_read_only')").fetchone() != ("cripta","cripta","on"):
+                  "current_setting('transaction_read_only')").fetchone() != (
+                      "cripta", "cripta", "on",
+                  ):
         raise RuntimeError("DB_ACTOR")
     runtime_schema.validate_runtime_schema_contract(db)
 print(json.dumps({"schema":runtime_schema.EXPECTED_RUNTIME_SCHEMA_VERSION,"ok":True}))

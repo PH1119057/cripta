@@ -333,6 +333,41 @@ UPDATE_FILES = frozenset({
 })
 
 
+COMPONENT_UPDATE_FILES = frozenset({
+    "operations/infrastructure/cripta-release-controller",
+    "operations/systemd/cripta-release-controller.service",
+})
+
+
+def _unit_source() -> str:
+    return next(source for source, target, _ in FILES if target == UNIT)
+
+
+def _code_only(material: dict[str, bytes]) -> dict[str, bytes]:
+    return {source: raw for source, raw in material.items() if source != _unit_source()}
+
+
+def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozenset[str]:
+    changed = frozenset(p for p in material if material[p] != old[p])
+    if changed == COMPONENT_UPDATE_FILES:
+        unit = _unit_source()
+        require(old[unit].count(b"TimeoutStartSec=1800\n") == 1
+                and old[unit].replace(b"TimeoutStartSec=1800\n", b"TimeoutStartSec=5400\n")
+                == material[unit], "UPDATE_UNIT_TIMEOUT_SCOPE")
+    else:
+        require(changed == UPDATE_FILES, "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
+    return changed
+
+
+def _inactive_reconcile() -> None:
+    """During a journaled unit update only, allow the pending daemon reload."""
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
+    require(all(row.get(k) == v for k, v in {
+        "ActiveState": "inactive", "MainPID": "0", "NRestarts": "0", "DropInPaths": "",
+    }.items()) and row.get("NeedDaemonReload") in ("yes", "no"),
+            "CONTROLLER_RECONCILE_NOT_INACTIVE")
+
+
 def exchange_directories(left: Path, right: Path) -> None:
     """Linux RENAME_EXCHANGE: both names always designate whole directories."""
     import ctypes
@@ -428,33 +463,49 @@ def verify_prior(marker: dict, material: dict[str, bytes], live: dict[str, bytes
 
 def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, bytes],
                     gid: int, *, fault=None) -> dict:
-    """Exact two-file update under the existing exclusive release lock.
+    """Exact reviewed management update under the existing exclusive release lock.
 
-    Backup and intent precede staging. A crash can leave either entire old
-    or entire new closure, never a per-file mix. A nonterminal intent is
-    reconciled before a new attempt; rollback is itself one atomic exchange.
-    The immutable old generation remains retained, not deleted.
+    The code directory switches atomically. The only permitted separate unit
+    delta is the bounded component-acceptance timeout; the journal reconciles
+    either exact unit generation before any retry. No worker restart.
     """
     inject = fault if fault is not None else lambda point: None
-    inactive()
     directory(STATE, 0, gid, 0o750)
     directory(BACKUPS, 0, 0, 0o700)
     require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "UPDATE_COMMIT_INVALID")
     backup = BACKUPS / ("management-closure-update-865-" + commit)
     stage = DIR.parent / (".management-865-update-" + commit)
     intent_path = backup / "intent.json"
+    unit_source = _unit_source()
+    if backup.exists() and b"TimeoutStartSec=5400\n" in material[unit_source]:
+        directory(backup, 0, 0, 0o700)
+        _inactive_reconcile()
+    else:
+        inactive()
     before = snapshot()
 
     def restore(old_marker: dict, old: dict[str, bytes]) -> None:
-        inactive()
+        unit_changed = unit_source in _update_scope(old, material)
+        if unit_changed:
+            _inactive_reconcile()
+        else:
+            inactive()
         current = closure_material(DIR)
-        if current == material:
-            require(closure_material(stage) == old, "ROLLBACK_GENERATION_DRIFT")
+        require(current[unit_source] in (old[unit_source], material[unit_source]),
+                "ROLLBACK_UNIT_GENERATION_DRIFT")
+        if _code_only(current) == _code_only(material):
+            require(_code_only(closure_material(stage)) == _code_only(old),
+                    "ROLLBACK_GENERATION_DRIFT")
             inject("rollback_before_exchange")
             exchange_directories(DIR, stage)
             inject("rollback_after_exchange")
         else:
-            require(current == old, "ROLLBACK_MIXED_GENERATION")
+            require(_code_only(current) == _code_only(old), "ROLLBACK_MIXED_GENERATION")
+        if unit_changed:
+            if current[unit_source] != old[unit_source]:
+                replace_file(UNIT, old[unit_source], 0o644)
+            run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
+            inactive()
         verify_prior(old_marker, old, closure_material(DIR))
         replace_marker(MARKER, canonical(old_marker), 0o640, gid)
         check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
@@ -499,10 +550,13 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
     old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
     old = prior_material(old_marker)
     verify_prior(old_marker, old, closure_material(DIR))
-    require({p for p in material if material[p] != old[p]} == UPDATE_FILES,
-            "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
-    for source in UPDATE_FILES:
-        compile(material[source], source, "exec")
+    changes = _update_scope(old, material)
+    unit_changed = unit_source in changes
+    for source in changes:
+        if source != unit_source:
+            compile(material[source], source, "exec")
+    if unit_changed:
+        run(["/usr/bin/systemd-analyze", "verify", str(SOURCE / unit_source)])
     require(not stage.exists() and not stage.is_symlink(), "UPDATE_STAGE_EXISTS")
     backup.mkdir(mode=0o700)
     syncdir(backup.parent)
@@ -529,10 +583,11 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
             if target == UNIT:
                 continue
             write(stage / target.name, material[source], mode)
-            if source in UPDATE_FILES:
+            if source in changes:
                 changed += 1
                 inject("after_first_file" if changed == 1 else "after_second_file")
-        require(closure_material(stage) == material, "UPDATE_CANDIDATE_DRIFT")
+        require(_code_only(closure_material(stage)) == _code_only(material),
+                "UPDATE_CANDIDATE_DRIFT")
         syncdir(stage)
         inactive()
         verify_prior(old_marker, old, closure_material(DIR))
@@ -542,6 +597,18 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
         exchange_directories(DIR, stage)
         inject("after_exchange")
         journal_event(backup, "EXCHANGED")
+        if unit_changed:
+            require(read_exact(UNIT, 0, 0, 0o644) == old[unit_source], "UNIT_COMPARE_AND_SWAP")
+            journal_event(backup, "UNIT_REPLACE_INTENT")
+            inject("before_unit_replace")
+            replace_file(UNIT, material[unit_source], 0o644)
+            inject("after_unit_replace")
+            run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
+            inject("after_unit_reload")
+            inactive()
+            require(show(SERVICE, ("TimeoutStartUSec",)).get("TimeoutStartUSec") == "1h 30min",
+                    "COMPONENT_MANAGEMENT_TIMEOUT_NOT_LOADED")
+            journal_event(backup, "UNIT_RELOADED")
         inject("before_identity")
         proof = inspect(commit, tree, reviewed, material)
         verify_controller_imports(material)
