@@ -567,3 +567,393 @@ def test_worker_repin_preserves_owner_and_committed_checkpoints(monkeypatch, mod
         assert len(attempts) == 1
         assert stopped.value.code == (42 if mode == "timeout" else 43)
         assert statuses[-1]["state"] == "BLOCKED"
+
+
+
+@pytest.mark.parametrize("mode", [
+    "recover", "timeout", "wrong_epoch", "wrong_producer",
+    "late_read", "edge_read", "rolling_stale", "late_checkpoint_read",
+    "aged_during_read",
+])
+def test_worker_rejects_old_publication_during_19_second_source_stall(monkeypatch, mode):
+    """Dec 2 transition: committed dual cursor, same source stalls, stale read."""
+    class Finished(BaseException):
+        pass
+
+    second = 35
+    old_publication = PublicationDB(second)
+    old_id = old_publication.pid
+    statuses = []
+    status_cursors = []
+    serialized_statuses = []
+    processed = []
+    checkpoint_reads = []
+    read_deadlines = []
+    cursors = dict.fromkeys(worker._STRATEGIES, old_id - 1)
+    acquired = 0
+    bundles = tuple(SimpleNamespace(
+        card=SimpleNamespace(strategy_id=n),
+        entry_plan=SimpleNamespace(entry_plan_fingerprint="entry-"+n),
+        exit_plan=SimpleNamespace(exit_plan_fingerprint="exit-"+n),
+    ) for n in worker._STRATEGIES)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return BASE + timedelta(seconds=second)
+
+    class Connection:
+        @contextmanager
+        def transaction(self):
+            yield self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, *_args):
+            nonlocal acquired
+            assert "pg_try_advisory_lock" in sql
+            acquired += 1
+            return Row((True,))
+
+    writer, readonly = Connection(), Connection()
+    connections = iter((writer, readonly))
+
+    def read_pin(_db, **_kw):
+        nonlocal second
+        read_deadlines.append((second, _kw.get("publication_wait_deadline")))
+        db = PublicationDB(second) if second == 35 or mode == "recover" and second >= 54 \
+            else old_publication
+        if mode == "rolling_stale" and second >= 51:
+            db = PublicationDB(44)
+        if mode in ("late_read", "edge_read", "late_checkpoint_read") and second == 70:
+            db = PublicationDB(70)
+            second = 72 if mode == "late_read" else 70.9
+        if second >= 41 and mode == "wrong_epoch":
+            db = PublicationDB(35, epoch=OTHER)
+        allowed = {COMMIT}
+        if second >= 41 and mode == "wrong_producer":
+            db = PublicationDB(35)
+            original_execute = db.execute
+            different = "d" * 40
+            allowed.add(different)
+
+            def execute(sql, params=()):
+                if "FROM analytics.native_public_trade_source_sessions" in sql:
+                    return Row([(EPOCH, different)])
+                if "FROM analytics.market_publications" in sql:
+                    row = list(original_execute(sql, params).fetchone())
+                    row[2] = different
+                    return Row(tuple(row))
+                return original_execute(sql, params)
+
+            db.execute = execute
+        if mode == "aged_during_read" and second == 54:
+            pin = PublicationDB(54).pin()
+            second = 60
+            return pin, {}, frozenset(allowed)
+        if mode == "aged_during_read" and second == 61:
+            db = PublicationDB(61)
+        pin = reader.read_entry_publication_pin(
+            db, observed_at=Clock.now(UTC), accepted_producer_commits=frozenset(allowed),
+            max_publication_age=timedelta(seconds=5), symbols=SYMS,
+            intervals=("5", "15"), observer_closed_ref_wait=True,
+        )
+        return pin, {}, frozenset(allowed)
+
+    def process(_writer, *, pin, **_kw):
+        assert (Clock.now(UTC) - pin.as_of_second).total_seconds() <= 5
+        processed.append(pin.publication_id)
+        cursors.update(dict.fromkeys(worker._STRATEGIES, pin.publication_id))
+        return 0, {}
+
+    def sleep(_seconds):
+        nonlocal second
+        assert acquired == 1
+        if second == 61 and mode == "aged_during_read":
+            raise Finished()
+        if second == 54 and mode == "recover":
+            assert cursors == dict.fromkeys(worker._STRATEGIES, old_id + 19)
+            raise Finished()
+        if second >= 70.9 and mode in ("late_read", "edge_read", "late_checkpoint_read"):
+            raise Finished()
+        assert cursors == dict.fromkeys(worker._STRATEGIES, old_id)
+        second += 1
+
+    monkeypatch.setenv("CRIPTA_R06_PG_ONLY", "ENABLED")
+    monkeypatch.setattr(worker, "_require_exclusive_systemd_owner", lambda: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: float(second))
+    monkeypatch.setattr(worker.time, "sleep", sleep)
+    monkeypatch.setattr(worker.psycopg, "connect", lambda *_a, **_kw: next(connections))
+    monkeypatch.setattr(worker, "_bundles", lambda *_a: bundles)
+    monkeypatch.setattr(worker, "_engines", lambda *_a: dict.fromkeys(worker._STRATEGIES, object()))
+    monkeypatch.setattr(worker, "_exact_scope_identity", lambda b: (b.card.strategy_id,))
+    monkeypatch.setattr(worker, "entry_native_ttls",
+                        lambda *_a: dict.fromkeys(SYMS, timedelta(seconds=60)))
+    monkeypatch.setattr(worker, "_has_durable_decision_checkpoint", lambda *_a: True)
+    monkeypatch.setattr(worker, "_one_pin", read_pin)
+    def read_checkpoints(*_a, **_kw):
+        nonlocal second
+        checkpoint_reads.append(second)
+        if mode == "late_checkpoint_read" and second == 70.9:
+            second = 72
+        return [(name, worker.VERSION, EPOCH, COMMIT) for name in worker._STRATEGIES]
+
+    monkeypatch.setattr(worker, "_checkpoints", read_checkpoints)
+    monkeypatch.setattr(worker, "_process_publication", process)
+    monkeypatch.setattr(worker, "bridge_checkpoint_release",
+                        lambda *_a, **_kw: pytest.fail("bridge reset"))
+    monkeypatch.setattr(worker, "bootstrap_future_entry_checkpoints",
+                        lambda *_a, **_kw: pytest.fail("re-registration"))
+
+    from operations.monitoring import universal_entry_shadow as shadow
+
+    monkeypatch.setattr(shadow, "_atomic_json",
+                        lambda _path, payload: serialized_statuses.append(payload))
+
+    def record_status(**status):
+        statuses.append(status)
+        status_cursors.append(dict(cursors))
+        shadow._observer_status(**status)
+
+    success = mode in ("recover", "edge_read", "aged_during_read")
+    with pytest.raises(Finished if success else SystemExit) as stopped:
+        worker.run_pg_only(
+            loaded_commit=COMMIT, dsn="fake", write_status=record_status,
+        )
+    assert acquired == 1
+    waits = [s for s in statuses if s["reason"] == "R06_PUBLICATION_AGE_WAIT"]
+    if mode not in ("wrong_epoch", "wrong_producer"):
+        assert waits
+        assert all(s["sensor_status"]["financial_ready"] is False for s in waits)
+        assert all(s["sensor_status"]["last_accepted_publication_id"] == old_id for s in waits)
+        assert waits[0]["sensor_status"]["publication_age_wait"]["age_seconds"] == 6
+        assert waits[0]["sensor_status"]["publication_age_wait"]["max_age_seconds"] == 5
+        for i, status in enumerate(statuses):
+            if status["reason"] != "R06_PUBLICATION_AGE_WAIT":
+                continue
+            assert status["state"] == "R06_PG_NO_ORDER_DEGRADED"
+            assert status["fact_source_id"] == BYBIT_PUBLIC_MARKET_SOURCE_ID
+            assert serialized_statuses[i]["observer_ready"] is False
+            assert serialized_statuses[i]["trading_effect"] == "NONE"
+            assert status_cursors[i] == dict.fromkeys(worker._STRATEGIES, old_id)
+            evidence = status["sensor_status"]["publication_age_wait"]
+            assert datetime.fromisoformat(evidence["observed_at"]) - datetime.fromisoformat(
+                evidence["publication_as_of"]) == timedelta(seconds=evidence["age_seconds"])
+    if mode in ("recover", "edge_read", "aged_during_read"):
+        assert processed == [old_id, old_id + {"recover": 19, "edge_read": 35,
+                                               "aged_during_read": 26}[mode]]
+        assert serialized_statuses[-1]["observer_ready"] is True
+    else:
+        assert processed == [old_id]
+        assert stopped.value.code == 42
+        assert cursors == dict.fromkeys(worker._STRATEGIES, old_id)
+        assert serialized_statuses[-1]["observer_ready"] is False
+        if mode in ("timeout", "rolling_stale", "late_read", "late_checkpoint_read"):
+            assert "R06_PUBLICATION_AGE_WAIT_EXPIRED" in statuses[-1]["reason"]
+            assert second == (71 if mode in ("timeout", "rolling_stale") else 72)
+            if mode == "late_read":
+                assert all(t < 70 for t in checkpoint_reads)
+            if mode == "rolling_stale":
+                assert waits[-1]["sensor_status"]["publication_age_wait"]["publication_id"] > old_id
+        else:
+            assert second == 41
+    assert all(deadline == 71 for t, deadline in read_deadlines if t > 41)
+
+
+
+@pytest.mark.parametrize(
+    "mode", ["deadline_timeout", "ordinary_timeout", "user_cancel", "pg_error"],
+)
+def test_age_wait_read_timeout_preserves_unrelated_pg_errors(monkeypatch, mode):
+    import psycopg
+
+    now = 10.0 if mode == "ordinary_timeout" else 29.0
+    deadline = 30.0
+    statements = []
+    if mode == "pg_error":
+        error = psycopg.errors.SerializationFailure("serialization failure")
+    else:
+        message = ("canceling statement due to user request" if mode == "user_cancel"
+                   else "canceling statement due to statement timeout")
+        error = psycopg.errors.QueryCanceled(message)
+
+    class Connection:
+        def execute(self, sql, *_args, **_kw):
+            statements.append(sql)
+            if sql.startswith("SET LOCAL"):
+                return Row(None)
+            raise error
+
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now)
+    db = worker._PublicationWaitDB(Connection(), deadline)
+    if mode == "deadline_timeout":
+        with pytest.raises(worker.R06PublishedEntryBlocked,
+                           match="R06_PUBLICATION_AGE_WAIT_EXPIRED"):
+            db.execute("SELECT 1")
+    else:
+        with pytest.raises(type(error)) as caught:
+            db.execute("SELECT 1")
+        assert caught.value is error
+    assert statements == [
+        f"SET LOCAL statement_timeout={20000 if mode == 'ordinary_timeout' else 1000}",
+        "SELECT 1",
+    ]
+
+
+def test_age_wait_actual_one_pin_recomputes_sql_budget(monkeypatch):
+    now = 10.0
+    deadline = 12.0
+    statements = []
+    pin = PublicationDB(35).pin()
+
+    class Connection:
+        @contextmanager
+        def transaction(self):
+            yield self
+
+        def execute(self, sql, *_args, **_kw):
+            nonlocal now
+            statements.append(sql)
+            if sql.startswith("SET"):
+                return Row(None)
+            now += 0.25
+            if "native_public_trade_source_sessions" in sql:
+                return Row([(EPOCH, COMMIT)])
+            return Row(None)
+
+    def scope(db):
+        db.execute("SELECT scope")
+        return worker.FIVE
+
+    def publication(db, **_kw):
+        db.execute("SELECT publication")
+        return pin
+
+    def counts(db, **_kw):
+        db.execute("SELECT counts")
+        return {"5": 1}
+
+    def seed(db, **_kw):
+        db.execute("SELECT seed")
+        return {}
+
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now)
+    monkeypatch.setattr(worker, "verify_current_entry_plan_scope", scope)
+    monkeypatch.setattr(worker, "verify_native_producer_code_compatibility",
+                        lambda **_kw: frozenset({COMMIT}))
+    monkeypatch.setattr(worker, "read_entry_publication_pin", publication)
+    monkeypatch.setattr(worker, "recovery_counts", counts)
+    monkeypatch.setattr(worker, "read_pinned_closed_seed", seed)
+    with pytest.raises(worker.R06PublishedEntryBlocked, match="R06_PUBLICATION_AGE_WAIT_EXPIRED"):
+        worker._one_pin(Connection(), at=pin.as_of_second, loaded=COMMIT,
+                        publication_wait_deadline=deadline, expected_session=EPOCH,
+                        expected_producer=COMMIT)
+    # All data queries (not merely the first) receive the decreasing budget.
+    limits = [int(s.split("=")[1]) for s in statements if s.startswith("SET LOCAL")]
+    assert limits[1:] == [2000, 1750, 1500, 1250, 1000, 750, 500, 250]
+    assert now == deadline
+
+
+def test_age_wait_expiry_during_second_scope_rolls_back_both(monkeypatch):
+    from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
+        NativeSourceEvidence,
+        NativeSourceSymbolEvidence,
+    )
+
+    now = 70.0
+    deadline = 71.0
+    pin = PublicationDB(35).pin()
+    checkpoints = dict.fromkeys(worker._STRATEGIES, pin.publication_id - 1)
+    before = dict(checkpoints)
+    scopes = tuple(SimpleNamespace(card=SimpleNamespace(strategy_id=n))
+                   for n in worker._STRATEGIES)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=UTC):
+            return pin.as_of_second
+
+    class Writer:
+        @contextmanager
+        def transaction(self):
+            try:
+                yield self
+            except BaseException:
+                checkpoints.update(before)
+                raise
+
+    def source(_db, *, symbols, observed_at, **_kw):
+        return NativeSourceEvidence(
+            BYBIT_PUBLIC_MARKET_SOURCE_ID, EPOCH, COMMIT, observed_at,
+            {s: NativeSourceSymbolEvidence(s, True, "READY") for s in symbols},
+        )
+
+    def observe(_db, **kw):
+        nonlocal now
+        checkpoints[kw["bundle"].card.strategy_id] = pin.publication_id
+        now += 0.6
+        return 0
+
+    monkeypatch.setattr(worker, "datetime", Clock)
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now)
+    monkeypatch.setattr(worker, "read_scoped_native_source", source)
+    monkeypatch.setattr(r06_entry_resume, "scope_waits_at_bootstrap", lambda *_a, **_k: False)
+    monkeypatch.setattr(worker, "scope_geometry_ready", lambda *_a: True)
+    monkeypatch.setattr(worker, "_observe_one", observe)
+    with pytest.raises(worker.R06PublishedEntryBlocked, match="R06_PUBLICATION_AGE_WAIT_EXPIRED"):
+        worker._process_publication(
+            Writer(), pin=pin, history={}, bundles=scopes,
+            engines=dict.fromkeys(worker._STRATEGIES, object()), commits=frozenset({COMMIT}),
+            loaded=COMMIT, ttls=dict.fromkeys(SYMS, timedelta(seconds=30)),
+            publication_wait_deadline=deadline,
+        )
+    assert checkpoints == before
+
+
+
+@pytest.mark.parametrize("session,producer", [(OTHER, COMMIT), (EPOCH, "d"*40)])
+def test_age_wait_rejects_foreign_source_before_publication_query(monkeypatch, session, producer):
+    class Connection:
+        @contextmanager
+        def transaction(self):
+            yield self
+
+        def execute(self, sql, *_args, **_kw):
+            if sql.startswith("SET"):
+                return Row(None)
+            assert "native_public_trade_source_sessions" in sql
+            return Row([(session, producer)])
+
+    monkeypatch.setattr(worker.time, "monotonic", lambda: 10.0)
+    monkeypatch.setattr(worker, "verify_current_entry_plan_scope", lambda _db: worker.FIVE)
+    monkeypatch.setattr(worker, "read_entry_publication_pin",
+                        lambda *_a, **_kw: pytest.fail("foreign source pin read"))
+    with pytest.raises(worker.R06PublishedEntryBlocked,
+                       match="R06_PUBLICATION_AGE_RECOVERY_IDENTITY_INVALID"):
+        worker._one_pin(Connection(), at=BASE, loaded=COMMIT,
+                        publication_wait_deadline=20.0, expected_session=EPOCH,
+                        expected_producer=COMMIT)
+
+
+def test_age_wait_never_issues_checkpoint_sql_after_deadline(monkeypatch):
+    now = 10.0
+    statements = []
+
+    class Connection:
+        def execute(self, sql, *_args, **_kw):
+            statements.append(sql)
+            return Row(None)
+
+    monkeypatch.setattr(worker.time, "monotonic", lambda: now)
+    db = worker._PublicationWaitDB(Connection(), 11.0)
+    db.execute("SELECT 1")
+    now = 11.0
+    with pytest.raises(worker.R06PublishedEntryBlocked, match="R06_PUBLICATION_AGE_WAIT_EXPIRED"):
+        db.execute("UPDATE strategy_entry.p90_scoped_native_consumer_checkpoints")
+    assert statements == ["SET LOCAL statement_timeout=1000", "SELECT 1"]
