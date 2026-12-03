@@ -249,3 +249,166 @@ def test_flat_ipc_roundtrip_is_independent_of_trade_position() -> None:
         worker.join(timeout=3)
     assert not worker.is_alive()
     assert not errors and len(seen) == 1
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux peer-UID abstract socket")
+@pytest.mark.parametrize("failure,expected", [
+    ("P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE",
+     "P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE"),
+    ("P90_REAL_FLAT_PRIVATE_WS_UNVERIFIED", "P90_REAL_FLAT_PRIVATE_WS_UNVERIFIED"),
+    ("P90_REAL_FLAT_SIGNED_INVENTORY_NONEMPTY_OR_INCOMPLETE",
+     "P90_REAL_FLAT_SIGNED_INVENTORY_NONEMPTY_OR_INCOMPLETE"),
+    ("internal", "P90_REAL_FLAT_INTERNAL_UNVERIFIED"),
+    ("unknown-typed", "P90_REAL_FLAT_INTERNAL_UNVERIFIED"),
+    ("foreign-producer", "P90_REAL_FLAT_PRODUCER_ACCOUNT_MISMATCH"),
+])
+def test_flat_refusal_returns_typed_blocked_and_next_request_is_independent(failure, expected):
+    account = "ta-" + uuid4().hex
+    ready, running = threading.Event(), threading.Event()
+    running.set()
+    calls = 0
+
+    def handler():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if failure == "foreign-producer":
+                return replace(_evidence(), trading_account_id="ta-" + "b" * 32)
+            if failure == "internal":
+                raise RuntimeError("synthetic sensitive provider body")
+            raise flat.P90RealFlatAccountUnverified(failure)
+        return replace(_evidence(), trading_account_id=account, observed_at=datetime.now(UTC))
+
+    def serve():
+        serve_private_proof(account=account, connector=CONNECTOR, handler=lambda *_: None,
+                            flat_handler=handler, ready=ready.set, running=running.is_set)
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    try:
+        assert ready.wait(3)
+        client = P90PrivateProofClient(account=account, connector=CONNECTOR, timeout_seconds=3)
+        with pytest.raises(P90PrivateIpcUnverified) as error:
+            client.read_flat_account()
+        assert str(error.value) == "P90_PRIVATE_IPC_FLAT_BLOCKED_" + expected
+        assert client.read_flat_account().trading_account_id == account
+        assert calls == 2
+    finally:
+        running.clear()
+        worker.join(timeout=3)
+    assert not worker.is_alive()
+
+
+def test_flat_reconciliation_refusal_is_narrow_and_never_a_positive_proof(monkeypatch):
+    from bybit_workbench.private_ws_subscriptions import PRIVATE_TOPICS
+
+    now = 1800000000
+    snapshot = {"identity": {"state": "READY", "trading_account_id": ACCOUNT,
+                             "account_connector_id": CONNECTOR},
+                "private": {"state": "connected", "subscriptions_topics": list(PRIVATE_TOPICS),
+                            "subscriptions_confirmed_at_epoch": now-100,
+                            "connected_at_epoch": now-100,
+                            "last_verified_message_epoch": now-1, "reconnects": 0,
+                            "reconciliation_error": "synthetic",
+                            "reconciliation_error_kind": "EXCHANGE_READ_UNAVAILABLE"}}
+
+    def check():
+        return flat.flat_private_ws_continuity(snapshot, trading_account_id=ACCOUNT,
+                  account_connector_id=CONNECTOR, now_epoch=now)
+
+    reader, _, _, requested = _reader(monkeypatch)
+    reader._ws = check
+    with pytest.raises(flat.P90RealFlatAccountUnverified, match="RECONCILIATION_READ_UNAVAILABLE"):
+        reader()
+    assert not requested
+    assert snapshot["private"]["reconciliation_error"] == "synthetic"
+    for field, invalid in (("last_verified_message_epoch", now-46), ("state", "disconnected"),
+                           ("subscriptions_topics", []), ("reconciliation_error_kind", "UNKNOWN")):
+        original = snapshot["private"][field]
+        snapshot["private"][field] = invalid
+        assert check() is False
+        snapshot["private"][field] = original
+    snapshot["identity"]["account_connector_id"] = "foreign"
+    assert check() is False
+    snapshot["identity"]["account_connector_id"] = CONNECTOR
+    snapshot["private"]["reconciliation_error"] = None
+    assert check() is True
+
+
+def test_private_reconciliation_failure_survives_pong_until_success():
+    """Run the exact private_loop with fake WS, fake time and fake reconcile."""
+    import ast
+    import json
+    from pathlib import Path
+
+    class ReadUnavailable(RuntimeError):
+        pass
+
+    class FakeTime:
+        now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def time(self):
+            return 1800000000 + self.now
+
+    clock = FakeTime()
+    snapshots = []
+    state = {}
+    calls = []
+    namespace = {}
+
+    class FakeWs:
+        def settimeout(self, _):
+            pass
+
+        def recv(self):
+            sequence = (5.0, 5.5, 6.0)
+            if len(calls) >= 3 and clock.now >= 6:
+                raise AssertionError("unexpected synthetic receive")
+            clock.now = next(t for t in sequence if t > clock.now)
+            return json.dumps({"op": "pong"})
+
+    def reconcile(*_, **_kwargs):
+        calls.append(clock.now)
+        if len(calls) == 2:
+            raise ReadUnavailable("synthetic")
+        if len(calls) == 3:
+            namespace["running"] = False
+        return 0, 0
+
+    def atomic_status(channel, value):
+        state[channel] = dict(value)
+        snapshots.append((clock.now, dict(value)))
+
+    def unexpected(*_, **_kwargs):
+        raise AssertionError("unexpected reconnect/disarm")
+
+    source = Path("operations/connectivity/private_runtime.py").read_text()
+    fn = next(n for n in ast.parse(source).body
+              if isinstance(n, ast.FunctionDef) and n.name == "private_loop")
+    namespace.update(running=True, db=lambda *_: object(), status=state, time=clock,
+                     json=json, websocket=SimpleNamespace(
+                         create_connection=lambda *_a, **_k: FakeWs(),
+                         WebSocketTimeoutException=TimeoutError),
+                     PRIVATE_URL="synthetic", PRIVATE_TOPICS=("order.linear",),
+                     _is_sub_private_worker=lambda: False, reconcile=reconcile,
+                     auth=lambda *_: None, confirm_private_subscriptions=lambda *_a, **_k: (
+                         "order.linear",), handle_private=lambda *_: None,
+                     connection_event=lambda *_a, **_k: None, atomic_status=atomic_status,
+                     ExchangeReadUnavailable=ReadUnavailable,
+                     _private_worker_safe_error=lambda _: "ExchangeReadUnavailable",
+                     mainnet_gate_enabled=lambda *_: False, disarm_new_entries=unexpected,
+                     PRIVATE_RECONNECT_GATE_REASON="synthetic")
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), "<isolated-private-loop>", "exec"),
+         namespace)
+    namespace["private_loop"]("synthetic", "synthetic")
+    assert calls == [0.0, 5.0, 6.0]
+    failed = next(s for t, s in snapshots if t == 5.0 and s.get("reconciliation_error"))
+    assert failed["reconciliation_error_kind"] == "EXCHANGE_READ_UNAVAILABLE"
+    pong = next(s for t, s in snapshots if t == 5.5)
+    assert pong["reconciliation_error"] == failed["reconciliation_error"]
+    assert pong["reconciliation_error_kind"] == failed["reconciliation_error_kind"]
+    assert "reconciliation_error" not in snapshots[-1][1]
+    assert "reconciliation_error_kind" not in snapshots[-1][1]

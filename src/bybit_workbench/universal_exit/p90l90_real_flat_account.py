@@ -19,6 +19,7 @@ from bybit_workbench.exchange.bybit.account_connector_attestation import (
 from bybit_workbench.exchange.bybit.account_identity_snapshot import (
     normalize_authenticated_api_key_info,
 )
+from bybit_workbench.private_ws_epoch import verified_private_ws_epoch
 from bybit_workbench.universal_entry.p90l90_real_source_epoch_start import (
     P90RealSignedFlatAccount,
 )
@@ -29,6 +30,54 @@ WsProof = Callable[[], bool]
 
 class P90RealFlatAccountUnverified(RuntimeError):
     """Current signed MAIN/SUB flat inventory was not independently proven."""
+
+
+P90_REAL_FLAT_TRANSIENT_READ = "P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE"
+P90_REAL_FLAT_SAFE_FAILURE_CODES = frozenset((
+    "P90_REAL_FLAT_ACCOUNT_GENERATION_UNVERIFIED",
+    "P90_REAL_FLAT_CONNECTOR_UID_MISMATCH",
+    "P90_REAL_FLAT_PENDING_ACCOUNT_COMMAND",
+    "P90_REAL_FLAT_PRIVATE_WS_LOST_DURING_READ",
+    "P90_REAL_FLAT_PRIVATE_WS_UNVERIFIED",
+    "P90_REAL_FLAT_READER_CONFIG_INVALID",
+    "P90_REAL_FLAT_SIGNED_GET_UNAVAILABLE",
+    "P90_REAL_FLAT_SIGNED_INVENTORY_NONEMPTY_OR_INCOMPLETE",
+    "P90_REAL_FLAT_SIGNED_READ_WINDOW_EXPIRED",
+    "P90_REAL_FLAT_SIGNED_RESPONSE_INVALID",
+    "P90_REAL_FLAT_SIGNED_UID_INVALID",
+    "P90_REAL_FLAT_SIGNED_UID_UNVERIFIED",
+    "P90_REAL_FLAT_TRANSACTION_INVALID",
+    P90_REAL_FLAT_TRANSIENT_READ,
+    "P90_REAL_FLAT_INTERNAL_UNVERIFIED",
+    "P90_REAL_FLAT_PRODUCER_MISSING",
+    "P90_REAL_FLAT_PRODUCER_ACCOUNT_MISMATCH",
+))
+
+
+def flat_private_ws_continuity(
+    snapshot: Mapping[str, object], *, trading_account_id: str,
+    account_connector_id: str, now_epoch: int,
+) -> bool:
+    """Distinguish one typed read failure without granting degraded WS proof."""
+    if verified_private_ws_epoch(
+        snapshot, trading_account_id=trading_account_id,
+        account_connector_id=account_connector_id, now_epoch=now_epoch,
+    ):
+        return True
+    private = snapshot.get("private")
+    if (isinstance(private, Mapping)
+            and private.get("reconciliation_error_kind") == "EXCHANGE_READ_UNAVAILABLE"
+            and isinstance(private.get("reconciliation_error"), str)
+            and bool(private["reconciliation_error"])):
+        # This copy is used ONLY to classify a refusal, never to accept it.
+        diagnostic = dict(snapshot)
+        diagnostic["private"] = {**private, "reconciliation_error": None}
+        if verified_private_ws_epoch(
+            diagnostic, trading_account_id=trading_account_id,
+            account_connector_id=account_connector_id, now_epoch=now_epoch,
+        ):
+            raise P90RealFlatAccountUnverified(P90_REAL_FLAT_TRANSIENT_READ)
+    return False
 
 
 class P90RealSignedFlatAccountReader:
@@ -112,6 +161,8 @@ class P90RealSignedFlatAccountReader:
             raise P90RealFlatAccountUnverified("P90_REAL_FLAT_TRANSACTION_INVALID")
         try:
             live_ws = self._ws()
+        except P90RealFlatAccountUnverified:
+            raise
         except Exception:
             live_ws = False
         if live_ws is not True:

@@ -1,0 +1,231 @@
+"""Bounded signed-evidence acceptance for the retained Observer resume (#865).
+
+This is a deterministic acceptance controller, not a private caller, installer
+or financial authority. Its collector must prove process/DB/source/owner,
+neighbor parity and signed facts through the existing canonical rail. No
+unverified interval may contribute to the continuous stability window.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any, NoReturn
+
+TRANSIENT_CODE = "P90_PRIVATE_IPC_FLAT_BLOCKED_P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE"
+TRANSIENT_TYPE = "P90PrivateFlatBlocked"
+ACCOUNTS = ("MAIN", "SUB")
+COUNTS = ("positions", "orders", "commands")
+STABILITY_SECONDS = 1800.0
+TRANSIENT_SECONDS = 90.0
+TOTAL_SECONDS = 3300.0
+MAX_SAMPLE_GAP_SECONDS = 45.0
+
+
+class SignedStabilityBlocked(RuntimeError):
+    """Any unclassified/unsafe condition, exhausted wait or structural drift."""
+
+
+def _deny(code: str) -> NoReturn:
+    raise SignedStabilityBlocked("ENTRY_OBSERVER_865_" + code)
+
+
+def _utc(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise SignedStabilityBlocked("ENTRY_OBSERVER_865_INVALID_TIMESTAMP")
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        raise SignedStabilityBlocked("ENTRY_OBSERVER_865_INVALID_TIMESTAMP") from None
+    if at.utcoffset() != timedelta(0):
+        _deny("INVALID_TIMESTAMP")
+    return at
+
+
+def signed_sample_decision(
+    signed: dict[str, Any],
+    *,
+    observed_at: datetime,
+) -> str:
+    """Check BOTH accounts before classifying a retry. Never accept a refusal."""
+    if set(signed) != set(ACCOUNTS) or observed_at.utcoffset() != timedelta(0):
+        _deny("SIGNED_SAMPLE_IDENTITY_UNVERIFIED")
+    transient = False
+    for label in ACCOUNTS:
+        proof = signed[label]
+        if not isinstance(proof, dict):
+            _deny("SIGNED_" + label + "_UNVERIFIED")
+        for count_key in COUNTS:
+            value = proof.get(count_key)
+            if type(value) is int and value != 0:
+                _deny("SIGNED_" + label + "_" + count_key.upper() + "_NONZERO")
+        if (
+            proof.get("state") == "FLAT"
+            and set(proof) == {"state", *COUNTS, "observed_at"}
+            and all(type(proof.get(k)) is int and proof[k] == 0 for k in COUNTS)
+        ):
+            age = observed_at - _utc(proof["observed_at"])
+            if not timedelta(0) <= age <= timedelta(seconds=15):
+                _deny("SIGNED_" + label + "_STALE")
+            continue
+        if (
+            proof.get("state") == "UNVERIFIED"
+            and set(proof) == {"state", *COUNTS, "error_code", "error_type"}
+            and all(proof.get(k) is None for k in COUNTS)
+            and proof["error_type"] == TRANSIENT_TYPE
+            and proof["error_code"] == TRANSIENT_CODE
+        ):
+            transient = True
+            continue
+        _deny("SIGNED_" + label + "_UNVERIFIED")
+    return "WAIT_SIGNED_RECONCILIATION" if transient else "SIGNED_FLAT"
+
+
+def structural_decision(
+    sample: dict[str, Any],
+    identity: dict[str, Any],
+    *,
+    progressed: bool,
+) -> str:
+    """All non-signed sample predicates remain mandatory even during a wait.
+
+    The collector must additionally check durable DB lineage/financial counts,
+    neighbors, pinned source, package/loaded identity and degraded-publication
+    fence on EVERY sample before calling this controller.
+    """
+    if sample.get("identity") != identity:
+        _deny("STABILITY_PROCESS_IDENTITY_DRIFT")
+    owners = sample["owners"]
+    if (
+        type(sample.get("owner_count")) is not int
+        or sample["owner_count"] != 1
+        or len(owners) != 1
+        or any(owners[0].get(k) != identity[k] for k in ("pid", "start_ticks", "commit"))
+    ):
+        _deny("STABILITY_ADVISORY_OWNER_DRIFT")
+    financial = sample["financial"]
+    if set(financial) != {
+        "mainnet",
+        "permissions",
+        "arms",
+        "account_arms",
+        "queued",
+        "running",
+    } or any(type(v) is not int or v != 0 for v in financial.values()):
+        _deny("STABILITY_FINANCIAL_GATE_DRIFT")
+    if not progressed:
+        _deny("CHECKPOINT_PROGRESS_UNVERIFIED")
+    ready = sample.get("observer_ready")
+    if type(ready) is not bool:
+        _deny("STABILITY_STATUS_UNVERIFIED")
+    return "STABILITY_READY" if ready else "STABILITY_DEGRADED"
+
+
+@dataclass
+class SignedStabilityWindow:
+    """A fresh contiguous window after every transient signed refusal.
+
+    No retries of unknown IPC/EOF, nonflat inventory or structural errors.
+    The absolute deadline is never extended. The 90s refusal budget begins
+    with the first typed blocked sample and includes the recovery sample.
+    """
+
+    started: float
+    identity: dict[str, Any]
+    last_sample: float | None = None
+    blocked_since: float | None = None
+    window_started: float | None = None
+    boundaries: dict[str, set[datetime]] = field(default_factory=lambda: {"5": set(), "15": set()})
+    last_boundaries: dict[str, datetime] = field(default_factory=dict)
+    samples: int = 0
+    interruptions: int = 0
+    accepted: bool = False
+
+    def observe(
+        self,
+        sample: dict[str, Any],
+        *,
+        monotonic_at: float,
+        observed_at: datetime,
+        closed_boundaries: dict[str, str],
+        progressed: bool,
+    ) -> str:
+        if self.accepted:
+            _deny("STABILITY_ALREADY_ACCEPTED")
+        if (
+            not math.isfinite(self.started)
+            or not math.isfinite(monotonic_at)
+            or monotonic_at < self.started
+            or (self.last_sample is not None and monotonic_at <= self.last_sample)
+        ):
+            _deny("STABILITY_CLOCK_INVALID")
+        if monotonic_at - self.started >= TOTAL_SECONDS:
+            _deny("SIGNED_STABILITY_ABSOLUTE_TIMEOUT")
+        if (
+            self.last_sample is not None
+            and monotonic_at - self.last_sample > MAX_SAMPLE_GAP_SECONDS
+        ):
+            _deny("STABILITY_SAMPLE_GAP_UNVERIFIED")
+        self.last_sample = monotonic_at
+        state = structural_decision(sample, self.identity, progressed=progressed)
+        signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
+        if set(closed_boundaries) != {"5", "15"}:
+            _deny("CLOSED_BOUNDARY_IDENTITY_INVALID")
+        current = {tf: _utc(v) for tf, v in closed_boundaries.items()}
+        for tf, value in current.items():
+            if (
+                value.second != 0
+                or value.microsecond != 0
+                or value.minute % int(tf)
+                or value > observed_at
+                or (tf in self.last_boundaries and value < self.last_boundaries[tf])
+            ):
+                _deny("CLOSED_BOUNDARY_REGRESSION_OR_INVALID")
+        self.last_boundaries = current
+        if (
+            self.blocked_since is not None
+            and monotonic_at - self.blocked_since >= TRANSIENT_SECONDS
+        ):
+            _deny("SIGNED_RECONCILIATION_WAIT_EXPIRED")
+        if signed == "WAIT_SIGNED_RECONCILIATION":
+            if self.blocked_since is None:
+                self.blocked_since = monotonic_at
+                self.interruptions += 1
+            # No old elapsed time, boundaries or samples survive the interruption.
+            self.window_started = None
+            self.boundaries = {"5": set(), "15": set()}
+            self.samples = 0
+            return signed
+        if self.blocked_since is not None:
+            self.blocked_since = None
+        if self.window_started is None:
+            # A source-degraded sample is not a new READY baseline.
+            if state != "STABILITY_READY":
+                return "WAIT_OBSERVER_READY"
+            self.window_started = monotonic_at
+        for tf, value in current.items():
+            self.boundaries[tf].add(value)
+        self.samples += 1
+        if (
+            monotonic_at - self.window_started >= STABILITY_SECONDS
+            and state == "STABILITY_READY"
+            and len(self.boundaries["5"]) >= 7
+            and len(self.boundaries["15"]) >= 3
+        ):
+            self.accepted = True
+            return "STABILITY_ACCEPTED"
+        return state
+
+    def receipt(self) -> dict[str, Any]:
+        if not self.accepted or self.window_started is None or self.last_sample is None:
+            _deny("STABILITY_NOT_ACCEPTED")
+        assert self.window_started is not None and self.last_sample is not None
+        return {
+            "stability_seconds": self.last_sample - self.window_started,
+            "stability_samples": self.samples,
+            "signed_interruptions": self.interruptions,
+            "boundaries": {
+                tf: sorted(v.isoformat() for v in values) for tf, values in self.boundaries.items()
+            },
+        }
