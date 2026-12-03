@@ -1,0 +1,218 @@
+"""Integration tests for retained epoch and signed stability; no live ports."""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+resume = importlib.import_module("observer_retained_resume_865")
+gap = importlib.import_module("observer_gap_acceptance_865")
+signed = importlib.import_module("observer_signed_stability_865")
+BASE = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+SESSION = "new"
+IDENTITY = {"pid": 17, "start_ticks": 123, "commit": resume.PAYLOAD}
+
+
+def initial():
+    prior, rows, transitions = [], [], []
+    fence = (BASE - timedelta(minutes=5)).isoformat()
+    cutover = BASE - timedelta(minutes=6)
+    for scope in sorted(gap.SCOPES):
+        p = dict(
+            strategy_id=scope,
+            strategy_version="v",
+            entry_plan_fingerprint="e",
+            exit_plan_fingerprint="x",
+            source_session_id="old",
+            source_state="GAP",
+            ended_at=(BASE - timedelta(minutes=7)).isoformat(),
+            producer_release_commit=resume.PRODUCER,
+            consumer_release_commit=resume.PREVIOUS,
+            frame_number=383707,
+            frame_index=3,
+            last_exec_id="old",
+            bootstrap_publication_id=100,
+            last_publication_id=200,
+            causal_state_sha256="old",
+        )
+        prior.append(p)
+        r = {
+            k: p[k]
+            for k in (
+                "strategy_id",
+                "strategy_version",
+                "entry_plan_fingerprint",
+                "exit_plan_fingerprint",
+            )
+        }
+        r.update(
+            source_session_id=SESSION,
+            producer_release_commit=resume.PRODUCER,
+            consumer_release_commit=resume.PAYLOAD,
+            bootstrap_publication_id=300,
+            last_publication_id=400,
+            bootstrap_source_at=fence,
+            checked_at=BASE.isoformat(),
+            frame_number=10,
+            frame_index=0,
+            last_exec_id="new",
+            causal_state_sha256="new",
+        )
+        rows.append(r)
+        transitions.append(
+            dict(
+                strategy_id=scope,
+                strategy_version="v",
+                previous_source_session_id="old",
+                source_session_id=SESSION,
+                previous_consumer_release=resume.PREVIOUS,
+                consumer_release_commit=resume.PAYLOAD,
+                previous_frame_number=383707,
+                previous_frame_index=3,
+                previous_last_exec_id="old",
+                previous_bootstrap_publication_id=100,
+                previous_last_publication_id=200,
+                previous_causal_state_sha256="old",
+                bootstrap_publication_id=300,
+                bootstrap_source_at=fence,
+                recorded_at=fence,
+                transition_kind="NO_ORDER_FRESH_EPOCH_AFTER_GAP",
+            )
+        )
+    d = dict(
+        source=[SESSION, resume.PRODUCER, "ACTIVE"],
+        prior=prior,
+        rows=rows,
+        transitions=transitions,
+        history=dict(checkpoints="a", transitions="b", bridges="c"),
+        counts=dict.fromkeys(gap.COUNTS, 12),
+        financial=dict.fromkeys(gap.FINANCIAL, 0),
+        owner_count=0,
+        observer_locks=0,
+        registrations=[[resume.PREVIOUS, resume.DIGEST, "a"], [resume.PAYLOAD, resume.DIGEST, "b"]],
+    )
+    e = resume.RetainedEvidence(SESSION, cutover, d["history"], rows, transitions, d["counts"])
+    return d, e
+
+
+def sample(d, t, *, blocked=False):
+    db = copy.deepcopy(d)
+    at = BASE + timedelta(seconds=t)
+    db["owner_count"] = db["observer_locks"] = 1
+    db["boundaries"] = {
+        tf: (
+            at.replace(second=0, microsecond=0) - timedelta(minutes=at.minute % int(tf))
+        ).isoformat()
+        for tf in ("5", "15")
+    }
+    for r in db["rows"]:
+        r.update(last_publication_id=401 + t, checked_at=at.isoformat())
+    proof = dict(state="FLAT", positions=0, orders=0, commands=0, observed_at=at.isoformat())
+    s = dict(
+        identity=dict(IDENTITY),
+        owner_count=1,
+        owners=[dict(IDENTITY)],
+        financial=db["financial"],
+        financial_counts=db["counts"],
+        observer_ready=True,
+        signed={"MAIN": dict(proof), "SUB": dict(proof)},
+    )
+    if blocked:
+        s["signed"]["MAIN"] = dict(
+            state="UNVERIFIED",
+            positions=None,
+            orders=None,
+            commands=None,
+            error_type=signed.TRANSIENT_TYPE,
+            error_code=signed.TRANSIENT_CODE,
+        )
+    return s, db, at
+
+
+def observe(c, d, t, *, blocked=False):
+    s, db, at = sample(d, t, blocked=blocked)
+    return c.observe(s, db, monotonic_at=t, observed_at=at)
+
+
+def test_retained_resume_validates_every_sample_and_resets_signed_window():
+    d, e = initial()
+    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    for t in range(0, 300, 10):
+        observe(c, d, t)
+    assert observe(c, d, 300, blocked=True) == "WAIT_SIGNED_RECONCILIATION"
+    assert observe(c, d, 330) == "STABILITY_READY"
+    for t in range(340, 2130, 10):
+        assert observe(c, d, t) == "STABILITY_READY"
+    assert observe(c, d, 2130) == "STABILITY_ACCEPTED"
+    receipt = c.receipt()
+    assert receipt["stability_seconds"] == 1800
+    assert receipt["registration"] == "RETAINED_UNCHANGED"
+    assert receipt["retained_checkpoints"] == d["rows"]
+    assert receipt["transitions"] == d["transitions"]
+
+
+@pytest.mark.parametrize(
+    "field", ["rows", "transitions", "history", "registrations", "counts", "source"]
+)
+def test_prestart_refuses_changed_retained_baseline(field):
+    d, e = initial()
+    bad = copy.deepcopy(d)
+    if field == "rows":
+        bad["rows"].pop()
+    elif field == "transitions":
+        bad["transitions"].pop()
+    elif field == "history":
+        bad["history"]["bridges"] = "changed"
+    elif field == "registrations":
+        bad["registrations"].pop()
+    elif field == "counts":
+        bad["counts"][gap.COUNTS[0]] += 1
+    elif field == "source":
+        bad["source"][0] = "foreign"
+    with pytest.raises(gap.GapEvidenceBlocked):
+        resume.validate_retained(bad, e)
+
+
+def test_signed_wait_cannot_hide_checkpoint_or_registration_drift():
+    d, e = initial()
+    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    observe(c, d, 0)
+    s, db, at = sample(d, 10, blocked=True)
+    db["rows"][0]["last_publication_id"] = 399
+    with pytest.raises(gap.GapEvidenceBlocked, match="CURRENT_CURSOR_REGRESSION"):
+        c.observe(s, db, monotonic_at=10, observed_at=at)
+    with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_TERMINAL"):
+        observe(c, d, 20)
+    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    observe(c, d, 0)
+    s, db, at = sample(d, 20, blocked=True)
+    db["registrations"].pop()
+    with pytest.raises(gap.GapEvidenceBlocked, match="REGISTRATION_DRIFT"):
+        c.observe(s, db, monotonic_at=20, observed_at=at)
+
+
+def test_rejects_unverified_journal():
+    with pytest.raises(gap.GapEvidenceBlocked, match="JOURNAL_HASH_DRIFT"):
+        resume.journal_evidence(b"fake")
+
+
+def test_no_acceptance_receipt_after_postwindow_cursor_failure():
+    d, e = initial()
+    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    for t in range(0, 1801, 10):
+        s, db, at = sample(d, t)
+        for r in db["rows"]:
+            r["last_publication_id"] = 401
+        if t < 1800:
+            c.observe(s, db, monotonic_at=t, observed_at=at)
+        else:
+            with pytest.raises(gap.GapEvidenceBlocked, match="WINDOW_CHECKPOINTS_DID_NOT_PROGRESS"):
+                c.observe(s, db, monotonic_at=t, observed_at=at)
+    with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_NOT_ACCEPTED"):
+        c.receipt()
