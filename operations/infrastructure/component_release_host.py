@@ -509,18 +509,60 @@ def _signed_state(value: dict[str, Any]) -> tuple[str, datetime]:
     return signed_sample_decision(value["signed"], observed_at=at), at
 
 
-def _status_ready(sub: str) -> bool:
+def _private_generation(sub: str) -> tuple[tuple[int, int, int], ...]:
+    """Bind readiness to each exact current process generation, not a status mtime."""
+    boot_rows = [line.split()[1] for line in Path("/proc/stat").read_text().splitlines()
+                 if line.startswith("btime ")]
+    _need(len(boot_rows) == 1, "PROCESS_BOOT_TIME_UNVERIFIED")
+    boot = int(boot_rows[0])
+    hz = os.sysconf("SC_CLK_TCK")
+    _need(hz > 0, "PROCESS_CLOCK_UNVERIFIED")
+    generations = []
+    for unit in ("cripta-private-runtime.service", "cripta-private-runtime@" + sub + ".service"):
+        state = _unit(unit)
+        pid = int(state["MainPID"])
+        _need(pid > 0 and state["ActiveState"] == "active"
+              and state["SubState"] == "running", "PROCESS_NOT_RUNNING")
+        ticks = int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19])
+        _need(_unit(unit)["MainPID"] == str(pid), "PROCESS_CHANGED")
+        # btime and the worker's WS timestamps have one-second resolution.
+        # Require a verified WS message strictly after the conservative
+        # process-start floor. An old-generation status cannot meet this.
+        generations.append((pid, ticks, boot + ticks // hz))
+    return tuple(generations)
+
+
+def _status_ready(
+    sub: str, generation: tuple[tuple[int, int, int], ...] | None = None,
+) -> bool:
+    if generation is None:
+        generation = _private_generation(sub)
     paths = (_STATUS / "status.json", _STATUS / ("sub-" + sub) / ("status-" + sub + ".json"))
+    _need(len(generation) == len(paths), "PROCESS_GENERATION_SET")
     now = time.time()
-    for path in paths:
-        if not path.is_file() or not 0 <= now - path.stat().st_mtime <= 10:
+    for path, (_, _, started) in zip(paths, generation, strict=True):
+        try:
+            mtime = path.stat().st_mtime
+            if not 0 <= now - mtime <= 10 or mtime <= started:
+                return False
+            status = json.loads(path.read_bytes())
+        except FileNotFoundError:
             return False
-        status = json.loads(path.read_bytes())
-        private, trade = status["private"], status["trade"]
+        private, trade = status.get("private", {}), status.get("trade", {})
+        connected = private.get("connected_at_epoch")
+        confirmed = private.get("subscriptions_confirmed_at_epoch")
+        verified = private.get("last_verified_message_epoch")
         if (private.get("state") != "connected" or private.get("reconciliation_error")
                 or private.get("hot_positions") != 0 or private.get("hot_orders") != 0
-                or not isinstance(private.get("last_verified_message_epoch"), int)
-                or not 0 <= now - private["last_verified_message_epoch"] <= 45
+                or type(connected) is not int or type(confirmed) is not int
+                or type(verified) is not int
+                or not started <= connected <= confirmed <= verified <= now
+                or verified <= started or now - verified > 45
+                or set(private.get("subscriptions_topics", ())) != {
+                    "order.linear", "execution.linear", "position.linear", "wallet",
+                }
+                or status.get("schema", {}).get("state") != "READY"
+                or status.get("identity", {}).get("state") != "READY"
                 or trade.get("state") != "authenticated-locked"
                 or trade.get("commands_sent") != 0):
             return False
@@ -528,11 +570,21 @@ def _status_ready(sub: str) -> bool:
 
 
 def _ready_signed(root: Path, sub: str) -> dict[str, Any]:
+    generation = _private_generation(sub)
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
-        if _status_ready(sub):
+        _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
+        if _status_ready(sub, generation):
             proof = _signed(root)
-            if _signed_state(proof)[0] == "SIGNED_FLAT":
+            state, _ = _signed_state(proof)
+            _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
+            if (state == "SIGNED_FLAT" and time.monotonic() <= deadline
+                    and _status_ready(sub, generation)):
+                _need(all(datetime.fromisoformat(row["observed_at"]).timestamp() > started
+                          for row, (_, _, started) in zip(
+                              (proof["signed"]["MAIN"], proof["signed"]["SUB"]),
+                              generation, strict=True,
+                          )), "SIGNED_STARTUP_GENERATION")
                 return proof
         time.sleep(2)
     raise RuntimeError("COMPONENT_HOST_SIGNED_STARTUP_TIMEOUT")
