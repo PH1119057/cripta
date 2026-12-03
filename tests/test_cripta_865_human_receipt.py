@@ -39,7 +39,10 @@ class Row:
         return self.value
 
 
-def fixtures(program, *, fail=None, db_failure=None, count=0, gate=False, readonly=True):
+def fixtures(
+    program, *, fail=None, db_failure=None, count=0, gate=False,
+    gate_type="smallint", readonly=True,
+):
     calls = []
     sql = []
     gateway = SimpleNamespace(
@@ -100,7 +103,7 @@ def fixtures(program, *, fail=None, db_failure=None, count=0, gate=False, readon
             if statement == "SHOW transaction_read_only":
                 return Row(("on" if readonly else "off",))
             if statement.startswith("SELECT enabled"):
-                return Row([(gate,)])
+                return Row([(int(gate), gate_type)])
             if statement in program["QUERIES"].values():
                 if db_failure == statement:
                     raise RuntimeError(SECRET)
@@ -180,6 +183,7 @@ def test_duplicate_fingerprint_rejected(program):
 
 @pytest.mark.parametrize("kwargs", [
     {"db_failure": "connect"}, {"readonly": False}, {"count": False},
+    {"gate_type": "boolean"}, {"gate": 2},
 ])
 def test_unverified_db_all_null(program, kwargs):
     row, calls, _ = run_fake(program, **kwargs)
@@ -193,7 +197,7 @@ def test_unverified_db_all_null(program, kwargs):
 def test_known_unsafe_values_not_zeroed(program, kwargs):
     row, _, _ = run_fake(program, **kwargs)
     assert row["rc"] != 0
-    assert row["mainnet"] is kwargs.get("gate", False)
+    assert row["mainnet"] is bool(kwargs.get("gate", False))
     assert all(row[k] == kwargs.get("count", 0) for k in program["QUERIES"])
 
 
@@ -388,7 +392,8 @@ def test_exact_flat_only_and_read_only_sql(program, failure):
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
         "SELECT session_user,current_user",
         "SHOW transaction_read_only",
-        "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'",
+        "SELECT enabled,pg_typeof(enabled)::text "
+        "FROM control.execution_gates WHERE mode='mainnet'",
         "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
         "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
         "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",

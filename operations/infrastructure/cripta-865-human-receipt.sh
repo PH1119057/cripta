@@ -181,9 +181,13 @@ def check_db(receipt, gateway, connect, now):
         db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         require(db.execute('SELECT session_user,current_user').fetchone() == ('cripta', 'cripta'))
         require(db.execute('SHOW transaction_read_only').fetchone() == ('on',))
-        gate = db.execute("SELECT enabled FROM control.execution_gates WHERE mode='mainnet'").fetchall()
-        require(len(gate) == 1 and type(gate[0][0]) is bool)
-        snapshot = {'mainnet': gate[0][0]}
+        gate = db.execute(
+            "SELECT enabled,pg_typeof(enabled)::text "
+            "FROM control.execution_gates WHERE mode='mainnet'"
+        ).fetchall()
+        require(len(gate) == 1 and gate[0][1] == 'smallint')
+        require(type(gate[0][0]) is int and gate[0][0] in (0, 1))
+        snapshot = {'mainnet': bool(gate[0][0])}
         for name, query in QUERIES.items():
             row = db.execute(query).fetchone()
             require(row is not None and len(row) == 1 and type(row[0]) is int and row[0] >= 0)
