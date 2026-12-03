@@ -3,7 +3,7 @@
 Вся текущая содержательная документация CRIPTA хранится в `docs/`.
 Этот `AGENTS.md` — только корневой bootstrap и не является отдельным каноном.
 
-При любом tool denial: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5–19.6`, `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`; для research также `docs/RESEARCH_COMPUTE_RULES_RU.md`. Distinguish OpenAI upstream block, internal/transport failure, SentinelX policy, Unix EACCES, job timeout; проверить `sentinel_capabilities(detail=full)` и exact allowlist prefix (`git` ≠ `sudo -u cripta git`). Owner-directed «повтори» разрешает одну новую попытку, только если tool/security допускает; не менять actor/tool/transport и не обходить policy. Повторный security denial останавливает exact tool path, а не независимую безопасную работу; human/attestor receipt — только по DEV §19.6.3. UI full access ≠ доказанное unrestricted exec.
+При любом tool denial: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5–19.6`, `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`; для research также `docs/RESEARCH_COMPUTE_RULES_RU.md`. Distinguish OpenAI upstream block, internal/transport failure, SentinelX policy, Unix EACCES, job timeout; проверить `sentinel_capabilities(detail=full)` и exact allowlist prefix (`git` ≠ `sudo -u cripta git`). Owner-directed «повтори» разрешает одну новую попытку, только если tool/security допускает; не менять actor/tool/transport и не обходить policy. Повторный security denial останавливает exact tool path, а не независимую безопасную работу; human/attestor receipt — только по DEV §19.6.3. SentinelX не является source editor: ordinary local worktree/GitHub development продолжается по DEV §19.6.3/§50.7 без переупаковки denied payload. UI full access ≠ доказанное unrestricted exec.
 
 
 Current Project Source manifest (11 docs, for navigation only, required reading defined by INDEX §5):
@@ -40,6 +40,12 @@ Project Source <= 12 files; current bundle = 11. Не дробить current doc
 
 При работе с конкретным слоем дополнительно читать его active routed document
 из `docs/DOCUMENTATION_INDEX_RU*.md`.
+
+Lean CORE repair/release: DEV §50.7. Одна causal task → один cohesive PR →
+один generic component rail → terminal runtime acceptance. Не размножать
+incident-specific controllers, не повторять unchanged evidence и не менять
+Ubuntu production design ради unrelated Windows timeout. Safety/financial/
+Exchange/identity/backup/rollback/ARM gates остаются обязательными.
 
 Затем по task route:
 

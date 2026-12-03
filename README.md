@@ -33,6 +33,12 @@ Current Project Source manifest — **11 current files**, authority for mandator
 
 Каждый содержательный запрос: GitHub main SHA + актуальный route; перечитывать изменённые релевантные разделы, а не все 11 файлов. До отказа/спора о разрешённой операции — сначала штатный actor по типу операции (DEV §13.1), затем META §17.3, DEV §19.5–19.6, MAP §1.4 и фактические tool/actor/DB/owner gates. Test grants ≠ SQL grants ≠ production ACL; transaction race ≠ дефект прав. Owner one-off process exception — META §4.1; long research job — RESEARCH §8.1 (не долгий SentinelX exec).
 
+Lean owner-operated repair/release определён DEV §50.7: одна причинная задача,
+один cohesive PR, один постоянный generic component rail, reuse неизменившегося
+evidence и platform-relevant CI. Incident-specific controllers и status-only
+ping-pong не являются нормальным путём. Это не отменяет финансовые/Exchange/
+identity/backup/rollback/ARM gates.
+
 Все 11 current docs должны быть доступны в Project Source; mandatory reading
 определяется base pre-read + task route.
 
@@ -114,7 +120,7 @@ from research. Exact contract: `DEVELOPMENT_RELEASE §42`,
 `RESEARCH_COMPUTE §17`; current migration state: `CURRENT_PROJECT_MAP §1.5`.
 
 
-Для OpenAI/SentinelX/Unix refusals обязательно: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.6`; исследовательский checkpoint: `docs/RESEARCH_COMPUTE_RULES_RU.md`; owner communication: `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`. Не принимать upstream tool-security отказ за Unix EACCES и не повторять заблокированные вызовы циклом. Повторный denial прекращает exact tool path, но не независимые безопасные этапы; machine tokens и human/attestor receipt — DEV §19.6.3.
+Для OpenAI/SentinelX/Unix refusals обязательно: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.6`; исследовательский checkpoint: `docs/RESEARCH_COMPUTE_RULES_RU.md`; owner communication: `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`. Не принимать upstream tool-security отказ за Unix EACCES и не повторять заблокированные вызовы циклом. Повторный denial прекращает exact tool path, но не независимые безопасные этапы; machine tokens и human/attestor receipt — DEV §19.6.3. SentinelX управляет host operations, но не является обязательным редактором source: обычный local worktree/GitHub changeset продолжается без маскировки rejected payload.
 
 Для серверной диагностики сначала применять `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5`: отдельно SentinelX allowlist (точный префикс: `git` ≠ `sudo -u cripta git`), Unix/DB effective actor и проектное разрешение на операцию. Проверенные read-only маршруты/actor snapshot — `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. Отказ `command_not_allowed` не является Unix `EACCES`; «полный доступ» UI не доказывает разрешения конкретного вызова. Явное owner «повтори» → §19.6.1 (одна допустимая ручная попытка, не обход policy).
 

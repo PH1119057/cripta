@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.70
-**Дата:** 2026-12-02
+**Версия:** 3.71
+**Дата:** 2026-12-03
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -457,6 +457,25 @@ No new active Source, path, mandatory reading route, actor, DB grant or architec
   rail, реальный candidate run и LIVE proof — **разные** статусы.
   README/AGENTS продолжают маршрутизировать через этот INDEX, набор
   11 Project Source файлов не меняется.
+
+## 17.1.8 Lean owner-operated repair/release — OWNER DECISION 2026-12-03
+
+Canonical process owner: `DEVELOPMENT_RELEASE §19.6.3` и `§50.7`.
+META §11.1/§17.4 владеет owner-facing коммуникацией, WORK §13 — кратким
+обязательным принципом, bootstrap/README/AGENTS — только указателями.
+
+Решение устанавливает один cohesive PR на причинную задачу, один постоянный
+generic component release rail, reuse неизменившегося evidence,
+platform-relevant CI и operation-scoped смысл security denial. Оно запрещает
+размножать incident-specific controllers и промежуточные status-only циклы,
+но не ослабляет Exchange/financial/identity/backup/rollback/ARM safety.
+Обычная local/GitHub source development не зависит от SentinelX host-write
+surface и не является обходом exact denied operation.
+
+Этот documentation changeset не реализует новый rail, не изменяет production,
+permissions, active Source set, mandatory pre-read, routing, архитектурные
+слои или торговую семантику. Implementation status после merge:
+`LEAN_RELEASE_RAIL=NOT IMPLEMENTED` до отдельного CORE changeset.
 
 
 ## 17.2 Нумерация и ссылки
