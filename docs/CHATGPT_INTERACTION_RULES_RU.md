@@ -1,7 +1,7 @@
 # CRIPTA — правила взаимодействия ChatGPT с владельцем
 
-**Версия:** 1.16
-**Дата:** 2026-12-02
+**Версия:** 1.17
+**Дата:** 2026-12-03
 **Статус:** обязательный канонический META-контракт взаимодействия
 
 Этот документ регулирует способ совместной работы владельца проекта и ChatGPT.
@@ -219,6 +219,14 @@ read-only, code/test и forensic этапы, не требующие откло�
 заранее утверждённый read-only attestor по `DEVELOPMENT_RELEASE §19.6.3`; это
 не разрешение агенту менять actor/tool/transport для обхода denial.
 
+SentinelX/server denial не делает владельца ручным редактором исходников.
+Если запрещён конкретный host write, исполнитель продолжает обычную локальную
+разработку и GitHub changeset по DEV §19.6.3/§50.7, если не переупаковывает
+тот же отклонённый payload для обхода. Не сообщать `HARD STOP` только потому,
+что один transport не подходит для source authoring. В owner-facing отчёте
+нужно назвать: что именно остановлено, что продолжено самостоятельно и какое
+одно terminal condition осталось.
+
 # 12. Project Instructions — тонкий bootstrap
 
 Project Instructions должны быть устойчивым загрузчиком канона, а не второй
@@ -380,6 +388,12 @@ Project Source не является конкурирующим каноном, 
 ## 17.4 Выполнение и статус
 
 Server script/service/job с write или сменой actor: DEV §5.1, §19.1–19.6 и MAP §1.4 до `PREPARED`. Перед новой веткой/worktree/PR/job — DEV §50.4. Указание владельца на restart не требует бессодержательного повторного согласования, но actual service/actor, effects и safety gates нужно доказать. При tool отказе различать OpenAI upstream, SentinelX `command_not_allowed`, Unix `EACCES`, DB grants, GitHub/API error и timeout/unknown outcome. Не заявлять `RUNNING`, `DEPLOYED` или runtime behavior без exact evidence. Research jobs — RESEARCH_COMPUTE; многоэтапные проверки и notification отдельно от обещания background действий.
+
+Для repair/release действует DEV §50.7: не размножать PR/controllers/checklists
+по стадиям одной причинной задачи, переиспользовать неизменившееся evidence и
+доводить доступный milestone до terminal result. Промежуточный статус нужен
+только при реальном ожидании внешнего события, новом риске или требуемом
+действии владельца; он не заменяет исполнение.
 
 ## 17.5 Одна CORE mutation задача до stable checkpoint — OWNER DECISION 2026-11-17 (#829)
 

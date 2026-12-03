@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.10 · 2026-11-20
+**Версия:** 3.11 · 2026-12-03
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -428,6 +428,23 @@ UNDERSTAND THE ENVIRONMENT ONCE
 
 Long chains of repair/build versions indicate a process defect and require
 forensic/class-wide correction, not more blind iterations.
+
+Для owner-operated stabilization применяется lean path DEV §50.7:
+
+- одна причинная задача ведётся одним cohesive PR до проверяемого результата;
+- causally required prerequisite не превращается автоматически в новый PR;
+- deployment выполняется постоянным generic component rail, а не новым
+  controller на каждый инцидент;
+- неизменившиеся SHA/bytes/receipts/gates не проверяются заново без причины;
+- CI соответствует affected contract и production platform; текущие required
+  checks не обходятся, но случайный Windows-only failure не меняет Linux design;
+- exact tool denial останавливает только exact operation/surface; обычная
+  local/GitHub source development продолжается без маскировки denied payload;
+- доступный job/milestone доводится до terminal result, а не передаётся цепочкой
+  промежуточных `RUNNING/NOT VERIFIED` сообщений.
+
+Эти правила не ослабляют Exchange reconciliation, identity, backup/rollback,
+single-owner, duplicate prevention, position/Exit protection или ARM/DISARM.
 
 Для CORE bugfix/recovery дополнительно обязателен DEVELOPMENT_RELEASE
 §52.8–52.11: одна active mutation task, causal chain до mutation, все
