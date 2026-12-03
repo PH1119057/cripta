@@ -101,6 +101,27 @@ def initial():
     return d, e
 
 
+def recovery(at):
+    return {
+        "state": "SIGNED_EXIT_POSITION_SNAPSHOT_READ_ONLY",
+        "observed_at": at.isoformat(),
+        "account_position_counts": {"MAIN": 0, "SUB": 0},
+        "account_position_identity_and_protection_sha256": {"MAIN": "a" * 64, "SUB": "b" * 64},
+        "immutable_exit_plan_lineage_checked": True,
+        "release_authorized": False,
+        "rollback_ready": False,
+        "runtime_behavior_verified": False,
+        "financial_mutation_authorized": False,
+    }
+
+
+def acceptance(d, e):
+    at = BASE - timedelta(seconds=1)
+    return resume.RetainedResumeAcceptance(
+        d, e, IDENTITY, 0, initial_recovery=recovery(at), initial_observed_at=at
+    )
+
+
 def sample(d, t, *, blocked=False):
     db = copy.deepcopy(d)
     at = BASE + timedelta(seconds=t)
@@ -122,8 +143,10 @@ def sample(d, t, *, blocked=False):
         financial_counts=db["counts"],
         observer_ready=True,
         signed={"MAIN": dict(proof), "SUB": dict(proof)},
+        recovery_snapshot=recovery(at),
     )
     if blocked:
+        s.pop("recovery_snapshot")
         s["signed"]["MAIN"] = dict(
             state="UNVERIFIED",
             positions=None,
@@ -142,7 +165,7 @@ def observe(c, d, t, *, blocked=False):
 
 def test_retained_resume_validates_every_sample_and_resets_signed_window():
     d, e = initial()
-    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    c = acceptance(d, e)
     for t in range(0, 300, 10):
         observe(c, d, t)
     assert observe(c, d, 300, blocked=True) == "WAIT_SIGNED_RECONCILIATION"
@@ -155,6 +178,8 @@ def test_retained_resume_validates_every_sample_and_resets_signed_window():
     assert receipt["registration"] == "RETAINED_UNCHANGED"
     assert receipt["retained_checkpoints"] == d["rows"]
     assert receipt["transitions"] == d["transitions"]
+    assert receipt["signed_recovery"]["max_refresh_gap_seconds"] == 40
+    assert receipt["signed_recovery"]["refreshes"] > 180
 
 
 @pytest.mark.parametrize(
@@ -181,7 +206,7 @@ def test_prestart_refuses_changed_retained_baseline(field):
 
 def test_signed_wait_cannot_hide_checkpoint_or_registration_drift():
     d, e = initial()
-    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    c = acceptance(d, e)
     observe(c, d, 0)
     s, db, at = sample(d, 10, blocked=True)
     db["rows"][0]["last_publication_id"] = 399
@@ -189,7 +214,7 @@ def test_signed_wait_cannot_hide_checkpoint_or_registration_drift():
         c.observe(s, db, monotonic_at=10, observed_at=at)
     with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_TERMINAL"):
         observe(c, d, 20)
-    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    c = acceptance(d, e)
     observe(c, d, 0)
     s, db, at = sample(d, 20, blocked=True)
     db["registrations"].pop()
@@ -204,7 +229,7 @@ def test_rejects_unverified_journal():
 
 def test_no_acceptance_receipt_after_postwindow_cursor_failure():
     d, e = initial()
-    c = resume.RetainedResumeAcceptance(d, e, IDENTITY, 0)
+    c = acceptance(d, e)
     for t in range(0, 1801, 10):
         s, db, at = sample(d, t)
         for r in db["rows"]:
@@ -216,3 +241,23 @@ def test_no_acceptance_receipt_after_postwindow_cursor_failure():
                 c.observe(s, db, monotonic_at=t, observed_at=at)
     with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_NOT_ACCEPTED"):
         c.receipt()
+
+
+@pytest.mark.parametrize("bad", ["missing", "identity", "stale", "replay"])
+def test_retained_acceptance_requires_rolling_recovery_evidence(bad):
+    d, e = initial()
+    c = acceptance(d, e)
+    observe(c, d, 0)
+    s, db, at = sample(d, 10)
+    if bad == "missing":
+        s.pop("recovery_snapshot")
+    elif bad == "identity":
+        s["recovery_snapshot"]["account_position_identity_and_protection_sha256"]["SUB"] = "c" * 64
+    elif bad == "stale":
+        s["recovery_snapshot"]["observed_at"] = (at - timedelta(seconds=16)).isoformat()
+    else:
+        s["recovery_snapshot"]["observed_at"] = BASE.isoformat()
+    with pytest.raises((signed.SignedStabilityBlocked, ValueError)):
+        c.observe(s, db, monotonic_at=10, observed_at=at)
+    with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_TERMINAL"):
+        observe(c, d, 20)

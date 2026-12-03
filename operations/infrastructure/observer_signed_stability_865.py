@@ -8,10 +8,13 @@ unverified interval may contribute to the continuous stability window.
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, NoReturn
+
+from component_release_exit_signed_preflight import _compare_recovery_snapshots
 
 TRANSIENT_CODE = "P90_PRIVATE_IPC_FLAT_BLOCKED_P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE"
 TRANSIENT_TYPE = "P90PrivateFlatBlocked"
@@ -21,6 +24,7 @@ STABILITY_SECONDS = 1800.0
 TRANSIENT_SECONDS = 90.0
 TOTAL_SECONDS = 3300.0
 MAX_SAMPLE_GAP_SECONDS = 45.0
+MAX_RECOVERY_GAP_SECONDS = 180.0
 
 
 class SignedStabilityBlocked(RuntimeError):
@@ -80,6 +84,73 @@ def signed_sample_decision(
             continue
         _deny("SIGNED_" + label + "_UNVERIFIED")
     return "WAIT_SIGNED_RECONCILIATION" if transient else "SIGNED_FLAT"
+
+
+class RollingSignedRecovery:
+    """Keep the canonical 180s pair comparison, not a 30-minute snapshot TTL.
+
+    Each independently collected recovery snapshot must be fresh, flat and
+    causally newer. A transient refusal never advances the proof cursor.
+    The original account/protection digests remain immutable for the whole
+    attempt, including across a reset of the Observer stability window.
+    """
+
+    def __init__(self, initial: dict[str, Any], *, observed_at: datetime) -> None:
+        self._validate(initial, observed_at)
+        _compare_recovery_snapshots(before=initial, after=initial)
+        self.initial = copy.deepcopy(initial)
+        self.previous = copy.deepcopy(initial)
+        self.refreshes = 0
+        self.max_gap_seconds = 0.0
+
+    @staticmethod
+    def _validate(snapshot: dict[str, Any], observed_at: datetime) -> datetime:
+        if not isinstance(snapshot, dict) or observed_at.utcoffset() != timedelta(0):
+            _deny("RECOVERY_SNAPSHOT_UNVERIFIED")
+        at = _utc(snapshot.get("observed_at"))
+        if not timedelta(0) <= observed_at - at <= timedelta(seconds=15):
+            _deny("RECOVERY_SNAPSHOT_STALE")
+        counts = snapshot.get("account_position_counts")
+        if (
+            not isinstance(counts, dict)
+            or set(counts) != set(ACCOUNTS)
+            or any(type(v) is not int or v != 0 for v in counts.values())
+        ):
+            _deny("RECOVERY_SNAPSHOT_NOT_FLAT")
+        return at
+
+    def require_coverage(self, *, observed_at: datetime) -> None:
+        if observed_at.utcoffset() != timedelta(0):
+            _deny("RECOVERY_TIMESTAMP_INVALID")
+        age = (observed_at - _utc(self.previous["observed_at"])).total_seconds()
+        if not 0 <= age <= MAX_RECOVERY_GAP_SECONDS:
+            _deny("RECOVERY_REFRESH_GAP_EXPIRED")
+
+    def refresh(self, snapshot: dict[str, Any], *, observed_at: datetime) -> None:
+        at = self._validate(snapshot, observed_at)
+        gap = (at - _utc(self.previous["observed_at"])).total_seconds()
+        if not 0 < gap <= MAX_RECOVERY_GAP_SECONDS:
+            _deny("RECOVERY_REFRESH_GAP_OR_REPLAY")
+        _compare_recovery_snapshots(before=self.previous, after=snapshot)
+        key = "account_position_identity_and_protection_sha256"
+        if snapshot[key] != self.initial[key]:
+            _deny("RECOVERY_ACCOUNT_IDENTITY_DRIFT")
+        self.previous = copy.deepcopy(snapshot)
+        self.refreshes += 1
+        self.max_gap_seconds = max(self.max_gap_seconds, gap)
+
+    def receipt(self) -> dict[str, Any]:
+        if self.refreshes == 0:
+            _deny("RECOVERY_REFRESH_NOT_PROVEN")
+        return {
+            "initial_observed_at": self.initial["observed_at"],
+            "final_observed_at": self.previous["observed_at"],
+            "refreshes": self.refreshes,
+            "max_refresh_gap_seconds": self.max_gap_seconds,
+            "account_position_identity_and_protection_sha256": copy.deepcopy(
+                self.initial["account_position_identity_and_protection_sha256"]
+            ),
+        }
 
 
 def structural_decision(

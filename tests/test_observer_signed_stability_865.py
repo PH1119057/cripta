@@ -190,3 +190,41 @@ def test_unobserved_gap_is_not_continuous_stability():
     observe(w, 0)
     with pytest.raises(rail.SignedStabilityBlocked, match="SAMPLE_GAP_UNVERIFIED"):
         observe(w, 46)
+
+
+def recovery(t):
+    return {
+        "state": "SIGNED_EXIT_POSITION_SNAPSHOT_READ_ONLY",
+        "observed_at": (BASE + timedelta(seconds=t)).isoformat(),
+        "account_position_counts": {"MAIN": 0, "SUB": 0},
+        "account_position_identity_and_protection_sha256": {"MAIN": "a" * 64, "SUB": "b" * 64},
+        "immutable_exit_plan_lineage_checked": True,
+        "release_authorized": False,
+        "rollback_ready": False,
+        "runtime_behavior_verified": False,
+        "financial_mutation_authorized": False,
+    }
+
+
+def test_recovery_comparison_refreshes_over_entire_30_minute_window():
+    rolling = rail.RollingSignedRecovery(recovery(0), observed_at=BASE)
+    for t in range(180, 1801, 180):
+        rolling.refresh(recovery(t), observed_at=BASE + timedelta(seconds=t))
+    receipt = rolling.receipt()
+    assert receipt["refreshes"] == 10
+    assert receipt["max_refresh_gap_seconds"] == 180
+    assert receipt["final_observed_at"] == (BASE + timedelta(seconds=1800)).isoformat()
+
+
+def test_rolling_recovery_rejects_gap_replay_and_original_identity_drift():
+    for t in (0, 181):
+        rolling = rail.RollingSignedRecovery(recovery(0), observed_at=BASE)
+        with pytest.raises(rail.SignedStabilityBlocked, match="RECOVERY_REFRESH_GAP_OR_REPLAY"):
+            rolling.refresh(recovery(t), observed_at=BASE + timedelta(seconds=t))
+    rolling = rail.RollingSignedRecovery(recovery(0), observed_at=BASE)
+    changed = recovery(30)
+    changed["account_position_identity_and_protection_sha256"]["MAIN"] = "c" * 64
+    with pytest.raises(ValueError, match="RECOVERY_POSITION_OR_EXCHANGE_PROTECTION_DRIFT"):
+        rolling.refresh(changed, observed_at=BASE + timedelta(seconds=30))
+    with pytest.raises(rail.SignedStabilityBlocked, match="RECOVERY_REFRESH_GAP_EXPIRED"):
+        rolling.require_coverage(observed_at=BASE + timedelta(seconds=181))

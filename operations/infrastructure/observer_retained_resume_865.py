@@ -14,7 +14,11 @@ from datetime import datetime
 from typing import Any
 
 import observer_gap_acceptance_865 as gap
-from observer_signed_stability_865 import SignedStabilityWindow
+from observer_signed_stability_865 import (
+    RollingSignedRecovery,
+    SignedStabilityWindow,
+    signed_sample_decision,
+)
 
 PAYLOAD = "778cf8c58ffef71e1870f0b845f586cf0c5af37c"
 PRODUCER = "b41a00ebd84d1b9d46a8d35e8766c90600192992"
@@ -153,6 +157,9 @@ class RetainedResumeAcceptance:
         evidence: RetainedEvidence,
         identity: dict[str, Any],
         started: float,
+        *,
+        initial_recovery: dict[str, Any],
+        initial_observed_at: datetime,
     ) -> None:
         import copy
 
@@ -162,6 +169,7 @@ class RetainedResumeAcceptance:
         self.previous = copy.deepcopy(initial)
         self.evidence = copy.deepcopy(evidence)
         self.window = SignedStabilityWindow(started, dict(identity))
+        self.recovery = RollingSignedRecovery(initial_recovery, observed_at=initial_observed_at)
         self.window_rows: list[dict[str, Any]] | None = None
         self.accepted = False
         self.failed = False
@@ -207,6 +215,11 @@ class RetainedResumeAcceptance:
             cutover=self.evidence.original_cutover,
             startup=False,
         )
+        signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
+        if signed == "SIGNED_FLAT":
+            self.recovery.refresh(sample.get("recovery_snapshot"), observed_at=observed_at)
+        else:
+            self.recovery.require_coverage(observed_at=observed_at)
         before = self.window.window_started
         result = self.window.observe(
             sample,
@@ -238,6 +251,7 @@ class RetainedResumeAcceptance:
         gap.require(self.accepted and not self.failed, "RETAINED_NOT_ACCEPTED")
         return {
             **self.window.receipt(),
+            "signed_recovery": self.recovery.receipt(),
             "session": self.evidence.session,
             "payload": PAYLOAD,
             "producer": PRODUCER,
