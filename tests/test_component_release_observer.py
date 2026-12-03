@@ -5,6 +5,7 @@ import importlib
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,7 +42,17 @@ def test_observer_whole_unit_binding_only_exact_unit(tmp_path, monkeypatch):
     monkeypatch.setattr(actor, "_path", lambda unit: path)
     monkeypatch.setattr(actor, "_read", lambda target: target.read_bytes())
     monkeypatch.setattr(actor, "prove_stopped", lambda: None)
-    monkeypatch.setattr(runtime.os, "fsync", lambda _fd: None)
+    # Synthetic systemd directory is modeled as root-owned even on an
+    # unprivileged CI runner. Actual file replacement and fsync still run.
+    lstat = Path.lstat
+
+    def root_parent(target):
+        info = lstat(target)
+        if target == tmp_path:
+            return SimpleNamespace(st_mode=info.st_mode & ~0o022, st_uid=0)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", root_parent)
     actor.switch(to_candidate=True)
     assert path.read_bytes() == new
     actor.switch(to_candidate=False)

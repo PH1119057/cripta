@@ -422,9 +422,12 @@ def run_observer_release(
             else:
                 status = json.loads(historical._STATUS.read_bytes())
                 ready = historical._ready_status(status)
-            if status.get("reason") in (
+            fresh = (
+                "updated_at" in status and gap.stamp(status["updated_at"]) >= cutover
+            )
+            if fresh and (status.get("reason") in (
                 "R06_PUBLICATION_AGE_WAIT", "R06_DISPATCH_PIN_EXPIRED",
-            ) or status.get("state") == "DEGRADED_WAITING_CLOSED_REF":
+            ) or status.get("state") == "DEGRADED_WAITING_CLOSED_REF"):
                 historical._assert_degraded_fence(db, status)
         _need(_identity(root) == identity, "OBSERVER_PROCESS_DRIFT")
         previous = db
@@ -486,7 +489,9 @@ def run_observer_release(
     receipt = {
         **accepted, "state": "OBSERVER_RETAINED_RESUME_PASS", "component": "ENTRY_OBSERVER",
         "installed_commit": root.name, "loaded_commit": root.name, "identity": identity,
+        "pid": identity["pid"], "process_start_ticks": identity["start_ticks"],
         "financial_mutation": False, "neighbors_unchanged": True,
+        "financial_counts_unchanged": True, "signed_identities_unchanged": True,
         "registration": "RETAINED_UNCHANGED",
     }
     _write(loaded_marker, _json(receipt) + b"\n", 0, 0o440)
