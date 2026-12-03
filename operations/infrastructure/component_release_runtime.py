@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,17 @@ _UNIT_NAME = re.compile(r"[A-Za-z0-9_.@:\\-]+\Z")
 
 class ComponentTransitionBlocked(RuntimeError):
     pass
+
+
+def _failure_code(exc: Exception) -> str:
+    # Only known machine-token namespaces, never traceback/HTTP/secret text.
+    code = str(exc)
+    if re.fullmatch(r"COMPONENT_(?:HOST|TRANSITION)_[A-Z0-9_]{1,100}", code):
+        return code
+    return type(exc).__name__ if type(exc).__name__ in (
+        "RuntimeError", "ValueError", "OSError", "FileNotFoundError",
+        "PermissionError", "TimeoutExpired", "KeyError",
+    ) else "UNCLASSIFIED_EXCEPTION"
 
 
 class _JournalUnavailable(RuntimeError):
@@ -200,7 +212,8 @@ def transition_component(
         # Losing the durable intent ledger is not permission to issue another
         # service command. Preserve the physical state for reconciliation.
         raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
-    except Exception:
+    except Exception as exc:
+        durable("COMPONENT_FAILURE_CAUSE:" + _failure_code(exc))
         # Exact unit bytes and service state must be re-read, not inferred
         # from a timeout or the last attempted action.
         if not io.reconcile():
@@ -210,7 +223,10 @@ def transition_component(
             _switch(io, durable, to_candidate=False)
             io.verify_neighbors(prior)
             durable("COMPONENT_ROLLBACK_VERIFIED")
-        except Exception:
+        except _JournalUnavailable:
+            raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
+        except Exception as rollback_exc:
+            durable("COMPONENT_ROLLBACK_CAUSE:" + _failure_code(rollback_exc))
             raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
         raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
 
@@ -435,14 +451,48 @@ class SystemdComponentBindings:
     def _expected_running(self, unit: str, *, candidate: bool) -> bool:
         return candidate or self._previous_running[unit]
 
+    def _await_started(self, unit: str, check: Callable[[], None]) -> None:
+        # Type=simple start returns after fork, not after exec. Readback must
+        # reach the exact executable on the SAME PID, never restart/retry a
+        # service or accept a different identity. Outside startup all checks
+        # stay strict and immediate.
+        state = self._state(unit)
+        pid = state["MainPID"]
+        _need(pid != "0" and state["ActiveState"] == "active"
+              and state["NRestarts"] == "0", "START_PID_UNVERIFIED")
+        deadline = time.monotonic() + 15
+        while True:
+            current = self._state(unit)
+            _need(current["MainPID"] == pid and current["ActiveState"] == "active"
+                  and current["NRestarts"] == "0", "START_PROCESS_CHANGED")
+            try:
+                check()
+            except (RuntimeError, FileNotFoundError) as exc:
+                if not isinstance(exc, FileNotFoundError) and str(exc) not in (
+                    "COMPONENT_HOST_PROCESS_CWD", "COMPONENT_HOST_PROCESS_ENTRYPOINT",
+                    "COMPONENT_HOST_PROCESS_RELEASE_COMMIT",
+                ):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise ComponentTransitionBlocked(
+                        "COMPONENT_TRANSITION_START_IDENTITY_TIMEOUT"
+                    ) from None
+                time.sleep(0.2)
+                continue
+            final = self._state(unit)
+            _need(final["MainPID"] == pid and final["ActiveState"] == "active"
+                  and final["NRestarts"] == "0", "START_PROCESS_CHANGED")
+            return
+
     def start_owned(self, *, candidate: bool) -> None:
         for unit in self.units:
             if self._expected_running(unit, candidate=candidate):
                 self._ctl("start", unit)
+                self._await_started(unit, lambda unit=unit: self._loaded_check(unit, candidate))
         for unit in self.restart_dependents:
             _need(unit in self._dependent_baseline, "DEPENDENT_BASELINE_MISSING")
             self._ctl("start", unit)
-            self._check_dependent(unit)
+            self._await_started(unit, lambda unit=unit: self._check_dependent(unit))
 
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,

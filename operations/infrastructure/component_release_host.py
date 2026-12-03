@@ -551,6 +551,56 @@ def _record(path: Path, phase: str, **fields: object) -> None:
         os.close(fd)
 
 
+def _attempt_backup(backup_root: Path, request_sha: str, attempt: int) -> Path:
+    _need(attempt >= 1, "ATTEMPT_NUMBER")
+    suffix = "" if attempt == 1 else ".attempt-" + str(attempt)
+    return backup_root / ("component-" + request_sha + suffix)
+
+
+def _reconcile_prior_attempt(
+    journal: Path, backup_root: Path, request_sha: str, reviewed_main: str,
+    previous: dict[str, bytes | None], neighbors: dict[str, Any],
+    dependent_identity: str, artifact_sha: str,
+) -> int:
+    """Reconcile a proved old generation before a repaired-source retry.
+
+    Never erase the previous intent or replay an unknown forward cutover.
+    This path is restricted to an observed rollback start/verified rollback,
+    exact prior bindings, unchanged dependent code and protected neighbors.
+    Caller already independently checked live legacy code and signed FLAT.
+    """
+    _protected(journal)
+    raw = journal.read_bytes()
+    events = [json.loads(line) for line in raw.splitlines()]
+    admissions = [row for row in events if row.get("phase") == "ADMISSION"]
+    _need(bool(admissions) and all(row.get("request_sha256") == request_sha
+          for row in admissions), "PRIOR_ADMISSION_IDENTITY")
+    last = events[-1]["phase"]
+    allowed = ("ROLLBACK_START_INTENT", "COMPONENT_ROLLBACK_VERIFIED")
+    _need(last in allowed or last.startswith("COMPONENT_ROLLBACK_CAUSE:"),
+          "PRIOR_OUTCOME_RECONCILE_FIRST")
+    prior_main = admissions[-1]["main"]
+    _need(_SHA.fullmatch(prior_main) is not None and prior_main != reviewed_main,
+          "RETRY_REQUIRES_REPAIRED_SOURCE")
+    backup = _attempt_backup(backup_root, request_sha, len(admissions))
+    _protected(backup, directory=True)
+    manifest_path = backup / "manifest.json"
+    _protected(manifest_path)
+    saved = json.loads(manifest_path.read_bytes())
+    _need(saved.get("reviewed_main") == prior_main
+          and saved.get("request_sha256") == request_sha
+          and saved.get("candidate_sha256") == artifact_sha
+          and saved.get("neighbors") == neighbors
+          and saved.get("dependent_identity") == dependent_identity, "PRIOR_BACKUP_DRIFT")
+    for unit, binding in previous.items():
+        path = backup / (unit + ".prior.json")
+        _protected(path)
+        prior = json.loads(path.read_bytes())
+        _need(prior.get("binding_hex") == (binding.hex() if binding is not None else None)
+              and prior.get("unit", {}).get("Id") == unit, "PRIOR_ROLLBACK_BINDING_DRIFT")
+    return len(admissions) + 1
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -574,17 +624,16 @@ def run_component_release(
         if journal.exists():
             _protected(journal)
             last = json.loads(journal.read_bytes().splitlines()[-1])
-            _need(last["phase"] == "COMPONENT_RELEASE_COMMITTED",
-                  "PRIOR_OUTCOME_RECONCILE_FIRST")
-            marker = component_release_root("PRIVATE_RUNTIME", plan["payload"]).parent.parent
-            installed = marker / "COMPONENT_INSTALLED_COMMIT"
-            _protected(installed)
-            _need(installed.read_text().strip() == plan["payload"], "INSTALLED_IDENTITY_DRIFT")
-            root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
-            for unit in units:
-                _loaded(unit, root, _PRIVATE, commit=plan["payload"])
-            _ready_signed(root, sub)
-            return "COMPONENT_ALREADY_ACCEPTED"
+            if last["phase"] == "COMPONENT_RELEASE_COMMITTED":
+                marker = component_release_root("PRIVATE_RUNTIME", plan["payload"]).parent.parent
+                installed = marker / "COMPONENT_INSTALLED_COMMIT"
+                _protected(installed)
+                _need(installed.read_text().strip() == plan["payload"], "INSTALLED_IDENTITY_DRIFT")
+                root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
+                for unit in units:
+                    _loaded(unit, root, _PRIVATE, commit=plan["payload"])
+                _ready_signed(root, sub)
+                return "COMPONENT_ALREADY_ACCEPTED"
         legacy = _LEGACY / "releases" / plan["baseline"]
         _need((_LEGACY / "current").resolve() == legacy
               and _GLOBAL.read_text().strip() == plan["baseline"], "LEGACY_BASELINE_DRIFT")
@@ -605,7 +654,17 @@ def run_component_release(
             SystemdComponentBindings._path(unit),
         ) for unit in units}
         _protected(backup_root, directory=True)
-        backup_dir = backup_root / ("component-" + _hash(raw))
+        request_sha = _hash(raw)
+        dependent_identity = _dependent_identity(dependents[0], legacy, plan["baseline"])
+        _need(not (root.parent.parent / "COMPONENT_INSTALLED_COMMIT").exists(),
+              "PRIOR_INSTALLED_MARKER_PRESENT")
+        attempt = 1
+        if journal.exists():
+            attempt = _reconcile_prior_attempt(
+                journal, backup_root, request_sha, reviewed_main, previous, neighbors,
+                dependent_identity, _hash(manifest),
+            )
+        backup_dir = _attempt_backup(backup_root, request_sha, attempt)
         backup_dir.mkdir(mode=0o700)
         _syncdir(backup_root)
         for unit, data in previous.items():
@@ -616,12 +675,17 @@ def run_component_release(
         _write(backup_dir / "manifest.json", _json({
             "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
             "candidate_sha256": _hash(manifest), "backup": backup, "neighbors": neighbors,
-            "dependent_identity": _dependent_identity(dependents[0], legacy, plan["baseline"]),
+            "dependent_identity": dependent_identity,
         }), 0, 0o600)
         _syncdir(backup_dir)
-        _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
-                               "request_sha256": _hash(raw)}) + b"\n", 0, 0o600)
-        _syncdir(state_root)
+        if attempt == 1:
+            _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
+                                   "request_sha256": request_sha}) + b"\n", 0, 0o600)
+            _syncdir(state_root)
+        else:
+            _record(journal, "ADMISSION", main=reviewed_main, request_sha256=request_sha,
+                    attempt=attempt, prior_outcome="EXACT_ROLLBACK_RECONCILED",
+                    prior_journal_sha256=_hash(journal.read_bytes()))
 
         def record(phase: str) -> None:
             _record(journal, phase)
