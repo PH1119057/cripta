@@ -327,3 +327,44 @@ def test_observer_missing_closure_fails_before_zip(
             component="ENTRY_OBSERVER", output=output,
         )
     assert not output.exists()
+
+
+def test_private_bundle_contains_exact_producer_closure_and_keeps_abi_gate(tmp_path: Path) -> None:
+    from component_release_bundle import _PRIVATE_REQUIRED
+    from component_release_plan import PRIVATE_ENTRYPOINT, PRIVATE_SHARED_ABI
+
+    repo = tmp_path / "private-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Private Bundle Test")
+    for rel in (*_PRIVATE_REQUIRED, "operations/connectivity/universal_exit_consumer.py"):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "private baseline")
+    base = _git(repo, "rev-parse", "HEAD")
+    for rel in (PRIVATE_ENTRYPOINT, *PRIVATE_SHARED_ABI):
+        (repo / rel).write_text("changed " + rel + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "private wire change")
+    target = _git(repo, "rev-parse", "HEAD")
+    output = tmp_path / "private.zip"
+    result = stage_component_bundle(
+        repo=repo, baseline=base, target=target, component="PRIVATE_RUNTIME", output=output,
+    )
+    assert result["install_authorized"] is False
+    assert result["runtime_dependency_abi"] == "NOT_ATTESTED"
+    assert len(result["shared_ipc_abi_review"]) == 2
+    with zipfile.ZipFile(output) as archive:
+        assert set(_PRIVATE_REQUIRED) <= set(archive.namelist())
+        assert "operations/connectivity/universal_exit_consumer.py" not in archive.namelist()
+    (repo / "operations/connectivity/universal_exit_consumer.py").write_text("unrelated change\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "unrelated exit")
+    with pytest.raises(ValueError, match="BUNDLE_SCOPE_UNPROVEN"):
+        stage_component_bundle(
+            repo=repo, baseline=base, target=_git(repo, "rev-parse", "HEAD"),
+            component="PRIVATE_RUNTIME", output=tmp_path / "must-not-create.zip",
+        )

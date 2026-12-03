@@ -21,9 +21,16 @@ from bybit_workbench.component_identity_planner import is_non_runtime_exact
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
+PRIVATE_ENTRYPOINT = "operations/connectivity/private_runtime.py"
+PRIVATE_SHARED_ABI = frozenset((
+    "src/bybit_workbench/universal_exit/p90l90_real_flat_account.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py",
+))
+
 # Prefixes here are CODE OWNERSHIP candidates, not claims of a compatible
 # deployment bundle. Shared imports/ABI are validated at a later gate.
 COMPONENT_PATHS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("PRIVATE_RUNTIME", "exact", (PRIVATE_ENTRYPOINT,)),
     ("EXIT", "prefix", ("src/bybit_workbench/universal_exit/",)),
     ("ENTRY", "prefix", ("src/bybit_workbench/universal_entry/",)),
     ("DISPATCHER", "prefix", ("operations/dispatcher_v2/",)),
@@ -45,6 +52,7 @@ COMPONENT_PATHS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 # shared: a plan is not permission to restart ALL matching instances.
 COMPONENT_UNITS: dict[str, tuple[str, ...]] = {
     "EXIT": ("cripta-universal-exit-consumer.service",),
+    "PRIVATE_RUNTIME": ("cripta-private-runtime.service", "cripta-private-runtime@*.service"),
     "ENTRY": (
         "cripta-universal-entry-consumer.service",
         "cripta-universal-entry-consumer@*.service",
@@ -100,6 +108,10 @@ def _valid_path(value: str) -> bool:
 
 
 def _owner(path: str) -> tuple[str | None, str | None]:
+    # These exact files are imported by both producer and consumers. A Private
+    # candidate may carry them, but that never proves old/new wire compatibility.
+    if path in PRIVATE_SHARED_ABI:
+        return None, "PRIVATE_IPC_SHARED_ABI"
     if is_non_runtime_exact(path):
         return None, None
 

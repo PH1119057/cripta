@@ -15,7 +15,12 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from component_release_plan import git_changed_paths, plan_paths
+from component_release_plan import (
+    PRIVATE_ENTRYPOINT,
+    PRIVATE_SHARED_ABI,
+    git_changed_paths,
+    plan_paths,
+)
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _EXIT_ENTRYPOINT = "operations/connectivity/universal_exit_consumer.py"
@@ -51,7 +56,19 @@ _OBSERVER_REQUIRED = (
     _OBSERVER_ENTRYPOINT, *_OBSERVER_DYNAMIC_SIBLINGS,
     "operations/monitoring/required_public_feeds.json", _OBSERVER_REQUIREMENTS_LOCK,
 )
+_PRIVATE_REQUIRED = (
+    PRIVATE_ENTRYPOINT,
+    "operations/connectivity/exact_close.py",
+    "operations/connectivity/position_cycle.py",
+    "operations/connectivity/protection_math.py",
+    "operations/connectivity/runtime_schema.py",
+    "research/server/connectivity/safety_observer.py",
+    "pyproject.toml",
+    "uv.lock",
+    *sorted(PRIVATE_SHARED_ABI),
+)
 _COMPONENT_SOURCES: dict[str, tuple[str, ...]] = {
+    "PRIVATE_RUNTIME": ("src/", *_PRIVATE_REQUIRED),
     "EXIT": ("src/", *_EXIT_REQUIRED),
     "ENTRY": ("src/", "operations/connectivity/universal_entry_consumer.py"),
     "ENTRY_OBSERVER": ("src/", *_OBSERVER_REQUIRED),
@@ -72,7 +89,8 @@ def _git(repo: Path, *args: str) -> bytes:
 
 def _tracked_files(repo: Path, target: str) -> tuple[tuple[str, str], ...]:
     """Git mode+path pairs; reject symlinks/submodules or unknown path encodings."""
-    out = _git(repo, "ls-tree", "-r", "-z", target, "--", "src", "operations")
+    out = _git(repo, "ls-tree", "-r", "-z", target, "--", "src", "operations",
+               "research/server/connectivity", "pyproject.toml", "uv.lock")
     entries: list[tuple[str, str]] = []
     for raw in out.split(b"\x00"):
         if not raw:
@@ -98,8 +116,20 @@ def stage_component_bundle(
         raise ValueError("BUNDLE_COMMIT_INVALID")
     delta = git_changed_paths(repo, baseline, target)
     plan = plan_paths(delta)
+    # The explicit producer candidate may include the exact shared IPC ABI,
+    # but only for staging. The later deployment gate still requires independent
+    # old/new peer interoperability and component-local dependency attestations.
+    private_shared_candidate = (
+        component == "PRIVATE_RUNTIME"
+        and plan.components == ("PRIVATE_RUNTIME",)
+        and all(
+            item in {"PRIVATE_IPC_SHARED_ABI:" + path for path in PRIVATE_SHARED_ABI}
+            for item in plan.requires_review
+        )
+    )
     if (
-        plan.release_scope not in ("COMPONENT_CANDIDATE", "DASHBOARD_PRESENTATION_CANDIDATE")
+        (plan.release_scope not in ("COMPONENT_CANDIDATE", "DASHBOARD_PRESENTATION_CANDIDATE")
+         and not private_shared_candidate)
         or plan.components != (component,) or component not in _COMPONENT_SOURCES
     ):
         raise ValueError("BUNDLE_SCOPE_UNPROVEN")
@@ -116,6 +146,10 @@ def stage_component_bundle(
         raise ValueError("BUNDLE_SYMLINK_OR_UNSUPPORTED_FILE")
     if not tracked:
         raise ValueError("BUNDLE_SOURCES_MISSING")
+    if component == "PRIVATE_RUNTIME" and not set(_PRIVATE_REQUIRED) <= {
+        path for path, _mode in tracked
+    }:
+        raise ValueError("BUNDLE_PRIVATE_CLOSURE_MISSING")
     if component == "EXIT":
         selected = {path for path, _mode in tracked}
         if any(path not in selected for path in _EXIT_REQUIRED):
@@ -131,6 +165,7 @@ def stage_component_bundle(
     executable_selector = (
         _EXIT_ENTRYPOINT if component == "EXIT"
         else _OBSERVER_ENTRYPOINT if component == "ENTRY_OBSERVER"
+        else PRIVATE_ENTRYPOINT if component == "PRIVATE_RUNTIME"
         else selectors[-1]
     )
     if not any(path == executable_selector or (
@@ -175,6 +210,15 @@ def stage_component_bundle(
                     "dependency_lock_sha256": files[_EXIT_REQUIREMENTS_LOCK],
                     # Archive provenance is not a compatible pinned Python
                     # environment, independently installed unit, or rollback.
+                    "runtime_dependency_abi": "NOT_ATTESTED",
+                    "unit_pinning": "NOT_ATTESTED",
+                })
+            if component == "PRIVATE_RUNTIME":
+                manifest.update({
+                    "entrypoint": PRIVATE_ENTRYPOINT,
+                    "dependency_lock": "uv.lock",
+                    "dependency_lock_sha256": files["uv.lock"],
+                    "shared_ipc_abi_review": list(plan.requires_review),
                     "runtime_dependency_abi": "NOT_ATTESTED",
                     "unit_pinning": "NOT_ATTESTED",
                 })
