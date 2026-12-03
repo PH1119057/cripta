@@ -1,0 +1,188 @@
+"""Read-only evidence contract for #865 Observer fresh epoch after GAP.
+
+This is not an installer, a signed attestor or authority to start a service.
+The successor controller must retain all existing signed and rollback gates.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from datetime import datetime, timedelta
+from typing import Any
+
+SCOPES = frozenset(("p90l90_legacy_main_ltc_inj", "p90l90_legacy_sub_dot_arb_apt"))
+SYMBOLS = frozenset(("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"))
+FINANCIAL = ("mainnet", "permissions", "arms", "account_arms", "queued", "running")
+COUNTS = (
+    "strategy_entry.execution_requests", "strategy_entry.execution_dispatches",
+    "strategy_exit.execution_requests", "strategy_exit.execution_dispatches",
+    "runtime.trade_commands",
+)
+
+
+class GapEvidenceBlocked(RuntimeError):
+    pass
+
+
+def require(condition: bool, reason: str) -> None:
+    if not condition:
+        raise GapEvidenceBlocked("ENTRY_OBSERVER_865_GAP_" + reason)
+
+
+def stamp(value: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value)
+    except (ValueError, TypeError):
+        raise GapEvidenceBlocked("ENTRY_OBSERVER_865_GAP_TIMESTAMP_INVALID") from None
+    require(result.utcoffset() == timedelta(0), "TIMESTAMP_NOT_UTC")
+    return result
+
+
+def digest(value: Any) -> str:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def rows_by_scope(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    result = {row["strategy_id"]: row for row in rows}
+    require(len(rows) == 2 and set(result) == SCOPES, "DUAL_SCOPE_REQUIRED")
+    return result
+
+
+def financial_off(snapshot: dict[str, Any]) -> None:
+    gates = snapshot["financial"]
+    require(set(gates) == set(FINANCIAL) and all(
+        type(gates[key]) is int and gates[key] == 0 for key in FINANCIAL
+    ), "FINANCIAL_GATE_DRIFT")
+    require(set(snapshot["counts"]) == set(COUNTS) and all(
+        type(v) is int and v >= 0 for v in snapshot["counts"].values()
+    ), "FINANCIAL_COUNTS_INVALID")
+
+
+def validate_baseline(snapshot: dict[str, Any], *, session: str,
+                      producer: str, previous_release: str) -> None:
+    financial_off(snapshot)
+    require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
+    require(snapshot["owner_count"] == 0, "PRESTART_OWNER_PRESENT")
+    require(not snapshot["rows"] and not snapshot["transitions"], "NEW_EPOCH_ALREADY_EXISTS")
+    prior = rows_by_scope(snapshot["prior"])
+    sessions = {row["source_session_id"] for row in prior.values()}
+    require(len(sessions) == 1 and session not in sessions, "PREVIOUS_EPOCH_IDENTITY")
+    for row in prior.values():
+        require(row["source_state"] == "GAP" and row["consumer_release_commit"] == previous_release
+                and row["producer_release_commit"] == producer, "PREVIOUS_EPOCH_NOT_TERMINAL_GAP")
+        stamp(row["ended_at"])
+        require(type(row["frame_number"]) is int and row["frame_number"] >= 0
+                and type(row["frame_index"]) is int and row["frame_index"] >= 0
+                and type(row["bootstrap_publication_id"]) is int
+                and type(row["last_publication_id"]) is int
+                and 0 < row["bootstrap_publication_id"] <= row["last_publication_id"],
+                "PREVIOUS_CURSOR_INVALID")
+    require(set(snapshot["history"]) == {"checkpoints", "transitions", "bridges"},
+            "HISTORY_INVENTORY")
+
+
+def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
+                    previous: dict[str, Any], *, session: str, producer: str,
+                    payload: str, cutover: datetime, startup: bool,
+                    contained: bool = False) -> bool:
+    """Validate new rows without pretending that a new frame continues an old GAP."""
+    financial_off(snapshot)
+    require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
+    require(snapshot["counts"] == initial["counts"], "FINANCIAL_COUNTS_DRIFT")
+    require(snapshot["history"] == initial["history"] and snapshot["prior"] == initial["prior"],
+            "HISTORICAL_ROWS_DRIFT")
+    require(snapshot["registrations"] == initial["registrations"], "REGISTRATION_DRIFT")
+    require(type(snapshot["owner_count"]) is int and snapshot["owner_count"] in (0, 1)
+            and (startup or snapshot["owner_count"] == 1)
+            and (not contained or (startup and snapshot["owner_count"] == 0)),
+            "OWNER_COUNT_DRIFT")
+    if not snapshot["rows"]:
+        require(startup and not previous["rows"] and not snapshot["transitions"],
+                "BOOTSTRAP_MISSING_OR_REGRESSED")
+        return False
+    require(contained or snapshot["owner_count"] == 1, "BOOTSTRAP_WITHOUT_OWNER")
+    rows = rows_by_scope(snapshot["rows"])
+    transitions = rows_by_scope(snapshot["transitions"])
+    old = rows_by_scope(initial["prior"])
+    before = rows_by_scope(previous["rows"]) if previous["rows"] else {}
+    require(not before or snapshot["transitions"] == previous["transitions"], "TRANSITION_DRIFT")
+    for scope, row in rows.items():
+        p, tr = old[scope], transitions[scope]
+        require(row["source_session_id"] == session and row["producer_release_commit"] == producer
+                and row["consumer_release_commit"] == payload, "CURSOR_IDENTITY_DRIFT")
+        require(all(row[k] == p[k] for k in (
+            "strategy_version", "entry_plan_fingerprint", "exit_plan_fingerprint"
+        )), "PLAN_IDENTITY_DRIFT")
+        expected = {
+            "strategy_id": scope, "strategy_version": p["strategy_version"],
+            "previous_source_session_id": p["source_session_id"], "source_session_id": session,
+            "previous_consumer_release": p["consumer_release_commit"],
+            "consumer_release_commit": payload, "previous_frame_number": p["frame_number"],
+            "previous_frame_index": p["frame_index"], "previous_last_exec_id": p["last_exec_id"],
+            "previous_bootstrap_publication_id": p["bootstrap_publication_id"],
+            "previous_last_publication_id": p["last_publication_id"],
+            "previous_causal_state_sha256": p["causal_state_sha256"],
+            "bootstrap_publication_id": row["bootstrap_publication_id"],
+            "bootstrap_source_at": row["bootstrap_source_at"],
+            "transition_kind": "NO_ORDER_FRESH_EPOCH_AFTER_GAP",
+        }
+        require(all(tr.get(k) == v for k, v in expected.items()), "FRESH_TRANSITION_LINEAGE_DRIFT")
+        fence = stamp(row["bootstrap_source_at"])
+        require(stamp(p["ended_at"]) <= cutover < fence <= stamp(tr["recorded_at"])
+                and stamp(row["checked_at"]) >= fence, "FUTURE_FENCE_INVALID")
+        require(type(row["bootstrap_publication_id"]) is int
+                and type(row["last_publication_id"]) is int
+                and 0 < row["bootstrap_publication_id"] <= row["last_publication_id"]
+                and type(row["frame_number"]) is int and row["frame_number"] >= 0
+                and type(row["frame_index"]) is int and row["frame_index"] >= 0,
+                "CURSOR_INVALID")
+        if scope in before:
+            b = before[scope]
+            require(row["bootstrap_publication_id"] == b["bootstrap_publication_id"]
+                    and row["bootstrap_source_at"] == b["bootstrap_source_at"]
+                    and row["last_publication_id"] >= b["last_publication_id"]
+                    and (row["frame_number"], row["frame_index"]) >=
+                        (b["frame_number"], b["frame_index"])
+                    and stamp(row["checked_at"]) >= stamp(b["checked_at"]),
+                    "CURRENT_CURSOR_REGRESSION")
+            if (row["frame_number"], row["frame_index"]) == (b["frame_number"], b["frame_index"]):
+                require(row["last_exec_id"] == b["last_exec_id"], "IDLE_CURSOR_EXEC_DRIFT")
+            if row["last_publication_id"] == b["last_publication_id"]:
+                require(all(row[k] == b[k] for k in (
+                    "frame_number", "frame_index", "last_exec_id", "causal_state_sha256"
+                )), "SAME_PUBLICATION_CURSOR_DRIFT")
+    require(len({r["bootstrap_publication_id"] for r in rows.values()}) == 1
+            and len({r["bootstrap_source_at"] for r in rows.values()}) == 1,
+            "ATOMIC_BOOTSTRAP_IDENTITY_DRIFT")
+    return all(r["last_publication_id"] > r["bootstrap_publication_id"] for r in rows.values())
+
+
+def publication_age_wait(status: dict[str, Any], *, session: str, producer: str,
+                         payload: str, now: datetime) -> int:
+    """Return the rejected pin, never interpret a stale pin as READY."""
+    require(status.get("source_commit") == payload and status.get("observer_epoch_id") == session
+            and status.get("active_strategies") == 2 and set(status.get("symbols", ())) == SYMBOLS
+            and status.get("trading_effect") == "NONE" and status.get("observer_ready") is False
+            and status.get("state") == "R06_PG_NO_ORDER_DEGRADED"
+            and status.get("reason") == "R06_PUBLICATION_AGE_WAIT", "AGE_STATUS_IDENTITY")
+    require(timedelta(0) <= now - stamp(status["updated_at"]) <= timedelta(seconds=20),
+            "STATUS_STALE")
+    sensor = status["sensor_status"]
+    evidence = sensor["publication_age_wait"]
+    pin, accepted = evidence.get("publication_id"), sensor.get("last_accepted_publication_id")
+    wait, age = evidence.get("wait_elapsed_seconds"), evidence.get("age_seconds")
+    require(sensor.get("financial_ready") is False
+            and evidence.get("source_session_id") == session
+            and evidence.get("producer_release_commit") == producer
+            and type(pin) is int and type(accepted) is int and 0 < accepted <= pin
+            and evidence.get("max_age_seconds") == 5
+            and type(wait) in (float, int) and math.isfinite(wait) and 0 <= wait < 30
+            and type(age) in (float, int) and math.isfinite(age) and age > 5,
+            "AGE_WAIT_EVIDENCE_INVALID")
+    asof, observed = stamp(evidence["publication_as_of"]), stamp(evidence["observed_at"])
+    require((observed - asof).total_seconds() == age and observed <= now,
+            "AGE_WAIT_TIMESTAMP_DRIFT")
+    assert isinstance(pin, int)
+    return pin
