@@ -1,0 +1,331 @@
+"""Permanent component-scoped mechanical deployment and rollback.
+
+This module is an actuator, not release authorization. Its caller is the
+verified management Release Controller, which owns exact Git/CI/ABI, fresh
+signed inventory, backup, exclusive release lock and artifact attestation.
+Only declared component units may be changed. No financial or DB mutation.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_SUB = re.compile(r"cripta-private-runtime@(ta-[0-9a-f]{32})\.service\Z")
+_BINDING = "99-cripta-component-release.conf"
+_COMPONENT_ROOT = Path("/srv/cripta/components")
+_UNIT_ROOT = Path("/etc/systemd/system")
+_SYSTEMCTL = "/usr/bin/systemctl"
+
+
+class ComponentTransitionBlocked(RuntimeError):
+    pass
+
+
+def _need(ok: bool, code: str) -> None:
+    if not ok:
+        raise ComponentTransitionBlocked("COMPONENT_TRANSITION_" + code)
+
+
+def _digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def private_units(units: tuple[str, ...]) -> tuple[str, ...]:
+    """A reviewed MAIN/SUB pair, not a wildcard or all service instances."""
+    _need(len(units) == 2 and units[0] == "cripta-private-runtime.service"
+          and _SUB.fullmatch(units[1]) is not None, "PRIVATE_UNIT_SET")
+    return units
+
+
+def component_units(component: str, units: tuple[str, ...]) -> tuple[str, ...]:
+    if component == "PRIVATE_RUNTIME":
+        return private_units(units)
+    fixed = {
+        "EXIT": ("cripta-universal-exit-consumer.service",),
+        "ENTRY_OBSERVER": ("cripta-universal-entry-observer.service",),
+    }
+    _need(component in fixed and units == fixed.get(component), "UNIT_SCOPE")
+    return units
+
+
+def component_release_root(component: str, commit: str) -> Path:
+    roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
+             "ENTRY_OBSERVER": "entry_observer"}
+    _need(component in roots and _SHA.fullmatch(commit) is not None, "RELEASE_IDENTITY")
+    return _COMPONENT_ROOT / roots[component] / "releases" / commit
+
+
+def pinned_binding(component: str, unit: str, commit: str) -> bytes:
+    root = component_release_root(component, commit)
+    entry = {
+        "PRIVATE_RUNTIME": "operations/connectivity/private_runtime.py",
+        "EXIT": "operations/connectivity/universal_exit_consumer.py",
+        "ENTRY_OBSERVER": "operations/monitoring/universal_entry_shadow.py",
+    }[component]
+    if component == "PRIVATE_RUNTIME":
+        sub = _SUB.fullmatch(unit)
+        _need(unit == "cripta-private-runtime.service" or sub is not None, "UNIT_SCOPE")
+        args = " --sub-account=" + sub.group(1) if sub else ""
+        pythonpath = ":".join(str(root / p) for p in (
+            "src", "operations/connectivity", "research/server/connectivity",
+        ))
+    else:
+        component_units(component, (unit,))
+        args = ""
+        pythonpath = ":".join(str(root / p) for p in (
+            "src", "operations/connectivity", "operations/monitoring",
+        ))
+    # EnvironmentFile is appended after the legacy shared env: exact component
+    # commit and PYTHONPATH are carried by its immutable non-secret release.env.
+    # No credentials, user, privileges, service dependencies or sandbox change.
+    return (
+        "[Service]\n"
+        f"WorkingDirectory={root}\n"
+        f"Environment=PYTHONPATH={pythonpath}\n"
+        f"EnvironmentFile={root / 'release.env'}\n"
+        "ExecStart=\n"
+        f"ExecStart={root / '.venv/bin/python'} -B {root / entry}{args}\n"
+    ).encode("ascii")
+
+
+@dataclass(frozen=True)
+class UnitBinding:
+    unit: str
+    prior: bytes | None
+    candidate: bytes
+
+    def __post_init__(self) -> None:
+        _need(self.prior != self.candidate and bool(self.candidate), "BINDING_DELTA")
+
+
+class ComponentActuator(Protocol):
+    def before(self) -> object: ...
+    def reconcile(self) -> bool: ...
+    def stop_owned(self) -> None: ...
+    def prove_stopped(self) -> None: ...
+    def switch(self, *, to_candidate: bool) -> None: ...
+    def reload(self) -> None: ...
+    def start_owned(self) -> None: ...
+    def verify(self, *, candidate: bool) -> None: ...
+    def verify_signed(self) -> None: ...
+    def verify_neighbors(self, prior: object) -> None: ...
+
+
+def _switch(
+    io: ComponentActuator, record: Callable[[str], None], *, to_candidate: bool,
+) -> None:
+    prefix = "DEPLOY_" if to_candidate else "ROLLBACK_"
+    record(prefix + "STOP_INTENT")
+    io.stop_owned()
+    io.prove_stopped()
+    record(prefix + "BINDING_INTENT")
+    io.switch(to_candidate=to_candidate)
+    record(prefix + "RELOAD_INTENT")
+    io.reload()
+    record(prefix + "START_INTENT")
+    io.start_owned()
+    io.verify(candidate=to_candidate)
+    io.verify_signed()
+
+
+def transition_component(
+    io: ComponentActuator,
+    *,
+    record: Callable[[str], None],
+    exercise_rollback: bool = True,
+) -> str:
+    """One bounded deploy/rollback transaction; unknown state never retried.
+
+    before() must independently verify the prepared candidate, exact prior
+    unit identities, fresh backup, release lock and actual signed admission.
+    record() must be durable before each side effect. The caller separately
+    owns the full runtime acceptance and publication of installed identity.
+    """
+    prior = io.before()
+    record("COMPONENT_PREPARED")
+    try:
+        _switch(io, record, to_candidate=True)
+        io.verify_neighbors(prior)
+        if exercise_rollback:
+            _switch(io, record, to_candidate=False)
+            io.verify_neighbors(prior)
+            record("COMPONENT_ROLLBACK_EXERCISED")
+            _switch(io, record, to_candidate=True)
+            io.verify_neighbors(prior)
+        record("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
+        return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+    except Exception:
+        # Exact unit bytes and service state must be re-read, not inferred
+        # from a timeout or the last attempted action.
+        if not io.reconcile():
+            raise ComponentTransitionBlocked("COMPONENT_OUTCOME_UNKNOWN_RECONCILE_FIRST") from None
+        try:
+            record("COMPONENT_FAILURE_RECONCILED")
+            _switch(io, record, to_candidate=False)
+            io.verify_neighbors(prior)
+            record("COMPONENT_ROLLBACK_VERIFIED")
+        except Exception:
+            raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
+        raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
+
+
+class SystemdComponentBindings:
+    """Actual fixed-target binding operations used by a verified release owner.
+
+    No generic shell, arbitrary service argument or unit file path. The
+    enclosing controller holds the existing shared release lock and provides
+    independent artifact/signed/neighbor gates and a durable backup journal.
+    """
+
+    def __init__(
+        self, *, component: str, units: tuple[str, ...], commit: str,
+        previous: Mapping[str, bytes | None],
+        preflight: Callable[[], object],
+        loaded_check: Callable[[str, bool], None],
+        signed_check: Callable[[], None],
+        neighbor_check: Callable[[object], None],
+    ) -> None:
+        _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
+        self.units = component_units(component, units)
+        _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
+        self.bindings = tuple(UnitBinding(
+            unit, previous[unit], pinned_binding(component, unit, commit)
+        ) for unit in self.units)
+        self._preflight = preflight
+        self._loaded_check = loaded_check
+        self._signed_check = signed_check
+        self._neighbor_check = neighbor_check
+
+    @staticmethod
+    def _ctl(*args: str) -> str:
+        result = subprocess.run(
+            [_SYSTEMCTL, *args], capture_output=True, text=True, timeout=30,
+            env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"},
+        )
+        _need(result.returncode == 0, "SYSTEMD_OPERATION_FAILED")
+        return result.stdout
+
+    @staticmethod
+    def _path(unit: str) -> Path:
+        return _UNIT_ROOT / (unit + ".d") / _BINDING
+
+    @staticmethod
+    def _read(path: Path) -> bytes | None:
+        if not path.exists() and not path.is_symlink():
+            return None
+        z = path.lstat()
+        _need(stat.S_ISREG(z.st_mode) and z.st_uid == 0 and z.st_nlink == 1
+              and z.st_mode & 0o022 == 0 and z.st_size <= 16384
+              and path.resolve() == path, "BINDING_FILE_IDENTITY")
+        return path.read_bytes()
+
+    def _state(self, unit: str) -> dict[str, str]:
+        raw = self._ctl("show", unit, "-p", "Id", "-p", "ActiveState",
+                        "-p", "SubState", "-p", "MainPID", "-p", "NRestarts")
+        fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        _need(fields.get("Id") == unit and fields.get("MainPID", "").isdigit()
+              and fields.get("NRestarts", "").isdigit(), "UNIT_STATE_IDENTITY")
+        return fields
+
+    def before(self) -> object:
+        prior = self._preflight()
+        for binding in self.bindings:
+            _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
+            state = self._state(binding.unit)
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0, "PRIOR_UNIT_NOT_RUNNING")
+            self._loaded_check(binding.unit, False)
+        self._signed_check()
+        return prior
+
+    def reconcile(self) -> bool:
+        try:
+            for binding in self.bindings:
+                if self._read(self._path(binding.unit)) not in (binding.prior, binding.candidate):
+                    return False
+                state = self._state(binding.unit)
+                if state["ActiveState"] not in ("active", "inactive", "failed"):
+                    return False
+                if (state["ActiveState"] == "active") != (int(state["MainPID"]) > 0):
+                    return False
+            return True
+        except (OSError, ValueError, ComponentTransitionBlocked, subprocess.TimeoutExpired):
+            return False
+
+    def stop_owned(self) -> None:
+        for unit in self.units:
+            self._ctl("stop", unit)
+
+    def prove_stopped(self) -> None:
+        for unit in self.units:
+            state = self._state(unit)
+            _need(state["ActiveState"] in ("inactive", "failed")
+                  and state["MainPID"] == "0", "UNIT_STOP_UNKNOWN")
+
+    def switch(self, *, to_candidate: bool) -> None:
+        self.prove_stopped()
+        for binding in self.bindings:
+            path = self._path(binding.unit)
+            before = self._read(path)
+            _need(before in (binding.prior, binding.candidate), "BINDING_OUTCOME_UNKNOWN")
+            target = binding.candidate if to_candidate else binding.prior
+            if before == target:
+                continue
+            if not path.parent.exists():
+                path.parent.mkdir(mode=0o755)
+            z = path.parent.lstat()
+            _need(path.parent.resolve() == path.parent and stat.S_ISDIR(z.st_mode)
+                  and z.st_uid == 0 and z.st_mode & 0o022 == 0, "BINDING_PARENT_IDENTITY")
+            if target is None:
+                path.unlink()
+            else:
+                fd, name = tempfile.mkstemp(prefix=".component-binding-", dir=path.parent)
+                tmp = Path(name)
+                try:
+                    with os.fdopen(fd, "wb") as file:
+                        os.fchmod(file.fileno(), 0o644)
+                        file.write(target)
+                        file.flush()
+                        os.fsync(file.fileno())
+                    _need(self._read(path) == before, "BINDING_COMPARE_AND_SWAP")
+                    os.replace(tmp, path)
+                finally:
+                    tmp.unlink(missing_ok=True)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            _need(self._read(path) == target, "BINDING_WRITE_READBACK")
+
+    def reload(self) -> None:
+        self._ctl("daemon-reload")
+
+    def start_owned(self) -> None:
+        for unit in self.units:
+            self._ctl("start", unit)
+
+    def verify(self, *, candidate: bool) -> None:
+        for binding in self.bindings:
+            state = self._state(binding.unit)
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0 and state["NRestarts"] == "0",
+                  "UNIT_LIVENESS")
+            _need(self._read(self._path(binding.unit)) ==
+                  (binding.candidate if candidate else binding.prior), "LOADED_BINDING_DRIFT")
+            self._loaded_check(binding.unit, candidate)
+
+    def verify_signed(self) -> None:
+        self._signed_check()
+
+    def verify_neighbors(self, prior: object) -> None:
+        self._neighbor_check(prior)
