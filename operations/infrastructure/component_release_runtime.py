@@ -59,6 +59,21 @@ def component_units(component: str, units: tuple[str, ...]) -> tuple[str, ...]:
     return units
 
 
+def coordinated_restart_units(
+    component: str, units: tuple[str, ...], dependents: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Exact reviewed dependent restarts, never dependent code installation."""
+    component_units(component, units)
+    if not dependents:
+        return ()
+    _need(component == "PRIVATE_RUNTIME", "DEPENDENT_RESTART_SCOPE")
+    sub = _SUB.fullmatch(units[1])
+    assert sub is not None
+    allowed = ("cripta-universal-entry-consumer@" + sub.group(1) + ".service",)
+    _need(dependents == allowed, "DEPENDENT_RESTART_SCOPE")
+    return dependents
+
+
 def component_release_root(component: str, commit: str) -> Path:
     roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
              "ENTRY_OBSERVER": "entry_observer"}
@@ -198,6 +213,8 @@ class SystemdComponentBindings:
     independent artifact/signed/neighbor gates and a durable backup journal.
     """
 
+    restart_dependents: tuple[str, ...] = ()
+
     def __init__(
         self, *, component: str, units: tuple[str, ...], commit: str,
         previous: Mapping[str, bytes | None],
@@ -206,6 +223,8 @@ class SystemdComponentBindings:
         loaded_check: Callable[[str, bool], None],
         signed_check: Callable[[], None],
         neighbor_check: Callable[[object], None],
+        restart_dependents: tuple[str, ...] = (),
+        dependent_identity: Callable[[str], str] | None = None,
     ) -> None:
         _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
         self.units = component_units(component, units)
@@ -213,6 +232,14 @@ class SystemdComponentBindings:
         _need(set(previous_running) == set(self.units)
               and all(type(v) is bool for v in previous_running.values()), "PRIOR_STATE_SET")
         self._previous_running = dict(previous_running)
+        self.restart_dependents = coordinated_restart_units(
+            component, self.units, restart_dependents,
+        )
+        _need(not self.restart_dependents or (
+            dependent_identity is not None and all(previous_running.values())
+        ), "DEPENDENT_RESTART_PROOF_MISSING")
+        self._dependent_identity = dependent_identity
+        self._dependent_baseline: dict[str, str] = {}
         self.bindings = tuple(UnitBinding(
             unit, previous[unit], pinned_binding(component, unit, commit)
         ) for unit in self.units)
@@ -253,9 +280,11 @@ class SystemdComponentBindings:
         return fields
 
     def _verify_stop_scope(self) -> None:
-        """Prove that stopping an owned unit cannot stop an active foreign owner."""
+        """Validate the physical stop graph against the reviewed restart scope."""
         owned = set(self.units)
-        for unit in self.units:
+        permitted = owned | set(self.restart_dependents)
+        observed_dependents = set()
+        for unit in (*self.units, *self.restart_dependents):
             args = ["show", unit, "-p", "Id"]
             for field in _STOP_EDGES:
                 args.extend(("-p", field))
@@ -267,11 +296,29 @@ class SystemdComponentBindings:
                 for dependent in fields[field].split():
                     _need(_UNIT_NAME.fullmatch(dependent) is not None,
                           "STOP_DEPENDENCY_IDENTITY")
-                    if dependent in owned:
+                    if dependent in permitted:
+                        if unit in owned and dependent in self.restart_dependents:
+                            observed_dependents.add(dependent)
                         continue
                     state = self._state(dependent)
                     _need(state["ActiveState"] == "inactive" and state["MainPID"] == "0",
                           "STOP_DEPENDENCY_OUTSIDE_SCOPE:" + unit + ":" + dependent)
+        _need(observed_dependents == set(self.restart_dependents), "DEPENDENT_GRAPH_DRIFT")
+
+    def _check_dependent(self, unit: str, *, capture: bool = False) -> None:
+        state = self._state(unit)
+        _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+              and int(state["MainPID"]) > 0, "DEPENDENT_NOT_RUNNING")
+        reader = self._dependent_identity
+        _need(reader is not None, "DEPENDENT_RESTART_PROOF_MISSING")
+        assert reader is not None
+        identity = reader(unit)
+        _need(re.fullmatch(r"[0-9a-f]{64}", identity) is not None,
+              "DEPENDENT_IDENTITY_UNVERIFIED")
+        if capture:
+            self._dependent_baseline[unit] = identity
+        else:
+            _need(self._dependent_baseline.get(unit) == identity, "DEPENDENT_IDENTITY_DRIFT")
 
     def before(self) -> object:
         self._verify_stop_scope()
@@ -280,6 +327,8 @@ class SystemdComponentBindings:
             _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
             state = self._state(binding.unit)
             self._verify_service_state(binding.unit, state, candidate=False, initial=True)
+        for unit in self.restart_dependents:
+            self._check_dependent(unit, capture=True)
         self._signed_check()
         return prior
 
@@ -296,6 +345,15 @@ class SystemdComponentBindings:
                     return False
                 if state["ActiveState"] == "active":
                     self._loaded_check(binding.unit, disk == binding.candidate)
+            self._verify_stop_scope()
+            for unit in self.restart_dependents:
+                if unit not in self._dependent_baseline:
+                    return False
+                state = self._state(unit)
+                if state["ActiveState"] == "active":
+                    self._check_dependent(unit)
+                elif state["ActiveState"] not in ("inactive", "failed") or state["MainPID"] != "0":
+                    return False
             return True
         except Exception:
             return False
@@ -304,11 +362,22 @@ class SystemdComponentBindings:
         # Re-read the physical dependency graph immediately before any stop.
         # A successful prior PID check alone cannot prove isolation.
         self._verify_stop_scope()
+        # Stop the declared dependent first; BindsTo is no longer an implicit
+        # side effect. Verify the old code identity before an explicit stop.
+        for unit in self.restart_dependents:
+            state = self._state(unit)
+            _need(unit in self._dependent_baseline, "DEPENDENT_BASELINE_MISSING")
+            if state["ActiveState"] == "active":
+                self._check_dependent(unit)
+            else:
+                _need(state["ActiveState"] in ("inactive", "failed") and state["MainPID"] == "0",
+                      "DEPENDENT_STOP_OUTCOME_UNKNOWN")
+            self._ctl("stop", unit)
         for unit in self.units:
             self._ctl("stop", unit)
 
     def prove_stopped(self) -> None:
-        for unit in self.units:
+        for unit in (*self.units, *self.restart_dependents):
             state = self._state(unit)
             _need(state["ActiveState"] in ("inactive", "failed")
                   and state["MainPID"] == "0", "UNIT_STOP_UNKNOWN")
@@ -360,6 +429,10 @@ class SystemdComponentBindings:
         for unit in self.units:
             if self._expected_running(unit, candidate=candidate):
                 self._ctl("start", unit)
+        for unit in self.restart_dependents:
+            _need(unit in self._dependent_baseline, "DEPENDENT_BASELINE_MISSING")
+            self._ctl("start", unit)
+            self._check_dependent(unit)
 
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
@@ -383,6 +456,8 @@ class SystemdComponentBindings:
             self._verify_service_state(
                 binding.unit, self._state(binding.unit), candidate=candidate,
             )
+        for unit in self.restart_dependents:
+            self._check_dependent(unit)
 
     def verify_signed(self) -> None:
         self._signed_check()

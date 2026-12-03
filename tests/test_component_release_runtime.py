@@ -205,3 +205,71 @@ def test_no_active_foreign_dependents_allows_exact_owned_stop(monkeypatch):
     assert [call for call in calls if call[0] == "stop"] == [
         ("stop", unit) for unit in UNITS
     ]
+
+
+def test_coordinated_restart_exact_same_sub_only():
+    dependent = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    assert runtime.coordinated_restart_units("PRIVATE_RUNTIME", UNITS, (dependent,)) == (
+        dependent,
+    )
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_RESTART_SCOPE"):
+        runtime.coordinated_restart_units(
+            "PRIVATE_RUNTIME", UNITS, ("cripta-universal-entry-consumer.service",),
+        )
+
+
+def test_reviewed_dependent_restarts_with_unchanged_identity(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    dependent = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    actor.restart_dependents = (dependent,)
+    actor._previous_running = dict.fromkeys(UNITS, True)
+    actor._dependent_baseline = {}
+    identity = "c" * 64
+    actor._dependent_identity = lambda _unit: identity
+    states = dict.fromkeys((*UNITS, dependent), True)
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        unit = args[1]
+        if args[0] == "show":
+            bound = dependent if unit == UNITS[1] else ""
+            return (f"Id={unit}\nBoundBy={bound}\nRequiredBy=\n"
+                    "ConsistsOf=\nPropagatesStopTo=\n")
+        states[unit] = args[0] == "start"
+        return ""
+
+    def state(unit):
+        return {"ActiveState": "active" if states[unit] else "inactive",
+                "SubState": "running" if states[unit] else "dead",
+                "MainPID": "12" if states[unit] else "0", "NRestarts": "0"}
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    monkeypatch.setattr(actor, "_state", state)
+    actor._verify_stop_scope()
+    actor._check_dependent(dependent, capture=True)
+    actor.stop_owned()
+    actor.prove_stopped()
+    actor.start_owned(candidate=True)
+    assert [call for call in calls if call[0] != "show"] == [
+        ("stop", dependent), ("stop", UNITS[0]), ("stop", UNITS[1]),
+        ("start", UNITS[0]), ("start", UNITS[1]), ("start", dependent),
+    ]
+    actor._dependent_identity = lambda _unit: "d" * 64
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_IDENTITY_DRIFT"):
+        actor.stop_owned()
+    assert all(states.values())
+
+
+def test_declared_dependent_not_in_actual_graph_is_rejected(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    actor.restart_dependents = (
+        "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service",
+    )
+    monkeypatch.setattr(actor, "_ctl", lambda *args: (
+        f"Id={args[1]}\nBoundBy=\nRequiredBy=\nConsistsOf=\nPropagatesStopTo=\n"
+    ))
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENT_GRAPH_DRIFT"):
+        actor.stop_owned()
