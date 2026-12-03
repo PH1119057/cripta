@@ -52,6 +52,7 @@ UNIT_FIELDS = (
     "Id", "ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths",
     "NoNewPrivileges", "WorkingDirectory", "ActiveState", "MainPID", "NRestarts",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "Type",
+    "RestrictAddressFamilies",
 )
 NEIGHBORS = (
     "cripta-native-public-trade-source.service", "cripta-universal-entry-observer.service",
@@ -182,9 +183,16 @@ def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes
             "installed_sha256": digest(live[source]), "installed_path": installed.as_posix(),
             "owner": "root", "group": "root", "uid": 0, "gid": 0, "mode": f"{mode:04o}",
         }
+    effective = normalize_unit(properties)
+    if b"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n" in material[_unit_source()]:
+        families = properties.get("RestrictAddressFamilies", "").split()
+        require(len(families) == 4 and set(families) == {
+            "AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK",
+        }, "MANAGEMENT_SOCKET_DIAGNOSTICS_SANDBOX")
+        effective["RestrictAddressFamilies"] = sorted(families)
     proof = {"schema_version": 2, "management_controller_commit": commit,
              "source_tree": tree, "reviewed_head": reviewed_head, "objects": objects,
-             "effective_systemd": normalize_unit(properties),
+             "effective_systemd": effective,
              "sealing": {"result": "PASS", "directory": DIR.as_posix(), "directory_mode": "0755",
                          "bytecode_cache": "ABSENT_AND_DISABLED",
                          "controller_started": False}}
@@ -351,9 +359,15 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
     changed = frozenset(p for p in material if material[p] != old[p])
     if changed == COMPONENT_UPDATE_FILES:
         unit = _unit_source()
-        require(old[unit].count(b"TimeoutStartSec=1800\n") == 1
-                and old[unit].replace(b"TimeoutStartSec=1800\n", b"TimeoutStartSec=5400\n")
-                == material[unit], "UPDATE_UNIT_TIMEOUT_SCOPE")
+        timeout = (old[unit].count(b"TimeoutStartSec=1800\n") == 1
+                   and old[unit].replace(b"TimeoutStartSec=1800\n", b"TimeoutStartSec=5400\n")
+                   == material[unit])
+        old_family = b"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
+        new_family = (b"# UNIX_DIAG socket ownership proof in the management controller only.\n"
+                      b"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n")
+        diagnostics = (old[unit].count(old_family) == 1
+                       and old[unit].replace(old_family, new_family) == material[unit])
+        require(timeout or diagnostics, "UPDATE_UNIT_TIMEOUT_SCOPE")
     else:
         require(changed == UPDATE_FILES, "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
     return changed

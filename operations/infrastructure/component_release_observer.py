@@ -8,10 +8,13 @@ registration and cursor history are never written by this adapter.
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -272,6 +275,76 @@ def _protected_neighbors(sub: str) -> dict[str, Any]:
     return snapshot
 
 
+def _socket_table() -> dict[str, tuple[str, str, list[int]]]:
+    """Require real UNIX_DIAG data, including stderr even when ss returns zero."""
+    result = subprocess.run(
+        ["/usr/bin/ss", "-xnpH"], capture_output=True, text=True, timeout=5,
+    )
+    _need(result.returncode == 0 and not result.stderr.strip(),
+          "OBSERVER_SOCKET_DIAGNOSTICS_UNAVAILABLE")
+    sockets: dict[str, tuple[str, str, list[int]]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 8)
+        if len(fields) == 9 and fields[1] == "ESTAB":
+            inode = fields[5]
+            _need(inode not in sockets, "OBSERVER_SOCKET_INODE_AMBIGUOUS")
+            sockets[inode] = (
+                fields[4], fields[7], [int(p) for p in re.findall(r"pid=(\d+)", fields[8])],
+            )
+    return sockets
+
+
+def _socket_preflight() -> None:
+    """Prove reciprocal socket inodes/PIDs inside the actual release sandbox."""
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with left, right:
+        a, b = str(os.fstat(left.fileno()).st_ino), str(os.fstat(right.fileno()).st_ino)
+        sockets = _socket_table()
+        _need(a in sockets and b in sockets and sockets[a][1] == b and sockets[b][1] == a
+              and os.getpid() in sockets[a][2] and os.getpid() in sockets[b][2],
+              "OBSERVER_SOCKET_PREFLIGHT_UNVERIFIED")
+
+
+def _observer_socket_owners(backend_pids: list[int]) -> list[dict[str, Any]]:
+    if not backend_pids:
+        return []
+    sockets = _socket_table()
+    owners = []
+    for backend in backend_pids:
+        peers = {
+            client
+            for inode, (path, peer, pids) in sockets.items()
+            if path == "/var/run/postgresql/.s.PGSQL.5432" and backend in pids
+            and peer in sockets and sockets[peer][1] == inode
+            for client in sockets[peer][2]
+        }
+        process = (
+            historical._advisory_process_identity(next(iter(peers))) if len(peers) == 1
+            else {"pid": None, "start_ticks": None, "commit": None}
+        )
+        owners.append({"backend_pid": backend, **process})
+    return owners
+
+
+def _reconcile_advanced_checkpoint(
+    saved: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
+) -> None:
+    """A verified stopped rollback may have durably advanced, never rewind it."""
+    retained.validate_retained(saved, evidence)
+    _need(set(saved) == set(current) and all(
+        saved[k] == current[k] for k in saved if k not in ("rows", "boundaries")
+    ), "OBSERVER_ADVANCED_CHECKPOINT_OTHER_DRIFT")
+    _need(gap.validate_sample(
+        current, saved, saved, session=evidence.session, producer=retained.PRODUCER,
+        payload=retained.PAYLOAD, cutover=evidence.original_cutover,
+        startup=True, contained=True,
+    ), "OBSERVER_ADVANCED_CHECKPOINT_LINEAGE")
+    _need(set(current["boundaries"]) == set(saved["boundaries"]) == {"5", "15"}
+          and all(gap.stamp(saved["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
+                  for tf, value in current["boundaries"].items()),
+          "OBSERVER_ADVANCED_BOUNDARY_DRIFT")
+
+
 def _observer_backup(root: Path, request_sha: str, attempt: int) -> Path:
     _need(attempt >= 1, "OBSERVER_ATTEMPT_NUMBER")
     suffix = "" if attempt == 1 else ".attempt-" + str(attempt)
@@ -281,9 +354,9 @@ def _observer_backup(root: Path, request_sha: str, attempt: int) -> Path:
 def _reconcile_observer_attempt(
     journal: Path, backup_root: Path, request_sha: str, main: str,
     old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
-    retained_sha: str,
+    retained_sha: str, evidence: retained.RetainedEvidence | None = None,
 ) -> int:
-    """Only retry the proved pre-checkpoint rollback, never an unknown owner."""
+    """Retry only a reconciled exact rollback, never an unknown owner."""
     _protected(journal)
     events = [json.loads(line) for line in journal.read_bytes().splitlines()]
     admissions = [i for i, row in enumerate(events) if row["phase"] == "ADMISSION"]
@@ -301,7 +374,12 @@ def _reconcile_observer_attempt(
         "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
         "COMPONENT_ROLLBACK_CAUSE:COMPONENT_HOST_OBSERVER_NEIGHBOR_DRIFT",
     ]
-    _need(phases == expected, "OBSERVER_PRIOR_OUTCOME_UNKNOWN")
+    advanced = [
+        *expected[:7], "DEPLOY_SIGNED_VERIFIED", "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_OBSERVER_SOCKET_OWNER_DRIFT",
+        *expected[8:-1], "ROLLBACK_SIGNED_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    _need(phases in (expected, advanced), "OBSERVER_PRIOR_OUTCOME_UNKNOWN")
     backup = _observer_backup(backup_root, request_sha, len(admissions))
     _protected(backup, directory=True)
     _protected(backup / "manifest.json")
@@ -311,9 +389,14 @@ def _reconcile_observer_attempt(
           and saved["candidate_unit_sha256"] == _hash(new)
           and (backup / "prior.service").read_bytes() == old
           and saved["retained_journal_sha256"] == retained_sha
-          and saved["initial"] == initial
           and _neighbor_prior_matches(saved["neighbors"], neighbors),
           "OBSERVER_PRIOR_ROLLBACK_DRIFT")
+    if phases == advanced:
+        _need(evidence is not None, "OBSERVER_ADVANCED_EVIDENCE_MISSING")
+        assert evidence is not None
+        _reconcile_advanced_checkpoint(saved["initial"], initial, evidence)
+    else:
+        _need(saved["initial"] == initial, "OBSERVER_PRIOR_ROLLBACK_DRIFT")
     return len(admissions) + 1
 
 
@@ -358,8 +441,9 @@ def run_observer_release(
           "OBSERVER_PRIOR_INACTIVE_IDENTITY")
     new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
     backup = _fresh_backup()
+    _socket_preflight()
     initial = _db(root, evidence.session)
-    retained.validate_retained(initial, evidence)
+    original_retained_rows = evidence.rows
     _check_source(root, evidence.session, plan["producer"])
     preflight = _read_probe(root, historical._CANDIDATE_PROBE.replace(
         "__PINNED_SOURCE_SESSION__", json.dumps(evidence.session),
@@ -381,8 +465,12 @@ def run_observer_release(
     if journal.exists():
         attempt = _reconcile_observer_attempt(
             journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
-            initial, plan["retained_journal_sha256"],
+            initial, plan["retained_journal_sha256"], evidence,
         )
+        # The consumed receipt remains immutable; only a reconciled new
+        # stopped checkpoint is the baseline for the next acceptance window.
+        evidence = replace(evidence, rows=initial["rows"])
+    retained.validate_retained(initial, evidence)
     backup_dir = _observer_backup(backup_root, request_sha, attempt)
     backup_dir.mkdir(mode=0o700)
     _write(backup_dir / "prior.service", old, 0, 0o400)
@@ -415,7 +503,9 @@ def run_observer_release(
     def before() -> object:
         source_check()
         check_neighbors(neighbors)
-        retained.validate_retained(_db(root, evidence.session), evidence)
+        _need(_db(root, evidence.session) == initial, "OBSERVER_PRESTART_DB_DRIFT")
+        retained.validate_retained(initial, evidence)
+        _socket_preflight()
         _need(ObserverUnitBindings._read(unit_path) == old, "OBSERVER_PRIOR_UNIT_DRIFT")
         _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
               == plan["manifest_sha256"], "OBSERVER_PREPARED_MANIFEST_DRIFT")
@@ -463,10 +553,11 @@ def run_observer_release(
         _check_source(root, evidence.session, plan["producer"])
         db = _db(root, evidence.session)
         _need(db["owner_count"] == db["observer_locks"], "OBSERVER_OWNER_PARITY")
-        owners = historical._socket_owners(db["owner_pids"])
+        owners = _observer_socket_owners(db["owner_pids"])
         _need(len(owners) == db["observer_locks"], "OBSERVER_SOCKET_OWNER_COUNT")
-        _need(all(all(row.get(k) == identity[k] for k in identity) for row in owners),
-              "OBSERVER_SOCKET_OWNER_DRIFT")
+        if not all(all(row.get(k) == identity[k] for k in identity) for row in owners):
+            _record(journal, "OBSERVER_SOCKET_OWNER_REJECTED", expected=identity, owners=owners)
+            raise RuntimeError("COMPONENT_HOST_OBSERVER_SOCKET_OWNER_DRIFT")
         if startup and db["owner_count"] == 0:
             retained.validate_retained(db, evidence)
             ready, status = False, {}
@@ -552,6 +643,8 @@ def run_observer_release(
         "financial_mutation": False, "neighbors_unchanged": True,
         "financial_counts_unchanged": True, "signed_identities_unchanged": True,
         "registration": "RETAINED_UNCHANGED",
+        "original_retained_checkpoints": original_retained_rows,
+        "resume_baseline_sha256": _hash(_json(initial)),
     }
     _write(loaded_marker, _json(receipt) + b"\n", 0, 0o440)
     _syncdir(loaded_marker.parent)
