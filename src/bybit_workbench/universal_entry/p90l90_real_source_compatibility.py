@@ -185,6 +185,30 @@ _REVIEWED_HISTORICAL_CONSUMERS.update(dict.fromkeys((
     "7068bd5bfc8971d4fb22b69c93e6347e0010019c",
 ), _R06_PRE_TRAIL035_860_HISTORICAL_DIGEST))
 
+# #865: the 12 pre-component-policy releases were already registered under
+# the ACTIVE R06 origin. Their 101-file digests were independently rebuilt
+# from their exact Git objects before accepting the historical attestations.
+# Only these releases keep this old digest; the loaded release still needs
+# its own current digest and a separate exact registration.
+_R06_PRE_COMPONENT_POLICY_865_HISTORICAL_DIGEST = (
+    "bf466358dae62ed940c0b7972c9397c57191a51fa15a9ea618bf27f1a9c459a8"
+)
+_REVIEWED_HISTORICAL_CONSUMERS.update(dict.fromkeys((
+    "4526c193f3aea765ce804e43384a1926ddfb5c74",
+    "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+    "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+    "b6fdfcfa1fde70caee1c24dd84533ad433eb5431",
+    "b9eef438861174dca62719662e10fc3e7683c028",
+    "bcfeb2860e88deb38e0fa113ef136901459b8f4a",
+    "c5d355b02d59aa068d7858bd0428ebd9788e7e19",
+    "dd9f081511782d25fff9ee55908288252ace2d66",
+    "f20270e835202d5609e7a7b980d8e6565903d261",
+    "f77943c3695f4d297d11c2053f4a720ffad33522",
+    "fe807bfa9cd3e6f11fd9df2ee7dc57d21f49db7d",
+    "ff9b48f9d81b321fa231bffde3dcb25982105024",
+), _R06_PRE_COMPONENT_POLICY_865_HISTORICAL_DIGEST))
+
+
 # These wiring adapters are reviewed in the release diff. All Strategy,
 # Entry/Exit algorithms, codecs, contracts, account and private-proof modules
 # below remain byte-identical to the retained origin release.
