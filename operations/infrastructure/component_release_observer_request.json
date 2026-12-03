@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "component": "ENTRY_OBSERVER",
+  "payload": "778cf8c58ffef71e1870f0b845f586cf0c5af37c",
+  "baseline": "bcfeb2860e88deb38e0fa113ef136901459b8f4a",
+  "manifest_sha256": "fee4f4112b5dcba2abfda65b97b92ffdb0368f4007391f8c2e2216a6dba3cbca",
+  "retained_journal_sha256": "694e0fddd77621883aaede7c6ea8eb30d9c1f3ee01e8d7e82bd4e5ec4c978e7a",
+  "producer": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "source_session": "054434dc61584053b74feab94025e3e8"
+}
