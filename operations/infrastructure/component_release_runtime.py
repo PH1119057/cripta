@@ -113,7 +113,7 @@ class ComponentActuator(Protocol):
     def prove_stopped(self) -> None: ...
     def switch(self, *, to_candidate: bool) -> None: ...
     def reload(self) -> None: ...
-    def start_owned(self) -> None: ...
+    def start_owned(self, *, candidate: bool) -> None: ...
     def verify(self, *, candidate: bool) -> None: ...
     def verify_signed(self) -> None: ...
     def verify_neighbors(self, prior: object) -> None: ...
@@ -131,7 +131,7 @@ def _switch(
     record(prefix + "RELOAD_INTENT")
     io.reload()
     record(prefix + "START_INTENT")
-    io.start_owned()
+    io.start_owned(candidate=to_candidate)
     io.verify(candidate=to_candidate)
     io.verify_signed()
 
@@ -198,6 +198,7 @@ class SystemdComponentBindings:
     def __init__(
         self, *, component: str, units: tuple[str, ...], commit: str,
         previous: Mapping[str, bytes | None],
+        previous_running: Mapping[str, bool],
         preflight: Callable[[], object],
         loaded_check: Callable[[str, bool], None],
         signed_check: Callable[[], None],
@@ -206,6 +207,9 @@ class SystemdComponentBindings:
         _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
         self.units = component_units(component, units)
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
+        _need(set(previous_running) == set(self.units)
+              and all(type(v) is bool for v in previous_running.values()), "PRIOR_STATE_SET")
+        self._previous_running = dict(previous_running)
         self.bindings = tuple(UnitBinding(
             unit, previous[unit], pinned_binding(component, unit, commit)
         ) for unit in self.units)
@@ -250,9 +254,7 @@ class SystemdComponentBindings:
         for binding in self.bindings:
             _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
             state = self._state(binding.unit)
-            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
-                  and int(state["MainPID"]) > 0, "PRIOR_UNIT_NOT_RUNNING")
-            self._loaded_check(binding.unit, False)
+            self._verify_service_state(binding.unit, state, candidate=False, initial=True)
         self._signed_check()
         return prior
 
@@ -323,19 +325,36 @@ class SystemdComponentBindings:
     def reload(self) -> None:
         self._ctl("daemon-reload")
 
-    def start_owned(self) -> None:
+    def _expected_running(self, unit: str, *, candidate: bool) -> bool:
+        return candidate or self._previous_running[unit]
+
+    def start_owned(self, *, candidate: bool) -> None:
         for unit in self.units:
-            self._ctl("start", unit)
+            if self._expected_running(unit, candidate=candidate):
+                self._ctl("start", unit)
+
+    def _verify_service_state(
+        self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
+    ) -> None:
+        if self._expected_running(unit, candidate=candidate):
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0
+                  and (initial or state["NRestarts"] == "0"), "UNIT_LIVENESS")
+            self._loaded_check(unit, candidate)
+        else:
+            # A reviewed inactive baseline is restored as inactive, not started
+            # merely to demonstrate rollback. Its installed identity is checked
+            # by the controller's preflight; no loaded PID can exist.
+            _need(state["ActiveState"] == "inactive" and state["SubState"] == "dead"
+                  and state["MainPID"] == "0", "PRIOR_INACTIVE_STATE_DRIFT")
 
     def verify(self, *, candidate: bool) -> None:
         for binding in self.bindings:
-            state = self._state(binding.unit)
-            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
-                  and int(state["MainPID"]) > 0 and state["NRestarts"] == "0",
-                  "UNIT_LIVENESS")
             _need(self._read(self._path(binding.unit)) ==
                   (binding.candidate if candidate else binding.prior), "LOADED_BINDING_DRIFT")
-            self._loaded_check(binding.unit, candidate)
+            self._verify_service_state(
+                binding.unit, self._state(binding.unit), candidate=candidate,
+            )
 
     def verify_signed(self) -> None:
         self._signed_check()

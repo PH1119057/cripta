@@ -13,8 +13,9 @@ UNITS = ("cripta-private-runtime.service", "cripta-private-runtime@ta-" + "a" * 
 
 
 class Actuator:
-    def __init__(self, fail=False, known=True):
-        self.running = True
+    def __init__(self, fail=False, known=True, prior_running=True):
+        self.prior_running = prior_running
+        self.running = prior_running
         self.candidate = False
         self.calls = []
         self.fail = fail
@@ -43,17 +44,18 @@ class Actuator:
     def reload(self):
         assert not self.running
 
-    def start_owned(self):
-        self.running = True
+    def start_owned(self, *, candidate):
+        self.running = candidate or self.prior_running
 
     def verify(self, *, candidate):
-        assert self.running and self.candidate is candidate
+        assert self.running == (candidate or self.prior_running)
+        assert self.candidate is candidate
         if candidate and self.fail:
             self.fail = False
             raise RuntimeError("candidate failed")
 
     def verify_signed(self):
-        assert self.running
+        assert self.running == (self.candidate or self.prior_running)
 
     def verify_neighbors(self, prior):
         assert prior == {"untouched": 17}
@@ -115,3 +117,35 @@ def test_journal_failure_before_first_stop_never_restarts_component():
         runtime.transition_component(actor, record=record)
     assert actor.calls == ["before"]
     assert actor.running and not actor.candidate
+
+
+def test_inactive_observer_rollback_preserves_inactive_prior():
+    actor = Actuator(fail=True, prior_running=False)
+    journal = []
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(actor, record=journal.append)
+    assert not actor.running and not actor.candidate
+    assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+
+
+def test_systemd_inactive_observer_never_starts_prior_binding(monkeypatch):
+    unit = "cripta-universal-entry-observer.service"
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = (unit,)
+    actor._previous_running = {unit: False}
+    calls = []
+    monkeypatch.setattr(actor, "_ctl", lambda *args: calls.append(args))
+    actor._loaded_check = lambda *args: pytest.fail("inactive owner has no loaded PID")
+    actor.start_owned(candidate=False)
+    assert calls == []
+    actor._verify_service_state(
+        unit, {"ActiveState": "inactive", "SubState": "dead",
+               "MainPID": "0", "NRestarts": "0"}, candidate=False,
+    )
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="PRIOR_INACTIVE_STATE_DRIFT"):
+        actor._verify_service_state(
+            unit, {"ActiveState": "active", "SubState": "running",
+                   "MainPID": "12", "NRestarts": "0"}, candidate=False,
+        )
+    actor.start_owned(candidate=True)
+    assert calls == [("start", unit)]
