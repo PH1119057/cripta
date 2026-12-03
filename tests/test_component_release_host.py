@@ -142,7 +142,9 @@ def _ws_status(connected, verified):
         "private": {
             "state": "connected", "connected_at_epoch": connected,
             "subscriptions_confirmed_at_epoch": connected,
-            "subscriptions_topics": ["order.linear", "execution.linear", "position.linear", "wallet"],
+            "subscriptions_topics": [
+                "order.linear", "execution.linear", "position.linear", "wallet",
+            ],
             "last_verified_message_epoch": verified, "hot_positions": 0, "hot_orders": 0,
         },
         "trade": {"state": "authenticated-locked", "commands_sent": 0},

@@ -576,7 +576,7 @@ def _ready_signed(root: Path, sub: str) -> dict[str, Any]:
         _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
         if _status_ready(sub, generation):
             proof = _signed(root)
-            state, at = _signed_state(proof)
+            state, _ = _signed_state(proof)
             _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
             if (state == "SIGNED_FLAT" and time.monotonic() <= deadline
                     and _status_ready(sub, generation)):
