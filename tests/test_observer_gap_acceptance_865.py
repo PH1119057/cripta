@@ -111,15 +111,24 @@ def test_transition_tamper_rejected(field,value):
 def test_preservation_and_bootstrap_gates(change):
     initial=baseline()
     d=new_rows(initial)
-    if change=="partial": d["rows"].pop()
-    elif change=="historical": d["history"]["bridges"]="changed"
-    elif change=="counts": d["counts"][gap.COUNTS[0]]+=1
-    elif change=="financial": d["financial"]["arms"]=1
-    elif change=="owner": d["owner_count"]=2
-    elif change=="commit": d["rows"][0]["consumer_release_commit"]="foreign"
-    elif change=="plan": d["rows"][0]["exit_plan_fingerprint"]="tampered"
-    elif change=="registration": d["registrations"].pop()
-    elif change=="source": d["source"][0]="foreign"
+    if change=="partial":
+        d["rows"].pop()
+    elif change=="historical":
+        d["history"]["bridges"]="changed"
+    elif change=="counts":
+        d["counts"][gap.COUNTS[0]]+=1
+    elif change=="financial":
+        d["financial"]["arms"]=1
+    elif change=="owner":
+        d["owner_count"]=2
+    elif change=="commit":
+        d["rows"][0]["consumer_release_commit"]="foreign"
+    elif change=="plan":
+        d["rows"][0]["exit_plan_fingerprint"]="tampered"
+    elif change=="registration":
+        d["registrations"].pop()
+    elif change=="source":
+        d["source"][0]="foreign"
     elif change=="fence":
         d["rows"][0]["bootstrap_source_at"]=T.isoformat()
         d["transitions"][0]["bootstrap_source_at"]=T.isoformat()

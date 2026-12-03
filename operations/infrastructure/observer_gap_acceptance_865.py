@@ -40,7 +40,8 @@ def stamp(value: str) -> datetime:
 
 
 def digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def rows_by_scope(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -92,7 +93,8 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
     require(snapshot["history"] == initial["history"] and snapshot["prior"] == initial["prior"],
             "HISTORICAL_ROWS_DRIFT")
     require(snapshot["registrations"] == initial["registrations"], "REGISTRATION_DRIFT")
-    require(snapshot["owner_count"] in (0, 1) and (startup or snapshot["owner_count"] == 1),
+    require(type(snapshot["owner_count"]) is int and snapshot["owner_count"] in (0, 1)
+            and (startup or snapshot["owner_count"] == 1),
             "OWNER_COUNT_DRIFT")
     if not snapshot["rows"]:
         require(startup and not previous["rows"] and not snapshot["transitions"],
@@ -180,4 +182,5 @@ def publication_age_wait(status: dict[str, Any], *, session: str, producer: str,
     asof, observed = stamp(evidence["publication_as_of"]), stamp(evidence["observed_at"])
     require((observed - asof).total_seconds() == age and observed <= now,
             "AGE_WAIT_TIMESTAMP_DRIFT")
+    assert isinstance(pin, int)
     return pin
