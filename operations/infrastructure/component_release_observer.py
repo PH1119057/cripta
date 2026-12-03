@@ -27,6 +27,8 @@ from component_release_host import (
     _json,
     _loaded,
     _need,
+    _neighbor_prior_matches,
+    _neighbor_unit,
     _neighbors,
     _protected,
     _ready_signed,
@@ -266,8 +268,53 @@ def _check_source(root: Path, session: str, producer: str) -> None:
 def _protected_neighbors(sub: str) -> dict[str, Any]:
     snapshot = _neighbors(sub, (_UNIT,))
     for unit in ("cripta-gateway-prearm@evidence.service", "cripta-real-service-broker.service"):
-        snapshot["units"][unit] = _unit(unit)
+        snapshot["units"][unit] = _neighbor_unit(unit)
     return snapshot
+
+
+def _observer_backup(root: Path, request_sha: str, attempt: int) -> Path:
+    _need(attempt >= 1, "OBSERVER_ATTEMPT_NUMBER")
+    suffix = "" if attempt == 1 else ".attempt-" + str(attempt)
+    return root / ("observer-component-" + request_sha + suffix)
+
+
+def _reconcile_observer_attempt(
+    journal: Path, backup_root: Path, request_sha: str, main: str,
+    old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
+    retained_sha: str,
+) -> int:
+    """Only retry the proved pre-checkpoint rollback, never an unknown owner."""
+    _protected(journal)
+    events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+    admissions = [i for i, row in enumerate(events) if row["phase"] == "ADMISSION"]
+    _need(bool(admissions) and all(events[i]["request_sha256"] == request_sha
+                                  for i in admissions), "OBSERVER_ADMISSION_IDENTITY")
+    prior = events[admissions[-1]]
+    _need(prior["main"] != main and re.fullmatch(r"[0-9a-f]{40}", prior["main"]) is not None,
+          "OBSERVER_RETRY_REQUIRES_REPAIRED_SOURCE")
+    phases = [row["phase"] for row in events[admissions[-1]:]]
+    expected = [
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+        "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_OBSERVER_NEIGHBOR_DRIFT",
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        "COMPONENT_ROLLBACK_CAUSE:COMPONENT_HOST_OBSERVER_NEIGHBOR_DRIFT",
+    ]
+    _need(phases == expected, "OBSERVER_PRIOR_OUTCOME_UNKNOWN")
+    backup = _observer_backup(backup_root, request_sha, len(admissions))
+    _protected(backup, directory=True)
+    _protected(backup / "manifest.json")
+    _protected(backup / "prior.service")
+    saved = json.loads((backup / "manifest.json").read_bytes())
+    _need(saved["main"] == prior["main"] and saved["prior_unit_sha256"] == _hash(old)
+          and saved["candidate_unit_sha256"] == _hash(new)
+          and (backup / "prior.service").read_bytes() == old
+          and saved["retained_journal_sha256"] == retained_sha
+          and saved["initial"] == initial
+          and _neighbor_prior_matches(saved["neighbors"], neighbors),
+          "OBSERVER_PRIOR_ROLLBACK_DRIFT")
+    return len(admissions) + 1
 
 
 def run_observer_release(
@@ -291,13 +338,13 @@ def run_observer_release(
     if journal.exists():
         _protected(journal)
         last = json.loads(journal.read_bytes().splitlines()[-1])
-        _need(last["phase"] == "OBSERVER_RELEASE_COMMITTED", "OBSERVER_PRIOR_OUTCOME_UNKNOWN")
-        _protected(loaded_marker)
-        receipt = json.loads(loaded_marker.read_bytes())
-        _need(receipt["loaded_commit"] == root.name and receipt["identity"] == _identity(root),
-              "OBSERVER_ACCEPTED_IDENTITY_DRIFT")
-        _ready_signed(private_root, sub)
-        return "COMPONENT_ALREADY_ACCEPTED"
+        if last["phase"] == "OBSERVER_RELEASE_COMMITTED":
+            _protected(loaded_marker)
+            receipt = json.loads(loaded_marker.read_bytes())
+            _need(receipt["loaded_commit"] == root.name and receipt["identity"] == _identity(root),
+                  "OBSERVER_ACCEPTED_IDENTITY_DRIFT")
+            _ready_signed(private_root, sub)
+            return "COMPONENT_ALREADY_ACCEPTED"
     _need(not loaded_marker.exists() and not loaded_marker.is_symlink(),
           "OBSERVER_PRIOR_RECEIPT_PRESENT")
     unit_path = ObserverUnitBindings._path(_UNIT)
@@ -328,8 +375,15 @@ def run_observer_release(
     cutover: datetime | None = None
     accepted: dict[str, Any] = {}
     identity: dict[str, Any] = {}
-    backup_dir = backup_root / ("observer-component-" + _hash(raw))
+    request_sha = _hash(raw)
     _protected(backup_root, directory=True)
+    attempt = 1
+    if journal.exists():
+        attempt = _reconcile_observer_attempt(
+            journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
+            initial, plan["retained_journal_sha256"],
+        )
+    backup_dir = _observer_backup(backup_root, request_sha, attempt)
     backup_dir.mkdir(mode=0o700)
     _write(backup_dir / "prior.service", old, 0, 0o400)
     _write(backup_dir / "manifest.json", _json({
@@ -340,9 +394,14 @@ def run_observer_release(
     }), 0, 0o600)
     _syncdir(backup_dir)
     _syncdir(backup_root)
-    _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
-                           "request_sha256": _hash(raw)}) + b"\n", 0, 0o600)
-    _syncdir(state_root)
+    if attempt == 1:
+        _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
+                               "request_sha256": request_sha}) + b"\n", 0, 0o600)
+        _syncdir(state_root)
+    else:
+        _record(journal, "ADMISSION", main=reviewed_main, request_sha256=request_sha,
+                attempt=attempt, prior_outcome="EXACT_ROLLBACK_RECONCILED",
+                prior_journal_sha256=_hash(journal.read_bytes()))
 
     def record(phase: str) -> None:
         nonlocal cutover

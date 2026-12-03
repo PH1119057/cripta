@@ -396,6 +396,70 @@ def _dependent_identity(unit: str, legacy: Path, baseline: str) -> str:
     }))
 
 
+def _static_execstart(value: str) -> str:
+    """Strip only systemd's runtime bookkeeping, not the command or flags."""
+    suffix = (
+        r" ; start_time=\[[^\]\r\n]*\] ; stop_time=\[[^\]\r\n]*\]"
+        r" ; pid=[0-9]+ ; code=[^;{}\r\n]+ ; status=[^;{}\r\n]+(?= \})"
+    )
+    if not value:
+        return value
+    normalized, count = re.subn(suffix, "", value)
+    _need(count > 0 and " ; start_time=" not in normalized
+          and " ; stop_time=" not in normalized and " ; pid=" not in normalized,
+          "NEIGHBOR_EXECSTART_FORMAT")
+    return normalized
+
+
+def _static_unit(fields: dict[str, str]) -> dict[str, str]:
+    return {**fields, "ExecStart": _static_execstart(fields["ExecStart"])}
+
+
+def _neighbor_unit(unit: str) -> dict[str, Any]:
+    fields = _unit(unit)
+    static: dict[str, Any] = _static_unit(fields)
+    config = [fields["FragmentPath"], *fields["DropInPaths"].split()]
+    _need(all(p.startswith(("/etc/systemd/system/", "/usr/lib/systemd/system/"))
+              for p in config), "NEIGHBOR_CONFIG_SCOPE")
+    static["config_sha256"] = {p: _hash(Path(p).read_bytes()) for p in config}
+    pid = int(fields["MainPID"])
+    if pid:
+        proc = Path("/proc") / str(pid)
+        ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        static["process"] = {
+            "start_ticks": ticks, "argv_sha256": _hash((proc / "cmdline").read_bytes()),
+            "cwd": str((proc / "cwd").resolve()), "exe": os.readlink(proc / "exe"),
+        }
+        _need((proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == ticks,
+              "NEIGHBOR_PROCESS_GENERATION_DRIFT")
+    else:
+        static["process"] = None
+    _need(_static_unit(_unit(unit)) == _static_unit(fields), "NEIGHBOR_SNAPSHOT_DRIFT")
+    return static
+
+
+def _neighbor_prior_matches(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+    """Old journals lack hashes/ticks; compare all recorded static fields.
+
+    New snapshots retain and compare every stronger field. Do not erase or
+    retrofit an old receipt. Current process/config evidence is collected
+    independently and is the baseline for the next transaction.
+    """
+    if set(saved) != set(current) or set(saved["units"]) != set(current["units"]):
+        return False
+    if any(saved[k] != current[k] for k in saved if k != "units"):
+        return False
+    for unit, old in saved["units"].items():
+        new = current["units"][unit]
+        if "process" in old or "config_sha256" in old:
+            if old != new:
+                return False
+        elif _static_unit(old) != {k: v for k, v in new.items()
+                                   if k not in ("process", "config_sha256")}:
+            return False
+    return True
+
+
 def _neighbors(sub: str, excluded: tuple[str, ...]) -> dict[str, Any]:
     units = (
         "cripta-native-public-trade-source.service",
@@ -412,7 +476,7 @@ def _neighbors(sub: str, excluded: tuple[str, ...]) -> dict[str, Any]:
         "postgresql@16-main.service",
     )
     return {
-        "units": {unit: _unit(unit) for unit in units if unit not in excluded},
+        "units": {unit: _neighbor_unit(unit) for unit in units if unit not in excluded},
         "global": _hash(_GLOBAL.read_bytes()), "global_env": _hash(_GLOBAL_ENV.read_bytes()),
         "runtime": str((_LEGACY / "current").resolve()),
     }
@@ -647,7 +711,7 @@ def _reconcile_prior_attempt(
     _need(saved.get("reviewed_main") == prior_main
           and saved.get("request_sha256") == request_sha
           and saved.get("candidate_sha256") == artifact_sha
-          and saved.get("neighbors") == neighbors
+          and _neighbor_prior_matches(saved["neighbors"], neighbors)
           and saved.get("dependent_identity") == dependent_identity, "PRIOR_BACKUP_DRIFT")
     for unit, binding in previous.items():
         path = backup / (unit + ".prior.json")

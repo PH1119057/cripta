@@ -71,3 +71,39 @@ def test_observer_requires_private_terminal_acceptance():
         Path(observer.__file__).read_text()
     )
     assert "historical._register(" not in Path(observer.__file__).read_text()
+
+
+def test_retry_only_exact_failed_precheckpoint_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(observer, "_protected", lambda *args, **kwargs: None)
+    req, old_main, main = "a" * 64, "b" * 40, "c" * 40
+    old, new = b"old", b"new"
+    neighbors = {"units": {}, "global": "same"}
+    initial = {"rows": ["retained"]}
+    sha = "d" * 64
+    journal = tmp_path / "journal"
+    phases = [
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+        "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_OBSERVER_NEIGHBOR_DRIFT",
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        "COMPONENT_ROLLBACK_CAUSE:COMPONENT_HOST_OBSERVER_NEIGHBOR_DRIFT",
+    ]
+    rows = [{"phase": phase} for phase in phases]
+    rows[0].update(main=old_main, request_sha256=req)
+    journal.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    backup = observer._observer_backup(tmp_path, req, 1)
+    backup.mkdir()
+    (backup / "prior.service").write_bytes(old)
+    (backup / "manifest.json").write_text(json.dumps({
+        "main": old_main, "prior_unit_sha256": observer._hash(old),
+        "candidate_unit_sha256": observer._hash(new), "retained_journal_sha256": sha,
+        "initial": initial, "neighbors": neighbors,
+    }))
+    args = (journal, tmp_path, req, main, old, new, neighbors)
+    assert observer._reconcile_observer_attempt(*args, initial, sha) == 2
+    with pytest.raises(RuntimeError, match="OBSERVER_PRIOR_ROLLBACK_DRIFT"):
+        observer._reconcile_observer_attempt(*args, {"rows": ["advanced"]}, sha)
+    journal.write_text(json.dumps(rows[0]) + "\n")
+    with pytest.raises(RuntimeError, match="OBSERVER_PRIOR_OUTCOME_UNKNOWN"):
+        observer._reconcile_observer_attempt(*args, initial, sha)

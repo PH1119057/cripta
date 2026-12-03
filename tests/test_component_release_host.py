@@ -112,7 +112,7 @@ def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_p
     backup = host._attempt_backup(tmp_path, request_sha, 1)
     backup.mkdir()
     unit = "cripta-private-runtime.service"
-    neighbors = {"source": "same"}
+    neighbors = {"units": {}, "source": "same"}
     (backup / "manifest.json").write_text(json.dumps({
         "reviewed_main": old, "request_sha256": request_sha,
         "candidate_sha256": "artifact", "neighbors": neighbors,
@@ -195,3 +195,37 @@ def test_generation_changes_during_signed_read_fail_closed(monkeypatch):
     monkeypatch.setattr(host, "_signed_state", lambda _proof: ("SIGNED_FLAT", None))
     with pytest.raises(RuntimeError, match="STARTUP_GENERATION_CHANGED"):
         host._ready_signed(Path("/fixture"), "sub")
+
+
+def test_execstart_reload_metadata_is_not_component_identity():
+    old = ("{ path=/bin/python ; argv[]=/bin/python /srv/worker.py ; ignore_errors=no"
+           " ; start_time=[Thu 2026-12-03 21:10:16 UTC] ; stop_time=[n/a]"
+           " ; pid=2712098 ; code=(null) ; status=0/0 }")
+    reloaded = old.replace("Thu 2026-12-03 21:10:16 UTC", "n/a").replace(
+        "pid=2712098", "pid=0",
+    )
+    assert host._static_execstart(old) == host._static_execstart(reloaded)
+    assert host._static_execstart(old) != host._static_execstart(
+        reloaded.replace("/srv/worker.py", "/srv/other.py"),
+    )
+    assert host._static_execstart(old) != host._static_execstart(
+        reloaded.replace("ignore_errors=no", "ignore_errors=yes"),
+    )
+    before = {"units": {"worker": {"ExecStart": old, "MainPID": "2712098",
+                                   "NRestarts": "0"}}, "global": "same"}
+    after = {"units": {"worker": {"ExecStart": host._static_execstart(reloaded),
+                                  "MainPID": "2712098", "NRestarts": "0",
+                                  "process": {"start_ticks": "123"}, "config_sha256": {}}},
+             "global": "same"}
+    assert host._neighbor_prior_matches(before, after)
+    after["units"]["worker"]["MainPID"] = "999"
+    assert not host._neighbor_prior_matches(before, after)
+    after["units"]["worker"]["MainPID"] = "2712098"
+    import copy
+
+    saved = copy.deepcopy(after)
+    after["units"]["worker"]["process"]["start_ticks"] = "124"
+    assert not host._neighbor_prior_matches(saved, after)
+    after = copy.deepcopy(saved)
+    after["units"]["worker"]["config_sha256"]["unit"] = "changed"
+    assert not host._neighbor_prior_matches(saved, after)
