@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -263,3 +264,59 @@ class RetainedResumeAcceptance:
             "registration": "RETAINED_UNCHANGED",
             "financial_mutation": False,
         }
+
+
+def run_retained_acceptance(
+    initial: dict[str, Any],
+    evidence: RetainedEvidence,
+    identity: dict[str, Any],
+    initial_signed: dict[str, Any],
+    *,
+    collect: Callable[[], tuple[dict[str, Any], dict[str, Any]]],
+    collect_signed: Callable[[], dict[str, Any]],
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+    record: Callable[[str, dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Execute one bounded retained acceptance, never register or move cursors.
+
+    The component transition owner supplies its actual verified structural
+    collector (loaded PID, DB, source and neighbors) and immutable signed
+    client subprocess. Both are called for every sample. The signed collector
+    is the generic component_release_signed_evidence entrypoint. It MUST NOT
+    be the consumed GAP controller's pinned old Gateway client.
+    """
+    initial_at = gap.stamp(initial_signed["observed_at"])
+    gap.require(
+        initial_signed["financial"] == initial["financial"]
+        and signed_sample_decision(initial_signed["signed"], observed_at=initial_at)
+        == "SIGNED_FLAT",
+        "RETAINED_INITIAL_SIGNED_UNVERIFIED",
+    )
+    acceptance = RetainedResumeAcceptance(
+        initial, evidence, identity, monotonic(),
+        initial_recovery=initial_signed["recovery_snapshot"],
+        initial_observed_at=initial_at,
+    )
+    while True:
+        sample, db = collect()
+        current = collect_signed()
+        gap.require(
+            current["financial"] == db["financial"] == sample["financial"],
+            "RETAINED_SIGNED_FINANCIAL_PARITY",
+        )
+        sample = {
+            **sample,
+            "signed": current["signed"],
+            "recovery_snapshot": current["recovery_snapshot"],
+        }
+        state = acceptance.observe(
+            sample, db, monotonic_at=monotonic(),
+            observed_at=gap.stamp(current["observed_at"]),
+        )
+        record("RETAINED_STABILITY_SAMPLE", {"state": state, "sample": sample})
+        if state == "STABILITY_ACCEPTED":
+            result = acceptance.receipt()
+            record("RETAINED_STABILITY_ACCEPTED", result)
+            return result
+        sleep(5.0)

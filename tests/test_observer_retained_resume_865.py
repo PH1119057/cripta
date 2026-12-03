@@ -261,3 +261,44 @@ def test_retained_acceptance_requires_rolling_recovery_evidence(bad):
         c.observe(s, db, monotonic_at=10, observed_at=at)
     with pytest.raises(gap.GapEvidenceBlocked, match="RETAINED_TERMINAL"):
         observe(c, d, 20)
+
+
+def test_executable_retained_acceptance_uses_both_collectors_and_no_registration():
+    d, e = initial()
+    cursor = [0.0]
+    records = []
+    calls = []
+
+    def structural():
+        calls.append("structural")
+        s, db, _at = sample(d, int(cursor[0]))
+        s.pop("signed")
+        s.pop("recovery_snapshot")
+        return s, db
+
+    def signed_read():
+        calls.append("signed")
+        s, db, at = sample(d, int(cursor[0]), blocked=cursor[0] == 100)
+        return {
+            "signed": s["signed"], "recovery_snapshot": s.get("recovery_snapshot"),
+            "financial": db["financial"], "observed_at": at.isoformat(),
+        }
+
+    at = BASE - timedelta(seconds=1)
+    baseline = recovery(at)
+    proof = dict(state="FLAT", positions=0, orders=0, commands=0, observed_at=at.isoformat())
+    result = resume.run_retained_acceptance(
+        d, e, IDENTITY,
+        {"signed": {"MAIN": dict(proof), "SUB": dict(proof)}, "recovery_snapshot": baseline,
+         "financial": d["financial"], "observed_at": at.isoformat()},
+        collect=structural, collect_signed=signed_read, monotonic=lambda: cursor[0],
+        sleep=lambda seconds: cursor.__setitem__(0, cursor[0] + seconds),
+        record=lambda phase, receipt: records.append((phase, receipt)),
+    )
+    assert result["stability_seconds"] == 1800
+    assert result["signed_interruptions"] == 1
+    assert result["registration"] == "RETAINED_UNCHANGED"
+    assert calls[::2] == ["structural"] * (len(calls) // 2)
+    assert calls[1::2] == ["signed"] * (len(calls) // 2)
+    assert records[-1][0] == "RETAINED_STABILITY_ACCEPTED"
+    assert cursor[0] == 1905.0
