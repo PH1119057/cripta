@@ -123,6 +123,7 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
     if sys.platform != "linux":
         _deny("LINUX_ACTOR_REQUIRED")
     import pwd
+
     import psycopg
 
     from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
