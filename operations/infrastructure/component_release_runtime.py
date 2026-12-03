@@ -7,7 +7,6 @@ Only declared component units may be changed. No financial or DB mutation.
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import stat
@@ -16,7 +15,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SUB = re.compile(r"cripta-private-runtime@(ta-[0-9a-f]{32})\.service\Z")
@@ -30,13 +29,13 @@ class ComponentTransitionBlocked(RuntimeError):
     pass
 
 
+class _JournalUnavailable(RuntimeError):
+    pass
+
+
 def _need(ok: bool, code: str) -> None:
     if not ok:
         raise ComponentTransitionBlocked("COMPONENT_TRANSITION_" + code)
-
-
-def _digest(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
 
 
 def private_units(units: tuple[str, ...]) -> tuple[str, ...]:
@@ -150,29 +149,39 @@ def transition_component(
     record() must be durable before each side effect. The caller separately
     owns the full runtime acceptance and publication of installed identity.
     """
+    def durable(phase: str) -> None:
+        try:
+            record(phase)
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
     prior = io.before()
-    record("COMPONENT_PREPARED")
+    durable("COMPONENT_PREPARED")
     try:
-        _switch(io, record, to_candidate=True)
+        _switch(io, durable, to_candidate=True)
         io.verify_neighbors(prior)
         if exercise_rollback:
-            _switch(io, record, to_candidate=False)
+            _switch(io, durable, to_candidate=False)
             io.verify_neighbors(prior)
-            record("COMPONENT_ROLLBACK_EXERCISED")
-            _switch(io, record, to_candidate=True)
+            durable("COMPONENT_ROLLBACK_EXERCISED")
+            _switch(io, durable, to_candidate=True)
             io.verify_neighbors(prior)
-        record("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
+        durable("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
         return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
+    except _JournalUnavailable:
+        # Losing the durable intent ledger is not permission to issue another
+        # service command. Preserve the physical state for reconciliation.
+        raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
     except Exception:
         # Exact unit bytes and service state must be re-read, not inferred
         # from a timeout or the last attempted action.
         if not io.reconcile():
             raise ComponentTransitionBlocked("COMPONENT_OUTCOME_UNKNOWN_RECONCILE_FIRST") from None
         try:
-            record("COMPONENT_FAILURE_RECONCILED")
-            _switch(io, record, to_candidate=False)
+            durable("COMPONENT_FAILURE_RECONCILED")
+            _switch(io, durable, to_candidate=False)
             io.verify_neighbors(prior)
-            record("COMPONENT_ROLLBACK_VERIFIED")
+            durable("COMPONENT_ROLLBACK_VERIFIED")
         except Exception:
             raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
         raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
@@ -250,15 +259,18 @@ class SystemdComponentBindings:
     def reconcile(self) -> bool:
         try:
             for binding in self.bindings:
-                if self._read(self._path(binding.unit)) not in (binding.prior, binding.candidate):
+                disk = self._read(self._path(binding.unit))
+                if disk not in (binding.prior, binding.candidate):
                     return False
                 state = self._state(binding.unit)
                 if state["ActiveState"] not in ("active", "inactive", "failed"):
                     return False
                 if (state["ActiveState"] == "active") != (int(state["MainPID"]) > 0):
                     return False
+                if state["ActiveState"] == "active":
+                    self._loaded_check(binding.unit, disk == binding.candidate)
             return True
-        except (OSError, ValueError, ComponentTransitionBlocked, subprocess.TimeoutExpired):
+        except Exception:
             return False
 
     def stop_owned(self) -> None:
@@ -286,6 +298,7 @@ class SystemdComponentBindings:
             _need(path.parent.resolve() == path.parent and stat.S_ISDIR(z.st_mode)
                   and z.st_uid == 0 and z.st_mode & 0o022 == 0, "BINDING_PARENT_IDENTITY")
             if target is None:
+                _need(self._read(path) == before, "BINDING_COMPARE_AND_SWAP")
                 path.unlink()
             else:
                 fd, name = tempfile.mkstemp(prefix=".component-binding-", dir=path.parent)

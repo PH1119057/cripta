@@ -102,3 +102,16 @@ def test_private_binding_only_pins_owned_exec_and_keeps_financial_contract():
     ).decode()
     with pytest.raises(runtime.ComponentTransitionBlocked):
         runtime.component_units("PRIVATE_RUNTIME", (UNITS[0], "postgresql.service"))
+
+
+def test_journal_failure_before_first_stop_never_restarts_component():
+    actor = Actuator()
+
+    def record(phase):
+        if phase == "DEPLOY_STOP_INTENT":
+            raise OSError("journal failed")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="JOURNAL_UNVERIFIED"):
+        runtime.transition_component(actor, record=record)
+    assert actor.calls == ["before"]
+    assert actor.running and not actor.candidate
