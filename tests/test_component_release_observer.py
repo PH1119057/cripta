@@ -107,3 +107,39 @@ def test_retry_only_exact_failed_precheckpoint_attempt(tmp_path, monkeypatch):
     journal.write_text(json.dumps(rows[0]) + "\n")
     with pytest.raises(RuntimeError, match="OBSERVER_PRIOR_OUTCOME_UNKNOWN"):
         observer._reconcile_observer_attempt(*args, initial, sha)
+
+
+def test_socket_diagnostics_rejects_rc_zero_with_stderr(monkeypatch):
+    monkeypatch.setattr(observer.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stdout="", stderr="netlink denied"))
+    with pytest.raises(RuntimeError, match="OBSERVER_SOCKET_DIAGNOSTICS_UNAVAILABLE"):
+        observer._socket_table()
+
+
+def test_socket_preflight_actual_reciprocal_peer():
+    import shutil
+
+    if not shutil.which("ss") or sys.platform != "linux":
+        pytest.skip("Linux ss required")
+    observer._socket_preflight()
+
+
+def test_socket_peer_proof_rejects_wrong_reciprocal_link(monkeypatch):
+    monkeypatch.setattr(observer, "_socket_table", lambda: {
+        "100": ("/var/run/postgresql/.s.PGSQL.5432", "200", [99]),
+        "200": ("*", "300", [123]),
+    })
+    assert observer._observer_socket_owners([99])[0]["pid"] is None
+
+
+def test_socket_peer_proof_requires_exact_backend_and_client(monkeypatch):
+    monkeypatch.setattr(observer, "_socket_table", lambda: {
+        "100": ("/var/run/postgresql/.s.PGSQL.5432", "200", [99]),
+        "200": ("*", "100", [123]),
+    })
+    monkeypatch.setattr(observer.historical, "_advisory_process_identity", lambda pid: {
+        "pid": pid, "start_ticks": 4, "commit": "a" * 40,
+    })
+    assert observer._observer_socket_owners([99]) == [
+        {"backend_pid": 99, "pid": 123, "start_ticks": 4, "commit": "a" * 40},
+    ]

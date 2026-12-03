@@ -298,3 +298,19 @@ def test_component_unit_change_cannot_extend_privileges(fixture, monkeypatch):
     with pytest.raises(rail.Blocked, match="UPDATE_UNIT_TIMEOUT_SCOPE"):
         invoke(fixture)
     assert_material(fixture, fixture[-2])
+
+
+def test_socket_diagnostics_only_exact_address_family_delta(fixture, monkeypatch):
+    component_fixture(fixture, monkeypatch)
+    old, new = fixture[-2:]
+    path = rail._unit_source()
+    old[path] = b"[Service]\nTimeoutStartSec=5400\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n"
+    new[path] = old[path].replace(
+        b"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6\n",
+        b"# UNIX_DIAG socket ownership proof in the management controller only.\n"
+        b"RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n",
+    )
+    assert rail._update_scope(old, new) == rail.COMPONENT_UPDATE_FILES
+    new[path] += b"ReadWritePaths=/\n"
+    with pytest.raises(rail.Blocked):
+        rail._update_scope(old, new)
