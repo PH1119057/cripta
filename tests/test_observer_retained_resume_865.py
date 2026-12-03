@@ -302,3 +302,32 @@ def test_executable_retained_acceptance_uses_both_collectors_and_no_registration
     assert calls[1::2] == ["signed"] * (len(calls) // 2)
     assert records[-1][0] == "RETAINED_STABILITY_ACCEPTED"
     assert cursor[0] == 1905.0
+
+
+def test_verified_stopped_rollback_preserves_advanced_rows(monkeypatch):
+    adapter = importlib.import_module("component_release_observer")
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(adapter, "datetime", SimpleNamespace(now=lambda tz: BASE))
+    d, e = initial()
+    d["boundaries"] = {"5": BASE.isoformat(), "15": BASE.isoformat()}
+    current = copy.deepcopy(d)
+    for row in current["rows"]:
+        row["last_publication_id"] += 1
+        row["frame_number"] += 1
+    adapter._reconcile_advanced_checkpoint(d, current, e)
+    advanced = adapter.replace(e, rows=current["rows"])
+    resume.validate_retained(current, advanced)
+    assert e.rows != advanced.rows
+    bad = copy.deepcopy(current)
+    bad["rows"][0]["last_publication_id"] = 399
+    with pytest.raises(gap.GapEvidenceBlocked, match="CURRENT_CURSOR_REGRESSION"):
+        adapter._reconcile_advanced_checkpoint(d, bad, e)
+    bad = copy.deepcopy(current)
+    bad["registrations"].pop()
+    with pytest.raises(RuntimeError, match="ADVANCED_CHECKPOINT_OTHER_DRIFT"):
+        adapter._reconcile_advanced_checkpoint(d, bad, e)
+    bad = copy.deepcopy(current)
+    bad["owner_count"] = 1
+    with pytest.raises(RuntimeError, match="ADVANCED_CHECKPOINT_OTHER_DRIFT"):
+        adapter._reconcile_advanced_checkpoint(d, bad, e)
