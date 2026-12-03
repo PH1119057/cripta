@@ -1,0 +1,606 @@
+"""Permanent host adapter for reviewed component-local releases.
+
+First supported owner: PRIVATE_RUNTIME. The no-argument management controller
+supplies exact verified main blobs, CI and source admission. No strategy,
+Exchange mutation, registration, SQL migration, credential or global symlink
+write is available here. Runtime/signed reads run as cripta; only bounded
+artifact, backup, journal and exact systemd binding operations run as root.
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from component_release_exit_legacy_prepare import _fingerprint_venv
+from component_release_runtime import (
+    SystemdComponentBindings,
+    component_release_root,
+    transition_component,
+)
+from observer_signed_stability_865 import RollingSignedRecovery, signed_sample_decision
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_SUB = re.compile(r"ta-[0-9a-f]{32}\Z")
+_PRIVATE = "operations/connectivity/private_runtime.py"
+_SHARED = (
+    "src/bybit_workbench/universal_exit/p90l90_real_flat_account.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py",
+)
+_PRIVATE_FILES = (
+    "src", _PRIVATE, "operations/connectivity/exact_close.py",
+    "operations/connectivity/position_cycle.py",
+    "operations/connectivity/protection_math.py",
+    "operations/connectivity/runtime_schema.py",
+    "research/server/connectivity/safety_observer.py",
+    "operations/runtime/runtime_requirements.lock", "pyproject.toml", "uv.lock",
+)
+_SIGNED_HELPERS = (
+    "component_release_signed_evidence.py",
+    "component_release_exit_signed_preflight.py",
+)
+_FIELDS = {
+    "schema_version", "component", "baseline", "payload", "client_baseline",
+    "client_payload", "sub_account", "dependency_commit",
+    "dependency_fingerprint", "dependency_lock_sha256",
+}
+_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+_COMPONENTS = Path("/srv/cripta/components")
+_LEGACY = Path("/srv/cripta/runtime")
+_GLOBAL = Path("/var/lib/cripta/release/INSTALLED_COMMIT")
+_GLOBAL_ENV = Path("/etc/cripta/release.env")
+_BACKUP_MARKER = Path("/var/lib/cripta/backup/latest.json")
+_BACKUP_PARENT = Path("/data/cripta/backups/system")
+_STATUS = Path("/var/lib/cripta/private_runtime")
+
+
+def _need(condition: bool, reason: str) -> None:
+    if not condition:
+        raise RuntimeError("COMPONENT_HOST_" + reason)
+
+
+def _hash(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _json(data: object) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def parse_request(raw: bytes) -> dict[str, Any]:
+    _need(len(raw) <= 16384, "REQUEST_BOUNDS")
+    plan = json.loads(raw)
+    _need(isinstance(plan, dict) and set(plan) == _FIELDS, "REQUEST_FIELDS")
+    _need(type(plan["schema_version"]) is int and plan["schema_version"] == 1
+          and plan["component"] == "PRIVATE_RUNTIME", "REQUEST_OWNER")
+    _need(all(isinstance(plan[k], str) and _SHA.fullmatch(plan[k]) is not None
+              for k in ("baseline", "payload", "client_baseline",
+                        "client_payload", "dependency_commit")), "REQUEST_SHA")
+    _need(all(isinstance(plan[k], str) and _DIGEST.fullmatch(plan[k]) is not None
+              for k in ("dependency_fingerprint", "dependency_lock_sha256")), "REQUEST_DIGEST")
+    _need(isinstance(plan["sub_account"], str)
+          and _SUB.fullmatch(plan["sub_account"]) is not None, "REQUEST_SUB_ACCOUNT")
+    _need(plan["baseline"] != plan["payload"]
+          and plan["client_baseline"] != plan["client_payload"], "REQUEST_EMPTY_DELTA")
+    return plan
+
+
+def verify_source_scope(
+    plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
+) -> None:
+    _need(_SHA.fullmatch(main) is not None, "MAIN_SHA")
+    for key in ("baseline", "payload", "client_baseline", "client_payload",
+                "dependency_commit"):
+        git_bytes("merge-base", "--is-ancestor", plan[key], main)
+    for old, new, expected in (
+        ("baseline", "payload", {_PRIVATE, *_SHARED}),
+        ("client_baseline", "client_payload", set(_SHARED)),
+    ):
+        git_bytes("merge-base", "--is-ancestor", plan[old], plan[new])
+        actual = git_bytes(
+            "diff", "--name-only", "--no-renames", plan[old], plan[new], "--",
+        ).decode("utf-8").splitlines()
+        _need(len(actual) == len(expected) and set(actual) == expected, "EXACT_PAYLOAD_SCOPE")
+        for path in expected:
+            _need(git_bytes("show", plan[new] + ":" + path)
+                  == git_bytes("show", main + ":" + path), "REVIEWED_PAYLOAD_DRIFT")
+
+
+def archive_files(raw: bytes) -> dict[str, bytes]:
+    """Read a bounded exact Git tar, never extract links or special files."""
+    _need(len(raw) <= 64 * 1024 * 1024, "ARCHIVE_BOUNDS")
+    result: dict[str, bytes] = {}
+    seen: set[str] = set()
+    total = 0
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as tar:
+        for member in tar:
+            path = PurePosixPath(member.name)
+            name = path.as_posix()
+            _need(not path.is_absolute() and all(p not in ("", ".", "..") for p in path.parts)
+                  and name not in ("", ".") and "\\" not in name and name not in seen,
+                  "ARCHIVE_PATH")
+            seen.add(name)
+            _need(len(seen) <= 5000, "ARCHIVE_COUNT")
+            if member.isdir():
+                continue
+            _need(member.isfile() and 0 <= member.size <= 16 * 1024 * 1024,
+                  "ARCHIVE_MEMBER")
+            total += member.size
+            _need(total <= 128 * 1024 * 1024, "ARCHIVE_TOTAL")
+            handle = tar.extractfile(member)
+            _need(handle is not None, "ARCHIVE_READ")
+            assert handle is not None
+            data = handle.read()
+            _need(len(data) == member.size, "ARCHIVE_TRUNCATED")
+            result[name] = data
+    _need(bool(result), "ARCHIVE_EMPTY")
+    return result
+
+
+def _protected(path: Path, *, directory: bool = False) -> os.stat_result:
+    info = path.lstat()
+    kind = stat.S_ISDIR if directory else stat.S_ISREG
+    _need(path.resolve() == path and kind(info.st_mode) and info.st_uid == 0
+          and not info.st_mode & 0o022, "PROTECTED_PATH")
+    if not directory:
+        _need(info.st_nlink == 1, "PROTECTED_LINK")
+    return info
+
+
+def _dir(path: Path, gid: int) -> None:
+    _protected(path.parent, directory=True)
+    if not path.exists():
+        path.mkdir(mode=0o750)
+        os.chown(path, 0, gid)
+        path.chmod(0o750)
+    info = _protected(path, directory=True)
+    _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750, "DIRECTORY_OWNER")
+
+
+def _write(path: Path, data: bytes, gid: int, mode: int = 0o440) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchown(fd, 0, gid)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb", closefd=False) as out:
+            out.write(data)
+            out.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _syncdir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _verify_venv(path: Path, fingerprint: str) -> None:
+    _protected(path, directory=True)
+    _need(_fingerprint_venv(path)["fingerprint"] == fingerprint, "DEPENDENCY_FINGERPRINT")
+    for file in path.rglob("*"):
+        z = file.lstat()
+        _need(z.st_uid == 0 and (file.is_symlink() or not z.st_mode & 0o022),
+              "DEPENDENCY_OWNER")
+
+
+def _candidate_files(
+    plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes], root: Path,
+) -> dict[str, bytes]:
+    files = archive_files(git_bytes("archive", "--format=tar", plan["payload"], "--",
+                                    *_PRIVATE_FILES))
+    _need(all(p in files for p in _PRIVATE_FILES if p != "src"), "PRIVATE_CLOSURE")
+    _need(set(_SHARED) <= set(files), "PRIVATE_IPC_CLOSURE")
+    client = archive_files(git_bytes("archive", "--format=tar", plan["client_payload"],
+                                    "--", "src"))
+    _need(set(_SHARED) <= set(client), "CLIENT_IPC_CLOSURE")
+    files.update({"signed-client/" + path: data for path, data in client.items()})
+    for name in _SIGNED_HELPERS:
+        files["signed-client/" + name] = git_bytes(
+            "show", main + ":operations/infrastructure/" + name,
+        )
+    pythonpath = ":".join(str(root / p) for p in (
+        "src", "operations/connectivity", "research/server/connectivity",
+    ))
+    files["release.env"] = (
+        "CRIPTA_RELEASE_COMMIT=" + plan["payload"] + "\nPYTHONPATH=" + pythonpath + "\n"
+    ).encode("ascii")
+    files["INSTALLED_COMMIT"] = (plan["payload"] + "\n").encode("ascii")
+    return files
+
+
+def _verify_artifact(
+    root: Path, files: dict[str, bytes], fingerprint: str, manifest: bytes,
+) -> None:
+    _protected(root, directory=True)
+    actual = set()
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if relative == ".venv" or relative.startswith(".venv/"):
+            continue
+        _protected(path, directory=path.is_dir())
+        if path.is_dir():
+            continue
+        actual.add(relative)
+    _need(actual == set(files) | {"COMPONENT_MANIFEST.json"}, "ARTIFACT_FILE_SET")
+    _need((root / "COMPONENT_MANIFEST.json").read_bytes() == manifest, "ARTIFACT_MANIFEST")
+    for name, data in files.items():
+        _need((root / name).read_bytes() == data, "ARTIFACT_BYTES")
+    _verify_venv(root / ".venv", fingerprint)
+
+
+def prepare_candidate(
+    plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes], gid: int,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
+    _protected(_COMPONENTS, directory=True)
+    _dir(root.parent.parent, gid)
+    _dir(root.parent, gid)
+    dependency = _COMPONENTS / "exit/releases" / plan["dependency_commit"]
+    lock = dependency / "operations/infrastructure/exit_component_requirements.lock"
+    _protected(lock)
+    _need(_hash(lock.read_bytes()) == plan["dependency_lock_sha256"], "DEPENDENCY_LOCK")
+    _verify_venv(dependency / ".venv", plan["dependency_fingerprint"])
+    files = _candidate_files(plan, main, git_bytes, root)
+    manifest = _json({
+        "component": "PRIVATE_RUNTIME", "payload_commit": plan["payload"],
+        "client_commit": plan["client_payload"],
+        "dependency_lock_sha256": plan["dependency_lock_sha256"],
+        "dependency_fingerprint": plan["dependency_fingerprint"],
+        "files": {path: _hash(raw) for path, raw in files.items()},
+        "state": "PREPARED_NOT_INSTALLED",
+    })
+    if root.exists():
+        _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+        return root, files, manifest
+    stage = Path(tempfile.mkdtemp(prefix=".prepare-", dir=root.parent))
+    try:
+        os.chown(stage, 0, gid)
+        stage.chmod(0o750)
+        for name, data in files.items():
+            target = stage / name
+            parents = list(target.parents)
+            for parent in reversed(parents[:parents.index(stage)]):
+                _dir(parent, gid)
+            _write(target, data, gid)
+        shutil.copytree(dependency / ".venv", stage / ".venv", symlinks=True)
+        for path in [stage / ".venv", *(stage / ".venv").rglob("*")]:
+            os.chown(path, 0, gid, follow_symlinks=False)
+        _write(stage / "COMPONENT_MANIFEST.json", manifest, gid)
+        _verify_artifact(stage, files, plan["dependency_fingerprint"], manifest)
+        for path in stage.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                with path.open("rb") as handle:
+                    os.fsync(handle.fileno())
+        for path in sorted((p for p in stage.rglob("*") if p.is_dir() and not p.is_symlink()),
+                           key=lambda p: len(p.parts), reverse=True):
+            _syncdir(path)
+        _syncdir(stage)
+        _need(not root.exists(), "ARTIFACT_RACE")
+        os.rename(stage, root)
+        _syncdir(root.parent)
+        _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return root, files, manifest
+
+
+def _ctl(*args: str) -> str:
+    return SystemdComponentBindings._ctl(*args)
+
+
+def _unit(unit: str) -> dict[str, str]:
+    raw = _ctl("show", unit, "-p", "Id", "-p", "MainPID", "-p", "NRestarts",
+               "-p", "ActiveState", "-p", "SubState", "-p", "WorkingDirectory",
+               "-p", "ExecStart", "-p", "FragmentPath", "-p", "DropInPaths")
+    fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    _need(fields.get("Id") == unit and fields.get("MainPID", "").isdigit()
+          and fields.get("NRestarts", "").isdigit(), "UNIT_IDENTITY")
+    return fields
+
+
+def _loaded(unit: str, root: Path, entry: str, *, commit: str) -> dict[str, Any]:
+    fields = _unit(unit)
+    pid = int(fields["MainPID"])
+    _need(pid > 0 and fields["ActiveState"] == "active"
+          and fields["SubState"] == "running", "PROCESS_NOT_RUNNING")
+    proc = Path("/proc") / str(pid)
+    _need((proc / "cwd").resolve() == root, "PROCESS_CWD")
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    _need(any(arg.startswith(b"/") and Path(os.fsdecode(arg)).resolve() == root / entry
+              for arg in args), "PROCESS_ENTRYPOINT")
+    commits = [row.split(b"=", 1)[1] for row in (proc / "environ").read_bytes().split(b"\0")
+               if row.startswith(b"CRIPTA_RELEASE_COMMIT=")]
+    _need(commits == [commit.encode("ascii")], "PROCESS_RELEASE_COMMIT")
+    ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    _need(_unit(unit)["MainPID"] == str(pid), "PROCESS_CHANGED")
+    return {"pid": pid, "ticks": ticks, "commit": commit,
+            "restarts": fields["NRestarts"], "cwd": str(root)}
+
+
+def _dependent_identity(unit: str, legacy: Path, baseline: str) -> str:
+    entry = "operations/connectivity/universal_entry_consumer.py"
+    _loaded(unit, legacy, entry, commit=baseline)
+    fields = _unit(unit)
+    return _hash(_json({
+        "config": {key: fields[key] for key in (
+            "WorkingDirectory", "ExecStart", "FragmentPath", "DropInPaths",
+        )},
+        "unit": _hash(Path(fields["FragmentPath"]).read_bytes()),
+        "code": _hash((legacy / entry).read_bytes()),
+        "commit": baseline,
+    }))
+
+
+def _neighbors(sub: str, excluded: tuple[str, ...]) -> dict[str, Any]:
+    units = (
+        "cripta-native-public-trade-source.service",
+        "cripta-universal-entry-observer.service",
+        "cripta-universal-entry-consumer.service",
+        "cripta-universal-entry-consumer@" + sub + ".service",
+        "cripta-universal-exit-consumer.service",
+        "cripta-private-runtime.service", "cripta-private-runtime@" + sub + ".service",
+        "cripta-account-position@" + sub + ".service",
+        "cripta-lifecycle-account@" + sub + ".service",
+        "cripta-lifecycle-supervisor.service", "cripta-position-supervisor.service",
+        "cripta-runtime-recovery-supervisor.service", "cripta-safety-observer.service",
+        "cripta-universal-exit-shadow.service", "cripta-dashboard.service",
+        "postgresql@16-main.service",
+    )
+    return {
+        "units": {unit: _unit(unit) for unit in units if unit not in excluded},
+        "global": _hash(_GLOBAL.read_bytes()), "global_env": _hash(_GLOBAL_ENV.read_bytes()),
+        "runtime": str((_LEGACY / "current").resolve()),
+    }
+
+
+def _fresh_backup() -> dict[str, Any]:
+    _protected(_BACKUP_MARKER)
+    marker = json.loads(_BACKUP_MARKER.read_bytes())
+    stamp = marker.get("created_at_utc")
+    _need(marker.get("state") == "verified" and isinstance(stamp, str)
+          and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z", stamp) is not None, "BACKUP_MARKER")
+    created = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+    _need(timedelta(0) <= datetime.now(UTC) - created < timedelta(hours=2),
+          "BACKUP_NOT_FRESH")
+    root = _BACKUP_PARENT / stamp
+    _need(marker.get("path") == str(root), "BACKUP_PATH")
+    _protected(root, directory=True)
+    _protected(root / "manifest.json")
+    _protected(root / "SHA256SUMS")
+    info = json.loads((root / "manifest.json").read_bytes())
+    _need(info.get("database") == "cripta" and info.get("created_at_utc") == stamp,
+          "BACKUP_DATABASE")
+    checksums = {}
+    for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
+        parts = line.split("  ")
+        _need(len(parts) == 2 and _DIGEST.fullmatch(parts[0]) is not None
+              and parts[1] not in checksums, "BACKUP_CHECKSUM_MANIFEST")
+        checksums[parts[1]] = parts[0]
+    _need(set(checksums) == {"cripta.pgdump", "project.tar.gz", "configuration.tar.gz"},
+          "BACKUP_FILE_SET")
+    for name, expected in checksums.items():
+        _protected(root / name)
+        with (root / name).open("rb") as handle:
+            _need(hashlib.file_digest(handle, "sha256").hexdigest() == expected,
+                  "BACKUP_BYTES")
+    return marker
+
+
+def _signed(root: Path) -> dict[str, Any]:
+    client = root / "signed-client"
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
+        "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
+        "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+        "PYTHONPATH=" + str(client / "src") + ":" + str(client),
+        str(root / ".venv/bin/python"), "-B", str(client / _SIGNED_HELPERS[0]),
+    ], capture_output=True, text=True, timeout=45, env=_ENV)
+    _need(result.returncode == 0 and len(result.stdout) <= 16384, "SIGNED_READ_UNVERIFIED")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict), "SIGNED_READ_FORMAT")
+    return value
+
+
+def _signed_state(value: dict[str, Any]) -> tuple[str, datetime]:
+    at = datetime.fromisoformat(value["observed_at"])
+    financial = value["financial"]
+    _need(set(financial) == {"mainnet", "permissions", "arms", "account_arms",
+                             "queued", "running"}
+          and all(type(v) is int and v == 0 for v in financial.values()), "FINANCIAL_DRIFT")
+    return signed_sample_decision(value["signed"], observed_at=at), at
+
+
+def _status_ready(sub: str) -> bool:
+    paths = (_STATUS / "status.json", _STATUS / ("sub-" + sub) / ("status-" + sub + ".json"))
+    now = time.time()
+    for path in paths:
+        if not path.is_file() or not 0 <= now - path.stat().st_mtime <= 10:
+            return False
+        status = json.loads(path.read_bytes())
+        private, trade = status["private"], status["trade"]
+        if (private.get("state") != "connected" or private.get("reconciliation_error")
+                or private.get("hot_positions") != 0 or private.get("hot_orders") != 0
+                or not isinstance(private.get("last_verified_message_epoch"), int)
+                or not 0 <= now - private["last_verified_message_epoch"] <= 45
+                or trade.get("state") != "authenticated-locked"
+                or trade.get("commands_sent") != 0):
+            return False
+    return True
+
+
+def _ready_signed(root: Path, sub: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        if _status_ready(sub):
+            proof = _signed(root)
+            if _signed_state(proof)[0] == "SIGNED_FLAT":
+                return proof
+        time.sleep(2)
+    raise RuntimeError("COMPONENT_HOST_SIGNED_STARTUP_TIMEOUT")
+
+
+def _record(path: Path, phase: str, **fields: object) -> None:
+    _protected(path)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+    try:
+        with os.fdopen(fd, "ab", closefd=False) as out:
+            out.write(_json({"phase": phase, "at": datetime.now(UTC).isoformat(), **fields}) + b"\n")
+            out.flush()
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def run_component_release(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    plan = parse_request(raw)
+    verify_source_scope(plan, reviewed_main, git_bytes)
+    source_check()
+    gid = grp.getgrnam("cripta").gr_gid
+    sub = plan["sub_account"]
+    units = ("cripta-private-runtime.service", "cripta-private-runtime@" + sub + ".service")
+    dependents = ("cripta-universal-entry-consumer@" + sub + ".service",)
+    excluded = (*units, *dependents)
+    journal = state_root / ("component-" + _hash(raw) + ".jsonl")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if journal.exists():
+            _protected(journal)
+            last = json.loads(journal.read_bytes().splitlines()[-1])
+            _need(last["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "PRIOR_OUTCOME_RECONCILE_FIRST")
+            root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
+            for unit in units:
+                _loaded(unit, root, _PRIVATE, commit=plan["payload"])
+            _ready_signed(root, sub)
+            return "COMPONENT_ALREADY_ACCEPTED"
+        legacy = _LEGACY / "releases" / plan["baseline"]
+        _need((_LEGACY / "current").resolve() == legacy
+              and _GLOBAL.read_text().strip() == plan["baseline"], "LEGACY_BASELINE_DRIFT")
+        for unit in units:
+            _loaded(unit, legacy, _PRIVATE, commit=plan["baseline"])
+        for path in (_PRIVATE, *_SHARED):
+            _need((legacy / path).read_bytes() == git_bytes("show", plan["baseline"] + ":" + path),
+                  "LEGACY_CODE_DRIFT")
+        backup = _fresh_backup()
+        root, files, manifest = prepare_candidate(plan, reviewed_main, git_bytes, gid)
+        signed_before = _ready_signed(root, sub)
+        neighbors = _neighbors(sub, excluded)
+        previous = {unit: SystemdComponentBindings._read(
+            SystemdComponentBindings._path(unit),
+        ) for unit in units}
+        _protected(backup_root, directory=True)
+        backup_dir = backup_root / ("component-" + _hash(raw))
+        backup_dir.mkdir(mode=0o700)
+        _syncdir(backup_root)
+        for unit, data in previous.items():
+            _write(backup_dir / (unit + ".prior.json"), _json({
+                "binding_hex": data.hex() if data is not None else None,
+                "unit": _unit(unit),
+            }), 0, 0o600)
+        _write(backup_dir / "manifest.json", _json({
+            "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
+            "candidate_sha256": _hash(manifest), "backup": backup, "neighbors": neighbors,
+            "dependent_identity": _dependent_identity(dependents[0], legacy, plan["baseline"]),
+        }), 0, 0o600)
+        _syncdir(backup_dir)
+        _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
+                               "request_sha256": _hash(raw)}) + b"\n", 0, 0o600)
+        _syncdir(state_root)
+
+        def record(phase: str) -> None:
+            _record(journal, phase)
+
+        def check_neighbors(prior: object) -> None:
+            _need(_neighbors(sub, excluded) == prior, "NEIGHBOR_DRIFT")
+
+        def loaded_check(unit: str, candidate: bool) -> None:
+            path, commit = (root, plan["payload"]) if candidate else (legacy, plan["baseline"])
+            _loaded(unit, path, _PRIVATE, commit=commit)
+
+        def preflight() -> object:
+            source_check()
+            _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+            check_neighbors(neighbors)
+            return neighbors
+
+        io_binding = SystemdComponentBindings(
+            component="PRIVATE_RUNTIME", units=units, commit=plan["payload"],
+            previous=previous, previous_running=dict.fromkeys(units, True),
+            preflight=preflight, loaded_check=loaded_check,
+            signed_check=lambda: _ready_signed(root, sub),
+            neighbor_check=check_neighbors, restart_dependents=dependents,
+            dependent_identity=lambda unit: _dependent_identity(unit, legacy, plan["baseline"]),
+        )
+
+        def accept() -> None:
+            identities = {unit: _loaded(unit, root, _PRIVATE, commit=plan["payload"])
+                          for unit in units}
+            proof = _ready_signed(root, sub)
+            _, at = _signed_state(proof)
+            rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
+                                           observed_at=datetime.fromisoformat(
+                                               signed_before["observed_at"]))
+            rolling.refresh(proof["recovery_snapshot"], observed_at=at)
+            started = time.monotonic()
+            window = started
+            last = started
+            blocked_since: float | None = None
+            while time.monotonic() - started < 3300:
+                time.sleep(5)
+                for unit, identity in identities.items():
+                    _need(_loaded(unit, root, _PRIVATE, commit=plan["payload"]) == identity,
+                          "PRIVATE_PROCESS_DRIFT")
+                check_neighbors(neighbors)
+                io_binding.verify(candidate=True)
+                proof = _signed(root)
+                state, at = _signed_state(proof)
+                now = time.monotonic()
+                _need(now - last <= 45, "SIGNED_SAMPLE_GAP")
+                last = now
+                if state != "SIGNED_FLAT":
+                    rolling.require_coverage(observed_at=at)
+                    blocked_since = now if blocked_since is None else blocked_since
+                    _need(now - blocked_since < 90, "SIGNED_WAIT_EXPIRED")
+                    window = now
+                    continue
+                rolling.refresh(proof["recovery_snapshot"], observed_at=at)
+                if blocked_since is not None or not _status_ready(sub):
+                    window = now
+                blocked_since = None
+                if now - window >= 1800 and _status_ready(sub):
+                    _record(journal, "PRIVATE_STABILITY_PROVEN",
+                            seconds=now-window, signed=rolling.receipt(), processes=identities)
+                    return
+            raise RuntimeError("COMPONENT_HOST_PRIVATE_STABILITY_TIMEOUT")
+
+        return transition_component(io_binding, record=record, accept=accept)
+    finally:
+        os.close(fd)

@@ -1,0 +1,86 @@
+"""The actual management adapter's pure gates; no host/Exchange mutations."""
+from __future__ import annotations
+
+import importlib
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+host = importlib.import_module("component_release_host")
+
+
+def plan():
+    return {
+        "schema_version": 1, "component": "PRIVATE_RUNTIME", "baseline": "a" * 40,
+        "payload": "b" * 40, "client_baseline": "c" * 40, "client_payload": "d" * 40,
+        "dependency_commit": "e" * 40, "dependency_fingerprint": "f" * 64,
+        "dependency_lock_sha256": "0" * 64, "sub_account": "ta-" + "a" * 32,
+    }
+
+
+def test_request_rejects_arbitrary_owner_and_commands():
+    assert host.parse_request(json.dumps(plan()).encode()) == plan()
+    for patch in (
+        {"component": "OTHER"}, {"sub_account": "../etc"}, {"command": "arbitrary"},
+        {"payload": "not a commit"}, {"dependency_fingerprint": "unknown"},
+    ):
+        with pytest.raises(RuntimeError, match="COMPONENT_HOST_REQUEST"):
+            host.parse_request(json.dumps({**plan(), **patch}).encode())
+
+
+def archive(name, kind=tarfile.REGTYPE):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        member = tarfile.TarInfo(name)
+        member.type = kind
+        data = b"exact"
+        if kind == tarfile.REGTYPE:
+            member.size = len(data)
+            tar.addfile(member, io.BytesIO(data))
+        else:
+            member.linkname = "/etc/passwd"
+            tar.addfile(member)
+    return buf.getvalue()
+
+
+def test_git_archive_no_traversal_or_symlinks():
+    assert host.archive_files(archive("src/worker.py")) == {"src/worker.py": b"exact"}
+    for raw in (archive("../worker.py"), archive("/etc/worker"), archive("x", tarfile.SYMTYPE)):
+        with pytest.raises(RuntimeError, match="COMPONENT_HOST_ARCHIVE"):
+            host.archive_files(raw)
+
+
+def test_exact_private_and_client_scope_rejects_unrelated_change():
+    p = plan()
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "diff":
+            paths = (host._PRIVATE, *host._SHARED) if args[3] == p["baseline"] else host._SHARED
+            return "\n".join(paths).encode()
+        assert args[0] == "show"
+        return b"same"
+
+    host.verify_source_scope(p, "1" * 40, git)
+
+    def bad(*args):
+        return b"operations/dashboard/app.py" if args[0] == "diff" else git(*args)
+
+    with pytest.raises(RuntimeError, match="EXACT_PAYLOAD_SCOPE"):
+        host.verify_source_scope(p, "1" * 40, bad)
+
+
+def test_controller_routes_component_before_legacy_installer():
+    source = (Path(__file__).resolve().parents[1] /
+              "operations/infrastructure/cripta-release-controller").read_text()
+    main = source.split("def main() -> int:", 1)[1]
+    assert main.index("_run_reviewed_component(remote_main, remote_tree)") < main.index(
+        "_select_scoped_purpose("
+    )
+    assert "COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED" in source
