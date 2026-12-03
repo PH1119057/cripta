@@ -1775,10 +1775,10 @@ def _p90_private_ipc_flat_handler(*, key: str, secret: str):
     """Independent signed flat USDT-linear proof; no position supplied by IPC."""
     from psycopg.rows import tuple_row
 
-    from bybit_workbench.private_ws_epoch import verified_private_ws_epoch
     from bybit_workbench.universal_exit.p90l90_real_flat_account import (
         P90RealFlatAccountUnverified,
         P90RealSignedFlatAccountReader,
+        flat_private_ws_continuity,
     )
 
     with psycopg.connect(
@@ -1795,7 +1795,7 @@ def _p90_private_ipc_flat_handler(*, key: str, secret: str):
                     "identity": dict(status.get("identity", {})),
                     "private": dict(status.get("private", {})),
                 }
-            return verified_private_ws_epoch(
+            return flat_private_ws_continuity(
                 snapshot,
                 trading_account_id=TRADING_ACCOUNT_ID,
                 account_connector_id=ACCOUNT_CONNECTOR_ID,
@@ -6347,6 +6347,12 @@ def private_loop(key: str, secret: str) -> None:
                             ),
                             "hot_positions": previous.get("hot_positions", 0),
                             "hot_orders": previous.get("hot_orders", 0),
+                            # A WS frame proves transport liveness, not REST reconciliation.
+                            **{
+                                key: previous[key]
+                                for key in ("reconciliation_error", "reconciliation_error_kind")
+                                if key in previous
+                            },
                         },
                     )
                 if time.monotonic() >= next_ping:
@@ -6384,6 +6390,7 @@ def private_loop(key: str, secret: str) -> None:
                                 "hot_positions": previous.get("hot_positions", 0),
                                 "hot_orders": previous.get("hot_orders", 0),
                                 "reconciliation_error": _private_worker_safe_error(exc),
+                                "reconciliation_error_kind": "EXCHANGE_READ_UNAVAILABLE",
                             },
                         )
                         # Keep the healthy private WS connected. Entry admission

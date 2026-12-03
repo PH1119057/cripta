@@ -26,6 +26,10 @@ from bybit_workbench.universal_entry.p90l90_real_source_epoch_start import (
 )
 from bybit_workbench.universal_entry.transport_continuity import TradeCursor
 
+from .p90l90_real_flat_account import (
+    P90_REAL_FLAT_SAFE_FAILURE_CODES,
+    P90RealFlatAccountUnverified,
+)
 from .p90l90_real_observation import ScopedPrivatePositionEvidence
 from .p90l90_real_recovery_account import (
     P90_REAL_RECOVERY_SAFE_FAILURE_CODES,
@@ -43,6 +47,16 @@ P90_ACCOUNT_PROOF_TIMEOUT_SECONDS = 15.0
 
 class P90PrivateIpcUnverified(RuntimeError):
     """Fail closed if producer, credential proof or source lineage is absent."""
+
+
+class P90PrivateFlatBlocked(P90PrivateIpcUnverified):
+    """Authenticated FLAT request refused; no positive evidence is returned."""
+
+    def __init__(self, flat_code: str) -> None:
+        if flat_code not in P90_REAL_FLAT_SAFE_FAILURE_CODES:
+            flat_code = "P90_REAL_FLAT_INTERNAL_UNVERIFIED"
+        self.flat_code = flat_code
+        super().__init__("P90_PRIVATE_IPC_FLAT_BLOCKED_" + flat_code)
 
 
 class P90PrivateRecoveryBlocked(P90PrivateIpcUnverified):
@@ -455,12 +469,24 @@ class P90PrivateProofClient:
         except OSError:
             raise P90PrivateIpcUnverified("P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE") from None
         if (
+            raw.get("version") == _VERSION
+            and raw.get("nonce") == nonce
+            and raw.get("account") == self._account
+            and raw.get("connector") == self._connector
+            and raw.get("status") == "BLOCKED"
+            and set(raw) == {"version", "nonce", "status", "account", "connector", "flat_error"}
+        ):
+            code = raw.get("flat_error")
+            if isinstance(code, str) and code in P90_REAL_FLAT_SAFE_FAILURE_CODES:
+                raise P90PrivateFlatBlocked(code)
+            raise P90PrivateIpcUnverified("P90_PRIVATE_IPC_FLAT_RESPONSE_UNVERIFIED")
+        if (
             raw.get("version") != _VERSION
             or raw.get("nonce") != nonce
             or raw.get("account") != self._account
             or raw.get("connector") != self._connector
             or raw.get("status") != "VERIFIED"
-            or "evidence" in raw
+            or "evidence" in raw or "flat_error" in raw
         ):
             raise P90PrivateIpcUnverified("P90_PRIVATE_IPC_FLAT_RESPONSE_UNVERIFIED")
         return checked_flat_evidence(
@@ -622,15 +648,26 @@ def serve_private_proof(
                             raw, expected_account=account,
                             expected_connector=connector,
                         )
-                        if flat_handler is None:
-                            raise P90PrivateIpcUnverified(
-                                "P90_PRIVATE_IPC_FLAT_PRODUCER_MISSING"
-                            )
-                        flat = flat_handler()
-                        if flat.trading_account_id != account:
-                            raise P90PrivateIpcUnverified(
-                                "P90_PRIVATE_IPC_FLAT_ACCOUNT_MISMATCH"
-                            )
+                        try:
+                            if flat_handler is None:
+                                raise P90RealFlatAccountUnverified(
+                                    "P90_REAL_FLAT_PRODUCER_MISSING"
+                                )
+                            flat = flat_handler()
+                            if flat.trading_account_id != account:
+                                raise P90RealFlatAccountUnverified(
+                                    "P90_REAL_FLAT_PRODUCER_ACCOUNT_MISMATCH"
+                                )
+                        except Exception as exc:
+                            code = str(exc) if isinstance(exc, P90RealFlatAccountUnverified) else ""
+                            if code not in P90_REAL_FLAT_SAFE_FAILURE_CODES:
+                                code = "P90_REAL_FLAT_INTERNAL_UNVERIFIED"
+                            stream.sendall(_frame({
+                                "version": _VERSION, "nonce": raw["nonce"],
+                                "status": "BLOCKED", "account": account,
+                                "connector": connector, "flat_error": code,
+                            }))
+                            continue
                         stream.sendall(_frame({
                             "version": _VERSION, "nonce": raw["nonce"],
                             "status": "VERIFIED", "account": account,
