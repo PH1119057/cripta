@@ -149,3 +149,59 @@ def test_systemd_inactive_observer_never_starts_prior_binding(monkeypatch):
         )
     actor.start_owned(candidate=True)
     assert calls == [("start", unit)]
+
+
+def test_private_sub_bound_consumer_blocks_before_any_stop(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    consumer = "cripta-universal-entry-consumer@ta-" + "a" * 32 + ".service"
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        assert args[0] == "show"
+        unit = args[1]
+        bound = consumer if unit == UNITS[1] else ""
+        return (f"Id={unit}\nBoundBy={bound}\nRequiredBy=\n"
+                "ConsistsOf=\nPropagatesStopTo=\n")
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    monkeypatch.setattr(actor, "_state", lambda _unit: {
+        "ActiveState": "active", "MainPID": "1691893",
+    })
+    actor._preflight = lambda: pytest.fail("preflight must not enter a forbidden stop scope")
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_OUTSIDE_SCOPE"):
+        actor.before()
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_OUTSIDE_SCOPE"):
+        actor.stop_owned()
+    assert all(call[0] == "show" for call in calls)
+
+
+def test_stop_scope_rejects_unavailable_dependency_graph(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    monkeypatch.setattr(actor, "_ctl", lambda *args: "Id=" + args[1])
+    with pytest.raises(
+        runtime.ComponentTransitionBlocked, match="STOP_DEPENDENCY_GRAPH_UNVERIFIED"
+    ):
+        actor.stop_owned()
+
+
+def test_no_active_foreign_dependents_allows_exact_owned_stop(monkeypatch):
+    actor = object.__new__(runtime.SystemdComponentBindings)
+    actor.units = UNITS
+    calls = []
+
+    def ctl(*args):
+        calls.append(args)
+        if args[0] == "show":
+            return (f"Id={args[1]}\nBoundBy=\nRequiredBy=\n"
+                    "ConsistsOf=\nPropagatesStopTo=\n")
+        assert args[0] == "stop" and args[1] in UNITS
+        return ""
+
+    monkeypatch.setattr(actor, "_ctl", ctl)
+    actor.stop_owned()
+    assert [call for call in calls if call[0] == "stop"] == [
+        ("stop", unit) for unit in UNITS
+    ]

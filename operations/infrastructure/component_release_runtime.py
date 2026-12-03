@@ -23,6 +23,9 @@ _BINDING = "99-cripta-component-release.conf"
 _COMPONENT_ROOT = Path("/srv/cripta/components")
 _UNIT_ROOT = Path("/etc/systemd/system")
 _SYSTEMCTL = "/usr/bin/systemctl"
+# Reverse dependencies which can propagate an explicit stop to another unit.
+_STOP_EDGES = ("BoundBy", "RequiredBy", "ConsistsOf", "PropagatesStopTo")
+_UNIT_NAME = re.compile(r"[A-Za-z0-9_.@:\\-]+\\Z")
 
 
 class ComponentTransitionBlocked(RuntimeError):
@@ -249,7 +252,29 @@ class SystemdComponentBindings:
               and fields.get("NRestarts", "").isdigit(), "UNIT_STATE_IDENTITY")
         return fields
 
+    def _verify_stop_scope(self) -> None:
+        """Prove that stopping an owned unit cannot stop an active foreign owner."""
+        owned = set(self.units)
+        for unit in self.units:
+            args = ["show", unit, "-p", "Id"]
+            for field in _STOP_EDGES:
+                args.extend(("-p", field))
+            raw = self._ctl(*args)
+            fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+            _need(fields.get("Id") == unit and all(k in fields for k in _STOP_EDGES),
+                  "STOP_DEPENDENCY_GRAPH_UNVERIFIED")
+            for field in _STOP_EDGES:
+                for dependent in fields[field].split():
+                    _need(_UNIT_NAME.fullmatch(dependent) is not None,
+                          "STOP_DEPENDENCY_IDENTITY")
+                    if dependent in owned:
+                        continue
+                    state = self._state(dependent)
+                    _need(state["ActiveState"] == "inactive" and state["MainPID"] == "0",
+                          "STOP_DEPENDENCY_OUTSIDE_SCOPE:" + unit + ":" + dependent)
+
     def before(self) -> object:
+        self._verify_stop_scope()
         prior = self._preflight()
         for binding in self.bindings:
             _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
@@ -276,6 +301,9 @@ class SystemdComponentBindings:
             return False
 
     def stop_owned(self) -> None:
+        # Re-read the physical dependency graph immediately before any stop.
+        # A successful prior PID check alone cannot prove isolation.
+        self._verify_stop_scope()
         for unit in self.units:
             self._ctl("stop", unit)
 
