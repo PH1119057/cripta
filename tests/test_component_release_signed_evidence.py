@@ -15,7 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrast
 evidence = importlib.import_module("component_release_signed_evidence")
 AT = datetime(2026, 12, 3, 12, tzinfo=UTC)
 ROUTES = {"MAIN": ("main", "cm", "101"), "SUB": ("sub", "cs", "102")}
-FINANCIAL = dict.fromkeys(("mainnet", "permissions", "arms", "account_arms", "queued", "running"), 0)
+FINANCIAL = dict.fromkeys(
+    ("mainnet", "permissions", "arms", "account_arms", "queued", "running"), 0,
+)
 
 
 def read(account, connector):
@@ -31,7 +33,8 @@ def test_independent_flat_and_recovery_identity_parity():
     proof = {"account_position_counts": {"MAIN": 0, "SUB": 0},
              "account_position_identity_and_protection_sha256": digests}
     result = evidence._finalize(
-        signed, digests, FINANCIAL, recovery_read=lambda: {"existing_position_recovery_snapshot": proof},
+        signed, digests, FINANCIAL,
+        recovery_read=lambda: {"existing_position_recovery_snapshot": proof},
         clock=lambda: AT,
     )
     assert result["recovery_snapshot"] == proof
@@ -57,7 +60,8 @@ def test_typed_refusal_never_fabricates_recovery_and_other_account_is_checked():
     signed, digests = evidence._collect_pair(ROUTES, refused, clock=lambda: AT)
     assert calls == ["main", "sub"]
     result = evidence._finalize(
-        signed, digests, FINANCIAL, recovery_read=lambda: pytest.fail("must not synthesize recovery"),
+        signed, digests, FINANCIAL,
+        recovery_read=lambda: pytest.fail("must not synthesize recovery"),
         clock=lambda: AT,
     )
     assert result["recovery_snapshot"] is None

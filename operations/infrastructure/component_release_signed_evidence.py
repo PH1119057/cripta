@@ -15,9 +15,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from component_release_exit_signed_preflight import (
-    collect_current_signed_exit_preflight_once,
-)
+from component_release_exit_signed_preflight import collect_current_signed_exit_preflight_once
 
 _LABELS = ("MAIN", "SUB")
 
@@ -95,7 +93,8 @@ def _finalize(
     signed: dict[str, Any], digests: dict[str, str], financial: dict[str, int],
     *, recovery_read: Callable[[], dict[str, Any]], clock: Callable[[], datetime],
 ) -> dict[str, Any]:
-    if set(financial) != {"mainnet", "permissions", "arms", "account_arms", "queued", "running"} or any(
+    expected_keys = {"mainnet", "permissions", "arms", "account_arms", "queued", "running"}
+    if set(financial) != expected_keys or any(
         type(v) is not int or v != 0 for v in financial.values()
     ):
         _deny("FINANCIAL_GATE_DRIFT")
@@ -138,7 +137,10 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
         _deny("CRIPTA_ACTOR_REQUIRED")
     with psycopg.connect(
         "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
-        options="-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000",
+        options=(
+            "-c default_transaction_read_only=on "
+            "-c statement_timeout=3000 -c lock_timeout=1000"
+        ),
     ) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         if db.execute(
@@ -164,13 +166,17 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
             ).read_flat_account(),
             clock=lambda: datetime.now(UTC),
         )
-        if db.execute("SELECT enabled FROM control.execution_gates WHERE mode='mainnet'").fetchone() != (False,):
+        if db.execute(
+            "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'"
+        ).fetchone() != (False,):
             _deny("MAINNET_GATE")
         financial = {"mainnet": 0}
         for name, query in (
-            ("permissions", "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled"),
+            ("permissions",
+             "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled"),
             ("arms", "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'"),
-            ("account_arms", "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'"),
+            ("account_arms",
+             "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'"),
             ("queued", "SELECT count(*) FROM runtime.trade_commands WHERE state='queued'"),
             ("running", "SELECT count(*) FROM runtime.trade_commands WHERE state='running'"),
         ):
