@@ -823,7 +823,8 @@ def _private_technical_sample(
                 or type(heartbeat) is not int
                 or not started < heartbeat <= now or now - heartbeat > 10):
             return None
-        account, connector = identity.get("trading_account_id"), identity.get("account_connector_id")
+        account = identity.get("trading_account_id")
+        connector = identity.get("account_connector_id")
         _need(isinstance(account, str) and _SUB.fullmatch(account) is not None
               and isinstance(connector, str) and re.fullmatch(r"ac-[0-9a-f]{32}", connector)
               is not None, "PRIVATE_STATUS_ACCOUNT_IDENTITY")

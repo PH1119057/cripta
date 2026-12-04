@@ -501,7 +501,7 @@ def test_adopted_resume_reuses_same_payload_and_never_replays_adoption():
     assert "_adopt_successor_with_retry" in ast.unparse(branch.orelse)
 
 
-@pytest.mark.parametrize("drift", [None, "owner", "financial", "cursor"])
+@pytest.mark.parametrize("drift", [None, "inventory", "owner", "financial", "cursor"])
 def test_retained_no_order_acceptance_does_not_depend_on_signed_collector(drift):
     d, e = initial()
     cursor = [0.0]
@@ -514,7 +514,11 @@ def test_retained_no_order_acceptance_does_not_depend_on_signed_collector(drift)
         if drift == "owner":
             s["owners"] = []
         elif drift == "financial":
-            db["financial"]["mainnet"] = 1
+            db["financial"]["mainnet"] = -1
+        elif drift == "inventory":
+            db["financial"]["queued"] = 1
+            db["financial"]["running"] = 2
+            db["counts"]["runtime.trade_commands"] += int(cursor[0])
         elif drift == "cursor":
             db["rows"][0]["last_publication_id"] = 399
         return s, db
@@ -528,7 +532,7 @@ def test_retained_no_order_acceptance_does_not_depend_on_signed_collector(drift)
             verification_scope="NO_ORDER_RETAINED",
             clock=lambda: BASE + timedelta(seconds=cursor[0]),
         )
-    if drift:
+    if drift not in (None, "inventory"):
         with pytest.raises(RuntimeError):
             run()
         assert all(phase != "RETAINED_STABILITY_ACCEPTED" for phase, _ in records)
@@ -559,3 +563,21 @@ def test_adopted_same_main_retry_only_after_typed_verified_rollback(adopted_roll
     write_history()
     with pytest.raises(RuntimeError, match="RETRY_REQUIRES_REPAIRED_SOURCE"):
         adapter._reconcile_adopted_rollback(*args)
+
+
+def test_no_order_resume_historical_inventory_can_progress(adopted_rollback):
+    adapter, args, _, _, _, _, _, _ = adopted_rollback
+    current = copy.deepcopy(args[-2])
+    current["financial"]["queued"] = 4
+    current["counts"]["strategy_exit.execution_requests"] += 2
+    current["counts"]["runtime.trade_commands"] += 3
+    result = adapter._reconcile_adopted_rollback(
+        *args[:-2], current, args[-1], technical_retained=True,
+    )
+    assert result[0] == 2
+    assert result[2].rows == current["rows"]
+    current["rows"][0]["last_publication_id"] = 1
+    with pytest.raises(RuntimeError):
+        adapter._reconcile_adopted_rollback(
+            *args[:-2], current, args[-1], technical_retained=True,
+        )

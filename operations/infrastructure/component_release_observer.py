@@ -319,7 +319,6 @@ def _identity(root: Path) -> dict[str, Any]:
 def _check_source(root: Path, session: str, producer: str) -> None:
     source = _read_probe(root, _SOURCE_PROBE)
     _need(source.get("state") == "ACTIVE"
-          and all(source.get(k) == 0 for k in ("gate", "permissions", "arms", "account_arms"))
           and _five_cursors_ready(source, {"session": session}, producer, datetime.now(UTC)),
           "OBSERVER_MARKETSOURCE_DRIFT")
 
@@ -384,16 +383,22 @@ def _observer_socket_owners(backend_pids: list[int]) -> list[dict[str, Any]]:
 
 def _reconcile_advanced_checkpoint(
     saved: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
+    *, technical_retained: bool = False,
 ) -> None:
     """A verified stopped rollback may have durably advanced, never rewind it."""
-    retained.validate_retained(saved, evidence)
+    retained.validate_retained(saved, evidence, technical_retained=technical_retained)
+    allowed = {"rows", "boundaries"}
+    if technical_retained:
+        allowed.update(("financial", "counts"))
+        gap.financial_observation(current)
     _need(set(saved) == set(current) and all(
-        saved[k] == current[k] for k in saved if k not in ("rows", "boundaries")
+        saved[k] == current[k] for k in saved if k not in allowed
     ), "OBSERVER_ADVANCED_CHECKPOINT_OTHER_DRIFT")
     _need(gap.validate_sample(
         current, saved, saved, session=evidence.session, producer=retained.PRODUCER,
         payload=evidence.payload, bootstrap_payload=evidence.bootstrap_payload,
         cutover=evidence.original_cutover, startup=True, contained=True,
+        technical_retained=technical_retained,
     ), "OBSERVER_ADVANCED_CHECKPOINT_LINEAGE")
     _need(set(current["boundaries"]) == set(saved["boundaries"]) == {"5", "15"}
           and all(gap.stamp(saved["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
@@ -512,6 +517,7 @@ def _reconcile_successor_attempt(
     old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
     retained_sha: str, git_bytes: Callable[..., bytes], *,
     historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
+    technical_retained: bool = False,
 ) -> int:
     """Require the exact original stopped state before retrying adoption."""
     _, events = _successor_retry_history(journal, request_sha, main, git_bytes)
@@ -530,7 +536,8 @@ def _reconcile_successor_attempt(
           and saved["retained_journal_sha256"] == retained_sha
           and historical_neighbors(saved["neighbors"], neighbors)
           and intent.get("baseline_sha256") == _hash(_json(saved["initial"]))
-          and saved["initial"] == initial
+          and (gap.retained_db_matches(saved["initial"], initial) if technical_retained
+               else saved["initial"] == initial)
           and initial["observer_locks"] == initial["owner_count"] == 0
           and not (backup / "adopted.json").exists()
           and not (backup / "adopted.json").is_symlink(),
@@ -628,6 +635,7 @@ def _reconcile_adopted_rollback(
     main: str, git_bytes: Callable[..., bytes], old: bytes, new: bytes,
     neighbors: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
     *, historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
+    technical_retained: bool = False,
 ) -> tuple[int, dict[str, Any], retained.RetainedEvidence, str]:
     events, starts = _adopted_rollback_history(journal, request_sha, main, git_bytes)
     saved_rows = []
@@ -663,7 +671,10 @@ def _reconcile_adopted_rollback(
                     payload=plan["payload"])
     previous = adopted
     for snapshot in [*saved_rows[1:], current]:
-        _reconcile_advanced_checkpoint(previous, snapshot, replace(proof, rows=previous["rows"]))
+        _reconcile_advanced_checkpoint(
+            previous, snapshot, replace(proof, rows=previous["rows"]),
+            technical_retained=technical_retained,
+        )
         previous = snapshot
     return len(starts) + 1, saved_rows[0], replace(proof, rows=current["rows"]), adopted_sha
 
@@ -911,8 +922,9 @@ def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
     prior = {**saved, "rows": receipt["last_checkpoints"], "transitions": receipt["transitions"]}
     gap.validate_sample(current, saved, prior, session=evidence.session, producer=plan["producer"],
                         payload=plan["baseline"], cutover=evidence.original_cutover,
-                        startup=True, contained=True)
-    retained.validate_retained(current, replace(evidence, rows=current["rows"]))
+                        startup=True, contained=True, technical_retained=True)
+    retained.validate_retained(current, replace(evidence, rows=current["rows"]),
+                               technical_retained=True)
 
 
 def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
@@ -953,8 +965,9 @@ import hashlib,json,sys
 from pathlib import Path
 import psycopg
 from operations.monitoring.r06_pg_only_entry import _bundles
-from operations.monitoring.r06_fresh_entry_boundary import _require_no_exposure_or_requests
-from operations.monitoring.r06_entry_resume import bridge_checkpoint_release
+from operations.monitoring.r06_entry_resume import (
+    bridge_checkpoint_release,_require_safe_existing_checkpoint_bridge,
+)
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     consumer_contract_digest,inspect_real_source_identity,register_real_source_compatibility,
 )
@@ -982,12 +995,9 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         assert c.execute("SELECT pg_try_advisory_xact_lock(hashtext("
                          "'R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))").fetchone()==(True,)
         stage="FINANCIAL_GATE"
-        _require_no_exposure_or_requests(c)
-        for sql in ("SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
-                    "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",
-                    "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
-                    "SELECT count(*) FROM runtime.trade_commands WHERE state IN ('queued','running')"):
-            assert c.execute(sql).fetchone()==(0,)
+        # This is the existing product's scoped DB bridge gate, not FLAT.
+        # It runs in the same transaction as the actual registration/bridge.
+        _require_safe_existing_checkpoint_bridge(c)
         stage="CURSOR_COMPARE"
         rows=[r[0] for r in c.execute("SELECT to_jsonb(c) FROM "
             "strategy_entry.p90_scoped_native_consumer_checkpoints c WHERE source_session_id=%s "
@@ -1215,6 +1225,7 @@ def run_observer_release(
         attempt, preadoption, resumed_evidence, adopted_sha = _reconcile_adopted_rollback(
             plan, journal, backup_root, request_sha, reviewed_main, git_bytes, old, new,
             neighbors, initial, evidence, historical_neighbors=historical_neighbors,
+            technical_retained=True,
         )
         _prior_accepted(plan, root, state_root, backup_root, preadoption, evidence)
         original_retained_rows = preadoption["rows"]
@@ -1236,7 +1247,7 @@ def run_observer_release(
             attempt = _reconcile_successor_attempt(
                 journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
                 initial, plan["retained_journal_sha256"], git_bytes,
-                historical_neighbors=historical_neighbors,
+                historical_neighbors=historical_neighbors, technical_retained=True,
             )
         else:
             attempt = _reconcile_observer_attempt(
@@ -1246,7 +1257,7 @@ def run_observer_release(
         # The consumed receipt remains immutable; only a reconciled new
         # stopped checkpoint is the baseline for the next acceptance window.
         evidence = replace(evidence, rows=initial["rows"])
-    retained.validate_retained(initial, evidence)
+    retained.validate_retained(initial, evidence, technical_retained=True)
     backup_dir = _observer_backup(backup_root, request_sha, attempt)
     backup_dir.mkdir(mode=0o700)
     _write(backup_dir / "prior.service", old, 0, 0o400)
@@ -1284,8 +1295,8 @@ def run_observer_release(
     def before() -> object:
         source_check()
         check_neighbors(neighbors)
-        _need(read_db() == initial, "OBSERVER_PRESTART_DB_DRIFT")
-        retained.validate_retained(initial, evidence)
+        _need(gap.retained_db_matches(read_db(), initial), "OBSERVER_PRESTART_DB_DRIFT")
+        retained.validate_retained(initial, evidence, technical_retained=True)
         _socket_preflight()
         _need(ObserverUnitBindings._read(unit_path) == old, "OBSERVER_PRIOR_UNIT_DRIFT")
         _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
@@ -1301,14 +1312,13 @@ def run_observer_release(
         check_neighbors(neighbors)
         _check_source(root, evidence.session, plan["producer"])
         db = read_db()
-        gap.financial_off(db)
-        _need(db["counts"] == initial["counts"], "OBSERVER_FINANCIAL_COUNTS_DRIFT")
+        gap.financial_observation(db)
         if _unit(_UNIT)["MainPID"] == "0":
             gap.validate_sample(
                 db, initial, previous, session=evidence.session,
                 producer=plan["producer"], payload=evidence.payload,
                 cutover=evidence.original_cutover, startup=True, contained=True,
-                bootstrap_payload=evidence.bootstrap_payload,
+                bootstrap_payload=evidence.bootstrap_payload, technical_retained=True,
             )
             _need(db["observer_locks"] == 0, "OBSERVER_ROLLBACK_OWNER_PRESENT")
             previous = db
@@ -1328,7 +1338,8 @@ def run_observer_release(
         def recheck_adoption() -> None:
             binding.before()
             source_check()
-            _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
+            _need(gap.retained_db_matches(read_db(), initial)
+                  and _protected_neighbors(sub) == neighbors,
                   "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
             _fresh_backup()
 
@@ -1354,7 +1365,7 @@ def run_observer_release(
         previous = initial
         evidence = replace(evidence, rows=initial["rows"], history=initial["history"],
                            payload=plan["payload"])
-        retained.validate_retained(initial, evidence)
+        retained.validate_retained(initial, evidence, technical_retained=True)
 
     def collect(*, startup: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
         nonlocal previous
@@ -1370,13 +1381,13 @@ def run_observer_release(
             _record(journal, "OBSERVER_SOCKET_OWNER_REJECTED", expected=identity, owners=owners)
             raise RuntimeError("COMPONENT_HOST_OBSERVER_SOCKET_OWNER_DRIFT")
         if startup and db["owner_count"] == 0:
-            retained.validate_retained(db, evidence)
+            retained.validate_retained(db, evidence, technical_retained=True)
             ready, status = False, {}
         else:
             gap.validate_sample(
                 db, initial, previous, session=evidence.session, producer=plan["producer"],
                 payload=root.name, cutover=evidence.original_cutover, startup=startup,
-                bootstrap_payload=evidence.bootstrap_payload,
+                bootstrap_payload=evidence.bootstrap_payload, technical_retained=True,
             )
             assert cutover is not None
             if startup:
@@ -1453,7 +1464,8 @@ def run_observer_release(
         "installed_commit": root.name, "loaded_commit": root.name, "identity": identity,
         "pid": identity["pid"], "process_start_ticks": identity["start_ticks"],
         "financial_mutation": False, "neighbors_unchanged": True,
-        "financial_counts_unchanged": True, "signed_identities_unchanged": None,
+        "financial_counts_unchanged": previous["counts"] == initial["counts"],
+        "signed_identities_unchanged": None,
         "exchange_readiness": "NOT_CHECKED_NO_ORDER_RETAINED",
         "registration": ("SUCCESSOR_APPEND_ONLY" if successor else "RETAINED_UNCHANGED"),
         "original_retained_checkpoints": original_retained_rows,

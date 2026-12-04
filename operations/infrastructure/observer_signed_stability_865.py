@@ -205,6 +205,7 @@ def structural_decision(
     identity: dict[str, Any],
     *,
     progressed: bool,
+    technical_retained: bool = False,
 ) -> str:
     """All non-signed sample predicates remain mandatory even during a wait.
 
@@ -230,7 +231,8 @@ def structural_decision(
         "account_arms",
         "queued",
         "running",
-    } or any(type(v) is not int or v != 0 for v in financial.values()):
+    } or any(type(v) is not int or v < 0 or (not technical_retained and v != 0)
+             for v in financial.values()):
         _deny("STABILITY_FINANCIAL_GATE_DRIFT")
     if not progressed:
         _deny("CHECKPOINT_PROGRESS_UNVERIFIED")
@@ -288,7 +290,10 @@ class SignedStabilityWindow:
         ):
             _deny("STABILITY_SAMPLE_GAP_UNVERIFIED")
         self.last_sample = monotonic_at
-        state = structural_decision(sample, self.identity, progressed=progressed)
+        state = structural_decision(
+            sample, self.identity, progressed=progressed,
+            technical_retained=self.verification_scope == "NO_ORDER_RETAINED",
+        )
         if self.verification_scope == "SIGNED":
             signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
         elif self.verification_scope == "NO_ORDER_RETAINED":

@@ -114,13 +114,15 @@ def journal_evidence(raw: bytes) -> RetainedEvidence:
     )
 
 
-def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> None:
-    """Stopped state must equal the rollback receipt, including existing registration."""
+def validate_retained(
+    snapshot: dict[str, Any], evidence: RetainedEvidence, *, technical_retained: bool = False,
+) -> None:
+    """Exact retained Observer lineage; trading inventory is not technical admission."""
     gap.require(
         snapshot["rows"] == evidence.rows
         and snapshot["transitions"] == evidence.transitions
         and snapshot["history"] == evidence.history
-        and snapshot["counts"] == evidence.counts,
+        and (technical_retained or snapshot["counts"] == evidence.counts),
         "RETAINED_BASELINE_DRIFT",
     )
     gap.require(
@@ -142,7 +144,7 @@ def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> N
             bootstrap_payload=evidence.bootstrap_payload,
             cutover=evidence.original_cutover,
             startup=True,
-            contained=True,
+            contained=True, technical_retained=technical_retained,
         ),
         "RETAINED_PROGRESS_MISSING",
     )
@@ -170,7 +172,8 @@ class RetainedResumeAcceptance:
     ) -> None:
         import copy
 
-        validate_retained(initial, evidence)
+        validate_retained(initial, evidence,
+                          technical_retained=verification_scope == "NO_ORDER_RETAINED")
         gap.require(identity["commit"] == evidence.payload, "RETAINED_LOADED_IDENTITY")
         self.initial = copy.deepcopy(initial)
         self.previous = copy.deepcopy(initial)
@@ -233,6 +236,7 @@ class RetainedResumeAcceptance:
             bootstrap_payload=self.evidence.bootstrap_payload,
             cutover=self.evidence.original_cutover,
             startup=False,
+            technical_retained=self.window.verification_scope == "NO_ORDER_RETAINED",
         )
         if self.recovery is not None:
             signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
