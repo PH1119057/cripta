@@ -9,16 +9,26 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from psycopg.rows import dict_row
+
+from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
 from bybit_workbench.market_data.source_required_feed_manifest import RequiredPublicFeed
 from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import ALLOWED_SYMBOLS
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     P90RealSourceCompatibilityUnverified,
     inspect_real_source_identity,
+)
+from bybit_workbench.universal_entry.r07_publication_provenance import (
+    _EPOCH_GUARD_LOCK_PREFIX,
+    require_r07_dispatch_epoch_guard,
 )
 from operations.monitoring.r06_entry_publication_shadow_probe import (
     EXISTING_P90_COLD_COUNTS,
@@ -240,9 +250,69 @@ def _require_safe_existing_checkpoint_bridge(connection: Any) -> None:
         raise R06ResumeBlocked("R06_RESUME_RELEASE_GATE_NOT_SAFE")
 
 
+@dataclass
+class _AdoptionEpochGuard:
+    connection: Any
+    session: str
+    producer: str
+    active: bool = True
+
+
+@contextmanager
+def guarded_adoption_transaction(
+    connection: Any, *, session: str, producer: str,
+) -> Iterator[_AdoptionEpochGuard]:
+    """Pin epoch identity before the SERIALIZABLE snapshot; allow native DML.
+
+    The existing R07 trigger fences epoch changes, not last_accepted_at.
+    Take its matching session-level shared lock on this SAME backend before
+    BEGIN; a transaction-level lock taken after the snapshot would permit a
+    stale ACTIVE proof. R07's table/trigger and xact-lock checks then protect
+    against DDL and epoch changes through COMMIT. No lifetime producer lock.
+    """
+    if (not connection.autocommit
+            or connection.info.transaction_status.name != "IDLE"):
+        raise R06ResumeBlocked("R06_ADOPTION_IDLE_CONNECTION_REQUIRED")
+    lock_key = _EPOCH_GUARD_LOCK_PREFIX + BYBIT_PUBLIC_MARKET_SOURCE_ID
+    acquired = connection.execute(
+        "SELECT pg_catalog.pg_try_advisory_lock_shared(pg_catalog.hashtextextended(%s,0))",
+        (lock_key,),
+    ).fetchone()
+    if acquired != (True,):
+        raise R06ResumeBlocked("R06_ADOPTION_SOURCE_EPOCH_LOCK_UNAVAILABLE")
+    try:
+        with connection.transaction():
+            connection.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
+            connection.execute("SET LOCAL TIME ZONE 'UTC'")
+            # This canonical guard locks the table before its first SELECT,
+            # verifies the deployed trigger and takes the same xact lock.
+            with connection.cursor(row_factory=dict_row) as cursor:
+                require_r07_dispatch_epoch_guard(cursor, {"strategy_id": MAIN_ID})
+            source = connection.execute(
+                "SELECT source_session_id,producer_release_commit FROM "
+                "analytics.native_public_trade_source_sessions "
+                "WHERE market_source_id=%s AND state='ACTIVE'",
+                (BYBIT_PUBLIC_MARKET_SOURCE_ID,),
+            ).fetchall()
+            if source != [(session, producer)]:
+                raise R06ResumeBlocked("R06_RESUME_SOURCE_EPOCH_CHANGED")
+            proof = _AdoptionEpochGuard(connection, session, producer)
+            try:
+                yield proof
+            finally:
+                proof.active = False
+    finally:
+        if connection.execute(
+            "SELECT pg_catalog.pg_advisory_unlock_shared(pg_catalog.hashtextextended(%s,0))",
+            (lock_key,),
+        ).fetchone() != (True,):
+            raise R06ResumeBlocked("R06_ADOPTION_SOURCE_EPOCH_UNLOCK_UNVERIFIED")
+
+
 def bridge_checkpoint_release(
     connection: Any, *, bundles: tuple[Any, ...], session: str,
     producer: str, target: str, source_checkout: Path,
+    source_epoch_guard: _AdoptionEpochGuard | None = None,
 ) -> None:
     """Attested atomic adoption of two EXISTING cursors, with durable audit.
 
@@ -258,10 +328,21 @@ def bridge_checkpoint_release(
         approved_releases = _approved_release_set(
             connection, bundles=bundles, target=target,
         )
+        # Ordinary legacy worker startup keeps its existing lock contract.
+        # The release owner can use the verified pre-snapshot epoch fence:
+        # KEY SHARE permits HOT heartbeat updates, while the R07 lock protects
+        # state and producer identity until the outer registration commits.
+        lock = "FOR SHARE"
+        if source_epoch_guard is not None:
+            if (not source_epoch_guard.active or source_epoch_guard.connection is not connection
+                    or source_epoch_guard.session != session
+                    or source_epoch_guard.producer != producer):
+                raise R06ResumeBlocked("R06_ADOPTION_SOURCE_EPOCH_PROOF_INVALID")
+            lock = "FOR KEY SHARE"
         source = connection.execute(
             "SELECT state,producer_release_commit FROM "
             "analytics.native_public_trade_source_sessions "
-            "WHERE source_session_id=%s FOR SHARE", (session,),
+            "WHERE source_session_id=%s " + lock, (session,),
         ).fetchone()
         if source != ("ACTIVE", producer):
             raise R06ResumeBlocked("R06_RESUME_SOURCE_EPOCH_CHANGED")
