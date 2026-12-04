@@ -48,6 +48,13 @@ Ubuntu production design ради unrelated Windows behavior. Default CI —
 Ubuntu/Python 3.12; Windows runner не является merge/release gate. Safety/
 financial/Exchange/identity/backup/rollback/ARM gates остаются обязательными.
 
+Directed component compatibility: ARCH §50.1.1 + DEV §50.6.1 + GLOSSARY §48.
+Только consumer проверяет объявленный upstream contract; provider не проверяет
+downstream versions. Release Controller — единственный writer registry.
+Legacy cohort digest/hard-coded commit allowlists/static compatibility JSON не
+расширять и не использовать как новую authority. Mismatch блокирует зависимую
+линию, а не обязан убивать процесс или несвязанные компоненты.
+
 Затем по task route:
 
 - Strategy / Entry / Exit / Execution -> `docs/TRADING_CONTOUR_RU*.md`

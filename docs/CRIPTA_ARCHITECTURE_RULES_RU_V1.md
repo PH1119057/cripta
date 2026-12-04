@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.16
-**Дата:** 2026-11-19
+**Версия:** 3.17
+**Дата:** 2026-12-04
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -1375,6 +1375,79 @@ Every deployed component requires an immutable, **component-local** executable a
 **Release invariants:** exact Git tree/CI, immutable content digest, dependency closure, per-component version, validated manifest/signature, no unexpected unit/role/DB/financial mutation, measured unaffected-service PID/NRestarts and fresh post-release behavior, exact rollback with old artifact and contract. Source sync, docs/research commits and Dashboard-presentation commits are not executable release triggers. Real OPEN position protection, signed Exchange inventory and financial ownership are preserved across all releases. **The existence of an OPEN position is not a ban on releasing software**: §44–46 allow deployment with positions/orders present, with the independent current protection and recovery contracts preserved. A flat Exchange inventory is never a prerequisite just to deploy.
 
 **Migration status:** `OWNER_DECISION=APPROVED`; `ARCHITECTURE_TARGET=CANON`; `LEGACY_MONOLITHIC_CORE_INSTALLER=STILL_INSTALLED`; `INDEPENDENT_COMPONENT_DEPLOY=NOT_IMPLEMENTED_YET` until exact tests, CI, per-service unit and artifact migration plus runtime verification. DEV §50.6 owns the release method; TC §4.15.2 protects the current P90 Entry/Gateway checkpoint; INDEX §19 routes Dashboard split. No LIVE changes follow from publishing this decision.
+
+#### 50.1.1 Directed component compatibility registry — OWNER DECISION 2026-12-04 (#865)
+
+**Problem being removed.** Independently deployed processes must not form an
+all-to-all release cohort. A digest of broad source trees, a hard-coded list of
+historical commits, or the presence of an unrelated registry row is not an API
+contract. A component must not terminate merely because another independently
+versioned component was released and has different executable bytes.
+
+**Canonical dependency direction:**
+
+```text
+CONSUMER -> REQUIRED CONTRACT -> PROVIDER
+```
+
+Only the consumer of data or a callable interface declares and verifies the
+provider contract it needs. A provider does not inspect or approve versions of
+its downstream consumers. A component that only publishes data has no right to
+block itself because an unrelated consumer is older/newer. Reverse and
+all-to-all checks are prohibited unless a separately named bidirectional
+protocol is physically proved; in that case each direction is still recorded
+as its own requirement.
+
+Compatibility is expressed by stable `contract_id`, semantic
+`contract_version`, canonical schema/behavior digest and bounded compatibility
+range. Git commit, artifact SHA256, dependency-closure digest and loaded path
+remain mandatory release identities, but **do not by themselves define
+interface compatibility**. Changing implementation bytes without changing a
+published contract cannot invalidate unrelated consumers. Changing a contract
+requires an explicit new contract version and old/new coexistence or a
+coordinated migration of its direct consumers.
+
+**Single authority:** the permanent Release Controller is the sole writer of
+the active component/deployment/contract compatibility state. It registers an
+immutable component release, its provided contracts, its required contracts
+and the selected deployment generation atomically with activation/rollback.
+Runtime services are read-only registry consumers. No service may append its
+own reviewed-commit allowlist, rewrite another component identity or promote a
+release to compatible by local guesswork.
+
+The authoritative registry belongs to the PostgreSQL control plane with
+normalized release/contract/dependency/deployment records and immutable audit
+events. Every installed component also receives a sealed component-local
+receipt sufficient to start and verify the exact selected generation when the
+database is temporarily unavailable. The registry is a release/readiness
+control plane, not a per-frame/per-trade hot-path lookup.
+
+**Failure containment:** an absent, incompatible, ambiguous or stale required
+provider contract yields `BLOCKED_INPUT_CONTRACT` only for the dependent
+functional lane. The process stays alive when it can safely publish health,
+alert and retry; it must not process incompatible input and must not create a
+new financial action. Unrelated lanes/components continue. Process exit is
+reserved for corruption, impossible self-identity, loss of an exclusive writer
+invariant or another separately documented condition where staying alive is
+itself unsafe. A compatibility mismatch alone is not such a condition.
+
+**Legacy boundary:**
+`strategy_entry.p90l90_real_source_release_compatibility`, broad
+`consumer_contract_digest()`, `_REVIEWED_HISTORICAL_CONSUMERS`, static
+`gateway_compatibility_865.json` and hard-coded component commits are
+transitional evidence for the current runtime. They may be read during a
+bounded migration, but must not be extended as the new authority or used to
+create additional all-to-all coupling. Current #865 Observer repairs remain
+component-local; they must not expand a common dispatcher/global source digest
+merely to make one component releasable.
+
+Migration is expand-first: create and backfill the directed registry, run old
+and new verification in shadow/parity, switch direct consumers one bounded
+component at a time, then remove legacy enforcement in a separate cleanup.
+Historical rows remain immutable audit evidence. DEV §50.6.1 owns the physical
+schema, permissions, rollout and acceptance. GLOSSARY §48 owns stable terms.
+Publishing this decision changes no production database, unit, process,
+financial gate, Exchange state or current release identity.
 
 ## 52. Generic REAL readiness recovery control plane — OWNER DECISION 2026-11-02 (Issue #343)
 

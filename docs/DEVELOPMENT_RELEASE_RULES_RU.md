@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.25 · 2026-12-03
+**Версия:** 2.26 · 2026-12-04
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2286,6 +2286,134 @@ postcheck: identity, consumer input progression, security, behavior
 **Implementation sequence:** (1) owner/changed-path inventory and pure fail-closed scope planner with tests; (2) immutable service bundle + per-unit pinned ExecStart and independent identity; (3) first safe bounded canary under LIVE-preserving gates; (4) generalize using the same mechanism to all service owners; (5) independent Dashboard projection/control isolation. An architectural document or planner alone cannot deploy and must be labelled `IMPLEMENTED_PARTIAL`.
 
 The current #849 architecture work is specifically **not** permission to change existing live Gateway, actual ARM sessions, Strategy settings, Exchange orders, PostgreSQL schema/roles, or deployed systemd units before each scoped stage has actor/path and rollback proof. Owner-approved architectural rewrite supersedes the former implicit assumption that every executable CORE delta requires a simultaneous full restart, without weakening baseline OpenAI/tool security, LIVE or Exchange protection.
+
+### 50.6.1 Directed compatibility registry: implementation and migration — OWNER DECISION 2026-12-04 (#865)
+
+ARCH §50.1.1 is the architecture authority. This section is the mandatory
+implementation/release route. The task is an architecture migration, not an
+incident-specific exemption for Observer/Gateway and not permission to restart
+the complete trading cohort.
+
+**Required logical model.** Exact physical names may follow repository SQL
+conventions, but the model must preserve these separate identities:
+
+```text
+component_release
+  component_id, release_id, source_commit, artifact_digest,
+  dependency_closure_digest, created_at, immutable metadata
+
+component_contract
+  component_id, release_id, direction(PROVIDES|REQUIRES), contract_id,
+  contract_version/range, schema_behavior_digest, optional flag
+
+deployment_generation
+  generation_id, component_id, release_id, state,
+  installed_at, activated_at, superseded_at, rollback_of
+
+compatibility_resolution
+  generation_id, consumer_component_id, requirement_id,
+  selected_provider_component_id/release_id/contract_id/version,
+  resolution, reason, checked_at
+
+compatibility_event
+  append-only controller audit of prepare/activate/rollback/resolve
+```
+
+Equivalent normalized tables are allowed; one overloaded table with an
+undirected cohort digest is not. Historical releases/contracts/events are
+immutable. Active selection is serialized by the release lock and transaction.
+Runtime roles receive only the minimum `SELECT` needed for their own
+requirements and active provider resolutions. Migration/controller writer uses
+the separately verified migration/control actor; application processes do not
+receive registry DML. Test fixture grants do not substitute for production ACL
+proof.
+
+**Resolver contract.** Resolve only declared outbound requirements of the
+exact consumer. Ignore unrelated components and registry rows. Required
+contract version/range and canonical schema/behavior digest must match one
+active provider in the same selected deployment generation. An optional
+requirement may report DEGRADED without enabling unavailable behavior. Zero,
+multiple, stale, unsealed or identity-mismatched providers are typed failures.
+Executable commit/digest attests the selected artifact; it never silently
+widens the compatible contract range.
+
+**Release Controller transaction.** The generic component rail must:
+
+1. prepare an immutable component artifact and manifest;
+2. validate provided/required contracts against the current active graph;
+3. prove every affected direct consumer and list unaffected components;
+4. write a candidate generation and sealed local receipts without activation;
+5. activate component identity plus compatible graph atomically, or restore the
+   previous generation/receipts exactly;
+6. restart only units whose executable artifact or required contract selection
+   actually changes;
+7. verify loaded identity, direct input progression, status behavior and
+   untouched-neighbor PID/NRestarts;
+8. retain previous immutable release and append-only audit for rollback.
+
+No runtime component registers itself. No deploy script edits hard-coded commit
+lists or static JSON to make a candidate pass. A source sync/merge is not an
+activation. Registry DDL uses backward-compatible expand/contract migration,
+bounded locks/timeouts, backup/restore proof and the actor/path rules of §§5.1,
+19.1–19.4.
+
+**Failure behavior.** A consumer with an incompatible required input publishes
+machine-readable `BLOCKED_INPUT_CONTRACT` including consumer, requirement,
+observed provider and expected range/digest. It stops only that dependent lane,
+creates no new financial action, keeps health/alert/retry available, and does
+not terminate unrelated providers or consumers. Existing-position protection,
+Exit and reconciliation continue under their owners. Tests must prove that a
+provider never reads downstream consumer versions and that an unrelated
+registry row cannot alter its behavior.
+
+**Bounded migration sequence (maximum two cohesive PRs):**
+
+- **PR A — expand + migrate:** additive schema/ACL, pure resolver, controller
+  writer/receipts, backfill from verified installed/loaded identities, shadow
+  comparison with legacy decisions, and migration of the exact #865 direct
+  consumers. Legacy enforcement remains available for rollback but receives no
+  new authority.
+- **PR B — contract cleanup:** only after PR A exact deploy and runtime
+  acceptance, remove runtime enforcement and release-time writes of broad
+  cohort digests/hard-coded historical allowlists/static compatibility JSON;
+  retain immutable historical audit/migration evidence.
+
+Do not split these into one PR per component, one controller per incident or
+status-only tasks. A proven prerequisite belongs to the same PR until a real
+owner/risk boundary requires PR B. PR A may be delivered component-by-component
+inside one generic rail, but acceptance remains one causal task.
+
+**Acceptance matrix:**
+
+- implementation-only change with unchanged contract keeps all consumers
+  compatible;
+- provider contract expansion supports old and new direct consumers during
+  coexistence;
+- breaking provider contract blocks only declared dependent lanes;
+- downstream consumer update cannot invalidate its provider;
+- unrelated component/row/digest cannot block Observer, Exit, Private Runtime,
+  MarketSource, Entry or Gateway;
+- ambiguous/missing/stale provider is fail-closed for new financial actions but
+  process health and unrelated existing-position protection remain alive;
+- partial registry write, controller crash, activation failure and rollback
+  restore the previous exact generation and receipts;
+- DB unavailable at start uses only a valid sealed receipt and reports degraded
+  control-plane status; it never invents a new resolution;
+- forged/stale receipt, wrong loaded artifact and registry/receipt divergence
+  are rejected;
+- Linux/Python 3.12 targeted+impacted tests, disposable PostgreSQL migration/
+  ACL/rollback, exact CI, installed/loaded identity and production runtime
+  stability pass. Windows is not a gate under §50.7.
+
+Until PR A is deployed and accepted:
+
+```text
+DIRECTED_COMPATIBILITY_REGISTRY = CANON_APPROVED_IMPLEMENTATION_PENDING
+LEGACY_COHORT_COMPATIBILITY     = TRANSITIONAL_CURRENT_RUNTIME
+```
+
+Do not claim the target DEPLOYED because docs, SQL, resolver tests or CI pass.
+MAP and Issue #865 hold dated implementation/deploy evidence.
 
 ## 50.7 Lean owner-operated repair and component release — OWNER DECISION 2026-12-03
 

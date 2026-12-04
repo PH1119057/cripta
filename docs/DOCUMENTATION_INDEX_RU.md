@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.72
-**Дата:** 2026-12-03
+**Версия:** 3.73
+**Дата:** 2026-12-04
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -2139,3 +2139,38 @@ of this stabilization cycle or any Strategy/version/account/risk scope change.
 Project Source remains 11 files; no paths, mandatory pre-read or routing
 change. README, AGENTS and the derived Project Instructions bootstrap are
 synchronized only as pointers to this exact exception.
+
+
+## 87. Directed component compatibility registry — OWNER DECISION 2026-12-04 (#865)
+
+Owner approved replacement of all-to-all release-cohort compatibility with
+directed `consumer -> required contract -> provider` verification. This is an
+architecture correction required before further implementation of the new
+component-compatibility design.
+
+Canonical owners:
+
+- architecture, dependency direction, failure containment and legacy boundary:
+  `ARCH §50.1.1`;
+- schema/ACL/controller migration, two-PR sequence and acceptance:
+  `DEVELOPMENT_RELEASE §50.6.1`;
+- stable terms: `GLOSSARY §48`;
+- dated physical implementation status: `CURRENT_PROJECT_MAP §42` and Issue
+  `#865`.
+
+The provider never validates downstream consumer versions. Code commit/artifact
+digest remains release identity, not interface compatibility. Only Release
+Controller writes the registry/deployment generation. A mismatch blocks only
+the dependent input lane and new dependent financial actions; it does not by
+itself terminate unrelated processes. Existing broad cohort digest, historical
+commit allowlists and static compatibility JSON are transitional and must not
+be extended as new authority.
+
+Implementation uses at most two cohesive PRs: expand+directed migration, then
+legacy enforcement cleanup after exact runtime acceptance. Documentation merge
+does not create tables, deploy code, restart services, change Exchange/DB/live
+state or close #865.
+
+Project Source remains the same 11 files. No file path, mandatory BASE read or
+task routing changes. README, AGENTS and derived Project Instructions bootstrap
+are synchronized so a new executor reaches this decision before CORE mutation.
