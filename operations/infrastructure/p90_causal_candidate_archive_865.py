@@ -266,6 +266,29 @@ def _inventory_digest(repo: Path, sha: str) -> str:
     return hashlib.sha256("".join("\t".join(r) + "\n" for r in sorted(rows)).encode()).hexdigest()
 
 
+def _verify_rehearsed_source_bytes(repo: Path, candidate: Path, sha: str) -> None:
+    # The venv and identity marker now exist; compare every original Git
+    # blob rather than applying the pre-build empty-closure path-set check.
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "-z", sha, "--", *_FILES],
+        timeout=20,
+    )
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        path = candidate / name.decode()
+        if (kind != "blob" or mode not in ("100644", "100755")
+                or path.resolve() != path or not path.is_file()
+                or bool(path.stat().st_mode & 0o111) != (mode == "100755")):
+            raise CandidateBlocked("CANDIDATE_REHEARSED_BLOB_IDENTITY")
+        data = path.read_bytes()
+        actual = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        if actual != oid:
+            raise CandidateBlocked("CANDIDATE_REHEARSED_BLOB_DRIFT")
+
+
 def _require_stopped_test_cluster() -> None:
     root = Path("/data/cripta/research/testenvs/p90_causal_pg16")
     data, socket = root / "cluster", root / "socket"
@@ -333,7 +356,7 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             _run_candidate(candidate, sha, run_id)
             _require_stopped_test_cluster()
-            _verify_archive(candidate, sha, repo)
+            _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
                 raise CandidateBlocked("CANDIDATE_GIT_INVENTORY_CHANGED")
             log = _PARENT / "runs" / (run_id + ".preflight.log")

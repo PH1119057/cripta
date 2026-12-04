@@ -750,8 +750,9 @@ def run_observer_release(
         historical.PAYLOAD = plan["payload"]
 
     def read_db() -> dict[str, Any]:
-        probe_root = root if root.exists() else root.parent / plan["baseline"]
-        return _db(probe_root, evidence.session, include_bridges=successor)
+        if successor:
+            return _db(root, evidence.session, include_bridges=True)
+        return _db(root, evidence.session)
     journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")
     loaded_marker = owner / "journal" / (root.name + ".loaded.json")
     if journal.exists():
@@ -782,7 +783,6 @@ def run_observer_release(
         _need(status["source_commit"] == plan["baseline"] and status["observer_ready"] is False
               and status["trading_effect"] == "NONE" and status["state"] == "BLOCKED",
               "OBSERVER_SUCCESSOR_PRIOR_STATUS")
-        _prior_accepted(plan, root, state_root, backup_root, read_db(), evidence)
         new = _prepare_successor(plan, reviewed_main, git_bytes, root, old)
     else:
         new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
@@ -841,26 +841,6 @@ def run_observer_release(
                 attempt=attempt, prior_outcome="EXACT_ROLLBACK_RECONCILED",
                 prior_journal_sha256=_hash(journal.read_bytes()))
 
-    if successor:
-        source_check()
-        check = _ready_signed(private_root, sub)
-        _, checked_at = _signed_state(check)
-        rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
-        _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
-              "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
-        _fresh_backup()
-        _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
-        _adopt_successor(root, plan, initial)
-        adopted = read_db()
-        _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"])
-        _write(backup_dir / "adopted.json", _json(adopted), 0, 0o600)
-        _record(journal, "SUCCESSOR_ADOPTED", adopted_sha256=_hash(_json(adopted)))
-        initial = adopted
-        previous = initial
-        evidence = replace(evidence, rows=initial["rows"], history=initial["history"],
-                           payload=plan["payload"])
-        retained.validate_retained(initial, evidence)
-
     def record(phase: str) -> None:
         nonlocal cutover
         if phase == "DEPLOY_START_INTENT":
@@ -895,7 +875,7 @@ def run_observer_release(
             db = read_db()
             gap.validate_sample(
                 db, initial, previous, session=evidence.session,
-                producer=plan["producer"], payload=root.name,
+                producer=plan["producer"], payload=evidence.payload,
                 cutover=evidence.original_cutover, startup=True, contained=True,
                 bootstrap_payload=evidence.bootstrap_payload,
             )
@@ -907,6 +887,29 @@ def run_observer_release(
         signed_check=signed_check, neighbor_check=check_neighbors,
         prior_commit=plan["baseline"] if successor else None,
     )
+
+    if successor:
+        # Prove the complete physical stop graph, prior binding, signed
+        # safety, and exact candidate before append-only DB adoption.
+        binding.before()
+        source_check()
+        check = _ready_signed(private_root, sub)
+        _, checked_at = _signed_state(check)
+        rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
+        _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
+              "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
+        _fresh_backup()
+        _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
+        _adopt_successor(root, plan, initial)
+        adopted = read_db()
+        _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"])
+        _write(backup_dir / "adopted.json", _json(adopted), 0, 0o600)
+        _record(journal, "SUCCESSOR_ADOPTED", adopted_sha256=_hash(_json(adopted)))
+        initial = adopted
+        previous = initial
+        evidence = replace(evidence, rows=initial["rows"], history=initial["history"],
+                           payload=plan["payload"])
+        retained.validate_retained(initial, evidence)
 
     def sample_signed() -> dict[str, Any]:
         proof = _signed(private_root)
