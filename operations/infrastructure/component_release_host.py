@@ -517,17 +517,34 @@ def _fresh_backup() -> dict[str, Any]:
 
 def _cripta_read(
     root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
+    observer_signed: bool = False,
 ) -> str:
     _need(0 < output_limit <= 131072, "READ_OUTPUT_BOUNDS")
-    result = subprocess.run([
-        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
-        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
-        "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
-        "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
-        "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-        "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
-    ], capture_output=True, text=True, timeout=45, env=_ENV)
-    _need(result.returncode == 0 and len(result.stdout) <= output_limit, "CRIPTA_READ_UNVERIFIED")
+    try:
+        result = subprocess.run([
+            "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+            *(["--expand-environment=no"] if observer_signed else []),
+            "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+            "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
+            "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
+            "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+            "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
+        ], capture_output=True, text=True, timeout=45, env=_ENV)
+    except subprocess.TimeoutExpired:
+        if observer_signed:
+            raise RuntimeError("COMPONENT_HOST_OBSERVER_SIGNED_READ_TIMEOUT") from None
+        raise
+    if observer_signed:
+        if result.returncode:
+            failures = re.findall(
+                r"(?m)^OBSERVER_SIGNED_READER_FAILURE:([A-Z0-9_]{1,80})$", result.stderr,
+            )
+            code = failures[0] if len(failures) == 1 else "CHILD_UNCLASSIFIED"
+            raise RuntimeError("COMPONENT_HOST_OBSERVER_SIGNED_" + code)
+        _need(len(result.stdout) <= output_limit, "OBSERVER_SIGNED_OUTPUT_BOUNDS")
+    else:
+        _need(result.returncode == 0 and len(result.stdout) <= output_limit,
+              "CRIPTA_READ_UNVERIFIED")
     return result.stdout
 
 
@@ -567,6 +584,83 @@ def _signed(root: Path) -> dict[str, Any]:
     ))
     _need(isinstance(value, dict), "SIGNED_READ_FORMAT")
     return value
+
+
+def _observer_signed_program(sources: dict[str, str]) -> str:
+    """Only the two fixed reviewed helper blobs; no caller-supplied program."""
+    _need(set(sources) == {name.removesuffix(".py") for name in _SIGNED_HELPERS},
+          "OBSERVER_SIGNED_HELPER_SET")
+    for name, source in sources.items():
+        _need(0 < len(source) <= 65536, "OBSERVER_SIGNED_HELPER_BOUNDS")
+        compile(source, name, "exec")
+    return (
+        "import json,re,sys,types\n"
+        "try:\n"
+        "    sources=" + repr(sources) + "\n"
+        "    for name in ('component_release_exit_signed_preflight',"
+        "'component_release_signed_evidence'):\n"
+        "        if name in sys.modules: raise RuntimeError('IMPORT_PREEXISTING')\n"
+        "        module=types.ModuleType(name)\n"
+        "        sys.modules[name]=module\n"
+        "        exec(compile(sources[name],name,'exec'),module.__dict__)\n"
+        "    result=sys.modules['component_release_signed_evidence']."
+        "collect_component_signed_evidence_once(observer_release=True)\n"
+        "    print(json.dumps(result,sort_keys=True))\n"
+        "except Exception as exc:\n"
+        "    code=str(exc).replace(':','_')\n"
+        "    if not re.fullmatch(r'(?:P90_PRIVATE_IPC_|COMPONENT_SIGNED_EVIDENCE_|"
+        "EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,60}',code) or len(code)>80:\n"
+        "        code='CHILD_UNCLASSIFIED'\n"
+        "    print('OBSERVER_SIGNED_READER_FAILURE:'+code,file=sys.stderr,flush=True)\n"
+        "    raise SystemExit(1) from None\n"
+    )
+
+
+def _observer_signed_reader(
+    root: Path, main: str, git_bytes: Callable[..., bytes],
+) -> Callable[[], dict[str, Any]]:
+    """Use the verified management helpers with the sealed private client ABI.
+
+    No change to provider code, installed client bytes or credential actor.
+    Re-attest the entire pinned signed-client tree and dependency identity
+    before executing the exact Git-reviewed helper program as cripta.
+    """
+    _protected(root, directory=True)
+    manifest_path = root / "COMPONENT_MANIFEST.json"
+    _protected(manifest_path)
+    manifest = json.loads(manifest_path.read_bytes())
+    client = root / "signed-client"
+    _protected(client, directory=True)
+    expected = {name: digest for name, digest in manifest["files"].items()
+                if name.startswith("signed-client/")}
+    actual = set()
+    for path in client.rglob("*"):
+        _protected(path, directory=path.is_dir())
+        if not path.is_dir():
+            name = path.relative_to(root).as_posix()
+            actual.add(name)
+            _need(name in expected and _hash(path.read_bytes()) == expected[name],
+                  "OBSERVER_SIGNED_CLIENT_BYTES")
+    _need(actual == set(expected) and all("signed-client/" + name in actual
+                                         for name in _SIGNED_HELPERS),
+          "OBSERVER_SIGNED_CLIENT_INVENTORY")
+    _verify_venv(root / ".venv", manifest["dependency_fingerprint"])
+    sources = {
+        name.removesuffix(".py"): git_bytes(
+            "show", main + ":operations/infrastructure/" + name,
+        ).decode("utf-8") for name in _SIGNED_HELPERS
+    }
+    program = _observer_signed_program(sources)
+
+    def read() -> dict[str, Any]:
+        value = json.loads(_cripta_read(
+            root, str(client / "src") + ":" + str(client), ["-c", program],
+            observer_signed=True,
+        ))
+        _need(isinstance(value, dict), "OBSERVER_SIGNED_READ_FORMAT")
+        return value
+
+    return read
 
 
 def _signed_state(value: dict[str, Any]) -> tuple[str, datetime]:
@@ -638,13 +732,15 @@ def _status_ready(
     return True
 
 
-def _ready_signed(root: Path, sub: str) -> dict[str, Any]:
+def _ready_signed(
+    root: Path, sub: str, *, reader: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     generation = _private_generation(sub)
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
         if _status_ready(sub, generation):
-            proof = _signed(root)
+            proof = reader() if reader is not None else _signed(root)
             state, _ = _signed_state(proof)
             _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
             if (state == "SIGNED_FLAT" and time.monotonic() <= deadline
@@ -780,17 +876,20 @@ def run_component_release(
                 root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
                 for unit in units:
                     _loaded(unit, root, _PRIVATE, commit=plan["payload"])
-                _ready_signed(root, sub)
                 if observer_requested:
                     _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
                           == last["artifact_sha256"], "PRIVATE_ACCEPTED_ARTIFACT_DRIFT")
+                    signed_read = _observer_signed_reader(root, reviewed_main, git_bytes)
+                    _ready_signed(root, sub, reader=signed_read)
                     adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
                     return str(adapter.run_observer_release(
                         git_bytes("show", reviewed_main + ":" + observer_path),
                         reviewed_main=reviewed_main, git_bytes=git_bytes,
                         source_check=source_check, state_root=state_root,
                         backup_root=backup_root, private_root=root, sub=sub,
+                        signed_read=signed_read,
                     ))
+                _ready_signed(root, sub)
                 return "COMPONENT_ALREADY_ACCEPTED"
         _need(not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
         legacy = _LEGACY / "releases" / plan["baseline"]

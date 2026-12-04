@@ -229,3 +229,65 @@ def test_execstart_reload_metadata_is_not_component_identity():
     after = copy.deepcopy(saved)
     after["units"]["worker"]["config_sha256"]["unit"] = "changed"
     assert not host._neighbor_prior_matches(saved, after)
+
+
+def test_reviewed_observer_signed_program_uses_both_fixed_helpers_and_redacts():
+    import subprocess
+
+    sources = {
+        "component_release_exit_signed_preflight": "PROOF = 'fixture'\n",
+        "component_release_signed_evidence": (
+            "from component_release_exit_signed_preflight import PROOF\n"
+            "def collect_component_signed_evidence_once(*, observer_release):\n"
+            "    assert observer_release\n"
+            "    return {'fixture': PROOF}\n"
+        ),
+    }
+    program = host._observer_signed_program(sources)
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", program],
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0 and json.loads(result.stdout) == {"fixture": "fixture"}
+    for message, token in (
+        ("P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE", "P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE"),
+        ("arbitrary private data", "CHILD_UNCLASSIFIED"),
+    ):
+        sources["component_release_signed_evidence"] = (
+            "def collect_component_signed_evidence_once(*, observer_release):\n"
+            f"    raise RuntimeError({message!r})\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", host._observer_signed_program(sources)],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.strip() == "OBSERVER_SIGNED_READER_FAILURE:" + token
+
+
+def test_observer_signed_launcher_preserves_actor_and_failure_token(monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    def launch(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(
+            returncode=1, stdout="", stderr=(
+                "OBSERVER_SIGNED_READER_FAILURE:P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE\n"
+                "arbitrary private data"
+            ),
+        )
+
+    monkeypatch.setattr(host.subprocess, "run", launch)
+    with pytest.raises(RuntimeError, match=(
+        "^COMPONENT_HOST_OBSERVER_SIGNED_P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE$"
+    )):
+        host._cripta_read(Path("/fixture"), "/fixture/client", ["-c", "fixture"],
+                          observer_signed=True)
+    command, kwargs = calls[0]
+    assert "--expand-environment=no" in command
+    assert "--property=User=cripta" in command and "--property=Group=cripta" in command
+    assert "--property=ProtectSystem=strict" in command
+    assert "--property=TimeoutStartSec=40" in command
+    assert kwargs["timeout"] == 45

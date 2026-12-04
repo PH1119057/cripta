@@ -348,7 +348,9 @@ def _compare_recovery_snapshots(
     }
 
 
-def collect_current_signed_exit_preflight_once() -> dict[str, object]:
+def collect_current_signed_exit_preflight_once(
+    *, proof_timeout: float = 8.0, parallel_accounts: bool = False,
+) -> dict[str, object]:
     """No-argument credential-local GET/SELECT; no POST or trading action."""
     if sys.platform != "linux":
         _deny("ACTOR_NOT_CRIPTA")
@@ -377,6 +379,7 @@ def collect_current_signed_exit_preflight_once() -> dict[str, object]:
         load_active_strategy_bundles,
     )
     from bybit_workbench.universal_exit.p90l90_real_private_ipc import (
+        P90PrivateIpcUnverified,
         P90PrivateProofClient,
     )
     from bybit_workbench.universal_exit.p90l90_real_position_provider import (
@@ -410,14 +413,23 @@ def collect_current_signed_exit_preflight_once() -> dict[str, object]:
             routes = read_p90_real_account_routes(
                 connection, bundles=bundles, at=datetime.now(UTC),
             )
-            proofs: list[Any] = []
-            for route in (routes.main, routes.sub):
-                proof = P90PrivateProofClient(
+            def read_recovery(route: Any) -> Any:
+                return P90PrivateProofClient(
                     account=route.trading_account_id,
                     connector=route.account_connector_id,
-                    timeout_seconds=8.0,
+                    timeout_seconds=proof_timeout,
                 ).read_recovery_account()
-                proofs.append(proof)
+
+            pair = (routes.main, routes.sub)
+            if parallel_accounts:
+                # Distinct credential-local workers, no shared DB connection
+                # in either thread; both independent proofs still required.
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    proofs = list(executor.map(read_recovery, pair))
+            else:
+                proofs = [read_recovery(route) for route in pair]
             signed = _check_signed_exit_account_pair(
                 routes=routes, proofs=tuple(proofs),
                 observed_at=datetime.now(UTC),
@@ -447,5 +459,9 @@ def collect_current_signed_exit_preflight_once() -> dict[str, object]:
         if isinstance(exc, ValueError) and str(exc).startswith(
             "EXIT_SIGNED_PREFLIGHT_"
         ):
+            raise
+        if parallel_accounts and isinstance(exc, P90PrivateIpcUnverified):
+            # Reviewed management caller exposes only allowlisted machine
+            # tokens, never raw transport/credential/DB details.
             raise
         _deny("CREDENTIAL_LOCAL_PROOF_OR_DB_UNAVAILABLE")

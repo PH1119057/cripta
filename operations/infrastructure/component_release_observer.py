@@ -388,8 +388,8 @@ def _reconcile_advanced_checkpoint(
     ), "OBSERVER_ADVANCED_CHECKPOINT_OTHER_DRIFT")
     _need(gap.validate_sample(
         current, saved, saved, session=evidence.session, producer=retained.PRODUCER,
-        payload=retained.PAYLOAD, cutover=evidence.original_cutover,
-        startup=True, contained=True,
+        payload=evidence.payload, bootstrap_payload=evidence.bootstrap_payload,
+        cutover=evidence.original_cutover, startup=True, contained=True,
     ), "OBSERVER_ADVANCED_CHECKPOINT_LINEAGE")
     _need(set(current["boundaries"]) == set(saved["boundaries"]) == {"5", "15"}
           and all(gap.stamp(saved["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
@@ -531,6 +531,111 @@ def _reconcile_successor_attempt(
           and not (backup / "adopted.json").is_symlink(),
           "OBSERVER_SUCCESSOR_PRIOR_ADOPTION_DRIFT")
     return attempt + 1
+
+
+def _adopted_rollback_history(
+    journal: Path, request_sha: str, main: str, git_bytes: Callable[..., bytes],
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """Reconcile a committed adoption followed by a verified service rollback.
+
+    Registration and bridges are permanent. Re-entry is allowed only on a
+    reviewed repaired main, after exact rollback, never by replaying adoption.
+    """
+    _protected(journal)
+    raw = journal.read_bytes().splitlines(keepends=True)
+    events = [json.loads(line) for line in raw]
+    starts = [i for i, row in enumerate(events) if row["phase"] == "ADMISSION"]
+    _need(bool(starts) and starts[0] == 0, "OBSERVER_ADOPTED_ADMISSION")
+    mains: set[str] = set()
+    adopted_sha = ""
+    deploy = [
+        "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+        "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+        "DEPLOY_SIGNED_VERIFIED", "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+    ]
+    rollback = [
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+        "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+        "ROLLBACK_IDENTITY_VERIFIED", "ROLLBACK_SIGNED_VERIFIED",
+        "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    for number, start in enumerate(starts, 1):
+        end = starts[number] if number < len(starts) else len(events)
+        segment = events[start:end]
+        admission = segment[0]
+        prior_main = admission.get("main", "")
+        _need(admission.get("request_sha256") == request_sha
+              and re.fullmatch(r"[0-9a-f]{40}", prior_main) is not None
+              and prior_main != main and prior_main not in mains,
+              "OBSERVER_ADOPTED_RETRY_REQUIRES_REPAIRED_SOURCE")
+        git_bytes("merge-base", "--is-ancestor", prior_main, main)
+        mains.add(prior_main)
+        phases = [row["phase"] for row in segment]
+        if number == 1:
+            _need(phases[1:3] == ["SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTED"],
+                  "OBSERVER_ADOPTED_INTENT_HISTORY")
+            adopted_sha = segment[2].get("adopted_sha256", "")
+            _need(re.fullmatch(r"[0-9a-f]{64}", adopted_sha) is not None,
+                  "OBSERVER_ADOPTED_RECEIPT_HASH")
+            offset = 3
+        else:
+            _need(admission.get("attempt") == number
+                  and admission.get("prior_outcome") == "EXACT_ADOPTED_ROLLBACK_RECONCILED"
+                  and admission.get("prior_journal_sha256") == _hash(b"".join(raw[:start]))
+                  and phases[1:2] == ["SUCCESSOR_ADOPTION_RETAINED"]
+                  and segment[1].get("adopted_sha256") == adopted_sha,
+                  "OBSERVER_ADOPTED_RETRY_HISTORY")
+            offset = 2
+        _need(phases[offset:offset + len(deploy)] == deploy
+              and phases[-len(rollback):] == rollback, "OBSERVER_ADOPTED_ROLLBACK_HISTORY")
+        middle = phases[offset + len(deploy):-len(rollback)]
+        _need(bool(middle) and middle[-1].startswith("COMPONENT_FAILURE_CAUSE:")
+              and all(p in {"OBSERVER_STARTUP_SAMPLE", "RETAINED_STABILITY_SAMPLE"}
+                      for p in middle[:-1]), "OBSERVER_ADOPTED_ACCEPTANCE_HISTORY")
+    return events, starts
+
+
+def _reconcile_adopted_rollback(
+    plan: dict[str, Any], journal: Path, backup_root: Path, request_sha: str,
+    main: str, git_bytes: Callable[..., bytes], old: bytes, new: bytes,
+    neighbors: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
+) -> tuple[int, dict[str, Any], retained.RetainedEvidence, str]:
+    events, starts = _adopted_rollback_history(journal, request_sha, main, git_bytes)
+    saved_rows = []
+    for number, start in enumerate(starts, 1):
+        backup = _observer_backup(backup_root, request_sha, number)
+        _protected(backup, directory=True)
+        _protected(backup / "manifest.json")
+        _protected(backup / "prior.service")
+        saved = json.loads((backup / "manifest.json").read_bytes())
+        _need(saved["main"] == events[start]["main"]
+              and saved["prior_unit_sha256"] == _hash(old)
+              and saved["candidate_unit_sha256"] == _hash(new)
+              and (backup / "prior.service").read_bytes() == old
+              and saved["retained_journal_sha256"] == plan["retained_journal_sha256"]
+              and saved["neighbors"] == neighbors, "OBSERVER_ADOPTED_ROLLBACK_DRIFT")
+        saved_rows.append(saved["initial"])
+        adopted_path = backup / "adopted.json"
+        if number == 1:
+            _protected(adopted_path)
+            adopted = json.loads(adopted_path.read_bytes())
+            adopted_sha = _hash(_json(adopted))
+            _need(events[1]["baseline_sha256"] == _hash(_json(saved["initial"]))
+                  and events[2]["adopted_sha256"] == adopted_sha,
+                  "OBSERVER_ADOPTED_RECEIPT_DRIFT")
+            _validate_successor_adoption(saved["initial"], adopted,
+                                         plan["baseline"], plan["payload"])
+        else:
+            _need(not adopted_path.exists() and not adopted_path.is_symlink(),
+                  "OBSERVER_ADOPTED_DUPLICATE_RECEIPT")
+    assert saved_rows
+    proof = replace(evidence, rows=adopted["rows"], history=adopted["history"],
+                    payload=plan["payload"])
+    previous = adopted
+    for snapshot in [*saved_rows[1:], current]:
+        _reconcile_advanced_checkpoint(previous, snapshot, replace(proof, rows=previous["rows"]))
+        previous = snapshot
+    return len(starts) + 1, saved_rows[0], replace(proof, rows=current["rows"]), adopted_sha
 
 
 def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
@@ -977,8 +1082,15 @@ def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
     private_root: Path, sub: str,
+    signed_read: Callable[[], dict[str, Any]] | None = None,
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
+    def read_signed() -> dict[str, Any]:
+        return signed_read() if signed_read is not None else _signed(private_root)
+
+    def ready_signed() -> dict[str, Any]:
+        return _ready_signed(private_root, sub, reader=read_signed)
+
     plan = parse_observer_request(raw)
     successor = plan["schema_version"] in (2, 3)
     source_check()
@@ -999,15 +1111,19 @@ def run_observer_release(
         return _db(root, evidence.session)
     journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")
     loaded_marker = owner / "journal" / (root.name + ".loaded.json")
+    adopted_resume = False
     if journal.exists():
         _protected(journal)
-        last = json.loads(journal.read_bytes().splitlines()[-1])
+        history = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        last = history[-1]
+        adopted_resume = successor and any(row["phase"] == "SUCCESSOR_ADOPTED"
+                                           for row in history)
         if last["phase"] == "OBSERVER_RELEASE_COMMITTED":
             _protected(loaded_marker)
             receipt = json.loads(loaded_marker.read_bytes())
             _need(receipt["loaded_commit"] == root.name and receipt["identity"] == _identity(root),
                   "OBSERVER_ACCEPTED_IDENTITY_DRIFT")
-            _ready_signed(private_root, sub)
+            ready_signed()
             return "COMPONENT_ALREADY_ACCEPTED"
     _need(not loaded_marker.exists() and not loaded_marker.is_symlink(),
           "OBSERVER_PRIOR_RECEIPT_PRESENT")
@@ -1023,12 +1139,22 @@ def run_observer_release(
           "OBSERVER_PRIOR_INACTIVE_IDENTITY")
     staged_main = None
     if successor:
-        if journal.exists():
+        if adopted_resume:
+            history, _ = _adopted_rollback_history(journal, _hash(raw), reviewed_main, git_bytes)
+            staged_main = history[0]["main"]
+        elif journal.exists():
             staged_main, _ = _successor_retry_history(journal, _hash(raw), reviewed_main, git_bytes)
         status = json.loads(historical._STATUS.read_bytes())
-        _need(status["source_commit"] == plan["baseline"] and status["observer_ready"] is False
-              and status["trading_effect"] == "NONE" and status["state"] == "BLOCKED",
-              "OBSERVER_SUCCESSOR_PRIOR_STATUS")
+        if adopted_resume:
+            # This is a historical stopped-generation status, NOT current
+            # readiness. Actual PID=0 and old binding were verified above.
+            _need(status["source_commit"] == plan["payload"]
+                  and status["observer_epoch_id"] == evidence.session
+                  and status["trading_effect"] == "NONE", "OBSERVER_ADOPTED_PRIOR_STATUS")
+        else:
+            _need(status["source_commit"] == plan["baseline"] and status["observer_ready"] is False
+                  and status["trading_effect"] == "NONE" and status["state"] == "BLOCKED",
+                  "OBSERVER_SUCCESSOR_PRIOR_STATUS")
         new = _prepare_successor(plan, reviewed_main, git_bytes, root, old, staged_main=staged_main)
     else:
         new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
@@ -1036,7 +1162,7 @@ def run_observer_release(
     backup = _fresh_backup()
     _socket_preflight()
     initial = read_db()
-    if successor:
+    if successor and not adopted_resume:
         _prior_accepted(plan, root, state_root, backup_root, initial, evidence)
         evidence = replace(evidence, rows=initial["rows"])
     original_retained_rows = evidence.rows
@@ -1048,7 +1174,7 @@ def run_observer_release(
           and preflight["producer"] == plan["producer"] and preflight["bundles"] == 2
           and set(preflight["symbols"]) == _SYMBOLS, "OBSERVER_CANDIDATE_PREFLIGHT")
     neighbors = _protected_neighbors(sub)
-    signed_before = _ready_signed(private_root, sub)
+    signed_before = ready_signed()
     _, at = _signed_state(signed_before)
     rolling = RollingSignedRecovery(signed_before["recovery_snapshot"], observed_at=at)
     previous = initial
@@ -1059,16 +1185,30 @@ def run_observer_release(
     _protected(backup_root, directory=True)
     attempt = 1
     superseded_sha = None
+    adopted_sha = None
+    preadoption = initial
+    if adopted_resume:
+        attempt, preadoption, resumed_evidence, adopted_sha = _reconcile_adopted_rollback(
+            plan, journal, backup_root, request_sha, reviewed_main, git_bytes, old, new,
+            neighbors, initial, evidence,
+        )
+        _prior_accepted(plan, root, state_root, backup_root, preadoption, evidence)
+        original_retained_rows = preadoption["rows"]
+        evidence = resumed_evidence
     if plan["schema_version"] == 3:
         superseded_sha = _reconcile_superseded_adoption(
-            plan, root, state_root, backup_root, reviewed_main, git_bytes, old, neighbors, initial,
+            plan, root, state_root, backup_root, reviewed_main, git_bytes, old, neighbors,
+            preadoption,
         )
     if journal.exists():
         if superseded_sha is not None:
             first = json.loads(journal.read_bytes().splitlines()[0])
             _need(first.get("superseded_journal_sha256") == superseded_sha,
                   "OBSERVER_SUPERSEDED_JOURNAL_DRIFT")
-        if successor:
+        if adopted_resume:
+            # Exact adopted receipt and monotone stopped state already proved.
+            pass
+        elif successor:
             attempt = _reconcile_successor_attempt(
                 journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
                 initial, plan["retained_journal_sha256"], git_bytes,
@@ -1101,8 +1241,10 @@ def run_observer_release(
         _syncdir(state_root)
     else:
         _record(journal, "ADMISSION", main=reviewed_main, request_sha256=request_sha,
-                attempt=attempt, prior_outcome=("EXACT_ADOPTION_RECONCILED" if successor
-                                                else "EXACT_ROLLBACK_RECONCILED"),
+                attempt=attempt, prior_outcome=(
+                    "EXACT_ADOPTED_ROLLBACK_RECONCILED" if adopted_resume else
+                    "EXACT_ADOPTION_RECONCILED" if successor else "EXACT_ROLLBACK_RECONCILED"
+                ),
                 prior_journal_sha256=_hash(journal.read_bytes()))
 
     def record(phase: str) -> None:
@@ -1132,7 +1274,7 @@ def run_observer_release(
     def signed_check() -> None:
         nonlocal previous
         check_neighbors(neighbors)
-        current = _ready_signed(private_root, sub)
+        current = ready_signed()
         _, observed_at = _signed_state(current)
         rolling.refresh(current["recovery_snapshot"], observed_at=observed_at)
         if _unit(_UNIT)["MainPID"] == "0":
@@ -1152,13 +1294,16 @@ def run_observer_release(
         prior_commit=plan["baseline"] if successor else None,
     )
 
-    if successor:
+    if adopted_resume:
+        _need(adopted_sha is not None, "OBSERVER_ADOPTED_RECEIPT_MISSING")
+        _record(journal, "SUCCESSOR_ADOPTION_RETAINED", adopted_sha256=adopted_sha)
+    elif successor:
         # Prove the complete physical stop graph, prior binding, signed
         # safety, and exact candidate before append-only DB adoption.
         def recheck_adoption() -> None:
             binding.before()
             source_check()
-            check = _ready_signed(private_root, sub)
+            check = ready_signed()
             _, checked_at = _signed_state(check)
             rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
             _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
@@ -1190,7 +1335,7 @@ def run_observer_release(
         retained.validate_retained(initial, evidence)
 
     def sample_signed() -> dict[str, Any]:
-        proof = _signed(private_root)
+        proof = read_signed()
         decision, observed_at = _signed_state(proof)
         if decision == "SIGNED_FLAT":
             rolling.refresh(proof["recovery_snapshot"], observed_at=observed_at)
