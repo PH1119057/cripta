@@ -383,3 +383,20 @@ def test_private_successor_rejects_unaccepted_prior_receipt(tmp_path, monkeypatc
 
     with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_RECEIPT"):
         host._verify_prior_successor(p, "7" * 40, git, tmp_path, ())
+
+
+def test_successor_rehearsal_accepts_exact_sealed_worktree_receipt_only():
+    p = successor_plan()
+    parent = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+    path = parent / "runs/20261205T000000Z_1234567890.json"
+    receipt = {
+        "mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+        "github_tree_inventory_sha256": "a" * 64,
+        "candidate_root": str(parent / p["rehearsal_commit"]),
+    }
+    assert host._rehearsal_mode_verified(p, receipt, path)
+    assert not host._rehearsal_mode_verified(plan(), receipt, path)
+    for patch in ({"mode": "UNKNOWN"}, {"github_tree_inventory_sha256": "bad"},
+                  {"candidate_root": "/tmp/not-the-candidate"}):
+        assert not host._rehearsal_mode_verified(p, {**receipt, **patch}, path)
+    assert not host._rehearsal_mode_verified(p, receipt, Path("/tmp/runs/receipt.json"))

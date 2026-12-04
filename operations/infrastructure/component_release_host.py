@@ -144,6 +144,12 @@ def verify_source_scope(
             _need(git_bytes("show", plan["payload"] + ":" + path)
                   == git_bytes("show", plan["client_payload"] + ":" + path),
                   "SUCCESSOR_CLIENT_ABI_DRIFT")
+        for path in (
+            "operations/infrastructure/p90_causal_candidate_archive_865.py",
+            "tests/test_p90_causal_release_preflight_865.py",
+        ):
+            _need(git_bytes("show", plan["rehearsal_commit"] + ":" + path)
+                  == git_bytes("show", main + ":" + path), "SUCCESSOR_REHEARSAL_TOOL_DRIFT")
 
 
 def verify_successor_prior_plan(
@@ -158,6 +164,23 @@ def verify_successor_prior_plan(
     _need(plan["helper_commit"] == helper_commit, "SUCCESSOR_HELPER_DRIFT")
 
 
+def _rehearsal_mode_verified(plan: dict[str, Any], receipt: dict[str, Any], path: Path) -> bool:
+    mode = receipt.get("mode")
+    reconstructed = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+    if plan["schema_version"] == 1:
+        return mode == reconstructed
+    # The canonical isolated worktree runner verifies the exact Git tree
+    # before and after testing, seals the same log and proves test PG stopped.
+    # Its distinct mode is not mislabeled as a protected-main reconstruction.
+    inventory = receipt.get("github_tree_inventory_sha256")
+    return (
+        mode in (reconstructed, "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL")
+        and path.parent.parent.name == "p90_causal_candidate_865"
+        and isinstance(inventory, str) and _DIGEST.fullmatch(inventory) is not None
+        and receipt.get("candidate_root") == str(path.parent.parent / plan["rehearsal_commit"])
+    )
+
+
 def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> None:
     """Reuse the pinned offline C0/C1/C2 only for unchanged worker/IPC bytes."""
     parent = Path("/data/cripta/research/testenvs")
@@ -169,7 +192,7 @@ def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> N
     receipt = json.loads(raw)
     _need(receipt.get("expected_commit") == plan["rehearsal_commit"]
           and receipt.get("state") == "PASS" and receipt.get("test_cluster_stopped") is True
-          and receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+          and _rehearsal_mode_verified(plan, receipt, path)
           and all(receipt.get(k) is False for k in (
               "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
               "exchange_mutation",
