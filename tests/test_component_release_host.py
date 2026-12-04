@@ -436,7 +436,8 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
             return b"observer" if observer_requested else b""
         if args[1] == accepted_main + ":operations/infrastructure/component_release_request.json":
             return b"wrong" if drift == "request" else raw
-        assert args[1] == main + ":operations/infrastructure/component_release_observer_request.json"
+        assert args[1] == (main + ":operations/infrastructure/"
+                           "component_release_observer_request.json")
         return b"observer request"
 
     def forbidden(*_args, **_kwargs):
@@ -502,7 +503,8 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
             run()
         assert "observer-own-admission" not in calls
     else:
-        expected = "COMPONENT_RUNTIME_ACCEPTED" if observer_requested else "COMPONENT_ALREADY_ACCEPTED"
+        expected = ("COMPONENT_RUNTIME_ACCEPTED" if observer_requested
+                    else "COMPONENT_ALREADY_ACCEPTED")
         assert run() == expected
         assert calls[0] == "artifact" and len(calls) == (4 if observer_requested else 3)
         assert ("observer-own-admission" in calls) is observer_requested
