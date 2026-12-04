@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -20,6 +22,7 @@ from pathlib import Path
 from uuid import uuid4
 
 _REPO = Path("/data/cripta/research/worktrees/p90_causal_c2_865_20261119")
+_REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
 _PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _FILES = (
@@ -63,9 +66,9 @@ def _path_owned(path: Path, *, create: bool = False):
         raise CandidateBlocked("EXPECTED_PRIVATE_OWNER_MODE")
 
 
-def _archive(candidate: Path, sha: str):
+def _archive(candidate: Path, sha: str, repo: Path = _REPO):
     git = subprocess.Popen(
-        ["git", "-C", str(_REPO), "archive", "--format=tar", sha, "--", *_FILES],
+        ["git", "-C", str(repo), "archive", "--format=tar", sha, "--", *_FILES],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -90,11 +93,11 @@ def _archive(candidate: Path, sha: str):
             git.wait()
 
 
-def _verify_archive(candidate: Path, sha: str):
+def _verify_archive(candidate: Path, sha: str, repo: Path = _REPO):
     cmd = [
         sys.executable,
-        str(_REPO / "operations/infrastructure/verify_release_candidate_git.py"),
-        "--repo", str(_REPO), "--commit", sha,
+        str(repo / "operations/infrastructure/verify_release_candidate_git.py"),
+        "--repo", str(repo), "--commit", sha,
         "--candidate", str(candidate), "--label", "runtime",
     ]
     for root in _FILES:
@@ -245,7 +248,79 @@ def _run_candidate(candidate: Path, sha: str, run_id: str):
     return output
 
 
-def run(sha: str) -> int:
+def _inventory_digest(repo: Path, sha: str) -> str:
+    rows = []
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "-z", sha, "--", *_FILES],
+        timeout=20,
+    )
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        if kind != "blob" or mode not in ("100644", "100755") or not _SHA.fullmatch(oid):
+            raise CandidateBlocked("CANDIDATE_INVENTORY_TYPE")
+        rows.append((name.decode(), mode, oid))
+    if not rows or len({r[0] for r in rows}) != len(rows):
+        raise CandidateBlocked("CANDIDATE_INVENTORY_INVALID")
+    return hashlib.sha256("".join("\t".join(r) + "\n" for r in sorted(rows)).encode()).hexdigest()
+
+
+def _seal_archive_file(path: Path, *, executable: bool | None = None) -> None:
+    """Remove inherited group/other write only on own exact regular artifacts."""
+    info = path.lstat()
+    if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or (executable is not None and bool(info.st_mode & 0o111) != executable)):
+        raise CandidateBlocked("CANDIDATE_ARTIFACT_SEAL_IDENTITY")
+    with path.open("rb") as handle:
+        actual = os.fstat(handle.fileno())
+        if (actual.st_dev, actual.st_ino, actual.st_mode) != (
+            info.st_dev, info.st_ino, info.st_mode,
+        ):
+            raise CandidateBlocked("CANDIDATE_ARTIFACT_SEAL_DRIFT")
+        os.fchmod(handle.fileno(), stat.S_IMODE(actual.st_mode) & ~0o022)
+
+
+def _verify_rehearsed_source_bytes(repo: Path, candidate: Path, sha: str) -> None:
+    # The venv and identity marker now exist; compare every original Git
+    # blob rather than applying the pre-build empty-closure path-set check.
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "-z", sha, "--", *_FILES],
+        timeout=20,
+    )
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        meta, name = item.split(b"\t", 1)
+        mode, kind, oid = meta.decode().split()
+        path = candidate / name.decode()
+        if (kind != "blob" or mode not in ("100644", "100755")
+                or path.resolve() != path or not path.is_file()
+                or bool(path.stat().st_mode & 0o111) != (mode == "100755")):
+            raise CandidateBlocked("CANDIDATE_REHEARSED_BLOB_IDENTITY")
+        data = path.read_bytes()
+        actual = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        if actual != oid:
+            raise CandidateBlocked("CANDIDATE_REHEARSED_BLOB_DRIFT")
+        _seal_archive_file(path, executable=mode == "100755")
+
+
+def _require_stopped_test_cluster() -> None:
+    root = Path("/data/cripta/research/testenvs/p90_causal_pg16")
+    data, socket = root / "cluster", root / "socket"
+    for path in (root, data, socket):
+        _path_owned(path)
+    status = subprocess.run(
+        ["/usr/lib/postgresql/16/bin/pg_ctl", "-D", str(data), "status"],
+        capture_output=True, timeout=12, check=False,
+    )
+    if status.returncode != 3 or (data / "postmaster.pid").exists() or list(socket.iterdir()):
+        raise CandidateBlocked("CANDIDATE_TEST_CLUSTER_NOT_STOPPED")
+
+
+def run(sha: str, reviewed_main: str | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -261,16 +336,24 @@ def run(sha: str) -> int:
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
-        if _REPO.is_symlink() or not _REPO.is_dir():
+        repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
+        if repo.resolve() != repo or not repo.is_dir():
             raise CandidateBlocked("WORKTREE_INVALID")
-        head = _checked(
-            ["git", "-C", str(_REPO), "rev-parse", "HEAD"], timeout=20,
-        )
+        head = _checked(["git", "-C", str(repo), "rev-parse", "HEAD"], timeout=20)
         dirty = _checked(
-            ["git", "-C", str(_REPO), "status", "--porcelain=v1"], timeout=20,
+            ["git", "-C", str(repo), "status", "--porcelain=v1"], timeout=20,
         )
-        if head != sha or dirty:
+        expected_head = sha if reviewed_main is None else reviewed_main
+        if not _SHA.fullmatch(expected_head) or head != expected_head or dirty:
             raise CandidateBlocked("WORKTREE_SHA_OR_CLEAN_MISMATCH")
+        if reviewed_main is not None:
+            # No checkout or fetch: reviewed protected main already contains
+            # the exact immutable component payload as an ancestor.
+            _checked(["git", "-C", str(repo), "merge-base", "--is-ancestor",
+                      sha, reviewed_main], timeout=20)
+            manifest["reviewed_main"] = reviewed_main
+            manifest["mode"] = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+        manifest["github_tree_inventory_sha256"] = _inventory_digest(repo, sha)
         _path_owned(_PARENT.parent)
         _path_owned(_PARENT, create=True)
         if shutil.disk_usage(_PARENT).free < 2 * 1024**3:
@@ -285,12 +368,23 @@ def run(sha: str) -> int:
                 raise CandidateBlocked("CANDIDATE_ALREADY_EXISTS_RECONCILE")
             _path_owned(candidate, create=True)
             print("CANDIDATE_ARCHIVE=START exact_sha=" + sha, flush=True)
-            _archive(candidate, sha)
-            _verify_archive(candidate, sha)
-            (candidate / "INSTALLED_COMMIT").write_text(sha + "\n")
+            _archive(candidate, sha, repo)
+            _verify_archive(candidate, sha, repo)
+            marker = candidate / "INSTALLED_COMMIT"
+            marker.write_text(sha + "\n")
+            _seal_archive_file(marker, executable=False)
+            _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             _run_candidate(candidate, sha, run_id)
-            manifest["preflight_log"] = str(_PARENT / "runs" / (run_id + ".preflight.log"))
+            _require_stopped_test_cluster()
+            _verify_rehearsed_source_bytes(repo, candidate, sha)
+            if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
+                raise CandidateBlocked("CANDIDATE_GIT_INVENTORY_CHANGED")
+            log = _PARENT / "runs" / (run_id + ".preflight.log")
+            _seal_archive_file(log, executable=False)
+            manifest["preflight_log"] = str(log)
+            manifest["preflight_log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            manifest["test_cluster_stopped"] = True
             manifest["state"] = "PASS"
             manifest["candidate_root"] = str(candidate)
             print("CANDIDATE_OFFLINE_END_TO_END=PASS", flush=True)
@@ -310,6 +404,7 @@ def run(sha: str) -> int:
             final = runs / (run_id + ".json")
             tmp = final.with_suffix(".tmp")
             tmp.write_text(json.dumps(manifest, sort_keys=True, indent=2))
+            _seal_archive_file(tmp, executable=False)
             os.replace(tmp, final)
             print("CANDIDATE_MANIFEST=" + str(final), flush=True)
         os.umask(previous_mask)
@@ -319,8 +414,9 @@ def run(sha: str) -> int:
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-commit", required=True)
+    parser.add_argument("--reviewed-main")
     options = parser.parse_args(argv)
-    return run(options.expected_commit)
+    return run(options.expected_commit, options.reviewed_main)
 
 
 if __name__ == "__main__":
