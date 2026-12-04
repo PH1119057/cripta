@@ -517,3 +517,77 @@ def test_guarded_adoption_child_uses_exact_same_connection_and_proof():
         "{'source_epoch_guard': proof} if guarded else {}"
     )
     assert "with boundary as proof:" in observer._ADOPTION_BODY
+
+
+def test_superseded_adoption_requires_exact_prior_request_and_unchanged_db(
+    tmp_path, monkeypatch,
+):
+    args, original, backup, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
+    _, _, _, main, old, prior_unit, neighbors, initial, _, _ = args
+    prior = json.loads((Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes())
+    prior.pop("superseded_request_sha256")
+    prior["schema_version"] = 2
+    prior["payload"] = "b" * 40
+    raw = observer._json(prior)
+    request = observer._hash(raw)
+    plan = {**prior, "schema_version": 3, "payload": "f" * 40,
+            "superseded_request_sha256": request}
+    events[0]["request_sha256"] = request
+    journal = tmp_path / ("observer-component-" + request + ".jsonl")
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    original_bytes = journal.read_bytes()
+    target_backup = observer._observer_backup(tmp_path, request, 1)
+    backup.rename(target_backup)
+    saved = json.loads((target_backup / "manifest.json").read_bytes())
+    saved["retained_journal_sha256"] = plan["retained_journal_sha256"]
+    (target_backup / "manifest.json").write_bytes(observer._json(saved))
+    root = tmp_path / "components" / "releases" / plan["payload"]
+    seen = []
+
+    def git_bytes(*params):
+        if params[0] == "show":
+            assert params[1] == original + ":" + observer._REQUEST
+            return raw
+        if params[0] == "diff":
+            return (observer._RESUME + "\n").encode()
+        assert params[0] == "merge-base"
+        return b""
+
+    def prepare(old_plan, reviewed_main, git, previous_root, previous_unit, *, staged_main):
+        assert old_plan == prior and reviewed_main == main and git is git_bytes
+        assert previous_root == root.parent / prior["payload"]
+        assert previous_unit == old and staged_main == original
+        seen.append(previous_root)
+        return prior_unit
+
+    monkeypatch.setattr(observer, "_prepare_successor", prepare)
+    call = (plan, root, tmp_path, tmp_path, main, git_bytes, old, neighbors)
+    assert observer._reconcile_superseded_adoption(*call, initial) == (
+        observer._hash(original_bytes)
+    )
+    assert seen == [root.parent / prior["payload"]]
+    assert journal.read_bytes() == original_bytes
+    assert (target_backup / "prior.service").read_bytes() == old
+    with pytest.raises(RuntimeError, match="PRIOR_ADOPTION_DRIFT"):
+        observer._reconcile_superseded_adoption(
+            *call, {**initial, "bridge_rows": ["old", "unexpected"]},
+        )
+    with pytest.raises(RuntimeError, match="SUPERSEDED_REQUEST_SCOPE"):
+        observer._reconcile_superseded_adoption(
+            {**plan, "source_session": "0" * 32}, *call[1:], initial,
+        )
+
+
+def test_candidate_archive_seal_only_removes_writable_group_and_other_bits(tmp_path):
+    builder = importlib.import_module("p90_causal_candidate_archive_865")
+    for mode, executable in ((0o660, False), (0o770, True)):
+        path = tmp_path / str(mode)
+        path.write_bytes(b"exact archive bytes")
+        path.chmod(mode)
+        builder._seal_archive_file(path, executable=executable)
+        assert path.stat().st_mode & 0o777 == mode & ~0o022
+        assert path.read_bytes() == b"exact archive bytes"
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(builder.CandidateBlocked, match="ARTIFACT_SEAL_IDENTITY"):
+        builder._seal_archive_file(link)
