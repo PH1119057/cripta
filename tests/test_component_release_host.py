@@ -679,3 +679,36 @@ def test_unavailable_recovery_observation_does_not_assert_flat(monkeypatch):
     assert result["accounts"] == [{"state": "NOT_VERIFIED"}, {"state": "NOT_VERIFIED"}]
     assert result["financial_readiness"] == "NOT_CHECKED"
     assert result["history_recovery"] == "NOT_ATTESTED_BY_INSTALLER"
+
+
+def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, monkeypatch):
+    import importlib
+
+    adapter = importlib.import_module("component_release_observer")
+    root = Path(host.__file__).parent
+    raw = (root / "component_release_request.json").read_bytes()
+    selected = (root / "component_release_observer_request.json").read_bytes()
+    main = "a" * 40
+    lock = tmp_path / "lock"
+    lock.touch()
+    calls = []
+
+    def git(*args):
+        assert args[0] == "show" and args[1].startswith(main + ":")
+        return (root / Path(args[1].split(":", 1)[1]).name).read_bytes()
+
+    def stop_at_parser(request):
+        assert request == selected
+        calls.append("actual-adapter-entered")
+        raise RuntimeError("TEST_STOP_BEFORE_HOST_EFFECTS")
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: None)
+    monkeypatch.setattr(host, "_load_observer_adapter", lambda *_a: adapter)
+    monkeypatch.setattr(adapter, "parse_observer_request", stop_at_parser)
+    with pytest.raises(RuntimeError, match="TEST_STOP_BEFORE_HOST_EFFECTS"):
+        host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=lambda: None,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+    assert calls == ["actual-adapter-entered"]

@@ -863,7 +863,6 @@ def _reconcile_superseded_adoption(
     main: str, git_bytes: Callable[..., bytes], old: bytes,
     neighbors: dict[str, Any], initial: dict[str, Any], *,
     historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
-    timing: ReleaseTiming | None = None,
 ) -> str:
     """Bind the new immutable payload to the abandoned, unchanged attempt."""
     request_sha = plan["superseded_request_sha256"]
@@ -1126,6 +1125,7 @@ def run_observer_release(
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
     sub: str,
     historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
+    timing: ReleaseTiming | None = None,
 ) -> str:
     """Existing no-order retained epoch; never creates a new financial epoch."""
     timing = timing or ReleaseTiming(startup_seconds=660)
