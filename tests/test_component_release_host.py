@@ -401,11 +401,8 @@ def test_successor_rehearsal_accepts_exact_sealed_worktree_receipt_only():
         assert not host._rehearsal_mode_verified(p, {**receipt, **patch}, path)
     assert not host._rehearsal_mode_verified(p, receipt, Path("/tmp/runs/receipt.json"))
 
-@pytest.mark.parametrize("observer_requested", [False, True])
 @pytest.mark.parametrize("drift", [None, "request", "manifest", "binding", "loaded"])
-def test_committed_private_handoff_reuses_receipt_without_startup(
-    tmp_path, monkeypatch, observer_requested, drift,
-):
+def test_committed_private_reuses_receipt_without_startup(tmp_path, monkeypatch, drift):
     from types import SimpleNamespace
 
     p = successor_plan()
@@ -432,13 +429,9 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
         if args[0] == "merge-base":
             assert args == ("merge-base", "--is-ancestor", accepted_main, main)
             return b""
-        if args[0] == "ls-tree":
-            return b"observer" if observer_requested else b""
-        if args[1] == accepted_main + ":operations/infrastructure/component_release_request.json":
-            return b"wrong" if drift == "request" else raw
-        assert args[1] == (main + ":operations/infrastructure/"
-                           "component_release_observer_request.json")
-        return b"observer request"
+        assert args == ("show", accepted_main + ":operations/infrastructure/"
+                        "component_release_request.json")
+        return b"wrong" if drift == "request" else raw
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("completed private release must not rerun candidate or signed admission")
@@ -458,12 +451,6 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
         assert fingerprint == p["dependency_fingerprint"] and actual == manifest
         calls.append("artifact")
 
-    def run_observer(request, **kwargs):
-        assert request == b"observer request" and kwargs["sub"] == p["sub_account"]
-        assert "signed_read" not in kwargs and "private_root" not in kwargs
-        calls.append("observer-own-admission")
-        return "COMPONENT_RUNTIME_ACCEPTED"
-
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     monkeypatch.setattr(host.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=107))
     monkeypatch.setattr(host, "_protected", lambda *_a, **_k: None)
@@ -481,10 +468,7 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
     monkeypatch.setattr(host, "verify_rehearsal", forbidden)
     monkeypatch.setattr(host, "_ready_signed", forbidden)
     monkeypatch.setattr(host, "_observer_signed_reader", forbidden)
-    monkeypatch.setattr(
-        host, "_load_observer_adapter",
-        lambda *_a: SimpleNamespace(run_observer_release=run_observer),
-    )
+    monkeypatch.setattr(host, "_load_observer_adapter", forbidden)
 
     def run():
         return host.run_component_release(
@@ -501,13 +485,9 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
         }[drift]
         with pytest.raises(RuntimeError, match=code):
             run()
-        assert "observer-own-admission" not in calls
     else:
-        expected = ("COMPONENT_RUNTIME_ACCEPTED" if observer_requested
-                    else "COMPONENT_ALREADY_ACCEPTED")
-        assert run() == expected
-        assert calls[0] == "artifact" and len(calls) == (4 if observer_requested else 3)
-        assert ("observer-own-admission" in calls) is observer_requested
+        assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert calls[0] == "artifact" and len(calls) == 3
 
 
 
@@ -566,3 +546,67 @@ def test_only_receipt_proven_neighbor_transition_is_admitted(drift):
         saved, current, plan=p, prior_units=prior, processes=processes,
         dependent_verified=drift != "dependent",
     ) is (drift is None)
+
+
+@pytest.mark.parametrize("drift", [None, "digest", "selection", "scope"])
+def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatch, drift):
+    from types import SimpleNamespace
+
+    main = "a" * 40
+    selected = b"exact Observer request"
+    selection = {
+        "schema_version": 3, "component": "ENTRY_OBSERVER",
+        "sub_account": successor_plan()["sub_account"],
+        "historical_private_request_commit": "b" * 40,
+        "request_sha256": host._hash(selected) if drift != "digest" else "0" * 64,
+    }
+    if drift == "scope":
+        selection["component"] = "POSTGRESQL"
+    raw = host._json(selection)
+    lock = tmp_path / "lock"
+    lock.touch()
+
+    def git(*args):
+        assert args[0] == "show"
+        if args[1] == main + ":operations/infrastructure/component_release_request.json":
+            return b"wrong" if drift == "selection" else raw
+        assert args[1] == (main + ":operations/infrastructure/"
+                           "component_release_observer_request.json")
+        return selected
+
+    def forbidden(*_a, **_kw):
+        pytest.fail("selected Observer must not read unrelated private admission")
+
+    def run_observer(request, **kwargs):
+        assert request == selected and kwargs["sub"] == selection["sub_account"]
+        unchanged = {"units": {}, "global": "same"}
+        assert kwargs["historical_neighbors"](unchanged, unchanged)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: None)
+    for name in ("_ready_signed", "_accepted_private_root", "verify_source_scope",
+                 "verify_rehearsal", "_observer_signed_reader"):
+        monkeypatch.setattr(host, name, forbidden)
+    monkeypatch.setattr(host, "_load_observer_adapter",
+                        lambda *_a: SimpleNamespace(run_observer_release=run_observer))
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=lambda: None,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+    if drift:
+        with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_"):
+            run()
+    else:
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+
+
+def test_repository_selected_request_matches_exact_observer_request_bytes():
+    root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
+    selection = host._selected_observer_request((root / "component_release_request.json").read_bytes())
+    assert selection is not None
+    assert selection["request_sha256"] == host._hash(
+        (root / "component_release_observer_request.json").read_bytes(),
+    )

@@ -1135,11 +1135,93 @@ def _historical_neighbor_matcher(
     return matches
 
 
+def _selected_observer_request(raw: bytes) -> dict[str, Any] | None:
+    _need(len(raw) <= 16384, "REQUEST_BOUNDS")
+    value = json.loads(raw)
+    if not isinstance(value, dict) or value.get("schema_version") != 3:
+        return None
+    _need(type(value["schema_version"]) is int
+          and set(value) == {"schema_version", "component", "request_sha256",
+                             "sub_account", "historical_private_request_commit"}
+          and value["component"] == "ENTRY_OBSERVER",
+          "SELECTED_COMPONENT_SCOPE")
+    _need(isinstance(value["request_sha256"], str)
+          and _DIGEST.fullmatch(value["request_sha256"]) is not None
+          and isinstance(value["sub_account"], str)
+          and _SUB.fullmatch(value["sub_account"]) is not None
+          and isinstance(value["historical_private_request_commit"], str)
+          and _SHA.fullmatch(value["historical_private_request_commit"]) is not None,
+          "SELECTED_COMPONENT_IDENTITY")
+    return value
+
+
+def _run_selected_observer(
+    raw: bytes, selection: dict[str, Any], *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """The same verified management entrypoint and exclusive release lock."""
+    request_path = "operations/infrastructure/component_release_request.json"
+    observer_path = "operations/infrastructure/component_release_observer_request.json"
+    sub = selection["sub_account"]
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        source_check()
+        _need(git_bytes("show", reviewed_main + ":" + request_path) == raw,
+              "SELECTED_COMPONENT_REQUEST_DRIFT")
+        observer_raw = git_bytes("show", reviewed_main + ":" + observer_path)
+        _need(_hash(observer_raw) == selection["request_sha256"], "SELECTED_COMPONENT_DIGEST")
+        matcher: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None
+
+        def historical_neighbors(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+            nonlocal matcher
+            if _neighbor_prior_matches(saved, current):
+                return True
+            if matcher is None:
+                # Only an observed historical neighbor change needs the
+                # intervening component release receipt. Never repeat its
+                # live signed startup or deploy it again.
+                prior_main = selection["historical_private_request_commit"]
+                git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
+                prior_raw = git_bytes("show", prior_main + ":" + request_path)
+                plan = parse_request(prior_raw)
+                _need(plan["sub_account"] == sub, "HISTORICAL_PRIVATE_ACCOUNT")
+                journal = state_root / ("component-" + _hash(prior_raw) + ".jsonl")
+                info = _protected(journal)
+                _need(0 < info.st_size <= 16 * 1024 * 1024, "HISTORICAL_PRIVATE_JOURNAL")
+                events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+                _need(bool(events), "HISTORICAL_PRIVATE_JOURNAL")
+                units = ("cripta-private-runtime.service",
+                         "cripta-private-runtime@" + sub + ".service")
+                _accepted_private_root(prior_raw, plan, events, reviewed_main, git_bytes, units)
+                matcher = _historical_neighbor_matcher(prior_raw, plan, events, backup_root)
+            return matcher(saved, current)
+
+        adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
+        return str(adapter.run_observer_release(
+            observer_raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+            sub=sub, historical_neighbors=historical_neighbors,
+        ))
+    finally:
+        os.close(fd)
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    selection = _selected_observer_request(raw)
+    if selection is not None:
+        return _run_selected_observer(
+            raw, selection, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+            lock_path=lock_path,
+        )
     plan = parse_request(raw)
     successor = plan["schema_version"] == 2
     source_check()
@@ -1154,36 +1236,20 @@ def run_component_release(
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        observer_path = "operations/infrastructure/component_release_observer_request.json"
-        observer_requested = bool(git_bytes("ls-tree", reviewed_main, "--", observer_path))
         if journal.exists():
             _protected(journal)
             events = [json.loads(line) for line in journal.read_bytes().splitlines()]
             _need(bool(events), "PRIVATE_JOURNAL_EMPTY")
             last = events[-1]
             if last["phase"] == "COMPONENT_RELEASE_COMMITTED":
-                root = _accepted_private_root(
+                _accepted_private_root(
                     raw, plan, events, reviewed_main, git_bytes, units,
                 )
-                if observer_requested:
-                    # The selected adapter owns its actual admission. Do not
-                    # run the previous component's signed startup again.
-                    adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
-                    return str(adapter.run_observer_release(
-                        git_bytes("show", reviewed_main + ":" + observer_path),
-                        reviewed_main=reviewed_main, git_bytes=git_bytes,
-                        source_check=source_check, state_root=state_root,
-                        backup_root=backup_root, sub=sub,
-                        historical_neighbors=_historical_neighbor_matcher(
-                            raw, plan, events, backup_root,
-                        ),
-                    ))
                 return "COMPONENT_ALREADY_ACCEPTED"
         # Only a pending Private Runtime cutover needs current candidate
         # source/rehearsal admission. Committed history is immutable evidence.
         verify_source_scope(plan, reviewed_main, git_bytes)
         verify_rehearsal(plan, git_bytes)
-        _need(successor or not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
         legacy_commit = _GLOBAL.read_text().strip()
         _need(_SHA.fullmatch(legacy_commit) is not None, "LEGACY_BASELINE_DRIFT")
         legacy = _LEGACY / "releases" / legacy_commit

@@ -65,16 +65,10 @@ def test_observer_whole_unit_binding_only_exact_unit(tmp_path, monkeypatch):
         observer.ObserverUnitBindings._path("postgresql.service")
 
 
-def test_observer_requires_private_terminal_acceptance():
-    source = (Path(__file__).resolve().parents[1] /
-              "operations/infrastructure/component_release_host.py").read_text()
-    assert source.index('if last["phase"] == "COMPONENT_RELEASE_COMMITTED":') < source.index(
-        "adapter.run_observer_release("
-    ) < source.index('\"OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE\"')
-    assert "historical.run_once(" not in (
-        Path(observer.__file__).read_text()
-    )
-    assert "historical._register(" not in Path(observer.__file__).read_text()
+def test_observer_never_reexecutes_consumed_gap_controller():
+    source = Path(observer.__file__).read_text()
+    assert "historical.run_once(" not in source
+    assert "historical._register(" not in source
 
 
 def test_retry_only_exact_failed_precheckpoint_attempt(tmp_path, monkeypatch):
