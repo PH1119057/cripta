@@ -175,3 +175,135 @@ def test_successor_whole_unit_only_replaces_pinned_paths():
         previous.encode(), payload.encode())
     with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_UNIT_SCOPE"):
         observer._successor_unit(old + root, previous, payload)
+
+
+def _adoption_intent_fixture(tmp_path, monkeypatch):
+    monkeypatch.setattr(observer, "_protected", lambda *args, **kwargs: None)
+    request, original, main = "a" * 64, "b" * 40, "c" * 40
+    retained = "d" * 64
+    old, new = b"old", b"new"
+    neighbors = {"units": {}, "global": "unchanged"}
+    initial = {
+        "rows": [{"consumer_release_commit": "e" * 40}],
+        "registrations": ["old"],
+        "bridge_rows": ["old"],
+        "observer_locks": 0, "owner_count": 0,
+    }
+    journal = tmp_path / "journal"
+    events = [
+        {"phase": "ADMISSION", "main": original, "request_sha256": request},
+        {"phase": "SUCCESSOR_ADOPTION_INTENT",
+         "baseline_sha256": observer._hash(observer._json(initial))},
+    ]
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    backup = observer._observer_backup(tmp_path, request, 1)
+    backup.mkdir()
+    (backup / "prior.service").write_bytes(old)
+    (backup / "manifest.json").write_bytes(observer._json({
+        "main": original, "prior_unit_sha256": observer._hash(old),
+        "candidate_unit_sha256": observer._hash(new),
+        "retained_journal_sha256": retained, "initial": initial, "neighbors": neighbors,
+    }))
+    ancestry_calls = []
+
+    def git_bytes(*args):
+        ancestry_calls.append(args)
+        return b""
+
+    args = (journal, tmp_path, request, main, old, new, neighbors,
+            initial, retained, git_bytes)
+    return args, original, backup, events, ancestry_calls
+
+
+def test_successor_adoption_retry_reuses_exact_stage_and_keeps_intent(tmp_path, monkeypatch):
+    args, original, backup, events, ancestry = _adoption_intent_fixture(tmp_path, monkeypatch)
+    journal, _, request, main = args[:4]
+    old_journal = journal.read_bytes()
+    stage_main, _ = observer._successor_retry_history(journal, request, main, args[-1])
+    assert stage_main == original
+    assert observer._reconcile_successor_attempt(*args) == 2
+    assert ("merge-base", "--is-ancestor", original, main) in ancestry
+    assert journal.read_bytes() == old_journal
+    assert (backup / "prior.service").read_bytes() == b"old"
+    assert not observer._observer_backup(tmp_path, request, 2).exists()
+    events.append({"phase": "SUCCESSOR_ADOPTION_FAILED", "reason": "typed"})
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    assert observer._reconcile_successor_attempt(*args) == 2
+
+
+@pytest.mark.parametrize("field,value", [
+    ("rows", [{"consumer_release_commit": "f" * 40}]),
+    ("registrations", ["old", "new"]),
+    ("bridge_rows", ["old", "new"]),
+    ("observer_locks", 1),
+    ("owner_count", 1),
+])
+def test_successor_retry_rejects_any_adoption_or_owner_drift(tmp_path, monkeypatch, field, value):
+    args, _, _, _, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
+    changed = list(args)
+    changed[7] = {**args[7], field: value}
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_PRIOR_ADOPTION_DRIFT"):
+        observer._reconcile_successor_attempt(*changed)
+
+
+def test_successor_retry_rejects_unsafe_history_and_binding(tmp_path, monkeypatch):
+    args, original, backup, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
+    journal = args[0]
+    changed = list(args)
+    changed[3] = original
+    with pytest.raises(RuntimeError, match="RETRY_REQUIRES_REPAIRED_SOURCE"):
+        observer._reconcile_successor_attempt(*changed)
+    changed = list(args)
+    changed[6] = {"units": {}, "global": "changed"}
+    with pytest.raises(RuntimeError, match="PRIOR_ADOPTION_DRIFT"):
+        observer._reconcile_successor_attempt(*changed)
+    (backup / "adopted.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="PRIOR_ADOPTION_DRIFT"):
+        observer._reconcile_successor_attempt(*args)
+    (backup / "adopted.json").unlink()
+    events.append({"phase": "DEPLOY_START_INTENT"})
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_UNKNOWN"):
+        observer._reconcile_successor_attempt(*args)
+
+
+def test_successor_retry_requires_exact_append_only_journal_chain(tmp_path, monkeypatch):
+    args, original, _, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
+    journal, _, request, main = args[:4]
+    events.append({
+        "phase": "ADMISSION", "main": main, "request_sha256": request,
+        "attempt": 2, "prior_outcome": "EXACT_ADOPTION_RECONCILED",
+        "prior_journal_sha256": observer._hash(journal.read_bytes()),
+    })
+    events.append({
+        "phase": "SUCCESSOR_ADOPTION_INTENT",
+        "baseline_sha256": observer._hash(observer._json(args[7])),
+    })
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    assert observer._successor_retry_history(journal, request, "f" * 40, args[-1])[0] == original
+    events[2]["prior_journal_sha256"] = "0" * 64
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_RETRY_HISTORY"):
+        observer._successor_retry_history(journal, request, "f" * 40, args[-1])
+
+
+def test_adoption_child_diagnostic_is_typed_and_redacted(monkeypatch, tmp_path):
+    import subprocess
+
+    compile(observer._ADOPTION, "<adoption>", "exec")
+    # No third-party site packages; deliberately fail the first dependency
+    # import without any production connection or transaction.
+    result = subprocess.run([sys.executable, "-I", "-S", "-c", observer._ADOPTION],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1
+    assert "ADOPTION_FAILURE=IMPORTS:ModuleNotFoundError:NONE:NONE" in result.stderr
+    stderr = ("raw private value must not be retained\n"
+              "ADOPTION_FAILURE=REGISTER:InsufficientPrivilege:42501:NONE\n")
+    monkeypatch.setattr(observer.subprocess, "run", lambda *a, **kw:
+                        SimpleNamespace(returncode=1, stderr=stderr, stdout=""))
+    with pytest.raises(RuntimeError, match="REGISTER:InsufficientPrivilege:42501") as caught:
+        observer._adopt_successor(tmp_path, {}, {"rows": []})
+    assert "raw private value" not in str(caught.value)
+    assert observer._adoption_failure(1, "unexpected sensitive text").endswith(
+        "RC=1:CHILD_UNCLASSIFIED")
+    assert observer._adoption_failure(1, stderr + stderr).endswith("CHILD_UNCLASSIFIED")

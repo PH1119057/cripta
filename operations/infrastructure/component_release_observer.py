@@ -442,6 +442,69 @@ def _reconcile_observer_attempt(
     return len(admissions) + 1
 
 
+def _successor_retry_history(
+    journal: Path, request_sha: str, main: str, git_bytes: Callable[..., bytes],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Only a pre-cutover intent is eligible; never discard earlier attempts."""
+    _protected(journal)
+    raw_lines = journal.read_bytes().splitlines(keepends=True)
+    events = [json.loads(line) for line in raw_lines]
+    admissions = [i for i, row in enumerate(events) if row["phase"] == "ADMISSION"]
+    _need(bool(admissions) and admissions[0] == 0, "OBSERVER_SUCCESSOR_ADMISSION_IDENTITY")
+    prior_mains: set[str] = set()
+    for attempt, index in enumerate(admissions, start=1):
+        end = admissions[attempt] if attempt < len(admissions) else len(events)
+        admission = events[index]
+        prior_main = admission.get("main", "")
+        _need(admission.get("request_sha256") == request_sha
+              and re.fullmatch(r"[0-9a-f]{40}", prior_main) is not None
+              and prior_main != main and prior_main not in prior_mains,
+              "OBSERVER_SUCCESSOR_RETRY_REQUIRES_REPAIRED_SOURCE")
+        git_bytes("merge-base", "--is-ancestor", prior_main, main)
+        prior_mains.add(prior_main)
+        if attempt > 1:
+            _need(admission.get("attempt") == attempt
+                  and admission.get("prior_outcome") == "EXACT_ADOPTION_RECONCILED"
+                  and admission.get("prior_journal_sha256") == _hash(b"".join(raw_lines[:index])),
+                  "OBSERVER_SUCCESSOR_RETRY_HISTORY")
+        phases = [row["phase"] for row in events[index:end]]
+        _need(phases in (
+            ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT"],
+            ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTION_FAILED"],
+        ), "OBSERVER_SUCCESSOR_PRIOR_OUTCOME_UNKNOWN")
+    return events[0]["main"], events
+
+
+def _reconcile_successor_attempt(
+    journal: Path, backup_root: Path, request_sha: str, main: str,
+    old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
+    retained_sha: str, git_bytes: Callable[..., bytes],
+) -> int:
+    """Require the exact original stopped state before retrying adoption."""
+    _, events = _successor_retry_history(journal, request_sha, main, git_bytes)
+    admissions = [row for row in events if row["phase"] == "ADMISSION"]
+    attempt = len(admissions)
+    backup = _observer_backup(backup_root, request_sha, attempt)
+    _protected(backup, directory=True)
+    _protected(backup / "manifest.json")
+    _protected(backup / "prior.service")
+    saved = json.loads((backup / "manifest.json").read_bytes())
+    intent = events[-2] if events[-1]["phase"] == "SUCCESSOR_ADOPTION_FAILED" else events[-1]
+    _need(saved["main"] == admissions[-1]["main"]
+          and saved["prior_unit_sha256"] == _hash(old)
+          and saved["candidate_unit_sha256"] == _hash(new)
+          and (backup / "prior.service").read_bytes() == old
+          and saved["retained_journal_sha256"] == retained_sha
+          and saved["neighbors"] == neighbors
+          and intent.get("baseline_sha256") == _hash(_json(saved["initial"]))
+          and saved["initial"] == initial
+          and initial["observer_locks"] == initial["owner_count"] == 0
+          and not (backup / "adopted.json").exists()
+          and not (backup / "adopted.json").is_symlink(),
+          "OBSERVER_SUCCESSOR_PRIOR_ADOPTION_DRIFT")
+    return attempt + 1
+
+
 def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
     oldroot = str(component_release_root("ENTRY_OBSERVER", previous)).encode()
     newroot = str(component_release_root("ENTRY_OBSERVER", payload)).encode()
@@ -533,8 +596,11 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
 
 
 def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
-                       root: Path, old: bytes) -> bytes:
-    """Stage only the exact existing Observer closure, with a verified donor venv."""
+                       root: Path, old: bytes, *, staged_main: str | None = None) -> bytes:
+    """Stage or re-attest the exact Observer closure, never reseal an old stage."""
+    if staged_main is not None:
+        _need(root.is_dir() and not root.is_symlink(), "OBSERVER_SUCCESSOR_RETRY_STAGE_MISSING")
+        git_bytes("merge-base", "--is-ancestor", staged_main, main)
     for commit in (plan["baseline"], plan["payload"], plan["producer"]):
         git_bytes("merge-base", "--is-ancestor", commit, main)
     delta = set(git_bytes("diff", "--name-only", plan["baseline"], plan["payload"], "--")
@@ -573,7 +639,7 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
     prepared = {
         **meta, "schema": "ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2",
         "source_commit": plan["payload"], "previous_component_commit": plan["baseline"],
-        "previous_manifest_sha256": _hash(raw), "controller_commit": main,
+        "previous_manifest_sha256": _hash(raw), "controller_commit": staged_main or main,
         "candidate_receipt_sha256": proof_sha, "source_sha256": {
             p: _hash(data) for p, data in files.items()
         }, "unit_sha256": _hash(new), "rollback_unit_sha256": _hash(old),
@@ -679,7 +745,7 @@ def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
                   for k in ("checkpoints", "transitions")), "OBSERVER_SUCCESSOR_HISTORY_DELTA")
 
 
-_ADOPTION = r'''
+_ADOPTION_BODY = r'''
 import hashlib,json,sys
 from pathlib import Path
 import psycopg
@@ -689,23 +755,30 @@ from operations.monitoring.r06_entry_resume import bridge_checkpoint_release
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     consumer_contract_digest,inspect_real_source_identity,register_real_source_compatibility,
 )
+stage="INPUT"
 plan=json.loads(sys.argv[1])
 before=json.loads(sys.argv[2])
 root=Path(sys.prefix).parent
+stage="IDENTITY"
 assert root.name==plan["payload"] and consumer_contract_digest(root)==plan["digest"]
+stage="CONNECT"
 with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
     autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as c:
     with c.transaction():
+        stage="TRANSACTION"
         c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
         c.execute("SET LOCAL TIME ZONE 'UTC'")
+        stage="OWNER_LOCK"
         assert c.execute("SELECT pg_try_advisory_xact_lock(hashtext("
                          "'R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))").fetchone()==(True,)
+        stage="FINANCIAL_GATE"
         _require_no_exposure_or_requests(c)
         for sql in ("SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
                     "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",
                     "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
                     "SELECT count(*) FROM runtime.trade_commands WHERE state IN ('queued','running')"):
             assert c.execute(sql).fetchone()==(0,)
+        stage="CURSOR_COMPARE"
         rows=[r[0] for r in c.execute("SELECT to_jsonb(c) FROM "
             "strategy_entry.p90_scoped_native_consumer_checkpoints c WHERE source_session_id=%s "
             "ORDER BY strategy_id FOR UPDATE",(plan["source_session"],)).fetchall()]
@@ -713,22 +786,58 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
             row["causal_state_sha256"]=hashlib.sha256(json.dumps(row.pop("causal_state"),
                 sort_keys=True,separators=(",",":")).encode()).hexdigest()
         assert rows==before
+        stage="EPOCH"
         epochs=c.execute("SELECT epoch_id FROM strategy_entry.p90l90_real_source_epochs "
                          "WHERE status='ACTIVE' FOR SHARE").fetchall()
         assert len(epochs)==1
         epoch=epochs[0][0]
+        stage="BASELINE_COMPATIBILITY"
         bundles=_bundles(c)
         identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["baseline"],
                                                bundles=bundles)
         assert plan["baseline"] in identity.approved_producers
         assert plan["payload"] not in identity.approved_producers
+        stage="REGISTER"
         register_real_source_compatibility(c,epoch_id=epoch,loaded_commit=plan["payload"],
             bundles=bundles,current_root=root,origin_git_checkout=Path("/srv/cripta/source_checkout"))
+        stage="BRIDGE"
         bridge_checkpoint_release(c,bundles=bundles,session=plan["source_session"],
             producer=plan["producer"],target=plan["payload"],
             source_checkout=Path("/srv/cripta/source_checkout"))
+        stage="COMMIT"
+stage="READBACK"
 print(json.dumps({"state":"OBSERVER_SUCCESSOR_ADOPTED","target":plan["payload"]}))
 '''
+
+
+# Child reports only a fixed phase, exception class, SQLSTATE and a canonical
+# token. Raw exception messages, traceback, SQL values and credentials never
+# cross into the durable management journal.
+_ADOPTION = (
+    "import sys,re\nstage='IMPORTS'\ntry:\n"
+    + "".join("    " + line + "\n" for line in _ADOPTION_BODY.splitlines())
+    + """except Exception as exc:
+    kind=type(exc).__name__
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}",kind): kind="UNKNOWN"
+    sqlstate=getattr(exc,"sqlstate",None)
+    if not isinstance(sqlstate,str) or not re.fullmatch(r"[A-Z0-9]{5}",sqlstate): sqlstate="NONE"
+    token=str(exc)
+    if not re.fullmatch(r"(?:R06|P90)_[A-Z0-9_]{3,120}",token): token="NONE"
+    print("ADOPTION_FAILURE="+stage+":"+kind+":"+sqlstate+":"+token,file=sys.stderr,flush=True)
+    raise SystemExit(1)
+"""
+)
+
+
+def _adoption_failure(returncode: int, stderr: str) -> str:
+    phases = ("IMPORTS|INPUT|IDENTITY|CONNECT|TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|"
+              "CURSOR_COMPARE|EPOCH|BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT|READBACK")
+    pattern = (r"ADOPTION_FAILURE=((?:" + phases + r"):[A-Za-z][A-Za-z0-9_]{0,63}:"
+               r"(?:[A-Z0-9]{5}|NONE):(?:(?:R06|P90)_[A-Z0-9_]{3,120}|NONE))")
+    matches = [match.group(1) for line in stderr.splitlines()
+               if (match := re.fullmatch(pattern, line))]
+    detail = matches[0] if len(matches) == 1 else "CHILD_UNCLASSIFIED"
+    return "OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=" + str(returncode) + ":" + detail
 
 
 def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) -> None:
@@ -738,7 +847,8 @@ def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) 
         str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
         json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
     ], capture_output=True, text=True, timeout=120)
-    _need(result.returncode == 0, "OBSERVER_SUCCESSOR_ADOPTION_FAILED")
+    if result.returncode != 0:
+        raise RuntimeError("COMPONENT_HOST_" + _adoption_failure(result.returncode, result.stderr))
     _need(json.loads(result.stdout) == {
         "state": "OBSERVER_SUCCESSOR_ADOPTED", "target": plan["payload"],
     }, "OBSERVER_SUCCESSOR_ADOPTION_READBACK")
@@ -792,13 +902,15 @@ def run_observer_release(
           and state["FragmentPath"] == str(unit_path)
           and state["WorkingDirectory"] == str(root.parent / plan["baseline"]),
           "OBSERVER_PRIOR_INACTIVE_IDENTITY")
+    staged_main = None
     if successor:
-        _need(not journal.exists(), "OBSERVER_SUCCESSOR_PRIOR_OUTCOME_UNKNOWN")
+        if journal.exists():
+            staged_main, _ = _successor_retry_history(journal, _hash(raw), reviewed_main, git_bytes)
         status = json.loads(historical._STATUS.read_bytes())
         _need(status["source_commit"] == plan["baseline"] and status["observer_ready"] is False
               and status["trading_effect"] == "NONE" and status["state"] == "BLOCKED",
               "OBSERVER_SUCCESSOR_PRIOR_STATUS")
-        new = _prepare_successor(plan, reviewed_main, git_bytes, root, old)
+        new = _prepare_successor(plan, reviewed_main, git_bytes, root, old, staged_main=staged_main)
     else:
         new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
     candidate_manifest_sha = _hash((root / "COMPONENT_MANIFEST.json").read_bytes())
@@ -828,10 +940,16 @@ def run_observer_release(
     _protected(backup_root, directory=True)
     attempt = 1
     if journal.exists():
-        attempt = _reconcile_observer_attempt(
-            journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
-            initial, plan["retained_journal_sha256"], evidence,
-        )
+        if successor:
+            attempt = _reconcile_successor_attempt(
+                journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
+                initial, plan["retained_journal_sha256"], git_bytes,
+            )
+        else:
+            attempt = _reconcile_observer_attempt(
+                journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
+                initial, plan["retained_journal_sha256"], evidence,
+            )
         # The consumed receipt remains immutable; only a reconciled new
         # stopped checkpoint is the baseline for the next acceptance window.
         evidence = replace(evidence, rows=initial["rows"])
@@ -853,7 +971,8 @@ def run_observer_release(
         _syncdir(state_root)
     else:
         _record(journal, "ADMISSION", main=reviewed_main, request_sha256=request_sha,
-                attempt=attempt, prior_outcome="EXACT_ROLLBACK_RECONCILED",
+                attempt=attempt, prior_outcome=("EXACT_ADOPTION_RECONCILED" if successor
+                                                else "EXACT_ROLLBACK_RECONCILED"),
                 prior_journal_sha256=_hash(journal.read_bytes()))
 
     def record(phase: str) -> None:
@@ -915,7 +1034,12 @@ def run_observer_release(
               "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
         _fresh_backup()
         _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
-        _adopt_successor(root, plan, initial)
+        try:
+            _adopt_successor(root, plan, initial)
+        except RuntimeError as exc:
+            if str(exc).startswith("COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC="):
+                _record(journal, "SUCCESSOR_ADOPTION_FAILED", reason=str(exc))
+            raise
         adopted = read_db()
         _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"])
         _write(backup_dir / "adopted.json", _json(adopted), 0, 0o600)
