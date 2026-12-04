@@ -367,3 +367,123 @@ def test_adoption_launcher_timeout_is_unknown_not_success(monkeypatch, tmp_path)
     monkeypatch.setattr(observer.subprocess, "run", timeout)
     with pytest.raises(RuntimeError, match="RC=TIMEOUT:OUTCOME_UNKNOWN"):
         observer._adopt_successor(tmp_path, {}, {"rows": []})
+
+
+_SERIALIZATION_ABORT = (
+    "COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+    "BRIDGE:SerializationFailure:40001:NONE"
+)
+
+
+def test_adoption_serialization_retry_rechecks_and_restarts_whole_child(monkeypatch, tmp_path):
+    events = []
+    plan = {"payload": "a" * 40}
+    initial = {"rows": [{"scope": "synthetic"}]}
+    calls = []
+
+    def adopt(root, actual_plan, actual_initial):
+        assert (root, actual_plan, actual_initial) == (tmp_path, plan, initial)
+        calls.append(1)
+        events.append("fresh_child")
+        if len(calls) <= 2:
+            raise RuntimeError(_SERIALIZATION_ABORT)
+
+    monkeypatch.setattr(observer, "_adopt_successor", adopt)
+    monkeypatch.setattr(observer.time, "sleep", lambda value: events.append(value))
+    observer._adopt_successor_with_retry(
+        tmp_path, plan, initial, recheck=lambda: events.append("recheck"),
+        record_retry=lambda number, reason: events.append((number, reason)),
+    )
+    assert events == [
+        "fresh_child", (1, _SERIALIZATION_ABORT), 0.25, "recheck",
+        "fresh_child", (2, _SERIALIZATION_ABORT), 0.75, "recheck", "fresh_child",
+    ]
+
+
+def test_adoption_serialization_retry_exhaustion_is_bounded(monkeypatch, tmp_path):
+    calls, checks, retries = [], [], []
+
+    def adopt(*args):
+        calls.append(1)
+        raise RuntimeError(_SERIALIZATION_ABORT)
+
+    monkeypatch.setattr(observer, "_adopt_successor", adopt)
+    monkeypatch.setattr(observer.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="SerializationFailure:40001"):
+        observer._adopt_successor_with_retry(
+            tmp_path, {}, {"rows": []}, recheck=lambda: checks.append(1),
+            record_retry=lambda n, reason: retries.append((n, reason)),
+        )
+    assert len(calls) == 4
+    assert len(checks) == 3
+    assert retries == [(n, _SERIALIZATION_ABORT) for n in (1, 2, 3)]
+
+
+@pytest.mark.parametrize("reason", [
+    "RC=TIMEOUT:OUTCOME_UNKNOWN",
+    "RC=1:CHILD_START_NOT_CONFIRMED",
+    "RC=1:CHILD_UNCLASSIFIED",
+    "RC=1:BRIDGE:DeadlockDetected:40P01:NONE",
+    "RC=1:BRIDGE:InsufficientPrivilege:42501:NONE",
+    "RC=1:BRIDGE:OperationalError:40001:NONE",
+    "RC=1:READBACK:SerializationFailure:40001:NONE",
+    "RC=1:BRIDGE:SerializationFailure:40001:NONE:UNKNOWN",
+])
+def test_adoption_retry_rejects_other_or_unknown_outcomes(monkeypatch, tmp_path, reason):
+    calls = []
+
+    def adopt(*args):
+        calls.append(1)
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:" + reason)
+
+    monkeypatch.setattr(observer, "_adopt_successor", adopt)
+    with pytest.raises(RuntimeError):
+        observer._adopt_successor_with_retry(
+            tmp_path, {}, {"rows": []},
+            recheck=lambda: pytest.fail("unexpected retry preflight"),
+            record_retry=lambda *_: pytest.fail("unexpected retry"),
+        )
+    assert len(calls) == 1
+
+
+def test_adoption_retry_stops_when_fresh_gate_fails(monkeypatch, tmp_path):
+    calls = []
+
+    def adopt(*args):
+        calls.append(1)
+        raise RuntimeError(_SERIALIZATION_ABORT)
+
+    def recheck():
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
+
+    monkeypatch.setattr(observer, "_adopt_successor", adopt)
+    monkeypatch.setattr(observer.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="PREADOPTION_DRIFT"):
+        observer._adopt_successor_with_retry(
+            tmp_path, {}, {"rows": []}, recheck=recheck, record_retry=lambda *_: None,
+        )
+    assert len(calls) == 1
+
+
+def test_successor_retry_history_accepts_only_bounded_typed_serialization_records(
+    tmp_path, monkeypatch,
+):
+    args, _, _, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
+    journal = args[0]
+    retry = {"phase": "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY",
+             "retry_number": 1, "reason": _SERIALIZATION_ABORT}
+    events.append(retry)
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    assert observer._reconcile_successor_attempt(*args) == 2
+    events.append({"phase": "SUCCESSOR_ADOPTION_FAILED", "reason": _SERIALIZATION_ABORT})
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    assert observer._reconcile_successor_attempt(*args) == 2
+    retry["retry_number"] = 2
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_UNKNOWN"):
+        observer._reconcile_successor_attempt(*args)
+    retry["retry_number"] = 1
+    retry["reason"] = "RC=TIMEOUT:OUTCOME_UNKNOWN"
+    journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
+    with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_UNKNOWN"):
+        observer._reconcile_successor_attempt(*args)
