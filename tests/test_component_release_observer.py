@@ -296,6 +296,7 @@ def test_adoption_child_diagnostic_is_typed_and_redacted(monkeypatch, tmp_path):
     result = subprocess.run([sys.executable, "-I", "-S", "-c", observer._ADOPTION],
                             capture_output=True, text=True, timeout=10)
     assert result.returncode == 1
+    assert "ADOPTION_CHILD_STARTED" in result.stderr.splitlines()
     assert "ADOPTION_FAILURE=IMPORTS:ModuleNotFoundError:NONE:NONE" in result.stderr
     stderr = ("raw private value must not be retained\n"
               "ADOPTION_FAILURE=REGISTER:InsufficientPrivilege:42501:NONE\n")
@@ -305,5 +306,64 @@ def test_adoption_child_diagnostic_is_typed_and_redacted(monkeypatch, tmp_path):
         observer._adopt_successor(tmp_path, {}, {"rows": []})
     assert "raw private value" not in str(caught.value)
     assert observer._adoption_failure(1, "unexpected sensitive text").endswith(
-        "RC=1:CHILD_UNCLASSIFIED")
-    assert observer._adoption_failure(1, stderr + stderr).endswith("CHILD_UNCLASSIFIED")
+        "RC=1:CHILD_START_NOT_CONFIRMED")
+    assert observer._adoption_failure(
+        1, "ADOPTION_CHILD_STARTED\n" + stderr + stderr,
+    ).endswith("CHILD_UNCLASSIFIED")
+
+
+def test_adoption_launch_uses_bounded_systemd_cripta_actor(monkeypatch, tmp_path):
+    seen = []
+    plan = {"payload": "a" * 40}
+    initial = {"rows": [{"scope": "synthetic"}]}
+
+    def run(command, **kwargs):
+        seen.append((command, kwargs))
+        return SimpleNamespace(
+            returncode=0, stderr="ADOPTION_CHILD_STARTED\n",
+            stdout=json.dumps({"state": "OBSERVER_SUCCESSOR_ADOPTED",
+                               "target": plan["payload"]}),
+        )
+
+    monkeypatch.setattr(observer.subprocess, "run", run)
+    observer._adopt_successor(tmp_path, plan, initial)
+    command, kwargs = seen[0]
+    assert command[:5] == ["/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet"]
+    assert set([
+        "--expand-environment=no", "--property=Type=oneshot",
+        "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
+        "--property=ProtectSystem=strict", "--property=PrivateTmp=yes",
+        "--property=PrivateDevices=yes", "--property=ProtectKernelTunables=yes",
+        "--property=ProtectKernelModules=yes", "--property=ProtectControlGroups=yes",
+        "--property=RestrictSUIDSGID=yes", "--property=LockPersonality=yes",
+        "--property=RestrictAddressFamilies=AF_UNIX", "--property=UMask=0077",
+        "--property=WorkingDirectory=/", "--property=TimeoutStartSec=110",
+        "--property=TimeoutStopSec=5",
+    ]).issubset(command)
+    assert "PYTHONNOUSERSITE=1" in command
+    assert "PYTHONDONTWRITEBYTECODE=1" in command
+    assert str(tmp_path / ".venv/bin/python") in command
+    assert command[-3] == observer._ADOPTION
+    assert json.loads(command[-2]) == {**plan, "digest": observer.retained.DIGEST}
+    assert json.loads(command[-1]) == initial["rows"]
+    assert kwargs == {"capture_output": True, "text": True, "timeout": 120,
+                      "env": observer._ENV}
+
+
+def test_adoption_success_requires_child_start_proof(monkeypatch, tmp_path):
+    plan = {"payload": "a" * 40}
+    monkeypatch.setattr(observer.subprocess, "run", lambda *args, **kwargs:
+                        SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
+                            {"state": "OBSERVER_SUCCESSOR_ADOPTED", "target": plan["payload"]})))
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_ADOPTION_READBACK"):
+        observer._adopt_successor(tmp_path, plan, {"rows": []})
+
+
+def test_adoption_launcher_timeout_is_unknown_not_success(monkeypatch, tmp_path):
+    def timeout(*args, **kwargs):
+        raise observer.subprocess.TimeoutExpired(args[0], 120)
+
+    monkeypatch.setattr(observer.subprocess, "run", timeout)
+    with pytest.raises(RuntimeError, match="RC=TIMEOUT:OUTCOME_UNKNOWN"):
+        observer._adopt_successor(tmp_path, {}, {"rows": []})

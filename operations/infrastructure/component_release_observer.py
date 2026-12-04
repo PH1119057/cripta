@@ -28,6 +28,7 @@ import component_release_observer_gap_recovery_865 as historical
 import observer_gap_acceptance_865 as gap
 import observer_retained_resume_865 as retained
 from component_release_host import (
+    _ENV,
     _cripta_read,
     _fresh_backup,
     _hash,
@@ -814,7 +815,8 @@ print(json.dumps({"state":"OBSERVER_SUCCESSOR_ADOPTED","target":plan["payload"]}
 # token. Raw exception messages, traceback, SQL values and credentials never
 # cross into the durable management journal.
 _ADOPTION = (
-    "import sys,re\nstage='IMPORTS'\ntry:\n"
+    "import sys,re\nprint('ADOPTION_CHILD_STARTED',file=sys.stderr,flush=True)\n"
+    "stage='IMPORTS'\ntry:\n"
     + "".join("    " + line + "\n" for line in _ADOPTION_BODY.splitlines())
     + """except Exception as exc:
     kind=type(exc).__name__
@@ -836,22 +838,47 @@ def _adoption_failure(returncode: int, stderr: str) -> str:
                r"(?:[A-Z0-9]{5}|NONE):(?:(?:R06|P90)_[A-Z0-9_]{3,120}|NONE))")
     matches = [match.group(1) for line in stderr.splitlines()
                if (match := re.fullmatch(pattern, line))]
-    detail = matches[0] if len(matches) == 1 else "CHILD_UNCLASSIFIED"
+    if len(matches) == 1:
+        detail = matches[0]
+    elif "ADOPTION_CHILD_STARTED" in stderr.splitlines():
+        detail = "CHILD_UNCLASSIFIED"
+    else:
+        detail = "CHILD_START_NOT_CONFIRMED"
     return "OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=" + str(returncode) + ":" + detail
 
 
 def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) -> None:
-    result = subprocess.run([
-        "/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
-        "PYTHONDONTWRITEBYTECODE=1", "PYTHONPATH=" + str(root / "src") + ":" + str(root),
-        str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
-        json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
-    ], capture_output=True, text=True, timeout=120)
+    # Same systemd actor launch as the existing _cripta_read management rail.
+    # The child needs only immutable filesystem reads and local PostgreSQL IPC;
+    # all financial, identity and transaction gates remain in _ADOPTION_BODY.
+    try:
+        result = subprocess.run([
+            "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+            "--expand-environment=no",
+            "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+            "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
+            "--property=ProtectSystem=strict", "--property=PrivateTmp=yes",
+            "--property=PrivateDevices=yes", "--property=ProtectKernelTunables=yes",
+            "--property=ProtectKernelModules=yes", "--property=ProtectControlGroups=yes",
+            "--property=RestrictSUIDSGID=yes", "--property=LockPersonality=yes",
+            "--property=RestrictAddressFamilies=AF_UNIX", "--property=UMask=0077",
+            "--property=WorkingDirectory=/", "--property=TimeoutStartSec=110",
+            "--property=TimeoutStopSec=5",
+            "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+            "PYTHONPATH=" + str(root / "src") + ":" + str(root),
+            str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
+            json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
+        ], capture_output=True, text=True, timeout=120, env=_ENV)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=TIMEOUT:OUTCOME_UNKNOWN"
+        ) from exc
     if result.returncode != 0:
         raise RuntimeError("COMPONENT_HOST_" + _adoption_failure(result.returncode, result.stderr))
-    _need(json.loads(result.stdout) == {
-        "state": "OBSERVER_SUCCESSOR_ADOPTED", "target": plan["payload"],
-    }, "OBSERVER_SUCCESSOR_ADOPTION_READBACK")
+    _need("ADOPTION_CHILD_STARTED" in result.stderr.splitlines()
+          and json.loads(result.stdout) == {
+              "state": "OBSERVER_SUCCESSOR_ADOPTED", "target": plan["payload"],
+          }, "OBSERVER_SUCCESSOR_ADOPTION_READBACK")
 
 
 def run_observer_release(
