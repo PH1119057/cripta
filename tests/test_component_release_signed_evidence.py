@@ -82,3 +82,43 @@ def test_nonflat_or_wrong_uid_is_never_positive_evidence():
 
     with pytest.raises(RuntimeError, match="FLAT_PROOF_INVALID_MAIN"):
         evidence._collect_pair(ROUTES, wrong, clock=lambda: AT)
+
+
+def test_observer_reads_independent_accounts_in_parallel_without_relaxing_proof():
+    from threading import Barrier
+
+    both = Barrier(2, timeout=2)
+
+    def concurrent_read(account, connector):
+        both.wait()
+        return read(account, connector)
+
+    signed, digests = evidence._collect_pair(
+        ROUTES, concurrent_read, clock=lambda: AT, parallel_accounts=True,
+    )
+    assert set(digests) == {"MAIN", "SUB"}
+    assert all(p["state"] == "FLAT" for p in signed.values())
+    with pytest.raises(RuntimeError, match="FLAT_PROOF_INVALID_MAIN"):
+        evidence._collect_pair(
+            ROUTES, concurrent_read, clock=lambda: AT + timedelta(seconds=16),
+            parallel_accounts=True,
+        )
+
+
+def test_parallel_transport_refusal_remains_terminal_and_checks_both_accounts():
+    from threading import Barrier
+
+    from bybit_workbench.universal_exit.p90l90_real_private_ipc import P90PrivateIpcUnverified
+
+    both = Barrier(2, timeout=2)
+
+    def refused(account, connector):
+        both.wait()
+        if account == "sub":
+            raise P90PrivateIpcUnverified("P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE")
+        return read(account, connector)
+
+    with pytest.raises(P90PrivateIpcUnverified, match="TRANSPORT_UNAVAILABLE"):
+        evidence._collect_pair(
+            ROUTES, refused, clock=lambda: AT, parallel_accounts=True,
+        )
