@@ -421,3 +421,45 @@ def test_parent_fk_blocks_unexpected_second_source_owner(
         "SELECT count(*) FROM analytics.native_public_trade_events"
     ).fetchone()[0] == 1
 
+
+def test_empty_gap_sessions_skip_work_but_keep_identity_gate(database):
+    c = database
+    now = datetime.now(UTC).replace(microsecond=0)
+    cutoff = now - timedelta(minutes=15)
+    old = now - timedelta(hours=1)
+    empty = "e" * 32
+    populated = "p" * 32
+    release = "b" * 40
+    _session(c, empty, release, "GAP", old, old + timedelta(minutes=1))
+    _session(c, populated, release, "GAP", old, old + timedelta(minutes=2))
+    _source(
+        c, session=populated, frame=1, symbol="APTUSDT",
+        seq=9901, exec_id="populated-gap", when=old,
+    )
+    assert MODULE._eligible_gap_sessions(c, cutoff=cutoff) == (populated,)
+
+    # The previous all-session identity gate must not be weakened by the
+    # optimization, even when the malformed session has no events.
+    _session(c, "invalid", release, "GAP", old, old + timedelta(minutes=3))
+    with pytest.raises(
+        MODULE.NativeTradeRetentionBlocked,
+        match="GAP_SESSION_IDENTITY_INVALID",
+    ):
+        MODULE._eligible_gap_sessions(c, cutoff=cutoff)
+
+
+def test_apply_disables_jit_only_for_retention_transaction(database, monkeypatch):
+    c = database
+    _actor(monkeypatch)
+    c.execute("SET jit=on")
+    original = MODULE._delete_gap_batch
+    observed = []
+
+    def checked_delete(connection, **kwargs):
+        observed.append(connection.execute("SHOW jit").fetchone()[0])
+        return original(connection, **kwargs)
+
+    monkeypatch.setattr(MODULE, "_delete_gap_batch", checked_delete)
+    MODULE.run_apply(c, datetime.now(UTC) - timedelta(minutes=15), 100)
+    assert observed == ["off"]
+    assert c.execute("SHOW jit").fetchone() == ("on",)
