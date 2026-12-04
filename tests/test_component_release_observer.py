@@ -15,9 +15,13 @@ runtime = importlib.import_module("component_release_runtime")
 
 
 def test_reviewed_observer_request_only_retained_owner():
-    path = (Path(__file__).resolve().parents[1] /
-            "operations/infrastructure/component_release_observer_request.json")
-    plan = observer.parse_observer_request(path.read_bytes())
+    plan = observer.parse_observer_request(json.dumps({
+        "schema_version": 1, "component": "ENTRY_OBSERVER",
+        "payload": observer.retained.PAYLOAD, "baseline": observer.retained.PREVIOUS,
+        "producer": observer.retained.PRODUCER, "manifest_sha256": "a" * 64,
+        "retained_journal_sha256": observer.retained.JOURNAL_SHA256,
+        "source_session": "a" * 32,
+    }).encode())
     assert plan["component"] == "ENTRY_OBSERVER"
     for patch in (
         {"component": "PRIVATE_RUNTIME"}, {"payload": "f" * 40},
@@ -143,3 +147,31 @@ def test_socket_peer_proof_requires_exact_backend_and_client(monkeypatch):
     assert observer._observer_socket_owners([99]) == [
         {"backend_pid": 99, "pid": 123, "start_ticks": 4, "commit": "a" * 40},
     ]
+
+
+def test_successor_request_and_exact_source_scope(tmp_path):
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/component_release_observer_request.json")
+    plan = observer.parse_observer_request(path.read_bytes())
+    assert plan["schema_version"] == 2
+    for patch in (
+        {"payload": "not-a-sha"}, {"payload": plan["baseline"]},
+        {"baseline": "f" * 40}, {"producer": "f" * 40},
+        {"source_session": "../etc"}, {"command": "arbitrary"},
+    ):
+        with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REQUEST"):
+            observer.parse_observer_request(json.dumps({**plan, **patch}).encode())
+    def wrong_delta(*args):
+        return b"src/unrelated.py\n" if args[0] == "diff" else b""
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+        observer._prepare_successor(plan, "f" * 40, wrong_delta, tmp_path, b"old")
+
+
+def test_successor_whole_unit_only_replaces_pinned_paths():
+    previous, payload = "a" * 40, "b" * 40
+    root = str(observer.component_release_root("ENTRY_OBSERVER", previous)).encode()
+    old = (root + b"\n") * 8 + b"Environment=CRIPTA_RELEASE_COMMIT=" + previous.encode() + b"\n"
+    assert observer._successor_unit(old, previous, payload) == old.replace(
+        previous.encode(), payload.encode())
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_UNIT_SCOPE"):
+        observer._successor_unit(old + root, previous, payload)

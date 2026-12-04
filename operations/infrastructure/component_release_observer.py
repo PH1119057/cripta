@@ -3,14 +3,18 @@
 The old consumed GAP controller is not executed or resealed. Only its existing
 read-only evidence functions and exact prepared unit are reused. The generic
 SystemdComponentBindings owns all stop/start/rollback operations. Retained
-registration and cursor history are never written by this adapter.
+registrations and historical cursors remain immutable; a successor adopts its\nrelease identity through the canonical append-only bridge transaction.
 """
 from __future__ import annotations
 
+import grp
+import hashlib
 import json
 import os
 import re
+import shutil
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -59,6 +63,10 @@ _REQUEST_FIELDS = {
     "schema_version", "component", "payload", "baseline", "manifest_sha256",
     "retained_journal_sha256", "producer", "source_session",
 }
+_SUCCESSOR_FIELDS = (_REQUEST_FIELDS - {"manifest_sha256"}) | {
+    "baseline_manifest_sha256", "prior_receipt_sha256", "prior_request_sha256",
+}
+_WORKER = "operations/monitoring/r06_pg_only_entry.py"
 _SOURCE_PROBE = r'''
 import json
 from datetime import UTC,datetime,timedelta
@@ -139,9 +147,24 @@ def _five_cursors_ready(
 def parse_observer_request(raw: bytes) -> dict[str, Any]:
     _need(len(raw) <= 16384, "OBSERVER_REQUEST_BOUNDS")
     plan = json.loads(raw)
-    _need(isinstance(plan, dict) and set(plan) == _REQUEST_FIELDS
-          and type(plan["schema_version"]) is int and plan["schema_version"] == 1
-          and plan["component"] == "ENTRY_OBSERVER", "OBSERVER_REQUEST_FIELDS")
+    _need(isinstance(plan, dict) and type(plan.get("schema_version")) is int
+          and plan.get("component") == "ENTRY_OBSERVER", "OBSERVER_REQUEST_FIELDS")
+    if plan["schema_version"] == 2:
+        _need(set(plan) == _SUCCESSOR_FIELDS
+              and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{40}", plan[k])
+                      for k in ("payload", "baseline", "producer"))
+              and plan["baseline"] == retained.PAYLOAD
+              and plan["payload"] != plan["baseline"] and plan["producer"] == retained.PRODUCER
+              and plan["retained_journal_sha256"] == retained.JOURNAL_SHA256
+              and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{64}", plan[k])
+                      for k in ("baseline_manifest_sha256", "prior_receipt_sha256",
+                                "prior_request_sha256"))
+              and isinstance(plan["source_session"], str)
+              and re.fullmatch(r"[a-f0-9]{32}", plan["source_session"]),
+              "OBSERVER_SUCCESSOR_REQUEST")
+        return plan
+    _need(set(plan) == _REQUEST_FIELDS and plan["schema_version"] == 1,
+          "OBSERVER_REQUEST_FIELDS")
     _need(plan["payload"] == retained.PAYLOAD and plan["baseline"] == retained.PREVIOUS
           and plan["producer"] == retained.PRODUCER
           and plan["retained_journal_sha256"] == retained.JOURNAL_SHA256,
@@ -166,8 +189,12 @@ class ObserverUnitBindings(SystemdComponentBindings):
         self, *, commit: str, old: bytes, new: bytes,
         preflight: Callable[[], object], loaded_check: Callable[[str, bool], None],
         signed_check: Callable[[], None], neighbor_check: Callable[[object], None],
+        prior_commit: str | None = None,
     ) -> None:
-        _need(new == historical.build_unit(old), "OBSERVER_UNIT_DELTA")
+        self.prior_commit = prior_commit
+        expected = (historical.build_unit(old) if prior_commit is None
+                    else _successor_unit(old, prior_commit, commit))
+        _need(new == expected, "OBSERVER_UNIT_DELTA")
         super().__init__(
             component="ENTRY_OBSERVER", units=(_UNIT,), commit=commit,
             previous={_UNIT: old}, previous_running={_UNIT: False},
@@ -175,6 +202,15 @@ class ObserverUnitBindings(SystemdComponentBindings):
             neighbor_check=neighbor_check,
         )
         self.bindings = (UnitBinding(_UNIT, old, new),)
+
+    def _verify_service_state(
+        self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
+    ) -> None:
+        if (self.prior_commit is not None and initial and not candidate
+                and state["ActiveState"] == "failed" and state["SubState"] == "failed"
+                and state["MainPID"] == "0"):
+            return
+        super()._verify_service_state(unit, state, candidate=candidate, initial=initial)
 
 
 def _read_probe(root: Path, program: str) -> dict[str, Any]:
@@ -186,10 +222,16 @@ def _read_probe(root: Path, program: str) -> dict[str, Any]:
     return value
 
 
-def _db(root: Path, session: str) -> dict[str, Any]:
-    return _read_probe(root, historical._DB_PROBE.replace(
-        "__PINNED_SOURCE_SESSION__", json.dumps(session),
-    ))
+def _db(root: Path, session: str, *, include_bridges: bool = False) -> dict[str, Any]:
+    program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
+    if include_bridges:
+        token = '    print(json.dumps({"source":'
+        _need(program.count(token) == 1, "OBSERVER_BRIDGE_PROBE_SCOPE")
+        program = program.replace(token, '''
+    bridge_rows=docs("SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
+                     "ORDER BY to_jsonb(b)::text")
+    print(json.dumps({"bridge_rows":bridge_rows,"source":''', 1)
+    return _read_probe(root, program)
 
 
 def _verify_candidate(
@@ -400,6 +442,308 @@ def _reconcile_observer_attempt(
     return len(admissions) + 1
 
 
+def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
+    oldroot = str(component_release_root("ENTRY_OBSERVER", previous)).encode()
+    newroot = str(component_release_root("ENTRY_OBSERVER", payload)).encode()
+    release = b"Environment=CRIPTA_RELEASE_COMMIT=" + previous.encode() + b"\n"
+    _need(old.count(oldroot) == 8 and old.count(release) == 1,
+          "OBSERVER_SUCCESSOR_UNIT_SCOPE")
+    result = old.replace(oldroot, newroot).replace(
+        release, b"Environment=CRIPTA_RELEASE_COMMIT=" + payload.encode() + b"\n", 1,
+    )
+    _need(previous.encode() not in result and result.count(newroot) == 8,
+          "OBSERVER_SUCCESSOR_UNIT_DRIFT")
+    return result
+
+
+def _successor_rehearsal(plan: dict[str, Any], main: str,
+                         git_bytes: Callable[..., bytes]) -> str:
+    parent = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+    runs = parent / "runs"
+    roots = (
+        "src", "operations", "config", "research/server/backup",
+        "research/server/connectivity", "research/server/monitoring",
+        "research/server/control", "pyproject.toml",
+        "tests/test_p90_causal_release_preflight_865.py", "tests/test_p90_causal_pg16_865.py",
+        "tests/postgres_trade_lifecycle_bootstrap.sql", ".github/workflows/trade-lifecycle-postgres.yml",
+    )
+    rows = []
+    for item in git_bytes("ls-tree", "-r", "-z", plan["payload"], "--", *roots).split(b"\0"):
+        if item:
+            meta, name = item.split(b"\t", 1)
+            mode, kind, oid = meta.decode().split()
+            _need(kind == "blob" and mode in ("100644", "100755"),
+                  "OBSERVER_SUCCESSOR_REHEARSAL_INVENTORY")
+            rows.append((name.decode(), mode, oid))
+    candidate = parent / plan["payload"]
+    _need(candidate.resolve() == candidate and candidate.is_dir()
+          and candidate.stat().st_uid == 107 and bool(rows),
+          "OBSERVER_SUCCESSOR_REHEARSAL_CANDIDATE")
+    for name, mode, oid in rows:
+        file = candidate / name
+        info = file.lstat()
+        _need(file.resolve() == file and stat.S_ISREG(info.st_mode)
+              and info.st_uid == 107 and not info.st_mode & 0o022
+              and bool(info.st_mode & 0o111) == (mode == "100755"),
+              "OBSERVER_SUCCESSOR_REHEARSAL_FILE")
+        data = file.read_bytes()
+        blob = b"blob " + str(len(data)).encode() + bytes(1) + data
+        _need(hashlib.sha1(blob).hexdigest() == oid, "OBSERVER_SUCCESSOR_REHEARSAL_BYTES")
+    inventory = _hash("".join("\t".join(row) + "\n" for row in sorted(rows)).encode())
+    _need(runs.resolve() == runs and runs.stat().st_uid == 107,
+          "OBSERVER_SUCCESSOR_REHEARSAL_DIRECTORY")
+    matches = []
+    for path in sorted(runs.glob("*.json"))[-100:]:
+        info = path.lstat()
+        if (path.resolve() != path or info.st_uid != 107 or not stat.S_ISREG(info.st_mode)
+                or info.st_mode & 0o022 or info.st_size > 65536):
+            continue
+        raw = path.read_bytes()
+        receipt = json.loads(raw)
+        if receipt.get("expected_commit") != plan["payload"] or receipt.get("state") != "PASS":
+            continue
+        _need(receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+              and receipt.get("github_tree_inventory_sha256") == inventory
+              and receipt.get("candidate_root") == str(parent / plan["payload"])
+              and receipt.get("test_cluster_stopped") is True
+              and all(receipt.get(k) is False for k in (
+                  "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+                  "exchange_mutation",
+              )), "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
+        reviewed = receipt.get("reviewed_main", "")
+        _need(re.fullmatch(r"[a-f0-9]{40}", reviewed) is not None,
+              "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
+        git_bytes("merge-base", "--is-ancestor", reviewed, main)
+        git_bytes("merge-base", "--is-ancestor", plan["payload"], reviewed)
+        log = path.with_suffix(".preflight.log")
+        z = log.lstat()
+        _need(log.resolve() == log and z.st_uid == 107 and stat.S_ISREG(z.st_mode)
+              and not z.st_mode & 0o022 and z.st_size <= 1024 * 1024
+              and receipt.get("preflight_log") == str(log),
+              "OBSERVER_SUCCESSOR_REHEARSAL_LOG")
+        data = log.read_bytes()
+        _need(_hash(data) == receipt.get("preflight_log_sha256") and all(t in data for t in (
+            b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+            b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+            b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        )), "OBSERVER_SUCCESSOR_REHEARSAL_LEVELS")
+        matches.append(_hash(raw))
+    _need(len(matches) == 1, "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
+    return matches[0]
+
+
+def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
+                       root: Path, old: bytes) -> bytes:
+    """Stage only the exact existing Observer closure, with a verified donor venv."""
+    for commit in (plan["baseline"], plan["payload"], plan["producer"]):
+        git_bytes("merge-base", "--is-ancestor", commit, main)
+    delta = set(git_bytes("diff", "--name-only", plan["baseline"], plan["payload"], "--")
+                .decode().splitlines())
+    _need(delta == {_WORKER, "tests/test_r06_pg_only_entry_runtime_470.py"}
+          and git_bytes("show", plan["payload"] + ":" + _WORKER)
+          == git_bytes("show", main + ":" + _WORKER), "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
+    prior = root.parent / plan["baseline"]
+    gid = grp.getgrnam("cripta").gr_gid
+    historical._directory(prior, gid, 0o550)
+    historical._secure_tree(prior, gid)
+    raw = historical._regular(prior / "COMPONENT_MANIFEST.json", 0, gid, 0o440)
+    meta = json.loads(raw)
+    _need(_hash(raw) == plan["baseline_manifest_sha256"]
+          and meta["source_commit"] == plan["baseline"]
+          and meta["producer_commit"] == plan["producer"]
+          and meta["unit_sha256"] == _hash(old)
+          and (prior / "pinned_observer.service").read_bytes() == old,
+          "OBSERVER_SUCCESSOR_PRIOR_MANIFEST")
+    paths = meta["source_sha256"]
+    _need(isinstance(paths, dict) and _WORKER in paths and _ENTRY in paths
+          and len(paths) <= 5000, "OBSERVER_SUCCESSOR_INVENTORY")
+    before = archive_files(git_bytes("archive", "--format=tar", plan["baseline"], "--",
+                                     *sorted(paths)))
+    files = archive_files(git_bytes("archive", "--format=tar", plan["payload"], "--",
+                                    *sorted(paths)))
+    _need(set(before) == set(files) == set(paths)
+          and {p for p in files if files[p] != before[p]} == {_WORKER},
+          "OBSERVER_SUCCESSOR_CLOSURE_DELTA")
+    for p, data in before.items():
+        _need(_hash(data) == paths[p] and (prior / p).read_bytes() == data,
+              "OBSERVER_SUCCESSOR_PRIOR_BYTES")
+    _verify_venv(prior / ".venv", meta["venv_fingerprint"])
+    proof_sha = _successor_rehearsal(plan, main, git_bytes)
+    new = _successor_unit(old, plan["baseline"], plan["payload"])
+    prepared = {
+        **meta, "schema": "ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2",
+        "source_commit": plan["payload"], "previous_component_commit": plan["baseline"],
+        "previous_manifest_sha256": _hash(raw), "controller_commit": main,
+        "candidate_receipt_sha256": proof_sha, "source_sha256": {
+            p: _hash(data) for p, data in files.items()
+        }, "unit_sha256": _hash(new), "rollback_unit_sha256": _hash(old),
+    }
+    manifest = _json(prepared) + b"\n"
+    expected = {
+        **files, "COMPONENT_MANIFEST.json": manifest, "pinned_observer.service": new,
+        "INSTALLED_COMMIT": (root.name + "\n").encode(),
+        "COMPONENT_INSTALLED_COMMIT": (root.name + "\n").encode(),
+    }
+    pending = root.with_name(".pending-" + root.name)
+    _need(not pending.exists() and not pending.is_symlink(), "OBSERVER_SUCCESSOR_STAGE_UNKNOWN")
+    _protected(root.parent, directory=True)
+    if not root.exists():
+        pending.mkdir(mode=0o750)
+        for name, data in expected.items():
+            path = pending / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _write(path, data, gid, 0o440)
+        shutil.copytree(prior / ".venv", pending / ".venv", symlinks=True)
+        for path in (pending, *pending.rglob("*")):
+            os.chown(path, 0, gid, follow_symlinks=False)
+            if path.is_dir() and not path.is_symlink() and ".venv" not in path.relative_to(pending).parts:
+                path.chmod(0o550)
+        historical._secure_tree(pending, gid)
+        _verify_venv(pending / ".venv", meta["venv_fingerprint"])
+        _syncdir(pending)
+        pending.rename(root)
+        _syncdir(root.parent)
+    historical._directory(root, gid, 0o550)
+    historical._secure_tree(root, gid)
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
+              if not p.is_dir() and ".venv" not in p.relative_to(root).parts}
+    _need(actual == set(expected), "OBSERVER_SUCCESSOR_ARTIFACT_INVENTORY")
+    for name, data in expected.items():
+        _need(historical._regular(root / name, 0, gid, 0o440) == data,
+              "OBSERVER_SUCCESSOR_ARTIFACT_BYTES")
+    _verify_venv(root / ".venv", meta["venv_fingerprint"])
+    return new
+
+
+def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
+                    backup_root: Path, current: dict[str, Any],
+                    evidence: retained.RetainedEvidence) -> None:
+    marker = root.parent.parent / "journal" / (plan["baseline"] + ".loaded.json")
+    previous = journal_root / ("observer-component-" + plan["prior_request_sha256"] + ".jsonl")
+    _protected(marker)
+    _protected(previous)
+    raw = marker.read_bytes()
+    receipt = json.loads(raw)
+    events = [json.loads(line) for line in previous.read_bytes().splitlines()]
+    _need(_hash(raw) == plan["prior_receipt_sha256"] and bool(events)
+          and events[-1]["phase"] == "OBSERVER_RELEASE_COMMITTED"
+          and events[-1]["loaded_commit"] == plan["baseline"]
+          and events[-1]["receipt_sha256"] == _hash(_json(receipt))
+          and receipt["loaded_commit"] == plan["baseline"]
+          and receipt["session"] == evidence.session
+          and receipt["stability_seconds"] >= 1800
+          and receipt["financial_mutation"] is False, "OBSERVER_SUCCESSOR_PRIOR_RECEIPT")
+    attempt = sum(row["phase"] == "ADMISSION" for row in events)
+    saved_file = _observer_backup(backup_root, plan["prior_request_sha256"], attempt) / "manifest.json"
+    _protected(saved_file)
+    saved = json.loads(saved_file.read_bytes())["initial"]
+    _need(_hash(_json(saved)) == receipt["resume_baseline_sha256"],
+          "OBSERVER_SUCCESSOR_PRIOR_BASELINE")
+    prior = {**saved, "rows": receipt["last_checkpoints"], "transitions": receipt["transitions"]}
+    gap.validate_sample(current, saved, prior, session=evidence.session, producer=plan["producer"],
+                        payload=plan["baseline"], cutover=evidence.original_cutover,
+                        startup=True, contained=True)
+    retained.validate_retained(current, replace(evidence, rows=current["rows"]))
+
+
+def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
+                                 previous: str, payload: str) -> None:
+    """Only one append-only attestation + two exact cursor-release bridges."""
+    _need(set(before) == set(after) and all(
+        before[k] == after[k] for k in before
+        if k not in ("rows", "registrations", "history", "bridge_rows")
+    ), "OBSERVER_SUCCESSOR_OTHER_DB_DRIFT")
+    expected = [{**r, "consumer_release_commit": payload} for r in before["rows"]]
+    _need(len(expected) == 2 and all(r["consumer_release_commit"] == previous for r in before["rows"])
+          and after["rows"] == expected, "OBSERVER_SUCCESSOR_CURSOR_ADOPTION")
+    new = [r for r in after["registrations"] if r[0] == payload]
+    _need(len(new) == 1 and new[0][1] == retained.DIGEST
+          and [r for r in after["registrations"] if r[0] != payload] == before["registrations"],
+          "OBSERVER_SUCCESSOR_REGISTRATION_DELTA")
+    bridges = [r for r in after["bridge_rows"] if r["consumer_release_commit"] == payload]
+    _need(len(bridges) == 2 and [r for r in after["bridge_rows"]
+                               if r["consumer_release_commit"] != payload] == before["bridge_rows"],
+          "OBSERVER_SUCCESSOR_BRIDGE_DELTA")
+    by_scope = gap.rows_by_scope(bridges)
+    for row in before["rows"]:
+        bridge = by_scope[row["strategy_id"]]
+        _need(bridge["previous_release"] == previous
+              and all(bridge[k] == row[k] for k in (
+                  "strategy_id", "strategy_version", "source_session_id", "frame_number",
+                  "frame_index", "last_exec_id", "bootstrap_publication_id",
+                  "last_publication_id", "causal_state_sha256",
+              )), "OBSERVER_SUCCESSOR_BRIDGE_IDENTITY")
+        gap.stamp(bridge["bridged_at"])
+    _need(after["history"]["bridges"] != before["history"]["bridges"]
+          and all(after["history"][k] == before["history"][k]
+                  for k in ("checkpoints", "transitions")), "OBSERVER_SUCCESSOR_HISTORY_DELTA")
+
+
+_ADOPTION = r'''
+import hashlib,json,sys
+from pathlib import Path
+import psycopg
+from operations.monitoring.r06_pg_only_entry import _bundles
+from operations.monitoring.r06_fresh_entry_boundary import _require_no_exposure_or_requests
+from operations.monitoring.r06_entry_resume import bridge_checkpoint_release
+from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
+    consumer_contract_digest,inspect_real_source_identity,register_real_source_compatibility,
+)
+plan=json.loads(sys.argv[1])
+before=json.loads(sys.argv[2])
+root=Path(sys.prefix).parent
+assert root.name==plan["payload"] and consumer_contract_digest(root)==plan["digest"]
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as c:
+    with c.transaction():
+        c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
+        c.execute("SET LOCAL TIME ZONE 'UTC'")
+        assert c.execute("SELECT pg_try_advisory_xact_lock(hashtext("
+                         "'R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))").fetchone()==(True,)
+        _require_no_exposure_or_requests(c)
+        for sql in ("SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
+                    "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",
+                    "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
+                    "SELECT count(*) FROM runtime.trade_commands WHERE state IN ('queued','running')"):
+            assert c.execute(sql).fetchone()==(0,)
+        rows=[r[0] for r in c.execute("SELECT to_jsonb(c) FROM "
+            "strategy_entry.p90_scoped_native_consumer_checkpoints c WHERE source_session_id=%s "
+            "ORDER BY strategy_id FOR UPDATE",(plan["source_session"],)).fetchall()]
+        for row in rows:
+            row["causal_state_sha256"]=hashlib.sha256(json.dumps(row.pop("causal_state"),
+                sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        assert rows==before
+        epochs=c.execute("SELECT epoch_id FROM strategy_entry.p90l90_real_source_epochs "
+                         "WHERE status='ACTIVE' FOR SHARE").fetchall()
+        assert len(epochs)==1
+        epoch=epochs[0][0]
+        bundles=_bundles(c)
+        identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["baseline"],
+                                               bundles=bundles)
+        assert plan["baseline"] in identity.approved_producers
+        assert plan["payload"] not in identity.approved_producers
+        register_real_source_compatibility(c,epoch_id=epoch,loaded_commit=plan["payload"],
+            bundles=bundles,current_root=root,origin_git_checkout=Path("/srv/cripta/source_checkout"))
+        bridge_checkpoint_release(c,bundles=bundles,session=plan["source_session"],
+            producer=plan["producer"],target=plan["payload"],
+            source_checkout=Path("/srv/cripta/source_checkout"))
+print(json.dumps({"state":"OBSERVER_SUCCESSOR_ADOPTED","target":plan["payload"]}))
+'''
+
+
+def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) -> None:
+    result = subprocess.run([
+        "/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
+        "PYTHONDONTWRITEBYTECODE=1", "PYTHONPATH=" + str(root / "src") + ":" + str(root),
+        str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
+        json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
+    ], capture_output=True, text=True, timeout=120)
+    _need(result.returncode == 0, "OBSERVER_SUCCESSOR_ADOPTION_FAILED")
+    _need(json.loads(result.stdout) == {
+        "state": "OBSERVER_SUCCESSOR_ADOPTED", "target": plan["payload"],
+    }, "OBSERVER_SUCCESSOR_ADOPTION_READBACK")
+
+
 def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -407,15 +751,23 @@ def run_observer_release(
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
     plan = parse_observer_request(raw)
+    successor = plan["schema_version"] == 2
     source_check()
     root = component_release_root("ENTRY_OBSERVER", plan["payload"])
     owner = root.parent.parent
-    consumed = owner / "journal" / (root.name + ".gap-v1.jsonl")
+    consumed = owner / "journal" / (retained.PAYLOAD + ".gap-v1.jsonl")
     _protected(consumed)
     evidence = retained.journal_evidence(consumed.read_bytes())
     _need(evidence.session == plan["source_session"], "OBSERVER_RETAINED_SESSION")
     historical.SOURCE_SESSION = evidence.session
     historical._GAP = gap
+    if successor:
+        historical.PAYLOAD = plan["payload"]
+
+    def read_db() -> dict[str, Any]:
+        if successor:
+            return _db(root, evidence.session, include_bridges=True)
+        return _db(root, evidence.session)
     journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")
     loaded_marker = owner / "journal" / (root.name + ".loaded.json")
     if journal.exists():
@@ -435,14 +787,27 @@ def run_observer_release(
     _need(old is not None, "OBSERVER_PRIOR_UNIT")
     assert old is not None
     state = _unit(_UNIT)
-    _need(state["ActiveState"] == "inactive" and state["MainPID"] == "0"
-          and not state["DropInPaths"] and state["FragmentPath"] == str(unit_path)
+    _need(state["ActiveState"] in (("inactive", "failed") if successor else ("inactive",))
+          and state["MainPID"] == "0" and not state["DropInPaths"]
+          and state["FragmentPath"] == str(unit_path)
           and state["WorkingDirectory"] == str(root.parent / plan["baseline"]),
           "OBSERVER_PRIOR_INACTIVE_IDENTITY")
-    new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
+    if successor:
+        _need(not journal.exists(), "OBSERVER_SUCCESSOR_PRIOR_OUTCOME_UNKNOWN")
+        status = json.loads(historical._STATUS.read_bytes())
+        _need(status["source_commit"] == plan["baseline"] and status["observer_ready"] is False
+              and status["trading_effect"] == "NONE" and status["state"] == "BLOCKED",
+              "OBSERVER_SUCCESSOR_PRIOR_STATUS")
+        new = _prepare_successor(plan, reviewed_main, git_bytes, root, old)
+    else:
+        new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
+    candidate_manifest_sha = _hash((root / "COMPONENT_MANIFEST.json").read_bytes())
     backup = _fresh_backup()
     _socket_preflight()
-    initial = _db(root, evidence.session)
+    initial = read_db()
+    if successor:
+        _prior_accepted(plan, root, state_root, backup_root, initial, evidence)
+        evidence = replace(evidence, rows=initial["rows"])
     original_retained_rows = evidence.rows
     _check_source(root, evidence.session, plan["producer"])
     preflight = _read_probe(root, historical._CANDIDATE_PROBE.replace(
@@ -503,12 +868,12 @@ def run_observer_release(
     def before() -> object:
         source_check()
         check_neighbors(neighbors)
-        _need(_db(root, evidence.session) == initial, "OBSERVER_PRESTART_DB_DRIFT")
+        _need(read_db() == initial, "OBSERVER_PRESTART_DB_DRIFT")
         retained.validate_retained(initial, evidence)
         _socket_preflight()
         _need(ObserverUnitBindings._read(unit_path) == old, "OBSERVER_PRIOR_UNIT_DRIFT")
         _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
-              == plan["manifest_sha256"], "OBSERVER_PREPARED_MANIFEST_DRIFT")
+              == candidate_manifest_sha, "OBSERVER_PREPARED_MANIFEST_DRIFT")
         return neighbors
 
     def loaded_check(unit: str, candidate: bool) -> None:
@@ -522,11 +887,12 @@ def run_observer_release(
         _, observed_at = _signed_state(current)
         rolling.refresh(current["recovery_snapshot"], observed_at=observed_at)
         if _unit(_UNIT)["MainPID"] == "0":
-            db = _db(root, evidence.session)
+            db = read_db()
             gap.validate_sample(
                 db, initial, previous, session=evidence.session,
-                producer=plan["producer"], payload=root.name,
+                producer=plan["producer"], payload=evidence.payload,
                 cutover=evidence.original_cutover, startup=True, contained=True,
+                bootstrap_payload=evidence.bootstrap_payload,
             )
             _need(db["observer_locks"] == 0, "OBSERVER_ROLLBACK_OWNER_PRESENT")
             previous = db
@@ -534,7 +900,31 @@ def run_observer_release(
     binding = ObserverUnitBindings(
         commit=root.name, old=old, new=new, preflight=before, loaded_check=loaded_check,
         signed_check=signed_check, neighbor_check=check_neighbors,
+        prior_commit=plan["baseline"] if successor else None,
     )
+
+    if successor:
+        # Prove the complete physical stop graph, prior binding, signed
+        # safety, and exact candidate before append-only DB adoption.
+        binding.before()
+        source_check()
+        check = _ready_signed(private_root, sub)
+        _, checked_at = _signed_state(check)
+        rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
+        _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
+              "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
+        _fresh_backup()
+        _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
+        _adopt_successor(root, plan, initial)
+        adopted = read_db()
+        _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"])
+        _write(backup_dir / "adopted.json", _json(adopted), 0, 0o600)
+        _record(journal, "SUCCESSOR_ADOPTED", adopted_sha256=_hash(_json(adopted)))
+        initial = adopted
+        previous = initial
+        evidence = replace(evidence, rows=initial["rows"], history=initial["history"],
+                           payload=plan["payload"])
+        retained.validate_retained(initial, evidence)
 
     def sample_signed() -> dict[str, Any]:
         proof = _signed(private_root)
@@ -551,7 +941,7 @@ def run_observer_release(
         _need(_identity(root) == identity, "OBSERVER_PROCESS_DRIFT")
         check_neighbors(neighbors)
         _check_source(root, evidence.session, plan["producer"])
-        db = _db(root, evidence.session)
+        db = read_db()
         _need(db["owner_count"] == db["observer_locks"], "OBSERVER_OWNER_PARITY")
         owners = _observer_socket_owners(db["owner_pids"])
         _need(len(owners) == db["observer_locks"], "OBSERVER_SOCKET_OWNER_COUNT")
@@ -565,6 +955,7 @@ def run_observer_release(
             gap.validate_sample(
                 db, initial, previous, session=evidence.session, producer=plan["producer"],
                 payload=root.name, cutover=evidence.original_cutover, startup=startup,
+                bootstrap_payload=evidence.bootstrap_payload,
             )
             assert cutover is not None
             if startup:
@@ -642,7 +1033,7 @@ def run_observer_release(
         "pid": identity["pid"], "process_start_ticks": identity["start_ticks"],
         "financial_mutation": False, "neighbors_unchanged": True,
         "financial_counts_unchanged": True, "signed_identities_unchanged": True,
-        "registration": "RETAINED_UNCHANGED",
+        "registration": ("SUCCESSOR_APPEND_ONLY" if successor else "RETAINED_UNCHANGED"),
         "original_retained_checkpoints": original_retained_rows,
         "resume_baseline_sha256": _hash(_json(initial)),
     }

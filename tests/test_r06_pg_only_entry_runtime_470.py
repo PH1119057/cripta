@@ -152,7 +152,10 @@ class FakeWriter:
         raise AssertionError(sql)
 
 @pytest.fixture
-def controlled():
+def controlled(monkeypatch):
+    # These geometry/causal-state tests substitute the dispatcher itself.
+    # The actual row-lock/clock boundary is tested independently below.
+    monkeypatch.setattr(mod, "_locked_dispatch_at", lambda _db, *, at, **_kw: at)
     pin=SimpleNamespace(
         publication_id=45,source_session_id="a"*32,
         closed_refs={sym:{"5":BOUNDARY.isoformat()}
@@ -598,3 +601,44 @@ def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
     monkeypatch.setenv("CRIPTA_RELEASE_COMMIT","a"*40)
     (tmp_path/"COMPONENT_INSTALLED_COMMIT").write_text("a"*40+"\n")
     assert mod._runtime_actor_verified() is False
+
+
+@pytest.mark.parametrize("clock_delta,accepted_delta,state,producer,expected", [
+    (3, 3, "ACTIVE", "a" * 40, None),
+    (6, 6, "ACTIVE", "a" * 40, "R06_DISPATCH_PIN_EXPIRED"),
+    (3, 3, "GAP", "a" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (3, 3, "ACTIVE", "f" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (0, -31, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, 3, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (-1, 0, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_CLOCK_INVALID"),
+])
+def test_dispatch_source_row_is_locked_before_clock(
+    clock_delta, accepted_delta, state, producer, expected,
+):
+    source = SimpleNamespace(
+        session_id="b" * 32, producer_release_commit="a" * 40,
+        market_source_id="ms-bybit-mainnet-public-v1",
+    )
+    pin = mod.EntryPublicationPin(
+        publication_id=45, source_session_id=source.session_id,
+        producer_release_commit=source.producer_release_commit,
+        as_of_second=BOUNDARY, native_watermarks={}, closed_refs={},
+    )
+    queries = []
+
+    def execute(sql, params=()):
+        queries.append(sql)
+        if "FOR SHARE" in sql:
+            assert params == (source.session_id, source.market_source_id)
+            return Row((state, producer, None, BOUNDARY + timedelta(seconds=accepted_delta)))
+        assert sql == "SELECT clock_timestamp()" and "FOR SHARE" in queries[0]
+        return Row((BOUNDARY + timedelta(seconds=clock_delta),))
+
+    db = SimpleNamespace(execute=execute)
+    if expected is None:
+        assert mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY) == (
+            BOUNDARY + timedelta(seconds=clock_delta)
+        )
+    else:
+        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
+            mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
