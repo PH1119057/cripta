@@ -605,7 +605,9 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
 
 def test_repository_selected_request_matches_exact_observer_request_bytes():
     root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
-    selection = host._selected_observer_request((root / "component_release_request.json").read_bytes())
+    selection = host._selected_observer_request(
+        (root / "component_release_request.json").read_bytes(),
+    )
     assert selection is not None
     assert selection["request_sha256"] == host._hash(
         (root / "component_release_observer_request.json").read_bytes(),
