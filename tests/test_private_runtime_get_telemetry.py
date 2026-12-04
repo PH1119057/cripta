@@ -55,16 +55,20 @@ def worker(monkeypatch):
         ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
     ]
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names:
-            body.append(node)
-        elif isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id in {"_ReadP", "_ReadR"}
-            for target in node.targets
+        if (
+            (isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
+            or (
+                isinstance(node, ast.Assign) and any(
+                    isinstance(target, ast.Name) and target.id in {"_ReadP", "_ReadR"}
+                    for target in node.targets
+                )
+            )
+            or (
+                isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+                and node.target.id.startswith("_READ_TRACE_")
+            )
         ):
             body.append(node)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id.startswith("_READ_TRACE_"):
-                body.append(node)
     scope = {
         "__name__": "private_get_fixture", "hashlib": hashlib, "hmac": hmac,
         "json": json, "os": os, "re": re, "time": time, "urllib": urllib,
@@ -82,6 +86,7 @@ def worker(monkeypatch):
     def emit(event, **fields):
         events.append({"event": event, **fields})
 
+    scope["_actual_emit"] = scope["_private_read_emit"]
     monkeypatch.setitem(scope, "_private_read_emit", emit)
     return scope, events
 
@@ -204,3 +209,68 @@ def test_repeated_cursor_has_explicit_terminal_reason(worker, monkeypatch):
     assert events[-1]["code"] == "REPEATED_CURSOR"
     assert events[-1]["page"] == 2
     assert "PRIVATE_CURSOR" not in json.dumps(events)
+
+
+def test_recovery_pages_are_numbered_and_calibration_has_parent(worker, monkeypatch):
+    scope, events = worker
+    payloads = iter([
+        {"retCode": 0, "result": {"nextPageCursor": "PRIVATE_CURSOR"}},
+        {"retCode": 10002},
+        {"retCode": 0},
+    ])
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda *a, **k: FakeResponse(next(payloads)))
+    monkeypatch.setitem(scope, "safety_api_get",
+                        lambda *a, **k: ({"retCode": 0}, 1.0))
+
+    def calibrate():
+        scope["api_get"]("/v5/market/time", {})
+        return SimpleNamespace(now_ms=lambda: int(time.time() * 1000))
+
+    monkeypatch.setitem(scope, "fresh_bybit_time_calibration", calibrate)
+
+    @scope["_private_read_operation"]("RECOVERY")
+    def proof():
+        scope["api_get"]("/v5/position/list", {}, "k", "s")
+        scope["api_get"]("/v5/position/list", {"cursor": "PRIVATE_CURSOR"}, "k", "s")
+
+    proof()
+    first, clock, second, operation = events
+    assert first["page"] == 1 and second["page"] == 2
+    assert clock["page"] is None and clock["parent_request_id"] == second["request_id"]
+    assert first["operation_id"] == second["operation_id"] == operation["operation_id"]
+    assert "PRIVATE_CURSOR" not in json.dumps(events)
+
+
+def test_actual_journal_record_includes_elapsed_delay_and_survives_sink_error(worker, monkeypatch):
+    scope, _ = worker
+    writes = []
+
+    def write(fd, raw):
+        assert fd == 2
+        writes.append(raw)
+        return len(raw)
+
+    monkeypatch.setitem(scope, "os", SimpleNamespace(getpid=lambda: 42, write=write))
+    monkeypatch.setitem(scope, "_private_read_emit", scope["_actual_emit"])
+
+    def open_url(*args, **kwargs):
+        time.sleep(0.02)
+        return FakeResponse({"retCode": 0, "retMsg": "PRIVATE_MESSAGE"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_url)
+    result, elapsed = scope["api_get"]("/v5/position/list", {}, "PRIVATE_KEY", "PRIVATE_SECRET")
+    assert result["retCode"] == 0 and elapsed >= 20
+    assert len(writes) == 1 and writes[0].endswith(b"\n")
+    data = json.loads(writes[0])
+    assert data["event"] == "BYBIT_GET_COMPLETE" and data["account"] == "MAIN"
+    assert data["elapsed_ms"] >= 20 and data["attempts"][0]["elapsed_ms"] >= 20
+    assert data["pid"] == 42 and data["started_at_ms"] <= data["at_ms"]
+    assert b"PRIVATE_" not in writes[0]
+
+    def broken_write(*args):
+        raise OSError("journal unavailable")
+
+    monkeypatch.setitem(scope, "os", SimpleNamespace(getpid=lambda: 42, write=broken_write))
+    result, _ = scope["api_get"]("/v5/position/list", {}, "k", "s")
+    assert result["retCode"] == 0
