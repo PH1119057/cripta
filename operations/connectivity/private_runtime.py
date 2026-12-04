@@ -306,6 +306,9 @@ _READ_TRACE_GENERATION: ContextVar[str | None] = ContextVar(
 )
 _READ_TRACE_PAGE: ContextVar[int | None] = ContextVar("private_read_page", default=None)
 _READ_TRACE_REQUEST: ContextVar[str | None] = ContextVar("private_read_request", default=None)
+_READ_TRACE_PAGE_SEQUENCE: ContextVar[dict[str, int] | None] = ContextVar(
+    "private_read_page_sequence", default=None,
+)
 
 
 def _private_read_error(exc: BaseException) -> dict[str, object]:
@@ -378,7 +381,9 @@ def _private_read_emit(event: str, **fields: object) -> None:
         pass
 
 
-def _private_read_operation(kind: str) -> Callable[[Callable[_ReadP, _ReadR]], Callable[_ReadP, _ReadR]]:
+def _private_read_operation(
+    kind: str,
+) -> Callable[[Callable[_ReadP, _ReadR]], Callable[_ReadP, _ReadR]]:
     def decorate(fn: Callable[_ReadP, _ReadR]) -> Callable[_ReadP, _ReadR]:
         @wraps(fn)
         def traced(*args: _ReadP.args, **kwargs: _ReadP.kwargs) -> _ReadR:
@@ -386,6 +391,7 @@ def _private_read_operation(kind: str) -> Callable[[Callable[_ReadP, _ReadR]], C
             identity = str(started)
             token = _READ_TRACE_OPERATION.set((kind, identity))
             gen_token = _READ_TRACE_GENERATION.set(None)
+            pages_token = _READ_TRACE_PAGE_SEQUENCE.set({})
             error: dict[str, object] | None = None
             outcome = "ERROR"
             try:
@@ -402,6 +408,7 @@ def _private_read_operation(kind: str) -> Callable[[Callable[_ReadP, _ReadR]], C
                     elapsed_ms=round((time.perf_counter_ns() - started) / 1_000_000, 3),
                     error=error,
                 )
+                _READ_TRACE_PAGE_SEQUENCE.reset(pages_token)
                 _READ_TRACE_GENERATION.reset(gen_token)
                 _READ_TRACE_OPERATION.reset(token)
 
@@ -436,10 +443,23 @@ def api_get(
 ) -> tuple[dict[str, object], float]:
     """Bybit GET. Signed live reads get a wider window than trading mutations."""
     trace_started = time.perf_counter_ns()
+    started_at_ms = time.time_ns() // 1_000_000
     request_id = str(trace_started)
     parent = _READ_TRACE_REQUEST.get()
     token = _READ_TRACE_REQUEST.set(request_id)
     operation = _READ_TRACE_OPERATION.get()
+    page = _READ_TRACE_PAGE.get() if parent is None else None
+    cursor_present = bool(params.get("cursor"))
+    sequence = _READ_TRACE_PAGE_SEQUENCE.get()
+    if page is None and path in (
+        "/v5/position/list", "/v5/order/realtime", "/v5/order/history",
+    ) and not params.get("symbol"):
+        if not cursor_present:
+            page = 1
+        elif sequence is not None and path in sequence:
+            page = sequence[path] + 1
+        if sequence is not None and page is not None:
+            sequence[path] = page
     attempts: list[dict[str, object]] = []
     calibration_ms: float | None = None
     failure: dict[str, object] | None = None
@@ -507,6 +527,16 @@ def api_get(
                         http_status = getattr(response, "status", None)
                         if type(http_status) is int:
                             info["http_status"] = http_status
+                        headers = getattr(response, "headers", None)
+                        if headers is not None:
+                            for header, label in (
+                                ("X-Bapi-Limit", "rate_limit"),
+                                ("X-Bapi-Limit-Status", "rate_remaining"),
+                                ("X-Bapi-Limit-Reset-Timestamp", "rate_reset_ms"),
+                            ):
+                                value = headers.get(header)
+                                if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+                                    info[label] = int(value)
                         phase = "DECODE"
                         payload = json.load(response)
                 except (TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
@@ -570,9 +600,9 @@ def api_get(
         )
         _private_read_emit(
             "BYBIT_GET_COMPLETE", request_id=request_id, parent_request_id=parent,
-            operation_id=operation[1] if operation else None,
+            started_at_ms=started_at_ms, operation_id=operation[1] if operation else None,
             endpoint=endpoint, signed=bool(key), symbol=safe_symbol,
-            page=_READ_TRACE_PAGE.get(), cursor_present=bool(params.get("cursor")),
+            page=page, cursor_present=cursor_present,
             elapsed_ms=round((time.perf_counter_ns() - trace_started) / 1_000_000, 3),
             outcome=outcome, phase=phase, attempts=attempts,
             calibration_ms=calibration_ms, error=failure,
@@ -5931,7 +5961,9 @@ def _complete_exchange_inventory(
 
     def refused(code: str, message: str) -> ExchangeReadUnavailable:
         _private_read_emit(
-            "BYBIT_INVENTORY_REFUSED", endpoint=endpoint, page=page, code=code,
+            "BYBIT_INVENTORY_REFUSED",
+            endpoint=endpoint if re.fullmatch(r"/v5/[a-z0-9/-]{1,100}", endpoint)
+            else "UNRECOGNIZED", page=page, code=code,
         )
         return ExchangeReadUnavailable(message)
 
