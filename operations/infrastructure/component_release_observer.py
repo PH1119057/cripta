@@ -50,6 +50,7 @@ from component_release_runtime import (
     SystemdComponentBindings,
     UnitBinding,
     component_release_root,
+    retryable_verified_rollback,
     transition_component,
 )
 
@@ -222,10 +223,13 @@ class ObserverUnitBindings(SystemdComponentBindings):
 
 
 def _read_probe(root: Path, program: str) -> dict[str, Any]:
-    value = json.loads(_cripta_read(
-        root, str(root / "src") + ":" + str(root), ["-c", program],
-        output_limit=131072,
-    ))
+    try:
+        value = json.loads(_cripta_read(
+            root, str(root / "src") + ":" + str(root), ["-c", program],
+            output_limit=131072,
+        ))
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT") from None
     _need(isinstance(value, dict), "OBSERVER_PROBE_FORMAT")
     return value
 
@@ -546,6 +550,8 @@ def _adopted_rollback_history(
     starts = [i for i, row in enumerate(events) if row["phase"] == "ADMISSION"]
     _need(bool(starts) and starts[0] == 0, "OBSERVER_ADOPTED_ADMISSION")
     mains: set[str] = set()
+    previous_main: str | None = None
+    previous_retryable = False
     adopted_sha = ""
     deploy = [
         "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
@@ -563,13 +569,18 @@ def _adopted_rollback_history(
         segment = events[start:end]
         admission = segment[0]
         prior_main = admission.get("main", "")
+        phases = [row["phase"] for row in segment]
+        retryable = retryable_verified_rollback(phases)
         _need(admission.get("request_sha256") == request_sha
               and re.fullmatch(r"[0-9a-f]{40}", prior_main) is not None
-              and prior_main != main and prior_main not in mains,
+              and (prior_main not in mains
+                   or (prior_main == previous_main and previous_retryable))
+              and (number < len(starts) or prior_main != main or retryable),
               "OBSERVER_ADOPTED_RETRY_REQUIRES_REPAIRED_SOURCE")
         git_bytes("merge-base", "--is-ancestor", prior_main, main)
         mains.add(prior_main)
-        phases = [row["phase"] for row in segment]
+        previous_main = prior_main
+        previous_retryable = retryable
         if number == 1:
             _need(phases[1:3] == ["SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTED"],
                   "OBSERVER_ADOPTED_INTENT_HISTORY")

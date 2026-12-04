@@ -539,3 +539,23 @@ def test_retained_no_order_acceptance_does_not_depend_on_signed_collector(drift)
         assert result["signed_interruptions"] is None
         assert records[-1][0] == "RETAINED_STABILITY_ACCEPTED"
         assert all("signed" not in fields.get("sample", {}) for _, fields in records)
+
+
+def test_adopted_same_main_retry_only_after_typed_verified_rollback(adopted_rollback):
+    adapter, args, _, _, _, events, write_history, _ = adopted_rollback
+    args = (*args[:4], events[0]["main"], *args[5:])
+    with pytest.raises(RuntimeError, match="RETRY_REQUIRES_REPAIRED_SOURCE"):
+        adapter._reconcile_adopted_rollback(*args)
+    failure = next(row for row in events if row["phase"].startswith("COMPONENT_FAILURE_CAUSE:"))
+    failure["phase"] = "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT"
+    for row in events:
+        if row["phase"] == "DEPLOY_SIGNED_VERIFIED":
+            row["phase"] = "DEPLOY_SCOPE_VERIFIED"
+        elif row["phase"] == "ROLLBACK_SIGNED_VERIFIED":
+            row["phase"] = "ROLLBACK_SCOPE_VERIFIED"
+    write_history()
+    assert adapter._reconcile_adopted_rollback(*args)[0] == 2
+    events[-1]["phase"] = "COMPONENT_ROLLBACK_CAUSE:UNKNOWN"
+    write_history()
+    with pytest.raises(RuntimeError, match="RETRY_REQUIRES_REPAIRED_SOURCE"):
+        adapter._reconcile_adopted_rollback(*args)
