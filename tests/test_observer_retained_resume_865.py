@@ -366,3 +366,136 @@ def test_successor_adoption_preserves_original_epoch_and_history():
             bad[field][gap.COUNTS[0]] += 1
         with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR"):
             adapter._validate_successor_adoption(before, bad, resume.PAYLOAD, target)
+
+
+@pytest.fixture
+def adopted_rollback(tmp_path, monkeypatch):
+    import json
+
+    adapter = importlib.import_module("component_release_observer")
+    monkeypatch.setattr(adapter, "_protected", lambda *args, **kwargs: None)
+    before, evidence = initial()
+    target = "f" * 40
+    before["bridge_rows"] = [{"consumer_release_commit": resume.PREVIOUS}]
+    before["boundaries"] = {"5": BASE.isoformat(), "15": BASE.isoformat()}
+    before["owner_pids"] = []
+    after = copy.deepcopy(before)
+    for row in after["rows"]:
+        row["consumer_release_commit"] = target
+    after["registrations"].append([target, resume.DIGEST, "new"])
+    after["history"]["bridges"] = "new"
+    for row in before["rows"]:
+        after["bridge_rows"].append({
+            **row, "consumer_release_commit": target,
+            "previous_release": resume.PAYLOAD, "bridged_at": BASE.isoformat(),
+        })
+    current = copy.deepcopy(after)
+    for row in current["rows"]:
+        row["last_publication_id"] += 10
+        row["frame_number"] += 10
+        row["last_exec_id"] = "advanced"
+    plan = {"payload": target, "baseline": resume.PAYLOAD,
+            "retained_journal_sha256": resume.JOURNAL_SHA256}
+    request, original, main = "a" * 64, "b" * 40, "c" * 40
+    old, new, neighbors = b"old", b"new", {"units": {}, "global": "same"}
+    sha = adapter._hash(adapter._json(after))
+    phases = [
+        "ADMISSION", "SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTED",
+        "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+        "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+        "DEPLOY_SIGNED_VERIFIED", "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+        "OBSERVER_STARTUP_SAMPLE", "RETAINED_STABILITY_SAMPLE",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_CRIPTA_READ_UNVERIFIED",
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        "ROLLBACK_SIGNED_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    events = [{"phase": p} for p in phases]
+    events[0].update(main=original, request_sha256=request)
+    events[1]["baseline_sha256"] = adapter._hash(adapter._json(before))
+    events[2]["adopted_sha256"] = sha
+    journal = tmp_path / "journal"
+
+    def write_history():
+        journal.write_bytes(b"".join(adapter._json(row) + b"\n" for row in events))
+
+    write_history()
+    backup = adapter._observer_backup(tmp_path, request, 1)
+    backup.mkdir()
+    (backup / "prior.service").write_bytes(old)
+    saved = {
+        "main": original, "prior_unit_sha256": adapter._hash(old),
+        "candidate_unit_sha256": adapter._hash(new),
+        "retained_journal_sha256": resume.JOURNAL_SHA256,
+        "initial": before, "neighbors": neighbors,
+    }
+    (backup / "manifest.json").write_text(json.dumps(saved))
+    (backup / "adopted.json").write_bytes(adapter._json(after))
+    calls = []
+
+    def git_bytes(*args):
+        calls.append(args)
+        assert args[0] == "merge-base"
+        return b""
+
+    args = (plan, journal, tmp_path, request, main, git_bytes, old, new,
+            neighbors, current, evidence)
+    return adapter, args, before, after, sha, events, write_history, calls
+
+
+def test_committed_adoption_rollback_retains_exact_registration_and_advanced_rows(adopted_rollback):
+    adapter, args, before, after, sha, _, _, calls = adopted_rollback
+    original_journal = args[1].read_bytes()
+    attempt, original, evidence, receipt = adapter._reconcile_adopted_rollback(*args)
+    assert attempt == 2 and original == before and receipt == sha
+    assert evidence.payload == args[0]["payload"]
+    assert evidence.bootstrap_payload == resume.PAYLOAD
+    assert evidence.rows == args[-2]["rows"] != after["rows"]
+    resume.validate_retained(args[-2], evidence)
+    assert args[1].read_bytes() == original_journal
+    assert calls == [("merge-base", "--is-ancestor", "b" * 40, "c" * 40)]
+
+
+@pytest.mark.parametrize("field", ["registrations", "bridge_rows", "source", "financial", "rows"])
+def test_committed_adoption_rollback_rejects_any_non_monotone_state(adopted_rollback, field):
+    adapter, args, _, _, _, _, _, _ = adopted_rollback
+    bad = copy.deepcopy(args[-2])
+    if field in ("registrations", "bridge_rows"):
+        bad[field].pop()
+    elif field == "source":
+        bad[field][0] = "foreign"
+    elif field == "financial":
+        bad[field]["mainnet"] = 1
+    else:
+        bad[field][0]["last_publication_id"] = 399
+    with pytest.raises(RuntimeError):
+        adapter._reconcile_adopted_rollback(*args[:-2], bad, args[-1])
+
+
+def test_committed_adoption_requires_exact_verified_rollback_and_receipt(adopted_rollback):
+    adapter, args, _, _, _, events, write_history, _ = adopted_rollback
+    events[-1]["phase"] = "COMPONENT_ROLLBACK_CAUSE:UNKNOWN"
+    write_history()
+    with pytest.raises(RuntimeError, match="ADOPTED_ROLLBACK_HISTORY"):
+        adapter._reconcile_adopted_rollback(*args)
+    events[-1]["phase"] = "COMPONENT_ROLLBACK_VERIFIED"
+    events[2]["adopted_sha256"] = "1" * 64
+    write_history()
+    with pytest.raises(RuntimeError, match="ADOPTED_RECEIPT_DRIFT"):
+        adapter._reconcile_adopted_rollback(*args)
+
+
+def test_adopted_resume_reuses_same_payload_and_never_replays_adoption():
+    import ast
+
+    adapter = importlib.import_module("component_release_observer")
+    tree = ast.parse(Path(adapter.__file__).read_text())
+    entry = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "run_observer_release")
+    branch = next(node for node in entry.body if isinstance(node, ast.If)
+                  and ast.unparse(node.test) == "adopted_resume"
+                  and isinstance(node.orelse[0] if node.orelse else None, ast.If)
+                  and ast.unparse(node.orelse[0].test) == "successor")
+    assert "SUCCESSOR_ADOPTION_RETAINED" in ast.unparse(branch.body)
+    assert "_adopt_successor_with_retry" not in ast.unparse(branch.body)
+    assert "_adopt_successor_with_retry" in ast.unparse(branch.orelse)
