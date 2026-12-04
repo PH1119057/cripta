@@ -39,6 +39,12 @@ evidence и platform-relevant CI. Incident-specific controllers и status-only
 ping-pong не являются нормальным путём. Это не отменяет финансовые/Exchange/
 identity/backup/rollback/ARM gates.
 
+Component compatibility follows ARCH §50.1.1 / DEV §50.6.1: only a consumer
+verifies its declared upstream contract; providers do not validate downstream
+versions. Release Controller is the sole registry writer. Legacy cohort digest,
+hard-coded commit allowlists and static compatibility JSON are transitional and
+must not be extended.
+
 Default CI target — Ubuntu/Linux, Python 3.12. Windows runner/matrix не является
 merge/release requirement; Windows desktop packaging проверяется отдельно и
 вручную только при изменении соответствующего product surface (DEV §50.7).

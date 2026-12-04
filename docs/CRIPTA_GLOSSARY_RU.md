@@ -1,7 +1,7 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.19
-**Дата:** 2026-11-14
+**Версия:** 3.20
+**Дата:** 2026-12-04
 **Статус:** обязательный канонический терминологический контракт
 
 Если термин владельца отсутствует здесь или допускает несколько трактовок,
@@ -1312,3 +1312,42 @@ promised compression gain.
 **Candidate payload / immutable candidate envelope** в этом contract — exact сериализованный `MarketFactEnvelope` квалифицированного R06 crossing с StrategySignal provenance, достаточный для детерминированного Universal Entry replay **того же сигнала**, но сам по себе не является StrategySignal, EntryDecision или ExecutionRequest.
 
 Owner: ARCH §60.5.3; trading lifecycle: TC §4.19.2; observation boundary: OBS §7.10.5.9. R07 Source Epoch Transaction Fence остаётся отдельной сущностью после принятого `EntryExecutionRequest`.
+
+## 48. Directed component compatibility — OWNER DECISION 2026-12-04 (#865)
+
+**Component Contract / контракт компонента** — стабильный именованный
+интерфейс данных или вызовов, задаваемый `contract_id`, semantic version/range
+и canonical schema/behavior digest. Git commit и artifact SHA256 подтверждают
+реализацию, но не заменяют контракт совместимости.
+
+**Directed Component Dependency / направленная зависимость компонента** —
+запись `consumer -> required contract -> provider`. Проверять совместимость
+обязан потребитель входа. Поставщик не проверяет версии downstream consumers.
+
+**Compatibility Registry / реестр совместимости компонентов** — единый
+control-plane набор immutable component releases/contracts, направленных
+requirements, active deployment generations, resolutions и audit events.
+Единственный writer — Release Controller; runtime-компоненты читают только
+необходимое для собственных входов. Реестр не является trading hot path.
+
+**Deployment Generation / поколение развёртывания** — атомарно выбранный
+набор component release identities и разрешённых направленных contract
+resolutions, имеющий предыдущую generation для точного rollback.
+
+**Sealed Compatibility Receipt / герметичный receipt совместимости** —
+component-local неизменяемое доказательство exact deployment generation,
+loaded release и выбранных provider contracts. Оно позволяет проверить уже
+принятое решение при временной недоступности control-plane DB, но не создаёт
+новую совместимость и не заменяет registry authority.
+
+**BLOCKED_INPUT_CONTRACT** — типизированное состояние только той
+функциональной линии consumer, чей обязательный provider contract отсутствует,
+неоднозначен, устарел или несовместим. Новые зависимые финансовые действия
+запрещены; health/alert/retry и несвязанные линии сохраняются. Само состояние
+не означает обязательный process exit и не даёт права остановить provider.
+
+**Legacy Cohort Compatibility / legacy cohort digest** — переходный механизм,
+который связывает несколько независимо выпускаемых компонентов общим digest,
+hard-coded commit allowlist или статическим compatibility JSON. Это не target
+architecture и не разрешение расширять cohort; migration contract — ARCH
+§50.1.1 и DEV §50.6.1.

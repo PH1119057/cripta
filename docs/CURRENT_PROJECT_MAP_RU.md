@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.50
-**Дата:** 2026-11-15
+**Версия:** 12.51
+**Дата:** 2026-12-04
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -5404,3 +5404,51 @@ Authority at this checkpoint: GitHub main `fe03b8d247ae0186b224b1c65e09091150b80
 READ-ONLY evidence before docs mutation: mainnet gate CLOSED, SUB has durable `PRIVATE_ACCOUNT_MUTATION_SAFETY_BLOCKED` latch. Earlier exact `PRE_MUTATION_SAFETY_BLOCK` command evidence is preserved in Issue #511; historical account `OPEN` rows are **not** independent Exchange exposure proof. This snapshot does not assert that new reconciler or recovery exists. Existing SUB recovery routines do not match an independently proven pre-send denial case. No local position/command/latch SQL mutation, no Exchange mutation, no permission change performed.
 
 Decision route: ARCH §59.1, TC §4.17.1; implementation task Issue #511. `CANON_UPDATE=PREPARED`, `IMPLEMENTED=NO`, `DEPLOYED=NO`, `RUNTIME_BEHAVIOR_VERIFIED=NO`, `LIVE_CHANGE=NO`.
+
+
+# 42. Directed component compatibility registry — OWNER DECISION / CHECKED HERE 2026-12-04 (#865)
+
+**Source checkpoint:** GitHub protected `main` and this documentation branch
+base were checked at
+`b3b9289b8cea115a4b1b69384fdd5b27ef186dbb`. No existing open PR for the same
+directed-registry architecture was found before this changeset.
+
+**Current physical implementation observed in source:**
+
+- `strategy_entry.p90l90_real_source_release_compatibility` remains the current
+  compatibility table;
+- `p90l90_real_source_compatibility.py` contains broad
+  `consumer_contract_digest()` and `_REVIEWED_HISTORICAL_CONSUMERS` mapping;
+- Gateway compatibility includes static
+  `src/bybit_workbench/gateway_compatibility_865.json`;
+- component release scripts still read/write/verify these legacy artifacts.
+
+This is a proven source-level transitional implementation, not evidence of the
+new directed registry. Current installed/loaded production bytes, PostgreSQL
+rows/ACL, active resolutions and runtime failure behavior were **not checked**
+by this DOCS changeset.
+
+**Approved target:** ARCH §50.1.1 and DEV §50.6.1. Release Controller becomes
+the only registry writer; runtime consumers verify only their declared
+upstream contracts; providers do not validate downstream versions; unrelated
+rows cannot block a component; incompatible input becomes local
+`BLOCKED_INPUT_CONTRACT` with no new dependent financial action, while safe
+health/alert/retry and unrelated lanes remain alive.
+
+```text
+OWNER_DECISION                         = YES
+CANON                                  = AFTER_PROTECTED_MERGE
+DIRECTED_REGISTRY_IMPLEMENTED          = NO
+LEGACY_COHORT_RUNTIME                  = PRESENT_IN_SOURCE
+POSTGRESQL_MIGRATED                    = NO
+COMPONENTS_DEPLOYED                    = NO
+RUNTIME_BEHAVIOR_VERIFIED              = NO
+PRODUCTION_MUTATION_BY_THIS_CHANGESET  = NONE
+LIVE_CHANGE                            = NO
+```
+
+Next implementation is one causal #865 migration with maximum two cohesive
+PRs: expand/backfill/shadow/migrate through the generic component rail, then
+legacy enforcement cleanup only after exact runtime acceptance. It must not
+grow incident-specific controllers or expand the common dispatcher/global
+digest to release Observer.
