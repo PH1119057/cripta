@@ -733,7 +733,8 @@ def _reconcile_superseded_adoption(
                 .decode().splitlines())
     _need(delta == {_RESUME}, "OBSERVER_SUPERSEDED_PAYLOAD_DELTA")
     prior_root = root.parent / prior["payload"]
-    _need(not (root.parent.parent / "journal" / (prior_root.name + ".loaded.json")).exists(),
+    loaded = root.parent.parent / "journal" / (prior_root.name + ".loaded.json")
+    _need(not loaded.exists() and not loaded.is_symlink(),
           "OBSERVER_SUPERSEDED_ALREADY_ACCEPTED")
     # Re-attest the sealed original stage, not just a SHA in a journal.
     prior_unit = _prepare_successor(prior, main, git_bytes, prior_root, old,
@@ -1063,6 +1064,10 @@ def run_observer_release(
             plan, root, state_root, backup_root, reviewed_main, git_bytes, old, neighbors, initial,
         )
     if journal.exists():
+        if superseded_sha is not None:
+            first = json.loads(journal.read_bytes().splitlines()[0])
+            _need(first.get("superseded_journal_sha256") == superseded_sha,
+                  "OBSERVER_SUPERSEDED_JOURNAL_DRIFT")
         if successor:
             attempt = _reconcile_successor_attempt(
                 journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
