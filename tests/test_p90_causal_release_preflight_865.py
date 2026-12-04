@@ -235,10 +235,14 @@ class CandidateGraphTests(unittest.TestCase):
         self.assertIn('"/data/cripta/research/worktrees/p90_causal_c2_865_20261119"', builder)
         self.assertIn("RELEASE_CANDIDATE_GIT_VERIFY=PASS", builder)
         self.assertLess(
-            builder.index("_verify_archive(candidate, sha)"),
+            builder.index("_verify_archive(candidate, sha, repo)"),
             builder.index("_run_candidate(candidate, sha, run_id)"),
         )
         self.assertIn('"--require-hashes"', builder)
+        self.assertIn('"merge-base", "--is-ancestor"', builder)
+        self.assertLess(builder.index("_run_candidate(candidate, sha, run_id)"),
+                        builder.index("_verify_rehearsed_source_bytes(repo, candidate, sha)"))
+        self.assertIn("_require_stopped_test_cluster()", builder)
         self.assertIn('"--staged-candidate"', builder)
         self.assertIn("CANDIDATE_ALREADY_EXISTS_RECONCILE", builder)
         # A timed-out child must not orphan the independent test PostgreSQL.
