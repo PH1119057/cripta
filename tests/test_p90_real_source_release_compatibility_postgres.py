@@ -274,7 +274,9 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
     plans = bundles()
     for plan in plans:
         name = plan.card.strategy_id
-        plan.entry_plan.entry_plan_fingerprint = hashlib.sha256(("entry:" + name).encode()).hexdigest()
+        plan.entry_plan.entry_plan_fingerprint = hashlib.sha256(
+            ("entry:" + name).encode(),
+        ).hexdigest()
         plan.exit_plan.exit_plan_fingerprint = hashlib.sha256(("exit:" + name).encode()).hexdigest()
     # The existing fixture normally rolls back. This case alone runs on a
     # separately cloned disposable DB so a second backend sees the exact seed.
@@ -358,9 +360,12 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         def finance():
             _require_no_exposure_or_requests(pg)
             for sql in ("SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
-                        "SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'",
-                        "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true",
-                        "SELECT count(*) FROM runtime.trade_commands WHERE state IN ('queued','running')"):
+                        "SELECT count(*) FROM control.account_live_arm_sessions "
+                        "WHERE state='ACTIVE'",
+                        "SELECT count(*) FROM strategy_entry.execution_permissions "
+                        "WHERE enabled=true",
+                        "SELECT count(*) FROM runtime.trade_commands "
+                        "WHERE state IN ('queued','running')"):
                 assert pg.execute(sql).fetchone() == (0,)
 
         def register_actual():
@@ -397,15 +402,15 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         admin.execute("ALTER TABLE analytics.native_public_trade_source_sessions "
                       "DISABLE TRIGGER r07_source_epoch_guard_v1")
         try:
-            with pytest.raises(RuntimeError, match="GUARD_MISSING_OR_DISABLED"):
-                with resume.guarded_adoption_transaction(pg, session=session, producer=ORIGIN):
-                    pytest.fail("disabled guard admitted adoption")
+            with (pytest.raises(RuntimeError, match="GUARD_MISSING_OR_DISABLED"),
+                  resume.guarded_adoption_transaction(pg, session=session, producer=ORIGIN)):
+                pytest.fail("disabled guard admitted adoption")
         finally:
             admin.execute("ALTER TABLE analytics.native_public_trade_source_sessions "
                           "ENABLE TRIGGER r07_source_epoch_guard_v1")
-        with pytest.raises(resume.R06ResumeBlocked, match="SOURCE_EPOCH_CHANGED"):
-            with resume.guarded_adoption_transaction(pg, session="e" * 32, producer=ORIGIN):
-                pytest.fail("wrong source admitted adoption")
+        with (pytest.raises(resume.R06ResumeBlocked, match="SOURCE_EPOCH_CHANGED"),
+              resume.guarded_adoption_transaction(pg, session="e" * 32, producer=ORIGIN)):
+            pytest.fail("wrong source admitted adoption")
         assert result() == ((0,), (0,), [(ORIGIN,)])
         # Same actual code, but protected epoch before first snapshot.
         # Producer commits both before and AFTER the dual bridge, proving no
@@ -434,7 +439,8 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         # After commit, the original producer can transition normally.
         source._session_gap(writer, session, "ADOPTION_TEST_COMPLETE")
         assert writer.execute(
-            "SELECT state FROM analytics.native_public_trade_source_sessions WHERE source_session_id=%s",
+            "SELECT state FROM analytics.native_public_trade_source_sessions "
+            "WHERE source_session_id=%s",
             (session,),
         ).fetchone() == ("GAP",)
         print("GUARDED_ACTUAL_REGISTER_DUAL_BRIDGE_COMMIT_SOURCE_CONTINUITY=PASS", flush=True)
