@@ -37,12 +37,50 @@ def _failure_code(exc: Exception) -> str:
     # Only known machine-token namespaces, never traceback/HTTP/secret text.
     code = str(exc)
     if re.fullmatch(r"(?:COMPONENT_(?:HOST|TRANSITION|SIGNED_EVIDENCE)_"
-                    r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,100}", code):
+                    r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,140}", code):
         return code
     return type(exc).__name__ if type(exc).__name__ in (
         "RuntimeError", "ValueError", "OSError", "FileNotFoundError",
         "PermissionError", "TimeoutExpired", "KeyError",
     ) else "UNCLASSIFIED_EXCEPTION"
+
+
+# Exact read-only failures are eligible for retry only after complete rollback.
+_TRANSIENT_READ_FAILURES = frozenset({
+    "COMPONENT_HOST_OBSERVER_SIGNED_READ_TIMEOUT",
+    "COMPONENT_HOST_OBSERVER_SIGNED_P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE",
+    "COMPONENT_HOST_OBSERVER_SIGNED_P90_PRIVATE_IPC_RECOVERY_BLOCKED_"
+    "P90_REAL_RECOVERY_SIGNED_GET_UNAVAILABLE",
+    "COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT",
+    "COMPONENT_HOST_SIGNED_WAIT_EXPIRED",
+    "ENTRY_OBSERVER_865_SIGNED_RECONCILIATION_WAIT_EXPIRED",
+})
+
+
+def transient_read_failure(code: str) -> bool:
+    return code in _TRANSIENT_READ_FAILURES
+
+
+def verified_rollback_receipt(phases: list[str]) -> bool:
+    """Only exact terminal rollback, never an intent or unknown outcome."""
+    tail = [
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+        "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+        "ROLLBACK_IDENTITY_VERIFIED",
+    ]
+    return (
+        len(phases) >= len(tail) + 3
+        and phases[-len(tail)-2:-2] == tail
+        and phases[-2] in {"ROLLBACK_SIGNED_VERIFIED", "ROLLBACK_SCOPE_VERIFIED"}
+        and phases[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+        and "DEPLOY_IDENTITY_VERIFIED" in phases[:-len(tail)-2]
+        and phases[-len(tail)-3].startswith("COMPONENT_FAILURE_CAUSE:")
+    )
+
+
+def retryable_verified_rollback(phases: list[str]) -> bool:
+    return (verified_rollback_receipt(phases)
+            and transient_read_failure(phases[-9].removeprefix("COMPONENT_FAILURE_CAUSE:")))
 
 
 class _JournalUnavailable(RuntimeError):

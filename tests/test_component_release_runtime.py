@@ -397,3 +397,20 @@ def test_scoped_observer_transition_records_no_signed_pass():
         runtime.transition_component(
             Actuator(), record=lambda _phase: None, scope_only=True,
         )
+
+
+@pytest.mark.parametrize("cause, proof, retry", [
+    ("COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT", "ROLLBACK_SCOPE_VERIFIED", True),
+    ("COMPONENT_HOST_SIGNED_WAIT_EXPIRED", "ROLLBACK_SIGNED_VERIFIED", True),
+    ("COMPONENT_HOST_PROCESS_CWD", "ROLLBACK_SCOPE_VERIFIED", False),
+    ("COMPONENT_HOST_SIGNED_WAIT_EXPIRED", "ROLLBACK_START_INTENT", False),
+])
+def test_same_candidate_retry_requires_typed_read_failure_and_complete_rollback(cause, proof, retry):
+    phases = [
+        "ADMISSION", "DEPLOY_IDENTITY_VERIFIED", "COMPONENT_FAILURE_CAUSE:" + cause,
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        proof, "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    assert runtime.retryable_verified_rollback(phases) is retry
+    assert not runtime.retryable_verified_rollback(phases[:-1])

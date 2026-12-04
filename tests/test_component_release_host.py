@@ -93,9 +93,11 @@ def test_controller_routes_component_before_legacy_installer():
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")
-    value = host.parse_request(path.read_bytes())
-    assert value["component"] == "PRIVATE_RUNTIME"
-    assert value["baseline"] != value["payload"]
+    value = host._selected_observer_request(path.read_bytes())
+    assert value is not None and value["component"] == "ENTRY_OBSERVER"
+    assert value["request_sha256"] == host._hash(
+        path.with_name("component_release_observer_request.json").read_bytes(),
+    )
 
 
 def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_path, monkeypatch):
@@ -135,6 +137,23 @@ def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_p
     )))
     with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_RECONCILE_FIRST"):
         host._reconcile_prior_attempt(*args, new, *proof)
+
+    # Same candidate, explicit read-only refusal and complete rollback.
+    phases = [
+        "DEPLOY_IDENTITY_VERIFIED",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_SIGNED_WAIT_EXPIRED",
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        "ROLLBACK_SIGNED_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    journal.write_bytes(b"".join(host._json(row) + b"\n" for row in (
+        events[0], *({"phase": phase} for phase in phases),
+    )))
+    assert host._reconcile_prior_attempt(*args, old, *proof) == 2
+    with pytest.raises(RuntimeError, match="PRIOR_ROLLBACK_BINDING_DRIFT"):
+        host._reconcile_prior_attempt(
+            *args, old, {unit: b"changed"}, neighbors, "identity", "artifact",
+        )
 
 
 def _ws_status(connected, verified):

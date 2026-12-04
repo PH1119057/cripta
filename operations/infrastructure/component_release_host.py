@@ -33,7 +33,10 @@ from component_release_runtime import (
     SystemdComponentBindings,
     component_release_root,
     pinned_binding,
+    retryable_verified_rollback,
+    transient_read_failure,
     transition_component,
+    verified_rollback_receipt,
 )
 from observer_signed_stability_865 import RollingSignedRecovery, signed_sample_decision
 
@@ -594,7 +597,7 @@ def _cripta_read(
     if observer_signed:
         if result.returncode:
             failures = re.findall(
-                r"(?m)^OBSERVER_SIGNED_READER_FAILURE:([A-Z0-9_]{1,80})$", result.stderr,
+                r"(?m)^OBSERVER_SIGNED_READER_FAILURE:([A-Z0-9_]{1,120})$", result.stderr,
             )
             code = failures[0] if len(failures) == 1 else "CHILD_UNCLASSIFIED"
             raise RuntimeError("COMPONENT_HOST_OBSERVER_SIGNED_" + code)
@@ -666,7 +669,7 @@ def _observer_signed_program(sources: dict[str, str]) -> str:
         "except Exception as exc:\n"
         "    code=str(exc).replace(':','_')\n"
         "    if not re.fullmatch(r'(?:P90_PRIVATE_IPC_|COMPONENT_SIGNED_EVIDENCE_|"
-        "EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,60}',code) or len(code)>80:\n"
+        "EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,100}',code) or len(code)>120:\n"
         "        code='CHILD_UNCLASSIFIED'\n"
         "    print('OBSERVER_SIGNED_READER_FAILURE:'+code,file=sys.stderr,flush=True)\n"
         "    raise SystemExit(1) from None\n"
@@ -797,8 +800,14 @@ def _ready_signed(
     while time.monotonic() < deadline:
         _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
         if _status_ready(sub, generation):
-            proof = reader() if reader is not None else _signed(root)
-            state, _ = _signed_state(proof)
+            try:
+                proof = reader() if reader is not None else _signed(root)
+                state, _ = _signed_state(proof)
+            except RuntimeError as exc:
+                if not transient_read_failure(str(exc)):
+                    raise
+                time.sleep(2)
+                continue
             _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
             if (state == "SIGNED_FLAT" and time.monotonic() <= deadline
                     and _status_ready(sub, generation)):
@@ -854,7 +863,10 @@ def _reconcile_prior_attempt(
     _need(last in allowed or last.startswith("COMPONENT_ROLLBACK_CAUSE:"),
           "PRIOR_OUTCOME_RECONCILE_FIRST")
     prior_main = admissions[-1]["main"]
-    _need(_SHA.fullmatch(prior_main) is not None and prior_main != reviewed_main,
+    segment = events[events.index(admissions[-1]):]
+    _need(_SHA.fullmatch(prior_main) is not None
+          and (prior_main != reviewed_main
+               or retryable_verified_rollback([row["phase"] for row in segment])),
           "RETRY_REQUIRES_REPAIRED_SOURCE")
     backup = _attempt_backup(backup_root, request_sha, len(admissions))
     _protected(backup, directory=True)
@@ -1290,10 +1302,17 @@ def run_component_release(
         else:
             _need(not marker.exists(), "PRIOR_INSTALLED_MARKER_PRESENT")
         attempt = 1
+        reuse_rollback = False
         if journal.exists():
             attempt = _reconcile_prior_attempt(
                 journal, backup_root, request_sha, reviewed_main, previous, neighbors,
                 dependent_identity, _hash(manifest),
+            )
+            prior_events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            last_admission = max(i for i, row in enumerate(prior_events)
+                                 if row["phase"] == "ADMISSION")
+            reuse_rollback = verified_rollback_receipt(
+                [row["phase"] for row in prior_events[last_admission:]],
             )
         backup_dir = _attempt_backup(backup_root, request_sha, attempt)
         backup_dir.mkdir(mode=0o700)
@@ -1392,7 +1411,12 @@ def run_component_release(
                     return
             raise RuntimeError("COMPONENT_HOST_PRIVATE_STABILITY_TIMEOUT")
 
-        result = transition_component(io_binding, record=record, accept=accept)
+        if reuse_rollback:
+            _record(journal, "COMPONENT_ROLLBACK_RECEIPT_REUSED",
+                    artifact_sha256=_hash(manifest), prior_attempt=attempt - 1)
+        result = transition_component(
+            io_binding, record=record, accept=accept, exercise_rollback=not reuse_rollback,
+        )
         _need(result == "COMPONENT_RUNTIME_ACCEPTED", "ACCEPTANCE_INCOMPLETE")
         if successor:
             _record(journal, "COMPONENT_MARKER_SWITCH_INTENT",
