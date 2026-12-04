@@ -27,6 +27,53 @@ MAX_SAMPLE_GAP_SECONDS = 45.0
 MAX_RECOVERY_GAP_SECONDS = 180.0
 
 
+@dataclass(frozen=True)
+class ReleaseTiming:
+    """Reviewed release timing only; never changes financial evidence freshness."""
+
+    startup_seconds: int = 120
+    startup_poll_seconds: int = 2
+    sample_seconds: int = 5
+    stability_seconds: int = 1800
+    total_seconds: int = 3300
+    max_sample_gap_seconds: int = 45
+    transient_seconds: int = 90
+
+    def __post_init__(self) -> None:
+        values = vars(self)
+        if (any(type(v) is not int for v in values.values())
+                or not 0 < self.startup_poll_seconds < self.startup_seconds <= 660
+                or not 0 < self.sample_seconds <= self.max_sample_gap_seconds <= 45
+                or not 0 < self.transient_seconds <= 90
+                or not 1800 <= self.stability_seconds < self.total_seconds <= 3300
+                or self.stability_seconds + self.max_sample_gap_seconds > self.total_seconds):
+            raise ValueError("COMPONENT_RELEASE_TIMING_INVALID")
+
+    def receipt(self) -> dict[str, int]:
+        return dict(vars(self))
+
+
+def parse_release_timing(raw: bytes, component: str) -> ReleaseTiming:
+    import json
+
+    data = json.loads(raw)
+    if (not isinstance(data, dict) or set(data) != {"schema_version", "profiles"}
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1
+            or not isinstance(data["profiles"], dict)
+            or set(data["profiles"]) != {"PRIVATE_RUNTIME", "ENTRY_OBSERVER"}
+            or component not in data["profiles"]):
+        raise ValueError("COMPONENT_RELEASE_TIMING_SCOPE")
+    profiles = {}
+    for name, profile in data["profiles"].items():
+        if not isinstance(profile, dict) or set(profile) != set(vars(ReleaseTiming())):
+            raise ValueError("COMPONENT_RELEASE_TIMING_FIELDS")
+        item = ReleaseTiming(**profile)
+        if name == "PRIVATE_RUNTIME" and item.startup_seconds > 120:
+            raise ValueError("COMPONENT_RELEASE_TIMING_INVALID")
+        profiles[name] = item
+    return profiles[component]
+
+
 class SignedStabilityBlocked(RuntimeError):
     """Any unclassified/unsafe condition, exhausted wait or structural drift."""
 
@@ -213,6 +260,7 @@ class SignedStabilityWindow:
     interruptions: int = 0
     accepted: bool = False
     verification_scope: str = "SIGNED"
+    timing: ReleaseTiming = field(default_factory=ReleaseTiming)
 
     def observe(
         self,
@@ -232,11 +280,11 @@ class SignedStabilityWindow:
             or (self.last_sample is not None and monotonic_at <= self.last_sample)
         ):
             _deny("STABILITY_CLOCK_INVALID")
-        if monotonic_at - self.started >= TOTAL_SECONDS:
+        if monotonic_at - self.started >= self.timing.total_seconds:
             _deny("SIGNED_STABILITY_ABSOLUTE_TIMEOUT")
         if (
             self.last_sample is not None
-            and monotonic_at - self.last_sample > MAX_SAMPLE_GAP_SECONDS
+            and monotonic_at - self.last_sample > self.timing.max_sample_gap_seconds
         ):
             _deny("STABILITY_SAMPLE_GAP_UNVERIFIED")
         self.last_sample = monotonic_at
@@ -264,7 +312,7 @@ class SignedStabilityWindow:
         self.last_boundaries = current
         if (
             self.blocked_since is not None
-            and monotonic_at - self.blocked_since >= TRANSIENT_SECONDS
+            and monotonic_at - self.blocked_since >= self.timing.transient_seconds
         ):
             _deny("SIGNED_RECONCILIATION_WAIT_EXPIRED")
         if signed == "WAIT_SIGNED_RECONCILIATION":
@@ -287,7 +335,7 @@ class SignedStabilityWindow:
             self.boundaries[tf].add(value)
         self.samples += 1
         if (
-            monotonic_at - self.window_started >= STABILITY_SECONDS
+            monotonic_at - self.window_started >= self.timing.stability_seconds
             and state == "STABILITY_READY"
             and len(self.boundaries["5"]) >= 7
             and len(self.boundaries["15"]) >= 3
@@ -303,6 +351,7 @@ class SignedStabilityWindow:
         return {
             "stability_seconds": self.last_sample - self.window_started,
             "stability_samples": self.samples,
+            "timing": self.timing.receipt(),
             "signed_interruptions": (self.interruptions
                                      if self.verification_scope == "SIGNED" else None),
             "boundaries": {

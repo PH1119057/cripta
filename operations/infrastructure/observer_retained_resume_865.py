@@ -16,6 +16,7 @@ from typing import Any
 
 import observer_gap_acceptance_865 as gap
 from observer_signed_stability_865 import (
+    ReleaseTiming,
     RollingSignedRecovery,
     SignedStabilityWindow,
     signed_sample_decision,
@@ -165,6 +166,7 @@ class RetainedResumeAcceptance:
         initial_recovery: dict[str, Any] | None,
         initial_observed_at: datetime,
         verification_scope: str = "SIGNED",
+        timing: ReleaseTiming | None = None,
     ) -> None:
         import copy
 
@@ -175,6 +177,7 @@ class RetainedResumeAcceptance:
         self.evidence = copy.deepcopy(evidence)
         self.window = SignedStabilityWindow(
             started, dict(identity), verification_scope=verification_scope,
+            timing=timing or ReleaseTiming(),
         )
         self.recovery: RollingSignedRecovery | None
         if verification_scope == "SIGNED":
@@ -296,6 +299,7 @@ def run_retained_acceptance(
     record: Callable[[str, dict[str, Any]], None],
     verification_scope: str = "SIGNED",
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    timing: ReleaseTiming | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded retained acceptance, never register or move cursors.
 
@@ -304,6 +308,7 @@ def run_retained_acceptance(
     the independent proof collector. NO_ORDER_RETAINED is only for existing
     no-order checkpoints: Exchange readiness is not asserted or sampled.
     """
+    timing = timing or ReleaseTiming()
     if verification_scope == "SIGNED":
         gap.require(initial_signed is not None and collect_signed is not None,
                     "RETAINED_INITIAL_SIGNED_UNVERIFIED")
@@ -325,7 +330,7 @@ def run_retained_acceptance(
     acceptance = RetainedResumeAcceptance(
         initial, evidence, identity, monotonic(),
         initial_recovery=initial_recovery,
-        initial_observed_at=initial_at, verification_scope=verification_scope,
+        initial_observed_at=initial_at, verification_scope=verification_scope, timing=timing,
     )
     while True:
         sample, db = collect()
@@ -351,4 +356,4 @@ def run_retained_acceptance(
             result = acceptance.receipt()
             record("RETAINED_STABILITY_ACCEPTED", result)
             return result
-        sleep(5.0)
+        sleep(float(timing.sample_seconds))
