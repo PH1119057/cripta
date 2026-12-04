@@ -42,6 +42,7 @@ from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import ALLOWED_SYMBOLS, VERSION
 from bybit_workbench.universal_entry.p90l90_scoped_native_codec import original_native_fact
 from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
+    P90ScopedPublicationExpired,
     consume_pinned_entry_native_batch,
 )
 from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
@@ -578,15 +579,22 @@ def _observe_one(
                 )
                 new_count += 1
     _require_publication_wait_budget(publication_wait_deadline)
-    consumed = consume_pinned_entry_native_batch(
-        writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
-        strategy_id=name, strategy_version=VERSION,
-        entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
-        exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
-        consumer_release_commit=loaded, observed_at=at,
-        max_evidence_age=timedelta(seconds=30),
-        on_publication_trade=evaluate,
-    )
+    try:
+        consumed = consume_pinned_entry_native_batch(
+            writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
+            strategy_id=name, strategy_version=VERSION,
+            entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
+            exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
+            consumer_release_commit=loaded, observed_at=at,
+            max_evidence_age=timedelta(seconds=30),
+            on_publication_trade=evaluate,
+        )
+    except P90ScopedPublicationExpired as exc:
+        # Use the existing outer-transaction rollback/engine rebuild and
+        # bounded fresh-pin retry. Only the typed positive age rejection
+        # qualifies; identity, clock, lineage and real GAP errors stay fatal.
+        _require_current_dispatch_pin(pin, source=source, at=exc.observed_at)
+        raise R06PublishedEntryBlocked("R06_DISPATCH_EXPIRY_INCONSISTENT") from exc
     # A sibling projection preserves version=1 by_symbol recovery semantics.
     operator_geometry = _operator_geometry_projection(automata)
     serialized = {

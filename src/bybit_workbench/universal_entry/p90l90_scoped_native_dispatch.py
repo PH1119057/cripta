@@ -27,6 +27,14 @@ class P90ScopedConsumerBlocked(RuntimeError):
     """Source/plan/checkpoint/transaction boundary is not independently proven."""
 
 
+class P90ScopedPublicationExpired(P90ScopedConsumerBlocked):
+    """An otherwise proven publication expired before the decision callback."""
+
+    def __init__(self, observed_at: datetime):
+        super().__init__("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION")
+        self.observed_at = observed_at
+
+
 def _sha(value: object, size: int) -> bool:
     return (
         isinstance(value, str)
@@ -175,12 +183,30 @@ def consume_scoped_native_batch(
             row is None or row[0] != "ACTIVE"
             or row[1] != source.producer_release_commit
             or row[2] is not None
-            or not isinstance(row[3], datetime)
-            or row[3].utcoffset() is None
-            or not timedelta(seconds=-2)
-                <= now - row[3].astimezone(UTC) <= max_evidence_age
         ):
             raise P90ScopedConsumerBlocked("P90_SCOPED_SOURCE_SESSION_CHANGED")
+
+        # For R06, the producer can commit a newer last_accepted_at while
+        # geometry is restored or FOR SHARE waits. Compare the locked row to
+        # the database clock AFTER the lock, not the earlier reader clock.
+        # Preserve the legacy non-publication dispatch clock and rejection.
+        source_at = now
+        if publication_pin is not None:
+            clock = connection.execute("SELECT clock_timestamp()").fetchone()
+            if (clock is None or not isinstance(clock[0], datetime)
+                    or clock[0].utcoffset() != timedelta(0) or clock[0] < now):
+                raise P90ScopedConsumerBlocked("P90_SCOPED_SOURCE_CLOCK_INVALID")
+            source_at = clock[0]
+        if (
+            not isinstance(row[3], datetime)
+            or row[3].utcoffset() is None
+            or not timedelta(seconds=-2)
+                <= source_at - row[3].astimezone(UTC) <= max_evidence_age
+        ):
+            raise P90ScopedConsumerBlocked(
+                "P90_SCOPED_SOURCE_TIMESTAMP_NOT_CURRENT"
+                if publication_pin is not None else "P90_SCOPED_SOURCE_SESSION_CHANGED"
+            )
 
         publication_bounds = (
             _verify_pinned_publication_bounds(
@@ -298,13 +324,14 @@ def consume_scoped_native_batch(
                 current is None
                 or not isinstance(current[0], datetime)
                 or current[0].utcoffset() != timedelta(0)
-                or not timedelta(0)
-                    <= current[0].astimezone(UTC) - publication_pin.as_of_second
-                    <= max_publication_age
+                or current[0] < source_at
+                or current[0] < publication_pin.as_of_second
             ):
                 raise P90ScopedConsumerBlocked(
                     "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION"
                 )
+            if current[0] - publication_pin.as_of_second > max_publication_age:
+                raise P90ScopedPublicationExpired(current[0])
         for event in batch:
             if event.symbol not in ALLOWED_SYMBOLS[strategy_id]:
                 raise P90ScopedConsumerBlocked(

@@ -598,3 +598,39 @@ def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
     monkeypatch.setenv("CRIPTA_RELEASE_COMMIT","a"*40)
     (tmp_path/"COMPONENT_INSTALLED_COMMIT").write_text("a"*40+"\n")
     assert mod._runtime_actor_verified() is False
+
+
+def test_locked_dispatch_age_rejection_enters_existing_retry_without_cursor_update(
+    monkeypatch, history, controlled,
+):
+    original, bundle = controlled
+    pin = mod.EntryPublicationPin(
+        publication_id=original.publication_id,
+        source_session_id=original.source_session_id,
+        producer_release_commit="a" * 40,
+        as_of_second=BOUNDARY,
+        native_watermarks={},
+        closed_refs=original.closed_refs,
+    )
+    source = SimpleNamespace(
+        session_id=pin.source_session_id,
+        producer_release_commit=pin.producer_release_commit,
+    )
+    writer = FakeWriter()
+    observed = BOUNDARY + timedelta(seconds=6)
+
+    def expired(*_args, **_kwargs):
+        raise mod.P90ScopedPublicationExpired(observed)
+
+    monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", expired)
+    with pytest.raises(mod.DispatchPinExpired) as failure:
+        mod._observe_one(
+            writer, pin=pin, history=scoped_history(history),
+            source=source, bundle=bundle,
+            engine=SimpleNamespace(process=lambda *_a, **_kw: pytest.fail("ghost Entry")),
+            loaded="d" * 40, at=BOUNDARY + timedelta(seconds=1),
+        )
+    assert failure.value.evidence["publication_id"] == pin.publication_id
+    assert failure.value.evidence["age_seconds"] == 6
+    assert writer.last_pub == 44
+    assert not any("UPDATE strategy_entry" in sql for sql, _ in writer.queries)
