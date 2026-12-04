@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "profiles": {
+    "PRIVATE_RUNTIME": {
+      "startup_seconds": 120,
+      "startup_poll_seconds": 2,
+      "sample_seconds": 5,
+      "stability_seconds": 1800,
+      "total_seconds": 3300,
+      "max_sample_gap_seconds": 45,
+      "transient_seconds": 90
+    },
+    "ENTRY_OBSERVER": {
+      "startup_seconds": 660,
+      "startup_poll_seconds": 2,
+      "sample_seconds": 5,
+      "stability_seconds": 1800,
+      "total_seconds": 3300,
+      "max_sample_gap_seconds": 45,
+      "transient_seconds": 90
+    }
+  }
+}

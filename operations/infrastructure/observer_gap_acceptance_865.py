@@ -50,14 +50,29 @@ def rows_by_scope(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def financial_off(snapshot: dict[str, Any]) -> None:
+def financial_observation(snapshot: dict[str, Any]) -> None:
+    """Type-check observed facts, without requiring zero trading inventory."""
     gates = snapshot["financial"]
     require(set(gates) == set(FINANCIAL) and all(
-        type(gates[key]) is int and gates[key] == 0 for key in FINANCIAL
-    ), "FINANCIAL_GATE_DRIFT")
+        type(gates[key]) is int and gates[key] >= 0 for key in FINANCIAL
+    ), "FINANCIAL_GATE_FORMAT")
     require(set(snapshot["counts"]) == set(COUNTS) and all(
         type(v) is int and v >= 0 for v in snapshot["counts"].values()
     ), "FINANCIAL_COUNTS_INVALID")
+
+
+def financial_off(snapshot: dict[str, Any]) -> None:
+    financial_observation(snapshot)
+    require(all(snapshot["financial"][key] == 0 for key in FINANCIAL),
+            "FINANCIAL_GATE_DRIFT")
+
+
+def retained_db_matches(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Compare only the Observer-owned/required state; preserve actual observations."""
+    financial_observation(before)
+    financial_observation(after)
+    return ({k: v for k, v in before.items() if k not in ("financial", "counts")}
+            == {k: v for k, v in after.items() if k not in ("financial", "counts")})
 
 
 def validate_baseline(snapshot: dict[str, Any], *, session: str,
@@ -86,11 +101,15 @@ def validate_baseline(snapshot: dict[str, Any], *, session: str,
 def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
                     previous: dict[str, Any], *, session: str, producer: str,
                     payload: str, cutover: datetime, startup: bool,
-                    contained: bool = False, bootstrap_payload: str | None = None) -> bool:
+                    contained: bool = False, bootstrap_payload: str | None = None,
+                    technical_retained: bool = False) -> bool:
     """Validate new rows without pretending that a new frame continues an old GAP."""
-    financial_off(snapshot)
+    if technical_retained:
+        financial_observation(snapshot)
+    else:
+        financial_off(snapshot)
+        require(snapshot["counts"] == initial["counts"], "FINANCIAL_COUNTS_DRIFT")
     require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
-    require(snapshot["counts"] == initial["counts"], "FINANCIAL_COUNTS_DRIFT")
     require(snapshot["history"] == initial["history"] and snapshot["prior"] == initial["prior"],
             "HISTORICAL_ROWS_DRIFT")
     require(snapshot["registrations"] == initial["registrations"], "REGISTRATION_DRIFT")

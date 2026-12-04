@@ -228,3 +228,21 @@ def test_rolling_recovery_rejects_gap_replay_and_original_identity_drift():
         rolling.refresh(changed, observed_at=BASE + timedelta(seconds=30))
     with pytest.raises(rail.SignedStabilityBlocked, match="RECOVERY_REFRESH_GAP_EXPIRED"):
         rolling.require_coverage(observed_at=BASE + timedelta(seconds=181))
+
+
+def test_reviewed_release_timing_profiles_preserve_required_windows():
+    import json
+
+    path = Path(__file__).resolve().parents[1] / "operations/infrastructure"
+    raw = (path / "component_release_timing.json").read_bytes()
+    private = rail.parse_release_timing(raw, "PRIVATE_RUNTIME")
+    observer = rail.parse_release_timing(raw, "ENTRY_OBSERVER")
+    assert private == rail.ReleaseTiming()
+    assert observer == rail.ReleaseTiming(startup_seconds=660)
+    for field, value in (("stability_seconds", 1799), ("sample_seconds", True),
+                         ("max_sample_gap_seconds", 46), ("transient_seconds", 91),
+                         ("total_seconds", 3301)):
+        bad = json.loads(raw)
+        bad["profiles"]["PRIVATE_RUNTIME"][field] = value
+        with pytest.raises(ValueError, match="COMPONENT_RELEASE_TIMING_INVALID"):
+            rail.parse_release_timing(json.dumps(bad).encode(), "PRIVATE_RUNTIME")

@@ -93,9 +93,11 @@ def test_controller_routes_component_before_legacy_installer():
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")
-    value = host.parse_request(path.read_bytes())
-    assert value["component"] == "PRIVATE_RUNTIME"
-    assert value["baseline"] != value["payload"]
+    value = host._selected_observer_request(path.read_bytes())
+    assert value is not None and value["component"] == "ENTRY_OBSERVER"
+    assert value["request_sha256"] == host._hash(
+        path.with_name("component_release_observer_request.json").read_bytes(),
+    )
 
 
 def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_path, monkeypatch):
@@ -135,6 +137,23 @@ def test_reconcile_prior_attempt_requires_exact_old_binding_and_new_source(tmp_p
     )))
     with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_RECONCILE_FIRST"):
         host._reconcile_prior_attempt(*args, new, *proof)
+
+    # Same candidate, explicit read-only refusal and complete rollback.
+    phases = [
+        "DEPLOY_IDENTITY_VERIFIED",
+        "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_SIGNED_WAIT_EXPIRED",
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        "ROLLBACK_SIGNED_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    journal.write_bytes(b"".join(host._json(row) + b"\n" for row in (
+        events[0], *({"phase": phase} for phase in phases),
+    )))
+    assert host._reconcile_prior_attempt(*args, old, *proof) == 2
+    with pytest.raises(RuntimeError, match="PRIOR_ROLLBACK_BINDING_DRIFT"):
+        host._reconcile_prior_attempt(
+            *args, old, {unit: b"changed"}, neighbors, "identity", "artifact",
+        )
 
 
 def _ws_status(connected, verified):
@@ -400,3 +419,263 @@ def test_successor_rehearsal_accepts_exact_sealed_worktree_receipt_only():
                   {"candidate_root": "/tmp/not-the-candidate"}):
         assert not host._rehearsal_mode_verified(p, {**receipt, **patch}, path)
     assert not host._rehearsal_mode_verified(p, receipt, Path("/tmp/runs/receipt.json"))
+
+@pytest.mark.parametrize("drift", [None, "request", "manifest", "binding", "loaded"])
+def test_committed_private_reuses_receipt_without_startup(tmp_path, monkeypatch, drift):
+    from types import SimpleNamespace
+
+    p = successor_plan()
+    raw = host._json(p)
+    accepted_main, main = "a" * 40, "f" * 40
+    root = tmp_path / "private_runtime" / "releases" / p["payload"]
+    root.mkdir(parents=True)
+    (root.parent.parent / "COMPONENT_INSTALLED_COMMIT").write_text(p["payload"] + "\n")
+    manifest = b"exact installed manifest"
+    (root / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    journal = tmp_path / ("component-" + host._hash(raw) + ".jsonl")
+    journal.write_bytes(b"\n".join(host._json(row) for row in (
+        {"phase": "ADMISSION", "request_sha256": host._hash(raw), "main": accepted_main},
+        {"phase": "COMPONENT_RELEASE_COMMITTED", "installed": p["payload"],
+         "reviewed_main": accepted_main, "artifact_sha256": host._hash(manifest)},
+    )) + b"\n")
+    if drift == "manifest":
+        (root / "COMPONENT_MANIFEST.json").write_bytes(b"wrong")
+    lock = tmp_path / "lock"
+    lock.touch()
+    calls = []
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", accepted_main, main)
+            return b""
+        assert args == ("show", accepted_main + ":operations/infrastructure/"
+                        "component_release_request.json")
+        return b"wrong" if drift == "request" else raw
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("completed private release must not rerun candidate or signed admission")
+
+    def loaded(unit, path, entry, *, commit):
+        assert path == root and entry == host._PRIVATE and commit == p["payload"]
+        if drift == "loaded":
+            raise RuntimeError("COMPONENT_HOST_PROCESS_CWD")
+        calls.append(unit)
+
+    def read_artifact(plan, helper, _git, path):
+        assert plan == p and helper == p["helper_commit"] and path == root
+        return {"worker": b"exact"}
+
+    def verify_artifact(path, files, fingerprint, actual):
+        assert path == root and files == {"worker": b"exact"}
+        assert fingerprint == p["dependency_fingerprint"] and actual == manifest
+        calls.append("artifact")
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=107))
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_k: None)
+    monkeypatch.setattr(host, "component_release_root", lambda *_a: root)
+    monkeypatch.setattr(host, "_candidate_files", read_artifact)
+    monkeypatch.setattr(host, "_verify_artifact", verify_artifact)
+    monkeypatch.setattr(host, "_loaded", loaded)
+    monkeypatch.setattr(host.SystemdComponentBindings, "_path", staticmethod(lambda unit: unit))
+    monkeypatch.setattr(
+        host.SystemdComponentBindings, "_read",
+        staticmethod(lambda _path: b"wrong" if drift == "binding" else b"binding"),
+    )
+    monkeypatch.setattr(host, "pinned_binding", lambda *_a: b"binding")
+    monkeypatch.setattr(host, "verify_source_scope", forbidden)
+    monkeypatch.setattr(host, "verify_rehearsal", forbidden)
+    monkeypatch.setattr(host, "_ready_signed", forbidden)
+    monkeypatch.setattr(host, "_observer_signed_reader", forbidden)
+    monkeypatch.setattr(host, "_load_observer_adapter", forbidden)
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=lambda: None,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+
+    if drift:
+        code = {
+            "request": "PRIVATE_ACCEPTED_REQUEST_DRIFT",
+            "manifest": "PRIVATE_ACCEPTED_ARTIFACT_DRIFT",
+            "binding": "PRIVATE_ACCEPTED_BINDING_DRIFT",
+            "loaded": "PROCESS_CWD",
+        }[drift]
+        with pytest.raises(RuntimeError, match=code):
+            run()
+    else:
+        assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert calls[0] == "artifact" and len(calls) == 3
+
+
+
+@pytest.mark.parametrize("drift", [None, "unrelated", "old_pid", "new_pid", "config", "dependent"])
+def test_only_receipt_proven_neighbor_transition_is_admitted(drift):
+    from copy import deepcopy
+
+    p = successor_plan()
+    units = ("cripta-private-runtime.service",
+             "cripta-private-runtime@" + p["sub_account"] + ".service")
+    dependent = "cripta-universal-entry-consumer@" + p["sub_account"] + ".service"
+    saved = {"global": "same", "units": {"unrelated": {"process": None}}}
+    current = deepcopy(saved)
+    prior, processes = {}, {}
+    for index, unit in enumerate(units):
+        old = str(host.component_release_root("PRIVATE_RUNTIME", p["baseline"]))
+        new = str(host.component_release_root("PRIVATE_RUNTIME", p["payload"]))
+        binding = str(host.SystemdComponentBindings._path(unit))
+        a = host.pinned_binding("PRIVATE_RUNTIME", unit, p["baseline"])
+        b = host.pinned_binding("PRIVATE_RUNTIME", unit, p["payload"])
+        old_unit = {"WorkingDirectory": old, "MainPID": str(100 + index), "NRestarts": "0",
+                    "ExecStart": "{ path=" + old + "/python ; argv[]=" + old + "/python"
+                    " ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"}
+        prior[unit] = {"unit": old_unit, "binding_hex": a.hex()}
+        saved["units"][unit] = {
+            **host._static_unit(old_unit),
+            "config_sha256": {binding: host._hash(a), "other": "same"},
+            "process": {"cwd": old, "exe": "/python", "start_ticks": str(10 + index),
+                        "argv_sha256": "old"},
+        }
+        current["units"][unit] = {
+            **saved["units"][unit], "MainPID": str(200 + index), "WorkingDirectory": new,
+            "ExecStart": host._static_execstart(old_unit["ExecStart"]).replace(old, new),
+            "config_sha256": {binding: host._hash(b), "other": "same"},
+            "process": {"cwd": new, "exe": "/python", "start_ticks": str(20 + index),
+                        "argv_sha256": "new"},
+        }
+        processes[unit] = {"pid": 200 + index, "commit": p["payload"], "cwd": new,
+                           "ticks": str(20 + index), "restarts": "0"}
+    saved["units"][dependent] = {
+        "MainPID": "103", "NRestarts": "0", "config_sha256": {"unit": "same"},
+        "process": {"start_ticks": "13", "argv_sha256": "same"},
+    }
+    current["units"][dependent] = deepcopy(saved["units"][dependent])
+    current["units"][dependent]["MainPID"] = "203"
+    current["units"][dependent]["process"]["start_ticks"] = "23"
+    if drift == "unrelated":
+        current["units"]["unrelated"]["process"] = "changed"
+    elif drift == "old_pid":
+        saved["units"][units[0]]["MainPID"] = "99"
+    elif drift == "new_pid":
+        current["units"][units[0]]["MainPID"] = "99"
+    elif drift == "config":
+        current["units"][units[0]]["config_sha256"]["other"] = "changed"
+    assert host._match_accepted_neighbor_transition(
+        saved, current, plan=p, prior_units=prior, processes=processes,
+        dependent_verified=drift != "dependent",
+    ) is (drift is None)
+
+
+@pytest.mark.parametrize("drift", [None, "digest", "selection", "scope"])
+def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatch, drift):
+    from types import SimpleNamespace
+
+    main = "a" * 40
+    selected = b"exact Observer request"
+    selection = {
+        "schema_version": 3, "component": "ENTRY_OBSERVER",
+        "sub_account": successor_plan()["sub_account"],
+        "historical_private_request_commit": "b" * 40,
+        "request_sha256": host._hash(selected) if drift != "digest" else "0" * 64,
+    }
+    if drift == "scope":
+        selection["component"] = "POSTGRESQL"
+    raw = host._json(selection)
+    lock = tmp_path / "lock"
+    lock.touch()
+
+    def git(*args):
+        assert args[0] == "show"
+        if args[1] == main + ":operations/infrastructure/component_release_request.json":
+            return b"wrong" if drift == "selection" else raw
+        if args[1] == main + ":operations/infrastructure/component_release_timing.json":
+            return (Path(host.__file__).parent / "component_release_timing.json").read_bytes()
+        assert args[1] == (main + ":operations/infrastructure/"
+                           "component_release_observer_request.json")
+        return selected
+
+    def forbidden(*_a, **_kw):
+        pytest.fail("selected Observer must not read unrelated private admission")
+
+    def run_observer(request, **kwargs):
+        assert request == selected and kwargs["sub"] == selection["sub_account"]
+        assert kwargs["timing"].startup_seconds == 660
+        unchanged = {"units": {}, "global": "same"}
+        assert kwargs["historical_neighbors"](unchanged, unchanged)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: None)
+    for name in ("_ready_signed", "_accepted_private_root", "verify_source_scope",
+                 "verify_rehearsal", "_observer_signed_reader"):
+        monkeypatch.setattr(host, name, forbidden)
+    monkeypatch.setattr(host, "_load_observer_adapter",
+                        lambda *_a: SimpleNamespace(run_observer_release=run_observer))
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=lambda: None,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+    if drift:
+        with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_"):
+            run()
+    else:
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+
+
+def test_repository_selected_request_matches_exact_observer_request_bytes():
+    root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
+    selection = host._selected_observer_request(
+        (root / "component_release_request.json").read_bytes(),
+    )
+    assert selection is not None
+    assert selection["request_sha256"] == host._hash(
+        (root / "component_release_observer_request.json").read_bytes(),
+    )
+
+
+@pytest.mark.parametrize("positions,orders,commands", [(0, 0, 0), (1, 2, 3), (60, 120, 12)])
+def test_private_technical_scope_independent_of_trade_inventory(
+    tmp_path, monkeypatch, positions, orders, commands,
+):
+    sub = "ta-" + "a" * 32
+    monkeypatch.setattr(host, "_STATUS", tmp_path)
+    directory = tmp_path / ("sub-" + sub)
+    directory.mkdir()
+    paths = (tmp_path / "status.json", directory / ("status-" + sub + ".json"))
+    now = int(host.time.time())
+    generation = ((12, 100, now - 5), (13, 101, now - 5))
+    accounts = (("ta-" + "b" * 32, "ac-" + "c" * 32), (sub, "ac-" + "d" * 32))
+    for path, (account, connector) in zip(paths, accounts, strict=True):
+        status = _ws_status(now - 3, now - 1)
+        status["private"].update(hot_positions=positions, hot_orders=orders,
+                                 reconciliation_error_kind="EXCHANGE_READ_UNAVAILABLE",
+                                 reconciliation_error="transient")
+        status["trade"]["commands_sent"] = commands
+        status["identity"].update(trading_account_id=account, account_connector_id=connector)
+        status["command"] = {"state": "running", "heartbeat_epoch": now}
+        path.write_text(json.dumps(status))
+    assert host._private_technical_sample(sub, generation) == accounts
+    status["command"]["heartbeat_epoch"] = now - 60
+    paths[1].write_text(json.dumps(status))
+    assert host._private_technical_sample(sub, generation) is None
+    status["command"]["heartbeat_epoch"] = now
+    status["identity"]["trading_account_id"] = accounts[0][0]
+    paths[1].write_text(json.dumps(status))
+    with pytest.raises(RuntimeError, match="PRIVATE_STATUS_ACCOUNT_SCOPE"):
+        host._private_technical_sample(sub, generation)
+
+
+def test_unavailable_recovery_observation_does_not_assert_flat(monkeypatch):
+    def unavailable(*a, **kw):
+        raise RuntimeError("COMPONENT_HOST_CRIPTA_READ_UNVERIFIED")
+    monkeypatch.setattr(host, "_cripta_read", unavailable)
+    result = host._private_recovery_observation(
+        Path("/fixture"), (("account-a", "connector-a"), ("account-b", "connector-b")),
+        ((1, 10, 90), (2, 20, 91)),
+    )
+    assert result["accounts"] == [{"state": "NOT_VERIFIED"}, {"state": "NOT_VERIFIED"}]
+    assert result["financial_readiness"] == "NOT_CHECKED"
+    assert result["history_recovery"] == "NOT_ATTESTED_BY_INSTALLER"

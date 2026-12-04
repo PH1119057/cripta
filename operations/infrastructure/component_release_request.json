@@ -1,18 +1,7 @@
 {
-  "schema_version": 2,
-  "component": "PRIVATE_RUNTIME",
-  "baseline": "2745df34362563f0d1d9a40fdb3e645f15da7259",
-  "payload": "16752a3e525fe7c9fd72cf075c94371787707bec",
-  "client_baseline": "a0a9eca0b68fd62c63fe2fae72674cd5052cab1a",
-  "client_payload": "3a369fbbc7b5cce7b276731d2344589fa55d1363",
+  "schema_version": 3,
+  "component": "ENTRY_OBSERVER",
+  "request_sha256": "8d28f19787fa64088d76301af42e463f860099fa6082443d29818458d0cf028e",
   "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
-  "dependency_commit": "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869",
-  "dependency_fingerprint": "a669bcdde8ec24410e4efe98d65b0405a221203ff46215503f8051909cde31e3",
-  "dependency_lock_sha256": "eb9a7aea12c9be5836b32c2c18570adf395f0512d3c3f1bff10a1853d3ef6c15",
-  "rehearsal_commit": "abbb5b9c817a1982741c3bbf282ea3228b6e5787",
-  "rehearsal_receipt": "p90_causal_candidate_865/runs/20261204T201309Z_3b688d30bf.json",
-  "rehearsal_sha256": "dcd0911439e0dce99b6af5dffaaff3ced63481aa261a8a24d3287d325c5dc9df",
-  "rehearsal_log_sha256": "d393db62592cb14b6d0a8f9b7f80dc6247320a2b48914f3e24d72ab57b1b7287",
-  "prior_request_commit": "0c6f7b223d45b17f5c6d985280f33aaee46ef91e",
-  "helper_commit": "0c6f7b223d45b17f5c6d985280f33aaee46ef91e"
+  "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
 }

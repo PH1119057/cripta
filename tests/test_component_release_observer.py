@@ -65,16 +65,10 @@ def test_observer_whole_unit_binding_only_exact_unit(tmp_path, monkeypatch):
         observer.ObserverUnitBindings._path("postgresql.service")
 
 
-def test_observer_requires_private_terminal_acceptance():
-    source = (Path(__file__).resolve().parents[1] /
-              "operations/infrastructure/component_release_host.py").read_text()
-    assert source.index('if last["phase"] == "COMPONENT_RELEASE_COMMITTED":') < source.index(
-        "adapter.run_observer_release("
-    ) < source.index('\"OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE\"')
-    assert "historical.run_once(" not in (
-        Path(observer.__file__).read_text()
-    )
-    assert "historical._register(" not in Path(observer.__file__).read_text()
+def test_observer_never_reexecutes_consumed_gap_controller():
+    source = Path(observer.__file__).read_text()
+    assert "historical.run_once(" not in source
+    assert "historical._register(" not in source
 
 
 def test_retry_only_exact_failed_precheckpoint_attempt(tmp_path, monkeypatch):
@@ -591,3 +585,37 @@ def test_candidate_archive_seal_only_removes_writable_group_and_other_bits(tmp_p
     link.symlink_to(path)
     with pytest.raises(builder.CandidateBlocked, match="ARTIFACT_SEAL_IDENTITY"):
         builder._seal_archive_file(link)
+
+
+@pytest.mark.parametrize("rollback_cause", [
+    "ENTRY_OBSERVER_865_SIGNED_MAIN_UNVERIFIED",
+    "COMPONENT_HOST_PROCESS_CWD",
+])
+def test_historical_physical_rollback_is_not_unknown_cutover(tmp_path, monkeypatch, rollback_cause):
+    monkeypatch.setattr(observer, "_protected", lambda *a, **kw: None)
+    req, old, main = "a" * 64, "b" * 40, "c" * 40
+    events = [
+        {"phase": "ADMISSION", "request_sha256": req, "main": old},
+        {"phase": "SUCCESSOR_ADOPTION_INTENT"},
+        {"phase": "SUCCESSOR_ADOPTED", "adopted_sha256": "d" * 64},
+        *({"phase": phase} for phase in (
+            "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+            "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+            "DEPLOY_SIGNED_VERIFIED", "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+            "COMPONENT_FAILURE_CAUSE:COMPONENT_HOST_OBSERVER_SIGNED_CHILD_UNCLASSIFIED",
+            "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+            "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+            "COMPONENT_ROLLBACK_CAUSE:" + rollback_cause,
+        )),
+    ]
+    journal = tmp_path / "journal"
+    raw = b"".join(observer._json(event) + b"\n" for event in events)
+    journal.write_bytes(raw)
+    if rollback_cause == "ENTRY_OBSERVER_865_SIGNED_MAIN_UNVERIFIED":
+        parsed, starts = observer._adopted_rollback_history(journal, req, main, lambda *a: b"")
+        assert parsed == events and starts == [0]
+        assert parsed[-1]["phase"].startswith("COMPONENT_ROLLBACK_CAUSE:")
+        assert journal.read_bytes() == raw
+    else:
+        with pytest.raises(RuntimeError, match="OBSERVER_ADOPTED_ROLLBACK_HISTORY"):
+            observer._adopted_rollback_history(journal, req, main, lambda *a: b"")

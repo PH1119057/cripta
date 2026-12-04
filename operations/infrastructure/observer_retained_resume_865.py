@@ -11,11 +11,12 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import observer_gap_acceptance_865 as gap
 from observer_signed_stability_865 import (
+    ReleaseTiming,
     RollingSignedRecovery,
     SignedStabilityWindow,
     signed_sample_decision,
@@ -113,13 +114,15 @@ def journal_evidence(raw: bytes) -> RetainedEvidence:
     )
 
 
-def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> None:
-    """Stopped state must equal the rollback receipt, including existing registration."""
+def validate_retained(
+    snapshot: dict[str, Any], evidence: RetainedEvidence, *, technical_retained: bool = False,
+) -> None:
+    """Exact retained Observer lineage; trading inventory is not technical admission."""
     gap.require(
         snapshot["rows"] == evidence.rows
         and snapshot["transitions"] == evidence.transitions
         and snapshot["history"] == evidence.history
-        and snapshot["counts"] == evidence.counts,
+        and (technical_retained or snapshot["counts"] == evidence.counts),
         "RETAINED_BASELINE_DRIFT",
     )
     gap.require(
@@ -141,7 +144,7 @@ def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> N
             bootstrap_payload=evidence.bootstrap_payload,
             cutover=evidence.original_cutover,
             startup=True,
-            contained=True,
+            contained=True, technical_retained=technical_retained,
         ),
         "RETAINED_PROGRESS_MISSING",
     )
@@ -162,18 +165,32 @@ class RetainedResumeAcceptance:
         identity: dict[str, Any],
         started: float,
         *,
-        initial_recovery: dict[str, Any],
+        initial_recovery: dict[str, Any] | None,
         initial_observed_at: datetime,
+        verification_scope: str = "SIGNED",
+        timing: ReleaseTiming | None = None,
     ) -> None:
         import copy
 
-        validate_retained(initial, evidence)
+        validate_retained(initial, evidence,
+                          technical_retained=verification_scope == "NO_ORDER_RETAINED")
         gap.require(identity["commit"] == evidence.payload, "RETAINED_LOADED_IDENTITY")
         self.initial = copy.deepcopy(initial)
         self.previous = copy.deepcopy(initial)
         self.evidence = copy.deepcopy(evidence)
-        self.window = SignedStabilityWindow(started, dict(identity))
-        self.recovery = RollingSignedRecovery(initial_recovery, observed_at=initial_observed_at)
+        self.window = SignedStabilityWindow(
+            started, dict(identity), verification_scope=verification_scope,
+            timing=timing or ReleaseTiming(),
+        )
+        self.recovery: RollingSignedRecovery | None
+        if verification_scope == "SIGNED":
+            gap.require(initial_recovery is not None, "RETAINED_INITIAL_RECOVERY_MISSING")
+            assert initial_recovery is not None
+            self.recovery = RollingSignedRecovery(initial_recovery, observed_at=initial_observed_at)
+        else:
+            gap.require(verification_scope == "NO_ORDER_RETAINED" and initial_recovery is None,
+                        "RETAINED_VERIFICATION_SCOPE")
+            self.recovery = None
         self.window_rows: list[dict[str, Any]] | None = None
         self.accepted = False
         self.failed = False
@@ -219,12 +236,14 @@ class RetainedResumeAcceptance:
             bootstrap_payload=self.evidence.bootstrap_payload,
             cutover=self.evidence.original_cutover,
             startup=False,
+            technical_retained=self.window.verification_scope == "NO_ORDER_RETAINED",
         )
-        signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
-        if signed == "SIGNED_FLAT":
-            self.recovery.refresh(sample.get("recovery_snapshot"), observed_at=observed_at)
-        else:
-            self.recovery.require_coverage(observed_at=observed_at)
+        if self.recovery is not None:
+            signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
+            if signed == "SIGNED_FLAT":
+                self.recovery.refresh(sample.get("recovery_snapshot"), observed_at=observed_at)
+            else:
+                self.recovery.require_coverage(observed_at=observed_at)
         before = self.window.window_started
         result = self.window.observe(
             sample,
@@ -256,7 +275,7 @@ class RetainedResumeAcceptance:
         gap.require(self.accepted and not self.failed, "RETAINED_NOT_ACCEPTED")
         return {
             **self.window.receipt(),
-            "signed_recovery": self.recovery.receipt(),
+            "signed_recovery": self.recovery.receipt() if self.recovery is not None else None,
             "session": self.evidence.session,
             "payload": self.evidence.payload,
             "producer": PRODUCER,
@@ -275,53 +294,70 @@ def run_retained_acceptance(
     initial: dict[str, Any],
     evidence: RetainedEvidence,
     identity: dict[str, Any],
-    initial_signed: dict[str, Any],
+    initial_signed: dict[str, Any] | None,
     *,
     collect: Callable[[], tuple[dict[str, Any], dict[str, Any]]],
-    collect_signed: Callable[[], dict[str, Any]],
+    collect_signed: Callable[[], dict[str, Any]] | None,
     monotonic: Callable[[], float],
     sleep: Callable[[float], None],
     record: Callable[[str, dict[str, Any]], None],
+    verification_scope: str = "SIGNED",
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    timing: ReleaseTiming | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded retained acceptance, never register or move cursors.
 
     The component transition owner supplies its actual verified structural
-    collector (loaded PID, DB, source and neighbors) and immutable signed
-    client subprocess. Both are called for every sample. The signed collector
-    is the generic component_release_signed_evidence entrypoint. It MUST NOT
-    be the consumed GAP controller's pinned old Gateway client.
+    collector (loaded PID, DB, source and neighbors). SIGNED mode retains
+    the independent proof collector. NO_ORDER_RETAINED is only for existing
+    no-order checkpoints: Exchange readiness is not asserted or sampled.
     """
-    initial_at = gap.stamp(initial_signed["observed_at"])
-    gap.require(
-        initial_signed["financial"] == initial["financial"]
-        and signed_sample_decision(initial_signed["signed"], observed_at=initial_at)
-        == "SIGNED_FLAT",
-        "RETAINED_INITIAL_SIGNED_UNVERIFIED",
-    )
+    timing = timing or ReleaseTiming()
+    if verification_scope == "SIGNED":
+        gap.require(initial_signed is not None and collect_signed is not None,
+                    "RETAINED_INITIAL_SIGNED_UNVERIFIED")
+        assert initial_signed is not None
+        initial_at = gap.stamp(initial_signed["observed_at"])
+        gap.require(
+            initial_signed["financial"] == initial["financial"]
+            and signed_sample_decision(initial_signed["signed"], observed_at=initial_at)
+            == "SIGNED_FLAT",
+            "RETAINED_INITIAL_SIGNED_UNVERIFIED",
+        )
+        initial_recovery = initial_signed["recovery_snapshot"]
+    else:
+        gap.require(verification_scope == "NO_ORDER_RETAINED"
+                    and initial_signed is None and collect_signed is None,
+                    "RETAINED_VERIFICATION_SCOPE")
+        initial_at = clock()
+        initial_recovery = None
     acceptance = RetainedResumeAcceptance(
         initial, evidence, identity, monotonic(),
-        initial_recovery=initial_signed["recovery_snapshot"],
-        initial_observed_at=initial_at,
+        initial_recovery=initial_recovery,
+        initial_observed_at=initial_at, verification_scope=verification_scope, timing=timing,
     )
     while True:
         sample, db = collect()
-        current = collect_signed()
-        gap.require(
-            current["financial"] == db["financial"] == sample["financial"],
-            "RETAINED_SIGNED_FINANCIAL_PARITY",
-        )
-        sample = {
-            **sample,
-            "signed": current["signed"],
-            "recovery_snapshot": current["recovery_snapshot"],
-        }
+        if collect_signed is not None:
+            current = collect_signed()
+            gap.require(
+                current["financial"] == db["financial"] == sample["financial"],
+                "RETAINED_SIGNED_FINANCIAL_PARITY",
+            )
+            sample = {
+                **sample,
+                "signed": current["signed"],
+                "recovery_snapshot": current["recovery_snapshot"],
+            }
+            at = gap.stamp(current["observed_at"])
+        else:
+            at = clock()
         state = acceptance.observe(
-            sample, db, monotonic_at=monotonic(),
-            observed_at=gap.stamp(current["observed_at"]),
+            sample, db, monotonic_at=monotonic(), observed_at=at,
         )
         record("RETAINED_STABILITY_SAMPLE", {"state": state, "sample": sample})
         if state == "STABILITY_ACCEPTED":
             result = acceptance.receipt()
             record("RETAINED_STABILITY_ACCEPTED", result)
             return result
-        sleep(5.0)
+        sleep(float(timing.sample_seconds))

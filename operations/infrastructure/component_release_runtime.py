@@ -37,12 +37,50 @@ def _failure_code(exc: Exception) -> str:
     # Only known machine-token namespaces, never traceback/HTTP/secret text.
     code = str(exc)
     if re.fullmatch(r"(?:COMPONENT_(?:HOST|TRANSITION|SIGNED_EVIDENCE)_"
-                    r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,100}", code):
+                    r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,140}", code):
         return code
     return type(exc).__name__ if type(exc).__name__ in (
         "RuntimeError", "ValueError", "OSError", "FileNotFoundError",
         "PermissionError", "TimeoutExpired", "KeyError",
     ) else "UNCLASSIFIED_EXCEPTION"
+
+
+# Exact read-only failures are eligible for retry only after complete rollback.
+_TRANSIENT_READ_FAILURES = frozenset({
+    "COMPONENT_HOST_OBSERVER_SIGNED_READ_TIMEOUT",
+    "COMPONENT_HOST_OBSERVER_SIGNED_P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE",
+    "COMPONENT_HOST_OBSERVER_SIGNED_P90_PRIVATE_IPC_RECOVERY_BLOCKED_"
+    "P90_REAL_RECOVERY_SIGNED_GET_UNAVAILABLE",
+    "COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT",
+    "COMPONENT_HOST_SIGNED_WAIT_EXPIRED",
+    "ENTRY_OBSERVER_865_SIGNED_RECONCILIATION_WAIT_EXPIRED",
+})
+
+
+def transient_read_failure(code: str) -> bool:
+    return code in _TRANSIENT_READ_FAILURES
+
+
+def verified_rollback_receipt(phases: list[str]) -> bool:
+    """Only exact terminal rollback, never an intent or unknown outcome."""
+    tail = [
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+        "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+        "ROLLBACK_IDENTITY_VERIFIED",
+    ]
+    return (
+        len(phases) >= len(tail) + 3
+        and phases[-len(tail)-2:-2] == tail
+        and phases[-2] in {"ROLLBACK_SIGNED_VERIFIED", "ROLLBACK_SCOPE_VERIFIED"}
+        and phases[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+        and "DEPLOY_IDENTITY_VERIFIED" in phases[:-len(tail)-2]
+        and phases[-len(tail)-3].startswith("COMPONENT_FAILURE_CAUSE:")
+    )
+
+
+def retryable_verified_rollback(phases: list[str]) -> bool:
+    return (verified_rollback_receipt(phases)
+            and transient_read_failure(phases[-9].removeprefix("COMPONENT_FAILURE_CAUSE:")))
 
 
 class _JournalUnavailable(RuntimeError):
@@ -147,11 +185,13 @@ class ComponentActuator(Protocol):
     def start_owned(self, *, candidate: bool) -> None: ...
     def verify(self, *, candidate: bool) -> None: ...
     def verify_signed(self) -> None: ...
+    def verify_scope(self) -> None: ...
     def verify_neighbors(self, prior: object) -> None: ...
 
 
 def _switch(
     io: ComponentActuator, record: Callable[[str], None], *, to_candidate: bool,
+    scope_only: bool = False,
 ) -> None:
     prefix = "DEPLOY_" if to_candidate else "ROLLBACK_"
     record(prefix + "STOP_INTENT")
@@ -165,8 +205,12 @@ def _switch(
     io.start_owned(candidate=to_candidate)
     io.verify(candidate=to_candidate)
     record(prefix + "IDENTITY_VERIFIED")
-    io.verify_signed()
-    record(prefix + "SIGNED_VERIFIED")
+    if scope_only:
+        io.verify_scope()
+        record(prefix + "SCOPE_VERIFIED")
+    else:
+        io.verify_signed()
+        record(prefix + "SIGNED_VERIFIED")
 
 
 def transition_component(
@@ -175,6 +219,7 @@ def transition_component(
     record: Callable[[str], None],
     exercise_rollback: bool = True,
     accept: Callable[[], None] | None = None,
+    scope_only: bool = False,
 ) -> str:
     """One bounded deploy/rollback transaction; unknown state never retried.
 
@@ -191,23 +236,33 @@ def transition_component(
         except Exception:
             raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
 
+    if scope_only:
+        _need(isinstance(io, SystemdComponentBindings)
+              and (io.units == ("cripta-universal-entry-observer.service",)
+                   or (len(io.units) == 2 and io.units[0] == "cripta-private-runtime.service"
+                       and _SUB.fullmatch(io.units[1]) is not None))
+              and io._scope_check is not None and io._signed_check is None,
+              "SCOPE_VERIFICATION_OWNER")
     prior = io.before()
     durable("COMPONENT_PREPARED")
     try:
-        _switch(io, durable, to_candidate=True)
+        _switch(io, durable, to_candidate=True, scope_only=scope_only)
         io.verify_neighbors(prior)
         if exercise_rollback:
-            _switch(io, durable, to_candidate=False)
+            _switch(io, durable, to_candidate=False, scope_only=scope_only)
             io.verify_neighbors(prior)
             durable("COMPONENT_ROLLBACK_EXERCISED")
-            _switch(io, durable, to_candidate=True)
+            _switch(io, durable, to_candidate=True, scope_only=scope_only)
             io.verify_neighbors(prior)
         durable("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
         if accept is None:
             return "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"
         accept()
         io.verify(candidate=True)
-        io.verify_signed()
+        if scope_only:
+            io.verify_scope()
+        else:
+            io.verify_signed()
         io.verify_neighbors(prior)
         durable("COMPONENT_RUNTIME_ACCEPTED")
         return "COMPONENT_RUNTIME_ACCEPTED"
@@ -223,7 +278,7 @@ def transition_component(
             raise ComponentTransitionBlocked("COMPONENT_OUTCOME_UNKNOWN_RECONCILE_FIRST") from None
         try:
             durable("COMPONENT_FAILURE_RECONCILED")
-            _switch(io, durable, to_candidate=False)
+            _switch(io, durable, to_candidate=False, scope_only=scope_only)
             io.verify_neighbors(prior)
             durable("COMPONENT_ROLLBACK_VERIFIED")
         except _JournalUnavailable:
@@ -250,13 +305,20 @@ class SystemdComponentBindings:
         previous_running: Mapping[str, bool],
         preflight: Callable[[], object],
         loaded_check: Callable[[str, bool], None],
-        signed_check: Callable[[], None],
+        signed_check: Callable[[], None] | None,
         neighbor_check: Callable[[object], None],
+        scope_check: Callable[[], None] | None = None,
         restart_dependents: tuple[str, ...] = (),
         dependent_identity: Callable[[str], str] | None = None,
     ) -> None:
         _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
         self.units = component_units(component, units)
+        _need((signed_check is not None) != (scope_check is not None)
+              and (scope_check is None or (
+                  (component == "ENTRY_OBSERVER" and not restart_dependents
+                   and not any(previous_running.values()))
+                  or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
+              )), "SCOPE_VERIFICATION_OWNER")
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
         _need(set(previous_running) == set(self.units)
               and all(type(v) is bool for v in previous_running.values()), "PRIOR_STATE_SET")
@@ -275,6 +337,7 @@ class SystemdComponentBindings:
         self._preflight = preflight
         self._loaded_check = loaded_check
         self._signed_check = signed_check
+        self._scope_check = scope_check
         self._neighbor_check = neighbor_check
 
     @staticmethod
@@ -358,7 +421,10 @@ class SystemdComponentBindings:
             self._verify_service_state(binding.unit, state, candidate=False, initial=True)
         for unit in self.restart_dependents:
             self._check_dependent(unit, capture=True)
-        self._signed_check()
+        if self._scope_check is None:
+            self.verify_signed()
+        else:
+            self.verify_scope()
         return prior
 
     def reconcile(self) -> bool:
@@ -523,7 +589,14 @@ class SystemdComponentBindings:
             self._check_dependent(unit)
 
     def verify_signed(self) -> None:
+        _need(self._signed_check is not None, "SIGNED_VERIFICATION_REQUIRED")
+        assert self._signed_check is not None
         self._signed_check()
+
+    def verify_scope(self) -> None:
+        _need(self._scope_check is not None, "SCOPE_VERIFICATION_REQUIRED")
+        assert self._scope_check is not None
+        self._scope_check()
 
     def verify_neighbors(self, prior: object) -> None:
         self._neighbor_check(prior)

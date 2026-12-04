@@ -370,3 +370,72 @@ def test_identity_and_signed_read_are_distinct_durable_phases():
     journal = []
     runtime.transition_component(actor, record=journal.append)
     assert journal.index("DEPLOY_IDENTITY_VERIFIED") < journal.index("DEPLOY_SIGNED_VERIFIED")
+
+
+def test_scoped_observer_transition_records_no_signed_pass():
+    class ScopedActuator(Actuator, runtime.SystemdComponentBindings):
+        units = ("cripta-universal-entry-observer.service",)
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_signed(self):
+            pytest.fail("no-order retained observer must not request signed proof")
+
+        def verify_scope(self):
+            self.calls.append("scoped")
+
+    actor = ScopedActuator(prior_running=False)
+    journal = []
+    assert runtime.transition_component(
+        actor, record=journal.append, exercise_rollback=False,
+        accept=lambda: None, scope_only=True,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert "DEPLOY_SCOPE_VERIFIED" in journal
+    assert not any("SIGNED_VERIFIED" in phase for phase in journal)
+    assert actor.calls.count("scoped") == 2
+    with pytest.raises(RuntimeError, match="SCOPE_VERIFICATION_OWNER"):
+        runtime.transition_component(
+            Actuator(), record=lambda _phase: None, scope_only=True,
+        )
+
+
+@pytest.mark.parametrize("cause, proof, retry", [
+    ("COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT", "ROLLBACK_SCOPE_VERIFIED", True),
+    ("COMPONENT_HOST_SIGNED_WAIT_EXPIRED", "ROLLBACK_SIGNED_VERIFIED", True),
+    ("COMPONENT_HOST_PROCESS_CWD", "ROLLBACK_SCOPE_VERIFIED", False),
+    ("COMPONENT_HOST_SIGNED_WAIT_EXPIRED", "ROLLBACK_START_INTENT", False),
+])
+def test_same_candidate_retry_requires_typed_read_failure_and_complete_rollback(
+    cause, proof, retry,
+):
+    phases = [
+        "ADMISSION", "DEPLOY_IDENTITY_VERIFIED", "COMPONENT_FAILURE_CAUSE:" + cause,
+        "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+        "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT", "ROLLBACK_IDENTITY_VERIFIED",
+        proof, "COMPONENT_ROLLBACK_VERIFIED",
+    ]
+    assert runtime.retryable_verified_rollback(phases) is retry
+    assert not runtime.retryable_verified_rollback(phases[:-1])
+
+
+def test_private_scope_transition_does_not_invoke_exchange_proof():
+    class ScopedPrivate(Actuator, runtime.SystemdComponentBindings):
+        units = UNITS
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_signed(self):
+            pytest.fail("technical private cutover cannot require signed FLAT")
+
+        def verify_scope(self):
+            self.calls.append("technical")
+
+    actor = ScopedPrivate()
+    journal = []
+    assert runtime.transition_component(
+        actor, record=journal.append, exercise_rollback=True,
+        accept=lambda: None, scope_only=True,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert "COMPONENT_ROLLBACK_EXERCISED" in journal
+    assert "ROLLBACK_SCOPE_VERIFIED" in journal
+    assert not any("SIGNED_VERIFIED" in phase for phase in journal)
