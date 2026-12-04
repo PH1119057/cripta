@@ -40,6 +40,7 @@ def _collect_pair(
 ) -> tuple[dict[str, Any], dict[str, str]]:
     from bybit_workbench.universal_exit.p90l90_real_private_ipc import (
         P90PrivateFlatBlocked,
+        P90PrivateIpcUnverified,
     )
 
     if (
@@ -80,7 +81,9 @@ def _collect_pair(
                 "error_code": str(exc),
             }
             continue
-        except Exception:
+        except Exception as exc:
+            if parallel_accounts and isinstance(exc, P90PrivateIpcUnverified):
+                raise
             signed[label] = {
                 "state": "UNVERIFIED", "positions": None, "orders": None,
                 "commands": None, "error_type": "UNVERIFIED",
