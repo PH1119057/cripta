@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.27 · 2026-12-05
+**Версия:** 2.28 · 2026-12-05
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -1776,6 +1776,64 @@ Exchange positions/orders, StrategyPosition и queued/running trading commands
 совместимых DB migrations, import/runtime/schema tests и сохранения owner-arm
 state; сервисы нельзя считать защищёнными только потому, что они active.
 
+### 44.1 БЕЗУСЛОВНАЯ НЕЗАВИСИМОСТЬ РЕЛИЗА ОТ ТОРГОВОГО ИНВЕНТАРЯ — OWNER CLARIFICATION 2026-12-05 (#849 / #865)
+
+**ОТКРЫТЫЕ ПОЗИЦИИ, ОРДЕРА И НЕЗАВЕРШЁННЫЕ ТОРГОВЫЕ КОМАНДЫ НЕ ЯВЛЯЮТСЯ УСЛОВИЕМ ДОПУСКА, ОСТАНОВКИ, ПОВТОРА ИЛИ ОТКАТА ТЕХНИЧЕСКОГО РЕЛИЗА, RESTART ИЛИ BACKUP.**
+
+Это обязательное прямое указание владельца, уточняющее §§44–46, 50.6
+и 50.7.1, а не новый торговый контракт.
+
+- По действующему торговому контракту начальные SL/TP устанавливаются
+  непосредственно на Bybit вместе с Entry (TC §7.6.3); Execution
+  подтверждает фактическую защиту по правилам TC. Защита находится на бирже,
+  а не в памяти CRIPTA. Exit меняет уровни согласно immutable ExitPlan.
+  Временный перерыв сопровождения во время штатного обновления принят
+  владельцем как эксплуатационный компромисс; он не повод ждать FLAT.
+  Это правило не утверждает, что фактическая доходность или исполнение
+  SL/TP всегда совпадут с планом, и не является live-attestation позиции.
+- Release Controller / installer / backup не владеют торговым инвентарём.
+  Не запрашивать signed FLAT, zero positions/orders/commands, одинаковость
+  торговых снимков до/после, подтверждение финансовой готовности или
+  ожидание закрытия сделок как условие технической операции. Не требовать
+  создания реальной сделки ради проверки release rail. Нельзя переносить
+  эти требования в preflight, startup, stability window, rollback,
+  соседний компонент либо повторный релиз под другим названием.
+- Технический релиз проверяет только software/source/artifact/ABI/schema,
+  actor, backup/rollback, physical unit/loaded identity, scoped ownership,
+  собственную функциональность компонента и сохранение границ соседей.
+  Installer не отменяет, не создаёт, не переносит SL/TP, не закрывает
+  позиции, не переписывает pending commands и не меняет ARM/permissions.
+  Доказанный технический дефект или неизвестный outcome самой установки
+  сохраняет соответствующий технический gate. Неизвестный outcome
+  торговой команды изолируется её Execution/Lifecycle owner, а не
+  превращается в общий запрет установки.
+- После restart/cutover соответствующий Private Runtime/Execution/Lifecycle
+  owner получает свежий полный аутентифицированный paginated Exchange
+  snapshot и историю order/execution/fill за пропущенный период:
+  позиции, ордера, действующую защиту, частичные исполнения, закрытия,
+  комиссии, фактический PnL и ownership/ExitPlan lineage. Bybit → БД,
+  idempotent reconciliation и recovery epoch по §45 / ARCH §§46–47.
+  Закрытие или изменение позиции за время простоя — штатное событие;
+  нельзя требовать равенства прежнего и нового торгового инвентаря.
+  Неполный снимок не равен FLAT, неизвестные результаты не выдумываются.
+  Ни один stale local snapshot не переигрывается на биржу.
+- Installer наблюдает recovery и отражает отдельно technical deployment,
+  собственное runtime behavior и trading recovery/readiness.
+  Временная недоступность Bybit — operational finding / RECONCILING /
+  scoped readiness BLOCKED, не основание отменять исправную установку.
+  Требуемое runtime behavior не объявляется проверенным до фактических
+  свидетельств. New Entry admission, защита, неизвестные торговые
+  outcomes и OWNER ARM остаются независимыми обязанностями их owners.
+  Observer, Dashboard и backup не получают private credentials или
+  signed financial gates только потому, что участвуют в release.
+- Исполнитель не повторяет владельцу вопрос о допустимости обновления
+  при OPEN и не представляет отсутствие реальной открытой позиции для
+  испытания как deployment blocker. Регрессионные сценарии OPEN,
+  pending, partial fill/close и recovery проверяются детерминированно
+  и на изолированном C0/C1/C2 по §59.7. C3 — отдельная торговая проверка,
+  не условие технического релиза. Никакого нового максимального времени
+  простоя, торгового порога или автоматического ARM это уточнение не вводит.
+
 ## 45. Routine restart recovery contract — OWNER DECISION 2026-10-08
 
 Installer installs exact verified software, regardless of positions/orders, without Exchange mutations. Restarted Execution/Lifecycle must reconcile current Exchange-to-DB inventory, paging all results, and historical order/execution events, then record a recovery epoch; installer only observes recovery. Tests must cover 60 concurrent positions, opens/closes during downtime, pagination, delayed WS events, duplicate recovery, two independent connectors, ambiguous pending mutations and partial Exchange read. Never infer an empty account from an incomplete snapshot.
@@ -2503,14 +2561,16 @@ installed artifact/selected generation, (2) loaded identity and
 component-specific runtime behavior, (3) dependent trading readiness and
 fresh Exchange/financial evidence. Installation is not proof of behavior;
 behavior is not OWNER ARM or C3. A temporary unavailable/stale Bybit read
-is not by itself evidence of an installation or component defect. An OPEN
-position, order, or queued/running command is not a blanket install veto
-(§44–46, §50.6, ARCH §50.1). Before any actually affected unsafe transition,
-preserve required account/credential identity, unresolved execution
-outcomes, Exchange-resident protection, single ownership, existing-position
-Exit and independent new-Entry inhibition as applicable. Missing required
-safety evidence blocks that exact unsafe transition. Do not assume FLAT,
-change trade objects or waive a financial gate to make deployment pass.
+is not by itself evidence of an installation or component defect. Under §44.1, OPEN
+positions, orders and queued/running commands never gate technical
+installation, backup, restart or rollback. Do not require unchanged
+Exchange inventory or a signed FLAT proof. Preserve exact software/account
+binding and physical ownership, leave Exchange protection/trading objects
+untouched, and retain independent new-Entry inhibition and recovery under
+their actual owners. A missing financial proof blocks the dependent
+financial action, not the technical installer. A proven technical
+defect or unknown installation outcome still blocks its own technical
+transition. Do not assume FLAT or waive any actual financial gate.
 
 **Directed acceptance and scope.** Use ARCH §50.1.1 / DEV §50.6.1:
 the consumer verifies its declared upstream contract. Verify only the
@@ -2574,7 +2634,8 @@ not waive the current in-flight release's acceptance criteria.
 **Acceptance for the controller repair.** Reproduce the existing false
 coupling on exact source before patch. Negative/preservation tests cover:
 Observer-only with healthy unchanged Private Runtime, external GET timeout
-and stale signed evidence, protected OPEN position and pending command,
+and stale signed evidence, simulated protected OPEN position and pending
+command (no live-trade prerequisite under §44.1),
 wrong account/ABI/source, actual candidate crash/regression, single-writer
 loss, before/after cutover interruption, unknown mutation, verified
 resume/rollback, idempotent completed request, untouched service identity
