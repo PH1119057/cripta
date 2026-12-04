@@ -57,6 +57,8 @@ from component_release_runtime import (
 )
 from observer_signed_stability_865 import RollingSignedRecovery
 
+HistoricalNeighborMatcher = Callable[[dict[str, Any], dict[str, Any]], bool]
+
 _UNIT = "cripta-universal-entry-observer.service"
 _ENTRY = "operations/monitoring/universal_entry_shadow.py"
 _SYMBOLS = frozenset({"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"})
@@ -507,7 +509,7 @@ def _reconcile_successor_attempt(
     journal: Path, backup_root: Path, request_sha: str, main: str,
     old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
     retained_sha: str, git_bytes: Callable[..., bytes], *,
-    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
+    historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
 ) -> int:
     """Require the exact original stopped state before retrying adoption."""
     _, events = _successor_retry_history(journal, request_sha, main, git_bytes)
@@ -607,7 +609,7 @@ def _reconcile_adopted_rollback(
     plan: dict[str, Any], journal: Path, backup_root: Path, request_sha: str,
     main: str, git_bytes: Callable[..., bytes], old: bytes, new: bytes,
     neighbors: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
-    *, historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
+    *, historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
 ) -> tuple[int, dict[str, Any], retained.RetainedEvidence, str]:
     events, starts = _adopted_rollback_history(journal, request_sha, main, git_bytes)
     saved_rows = []
@@ -831,7 +833,7 @@ def _reconcile_superseded_adoption(
     plan: dict[str, Any], root: Path, state_root: Path, backup_root: Path,
     main: str, git_bytes: Callable[..., bytes], old: bytes,
     neighbors: dict[str, Any], initial: dict[str, Any], *,
-    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
+    historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
 ) -> str:
     """Bind the new immutable payload to the abandoned, unchanged attempt."""
     request_sha = plan["superseded_request_sha256"]
@@ -1095,7 +1097,7 @@ def run_observer_release(
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
     private_root: Path, sub: str,
     signed_read: Callable[[], dict[str, Any]] | None = None,
-    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
+    historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
     def read_signed() -> dict[str, Any]:
