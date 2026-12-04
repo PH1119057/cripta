@@ -153,7 +153,8 @@ def test_successor_request_and_exact_source_scope(tmp_path):
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_observer_request.json")
     plan = observer.parse_observer_request(path.read_bytes())
-    assert plan["schema_version"] == 2
+    assert plan["schema_version"] == 3
+    assert len(plan["superseded_request_sha256"]) == 64
     for patch in (
         {"payload": "not-a-sha"}, {"payload": plan["baseline"]},
         {"baseline": "f" * 40}, {"producer": "f" * 40},
@@ -487,3 +488,32 @@ def test_successor_retry_history_accepts_only_bounded_typed_serialization_record
     journal.write_bytes(b"".join(observer._json(row) + b"\n" for row in events))
     with pytest.raises(RuntimeError, match="PRIOR_OUTCOME_UNKNOWN"):
         observer._reconcile_successor_attempt(*args)
+
+
+def test_guarded_request_rejects_missing_or_invalid_prior_identity():
+    root = Path(__file__).resolve().parents[1]
+    plan = json.loads((root / observer._REQUEST).read_bytes())
+    for bad in ("../etc", "f" * 40, None):
+        with pytest.raises(RuntimeError, match="SUPERSEDED_REQUEST_IDENTITY"):
+            observer.parse_observer_request(
+                json.dumps({**plan, "superseded_request_sha256": bad}).encode(),
+            )
+    plan.pop("superseded_request_sha256")
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REQUEST"):
+        observer.parse_observer_request(json.dumps(plan).encode())
+
+
+def test_guarded_adoption_child_uses_exact_same_connection_and_proof():
+    import ast
+
+    tree = ast.parse(observer._ADOPTION_BODY)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    guard = next(node for node in calls if isinstance(node.func, ast.Name)
+                 and node.func.id == "guarded_adoption_transaction")
+    bridge = next(node for node in calls if isinstance(node.func, ast.Name)
+                  and node.func.id == "bridge_checkpoint_release")
+    assert ast.unparse(guard.args[0]) == ast.unparse(bridge.args[0]) == "c"
+    assert ast.unparse(bridge.keywords[-1].value) == (
+        "{'source_epoch_guard': proof} if guarded else {}"
+    )
+    assert "with boundary as proof:" in observer._ADOPTION_BODY
