@@ -169,6 +169,20 @@ jobs:
                 'runtime.exchange_order_history'::regclass)")"
           test "$after_pk_count" = 0
           echo "DISPOSABLE_CUTOVER_ROLLBACK_RESTORE=PASS"
+      - name: Prove concurrent Observer adoption on dedicated PG16 clone
+        shell: bash
+        run: |
+          createdb -T cripta_integration cripta_adoption_ci
+          trap 'dropdb --if-exists cripta_adoption_ci' EXIT
+          for migration in \
+            operations/sql/20261112_r06_entry_publication_checkpoint_lineage.sql \
+            operations/sql/20261112_r06_checkpoint_release_bridge.sql \
+            operations/sql/20261114_r07_source_epoch_transaction_guard.sql; do
+            psql -X -v ON_ERROR_STOP=1 -d cripta_adoption_ci -f "$migration"
+          done
+          CRIPTA_TRADE_LIFECYCLE_TEST_DSN=postgresql://postgres:disposable_ci_only@127.0.0.1:5432/cripta_adoption_ci \
+            .venv/bin/python -m pytest -q -s tests/test_p90_real_source_release_compatibility_postgres.py::test_actual_pg_concurrent_source_registration_and_dual_adoption
+
       - name: Run lifecycle PostgreSQL integration suite
         shell: bash
         run: |
