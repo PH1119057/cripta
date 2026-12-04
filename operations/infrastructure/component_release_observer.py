@@ -487,7 +487,7 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
               and bool(info.st_mode & 0o111) == (mode == "100755"),
               "OBSERVER_SUCCESSOR_REHEARSAL_FILE")
         data = file.read_bytes()
-        blob = b"blob " + str(len(data)).encode() + b"\\0" + data
+        blob = b"blob " + str(len(data)).encode() + bytes(1) + data
         _need(hashlib.sha1(blob).hexdigest() == oid, "OBSERVER_SUCCESSOR_REHEARSAL_BYTES")
     inventory = _hash("".join("\t".join(row) + "\n" for row in sorted(rows)).encode())
     _need(runs.resolve() == runs and runs.stat().st_uid == 107,
