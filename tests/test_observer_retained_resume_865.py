@@ -499,3 +499,43 @@ def test_adopted_resume_reuses_same_payload_and_never_replays_adoption():
     assert "SUCCESSOR_ADOPTION_RETAINED" in ast.unparse(branch.body)
     assert "_adopt_successor_with_retry" not in ast.unparse(branch.body)
     assert "_adopt_successor_with_retry" in ast.unparse(branch.orelse)
+
+
+@pytest.mark.parametrize("drift", [None, "owner", "financial", "cursor"])
+def test_retained_no_order_acceptance_does_not_depend_on_signed_collector(drift):
+    d, e = initial()
+    cursor = [0.0]
+    records = []
+
+    def collect():
+        s, db, _at = sample(d, int(cursor[0]))
+        s.pop("signed")
+        s.pop("recovery_snapshot")
+        if drift == "owner":
+            s["owners"] = []
+        elif drift == "financial":
+            db["financial"]["mainnet"] = 1
+        elif drift == "cursor":
+            db["rows"][0]["last_publication_id"] = 399
+        return s, db
+
+    def run():
+        return resume.run_retained_acceptance(
+            d, e, IDENTITY, None,
+            collect=collect, collect_signed=None, monotonic=lambda: cursor[0],
+            sleep=lambda seconds: cursor.__setitem__(0, cursor[0] + seconds),
+            record=lambda phase, fields: records.append((phase, fields)),
+            verification_scope="NO_ORDER_RETAINED",
+            clock=lambda: BASE + timedelta(seconds=cursor[0]),
+        )
+    if drift:
+        with pytest.raises(RuntimeError):
+            run()
+        assert all(phase != "RETAINED_STABILITY_ACCEPTED" for phase, _ in records)
+    else:
+        result = run()
+        assert result["stability_seconds"] == 1800
+        assert result["signed_recovery"] is None
+        assert result["signed_interruptions"] is None
+        assert records[-1][0] == "RETAINED_STABILITY_ACCEPTED"
+        assert all("signed" not in fields.get("sample", {}) for _, fields in records)

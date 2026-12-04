@@ -212,6 +212,7 @@ class SignedStabilityWindow:
     samples: int = 0
     interruptions: int = 0
     accepted: bool = False
+    verification_scope: str = "SIGNED"
 
     def observe(
         self,
@@ -240,7 +241,14 @@ class SignedStabilityWindow:
             _deny("STABILITY_SAMPLE_GAP_UNVERIFIED")
         self.last_sample = monotonic_at
         state = structural_decision(sample, self.identity, progressed=progressed)
-        signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
+        if self.verification_scope == "SIGNED":
+            signed = signed_sample_decision(sample["signed"], observed_at=observed_at)
+        elif self.verification_scope == "NO_ORDER_RETAINED":
+            if "signed" in sample or "recovery_snapshot" in sample:
+                _deny("SCOPE_EVIDENCE_MIXED")
+            signed = "NOT_CHECKED"
+        else:
+            _deny("STABILITY_VERIFICATION_SCOPE")
         if set(closed_boundaries) != {"5", "15"}:
             _deny("CLOSED_BOUNDARY_IDENTITY_INVALID")
         current = {tf: _utc(v) for tf, v in closed_boundaries.items()}
@@ -295,7 +303,8 @@ class SignedStabilityWindow:
         return {
             "stability_seconds": self.last_sample - self.window_started,
             "stability_samples": self.samples,
-            "signed_interruptions": self.interruptions,
+            "signed_interruptions": (self.interruptions
+                                     if self.verification_scope == "SIGNED" else None),
             "boundaries": {
                 tf: sorted(v.isoformat() for v in values) for tf, values in self.boundaries.items()
             },
