@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -13,10 +14,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
+from typing import ParamSpec, TypeVar
 
 import psycopg
 import websocket
@@ -291,6 +295,146 @@ class ExchangeReadUnavailable(RuntimeError):
     """Read-only exchange truth could not be refreshed deterministically."""
 
 
+# Measurement only: existing unit journal, no new database or credential path.
+_ReadP = ParamSpec("_ReadP")
+_ReadR = TypeVar("_ReadR")
+_READ_TRACE_OPERATION: ContextVar[tuple[str, str] | None] = ContextVar(
+    "private_read_operation", default=None,
+)
+_READ_TRACE_GENERATION: ContextVar[str | None] = ContextVar(
+    "private_read_generation", default=None,
+)
+_READ_TRACE_PAGE: ContextVar[int | None] = ContextVar("private_read_page", default=None)
+_READ_TRACE_REQUEST: ContextVar[str | None] = ContextVar("private_read_request", default=None)
+_READ_TRACE_PAGE_SEQUENCE: ContextVar[dict[str, int] | None] = ContextVar(
+    "private_read_page_sequence", default=None,
+)
+
+
+def _private_read_error(exc: BaseException) -> dict[str, object]:
+    """Typed failure facts only: never exception text, URL, headers or response."""
+    def fields(error: BaseException) -> dict[str, object]:
+        result: dict[str, object] = {"class": type(error).__name__}
+        if isinstance(error, urllib.error.HTTPError):
+            result["http_status"] = error.code
+        number = getattr(error, "errno", None)
+        if type(number) is int:
+            result["errno"] = number
+        sqlstate = getattr(error, "sqlstate", None)
+        if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+            result["sqlstate"] = sqlstate
+        if type(error).__name__ == "P90RealFlatAccountUnverified":
+            from bybit_workbench.universal_exit.p90l90_real_flat_account import (
+                P90_REAL_FLAT_SAFE_FAILURE_CODES,
+            )
+
+            if str(error) in P90_REAL_FLAT_SAFE_FAILURE_CODES:
+                result["code"] = str(error)
+        elif type(error).__name__ == "P90RealRecoveryAccountUnverified":
+            from bybit_workbench.universal_exit.p90l90_real_recovery_account import (
+                P90_REAL_RECOVERY_SAFE_FAILURE_CODES,
+            )
+
+            if str(error) in P90_REAL_RECOVERY_SAFE_FAILURE_CODES:
+                result["code"] = str(error)
+        elif type(error).__name__ == "UnsafeBybitClock":
+            for code in ("UNSAFE_BYBIT_TIME_PROBE_RTT", "BYBIT_TIME_CALIBRATION_UNAVAILABLE"):
+                if str(error).startswith(code + " "):
+                    result["code"] = code
+                    break
+        return result
+
+    try:
+        result = fields(exc)
+        if isinstance(exc, urllib.error.URLError):
+            reason = exc.reason
+            if isinstance(reason, BaseException):
+                result["reason"] = fields(reason)
+            elif isinstance(reason, str):
+                result["reason"] = {"class": "TEXT_REDACTED"}
+        if exc.__cause__ is not None and exc.__cause__ is not exc:
+            result["cause"] = fields(exc.__cause__)
+        return result
+    except Exception:
+        return {"class": "TELEMETRY_ERROR_CLASSIFICATION_UNAVAILABLE"}
+
+
+def _private_read_emit(event: str, **fields: object) -> None:
+    """One compact record per logical read, on existing unit stderr."""
+    try:
+        scope = _READ_TRACE_OPERATION.get()
+        data = {
+            "event": event,
+            "at_ms": time.time_ns() // 1_000_000,
+            "account": "SUB" if _is_sub_private_worker() else "MAIN",
+            "pid": os.getpid(),
+            "operation": scope[0] if scope else None,
+            "operation_id": scope[1] if scope else None,
+            "generation": _READ_TRACE_GENERATION.get(),
+            **fields,
+        }
+        # Single bounded write, no raw request or credential values.
+        os.write(2, (json.dumps(data, separators=(",", ":"), ensure_ascii=True) + "\n").encode())
+    except (OSError, ValueError, TypeError):
+        # Logging must not change trading/read behavior; delivery is checked
+        # separately during deployment.
+        pass
+
+
+def _private_read_operation(
+    kind: str,
+) -> Callable[[Callable[_ReadP, _ReadR]], Callable[_ReadP, _ReadR]]:
+    def decorate(fn: Callable[_ReadP, _ReadR]) -> Callable[_ReadP, _ReadR]:
+        @wraps(fn)
+        def traced(*args: _ReadP.args, **kwargs: _ReadP.kwargs) -> _ReadR:
+            started = time.perf_counter_ns()
+            identity = str(started)
+            token = _READ_TRACE_OPERATION.set((kind, identity))
+            gen_token = _READ_TRACE_GENERATION.set(None)
+            pages_token = _READ_TRACE_PAGE_SEQUENCE.set({})
+            error: dict[str, object] | None = None
+            outcome = "ERROR"
+            try:
+                result = fn(*args, **kwargs)
+                outcome = "OK"
+                return result
+            except Exception as exc:
+                error = _private_read_error(exc)
+                raise
+            finally:
+                _private_read_emit(
+                    "PRIVATE_READ_OPERATION_COMPLETE",
+                    operation=kind, operation_id=identity, outcome=outcome,
+                    elapsed_ms=round((time.perf_counter_ns() - started) / 1_000_000, 3),
+                    error=error,
+                )
+                _READ_TRACE_PAGE_SEQUENCE.reset(pages_token)
+                _READ_TRACE_GENERATION.reset(gen_token)
+                _READ_TRACE_OPERATION.reset(token)
+
+        return traced
+
+    return decorate
+
+
+def _private_get_result(payload: object) -> dict[str, object]:
+    """Only numeric Bybit result code, row count and pagination presence."""
+    if not isinstance(payload, dict):
+        return {"ret_code": None, "response_shape": "NON_OBJECT"}
+    value = payload.get("retCode")
+    code = value if type(value) is int else None
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value):
+        code = int(value)
+    fields: dict[str, object] = {"ret_code": code}
+    result = payload.get("result")
+    if isinstance(result, dict):
+        rows = result.get("list")
+        if isinstance(rows, list):
+            fields["rows"] = len(rows)
+        fields["has_more"] = bool(result.get("nextPageCursor"))
+    return fields
+
+
 def api_get(
     path: str,
     params: dict[str, str],
@@ -298,66 +442,172 @@ def api_get(
     secret: str = "",
 ) -> tuple[dict[str, object], float]:
     """Bybit GET. Signed live reads get a wider window than trading mutations."""
-    if not key:
-        return safety_api_get(path, params, key, secret)
-
-    query = urllib.parse.urlencode(sorted(params.items()))
-    started = time.perf_counter()
-    last_timestamp_ms = 0
-    calibration: BybitTimeCalibration | None = None
-    for attempt in range(2):
-        candidate_ms = (
-            int(time.time() * 1000)
-            if calibration is None
-            else calibration.now_ms()
-        )
-        timestamp_ms = max(candidate_ms, last_timestamp_ms + 1)
-        last_timestamp_ms = timestamp_ms
-        timestamp = str(timestamp_ms)
-        signature = hmac.new(
-            secret.encode(),
-            f"{timestamp}{key}{SIGNED_READ_RECV_WINDOW}{query}".encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        request = urllib.request.Request(
-            f"{REST_URL}{path}{'?' + query if query else ''}",
-            headers={
-                "X-BAPI-API-KEY": key,
-                "X-BAPI-TIMESTAMP": timestamp,
-                "X-BAPI-RECV-WINDOW": SIGNED_READ_RECV_WINDOW,
-                "X-BAPI-SIGN": signature,
-                "User-Agent": "cripta-live-read/1",
-            },
-        )
-        try:
-            with urllib.request.urlopen(
-                request,
-                timeout=SIGNED_READ_TIMEOUT_SECONDS,
-            ) as response:
-                payload = json.load(response)
-        except (TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
-            raise ExchangeReadUnavailable(
-                f"Bybit GET transport failed path={path} "
-                f"error={type(exc).__name__}:{exc}"
-            ) from exc
-
-        if not isinstance(payload, dict):
-            raise ExchangeReadUnavailable(
-                f"Bybit GET returned non-object payload path={path}"
-            )
-        code = int(payload.get("retCode", -1))
-        if code == 10002 and attempt == 0:
+    trace_started = time.perf_counter_ns()
+    started_at_ms = time.time_ns() // 1_000_000
+    request_id = str(trace_started)
+    parent = _READ_TRACE_REQUEST.get()
+    token = _READ_TRACE_REQUEST.set(request_id)
+    operation = _READ_TRACE_OPERATION.get()
+    page = _READ_TRACE_PAGE.get() if parent is None else None
+    cursor_present = bool(params.get("cursor"))
+    sequence = _READ_TRACE_PAGE_SEQUENCE.get()
+    if page is None and path in (
+        "/v5/position/list", "/v5/order/realtime", "/v5/order/history",
+    ) and not params.get("symbol"):
+        if not cursor_present:
+            page = 1
+        elif sequence is not None and path in sequence:
+            page = sequence[path] + 1
+        if sequence is not None and page is not None:
+            sequence[path] = page
+    attempts: list[dict[str, object]] = []
+    calibration_ms: float | None = None
+    failure: dict[str, object] | None = None
+    outcome = "ERROR"
+    phase = "PREPARE"
+    try:
+        if not key:
+            phase = "PUBLIC_GET"
+            attempt_started = time.perf_counter_ns()
+            public_attempt: dict[str, object] = {"number": 1}
+            attempts.append(public_attempt)
             try:
-                calibration = fresh_bybit_time_calibration()
+                payload, elapsed = safety_api_get(path, params, key, secret)
+                public_attempt.update(_private_get_result(payload))
+                outcome = "OK" if public_attempt["ret_code"] == 0 else "REJECTED"
+                public_attempt["outcome"] = outcome
+                return payload, elapsed
             except Exception as exc:
-                raise ExchangeReadUnavailable(
-                    "Bybit signed GET timestamp recovery could not calibrate "
-                    f"exchange time: {type(exc).__name__}:{exc}"
-                ) from exc
-            continue
-        return payload, (time.perf_counter() - started) * 1000
+                public_attempt.update(outcome="ERROR", error=_private_read_error(exc))
+                raise
+            finally:
+                public_attempt["elapsed_ms"] = round(
+                    (time.perf_counter_ns() - attempt_started) / 1_000_000, 3,
+                )
 
-    raise AssertionError("unreachable signed GET retry state")
+        query = urllib.parse.urlencode(sorted(params.items()))
+        started = time.perf_counter()
+        last_timestamp_ms = 0
+        calibration: BybitTimeCalibration | None = None
+        for attempt in range(2):
+            phase = "SIGNING"
+            candidate_ms = (
+                int(time.time() * 1000)
+                if calibration is None
+                else calibration.now_ms()
+            )
+            timestamp_ms = max(candidate_ms, last_timestamp_ms + 1)
+            last_timestamp_ms = timestamp_ms
+            timestamp = str(timestamp_ms)
+            signature = hmac.new(
+                secret.encode(),
+                f"{timestamp}{key}{SIGNED_READ_RECV_WINDOW}{query}".encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            request = urllib.request.Request(
+                f"{REST_URL}{path}{'?' + query if query else ''}",
+                headers={
+                    "X-BAPI-API-KEY": key,
+                    "X-BAPI-TIMESTAMP": timestamp,
+                    "X-BAPI-RECV-WINDOW": SIGNED_READ_RECV_WINDOW,
+                    "X-BAPI-SIGN": signature,
+                    "User-Agent": "cripta-live-read/1",
+                },
+            )
+            attempt_started = time.perf_counter_ns()
+            info: dict[str, object] = {"number": attempt + 1}
+            attempts.append(info)
+            phase = "TRANSPORT"
+            try:
+                try:
+                    with urllib.request.urlopen(
+                        request,
+                        timeout=SIGNED_READ_TIMEOUT_SECONDS,
+                    ) as response:
+                        http_status = getattr(response, "status", None)
+                        if type(http_status) is int:
+                            info["http_status"] = http_status
+                        headers = getattr(response, "headers", None)
+                        if headers is not None:
+                            for header, label in (
+                                ("X-Bapi-Limit", "rate_limit"),
+                                ("X-Bapi-Limit-Status", "rate_remaining"),
+                                ("X-Bapi-Limit-Reset-Timestamp", "rate_reset_ms"),
+                            ):
+                                value = headers.get(header)
+                                if isinstance(value, str) and re.fullmatch(r"[0-9]{1,16}", value):
+                                    info[label] = int(value)
+                        phase = "DECODE"
+                        payload = json.load(response)
+                except (TimeoutError, urllib.error.URLError, OSError, ValueError) as exc:
+                    info["error"] = _private_read_error(exc)
+                    raise ExchangeReadUnavailable(
+                        f"Bybit GET transport failed path={path} "
+                        f"error={type(exc).__name__}:{exc}"
+                    ) from exc
+
+                phase = "RESPONSE_VALIDATION"
+                info.update(_private_get_result(payload))
+                if not isinstance(payload, dict):
+                    raise ExchangeReadUnavailable(
+                        f"Bybit GET returned non-object payload path={path}"
+                    )
+                code = int(payload.get("retCode", -1))
+                info["ret_code"] = code
+                info["outcome"] = (
+                    "TIMESTAMP_RETRY" if code == 10002 and attempt == 0 else
+                    "OK" if code == 0 else "REJECTED"
+                )
+            except Exception as exc:
+                info["outcome"] = "ERROR"
+                info["phase"] = phase
+                if "error" not in info:
+                    info["error"] = _private_read_error(exc)
+                raise
+            finally:
+                info["elapsed_ms"] = round(
+                    (time.perf_counter_ns() - attempt_started) / 1_000_000, 3,
+                )
+
+            if code == 10002 and attempt == 0:
+                phase = "TIME_CALIBRATION"
+                calibration_started = time.perf_counter_ns()
+                try:
+                    calibration = fresh_bybit_time_calibration()
+                except Exception as exc:
+                    raise ExchangeReadUnavailable(
+                        "Bybit signed GET timestamp recovery could not calibrate "
+                        f"exchange time: {type(exc).__name__}:{exc}"
+                    ) from exc
+                finally:
+                    calibration_ms = round(
+                        (time.perf_counter_ns() - calibration_started) / 1_000_000, 3,
+                    )
+                continue
+            outcome = "OK" if code == 0 else "REJECTED"
+            return payload, (time.perf_counter() - started) * 1000
+
+        raise AssertionError("unreachable signed GET retry state")
+    except Exception as exc:
+        failure = _private_read_error(exc)
+        raise
+    finally:
+        endpoint = path if re.fullmatch(r"/v5/[a-z0-9/-]{1,100}", path) else "UNRECOGNIZED"
+        symbol = params.get("symbol")
+        safe_symbol = (
+            symbol if isinstance(symbol, str) and re.fullmatch(r"[A-Z0-9]{1,30}", symbol)
+            else None
+        )
+        _private_read_emit(
+            "BYBIT_GET_COMPLETE", request_id=request_id, parent_request_id=parent,
+            started_at_ms=started_at_ms, operation_id=operation[1] if operation else None,
+            endpoint=endpoint, signed=bool(key), symbol=safe_symbol,
+            page=page, cursor_present=cursor_present,
+            elapsed_ms=round((time.perf_counter_ns() - trace_started) / 1_000_000, 3),
+            outcome=outcome, phase=phase, attempts=attempts,
+            calibration_ms=calibration_ms, error=failure,
+        )
+        _READ_TRACE_REQUEST.reset(token)
 
 
 def _r10_pg_publication_enabled() -> bool:
@@ -1771,6 +2021,7 @@ def _p90_private_ipc_evidence_handler(
 
 
 
+@_private_read_operation("FLAT")
 def _p90_private_ipc_flat_handler(*, key: str, secret: str):
     """Independent signed flat USDT-linear proof; no position supplied by IPC."""
     from psycopg.rows import tuple_row
@@ -1846,6 +2097,7 @@ def _p90_private_ipc_flat_handler(*, key: str, secret: str):
         return result
 
 
+@_private_read_operation("RECOVERY")
 def _p90_private_ipc_recovery_handler(*, key: str, secret: str):
     """Signed account-wide USDT inventory used only for open-position restart."""
     from psycopg.rows import tuple_row
@@ -5705,33 +5957,48 @@ def _complete_exchange_inventory(
     all_items: list[dict[str, object]] = []
     seen_cursors: set[str] = set()
     cursor = ""
-    for _ in range(max_pages):
+    page = 0
+
+    def refused(code: str, message: str) -> ExchangeReadUnavailable:
+        _private_read_emit(
+            "BYBIT_INVENTORY_REFUSED",
+            endpoint=endpoint if re.fullmatch(r"/v5/[a-z0-9/-]{1,100}", endpoint)
+            else "UNRECOGNIZED", page=page, code=code,
+        )
+        return ExchangeReadUnavailable(message)
+
+    for page in range(1, max_pages + 1):
         params = dict(base_params)
         if cursor:
             params["cursor"] = cursor
-        payload, _ = api_get(endpoint, params, key, secret)
+        token = _READ_TRACE_PAGE.set(page)
+        try:
+            payload, _ = api_get(endpoint, params, key, secret)
+        finally:
+            _READ_TRACE_PAGE.reset(token)
         if int(payload.get("retCode", -1)) != 0:
-            raise ExchangeReadUnavailable(
+            raise refused(
+                "EXCHANGE_REJECTED",
                 f"{endpoint} rejected: retCode={payload.get('retCode')} "
-                f"retMsg={payload.get('retMsg')}"
+                f"retMsg={payload.get('retMsg')}",
             )
         result = payload.get("result") or {}
         if not isinstance(result, dict):
-            raise ExchangeReadUnavailable(f"{endpoint} invalid result payload")
+            raise refused("INVALID_RESULT", f"{endpoint} invalid result payload")
         items = result.get("list")
         if not isinstance(items, list):
-            raise ExchangeReadUnavailable(f"{endpoint} missing inventory list")
+            raise refused("MISSING_LIST", f"{endpoint} missing inventory list")
         if any(not isinstance(item, dict) for item in items):
-            raise ExchangeReadUnavailable(f"{endpoint} invalid inventory item")
+            raise refused("INVALID_ROW", f"{endpoint} invalid inventory item")
         all_items.extend(items)
         next_cursor = str(result.get("nextPageCursor") or "")
         if not next_cursor:
             return all_items
         if next_cursor == cursor or next_cursor in seen_cursors:
-            raise ExchangeReadUnavailable(f"{endpoint} repeated pagination cursor")
+            raise refused("REPEATED_CURSOR", f"{endpoint} repeated pagination cursor")
         seen_cursors.add(next_cursor)
         cursor = next_cursor
-    raise ExchangeReadUnavailable(f"{endpoint} inventory exceeded {max_pages} pages")
+    raise refused("PAGE_LIMIT_EXCEEDED", f"{endpoint} inventory exceeded {max_pages} pages")
 
 
 def _signed_account_mode_proof(key: str, secret: str) -> dict[str, object]:
@@ -5791,12 +6058,14 @@ def _require_inventory_not_overtaken_by_fill(
         raise ExchangeReadUnavailable("ACCOUNT_INVENTORY_OVERTAKEN_BY_CONFIRMED_FILL")
 
 
+@_private_read_operation("RECONCILE")
 def reconcile(
     connection: psycopg.Connection, key: str, secret: str, reason: str,
     *, verified_first_fill_position_id: str | None = None,
 ) -> tuple[int, int]:
     started = int(time.time() * 1000)
     generation_id = _account_generation_id(started, reason)
+    _READ_TRACE_GENERATION.set(generation_id)
     _begin_account_state_generation(
         connection,
         generation_id=generation_id,
