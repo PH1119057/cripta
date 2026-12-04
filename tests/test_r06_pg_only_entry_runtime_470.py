@@ -152,7 +152,10 @@ class FakeWriter:
         raise AssertionError(sql)
 
 @pytest.fixture
-def controlled():
+def controlled(monkeypatch):
+    # These geometry/causal-state tests substitute the dispatcher itself.
+    # The actual row-lock/clock boundary is tested independently below.
+    monkeypatch.setattr(mod, "_locked_dispatch_at", lambda _db, *, at, **_kw: at)
     pin=SimpleNamespace(
         publication_id=45,source_session_id="a"*32,
         closed_refs={sym:{"5":BOUNDARY.isoformat()}
@@ -600,37 +603,42 @@ def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
     assert mod._runtime_actor_verified() is False
 
 
-def test_locked_dispatch_age_rejection_enters_existing_retry_without_cursor_update(
-    monkeypatch, history, controlled,
+@pytest.mark.parametrize("clock_delta,accepted_delta,state,producer,expected", [
+    (3, 3, "ACTIVE", "a" * 40, None),
+    (6, 6, "ACTIVE", "a" * 40, "R06_DISPATCH_PIN_EXPIRED"),
+    (3, 3, "GAP", "a" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (3, 3, "ACTIVE", "f" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (0, -31, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, 3, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (-1, 0, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_CLOCK_INVALID"),
+])
+def test_dispatch_source_row_is_locked_before_clock(
+    clock_delta, accepted_delta, state, producer, expected,
 ):
-    original, bundle = controlled
-    pin = mod.EntryPublicationPin(
-        publication_id=original.publication_id,
-        source_session_id=original.source_session_id,
-        producer_release_commit="a" * 40,
-        as_of_second=BOUNDARY,
-        native_watermarks={},
-        closed_refs=original.closed_refs,
-    )
     source = SimpleNamespace(
-        session_id=pin.source_session_id,
-        producer_release_commit=pin.producer_release_commit,
+        session_id="b" * 32, producer_release_commit="a" * 40,
+        market_source_id="ms-bybit-mainnet-public-v1",
     )
-    writer = FakeWriter()
-    observed = BOUNDARY + timedelta(seconds=6)
+    pin = mod.EntryPublicationPin(
+        publication_id=45, source_session_id=source.session_id,
+        producer_release_commit=source.producer_release_commit,
+        as_of_second=BOUNDARY, native_watermarks={}, closed_refs={},
+    )
+    queries = []
 
-    def expired(*_args, **_kwargs):
-        raise mod.P90ScopedPublicationExpired(observed)
+    def execute(sql, params=()):
+        queries.append(sql)
+        if "FOR SHARE" in sql:
+            assert params == (source.session_id, source.market_source_id)
+            return Row((state, producer, None, BOUNDARY + timedelta(seconds=accepted_delta)))
+        assert sql == "SELECT clock_timestamp()" and "FOR SHARE" in queries[0]
+        return Row((BOUNDARY + timedelta(seconds=clock_delta),))
 
-    monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", expired)
-    with pytest.raises(mod.DispatchPinExpired) as failure:
-        mod._observe_one(
-            writer, pin=pin, history=scoped_history(history),
-            source=source, bundle=bundle,
-            engine=SimpleNamespace(process=lambda *_a, **_kw: pytest.fail("ghost Entry")),
-            loaded="d" * 40, at=BOUNDARY + timedelta(seconds=1),
+    db = SimpleNamespace(execute=execute)
+    if expected is None:
+        assert mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY) == (
+            BOUNDARY + timedelta(seconds=clock_delta)
         )
-    assert failure.value.evidence["publication_id"] == pin.publication_id
-    assert failure.value.evidence["age_seconds"] == 6
-    assert writer.last_pub == 44
-    assert not any("UPDATE strategy_entry" in sql for sql, _ in writer.queries)
+    else:
+        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
+            mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)

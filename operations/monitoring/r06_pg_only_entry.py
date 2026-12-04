@@ -42,7 +42,6 @@ from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import ALLOWED_SYMBOLS, VERSION
 from bybit_workbench.universal_entry.p90l90_scoped_native_codec import original_native_fact
 from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
-    P90ScopedPublicationExpired,
     consume_pinned_entry_native_batch,
 )
 from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
@@ -475,6 +474,37 @@ def _operator_geometry_projection(automata: dict[str, Any]) -> dict[str, dict[st
     return projection
 
 
+def _locked_dispatch_at(
+    writer: Any, *, pin: EntryPublicationPin, source: NativeSourceEvidence,
+    at: datetime,
+) -> datetime:
+    """Freeze the existing source row before sampling the dispatch clock.
+
+    This observer-only fix preserves the shared consumer ABI and the
+    existing lock order (checkpoint, then source row). The outer writer
+    transaction owns this lock through both scopes' commit or rollback.
+    """
+    row = writer.execute(
+        "SELECT state,producer_release_commit,ended_at,last_accepted_at "
+        "FROM analytics.native_public_trade_source_sessions "
+        "WHERE source_session_id=%s AND market_source_id=%s FOR SHARE",
+        (source.session_id, source.market_source_id),
+    ).fetchone()
+    if row is None or row[:3] != ("ACTIVE", source.producer_release_commit, None):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_IDENTITY_CHANGED")
+    clock = writer.execute("SELECT clock_timestamp()").fetchone()
+    if (clock is None or not isinstance(clock[0], _DATETIME_TYPE)
+            or clock[0].utcoffset() != timedelta(0) or clock[0] < at):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_CLOCK_INVALID")
+    observed = clock[0]
+    if (not isinstance(row[3], _DATETIME_TYPE) or row[3].utcoffset() is None
+            or not timedelta(seconds=-2)
+                <= observed - row[3].astimezone(UTC) <= timedelta(seconds=30)):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT")
+    _require_current_dispatch_pin(pin, source=source, at=observed)
+    return observed
+
+
 def _observe_one(
     writer: Any, *, pin: EntryPublicationPin, history: dict[str, dict[str, tuple[Any, ...]]],
     source: Any, bundle: Any, engine: UniversalEntryEngine,
@@ -579,22 +609,20 @@ def _observe_one(
                 )
                 new_count += 1
     _require_publication_wait_budget(publication_wait_deadline)
-    try:
-        consumed = consume_pinned_entry_native_batch(
-            writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
-            strategy_id=name, strategy_version=VERSION,
-            entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
-            exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
-            consumer_release_commit=loaded, observed_at=at,
-            max_evidence_age=timedelta(seconds=30),
-            on_publication_trade=evaluate,
-        )
-    except P90ScopedPublicationExpired as exc:
-        # Use the existing outer-transaction rollback/engine rebuild and
-        # bounded fresh-pin retry. Only the typed positive age rejection
-        # qualifies; identity, clock, lineage and real GAP errors stay fatal.
-        _require_current_dispatch_pin(pin, source=source, at=exc.observed_at)
-        raise R06PublishedEntryBlocked("R06_DISPATCH_EXPIRY_INCONSISTENT") from exc
+    # Sample time only after the row is locked; the existing dispatcher
+    # re-locks the same row and checks the original TTLs and exact lineage.
+    dispatch_at = _locked_dispatch_at(writer, pin=pin, source=source, at=at)
+    fresh = dispatch_at
+    _require_publication_wait_budget(publication_wait_deadline)
+    consumed = consume_pinned_entry_native_batch(
+        writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
+        strategy_id=name, strategy_version=VERSION,
+        entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
+        exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
+        consumer_release_commit=loaded, observed_at=dispatch_at,
+        max_evidence_age=timedelta(seconds=30),
+        on_publication_trade=evaluate,
+    )
     # A sibling projection preserves version=1 by_symbol recovery semantics.
     operator_geometry = _operator_geometry_projection(automata)
     serialized = {

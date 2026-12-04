@@ -19,7 +19,6 @@ from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
 from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
     P90ScopedConsumerBlocked,
-    P90ScopedPublicationExpired,
     consume_pinned_entry_native_batch,
     consume_scoped_native_batch,
 )
@@ -66,7 +65,6 @@ class DB:
         self.initialized = initialized
         self.checkpoint = (0, 0)
         self.clock_override = None
-        self.source_row = ("ACTIVE", SOURCE_RELEASE, None, self.now)
         self.checkpoint_lineage = (14, 14, self.now-timedelta(minutes=5))
         self.events = []
         self.effects = []
@@ -107,7 +105,7 @@ class DB:
     def execute(self, sql, params=()):
         self.queries.append((sql, params))
         if "FROM analytics.native_public_trade_source_sessions" in sql:
-            return Rows(self.source_row)
+            return Rows(("ACTIVE", SOURCE_RELEASE, None, self.now))
         if sql == "SELECT clock_timestamp()":
             return Rows((self.clock_override or self.now,))
         if "FROM analytics.market_publications" in sql:
@@ -371,53 +369,4 @@ def test_pinned_entry_no_checkpoint_provenance_fails_closed():
     db.checkpoint_lineage = None
     with pytest.raises(P90ScopedConsumerBlocked, match="LINEAGE_MISSING"):
         pinned_call(db, lambda *_: db.events.append("ENGINE"))
-    assert db.events == ["BEGIN", "ROLLBACK"]
-
-
-def test_same_active_session_progress_during_lock_is_not_session_change():
-    db = DB(datetime.now(UTC))
-    db.clock_override = db.now + timedelta(seconds=3)
-    db.source_row = ("ACTIVE", SOURCE_RELEASE, None, db.clock_override)
-    rows = pinned_call(db, lambda *_: db.events.append("ENGINE"))
-    assert len(rows) == 2
-    assert db.events == ["BEGIN", "ENGINE", "ENGINE", "CHECKPOINT_PUBLICATION_14", "COMMIT"]
-
-
-def test_same_active_session_expired_pin_after_lock_rolls_back_with_typed_age():
-    db = DB(datetime.now(UTC))
-    db.clock_override = db.now + timedelta(seconds=6)
-    db.source_row = ("ACTIVE", SOURCE_RELEASE, None, db.clock_override)
-    with pytest.raises(P90ScopedPublicationExpired) as failure:
-        pinned_call(db, lambda *_: pytest.fail("expired publication callback"))
-    assert failure.value.observed_at == db.clock_override
-    assert db.events == ["BEGIN", "ROLLBACK"]
-
-
-@pytest.mark.parametrize("state,producer,ended", [
-    ("GAP", SOURCE_RELEASE, None),
-    ("ACTIVE", "f" * 40, None),
-    ("ACTIVE", SOURCE_RELEASE, datetime(2026, 12, 4, tzinfo=UTC)),
-])
-def test_real_session_change_remains_fatal(state, producer, ended):
-    db = DB(datetime.now(UTC))
-    db.source_row = (state, producer, ended, db.now)
-    with pytest.raises(P90ScopedConsumerBlocked, match="SOURCE_SESSION_CHANGED"):
-        pinned_call(db, lambda *_: pytest.fail("identity drift callback"))
-    assert db.events == ["BEGIN", "ROLLBACK"]
-
-
-@pytest.mark.parametrize("delta", [-31, 3])
-def test_locked_source_timestamp_outside_original_bounds_is_not_retryable(delta):
-    db = DB(datetime.now(UTC))
-    db.source_row = ("ACTIVE", SOURCE_RELEASE, None, db.now + timedelta(seconds=delta))
-    with pytest.raises(P90ScopedConsumerBlocked, match="SOURCE_TIMESTAMP_NOT_CURRENT"):
-        pinned_call(db, lambda *_: pytest.fail("invalid timestamp callback"))
-    assert db.events == ["BEGIN", "ROLLBACK"]
-
-
-def test_backward_database_clock_is_not_publication_age_retry():
-    db = DB(datetime.now(UTC))
-    db.clock_override = db.now - timedelta(seconds=1)
-    with pytest.raises(P90ScopedConsumerBlocked, match="SOURCE_CLOCK_INVALID"):
-        pinned_call(db, lambda *_: pytest.fail("invalid clock callback"))
     assert db.events == ["BEGIN", "ROLLBACK"]
