@@ -240,8 +240,11 @@ class CandidateGraphTests(unittest.TestCase):
         )
         self.assertIn('"--require-hashes"', builder)
         self.assertIn('"merge-base", "--is-ancestor"', builder)
-        self.assertLess(builder.index("_run_candidate(candidate, sha, run_id)"),
-                        builder.index("_verify_rehearsed_source_bytes(repo, candidate, sha)"))
+        verify = "_verify_rehearsed_source_bytes(repo, candidate, sha)"
+        run = builder.index("_run_candidate(candidate, sha, run_id)")
+        self.assertEqual(builder.count(verify), 2)
+        self.assertLess(builder.index(verify), run)
+        self.assertLess(run, builder.rindex(verify))
         self.assertIn("_require_stopped_test_cluster()", builder)
         self.assertIn('"--staged-candidate"', builder)
         self.assertIn("CANDIDATE_ALREADY_EXISTS_RECONCILE", builder)
