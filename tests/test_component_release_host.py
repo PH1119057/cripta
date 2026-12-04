@@ -459,8 +459,8 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
         calls.append("artifact")
 
     def run_observer(request, **kwargs):
-        assert request == b"observer request" and kwargs["private_root"] == root
-        assert kwargs["signed_read"]() == {"fresh": "proof"}
+        assert request == b"observer request" and kwargs["sub"] == p["sub_account"]
+        assert "signed_read" not in kwargs and "private_root" not in kwargs
         calls.append("observer-own-admission")
         return "COMPONENT_RUNTIME_ACCEPTED"
 
@@ -480,7 +480,7 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
     monkeypatch.setattr(host, "verify_source_scope", forbidden)
     monkeypatch.setattr(host, "verify_rehearsal", forbidden)
     monkeypatch.setattr(host, "_ready_signed", forbidden)
-    monkeypatch.setattr(host, "_observer_signed_reader", lambda *_a: lambda: {"fresh": "proof"})
+    monkeypatch.setattr(host, "_observer_signed_reader", forbidden)
     monkeypatch.setattr(
         host, "_load_observer_adapter",
         lambda *_a: SimpleNamespace(run_observer_release=run_observer),

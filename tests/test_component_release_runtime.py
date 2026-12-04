@@ -370,3 +370,30 @@ def test_identity_and_signed_read_are_distinct_durable_phases():
     journal = []
     runtime.transition_component(actor, record=journal.append)
     assert journal.index("DEPLOY_IDENTITY_VERIFIED") < journal.index("DEPLOY_SIGNED_VERIFIED")
+
+
+def test_scoped_observer_transition_records_no_signed_pass():
+    class ScopedActuator(Actuator, runtime.SystemdComponentBindings):
+        units = ("cripta-universal-entry-observer.service",)
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_signed(self):
+            pytest.fail("no-order retained observer must not request signed proof")
+
+        def verify_scope(self):
+            self.calls.append("scoped")
+
+    actor = ScopedActuator(prior_running=False)
+    journal = []
+    assert runtime.transition_component(
+        actor, record=journal.append, exercise_rollback=False,
+        accept=lambda: None, scope_only=True,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert "DEPLOY_SCOPE_VERIFIED" in journal
+    assert not any("SIGNED_VERIFIED" in phase for phase in journal)
+    assert actor.calls.count("scoped") == 2
+    with pytest.raises(RuntimeError, match="SCOPE_VERIFICATION_OWNER"):
+        runtime.transition_component(
+            Actuator(), record=lambda _phase: None, scope_only=True,
+        )

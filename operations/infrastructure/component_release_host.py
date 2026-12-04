@@ -1168,14 +1168,12 @@ def run_component_release(
                 if observer_requested:
                     # The selected adapter owns its actual admission. Do not
                     # run the previous component's signed startup again.
-                    signed_read = _observer_signed_reader(root, reviewed_main, git_bytes)
                     adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
                     return str(adapter.run_observer_release(
                         git_bytes("show", reviewed_main + ":" + observer_path),
                         reviewed_main=reviewed_main, git_bytes=git_bytes,
                         source_check=source_check, state_root=state_root,
-                        backup_root=backup_root, private_root=root, sub=sub,
-                        signed_read=signed_read,
+                        backup_root=backup_root, sub=sub,
                         historical_neighbors=_historical_neighbor_matcher(
                             raw, plan, events, backup_root,
                         ),
