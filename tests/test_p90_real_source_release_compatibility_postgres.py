@@ -412,18 +412,69 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
               resume.guarded_adoption_transaction(pg, session="e" * 32, producer=ORIGIN)):
             pytest.fail("wrong source admitted adoption")
         assert result() == ((0,), (0,), [(ORIGIN,)])
-        # Same actual code, but protected epoch before first snapshot.
-        # Producer commits both before and AFTER the dual bridge, proving no
-        # row-lock stall and no gap/cursor transplant.
-        with resume.guarded_adoption_transaction(pg, session=session, producer=ORIGIN) as guard:
-            finance()
-            register_actual()
+        # Run the actual production child body, not a parallel imitation.
+        # Rebind only external test inputs (DB endpoint, Git origin fixture,
+        # installed path and two plan fixtures); retain real SQL and commit.
+        import importlib
+        import json
+        import sys
+
+        from operations.monitoring import r06_pg_only_entry
+
+        monkeypatch.syspath_prepend(str(
+            Path(__file__).resolve().parents[1] / "operations/infrastructure",
+        ))
+        adapter = importlib.import_module("component_release_observer")
+        pg.execute("SET TIME ZONE 'UTC'")
+        child_rows = [r[0] for r in pg.execute(
+            "SELECT to_jsonb(c) FROM strategy_entry.p90_scoped_native_consumer_checkpoints c "
+            "WHERE source_session_id=%s ORDER BY strategy_id", (session,),
+        ).fetchall()]
+        for row in child_rows:
+            row["causal_state_sha256"] = hashlib.sha256(json.dumps(
+                row.pop("causal_state"), sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+        child_plan = {
+            "schema_version": 3, "payload": LOADED, "baseline": ORIGIN,
+            "producer": ORIGIN, "source_session": session,
+            "digest": compat.consumer_contract_digest(pair[0]),
+        }
+        real_connect = psycopg.connect
+        real_register = compat.register_real_source_compatibility
+        real_bridge = resume.bridge_checkpoint_release
+
+        def connect_disposable(conninfo, **kwargs):
+            assert conninfo == (
+                "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5"
+            )
+            assert DSN is not None and "/cripta_adoption_ci" in DSN
+            connection = real_connect(DSN, **kwargs)
+            assert connection.info.dbname == "cripta_adoption_ci"
+            connection.execute("SET SESSION AUTHORIZATION cripta")
+            return connection
+
+        def register_then_source(connection, **kwargs):
+            assert kwargs.pop("origin_git_checkout") == Path("/srv/cripta/source_checkout")
+            assert kwargs["current_root"] == pair[0]
+            real_register(connection, **kwargs, origin_root=pair[1])
             frame(3)
-            bridge(guard)
+
+        def bridge_then_source(connection, **kwargs):
+            assert kwargs["source_epoch_guard"].connection is connection
+            real_bridge(connection, **kwargs)
             frame(4)
             with pytest.raises(psycopg.errors.LockNotAvailable):
                 source._session_gap(writer, session, "ADOPTION_TEST_FENCE")
-            finance()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(psycopg, "connect", connect_disposable)
+            mp.setattr(compat, "register_real_source_compatibility", register_then_source)
+            mp.setattr(resume, "bridge_checkpoint_release", bridge_then_source)
+            mp.setattr(r06_pg_only_entry, "_bundles", lambda _connection: plans)
+            mp.setattr(sys, "prefix", str(pair[0] / ".venv"))
+            mp.setattr(sys, "argv", ["adoption", json.dumps(child_plan), json.dumps(child_rows)])
+            exec(compile(adapter._ADOPTION_BODY, "<actual-adoption-child>", "exec"), {})
+        print("ACTUAL_RELEASE_ADOPTION_CHILD_COMMIT=PASS", flush=True)
         assert result() == ((1,), (2,), [(LOADED,)])
         assert rows() == before
         assert writer.execute(
