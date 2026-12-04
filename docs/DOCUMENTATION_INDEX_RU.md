@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.73
-**Дата:** 2026-12-04
+**Версия:** 3.74
+**Дата:** 2026-12-05
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -492,6 +492,21 @@ Release Controller требует успешный итог Linux workflow `qual
 Strategy, Exchange, PostgreSQL, production services, active Project Source set
 или финансовые gates.
 
+
+## 17.1.10 Component release acceptance without false trading coupling — OWNER DECISION 2026-12-05 (#849 / #865)
+
+Canonical owner: DEVELOPMENT_RELEASE §50.7.1, with existing §§44–46,
+50.5–50.7, 52 and 59.7; ARCH §50.1/§50.1.1 owns component/contract direction.
+Separate installation, component behavior and trading readiness; use exact
+scoped dependency proof, typed failure disposition, reusable evidence,
+bounded observation and durable resume in the one permanent release rail.
+Finish the current Private Runtime acceptance, then repair the controller
+before installing the prepared Observer. Preserve financial/Exchange
+safety, existing-position Exit, exact owner boundaries and mandatory tests.
+No new timeout values, shorter stability gate, ARM or production changes
+are authorized by this documentation alone. No new active Source, path,
+routing, role or bootstrap text; 11 documents remain. Implementation and
+runtime status are independent of this owner decision.
 
 ## 17.2 Нумерация и ссылки
 
