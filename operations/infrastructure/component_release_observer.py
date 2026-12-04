@@ -1082,8 +1082,15 @@ def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
     private_root: Path, sub: str,
+    signed_read: Callable[[], dict[str, Any]] | None = None,
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
+    def read_signed() -> dict[str, Any]:
+        return signed_read() if signed_read is not None else _signed(private_root)
+
+    def ready_signed() -> dict[str, Any]:
+        return _ready_signed(private_root, sub, reader=read_signed)
+
     plan = parse_observer_request(raw)
     successor = plan["schema_version"] in (2, 3)
     source_check()
@@ -1116,7 +1123,7 @@ def run_observer_release(
             receipt = json.loads(loaded_marker.read_bytes())
             _need(receipt["loaded_commit"] == root.name and receipt["identity"] == _identity(root),
                   "OBSERVER_ACCEPTED_IDENTITY_DRIFT")
-            _ready_signed(private_root, sub)
+            ready_signed()
             return "COMPONENT_ALREADY_ACCEPTED"
     _need(not loaded_marker.exists() and not loaded_marker.is_symlink(),
           "OBSERVER_PRIOR_RECEIPT_PRESENT")
@@ -1167,7 +1174,7 @@ def run_observer_release(
           and preflight["producer"] == plan["producer"] and preflight["bundles"] == 2
           and set(preflight["symbols"]) == _SYMBOLS, "OBSERVER_CANDIDATE_PREFLIGHT")
     neighbors = _protected_neighbors(sub)
-    signed_before = _ready_signed(private_root, sub)
+    signed_before = ready_signed()
     _, at = _signed_state(signed_before)
     rolling = RollingSignedRecovery(signed_before["recovery_snapshot"], observed_at=at)
     previous = initial
@@ -1267,7 +1274,7 @@ def run_observer_release(
     def signed_check() -> None:
         nonlocal previous
         check_neighbors(neighbors)
-        current = _ready_signed(private_root, sub)
+        current = ready_signed()
         _, observed_at = _signed_state(current)
         rolling.refresh(current["recovery_snapshot"], observed_at=observed_at)
         if _unit(_UNIT)["MainPID"] == "0":
@@ -1296,7 +1303,7 @@ def run_observer_release(
         def recheck_adoption() -> None:
             binding.before()
             source_check()
-            check = _ready_signed(private_root, sub)
+            check = ready_signed()
             _, checked_at = _signed_state(check)
             rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
             _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
@@ -1328,7 +1335,7 @@ def run_observer_release(
         retained.validate_retained(initial, evidence)
 
     def sample_signed() -> dict[str, Any]:
-        proof = _signed(private_root)
+        proof = read_signed()
         decision, observed_at = _signed_state(proof)
         if decision == "SIGNED_FLAT":
             rolling.refresh(proof["recovery_snapshot"], observed_at=observed_at)
