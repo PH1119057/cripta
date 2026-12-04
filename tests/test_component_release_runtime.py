@@ -405,7 +405,9 @@ def test_scoped_observer_transition_records_no_signed_pass():
     ("COMPONENT_HOST_PROCESS_CWD", "ROLLBACK_SCOPE_VERIFIED", False),
     ("COMPONENT_HOST_SIGNED_WAIT_EXPIRED", "ROLLBACK_START_INTENT", False),
 ])
-def test_same_candidate_retry_requires_typed_read_failure_and_complete_rollback(cause, proof, retry):
+def test_same_candidate_retry_requires_typed_read_failure_and_complete_rollback(
+    cause, proof, retry,
+):
     phases = [
         "ADMISSION", "DEPLOY_IDENTITY_VERIFIED", "COMPONENT_FAILURE_CAUSE:" + cause,
         "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
