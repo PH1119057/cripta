@@ -118,8 +118,8 @@ def verify_source_scope(
 ) -> None:
     _need(_SHA.fullmatch(main) is not None, "MAIN_SHA")
     successor = plan["schema_version"] == 2
-    keys = ("baseline", "payload", "client_baseline", "client_payload",
-            "dependency_commit", "rehearsal_commit")
+    keys: tuple[str, ...] = ("baseline", "payload", "client_baseline", "client_payload",
+                             "dependency_commit", "rehearsal_commit")
     if successor:
         keys += ("prior_request_commit", "helper_commit")
     for key in keys:
@@ -1019,7 +1019,9 @@ def run_component_release(
         helper_main = plan["helper_commit"] if successor else reviewed_main
         root, files, manifest = prepare_candidate(plan, helper_main, git_bytes, gid)
         _candidate_import(root)
-        signed_reader = _observer_signed_reader(root, reviewed_main, git_bytes) if successor else None
+        signed_reader = (
+            _observer_signed_reader(root, reviewed_main, git_bytes) if successor else None
+        )
         signed_before = _ready_signed(root, sub, reader=signed_reader)
         _, initial_at = _signed_state(signed_before)
         rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
