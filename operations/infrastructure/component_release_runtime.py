@@ -238,7 +238,9 @@ def transition_component(
 
     if scope_only:
         _need(isinstance(io, SystemdComponentBindings)
-              and io.units == ("cripta-universal-entry-observer.service",)
+              and (io.units == ("cripta-universal-entry-observer.service",)
+                   or (len(io.units) == 2 and io.units[0] == "cripta-private-runtime.service"
+                       and _SUB.fullmatch(io.units[1]) is not None))
               and io._scope_check is not None and io._signed_check is None,
               "SCOPE_VERIFICATION_OWNER")
     prior = io.before()
@@ -313,8 +315,9 @@ class SystemdComponentBindings:
         self.units = component_units(component, units)
         _need((signed_check is not None) != (scope_check is not None)
               and (scope_check is None or (
-                  component == "ENTRY_OBSERVER" and not restart_dependents
-                  and not any(previous_running.values())
+                  (component == "ENTRY_OBSERVER" and not restart_dependents
+                   and not any(previous_running.values()))
+                  or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
               )), "SCOPE_VERIFICATION_OWNER")
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
         _need(set(previous_running) == set(self.units)

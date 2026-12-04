@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.12 · 2026-12-03
+**Версия:** 3.13 · 2026-12-05
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -443,6 +443,14 @@ forensic/class-wide correction, not more blind iterations.
   local/GitHub source development продолжается без маскировки denied payload;
 - доступный job/milestone доводится до terminal result, а не передаётся цепочкой
   промежуточных `RUNNING/NOT VERIFIED` сообщений.
+
+**Не блокировать технический release/restart/backup из-за торгового
+инвентаря и не спрашивать владельца повторно о допустимости OPEN.**
+Обязательный owner contract: DEV §44.1. Биржевая защита принадлежит
+Execution/Exit; после запуска их runtime восстанавливает актуальное
+состояние Bybit → БД. Финансовая готовность и C3 не являются допуском
+к техническому installer. Не выдавать непроверенную фактическую защиту
+или recovery за PASS.
 
 Эти правила не ослабляют Exchange reconciliation, identity, backup/rollback,
 single-owner, duplicate prevention, position/Exit protection или ARM/DISARM.

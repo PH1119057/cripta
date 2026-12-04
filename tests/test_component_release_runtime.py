@@ -416,3 +416,26 @@ def test_same_candidate_retry_requires_typed_read_failure_and_complete_rollback(
     ]
     assert runtime.retryable_verified_rollback(phases) is retry
     assert not runtime.retryable_verified_rollback(phases[:-1])
+
+
+def test_private_scope_transition_does_not_invoke_exchange_proof():
+    class ScopedPrivate(Actuator, runtime.SystemdComponentBindings):
+        units = UNITS
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_signed(self):
+            pytest.fail("technical private cutover cannot require signed FLAT")
+
+        def verify_scope(self):
+            self.calls.append("technical")
+
+    actor = ScopedPrivate()
+    journal = []
+    assert runtime.transition_component(
+        actor, record=journal.append, exercise_rollback=True,
+        accept=lambda: None, scope_only=True,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert "COMPONENT_ROLLBACK_EXERCISED" in journal
+    assert "ROLLBACK_SCOPE_VERIFIED" in journal
+    assert not any("SIGNED_VERIFIED" in phase for phase in journal)

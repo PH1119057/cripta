@@ -39,7 +39,7 @@ from component_release_runtime import (
     verified_rollback_receipt,
 )
 from observer_signed_stability_865 import (
-    ReleaseTiming, RollingSignedRecovery, parse_release_timing, signed_sample_decision,
+    ReleaseTiming, parse_release_timing, signed_sample_decision,
 )
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
@@ -794,6 +794,100 @@ def _status_ready(
     return True
 
 
+def _private_technical_sample(
+    sub: str, generation: tuple[tuple[int, int, int], ...],
+) -> tuple[tuple[str, str], ...] | None:
+    """Worker-owned liveness/schema/account proof, not an inventory gate.
+
+    The command heartbeat is independent of Exchange readiness. Do not infer
+    recovery or financial readiness from the heartbeat or from a status file.
+    """
+    paths = (_STATUS / "status.json", _STATUS / ("sub-" + sub) / ("status-" + sub + ".json"))
+    _need(len(generation) == len(paths), "PROCESS_GENERATION_SET")
+    now = time.time()
+    identities = []
+    for path, (_, _, started) in zip(paths, generation, strict=True):
+        try:
+            mtime = path.stat().st_mtime
+            if not 0 <= now - mtime <= 10 or mtime <= started:
+                return None
+            status = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            return None
+        identity = status.get("identity", {})
+        command = status.get("command", {})
+        heartbeat = command.get("heartbeat_epoch")
+        if (status.get("schema", {}).get("state") != "READY"
+                or identity.get("state") != "READY"
+                or command.get("state") != "running"
+                or type(heartbeat) is not int
+                or not started < heartbeat <= now or now - heartbeat > 10):
+            return None
+        account, connector = identity.get("trading_account_id"), identity.get("account_connector_id")
+        _need(isinstance(account, str) and _SUB.fullmatch(account) is not None
+              and isinstance(connector, str) and re.fullmatch(r"ac-[0-9a-f]{32}", connector)
+              is not None, "PRIVATE_STATUS_ACCOUNT_IDENTITY")
+        identities.append((account, connector))
+    _need(identities[1][0] == sub and identities[0][0] != sub
+          and identities[0][1] != identities[1][1], "PRIVATE_STATUS_ACCOUNT_SCOPE")
+    return tuple(identities)
+
+
+def _wait_private_technical(
+    sub: str, timing: ReleaseTiming,
+    expected: tuple[tuple[str, str], ...] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    generation = _private_generation(sub)
+    deadline = time.monotonic() + timing.startup_seconds
+    while time.monotonic() < deadline:
+        _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
+        observed = _private_technical_sample(sub, generation)
+        if observed is not None:
+            _need(expected is None or observed == expected, "PRIVATE_STATUS_ACCOUNT_DRIFT")
+            _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
+            return observed
+        time.sleep(timing.startup_poll_seconds)
+    raise RuntimeError("COMPONENT_HOST_PRIVATE_TECHNICAL_STARTUP_TIMEOUT")
+
+
+def _private_recovery_observation(
+    root: Path, accounts: tuple[tuple[str, str], ...],
+    generation: tuple[tuple[int, int, int], ...],
+) -> dict[str, Any]:
+    """Observe the runtime's own DB evidence. Never issue a new Exchange GET."""
+    program = """
+import json,sys,psycopg
+args=json.loads(sys.argv[1])
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=3000") as db:
+    assert db.execute("SELECT current_user,current_setting('transaction_read_only')"
+        ).fetchone()==("cripta","on")
+    rows=[]
+    for account,connector,started in args:
+        row=db.execute(
+            "SELECT generation_id,completed_at FROM runtime.account_state_generations "
+            "WHERE trading_account_id=%s AND account_connector_id=%s "
+            "AND identity_status='PROVEN' AND state='COMPLETE' "
+            "AND started_at>to_timestamp(%s) ORDER BY completed_at DESC LIMIT 1",
+            (account,connector,started)).fetchone()
+        rows.append({"state":"RECONCILIATION_OBSERVED","generation_id":row[0],
+                     "completed_at":row[1].isoformat()} if row else {"state":"NOT_VERIFIED"})
+print(json.dumps(rows))
+"""
+    args = [[*identity, started] for identity, (_, _, started)
+            in zip(accounts, generation, strict=True)]
+    try:
+        rows = json.loads(_cripta_read(root, str(root / "src"), ["-c", program, json.dumps(args)]))
+        _need(isinstance(rows, list) and len(rows) == len(accounts), "RECOVERY_READ_FORMAT")
+        return {"accounts": rows, "financial_readiness": "NOT_CHECKED",
+                "history_recovery": "NOT_ATTESTED_BY_INSTALLER"}
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+        return {"accounts": [{"state": "NOT_VERIFIED"} for _ in accounts],
+                "financial_readiness": "NOT_CHECKED",
+                "history_recovery": "NOT_ATTESTED_BY_INSTALLER",
+                "reason": "RECOVERY_OBSERVATION_UNAVAILABLE"}
+
+
 def _release_timing(main: str, git_bytes: Callable[..., bytes], component: str) -> ReleaseTiming:
     raw = git_bytes("show", main + ":operations/infrastructure/component_release_timing.json")
     _need(len(raw) <= 16384, "TIMING_PROFILE_SIZE")
@@ -1292,13 +1386,7 @@ def run_component_release(
         helper_main = plan["helper_commit"] if successor else reviewed_main
         root, files, manifest = prepare_candidate(plan, helper_main, git_bytes, gid)
         _candidate_import(root)
-        signed_reader = (
-            _observer_signed_reader(root, reviewed_main, git_bytes) if successor else None
-        )
-        signed_before = _ready_signed(root, sub, reader=signed_reader, timing=timing)
-        _, initial_at = _signed_state(signed_before)
-        rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
-                                        observed_at=initial_at)
+        accounts = _wait_private_technical(sub, timing)
         neighbors = _neighbors(sub, excluded)
         previous = {unit: SystemdComponentBindings._read(
             SystemdComponentBindings._path(unit),
@@ -1369,16 +1457,14 @@ def run_component_release(
             check_neighbors(neighbors)
             return neighbors
 
-        def signed_check() -> None:
-            proof = _ready_signed(root, sub, reader=signed_reader, timing=timing)
-            _, at = _signed_state(proof)
-            rolling.refresh(proof["recovery_snapshot"], observed_at=at)
+        def scope_check() -> None:
+            _wait_private_technical(sub, timing, accounts)
 
         io_binding = SystemdComponentBindings(
             component="PRIVATE_RUNTIME", units=units, commit=plan["payload"],
             previous=previous, previous_running=dict.fromkeys(units, True),
             preflight=preflight, loaded_check=loaded_check,
-            signed_check=signed_check,
+            signed_check=None, scope_check=scope_check,
             neighbor_check=check_neighbors, restart_dependents=dependents,
             dependent_identity=lambda unit: _dependent_identity(unit, legacy, legacy_commit),
         )
@@ -1386,11 +1472,11 @@ def run_component_release(
         def accept() -> None:
             identities = {unit: _loaded(unit, root, _PRIVATE, commit=plan["payload"])
                           for unit in units}
-            signed_check()
+            scope_check()
+            generation = _private_generation(sub)
             started = time.monotonic()
             window: float | None = started
             last = started
-            blocked_since: float | None = None
             while time.monotonic() - started < timing.total_seconds:
                 time.sleep(timing.sample_seconds)
                 for unit, identity in identities.items():
@@ -1398,29 +1484,22 @@ def run_component_release(
                           "PRIVATE_PROCESS_DRIFT")
                 check_neighbors(neighbors)
                 io_binding.verify(candidate=True)
-                proof = signed_reader() if signed_reader is not None else _signed(root)
-                state, at = _signed_state(proof)
+                _need(_private_generation(sub) == generation, "PRIVATE_PROCESS_DRIFT")
                 now = time.monotonic()
-                _need(now - last <= timing.max_sample_gap_seconds, "SIGNED_SAMPLE_GAP")
+                _need(now - last <= timing.max_sample_gap_seconds, "PRIVATE_SAMPLE_GAP")
                 last = now
-                if blocked_since is not None:
-                    _need(now - blocked_since < timing.transient_seconds, "SIGNED_WAIT_EXPIRED")
-                if state != "SIGNED_FLAT":
-                    rolling.require_coverage(observed_at=at)
-                    blocked_since = now if blocked_since is None else blocked_since
+                sample = _private_technical_sample(sub, generation)
+                if sample is None:
                     window = None
                     continue
-                rolling.refresh(proof["recovery_snapshot"], observed_at=at)
-                blocked_since = None
-                if not _status_ready(sub):
-                    window = None
-                    continue
+                _need(sample == accounts, "PRIVATE_STATUS_ACCOUNT_DRIFT")
                 if window is None:
                     window = now
                 if now - window >= timing.stability_seconds:
                     _record(journal, "PRIVATE_STABILITY_PROVEN",
-                            seconds=now-window, signed=rolling.receipt(), processes=identities,
-                            timing=timing.receipt())
+                            seconds=now-window, processes=identities, timing=timing.receipt(),
+                            verification_scope="TECHNICAL",
+                            recovery=_private_recovery_observation(root, accounts, generation))
                     return
             raise RuntimeError("COMPONENT_HOST_PRIVATE_STABILITY_TIMEOUT")
 
@@ -1429,6 +1508,7 @@ def run_component_release(
                     artifact_sha256=_hash(manifest), prior_attempt=attempt - 1)
         result = transition_component(
             io_binding, record=record, accept=accept, exercise_rollback=not reuse_rollback,
+            scope_only=True,
         )
         _need(result == "COMPONENT_RUNTIME_ACCEPTED", "ACCEPTANCE_INCOMPLETE")
         if successor:

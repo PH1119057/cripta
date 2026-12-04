@@ -634,3 +634,48 @@ def test_repository_selected_request_matches_exact_observer_request_bytes():
     assert selection["request_sha256"] == host._hash(
         (root / "component_release_observer_request.json").read_bytes(),
     )
+
+
+@pytest.mark.parametrize("positions,orders,commands", [(0, 0, 0), (1, 2, 3), (60, 120, 12)])
+def test_private_technical_scope_independent_of_trade_inventory(
+    tmp_path, monkeypatch, positions, orders, commands,
+):
+    sub = "ta-" + "a" * 32
+    monkeypatch.setattr(host, "_STATUS", tmp_path)
+    directory = tmp_path / ("sub-" + sub)
+    directory.mkdir()
+    paths = (tmp_path / "status.json", directory / ("status-" + sub + ".json"))
+    now = int(host.time.time())
+    generation = ((12, 100, now - 5), (13, 101, now - 5))
+    accounts = (("ta-" + "b" * 32, "ac-" + "c" * 32), (sub, "ac-" + "d" * 32))
+    for path, (account, connector) in zip(paths, accounts, strict=True):
+        status = _ws_status(now - 3, now - 1)
+        status["private"].update(hot_positions=positions, hot_orders=orders,
+                                 reconciliation_error_kind="EXCHANGE_READ_UNAVAILABLE",
+                                 reconciliation_error="transient")
+        status["trade"]["commands_sent"] = commands
+        status["identity"].update(trading_account_id=account, account_connector_id=connector)
+        status["command"] = {"state": "running", "heartbeat_epoch": now}
+        path.write_text(json.dumps(status))
+    assert host._private_technical_sample(sub, generation) == accounts
+    status["command"]["heartbeat_epoch"] = now - 60
+    paths[1].write_text(json.dumps(status))
+    assert host._private_technical_sample(sub, generation) is None
+    status["command"]["heartbeat_epoch"] = now
+    status["identity"]["trading_account_id"] = accounts[0][0]
+    paths[1].write_text(json.dumps(status))
+    with pytest.raises(RuntimeError, match="PRIVATE_STATUS_ACCOUNT_SCOPE"):
+        host._private_technical_sample(sub, generation)
+
+
+def test_unavailable_recovery_observation_does_not_assert_flat(monkeypatch):
+    def unavailable(*a, **kw):
+        raise RuntimeError("COMPONENT_HOST_CRIPTA_READ_UNVERIFIED")
+    monkeypatch.setattr(host, "_cripta_read", unavailable)
+    result = host._private_recovery_observation(
+        Path("/fixture"), (("account-a", "connector-a"), ("account-b", "connector-b")),
+        ((1, 10, 90), (2, 20, 91)),
+    )
+    assert result["accounts"] == [{"state": "NOT_VERIFIED"}, {"state": "NOT_VERIFIED"}]
+    assert result["financial_readiness"] == "NOT_CHECKED"
+    assert result["history_recovery"] == "NOT_ATTESTED_BY_INSTALLER"

@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.74
+**Версия:** 3.75
 **Дата:** 2026-12-05
 **Статус:** канонический индекс документации
 
@@ -507,6 +507,21 @@ No new timeout values, shorter stability gate, ARM or production changes
 are authorized by this documentation alone. No new active Source, path,
 routing, role or bootstrap text; 11 documents remain. Implementation and
 runtime status are independent of this owner decision.
+
+## 17.1.11 Безусловная независимость технических операций от торгового инвентаря — OWNER CLARIFICATION 2026-12-05 (#849 / #865)
+
+Canonical owner: DEVELOPMENT_RELEASE §44.1, уточняет §§44–46, 50.6,
+50.7.1; WORK §13 содержит обязательную ссылку для исполнителя.
+Не ждать FLAT, отсутствия ордеров/команд, одинакового inventory snapshot
+или C3 ради technical release/restart/backup/rollback. Начальная
+биржевая SL/TP и последующее сопровождение — TC §7.6.3 и действующий
+ExitPlan; Exchange-authoritative recovery — ARCH §§46–47, DEV §45.
+Доказательство технической установки, runtime behavior и финансовой
+готовности разделены. Реальный OPEN не требуется для регрессионного
+теста. Не ослаблять actual financial mutation/ARM gates, identity,
+backup, rollback и scoped component behavior. Это уточнение не вводит
+новых торговых чисел, допусков, процессов, Source или ролей.
+Implementation remains separately verified through existing CORE #849/#865.
 
 ## 17.2 Нумерация и ссылки
 
