@@ -36,7 +36,7 @@ def _collect_pair(
     routes: dict[str, tuple[str, str, str]],
     read: Callable[[str, str], Any],
     *,
-    clock: Callable[[], datetime],
+    clock: Callable[[], datetime], parallel_accounts: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     from bybit_workbench.universal_exit.p90l90_real_private_ipc import (
         P90PrivateFlatBlocked,
@@ -52,10 +52,27 @@ def _collect_pair(
         _deny("ACCOUNT_ROUTE_IDENTITY")
     signed: dict[str, Any] = {}
     digests: dict[str, str] = {}
-    for label in _LABELS:
-        account, connector, uid = routes[label]
+
+    def read_one(label: str) -> tuple[Any, Exception | None]:
+        account, connector, _ = routes[label]
         try:
-            proof = read(account, connector)
+            return read(account, connector), None
+        except Exception as exc:
+            return None, exc
+
+    if parallel_accounts:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = dict(zip(_LABELS, executor.map(read_one, _LABELS), strict=True))
+    else:
+        results = None
+    for label in _LABELS:
+        account, _, uid = routes[label]
+        try:
+            proof, error = results[label] if results is not None else read_one(label)
+            if error is not None:
+                raise error
         except P90PrivateFlatBlocked as exc:
             signed[label] = {
                 "state": "UNVERIFIED", "positions": None, "orders": None,
@@ -118,7 +135,9 @@ def _finalize(
     }
 
 
-def collect_component_signed_evidence_once() -> dict[str, Any]:
+def collect_component_signed_evidence_once(
+    *, observer_release: bool = False,
+) -> dict[str, Any]:
     """Canonical real GET/SELECT using the loaded, version-pinned client."""
     if sys.platform != "linux":
         _deny("LINUX_ACTOR_REQUIRED")
@@ -132,7 +151,14 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
     )
     from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
     from bybit_workbench.universal_entry.runtime_loader import load_active_strategy_bundles
-    from bybit_workbench.universal_exit.p90l90_real_private_ipc import P90PrivateProofClient
+    from bybit_workbench.universal_exit.p90l90_real_private_ipc import (
+        P90_ACCOUNT_PROOF_TIMEOUT_SECONDS,
+        P90PrivateProofClient,
+    )
+
+    # Transport wait may use the existing protocol ceiling for management.
+    # Neither the peer proof freshness (15s) nor final pair parity changes.
+    proof_timeout = P90_ACCOUNT_PROOF_TIMEOUT_SECONDS if observer_release else 8.0
 
     if os.geteuid() == 0 or os.geteuid() != pwd.getpwnam("cripta").pw_uid:
         _deny("CRIPTA_ACTOR_REQUIRED")
@@ -163,9 +189,9 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
         signed, digests = _collect_pair(
             route_ids,
             lambda account, connector: P90PrivateProofClient(
-                account=account, connector=connector, timeout_seconds=8.0,
+                account=account, connector=connector, timeout_seconds=proof_timeout,
             ).read_flat_account(),
-            clock=lambda: datetime.now(UTC),
+            clock=lambda: datetime.now(UTC), parallel_accounts=observer_release,
         )
         if db.execute(
             "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'"
@@ -186,7 +212,10 @@ def collect_component_signed_evidence_once() -> dict[str, Any]:
             financial[name] = 0
         db.rollback()
     return _finalize(
-        signed, digests, financial, recovery_read=collect_current_signed_exit_preflight_once,
+        signed, digests, financial,
+        recovery_read=lambda: collect_current_signed_exit_preflight_once(
+            proof_timeout=proof_timeout, parallel_accounts=observer_release,
+        ),
         clock=lambda: datetime.now(UTC),
     )
 
