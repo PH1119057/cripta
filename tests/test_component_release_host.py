@@ -291,3 +291,95 @@ def test_observer_signed_launcher_preserves_actor_and_failure_token(monkeypatch)
     assert "--property=ProtectSystem=strict" in command
     assert "--property=TimeoutStartSec=40" in command
     assert kwargs["timeout"] == 45
+
+
+def successor_plan():
+    prior = plan()
+    return {**prior, "schema_version": 2, "baseline": prior["payload"],
+            "payload": "4" * 40, "prior_request_commit": "5" * 40,
+            "helper_commit": "6" * 40}
+
+
+def test_private_successor_exact_worker_delta_and_unchanged_contract():
+    p = successor_plan()
+    assert host.parse_request(json.dumps(p).encode()) == p
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "diff":
+            paths = (host._PRIVATE,) if args[3] == p["baseline"] else host._SHARED
+            return "\n".join(paths).encode()
+        assert args[0] == "show"
+        return b"same"
+
+    host.verify_source_scope(p, "7" * 40, git)
+    host.verify_successor_prior_plan(p, plan(), p["helper_commit"])
+
+    def unrelated(*args):
+        if args[0] == "diff" and args[3] == p["baseline"]:
+            return (host._PRIVATE + "\noperations/dashboard/app.py").encode()
+        return git(*args)
+
+    with pytest.raises(RuntimeError, match="EXACT_PAYLOAD_SCOPE"):
+        host.verify_source_scope(p, "7" * 40, unrelated)
+
+    def changed_worker(*args):
+        if args == ("show", "7" * 40 + ":" + host._PRIVATE):
+            return b"different"
+        return git(*args)
+
+    with pytest.raises(RuntimeError, match="REVIEWED_PAYLOAD_DRIFT"):
+        host.verify_source_scope(p, "7" * 40, changed_worker)
+
+    def changed_abi(*args):
+        if args == ("show", p["payload"] + ":" + host._SHARED[0]):
+            return b"different"
+        return git(*args)
+
+    with pytest.raises(RuntimeError, match="SUCCESSOR_CLIENT_ABI_DRIFT"):
+        host.verify_source_scope(p, "7" * 40, changed_abi)
+
+
+def test_private_successor_prior_plan_cannot_change_dependency_or_helper():
+    p = successor_plan()
+    for key, value in (("baseline", "8" * 40), ("client_payload", "8" * 40),
+                       ("dependency_fingerprint", "8" * 64), ("helper_commit", "8" * 40)):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_"):
+            host.verify_successor_prior_plan({**p, key: value}, plan(), "6" * 40)
+    with pytest.raises(RuntimeError, match="REQUEST_FIELDS"):
+        host.parse_request(json.dumps({**plan(), "helper_commit": "6" * 40}).encode())
+    with pytest.raises(RuntimeError, match="REQUEST_FIELDS"):
+        host.parse_request(json.dumps({k: v for k, v in p.items()
+                                       if k != "prior_request_commit"}).encode())
+
+
+def test_private_successor_marker_compare_and_swap(tmp_path, monkeypatch):
+    import os
+
+    marker = tmp_path / "COMPONENT_INSTALLED_COMMIT"
+    marker.write_bytes(b"a" * 40 + b"\n")
+    marker.chmod(0o440)
+    monkeypatch.setattr(host, "_protected", lambda path, **kwargs: path.stat())
+    monkeypatch.setattr(host.os, "fchown", lambda *args: None)
+    host._advance_component_marker(marker, "a" * 40, "b" * 40, os.getgid())
+    assert marker.read_bytes() == b"b" * 40 + b"\n"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_MARKER_COMPARE"):
+        host._advance_component_marker(marker, "a" * 40, "c" * 40, os.getgid())
+    assert marker.read_bytes() == b"b" * 40 + b"\n"
+    assert list(tmp_path.iterdir()) == [marker]
+
+
+def test_private_successor_rejects_unaccepted_prior_receipt(tmp_path, monkeypatch):
+    p = successor_plan()
+    prior = json.dumps(plan()).encode()
+    journal = tmp_path / ("component-" + host._hash(prior) + ".jsonl")
+    journal.write_text(json.dumps({"phase": "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"}) + "\n")
+    monkeypatch.setattr(host, "_protected", lambda *args, **kwargs: None)
+
+    def git(*args):
+        assert args[0] == "show"
+        return prior
+
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_RECEIPT"):
+        host._verify_prior_successor(p, "7" * 40, git, tmp_path, ())
