@@ -190,7 +190,7 @@ def _validate_point_pins(connection: Any) -> None:
             WHERE e.source_session_id IS NULL
               AND NOT (
                 s.state='GAP'
-                AND %s IS NOT NULL
+                AND %s::timestamptz IS NOT NULL
                 AND c.accepted_at < %s
               )""",
         (first_source, first_source),
