@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.26 · 2026-12-04
+**Версия:** 2.27 · 2026-12-05
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2487,6 +2487,106 @@ Exit protection, explicit ARM/DISARM и отдельное owner approval для
 Это документационное решение не доказывает, что generic rail уже реализован.
 До его реализации использовать существующий проверенный путь без размножения
 новых controllers; статус обозначать `LEAN_RELEASE_RAIL=NOT IMPLEMENTED`.
+
+### 50.7.1 Component release acceptance without false trading coupling — OWNER DECISION 2026-12-05 (#849 / #865)
+
+Owner-approved order: finish the already-running Private Runtime release;
+repair the permanent Release Controller before deploying the prepared Observer.
+Read-only forensic and this canon preparation may proceed concurrently with
+the current acceptance. Do not interrupt that transaction or move its pinned
+main while the current release rail still requires exact-main parity.
+This is a control-plane repair, not a new trading architecture or a Private
+Runtime/Observer functional rewrite.
+
+**Three independent evidence dimensions.** Record separately (1) exact
+installed artifact/selected generation, (2) loaded identity and
+component-specific runtime behavior, (3) dependent trading readiness and
+fresh Exchange/financial evidence. Installation is not proof of behavior;
+behavior is not OWNER ARM or C3. A temporary unavailable/stale Bybit read
+is not by itself evidence of an installation or component defect. An OPEN
+position, order, or queued/running command is not a blanket install veto
+(§44–46, §50.6, ARCH §50.1). Before any actually affected unsafe transition,
+preserve required account/credential identity, unresolved execution
+outcomes, Exchange-resident protection, single ownership, existing-position
+Exit and independent new-Entry inhibition as applicable. Missing required
+safety evidence blocks that exact unsafe transition. Do not assume FLAT,
+change trade objects or waive a financial gate to make deployment pass.
+
+**Directed acceptance and scope.** Use ARCH §50.1.1 / DEV §50.6.1:
+the consumer verifies its declared upstream contract. Verify only the
+selected component's owned function and physically necessary dependencies;
+prove unaffected owners keep their approved identity, service state and
+function. For Observer, test actual MarketSource/PG publication progression,
+source session/provenance, unique Observer owner, retained history and
+Observer processing; no repeat Private Runtime deployment or unrelated
+financial acceptance merely because its historical request remains in main.
+For Private Runtime, verify its own account-scoped WS/REST/IPC, reconciliation
+and required recovery behavior. Entry/Exit retain their exact independently
+required safety proofs. Dashboard presentation retains its separate rail.
+A genuine shared contract/stop-graph dependency is an explicit reviewed
+scope, never an arbitrary downstream veto. Registry single writer,
+legacy-cohort digest boundary and approved migration order remain unchanged.
+
+**Failure disposition.** Keep exact typed cause, affected component/lane,
+phase and outcome; distinguish proven artifact/ABI/actor/identity failure
+(before activation: block), proven component regression or unsafe
+candidate behavior (contain/verified rollback as required), transient
+external read unavailable (warning/degraded; bounded refresh and dependent
+readiness unverified), and unknown physical/DB mutation outcome (reconcile
+before further side effects). No automatic rollback merely because an
+unrelated trading-readiness proof is temporarily unavailable. A live process
+alone is not sufficient for component acceptance. A release with required
+runtime behavior unverified remains open; do not misreport COMPLETE.
+Fatal protection/ownership violations retain the applicable safety action.
+Propagate the actual typed reason across process/IPC boundaries; use
+unclassified only when classification genuinely cannot be established,
+with bounded safe diagnostics, never credentials or raw exchange payloads.
+
+**Reuse and resume.** One permanent scoped rail, one durable intent/outcome
+ledger and exact immutable request identity; logical operations status,
+backup, deploy, verify, resume, rollback (and existing separately gated
+disarm/arm). Preserve the no-argument privileged management entrypoint,
+reviewed target selection and lock; these are logical capabilities, not
+permission to add a free-form root CLI. Check admission, backup,
+candidate, switch, loaded identity, acceptance and rollback independently.
+Reuse still-valid CI/artifacts/backup/compatibility/rollback proof by exact
+scope, bytes, state and expiry; no repeated live rollback drill solely
+because an unrelated component or chat changed. Never reuse expired dynamic
+financial evidence; avoid duplicate signed reads when one account-scoped,
+temporally coherent proof satisfies the actual requirement. Recovery and
+signed freshness remain independent where different facts are required.
+Resume from the last proven checkpoint after a transient failure, with
+actual physical identity/readback before retry. Preserve immutable history.
+A code change is not a prerequisite to retry a transient external failure
+once its exact safe state and admission are proven.
+
+**Bounded timing.** Separate physical cutover, component behavior observation,
+external-read recovery and financial readiness. Use explicit component/risk
+policy and validated controller configuration for observation intervals,
+timeouts and bounded retry budgets, with effective values recorded in
+evidence. No automatic repeated full release or indefinite lock while an
+unrelated prerequisite is unavailable. Exact defaults and changes to existing
+mandatory stability windows require separate reviewed evidence and owner
+decision; this decision sets no new numeric threshold, does not extend
+15-second financial freshness or 2-second market-price freshness, and does
+not waive the current in-flight release's acceptance criteria.
+
+**Acceptance for the controller repair.** Reproduce the existing false
+coupling on exact source before patch. Negative/preservation tests cover:
+Observer-only with healthy unchanged Private Runtime, external GET timeout
+and stale signed evidence, protected OPEN position and pending command,
+wrong account/ABI/source, actual candidate crash/regression, single-writer
+loss, before/after cutover interruption, unknown mutation, verified
+resume/rollback, idempotent completed request, untouched service identity
+and no financial mutation. Verify the management controller's own sealed
+installed/loaded identity via its approved installation path. Reuse the
+applicable exact CI and server C0/C1/C2 evidence; C3 remains separate.
+The next Observer installation is the practical E2E acceptance of this
+repair, not permission to change Observer/Private Runtime trading code.
+One causal CORE changeset after canon publication (§52); no new
+incident-specific controller or unrelated registry/strategy migration.
+Until implemented, tested, installed and verified: target only, not a
+claim of a repaired production controller.
 
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 
