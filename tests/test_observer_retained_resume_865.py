@@ -331,3 +331,38 @@ def test_verified_stopped_rollback_preserves_advanced_rows(monkeypatch):
     bad["owner_count"] = 1
     with pytest.raises(RuntimeError, match="ADVANCED_CHECKPOINT_OTHER_DRIFT"):
         adapter._reconcile_advanced_checkpoint(d, bad, e)
+
+
+def test_successor_adoption_preserves_original_epoch_and_history():
+    adapter = importlib.import_module("component_release_observer")
+    before, evidence = initial()
+    target = "f" * 40
+    before["bridge_rows"] = [{"consumer_release_commit": resume.PREVIOUS}]
+    after = copy.deepcopy(before)
+    for row in after["rows"]:
+        row["consumer_release_commit"] = target
+    after["registrations"].append([target, resume.DIGEST, "new"])
+    after["history"]["bridges"] = "new"
+    for row in before["rows"]:
+        after["bridge_rows"].append({
+            **row, "consumer_release_commit": target,
+            "previous_release": resume.PAYLOAD, "bridged_at": BASE.isoformat(),
+        })
+    adapter._validate_successor_adoption(before, after, resume.PAYLOAD, target)
+    adopted = adapter.replace(evidence, payload=target, rows=after["rows"],
+                              history=after["history"])
+    resume.validate_retained(after, adopted)
+    for field in ("rows", "registrations", "bridge_rows", "transitions", "counts"):
+        bad = copy.deepcopy(after)
+        if field == "rows":
+            bad[field][0]["frame_number"] -= 1
+        elif field == "registrations":
+            bad[field][0][2] = "modified"
+        elif field == "bridge_rows":
+            bad[field].pop()
+        elif field == "transitions":
+            bad[field][0]["consumer_release_commit"] = target
+        else:
+            bad[field][gap.COUNTS[0]] += 1
+        with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR"):
+            adapter._validate_successor_adoption(before, bad, resume.PAYLOAD, target)

@@ -3,17 +3,18 @@
 The old consumed GAP controller is not executed or resealed. Only its existing
 read-only evidence functions and exact prepared unit are reused. The generic
 SystemdComponentBindings owns all stop/start/rollback operations. Retained
-registration and cursor history are never written by this adapter.
+registrations and historical cursors remain immutable; a successor adopts its\nrelease identity through the canonical append-only bridge transaction.
 """
 from __future__ import annotations
 
 import grp
+import hashlib
 import json
 import os
 import re
 import shutil
-import stat
 import socket
+import stat
 import subprocess
 import time
 from collections.abc import Callable
@@ -474,6 +475,20 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
             _need(kind == "blob" and mode in ("100644", "100755"),
                   "OBSERVER_SUCCESSOR_REHEARSAL_INVENTORY")
             rows.append((name.decode(), mode, oid))
+    candidate = parent / plan["payload"]
+    _need(candidate.resolve() == candidate and candidate.is_dir()
+          and candidate.stat().st_uid == 107 and bool(rows),
+          "OBSERVER_SUCCESSOR_REHEARSAL_CANDIDATE")
+    for name, mode, oid in rows:
+        file = candidate / name
+        info = file.lstat()
+        _need(file.resolve() == file and stat.S_ISREG(info.st_mode)
+              and info.st_uid == 107 and not info.st_mode & 0o022
+              and bool(info.st_mode & 0o111) == (mode == "100755"),
+              "OBSERVER_SUCCESSOR_REHEARSAL_FILE")
+        data = file.read_bytes()
+        blob = b"blob " + str(len(data)).encode() + b"\\0" + data
+        _need(hashlib.sha1(blob).hexdigest() == oid, "OBSERVER_SUCCESSOR_REHEARSAL_BYTES")
     inventory = _hash("".join("\t".join(row) + "\n" for row in sorted(rows)).encode())
     _need(runs.resolve() == runs and runs.stat().st_uid == 107,
           "OBSERVER_SUCCESSOR_REHEARSAL_DIRECTORY")
