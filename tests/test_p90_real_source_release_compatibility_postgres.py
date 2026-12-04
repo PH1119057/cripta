@@ -250,3 +250,248 @@ def test_actual_pg_append_only_acl_and_changed_consumer_block(pg, tmp_path):
                       ).fetchone() == (True, False, False)
     with pytest.raises(psycopg.errors.InsufficientPrivilege), pg.transaction():
         pg.execute(f"DELETE FROM {TABLE}")
+
+
+@pytest.mark.skipif(
+    not DSN or "/cripta_adoption_ci" not in DSN,
+    reason="requires dedicated disposable adoption database, never the shared lifecycle fixture",
+)
+def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path, monkeypatch):
+    """Real registration + real bridge + real producer frame commits, one outer tx."""
+    import hashlib
+
+    import psycopg
+
+    from bybit_workbench.market_data.native_public_trade_journal import NativeTradeEvidence
+    from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID, bybit_instrument_id
+    from operations.monitoring import native_public_trade_source as source
+    from operations.monitoring import r06_entry_resume as resume
+    from operations.monitoring.r06_fresh_entry_boundary import _require_no_exposure_or_requests
+
+    assert pg.info.dbname == "cripta_adoption_ci"
+    assert pg.info.server_version // 10000 == 16
+    pair = roots(tmp_path)
+    plans = bundles()
+    for plan in plans:
+        name = plan.card.strategy_id
+        plan.entry_plan.entry_plan_fingerprint = hashlib.sha256(
+            ("entry:" + name).encode(),
+        ).hexdigest()
+        plan.exit_plan.exit_plan_fingerprint = hashlib.sha256(("exit:" + name).encode()).hexdigest()
+    # The existing fixture normally rolls back. This case alone runs on a
+    # separately cloned disposable DB so a second backend sees the exact seed.
+    pg.commit()
+    pg.autocommit = True
+    session = "d" * 32
+    monkeypatch.setattr(source, "RELEASE", ORIGIN)
+    assert DSN is not None
+    with psycopg.connect(DSN, autocommit=True) as admin, psycopg.connect(
+        DSN, autocommit=True,
+    ) as writer:
+        assert admin.info.dbname == writer.info.dbname == "cripta_adoption_ci"
+        admin.execute("GRANT SELECT ON control.live_arm_sessions,"
+                      "control.account_live_arm_sessions,strategy_entry.execution_permissions,"
+                      "runtime.position_ownership,runtime.trade_commands TO cripta")
+        writer.execute("SET SESSION AUTHORIZATION cripta")
+        assert writer.execute("SELECT session_user,current_user").fetchone() == ("cripta", "cripta")
+        writer.execute("SET statement_timeout='7s'")
+        writer.execute("SET lock_timeout='3s'")
+        source._acquire_exclusive_producer(writer)
+        source._session_start(writer, session)
+
+        def frame(number):
+            facts = tuple(NativeTradeEvidence(
+                market_source_id=BYBIT_PUBLIC_MARKET_SOURCE_ID,
+                instrument_id=bybit_instrument_id("linear", symbol),
+                external_symbol=symbol, exchange_sequence=100 + number,
+                exec_id=f"adoption-ci-{number}-{symbol}",
+                event_at=AT + timedelta(seconds=number),
+                price=Decimal("100"), quantity=Decimal("1"), taker_side="Buy",
+                source_transport="BYBIT_WS_PUBLIC_TRADE", producer_release_commit=ORIGIN,
+            ) for symbol in ("LTCUSDT", "APTUSDT"))
+            source._persist_frame(writer, session=session, frame_number=number, facts=facts)
+            assert writer.execute(
+                "SELECT count(*) FROM analytics.native_public_trade_source_events "
+                "WHERE source_session_id=%s AND frame_number=%s", (session, number),
+            ).fetchone() == (2,)
+
+        frame(1)
+        publications = []
+        for seconds in (1, 2):
+            publications.append(admin.execute(
+                "INSERT INTO analytics.market_publications "
+                "(market_source_id,source_session_id,producer_release_commit,as_of_second,"
+                "native_watermarks,closed_candle_watermarks,field_coverage,publication_status) "
+                "VALUES (%s,%s,%s,%s,'{}','{}','{}','WATERMARKS_ONLY') RETURNING publication_id",
+                (BYBIT_PUBLIC_MARKET_SOURCE_ID, session, ORIGIN, AT + timedelta(seconds=seconds)),
+            ).fetchone()[0])
+        for plan in plans:
+            name = plan.card.strategy_id
+            symbol, index = ("LTCUSDT", 0) if name == MAIN_ID else ("APTUSDT", 1)
+            admin.execute(
+                "INSERT INTO strategy_entry.p90_scoped_native_consumer_checkpoints "
+                "(strategy_id,strategy_version,entry_plan_fingerprint,exit_plan_fingerprint,"
+                "source_session_id,producer_release_commit,consumer_release_commit,frame_number,"
+                "frame_index,last_exec_id,bootstrap_publication_id,last_publication_id,"
+                "bootstrap_source_at,causal_state) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s,"
+                "'{\"version\":1,\"by_symbol\":{}}')",
+                (name, plan.card.strategy_version, plan.entry_plan.entry_plan_fingerprint,
+                 plan.exit_plan.exit_plan_fingerprint, session, ORIGIN, ORIGIN, index,
+                 f"adoption-ci-1-{symbol}", *publications, AT),
+            )
+        def rows():
+            return pg.execute(
+                "SELECT to_jsonb(c)-'consumer_release_commit' FROM "
+                "strategy_entry.p90_scoped_native_consumer_checkpoints c "
+                "WHERE source_session_id=%s ORDER BY strategy_id", (session,),
+            ).fetchall()
+
+        def result():
+            return (
+                pg.execute(f"SELECT count(*) FROM {TABLE} WHERE epoch_id=%s", (EPOCH,)).fetchone(),
+                pg.execute("SELECT count(*) FROM strategy_entry.p90_r06_checkpoint_release_bridges "
+                           "WHERE source_session_id=%s", (session,)).fetchone(),
+                pg.execute("SELECT DISTINCT consumer_release_commit FROM "
+                           "strategy_entry.p90_scoped_native_consumer_checkpoints "
+                           "WHERE source_session_id=%s", (session,)).fetchall(),
+            )
+
+        def finance():
+            _require_no_exposure_or_requests(pg)
+            for sql in ("SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'",
+                        "SELECT count(*) FROM control.account_live_arm_sessions "
+                        "WHERE state='ACTIVE'",
+                        "SELECT count(*) FROM strategy_entry.execution_permissions "
+                        "WHERE enabled=true",
+                        "SELECT count(*) FROM runtime.trade_commands "
+                        "WHERE state IN ('queued','running')"):
+                assert pg.execute(sql).fetchone() == (0,)
+
+        def register_actual():
+            compat.register_real_source_compatibility(
+                pg, epoch_id=EPOCH, loaded_commit=LOADED, bundles=plans,
+                current_root=pair[0], origin_root=pair[1],
+            )
+
+        def bridge(guard=None):
+            resume.bridge_checkpoint_release(
+                pg, bundles=plans, session=session, producer=ORIGIN, target=LOADED,
+                source_checkout=Path("/unused"), source_epoch_guard=guard,
+            )
+
+        before = rows()
+        assert len(before) == 2
+        assert result() == ((0,), (0,), [(ORIGIN,)])
+        # The real old path: commit a producer frame after registration's
+        # snapshot, before the old FOR SHARE. Prove atomic rollback of the
+        # actual registration and both cursors (not just a toy SQL example).
+        with pytest.raises(psycopg.errors.SerializationFailure) as caught, pg.transaction():
+            pg.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
+            pg.execute("SET LOCAL TIME ZONE 'UTC'")
+            finance()
+            register_actual()
+            frame(2)
+            bridge()
+        assert caught.value.sqlstate == "40001"
+        assert result() == ((0,), (0,), [(ORIGIN,)])
+        assert rows() == before
+        print("OLD_ACTUAL_REGISTRATION_BRIDGE_40001_ATOMIC_ROLLBACK=PASS", flush=True)
+
+        # Missing/disabled provider-side fence must never become a permit.
+        admin.execute("ALTER TABLE analytics.native_public_trade_source_sessions "
+                      "DISABLE TRIGGER r07_source_epoch_guard_v1")
+        try:
+            with (pytest.raises(RuntimeError, match="GUARD_MISSING_OR_DISABLED"),
+                  resume.guarded_adoption_transaction(pg, session=session, producer=ORIGIN)):
+                pytest.fail("disabled guard admitted adoption")
+        finally:
+            admin.execute("ALTER TABLE analytics.native_public_trade_source_sessions "
+                          "ENABLE TRIGGER r07_source_epoch_guard_v1")
+        with (pytest.raises(resume.R06ResumeBlocked, match="SOURCE_EPOCH_CHANGED"),
+              resume.guarded_adoption_transaction(pg, session="e" * 32, producer=ORIGIN)):
+            pytest.fail("wrong source admitted adoption")
+        assert result() == ((0,), (0,), [(ORIGIN,)])
+        # Run the actual production child body, not a parallel imitation.
+        # Rebind only external test inputs (DB endpoint, Git origin fixture,
+        # installed path and two plan fixtures); retain real SQL and commit.
+        import importlib
+        import json
+        import sys
+
+        from operations.monitoring import r06_pg_only_entry
+
+        monkeypatch.syspath_prepend(str(
+            Path(__file__).resolve().parents[1] / "operations/infrastructure",
+        ))
+        adapter = importlib.import_module("component_release_observer")
+        pg.execute("SET TIME ZONE 'UTC'")
+        child_rows = [r[0] for r in pg.execute(
+            "SELECT to_jsonb(c) FROM strategy_entry.p90_scoped_native_consumer_checkpoints c "
+            "WHERE source_session_id=%s ORDER BY strategy_id", (session,),
+        ).fetchall()]
+        for row in child_rows:
+            row["causal_state_sha256"] = hashlib.sha256(json.dumps(
+                row.pop("causal_state"), sort_keys=True, separators=(",", ":"),
+            ).encode()).hexdigest()
+        child_plan = {
+            "schema_version": 3, "payload": LOADED, "baseline": ORIGIN,
+            "producer": ORIGIN, "source_session": session,
+            "digest": compat.consumer_contract_digest(pair[0]),
+        }
+        real_connect = psycopg.connect
+        real_register = compat.register_real_source_compatibility
+        real_bridge = resume.bridge_checkpoint_release
+
+        def connect_disposable(conninfo, **kwargs):
+            assert conninfo == (
+                "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5"
+            )
+            assert DSN is not None and "/cripta_adoption_ci" in DSN
+            connection = real_connect(DSN, **kwargs)
+            assert connection.info.dbname == "cripta_adoption_ci"
+            connection.execute("SET SESSION AUTHORIZATION cripta")
+            return connection
+
+        def register_then_source(connection, **kwargs):
+            assert kwargs.pop("origin_git_checkout") == Path("/srv/cripta/source_checkout")
+            assert kwargs["current_root"] == pair[0]
+            real_register(connection, **kwargs, origin_root=pair[1])
+            frame(3)
+
+        def bridge_then_source(connection, **kwargs):
+            assert kwargs["source_epoch_guard"].connection is connection
+            real_bridge(connection, **kwargs)
+            frame(4)
+            with pytest.raises(psycopg.errors.LockNotAvailable):
+                source._session_gap(writer, session, "ADOPTION_TEST_FENCE")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(psycopg, "connect", connect_disposable)
+            mp.setattr(compat, "register_real_source_compatibility", register_then_source)
+            mp.setattr(resume, "bridge_checkpoint_release", bridge_then_source)
+            mp.setattr(r06_pg_only_entry, "_bundles", lambda _connection: plans)
+            mp.setattr(sys, "prefix", str(pair[0] / ".venv"))
+            mp.setattr(sys, "argv", ["adoption", json.dumps(child_plan), json.dumps(child_rows)])
+            exec(compile(adapter._ADOPTION_BODY, "<actual-adoption-child>", "exec"), {})
+        print("ACTUAL_RELEASE_ADOPTION_CHILD_COMMIT=PASS", flush=True)
+        assert result() == ((1,), (2,), [(LOADED,)])
+        assert rows() == before
+        assert writer.execute(
+            "SELECT state,producer_release_commit FROM "
+            "analytics.native_public_trade_source_sessions WHERE source_session_id=%s",
+            (session,),
+        ).fetchone() == ("ACTIVE", ORIGIN)
+        assert writer.execute(
+            "SELECT count(*) FROM analytics.native_public_trade_source_events "
+            "WHERE source_session_id=%s", (session,),
+        ).fetchone() == (8,)
+        finance()
+        # After commit, the original producer can transition normally.
+        source._session_gap(writer, session, "ADOPTION_TEST_COMPLETE")
+        assert writer.execute(
+            "SELECT state FROM analytics.native_public_trade_source_sessions "
+            "WHERE source_session_id=%s",
+            (session,),
+        ).fetchone() == ("GAP",)
+        print("GUARDED_ACTUAL_REGISTER_DUAL_BRIDGE_COMMIT_SOURCE_CONTINUITY=PASS", flush=True)

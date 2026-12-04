@@ -67,6 +67,9 @@ _REQUEST_FIELDS = {
 _SUCCESSOR_FIELDS = (_REQUEST_FIELDS - {"manifest_sha256"}) | {
     "baseline_manifest_sha256", "prior_receipt_sha256", "prior_request_sha256",
 }
+_GUARDED_SUCCESSOR_FIELDS = _SUCCESSOR_FIELDS | {"superseded_request_sha256"}
+_RESUME = "operations/monitoring/r06_entry_resume.py"
+_REQUEST = "operations/infrastructure/component_release_observer_request.json"
 _WORKER = "operations/monitoring/r06_pg_only_entry.py"
 _SOURCE_PROBE = r'''
 import json
@@ -150,8 +153,10 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
     plan = json.loads(raw)
     _need(isinstance(plan, dict) and type(plan.get("schema_version")) is int
           and plan.get("component") == "ENTRY_OBSERVER", "OBSERVER_REQUEST_FIELDS")
-    if plan["schema_version"] == 2:
-        _need(set(plan) == _SUCCESSOR_FIELDS
+    if plan["schema_version"] in (2, 3):
+        guarded = plan["schema_version"] == 3
+        fields = _GUARDED_SUCCESSOR_FIELDS if guarded else _SUCCESSOR_FIELDS
+        _need(set(plan) == fields
               and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{40}", plan[k])
                       for k in ("payload", "baseline", "producer"))
               and plan["baseline"] == retained.PAYLOAD
@@ -163,6 +168,10 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
               and isinstance(plan["source_session"], str)
               and re.fullmatch(r"[a-f0-9]{32}", plan["source_session"]),
               "OBSERVER_SUCCESSOR_REQUEST")
+        if guarded:
+            _need(isinstance(plan["superseded_request_sha256"], str)
+                  and re.fullmatch(r"[a-f0-9]{64}", plan["superseded_request_sha256"]),
+                  "OBSERVER_SUPERSEDED_REQUEST_IDENTITY")
         return plan
     _need(set(plan) == _REQUEST_FIELDS and plan["schema_version"] == 1,
           "OBSERVER_REQUEST_FIELDS")
@@ -624,9 +633,12 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
         git_bytes("merge-base", "--is-ancestor", commit, main)
     delta = set(git_bytes("diff", "--name-only", plan["baseline"], plan["payload"], "--")
                 .decode().splitlines())
-    _need(delta == {_WORKER, "tests/test_r06_pg_only_entry_runtime_470.py"}
-          and git_bytes("show", plan["payload"] + ":" + _WORKER)
-          == git_bytes("show", main + ":" + _WORKER), "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
+    guarded = plan["schema_version"] == 3
+    closure_delta = {_WORKER, _RESUME} if guarded else {_WORKER}
+    _need(delta == closure_delta | {"tests/test_r06_pg_only_entry_runtime_470.py"}
+          and all(git_bytes("show", plan["payload"] + ":" + p)
+                  == git_bytes("show", main + ":" + p) for p in closure_delta),
+          "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
     prior = root.parent / plan["baseline"]
     gid = grp.getgrnam("cripta").gr_gid
     historical._directory(prior, gid, 0o550)
@@ -647,7 +659,7 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
     files = archive_files(git_bytes("archive", "--format=tar", plan["payload"], "--",
                                     *sorted(paths)))
     _need(set(before) == set(files) == set(paths)
-          and {p for p in files if files[p] != before[p]} == {_WORKER},
+          and {p for p in files if files[p] != before[p]} == closure_delta,
           "OBSERVER_SUCCESSOR_CLOSURE_DELTA")
     for p, data in before.items():
         _need(_hash(data) == paths[p] and (prior / p).read_bytes() == data,
@@ -698,6 +710,40 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
               "OBSERVER_SUCCESSOR_ARTIFACT_BYTES")
     _verify_venv(root / ".venv", meta["venv_fingerprint"])
     return new
+
+
+def _reconcile_superseded_adoption(
+    plan: dict[str, Any], root: Path, state_root: Path, backup_root: Path,
+    main: str, git_bytes: Callable[..., bytes], old: bytes,
+    neighbors: dict[str, Any], initial: dict[str, Any],
+) -> str:
+    """Bind the new immutable payload to the abandoned, unchanged attempt."""
+    request_sha = plan["superseded_request_sha256"]
+    journal = state_root / ("observer-component-" + request_sha + ".jsonl")
+    first_main, events = _successor_retry_history(journal, request_sha, main, git_bytes)
+    raw = git_bytes("show", first_main + ":" + _REQUEST)
+    _need(_hash(raw) == request_sha, "OBSERVER_SUPERSEDED_REQUEST_BYTES")
+    prior = parse_observer_request(raw)
+    _need(prior["schema_version"] == 2 and prior["payload"] != plan["payload"]
+          and all(prior[k] == plan[k] for k in _SUCCESSOR_FIELDS
+                  if k not in {"schema_version", "payload"}),
+          "OBSERVER_SUPERSEDED_REQUEST_SCOPE")
+    git_bytes("merge-base", "--is-ancestor", prior["payload"], plan["payload"])
+    delta = set(git_bytes("diff", "--name-only", prior["payload"], plan["payload"], "--")
+                .decode().splitlines())
+    _need(delta == {_RESUME}, "OBSERVER_SUPERSEDED_PAYLOAD_DELTA")
+    prior_root = root.parent / prior["payload"]
+    loaded = root.parent.parent / "journal" / (prior_root.name + ".loaded.json")
+    _need(not loaded.exists() and not loaded.is_symlink(),
+          "OBSERVER_SUPERSEDED_ALREADY_ACCEPTED")
+    # Re-attest the sealed original stage, not just a SHA in a journal.
+    prior_unit = _prepare_successor(prior, main, git_bytes, prior_root, old,
+                                    staged_main=first_main)
+    _reconcile_successor_attempt(journal, backup_root, request_sha, main, old,
+                                 prior_unit, neighbors, initial,
+                                 plan["retained_journal_sha256"], git_bytes)
+    _need(bool(events), "OBSERVER_SUPERSEDED_HISTORY_MISSING")
+    return _hash(journal.read_bytes())
 
 
 def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
@@ -783,10 +829,17 @@ assert root.name==plan["payload"] and consumer_contract_digest(root)==plan["dige
 stage="CONNECT"
 with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
     autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as c:
-    with c.transaction():
-        stage="TRANSACTION"
-        c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
-        c.execute("SET LOCAL TIME ZONE 'UTC'")
+    stage="TRANSACTION"
+    guarded=plan["schema_version"]==3
+    if guarded:
+        from operations.monitoring.r06_entry_resume import guarded_adoption_transaction
+        boundary=guarded_adoption_transaction(c,session=plan["source_session"],producer=plan["producer"])
+    else:
+        boundary=c.transaction()
+    with boundary as proof:
+        if not guarded:
+            c.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
+            c.execute("SET LOCAL TIME ZONE 'UTC'")
         stage="OWNER_LOCK"
         assert c.execute("SELECT pg_try_advisory_xact_lock(hashtext("
                          "'R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))").fetchone()==(True,)
@@ -822,7 +875,8 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         stage="BRIDGE"
         bridge_checkpoint_release(c,bundles=bundles,session=plan["source_session"],
             producer=plan["producer"],target=plan["payload"],
-            source_checkout=Path("/srv/cripta/source_checkout"))
+            source_checkout=Path("/srv/cripta/source_checkout"),
+            **({"source_epoch_guard":proof} if guarded else {}))
         stage="COMMIT"
 stage="READBACK"
 print(json.dumps({"state":"OBSERVER_SUCCESSOR_ADOPTED","target":plan["payload"]}))
@@ -926,7 +980,7 @@ def run_observer_release(
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
     plan = parse_observer_request(raw)
-    successor = plan["schema_version"] == 2
+    successor = plan["schema_version"] in (2, 3)
     source_check()
     root = component_release_root("ENTRY_OBSERVER", plan["payload"])
     owner = root.parent.parent
@@ -1004,7 +1058,16 @@ def run_observer_release(
     request_sha = _hash(raw)
     _protected(backup_root, directory=True)
     attempt = 1
+    superseded_sha = None
+    if plan["schema_version"] == 3:
+        superseded_sha = _reconcile_superseded_adoption(
+            plan, root, state_root, backup_root, reviewed_main, git_bytes, old, neighbors, initial,
+        )
     if journal.exists():
+        if superseded_sha is not None:
+            first = json.loads(journal.read_bytes().splitlines()[0])
+            _need(first.get("superseded_journal_sha256") == superseded_sha,
+                  "OBSERVER_SUPERSEDED_JOURNAL_DRIFT")
         if successor:
             attempt = _reconcile_successor_attempt(
                 journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
@@ -1031,8 +1094,10 @@ def run_observer_release(
     _syncdir(backup_dir)
     _syncdir(backup_root)
     if attempt == 1:
-        _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
-                               "request_sha256": request_sha}) + b"\n", 0, 0o600)
+        admission = {"phase": "ADMISSION", "main": reviewed_main, "request_sha256": request_sha}
+        if superseded_sha is not None:
+            admission["superseded_journal_sha256"] = superseded_sha
+        _write(journal, _json(admission) + b"\n", 0, 0o600)
         _syncdir(state_root)
     else:
         _record(journal, "ADMISSION", main=reviewed_main, request_sha256=request_sha,

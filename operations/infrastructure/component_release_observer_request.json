@@ -1,12 +1,13 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "component": "ENTRY_OBSERVER",
-  "payload": "412702c2223c2fe9b36e7357979dd3ccbe98ad57",
+  "payload": "dcc8940b7dd2c2a365729951c74ae1ebe3176dae",
   "baseline": "778cf8c58ffef71e1870f0b845f586cf0c5af37c",
   "baseline_manifest_sha256": "fee4f4112b5dcba2abfda65b97b92ffdb0368f4007391f8c2e2216a6dba3cbca",
   "prior_receipt_sha256": "a404a4fe9325fa7d2578f899009289701927829c76d3f6ae03e310b72d86f93b",
   "prior_request_sha256": "c334e0f31725d2397b951d89f71d39e42bd64fd3cf05f0140c06ad8df5dae56d",
   "retained_journal_sha256": "694e0fddd77621883aaede7c6ea8eb30d9c1f3ee01e8d7e82bd4e5ec4c978e7a",
   "producer": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
-  "source_session": "054434dc61584053b74feab94025e3e8"
+  "source_session": "054434dc61584053b74feab94025e3e8",
+  "superseded_request_sha256": "50d49c1fe2e9efa85e4c142c63c558261a1f30b70fbdaa9ee7371ba9bdc9843f"
 }
