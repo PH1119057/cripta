@@ -370,7 +370,10 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             print("CANDIDATE_ARCHIVE=START exact_sha=" + sha, flush=True)
             _archive(candidate, sha, repo)
             _verify_archive(candidate, sha, repo)
-            (candidate / "INSTALLED_COMMIT").write_text(sha + "\n")
+            marker = candidate / "INSTALLED_COMMIT"
+            marker.write_text(sha + "\n")
+            _seal_archive_file(marker, executable=False)
+            _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             _run_candidate(candidate, sha, run_id)
             _require_stopped_test_cluster()
