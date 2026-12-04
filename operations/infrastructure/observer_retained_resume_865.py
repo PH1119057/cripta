@@ -36,6 +36,8 @@ class RetainedEvidence:
     rows: list[dict[str, Any]]
     transitions: list[dict[str, Any]]
     counts: dict[str, int]
+    payload: str = PAYLOAD
+    bootstrap_payload: str = PAYLOAD
 
 
 def _one(events: list[dict[str, Any]], phase: str) -> dict[str, Any]:
@@ -124,8 +126,8 @@ def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> N
         snapshot["owner_count"] == snapshot["observer_locks"] == 0, "RETAINED_OWNER_PRESENT"
     )
     gap.require(
-        len([r for r in snapshot["registrations"] if r[:2] == [PAYLOAD, DIGEST]]) == 1
-        and len([r for r in snapshot["registrations"] if r[:2] == [PREVIOUS, DIGEST]]) == 1,
+        all(len([r for r in snapshot["registrations"] if r[:2] == [commit, DIGEST]]) == 1
+            for commit in {evidence.payload, evidence.bootstrap_payload, PREVIOUS}),
         "RETAINED_REGISTRATION_MISSING",
     )
     gap.require(
@@ -135,7 +137,8 @@ def validate_retained(snapshot: dict[str, Any], evidence: RetainedEvidence) -> N
             snapshot,
             session=evidence.session,
             producer=PRODUCER,
-            payload=PAYLOAD,
+            payload=evidence.payload,
+            bootstrap_payload=evidence.bootstrap_payload,
             cutover=evidence.original_cutover,
             startup=True,
             contained=True,
@@ -165,7 +168,7 @@ class RetainedResumeAcceptance:
         import copy
 
         validate_retained(initial, evidence)
-        gap.require(identity["commit"] == PAYLOAD, "RETAINED_LOADED_IDENTITY")
+        gap.require(identity["commit"] == evidence.payload, "RETAINED_LOADED_IDENTITY")
         self.initial = copy.deepcopy(initial)
         self.previous = copy.deepcopy(initial)
         self.evidence = copy.deepcopy(evidence)
@@ -212,7 +215,8 @@ class RetainedResumeAcceptance:
             self.previous,
             session=self.evidence.session,
             producer=PRODUCER,
-            payload=PAYLOAD,
+            payload=self.evidence.payload,
+            bootstrap_payload=self.evidence.bootstrap_payload,
             cutover=self.evidence.original_cutover,
             startup=False,
         )
@@ -254,14 +258,15 @@ class RetainedResumeAcceptance:
             **self.window.receipt(),
             "signed_recovery": self.recovery.receipt(),
             "session": self.evidence.session,
-            "payload": PAYLOAD,
+            "payload": self.evidence.payload,
             "producer": PRODUCER,
             "original_cutover": self.evidence.original_cutover.isoformat(),
             "retained_checkpoints": self.evidence.rows,
             "last_checkpoints": self.previous["rows"],
             "transitions": self.evidence.transitions,
             "history": self.evidence.history,
-            "registration": "RETAINED_UNCHANGED",
+            "registration": ("RETAINED_UNCHANGED" if self.evidence.payload == PAYLOAD
+                             else "SUCCESSOR_APPEND_ONLY"),
             "financial_mutation": False,
         }
 

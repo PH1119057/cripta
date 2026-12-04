@@ -86,7 +86,7 @@ def validate_baseline(snapshot: dict[str, Any], *, session: str,
 def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
                     previous: dict[str, Any], *, session: str, producer: str,
                     payload: str, cutover: datetime, startup: bool,
-                    contained: bool = False) -> bool:
+                    contained: bool = False, bootstrap_payload: str | None = None) -> bool:
     """Validate new rows without pretending that a new frame continues an old GAP."""
     financial_off(snapshot)
     require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
@@ -119,7 +119,8 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
             "strategy_id": scope, "strategy_version": p["strategy_version"],
             "previous_source_session_id": p["source_session_id"], "source_session_id": session,
             "previous_consumer_release": p["consumer_release_commit"],
-            "consumer_release_commit": payload, "previous_frame_number": p["frame_number"],
+            "consumer_release_commit": bootstrap_payload or payload,
+            "previous_frame_number": p["frame_number"],
             "previous_frame_index": p["frame_index"], "previous_last_exec_id": p["last_exec_id"],
             "previous_bootstrap_publication_id": p["bootstrap_publication_id"],
             "previous_last_publication_id": p["last_publication_id"],
