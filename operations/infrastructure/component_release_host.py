@@ -147,6 +147,7 @@ def verify_source_scope(
         for path in (
             "operations/infrastructure/p90_causal_candidate_archive_865.py",
             "tests/test_p90_causal_release_preflight_865.py",
+            "operations/connectivity/p90_real_persistent_trail.py",
         ):
             _need(git_bytes("show", plan["rehearsal_commit"] + ":" + path)
                   == git_bytes("show", main + ":" + path), "SUCCESSOR_REHEARSAL_TOOL_DRIFT")
