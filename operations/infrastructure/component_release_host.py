@@ -32,6 +32,7 @@ from component_release_exit_legacy_prepare import _fingerprint_venv
 from component_release_runtime import (
     SystemdComponentBindings,
     component_release_root,
+    pinned_binding,
     transition_component,
 )
 from observer_signed_stability_865 import RollingSignedRecovery, signed_sample_decision
@@ -88,12 +89,16 @@ def _json(data: object) -> bytes:
 def parse_request(raw: bytes) -> dict[str, Any]:
     _need(len(raw) <= 16384, "REQUEST_BOUNDS")
     plan = json.loads(raw)
-    _need(isinstance(plan, dict) and set(plan) == _FIELDS, "REQUEST_FIELDS")
-    _need(type(plan["schema_version"]) is int and plan["schema_version"] == 1
-          and plan["component"] == "PRIVATE_RUNTIME", "REQUEST_OWNER")
+    _need(isinstance(plan, dict), "REQUEST_FIELDS")
+    version = plan.get("schema_version")
+    _need(type(version) is int and version in (1, 2)
+          and plan.get("component") == "PRIVATE_RUNTIME", "REQUEST_OWNER")
+    extra = {"prior_request_commit", "helper_commit"} if version == 2 else set()
+    _need(set(plan) == _FIELDS | extra, "REQUEST_FIELDS")
+    commits = ("baseline", "payload", "client_baseline", "client_payload",
+               "dependency_commit", "rehearsal_commit", *sorted(extra))
     _need(all(isinstance(plan[k], str) and _SHA.fullmatch(plan[k]) is not None
-              for k in ("baseline", "payload", "client_baseline",
-                        "client_payload", "dependency_commit", "rehearsal_commit")), "REQUEST_SHA")
+              for k in commits), "REQUEST_SHA")
     _need(all(isinstance(plan[k], str) and _DIGEST.fullmatch(plan[k]) is not None
               for k in ("dependency_fingerprint", "dependency_lock_sha256",
                         "rehearsal_sha256", "rehearsal_log_sha256")), "REQUEST_DIGEST")
@@ -112,11 +117,16 @@ def verify_source_scope(
     plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
 ) -> None:
     _need(_SHA.fullmatch(main) is not None, "MAIN_SHA")
-    for key in ("baseline", "payload", "client_baseline", "client_payload",
-                "dependency_commit", "rehearsal_commit"):
+    successor = plan["schema_version"] == 2
+    keys: tuple[str, ...] = ("baseline", "payload", "client_baseline", "client_payload",
+                             "dependency_commit", "rehearsal_commit")
+    if successor:
+        keys += ("prior_request_commit", "helper_commit")
+    for key in keys:
         git_bytes("merge-base", "--is-ancestor", plan[key], main)
+    worker_paths = {_PRIVATE} if successor else {_PRIVATE, *_SHARED}
     for old, new, expected in (
-        ("baseline", "payload", {_PRIVATE, *_SHARED}),
+        ("baseline", "payload", worker_paths),
         ("client_baseline", "client_payload", set(_SHARED)),
     ):
         git_bytes("merge-base", "--is-ancestor", plan[old], plan[new])
@@ -127,6 +137,49 @@ def verify_source_scope(
         for path in expected:
             _need(git_bytes("show", plan[new] + ":" + path)
                   == git_bytes("show", main + ":" + path), "REVIEWED_PAYLOAD_DRIFT")
+    if successor:
+        # This is a worker-only successor. Neither the provider's IPC modules
+        # nor the independently pinned consumer's bytes may change here.
+        for path in _SHARED:
+            _need(git_bytes("show", plan["payload"] + ":" + path)
+                  == git_bytes("show", plan["client_payload"] + ":" + path),
+                  "SUCCESSOR_CLIENT_ABI_DRIFT")
+        for path in (
+            "operations/infrastructure/p90_causal_candidate_archive_865.py",
+            "tests/test_p90_causal_release_preflight_865.py",
+            "operations/connectivity/p90_real_persistent_trail.py",
+        ):
+            _need(git_bytes("show", plan["rehearsal_commit"] + ":" + path)
+                  == git_bytes("show", main + ":" + path), "SUCCESSOR_REHEARSAL_TOOL_DRIFT")
+
+
+def verify_successor_prior_plan(
+    plan: dict[str, Any], prior: dict[str, Any], prior_main: str,
+) -> None:
+    _need(plan["schema_version"] == 2 and prior["payload"] == plan["baseline"],
+          "SUCCESSOR_PRIOR_PAYLOAD")
+    for key in ("sub_account", "client_baseline", "client_payload", "dependency_commit",
+                "dependency_fingerprint", "dependency_lock_sha256"):
+        _need(prior[key] == plan[key], "SUCCESSOR_PRIOR_CONTRACT_DRIFT")
+    helper_commit = prior_main if prior["schema_version"] == 1 else prior["helper_commit"]
+    _need(plan["helper_commit"] == helper_commit, "SUCCESSOR_HELPER_DRIFT")
+
+
+def _rehearsal_mode_verified(plan: dict[str, Any], receipt: dict[str, Any], path: Path) -> bool:
+    mode = receipt.get("mode")
+    reconstructed = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+    if plan["schema_version"] == 1:
+        return mode == reconstructed
+    # The canonical isolated worktree runner verifies the exact Git tree
+    # before and after testing, seals the same log and proves test PG stopped.
+    # Its distinct mode is not mislabeled as a protected-main reconstruction.
+    inventory = receipt.get("github_tree_inventory_sha256")
+    return (
+        mode in (reconstructed, "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL")
+        and path.parent.parent.name == "p90_causal_candidate_865"
+        and isinstance(inventory, str) and _DIGEST.fullmatch(inventory) is not None
+        and receipt.get("candidate_root") == str(path.parent.parent / plan["rehearsal_commit"])
+    )
 
 
 def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> None:
@@ -140,7 +193,7 @@ def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> N
     receipt = json.loads(raw)
     _need(receipt.get("expected_commit") == plan["rehearsal_commit"]
           and receipt.get("state") == "PASS" and receipt.get("test_cluster_stopped") is True
-          and receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+          and _rehearsal_mode_verified(plan, receipt, path)
           and all(receipt.get(k) is False for k in (
               "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
               "exchange_mutation",
@@ -158,6 +211,10 @@ def verify_rehearsal(plan: dict[str, Any], git_bytes: Callable[..., bytes]) -> N
     for file in (_PRIVATE, *_SHARED):
         _need(git_bytes("show", plan["rehearsal_commit"] + ":" + file)
               == git_bytes("show", plan["payload"] + ":" + file), "REHEARSAL_PAYLOAD_DRIFT")
+    if plan["schema_version"] == 2:
+        _need(not git_bytes("diff", "--name-only", "--no-renames",
+                            plan["rehearsal_commit"], plan["payload"], "--",
+                            *_PRIVATE_FILES).strip(), "SUCCESSOR_REHEARSAL_CLOSURE_DRIFT")
 
 
 def archive_files(raw: bytes) -> dict[str, bytes]:
@@ -843,12 +900,88 @@ def _load_observer_adapter(
     return sys.modules[names[-1]]
 
 
+def _verify_prior_successor(
+    plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, units: tuple[str, ...],
+) -> Path:
+    """Admit only the exact previously accepted component, never legacy by guess."""
+    request_path = "operations/infrastructure/component_release_request.json"
+    prior_raw = git_bytes("show", plan["prior_request_commit"] + ":" + request_path)
+    prior = parse_request(prior_raw)
+    prior_sha = _hash(prior_raw)
+    journal = state_root / ("component-" + prior_sha + ".jsonl")
+    _protected(journal)
+    _need(0 < journal.stat().st_size <= 16 * 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+    events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+    _need(bool(events), "SUCCESSOR_PRIOR_RECEIPT")
+    last = events[-1]
+    prior_main = last.get("reviewed_main")
+    _need(last.get("phase") == "COMPONENT_RELEASE_COMMITTED"
+          and last.get("installed") == plan["baseline"]
+          and isinstance(prior_main, str) and _SHA.fullmatch(prior_main) is not None
+          and any(row.get("phase") == "ADMISSION"
+                  and row.get("request_sha256") == prior_sha for row in events),
+          "SUCCESSOR_PRIOR_RECEIPT")
+    git_bytes("merge-base", "--is-ancestor", prior_main, main)
+    _need(git_bytes("show", prior_main + ":" + request_path) == prior_raw,
+          "SUCCESSOR_PRIOR_REQUEST_DRIFT")
+    verify_successor_prior_plan(plan, prior, prior_main)
+    verify_source_scope(prior, prior_main, git_bytes)
+    root = component_release_root("PRIVATE_RUNTIME", plan["baseline"])
+    marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+    _protected(marker)
+    _need(marker.read_bytes() == (plan["baseline"] + "\n").encode("ascii"),
+          "SUCCESSOR_INSTALLED_IDENTITY_DRIFT")
+    manifest_path = root / "COMPONENT_MANIFEST.json"
+    _protected(manifest_path)
+    manifest = manifest_path.read_bytes()
+    _need(_hash(manifest) == last.get("artifact_sha256"), "SUCCESSOR_PRIOR_ARTIFACT_DRIFT")
+    files = _candidate_files(prior, plan["helper_commit"], git_bytes, root)
+    _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+    for unit in units:
+        _loaded(unit, root, _PRIVATE, commit=plan["baseline"])
+        _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
+              == pinned_binding("PRIVATE_RUNTIME", unit, plan["baseline"]),
+              "SUCCESSOR_PRIOR_BINDING_DRIFT")
+    return root
+
+
+def _advance_component_marker(marker: Path, old: str, new: str, gid: int) -> None:
+    """Atomic compare-and-swap after accepted cutover; no speculative overwrite."""
+    _need(_SHA.fullmatch(old) is not None and _SHA.fullmatch(new) is not None
+          and old != new, "SUCCESSOR_MARKER_SHA")
+    expected = (old + "\n").encode("ascii")
+    target = (new + "\n").encode("ascii")
+    _protected(marker.parent, directory=True)
+    info = _protected(marker)
+    _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o440
+          and marker.read_bytes() == expected, "SUCCESSOR_MARKER_COMPARE")
+    fd, name = tempfile.mkstemp(prefix=".component-marker-", dir=marker.parent)
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchown(out.fileno(), 0, gid)
+            os.fchmod(out.fileno(), 0o440)
+            out.write(target)
+            out.flush()
+            os.fsync(out.fileno())
+        _protected(marker)
+        _need(marker.read_bytes() == expected, "SUCCESSOR_MARKER_COMPARE")
+        os.replace(tmp, marker)
+        _syncdir(marker.parent)
+        _protected(marker)
+        _need(marker.read_bytes() == target, "SUCCESSOR_MARKER_READBACK")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     plan = parse_request(raw)
+    successor = plan["schema_version"] == 2
     verify_source_scope(plan, reviewed_main, git_bytes)
     verify_rehearsal(plan, git_bytes)
     source_check()
@@ -891,19 +1024,29 @@ def run_component_release(
                     ))
                 _ready_signed(root, sub)
                 return "COMPONENT_ALREADY_ACCEPTED"
-        _need(not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
-        legacy = _LEGACY / "releases" / plan["baseline"]
-        _need((_LEGACY / "current").resolve() == legacy
-              and _GLOBAL.read_text().strip() == plan["baseline"], "LEGACY_BASELINE_DRIFT")
-        for unit in units:
-            _loaded(unit, legacy, _PRIVATE, commit=plan["baseline"])
-        for path in (_PRIVATE, *_SHARED):
-            _need((legacy / path).read_bytes() == git_bytes("show", plan["baseline"] + ":" + path),
-                  "LEGACY_CODE_DRIFT")
+        _need(successor or not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
+        legacy_commit = _GLOBAL.read_text().strip()
+        _need(_SHA.fullmatch(legacy_commit) is not None, "LEGACY_BASELINE_DRIFT")
+        legacy = _LEGACY / "releases" / legacy_commit
+        _need((_LEGACY / "current").resolve() == legacy, "LEGACY_BASELINE_DRIFT")
+        if successor:
+            prior_root = _verify_prior_successor(plan, reviewed_main, git_bytes, state_root, units)
+        else:
+            _need(legacy_commit == plan["baseline"], "LEGACY_BASELINE_DRIFT")
+            prior_root = legacy
+            for unit in units:
+                _loaded(unit, prior_root, _PRIVATE, commit=plan["baseline"])
+            for path in (_PRIVATE, *_SHARED):
+                _need((prior_root / path).read_bytes()
+                      == git_bytes("show", plan["baseline"] + ":" + path), "LEGACY_CODE_DRIFT")
         backup = _fresh_backup()
-        root, files, manifest = prepare_candidate(plan, reviewed_main, git_bytes, gid)
+        helper_main = plan["helper_commit"] if successor else reviewed_main
+        root, files, manifest = prepare_candidate(plan, helper_main, git_bytes, gid)
         _candidate_import(root)
-        signed_before = _ready_signed(root, sub)
+        signed_reader = (
+            _observer_signed_reader(root, reviewed_main, git_bytes) if successor else None
+        )
+        signed_before = _ready_signed(root, sub, reader=signed_reader)
         _, initial_at = _signed_state(signed_before)
         rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
                                         observed_at=initial_at)
@@ -913,9 +1056,14 @@ def run_component_release(
         ) for unit in units}
         _protected(backup_root, directory=True)
         request_sha = _hash(raw)
-        dependent_identity = _dependent_identity(dependents[0], legacy, plan["baseline"])
-        _need(not (root.parent.parent / "COMPONENT_INSTALLED_COMMIT").exists(),
-              "PRIOR_INSTALLED_MARKER_PRESENT")
+        dependent_identity = _dependent_identity(dependents[0], legacy, legacy_commit)
+        marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+        if successor:
+            _protected(marker)
+            _need(marker.read_bytes() == (plan["baseline"] + "\n").encode("ascii"),
+                  "SUCCESSOR_INSTALLED_IDENTITY_DRIFT")
+        else:
+            _need(not marker.exists(), "PRIOR_INSTALLED_MARKER_PRESENT")
         attempt = 1
         if journal.exists():
             attempt = _reconcile_prior_attempt(
@@ -952,17 +1100,21 @@ def run_component_release(
             _need(_neighbors(sub, excluded) == prior, "NEIGHBOR_DRIFT")
 
         def loaded_check(unit: str, candidate: bool) -> None:
-            path, commit = (root, plan["payload"]) if candidate else (legacy, plan["baseline"])
+            path, commit = (root, plan["payload"]) if candidate else (prior_root, plan["baseline"])
             _loaded(unit, path, _PRIVATE, commit=commit)
 
         def preflight() -> object:
             source_check()
             _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+            if successor:
+                _protected(marker)
+                _need(marker.read_bytes() == (plan["baseline"] + "\n").encode("ascii"),
+                      "SUCCESSOR_INSTALLED_IDENTITY_DRIFT")
             check_neighbors(neighbors)
             return neighbors
 
         def signed_check() -> None:
-            proof = _ready_signed(root, sub)
+            proof = _ready_signed(root, sub, reader=signed_reader)
             _, at = _signed_state(proof)
             rolling.refresh(proof["recovery_snapshot"], observed_at=at)
 
@@ -972,7 +1124,7 @@ def run_component_release(
             preflight=preflight, loaded_check=loaded_check,
             signed_check=signed_check,
             neighbor_check=check_neighbors, restart_dependents=dependents,
-            dependent_identity=lambda unit: _dependent_identity(unit, legacy, plan["baseline"]),
+            dependent_identity=lambda unit: _dependent_identity(unit, legacy, legacy_commit),
         )
 
         def accept() -> None:
@@ -990,7 +1142,7 @@ def run_component_release(
                           "PRIVATE_PROCESS_DRIFT")
                 check_neighbors(neighbors)
                 io_binding.verify(candidate=True)
-                proof = _signed(root)
+                proof = signed_reader() if signed_reader is not None else _signed(root)
                 state, at = _signed_state(proof)
                 now = time.monotonic()
                 _need(now - last <= 45, "SIGNED_SAMPLE_GAP")
@@ -1017,9 +1169,13 @@ def run_component_release(
 
         result = transition_component(io_binding, record=record, accept=accept)
         _need(result == "COMPONENT_RUNTIME_ACCEPTED", "ACCEPTANCE_INCOMPLETE")
-        marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
-        _write(marker, (plan["payload"] + "\n").encode("ascii"), gid)
-        _syncdir(marker.parent)
+        if successor:
+            _record(journal, "COMPONENT_MARKER_SWITCH_INTENT",
+                    previous=plan["baseline"], installed=plan["payload"])
+            _advance_component_marker(marker, plan["baseline"], plan["payload"], gid)
+        else:
+            _write(marker, (plan["payload"] + "\n").encode("ascii"), gid)
+            _syncdir(marker.parent)
         _record(journal, "COMPONENT_RELEASE_COMMITTED", installed=plan["payload"],
                 artifact_sha256=_hash(manifest), reviewed_main=reviewed_main)
         return result
