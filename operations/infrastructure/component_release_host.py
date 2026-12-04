@@ -38,7 +38,9 @@ from component_release_runtime import (
     transition_component,
     verified_rollback_receipt,
 )
-from observer_signed_stability_865 import RollingSignedRecovery, signed_sample_decision
+from observer_signed_stability_865 import (
+    ReleaseTiming, RollingSignedRecovery, parse_release_timing, signed_sample_decision,
+)
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -792,11 +794,19 @@ def _status_ready(
     return True
 
 
+def _release_timing(main: str, git_bytes: Callable[..., bytes], component: str) -> ReleaseTiming:
+    raw = git_bytes("show", main + ":operations/infrastructure/component_release_timing.json")
+    _need(len(raw) <= 16384, "TIMING_PROFILE_SIZE")
+    return parse_release_timing(raw, component)
+
+
 def _ready_signed(
     root: Path, sub: str, *, reader: Callable[[], dict[str, Any]] | None = None,
+    timing: ReleaseTiming | None = None,
 ) -> dict[str, Any]:
+    timing = timing or ReleaseTiming()
     generation = _private_generation(sub)
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + timing.startup_seconds
     while time.monotonic() < deadline:
         _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
         if _status_ready(sub, generation):
@@ -806,7 +816,7 @@ def _ready_signed(
             except RuntimeError as exc:
                 if not transient_read_failure(str(exc)):
                     raise
-                time.sleep(2)
+                time.sleep(timing.startup_poll_seconds)
                 continue
             _need(_private_generation(sub) == generation, "STARTUP_GENERATION_CHANGED")
             if (state == "SIGNED_FLAT" and time.monotonic() <= deadline
@@ -817,7 +827,7 @@ def _ready_signed(
                               generation, strict=True,
                           )), "SIGNED_STARTUP_GENERATION")
                 return proof
-        time.sleep(2)
+        time.sleep(timing.startup_poll_seconds)
     raise RuntimeError("COMPONENT_HOST_SIGNED_STARTUP_TIMEOUT")
 
 
@@ -1217,6 +1227,7 @@ def _run_selected_observer(
             observer_raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root, backup_root=backup_root,
             sub=sub, historical_neighbors=historical_neighbors,
+            timing=_release_timing(reviewed_main, git_bytes, "ENTRY_OBSERVER"),
         ))
     finally:
         os.close(fd)
@@ -1262,6 +1273,7 @@ def run_component_release(
         # source/rehearsal admission. Committed history is immutable evidence.
         verify_source_scope(plan, reviewed_main, git_bytes)
         verify_rehearsal(plan, git_bytes)
+        timing = _release_timing(reviewed_main, git_bytes, "PRIVATE_RUNTIME")
         legacy_commit = _GLOBAL.read_text().strip()
         _need(_SHA.fullmatch(legacy_commit) is not None, "LEGACY_BASELINE_DRIFT")
         legacy = _LEGACY / "releases" / legacy_commit
@@ -1283,7 +1295,7 @@ def run_component_release(
         signed_reader = (
             _observer_signed_reader(root, reviewed_main, git_bytes) if successor else None
         )
-        signed_before = _ready_signed(root, sub, reader=signed_reader)
+        signed_before = _ready_signed(root, sub, reader=signed_reader, timing=timing)
         _, initial_at = _signed_state(signed_before)
         rolling = RollingSignedRecovery(signed_before["recovery_snapshot"],
                                         observed_at=initial_at)
@@ -1358,7 +1370,7 @@ def run_component_release(
             return neighbors
 
         def signed_check() -> None:
-            proof = _ready_signed(root, sub, reader=signed_reader)
+            proof = _ready_signed(root, sub, reader=signed_reader, timing=timing)
             _, at = _signed_state(proof)
             rolling.refresh(proof["recovery_snapshot"], observed_at=at)
 
@@ -1379,8 +1391,8 @@ def run_component_release(
             window: float | None = started
             last = started
             blocked_since: float | None = None
-            while time.monotonic() - started < 3300:
-                time.sleep(5)
+            while time.monotonic() - started < timing.total_seconds:
+                time.sleep(timing.sample_seconds)
                 for unit, identity in identities.items():
                     _need(_loaded(unit, root, _PRIVATE, commit=plan["payload"]) == identity,
                           "PRIVATE_PROCESS_DRIFT")
@@ -1389,10 +1401,10 @@ def run_component_release(
                 proof = signed_reader() if signed_reader is not None else _signed(root)
                 state, at = _signed_state(proof)
                 now = time.monotonic()
-                _need(now - last <= 45, "SIGNED_SAMPLE_GAP")
+                _need(now - last <= timing.max_sample_gap_seconds, "SIGNED_SAMPLE_GAP")
                 last = now
                 if blocked_since is not None:
-                    _need(now - blocked_since < 90, "SIGNED_WAIT_EXPIRED")
+                    _need(now - blocked_since < timing.transient_seconds, "SIGNED_WAIT_EXPIRED")
                 if state != "SIGNED_FLAT":
                     rolling.require_coverage(observed_at=at)
                     blocked_since = now if blocked_since is None else blocked_since
@@ -1405,9 +1417,10 @@ def run_component_release(
                     continue
                 if window is None:
                     window = now
-                if now - window >= 1800:
+                if now - window >= timing.stability_seconds:
                     _record(journal, "PRIVATE_STABILITY_PROVEN",
-                            seconds=now-window, signed=rolling.receipt(), processes=identities)
+                            seconds=now-window, signed=rolling.receipt(), processes=identities,
+                            timing=timing.receipt())
                     return
             raise RuntimeError("COMPONENT_HOST_PRIVATE_STABILITY_TIMEOUT")
 

@@ -589,6 +589,8 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
         assert args[0] == "show"
         if args[1] == main + ":operations/infrastructure/component_release_request.json":
             return b"wrong" if drift == "selection" else raw
+        if args[1] == main + ":operations/infrastructure/component_release_timing.json":
+            return (Path(host.__file__).parent / "component_release_timing.json").read_bytes()
         assert args[1] == (main + ":operations/infrastructure/"
                            "component_release_observer_request.json")
         return selected
@@ -598,6 +600,7 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
 
     def run_observer(request, **kwargs):
         assert request == selected and kwargs["sub"] == selection["sub_account"]
+        assert kwargs["timing"].startup_seconds == 660
         unchanged = {"units": {}, "global": "same"}
         assert kwargs["historical_neighbors"](unchanged, unchanged)
         return "COMPONENT_RUNTIME_ACCEPTED"

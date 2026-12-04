@@ -54,6 +54,8 @@ from component_release_runtime import (
     transition_component,
 )
 
+from observer_signed_stability_865 import ReleaseTiming
+
 HistoricalNeighborMatcher = Callable[[dict[str, Any], dict[str, Any]], bool]
 
 _UNIT = "cripta-universal-entry-observer.service"
@@ -850,6 +852,7 @@ def _reconcile_superseded_adoption(
     main: str, git_bytes: Callable[..., bytes], old: bytes,
     neighbors: dict[str, Any], initial: dict[str, Any], *,
     historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
+    timing: ReleaseTiming | None = None,
 ) -> str:
     """Bind the new immutable payload to the abandoned, unchanged attempt."""
     request_sha = plan["superseded_request_sha256"]
@@ -1115,6 +1118,7 @@ def run_observer_release(
     historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
 ) -> str:
     """Existing no-order retained epoch; never creates a new financial epoch."""
+    timing = timing or ReleaseTiming(startup_seconds=660)
     plan = parse_observer_request(raw)
     successor = plan["schema_version"] in (2, 3)
     source_check()
@@ -1398,7 +1402,7 @@ def run_observer_release(
     def accept() -> None:
         nonlocal identity, accepted
         identity = _identity(root)
-        deadline = time.monotonic() + 660
+        deadline = time.monotonic() + timing.startup_seconds
         seen_owner = False
         while time.monotonic() < deadline:
             sample, db = collect(startup=True)
@@ -1412,12 +1416,12 @@ def run_observer_release(
                     and all(rows[k]["last_publication_id"] > prior_rows[k]["last_publication_id"]
                             for k in prior_rows)):
                 break
-            time.sleep(2)
+            time.sleep(timing.startup_poll_seconds)
         else:
             raise RuntimeError("COMPONENT_HOST_OBSERVER_STARTUP_TIMEOUT")
         accepted = retained.run_retained_acceptance(
             initial, evidence, identity, None, collect=collect, collect_signed=None,
-            verification_scope="NO_ORDER_RETAINED",
+            verification_scope="NO_ORDER_RETAINED", timing=timing,
             monotonic=time.monotonic, sleep=time.sleep,
             record=lambda phase, fields: _record(journal, phase, **fields),
         )
