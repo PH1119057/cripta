@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -266,6 +267,22 @@ def _inventory_digest(repo: Path, sha: str) -> str:
     return hashlib.sha256("".join("\t".join(r) + "\n" for r in sorted(rows)).encode()).hexdigest()
 
 
+def _seal_archive_file(path: Path, *, executable: bool | None = None) -> None:
+    """Remove inherited group/other write only on own exact regular artifacts."""
+    info = path.lstat()
+    if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or (executable is not None and bool(info.st_mode & 0o111) != executable)):
+        raise CandidateBlocked("CANDIDATE_ARTIFACT_SEAL_IDENTITY")
+    with path.open("rb") as handle:
+        actual = os.fstat(handle.fileno())
+        if (actual.st_dev, actual.st_ino, actual.st_mode) != (
+            info.st_dev, info.st_ino, info.st_mode,
+        ):
+            raise CandidateBlocked("CANDIDATE_ARTIFACT_SEAL_DRIFT")
+        os.fchmod(handle.fileno(), stat.S_IMODE(actual.st_mode) & ~0o022)
+
+
 def _verify_rehearsed_source_bytes(repo: Path, candidate: Path, sha: str) -> None:
     # The venv and identity marker now exist; compare every original Git
     # blob rather than applying the pre-build empty-closure path-set check.
@@ -287,6 +304,7 @@ def _verify_rehearsed_source_bytes(repo: Path, candidate: Path, sha: str) -> Non
         actual = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
         if actual != oid:
             raise CandidateBlocked("CANDIDATE_REHEARSED_BLOB_DRIFT")
+        _seal_archive_file(path, executable=mode == "100755")
 
 
 def _require_stopped_test_cluster() -> None:
@@ -360,6 +378,7 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
                 raise CandidateBlocked("CANDIDATE_GIT_INVENTORY_CHANGED")
             log = _PARENT / "runs" / (run_id + ".preflight.log")
+            _seal_archive_file(log, executable=False)
             manifest["preflight_log"] = str(log)
             manifest["preflight_log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
             manifest["test_cluster_stopped"] = True
@@ -382,6 +401,7 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             final = runs / (run_id + ".json")
             tmp = final.with_suffix(".tmp")
             tmp.write_text(json.dumps(manifest, sort_keys=True, indent=2))
+            _seal_archive_file(tmp, executable=False)
             os.replace(tmp, final)
             print("CANDIDATE_MANIFEST=" + str(final), flush=True)
         os.umask(previous_mask)
