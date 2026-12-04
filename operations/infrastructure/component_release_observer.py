@@ -443,6 +443,17 @@ def _reconcile_observer_attempt(
     return len(admissions) + 1
 
 
+# Only PostgreSQL's explicit transaction-abort result permits automatic
+# retry. A timeout, launch failure, unknown COMMIT result or other SQLSTATE
+# never enters this loop. Each invocation starts a fresh child/transaction.
+_ADOPTION_RETRY_DELAYS = (0.25, 0.75, 1.5)
+_ADOPTION_SERIALIZATION_FAILURE = re.compile(
+    r"COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+    r"(?:TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|CURSOR_COMPARE|EPOCH|"
+    r"BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT):SerializationFailure:40001:NONE"
+)
+
+
 def _successor_retry_history(
     journal: Path, request_sha: str, main: str, git_bytes: Callable[..., bytes],
 ) -> tuple[str, list[dict[str, Any]]]:
@@ -468,10 +479,17 @@ def _successor_retry_history(
                   and admission.get("prior_outcome") == "EXACT_ADOPTION_RECONCILED"
                   and admission.get("prior_journal_sha256") == _hash(b"".join(raw_lines[:index])),
                   "OBSERVER_SUCCESSOR_RETRY_HISTORY")
-        phases = [row["phase"] for row in events[index:end]]
-        _need(phases in (
-            ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT"],
-            ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTION_FAILED"],
+        segment = events[index:end]
+        phases = [row["phase"] for row in segment]
+        _need(phases[:2] == ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT"],
+              "OBSERVER_SUCCESSOR_PRIOR_OUTCOME_UNKNOWN")
+        retries = segment[2:-1] if phases[-1] == "SUCCESSOR_ADOPTION_FAILED" else segment[2:]
+        _need(len(retries) <= len(_ADOPTION_RETRY_DELAYS) and all(
+            row["phase"] == "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY"
+            and row.get("retry_number") == number
+            and _ADOPTION_SERIALIZATION_FAILURE.fullmatch(str(row.get("reason", "")))
+            is not None
+            for number, row in enumerate(retries, start=1)
         ), "OBSERVER_SUCCESSOR_PRIOR_OUTCOME_UNKNOWN")
     return events[0]["main"], events
 
@@ -490,7 +508,7 @@ def _reconcile_successor_attempt(
     _protected(backup / "manifest.json")
     _protected(backup / "prior.service")
     saved = json.loads((backup / "manifest.json").read_bytes())
-    intent = events[-2] if events[-1]["phase"] == "SUCCESSOR_ADOPTION_FAILED" else events[-1]
+    intent = next(row for row in reversed(events) if row["phase"] == "SUCCESSOR_ADOPTION_INTENT")
     _need(saved["main"] == admissions[-1]["main"]
           and saved["prior_unit_sha256"] == _hash(old)
           and saved["candidate_unit_sha256"] == _hash(new)
@@ -881,6 +899,26 @@ def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) 
           }, "OBSERVER_SUCCESSOR_ADOPTION_READBACK")
 
 
+def _adopt_successor_with_retry(
+    root: Path, plan: dict[str, Any], initial: dict[str, Any], *,
+    recheck: Callable[[], None], record_retry: Callable[[int, str], None],
+) -> None:
+    """Retry a proven aborted transaction, never an uncertain child outcome."""
+    for attempt in range(len(_ADOPTION_RETRY_DELAYS) + 1):
+        try:
+            _adopt_successor(root, plan, initial)
+            return
+        except RuntimeError as exc:
+            if (attempt == len(_ADOPTION_RETRY_DELAYS)
+                    or _ADOPTION_SERIALIZATION_FAILURE.fullmatch(str(exc)) is None):
+                raise
+            record_retry(attempt + 1, str(exc))
+            time.sleep(_ADOPTION_RETRY_DELAYS[attempt])
+            # Re-prove the complete stopped baseline and fresh signed safety
+            # before the next child opens its own SERIALIZABLE transaction.
+            recheck()
+
+
 def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1052,17 +1090,26 @@ def run_observer_release(
     if successor:
         # Prove the complete physical stop graph, prior binding, signed
         # safety, and exact candidate before append-only DB adoption.
-        binding.before()
-        source_check()
-        check = _ready_signed(private_root, sub)
-        _, checked_at = _signed_state(check)
-        rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
-        _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
-              "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
-        _fresh_backup()
+        def recheck_adoption() -> None:
+            binding.before()
+            source_check()
+            check = _ready_signed(private_root, sub)
+            _, checked_at = _signed_state(check)
+            rolling.refresh(check["recovery_snapshot"], observed_at=checked_at)
+            _need(read_db() == initial and _protected_neighbors(sub) == neighbors,
+                  "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
+            _fresh_backup()
+
+        recheck_adoption()
         _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
         try:
-            _adopt_successor(root, plan, initial)
+            _adopt_successor_with_retry(
+                root, plan, initial, recheck=recheck_adoption,
+                record_retry=lambda number, reason: _record(
+                    journal, "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY",
+                    retry_number=number, reason=reason,
+                ),
+            )
         except RuntimeError as exc:
             if str(exc).startswith("COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC="):
                 _record(journal, "SUCCESSOR_ADOPTION_FAILED", reason=str(exc))
