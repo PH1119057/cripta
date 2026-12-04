@@ -975,6 +975,43 @@ def _advance_component_marker(marker: Path, old: str, new: str, gid: int) -> Non
         tmp.unlink(missing_ok=True)
 
 
+def _accepted_private_root(
+    raw: bytes, plan: dict[str, Any], events: list[dict[str, Any]],
+    reviewed_main: str, git_bytes: Callable[..., bytes], units: tuple[str, ...],
+) -> Path:
+    """Re-attest a completed release, not a new private startup or trading proof."""
+    last = events[-1]
+    accepted_main = last.get("reviewed_main")
+    request_path = "operations/infrastructure/component_release_request.json"
+    _need(last.get("phase") == "COMPONENT_RELEASE_COMMITTED"
+          and last.get("installed") == plan["payload"]
+          and isinstance(accepted_main, str) and _SHA.fullmatch(accepted_main) is not None
+          and any(row.get("phase") == "ADMISSION"
+                  and row.get("request_sha256") == _hash(raw) for row in events),
+          "PRIVATE_ACCEPTED_RECEIPT_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", accepted_main, reviewed_main)
+    _need(git_bytes("show", accepted_main + ":" + request_path) == raw,
+          "PRIVATE_ACCEPTED_REQUEST_DRIFT")
+    root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
+    marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+    _protected(marker)
+    _need(marker.read_bytes() == (plan["payload"] + "\n").encode("ascii"),
+          "INSTALLED_IDENTITY_DRIFT")
+    manifest_path = root / "COMPONENT_MANIFEST.json"
+    _protected(manifest_path)
+    manifest = manifest_path.read_bytes()
+    _need(_hash(manifest) == last.get("artifact_sha256"), "PRIVATE_ACCEPTED_ARTIFACT_DRIFT")
+    helper_main = plan["helper_commit"] if plan["schema_version"] == 2 else accepted_main
+    files = _candidate_files(plan, helper_main, git_bytes, root)
+    _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
+    for unit in units:
+        _loaded(unit, root, _PRIVATE, commit=plan["payload"])
+        _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
+              == pinned_binding("PRIVATE_RUNTIME", unit, plan["payload"]),
+              "PRIVATE_ACCEPTED_BINDING_DRIFT")
+    return root
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -982,8 +1019,6 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     plan = parse_request(raw)
     successor = plan["schema_version"] == 2
-    verify_source_scope(plan, reviewed_main, git_bytes)
-    verify_rehearsal(plan, git_bytes)
     source_check()
     gid = grp.getgrnam("cripta").gr_gid
     sub = plan["sub_account"]
@@ -1000,20 +1035,17 @@ def run_component_release(
         observer_requested = bool(git_bytes("ls-tree", reviewed_main, "--", observer_path))
         if journal.exists():
             _protected(journal)
-            last = json.loads(journal.read_bytes().splitlines()[-1])
+            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            _need(bool(events), "PRIVATE_JOURNAL_EMPTY")
+            last = events[-1]
             if last["phase"] == "COMPONENT_RELEASE_COMMITTED":
-                marker = component_release_root("PRIVATE_RUNTIME", plan["payload"]).parent.parent
-                installed = marker / "COMPONENT_INSTALLED_COMMIT"
-                _protected(installed)
-                _need(installed.read_text().strip() == plan["payload"], "INSTALLED_IDENTITY_DRIFT")
-                root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
-                for unit in units:
-                    _loaded(unit, root, _PRIVATE, commit=plan["payload"])
+                root = _accepted_private_root(
+                    raw, plan, events, reviewed_main, git_bytes, units,
+                )
                 if observer_requested:
-                    _need(_hash((root / "COMPONENT_MANIFEST.json").read_bytes())
-                          == last["artifact_sha256"], "PRIVATE_ACCEPTED_ARTIFACT_DRIFT")
+                    # The selected adapter owns its actual admission. Do not
+                    # run the previous component's signed startup again.
                     signed_read = _observer_signed_reader(root, reviewed_main, git_bytes)
-                    _ready_signed(root, sub, reader=signed_read)
                     adapter = _load_observer_adapter(reviewed_main, git_bytes, state_root)
                     return str(adapter.run_observer_release(
                         git_bytes("show", reviewed_main + ":" + observer_path),
@@ -1022,8 +1054,11 @@ def run_component_release(
                         backup_root=backup_root, private_root=root, sub=sub,
                         signed_read=signed_read,
                     ))
-                _ready_signed(root, sub)
                 return "COMPONENT_ALREADY_ACCEPTED"
+        # Only a pending Private Runtime cutover needs current candidate
+        # source/rehearsal admission. Committed history is immutable evidence.
+        verify_source_scope(plan, reviewed_main, git_bytes)
+        verify_rehearsal(plan, git_bytes)
         _need(successor or not observer_requested, "OBSERVER_REQUIRES_PRIVATE_ACCEPTANCE")
         legacy_commit = _GLOBAL.read_text().strip()
         _need(_SHA.fullmatch(legacy_commit) is not None, "LEGACY_BASELINE_DRIFT")

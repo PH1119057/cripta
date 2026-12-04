@@ -400,3 +400,110 @@ def test_successor_rehearsal_accepts_exact_sealed_worktree_receipt_only():
                   {"candidate_root": "/tmp/not-the-candidate"}):
         assert not host._rehearsal_mode_verified(p, {**receipt, **patch}, path)
     assert not host._rehearsal_mode_verified(p, receipt, Path("/tmp/runs/receipt.json"))
+
+@pytest.mark.parametrize("observer_requested", [False, True])
+@pytest.mark.parametrize("drift", [None, "request", "manifest", "binding", "loaded"])
+def test_committed_private_handoff_reuses_receipt_without_startup(
+    tmp_path, monkeypatch, observer_requested, drift,
+):
+    from types import SimpleNamespace
+
+    p = successor_plan()
+    raw = host._json(p)
+    accepted_main, main = "a" * 40, "f" * 40
+    root = tmp_path / "private_runtime" / "releases" / p["payload"]
+    root.mkdir(parents=True)
+    (root.parent.parent / "COMPONENT_INSTALLED_COMMIT").write_text(p["payload"] + "\n")
+    manifest = b"exact installed manifest"
+    (root / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    journal = tmp_path / ("component-" + host._hash(raw) + ".jsonl")
+    journal.write_bytes(b"\n".join(host._json(row) for row in (
+        {"phase": "ADMISSION", "request_sha256": host._hash(raw), "main": accepted_main},
+        {"phase": "COMPONENT_RELEASE_COMMITTED", "installed": p["payload"],
+         "reviewed_main": accepted_main, "artifact_sha256": host._hash(manifest)},
+    )) + b"\n")
+    if drift == "manifest":
+        (root / "COMPONENT_MANIFEST.json").write_bytes(b"wrong")
+    lock = tmp_path / "lock"
+    lock.touch()
+    calls = []
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", accepted_main, main)
+            return b""
+        if args[0] == "ls-tree":
+            return b"observer" if observer_requested else b""
+        if args[1] == accepted_main + ":operations/infrastructure/component_release_request.json":
+            return b"wrong" if drift == "request" else raw
+        assert args[1] == main + ":operations/infrastructure/component_release_observer_request.json"
+        return b"observer request"
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("completed private release must not rerun candidate or signed admission")
+
+    def loaded(unit, path, entry, *, commit):
+        assert path == root and entry == host._PRIVATE and commit == p["payload"]
+        if drift == "loaded":
+            raise RuntimeError("COMPONENT_HOST_PROCESS_CWD")
+        calls.append(unit)
+
+    def read_artifact(plan, helper, _git, path):
+        assert plan == p and helper == p["helper_commit"] and path == root
+        return {"worker": b"exact"}
+
+    def verify_artifact(path, files, fingerprint, actual):
+        assert path == root and files == {"worker": b"exact"}
+        assert fingerprint == p["dependency_fingerprint"] and actual == manifest
+        calls.append("artifact")
+
+    def run_observer(request, **kwargs):
+        assert request == b"observer request" and kwargs["private_root"] == root
+        assert kwargs["signed_read"]() == {"fresh": "proof"}
+        calls.append("observer-own-admission")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=107))
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_k: None)
+    monkeypatch.setattr(host, "component_release_root", lambda *_a: root)
+    monkeypatch.setattr(host, "_candidate_files", read_artifact)
+    monkeypatch.setattr(host, "_verify_artifact", verify_artifact)
+    monkeypatch.setattr(host, "_loaded", loaded)
+    monkeypatch.setattr(host.SystemdComponentBindings, "_path", staticmethod(lambda unit: unit))
+    monkeypatch.setattr(
+        host.SystemdComponentBindings, "_read",
+        staticmethod(lambda _path: b"wrong" if drift == "binding" else b"binding"),
+    )
+    monkeypatch.setattr(host, "pinned_binding", lambda *_a: b"binding")
+    monkeypatch.setattr(host, "verify_source_scope", forbidden)
+    monkeypatch.setattr(host, "verify_rehearsal", forbidden)
+    monkeypatch.setattr(host, "_ready_signed", forbidden)
+    monkeypatch.setattr(host, "_observer_signed_reader", lambda *_a: lambda: {"fresh": "proof"})
+    monkeypatch.setattr(
+        host, "_load_observer_adapter",
+        lambda *_a: SimpleNamespace(run_observer_release=run_observer),
+    )
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=lambda: None,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+
+    if drift:
+        code = {
+            "request": "PRIVATE_ACCEPTED_REQUEST_DRIFT",
+            "manifest": "PRIVATE_ACCEPTED_ARTIFACT_DRIFT",
+            "binding": "PRIVATE_ACCEPTED_BINDING_DRIFT",
+            "loaded": "PROCESS_CWD",
+        }[drift]
+        with pytest.raises(RuntimeError, match=code):
+            run()
+        assert "observer-own-admission" not in calls
+    else:
+        expected = "COMPONENT_RUNTIME_ACCEPTED" if observer_requested else "COMPONENT_ALREADY_ACCEPTED"
+        assert run() == expected
+        assert calls[0] == "artifact" and len(calls) == (4 if observer_requested else 3)
+        assert ("observer-own-admission" in calls) is observer_requested
+
