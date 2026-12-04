@@ -506,7 +506,8 @@ def _successor_retry_history(
 def _reconcile_successor_attempt(
     journal: Path, backup_root: Path, request_sha: str, main: str,
     old: bytes, new: bytes, neighbors: dict[str, Any], initial: dict[str, Any],
-    retained_sha: str, git_bytes: Callable[..., bytes],
+    retained_sha: str, git_bytes: Callable[..., bytes], *,
+    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
 ) -> int:
     """Require the exact original stopped state before retrying adoption."""
     _, events = _successor_retry_history(journal, request_sha, main, git_bytes)
@@ -523,7 +524,7 @@ def _reconcile_successor_attempt(
           and saved["candidate_unit_sha256"] == _hash(new)
           and (backup / "prior.service").read_bytes() == old
           and saved["retained_journal_sha256"] == retained_sha
-          and saved["neighbors"] == neighbors
+          and historical_neighbors(saved["neighbors"], neighbors)
           and intent.get("baseline_sha256") == _hash(_json(saved["initial"]))
           and saved["initial"] == initial
           and initial["observer_locks"] == initial["owner_count"] == 0
@@ -586,9 +587,16 @@ def _adopted_rollback_history(
                   and segment[1].get("adopted_sha256") == adopted_sha,
                   "OBSERVER_ADOPTED_RETRY_HISTORY")
             offset = 2
+        # The older rail conflated physical rollback with a later unrelated
+        # signed read. Preserve the failure; current exact stopped/DB state
+        # and admission are still independently required by the caller.
+        physical_only = (*rollback[:-2],
+                         "COMPONENT_ROLLBACK_CAUSE:ENTRY_OBSERVER_865_SIGNED_MAIN_UNVERIFIED")
+        suffix = (rollback if phases[-len(rollback):] == rollback
+                  else list(physical_only))
         _need(phases[offset:offset + len(deploy)] == deploy
-              and phases[-len(rollback):] == rollback, "OBSERVER_ADOPTED_ROLLBACK_HISTORY")
-        middle = phases[offset + len(deploy):-len(rollback)]
+              and phases[-len(suffix):] == suffix, "OBSERVER_ADOPTED_ROLLBACK_HISTORY")
+        middle = phases[offset + len(deploy):-len(suffix)]
         _need(bool(middle) and middle[-1].startswith("COMPONENT_FAILURE_CAUSE:")
               and all(p in {"OBSERVER_STARTUP_SAMPLE", "RETAINED_STABILITY_SAMPLE"}
                       for p in middle[:-1]), "OBSERVER_ADOPTED_ACCEPTANCE_HISTORY")
@@ -599,6 +607,7 @@ def _reconcile_adopted_rollback(
     plan: dict[str, Any], journal: Path, backup_root: Path, request_sha: str,
     main: str, git_bytes: Callable[..., bytes], old: bytes, new: bytes,
     neighbors: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
+    *, historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
 ) -> tuple[int, dict[str, Any], retained.RetainedEvidence, str]:
     events, starts = _adopted_rollback_history(journal, request_sha, main, git_bytes)
     saved_rows = []
@@ -613,7 +622,8 @@ def _reconcile_adopted_rollback(
               and saved["candidate_unit_sha256"] == _hash(new)
               and (backup / "prior.service").read_bytes() == old
               and saved["retained_journal_sha256"] == plan["retained_journal_sha256"]
-              and saved["neighbors"] == neighbors, "OBSERVER_ADOPTED_ROLLBACK_DRIFT")
+              and historical_neighbors(saved["neighbors"], neighbors),
+              "OBSERVER_ADOPTED_ROLLBACK_DRIFT")
         saved_rows.append(saved["initial"])
         adopted_path = backup / "adopted.json"
         if number == 1:
@@ -820,7 +830,8 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
 def _reconcile_superseded_adoption(
     plan: dict[str, Any], root: Path, state_root: Path, backup_root: Path,
     main: str, git_bytes: Callable[..., bytes], old: bytes,
-    neighbors: dict[str, Any], initial: dict[str, Any],
+    neighbors: dict[str, Any], initial: dict[str, Any], *,
+    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
 ) -> str:
     """Bind the new immutable payload to the abandoned, unchanged attempt."""
     request_sha = plan["superseded_request_sha256"]
@@ -846,7 +857,8 @@ def _reconcile_superseded_adoption(
                                     staged_main=first_main)
     _reconcile_successor_attempt(journal, backup_root, request_sha, main, old,
                                  prior_unit, neighbors, initial,
-                                 plan["retained_journal_sha256"], git_bytes)
+                                 plan["retained_journal_sha256"], git_bytes,
+                                 historical_neighbors=historical_neighbors)
     _need(bool(events), "OBSERVER_SUPERSEDED_HISTORY_MISSING")
     return _hash(journal.read_bytes())
 
@@ -1083,6 +1095,7 @@ def run_observer_release(
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
     private_root: Path, sub: str,
     signed_read: Callable[[], dict[str, Any]] | None = None,
+    historical_neighbors: Callable[[dict[str, Any], dict[str, Any]], bool] = _neighbor_prior_matches,
 ) -> str:
     """Called only under the existing release lock AFTER private acceptance."""
     def read_signed() -> dict[str, Any]:
@@ -1190,7 +1203,7 @@ def run_observer_release(
     if adopted_resume:
         attempt, preadoption, resumed_evidence, adopted_sha = _reconcile_adopted_rollback(
             plan, journal, backup_root, request_sha, reviewed_main, git_bytes, old, new,
-            neighbors, initial, evidence,
+            neighbors, initial, evidence, historical_neighbors=historical_neighbors,
         )
         _prior_accepted(plan, root, state_root, backup_root, preadoption, evidence)
         original_retained_rows = preadoption["rows"]
@@ -1198,7 +1211,7 @@ def run_observer_release(
     if plan["schema_version"] == 3:
         superseded_sha = _reconcile_superseded_adoption(
             plan, root, state_root, backup_root, reviewed_main, git_bytes, old, neighbors,
-            preadoption,
+            preadoption, historical_neighbors=historical_neighbors,
         )
     if journal.exists():
         if superseded_sha is not None:
@@ -1212,6 +1225,7 @@ def run_observer_release(
             attempt = _reconcile_successor_attempt(
                 journal, backup_root, request_sha, reviewed_main, old, new, neighbors,
                 initial, plan["retained_journal_sha256"], git_bytes,
+                historical_neighbors=historical_neighbors,
             )
         else:
             attempt = _reconcile_observer_attempt(

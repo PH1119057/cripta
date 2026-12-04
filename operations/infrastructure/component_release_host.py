@@ -1012,6 +1012,129 @@ def _accepted_private_root(
     return root
 
 
+def _match_accepted_neighbor_transition(
+    saved: dict[str, Any], current: dict[str, Any], *,
+    plan: dict[str, Any], prior_units: dict[str, Any],
+    processes: dict[str, Any], dependent_verified: bool,
+) -> bool:
+    """Only a receipt-proven worker successor and its exact dependent restart.
+
+    The current transaction still compares its complete live snapshot. This
+    function compares two historical generations, never drops a live gate.
+    """
+    if _neighbor_prior_matches(saved, current):
+        return True
+    units = ("cripta-private-runtime.service",
+             "cripta-private-runtime@" + plan["sub_account"] + ".service")
+    dependent = "cripta-universal-entry-consumer@" + plan["sub_account"] + ".service"
+    changed = {*units, dependent}
+    if (plan["schema_version"] != 2 or not dependent_verified
+            or set(prior_units) != set(processes) or set(processes) != set(units)
+            or not changed <= set(saved["units"]) or not changed <= set(current["units"])):
+        return False
+    def unchanged(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return {**snapshot, "units": {
+            k: v for k, v in snapshot["units"].items() if k not in changed
+        }}
+    if not _neighbor_prior_matches(unchanged(saved), unchanged(current)):
+        return False
+    old_root = str(component_release_root("PRIVATE_RUNTIME", plan["baseline"]))
+    new_root = str(component_release_root("PRIVATE_RUNTIME", plan["payload"]))
+    for unit in units:
+        old, new = saved["units"][unit], current["units"][unit]
+        prior = prior_units[unit]
+        proof = processes[unit]
+        old_proc, new_proc = old.get("process"), new.get("process")
+        if not isinstance(old_proc, dict) or not isinstance(new_proc, dict):
+            return False
+        if (set(old) != set(new)
+                or _static_unit(prior["unit"]) != {
+                    k: v for k, v in old.items() if k not in ("process", "config_sha256")
+                }
+                or old["WorkingDirectory"] != old_root or old_proc["cwd"] != old_root
+                or new["WorkingDirectory"] != new_root or new_proc["cwd"] != new_root
+                or proof["commit"] != plan["payload"] or proof["cwd"] != new_root
+                or str(proof["pid"]) != new["MainPID"] or proof["ticks"] != new_proc["start_ticks"]
+                or proof["restarts"] != "0" or new["NRestarts"] != "0"
+                or old["MainPID"] == new["MainPID"]
+                or int(new_proc["start_ticks"]) <= int(old_proc["start_ticks"])
+                or new_proc["exe"] != old_proc["exe"]
+                or new["ExecStart"] != old["ExecStart"].replace(old_root, new_root)):
+            return False
+        allowed = {"MainPID", "WorkingDirectory", "ExecStart", "process", "config_sha256"}
+        if any(old[k] != new[k] for k in old if k not in allowed):
+            return False
+        binding = str(SystemdComponentBindings._path(unit))
+        old_binding = pinned_binding("PRIVATE_RUNTIME", unit, plan["baseline"])
+        new_binding = pinned_binding("PRIVATE_RUNTIME", unit, plan["payload"])
+        if (prior["binding_hex"] != old_binding.hex()
+                or old["config_sha256"].get(binding) != _hash(old_binding)
+                or new["config_sha256"] != {**old["config_sha256"], binding: _hash(new_binding)}):
+            return False
+    old, new = saved["units"][dependent], current["units"][dependent]
+    old_proc, new_proc = old.get("process"), new.get("process")
+    if not isinstance(old_proc, dict) or not isinstance(new_proc, dict):
+        return False
+    return (
+        set(old) == set(new) and old["MainPID"] != new["MainPID"]
+        and old["NRestarts"] == new["NRestarts"] == "0"
+        and int(new_proc["start_ticks"]) > int(old_proc["start_ticks"])
+        and {k: v for k, v in old_proc.items() if k != "start_ticks"}
+        == {k: v for k, v in new_proc.items() if k != "start_ticks"}
+        and all(old[k] == new[k] for k in old if k not in ("MainPID", "process"))
+    )
+
+
+def _historical_neighbor_matcher(
+    raw: bytes, plan: dict[str, Any], events: list[dict[str, Any]],
+    backup_root: Path,
+) -> Callable[[dict[str, Any], dict[str, Any]], bool]:
+    """Build from the protected, already re-attested terminal private receipt."""
+    def matches(saved: dict[str, Any], current: dict[str, Any]) -> bool:
+        if _neighbor_prior_matches(saved, current):
+            return True
+        if plan["schema_version"] != 2:
+            return False
+        admissions = [row for row in events if row.get("phase") == "ADMISSION"]
+        stability = [row for row in events if row.get("phase") == "PRIVATE_STABILITY_PROVEN"]
+        last = events[-1]
+        _need(bool(admissions) and bool(stability)
+              and admissions[-1]["main"] == last["reviewed_main"]
+              and stability[-1]["seconds"] >= 1800
+              and events.index(stability[-1]) > events.index(admissions[-1]),
+              "HISTORICAL_PRIVATE_ACCEPTANCE")
+        backup = _attempt_backup(backup_root, _hash(raw), len(admissions))
+        _protected(backup, directory=True)
+        path = backup / "manifest.json"
+        _protected(path)
+        manifest = json.loads(path.read_bytes())
+        _need(manifest["reviewed_main"] == last["reviewed_main"]
+              and manifest["request_sha256"] == _hash(raw)
+              and manifest["candidate_sha256"] == last["artifact_sha256"],
+              "HISTORICAL_PRIVATE_BACKUP_DRIFT")
+        units = ("cripta-private-runtime.service",
+                 "cripta-private-runtime@" + plan["sub_account"] + ".service")
+        prior_units = {}
+        for unit in units:
+            path = backup / (unit + ".prior.json")
+            _protected(path)
+            prior_units[unit] = json.loads(path.read_bytes())
+        legacy_commit = _GLOBAL.read_text().strip()
+        _need(_SHA.fullmatch(legacy_commit) is not None
+              and (_LEGACY / "current").resolve() == _LEGACY / "releases" / legacy_commit,
+              "HISTORICAL_DEPENDENT_BASELINE")
+        dependent = "cripta-universal-entry-consumer@" + plan["sub_account"] + ".service"
+        dependent_verified = (
+            _dependent_identity(dependent, _LEGACY / "releases" / legacy_commit, legacy_commit)
+            == manifest["dependent_identity"]
+        )
+        return _match_accepted_neighbor_transition(
+            saved, current, plan=plan, prior_units=prior_units,
+            processes=stability[-1]["processes"], dependent_verified=dependent_verified,
+        )
+    return matches
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -1053,6 +1176,9 @@ def run_component_release(
                         source_check=source_check, state_root=state_root,
                         backup_root=backup_root, private_root=root, sub=sub,
                         signed_read=signed_read,
+                        historical_neighbors=_historical_neighbor_matcher(
+                            raw, plan, events, backup_root,
+                        ),
                     ))
                 return "COMPONENT_ALREADY_ACCEPTED"
         # Only a pending Private Runtime cutover needs current candidate

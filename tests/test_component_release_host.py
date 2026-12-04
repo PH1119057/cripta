@@ -509,3 +509,60 @@ def test_committed_private_handoff_reuses_receipt_without_startup(
         assert calls[0] == "artifact" and len(calls) == (4 if observer_requested else 3)
         assert ("observer-own-admission" in calls) is observer_requested
 
+
+
+@pytest.mark.parametrize("drift", [None, "unrelated", "old_pid", "new_pid", "config", "dependent"])
+def test_only_receipt_proven_neighbor_transition_is_admitted(drift):
+    from copy import deepcopy
+
+    p = successor_plan()
+    units = ("cripta-private-runtime.service",
+             "cripta-private-runtime@" + p["sub_account"] + ".service")
+    dependent = "cripta-universal-entry-consumer@" + p["sub_account"] + ".service"
+    saved = {"global": "same", "units": {"unrelated": {"process": None}}}
+    current = deepcopy(saved)
+    prior, processes = {}, {}
+    for index, unit in enumerate(units):
+        old = str(host.component_release_root("PRIVATE_RUNTIME", p["baseline"]))
+        new = str(host.component_release_root("PRIVATE_RUNTIME", p["payload"]))
+        binding = str(host.SystemdComponentBindings._path(unit))
+        a = host.pinned_binding("PRIVATE_RUNTIME", unit, p["baseline"])
+        b = host.pinned_binding("PRIVATE_RUNTIME", unit, p["payload"])
+        old_unit = {"WorkingDirectory": old, "MainPID": str(100 + index), "NRestarts": "0",
+                    "ExecStart": "{ path=" + old + "/python ; argv[]=" + old + "/python"
+                    " ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"}
+        prior[unit] = {"unit": old_unit, "binding_hex": a.hex()}
+        saved["units"][unit] = {
+            **host._static_unit(old_unit),
+            "config_sha256": {binding: host._hash(a), "other": "same"},
+            "process": {"cwd": old, "exe": "/python", "start_ticks": str(10 + index),
+                        "argv_sha256": "old"},
+        }
+        current["units"][unit] = {
+            **saved["units"][unit], "MainPID": str(200 + index), "WorkingDirectory": new,
+            "ExecStart": host._static_execstart(old_unit["ExecStart"]).replace(old, new),
+            "config_sha256": {binding: host._hash(b), "other": "same"},
+            "process": {"cwd": new, "exe": "/python", "start_ticks": str(20 + index),
+                        "argv_sha256": "new"},
+        }
+        processes[unit] = {"pid": 200 + index, "commit": p["payload"], "cwd": new,
+                           "ticks": str(20 + index), "restarts": "0"}
+    saved["units"][dependent] = {
+        "MainPID": "103", "NRestarts": "0", "config_sha256": {"unit": "same"},
+        "process": {"start_ticks": "13", "argv_sha256": "same"},
+    }
+    current["units"][dependent] = deepcopy(saved["units"][dependent])
+    current["units"][dependent]["MainPID"] = "203"
+    current["units"][dependent]["process"]["start_ticks"] = "23"
+    if drift == "unrelated":
+        current["units"]["unrelated"]["process"] = "changed"
+    elif drift == "old_pid":
+        saved["units"][units[0]]["MainPID"] = "99"
+    elif drift == "new_pid":
+        current["units"][units[0]]["MainPID"] = "99"
+    elif drift == "config":
+        current["units"][units[0]]["config_sha256"]["other"] = "changed"
+    assert host._match_accepted_neighbor_transition(
+        saved, current, plan=p, prior_units=prior, processes=processes,
+        dependent_verified=drift != "dependent",
+    ) is (drift is None)
