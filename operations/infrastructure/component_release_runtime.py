@@ -767,7 +767,7 @@ def read_component_generation(
     props = (
         "Id", "LoadState", "ActiveState", "SubState", "MainPID", "NRestarts",
         "WorkingDirectory", "ExecStart", "FragmentPath", "DropInPaths",
-        "NeedDaemonReload", "UnitFileState",
+        "NeedDaemonReload", "UnitFileState", "Job",
     )
     args = ["show", binding.unit]
     for prop in props:
@@ -780,6 +780,7 @@ def read_component_generation(
           and boot_state in {"enabled", "enabled-runtime", "disabled", "static", "indirect"}
           and fields["UnitFileState"] == boot_state
           and fields["NeedDaemonReload"] in {"yes", "no"}
+          and fields["Job"] in {"", "0"}
           and fields["MainPID"].isdigit() and fields["NRestarts"].isdigit(),
           "GENERATION_MANAGER_SCOPE")
     matches = [name for name, raw in (
@@ -912,6 +913,14 @@ class GenerationProgress:
     failed_start_reconciled: bool = False
 
 
+_GENERATION_ROLLBACK_PHASES = (
+    "GENERATION_ROLLBACK_STOP_INTENT", "GENERATION_ROLLBACK_BINDING_INTENT",
+    "GENERATION_ROLLBACK_RELOAD_INTENT", "GENERATION_ROLLBACK_START_INTENT",
+    "GENERATION_ROLLBACK_IDENTITY_VERIFIED", "GENERATION_ROLLBACK_SCOPE_VERIFIED",
+    "GENERATION_ROLLBACK_VERIFIED",
+)
+
+
 def generation_progress(phases: list[str]) -> GenerationProgress:
     """Parse the current intent ledger; flags never come from an operator CLI.
 
@@ -924,12 +933,7 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
     _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
     selected = started = loaded = accepted = binding_intent = False
     rollback_started = rolled_back = failed_start_reconciled = False
-    rollback_phases = (
-        "GENERATION_ROLLBACK_STOP_INTENT", "GENERATION_ROLLBACK_BINDING_INTENT",
-        "GENERATION_ROLLBACK_RELOAD_INTENT", "GENERATION_ROLLBACK_START_INTENT",
-        "GENERATION_ROLLBACK_IDENTITY_VERIFIED", "GENERATION_ROLLBACK_SCOPE_VERIFIED",
-        "GENERATION_ROLLBACK_VERIFIED",
-    )
+    rollback_phases = _GENERATION_ROLLBACK_PHASES
     rollback_offset = 0
     for phase in phases[1:]:
         _need(not accepted and not rolled_back, "GENERATION_JOURNAL_AFTER_TERMINAL")
@@ -981,15 +985,93 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
                               rollback_started, rolled_back, failed_start_reconciled)
 
 
+def _continue_generation_rollback(
+    io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
+    completed: int, prior: object,
+) -> None:
+    """Reconcile each durable rollback intent against the stopped-owner binding.
+
+    The prior generation was intentionally inactive. No start or readiness
+    command is appropriate for it. An already applied command is not replayed;
+    an unexpected physical state or pending systemd job blocks all mutations.
+    """
+    _need(0 <= completed <= len(_GENERATION_ROLLBACK_PHASES),
+          "GENERATION_ROLLBACK_PHASE_COUNT")
+    _need(io.reconcile(), "GENERATION_ROLLBACK_OUTCOME_UNKNOWN")
+    io.verify_neighbors(prior)
+
+    def readback() -> GenerationReadback:
+        return read_component_generation(io, boot_state=boot_state)
+
+    def intent(index: int) -> None:
+        if completed <= index:
+            _generation_record(record, _GENERATION_ROLLBACK_PHASES[index])
+
+    state = readback()
+    if completed <= 1:
+        _need(_selected_generation(state), "GENERATION_ROLLBACK_STOP_DRIFT")
+        intent(0)
+        if state.running or state.failed:
+            io.stop_owned()
+        io.prove_stopped()
+        state = readback()
+        _need(state == GenerationReadback("CANDIDATE", "CANDIDATE", False, False),
+              "GENERATION_ROLLBACK_STOP_UNVERIFIED")
+    else:
+        _need(not state.running and not state.failed, "GENERATION_ROLLBACK_STOP_DRIFT")
+        io.prove_stopped()
+
+    if completed <= 2:
+        if completed < 2 or state.disk == "CANDIDATE":
+            _need(state == GenerationReadback("CANDIDATE", "CANDIDATE", False, False),
+                  "GENERATION_ROLLBACK_BINDING_DRIFT")
+        intent(1)
+        if state.disk == "CANDIDATE":
+            io.switch(to_candidate=False)
+        state = readback()
+    _need(state.disk == "PRIOR" and not state.running and not state.failed,
+          "GENERATION_ROLLBACK_BINDING_UNVERIFIED")
+
+    if completed <= 3:
+        intent(2)
+        if state.reload_required:
+            io.reload()
+        state = readback()
+    _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+          "GENERATION_ROLLBACK_IDENTITY")
+    # The historical phase is retained for journal compatibility. The prior
+    # was stopped; the expected start action is a no-op, not systemctl start.
+    intent(3)
+    io.verify(candidate=False)
+    intent(4)
+    io.verify_rollback_scope()
+    intent(5)
+    io.verify_neighbors(prior)
+    _need(readback() == state, "GENERATION_ROLLBACK_FINAL_DRIFT")
+    intent(6)
+
+
+def resume_component_generation_rollback(
+    io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
+    phases: list[str],
+) -> None:
+    """Resume only the exact recorded rollback, never a new failed request."""
+    progress = generation_progress(phases)
+    _need(progress.rollback_started, "GENERATION_ROLLBACK_INTENT_REQUIRED")
+    cause_index = next(i for i, phase in enumerate(phases)
+                       if phase.startswith("GENERATION_ROLLBACK_CAUSE:"))
+    prior = io._preflight()
+    _continue_generation_rollback(
+        io, boot_state=boot_state, record=record,
+        completed=len(phases) - cause_index - 1, prior=prior,
+    )
+
+
 def rollback_component_generation(
     io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
     cause: str,
 ) -> None:
-    """Contain a proven technical candidate failure on the existing actuator.
-
-    Unknown physical state or missing journal prevents further commands.
-    No automatic retry of a partial rollback; reconcile its outcome first.
-    """
+    """Contain a proven failure and persist each recoverable rollback intent."""
     _need(re.fullmatch(r"[A-Z][A-Z0-9_]{2,159}", cause) is not None,
           "GENERATION_ROLLBACK_REASON")
     prior = io._preflight()
@@ -998,10 +1080,6 @@ def rollback_component_generation(
     _need(_selected_generation(state) and io.reconcile(),
           "GENERATION_ROLLBACK_OUTCOME_UNKNOWN")
     _generation_record(record, "GENERATION_ROLLBACK_CAUSE:" + cause)
-    _switch(io, lambda phase: _generation_record(record, "GENERATION_" + phase),
-            to_candidate=False, scope_only=True)
-    state = read_component_generation(io, boot_state=boot_state)
-    _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
-          "GENERATION_ROLLBACK_IDENTITY")
-    io.verify_neighbors(prior)
-    _generation_record(record, "GENERATION_ROLLBACK_VERIFIED")
+    _continue_generation_rollback(
+        io, boot_state=boot_state, record=record, completed=0, prior=prior,
+    )

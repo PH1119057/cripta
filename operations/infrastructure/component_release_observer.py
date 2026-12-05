@@ -55,6 +55,7 @@ from component_release_runtime import (
     component_release_root,
     generation_progress,
     read_component_generation,
+    resume_component_generation_rollback,
     retryable_verified_rollback,
     rollback_component_generation,
     select_component_generation,
@@ -1490,11 +1491,10 @@ def _run_fresh_observer_generation(
 
     preflight()
     if progress.rollback_started:
-        _need(progress.rolled_back, "OBSERVER_GENERATION_ROLLBACK_OUTCOME_UNKNOWN")
-        actual = read_component_generation(binding, boot_state=boot_state)
-        _need(actual.disk == actual.manager == "PRIOR" and not actual.running
-              and not actual.reload_required, "OBSERVER_GENERATION_ROLLBACK_DRIFT")
-        rollback_scope()
+        resume_component_generation_rollback(
+            binding, boot_state=boot_state, record=record,
+            phases=[row["phase"] for row in events],
+        )
         return "COMPONENT_GENERATION_ROLLED_BACK"
     selected = select_component_generation(
         binding, boot_state=boot_state, record=record,

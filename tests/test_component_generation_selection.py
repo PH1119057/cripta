@@ -22,6 +22,7 @@ class FakeGeneration:
         self.failed = False
         self.reload_required = False
         self.boot_state = "enabled"
+        self.job = ""
         self.calls = []
         self.events = []
         self.io.bindings = (runtime.UnitBinding(self.unit, self.old, self.new),)
@@ -60,7 +61,7 @@ class FakeGeneration:
                          + " ; ignore_errors=no ; start_time=[n/a] }",
             "FragmentPath": str(self.path), "DropInPaths": "",
             "NeedDaemonReload": "yes" if self.reload_required else "no",
-            "UnitFileState": self.boot_state,
+            "UnitFileState": self.boot_state, "Job": self.job,
         }
         return "\n".join(f"{k}={v}" for k, v in state.items())
 
