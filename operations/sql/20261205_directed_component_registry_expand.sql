@@ -271,6 +271,29 @@ CREATE TRIGGER generation_transition
     BEFORE INSERT OR UPDATE ON component_registry.deployment_generation
     FOR EACH ROW EXECUTE FUNCTION component_registry.check_generation_transition();
 
+-- A fresh registry may have no active generation before first activation.
+-- Once any activation has occurred, the transaction must end with one
+-- ACTIVE graph. A supersede+activate pair is permitted within that transaction,
+-- not as two independent commits. The partial unique index supplies at-most-one.
+CREATE FUNCTION component_registry.require_committed_active_graph()
+RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, component_registry AS $body$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM component_registry.deployment_generation
+        WHERE activated_at IS NOT NULL
+    ) AND NOT EXISTS (
+        SELECT 1 FROM component_registry.deployment_generation WHERE state = 'ACTIVE'
+    ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_ACTIVE_GRAPH_REQUIRED' USING ERRCODE = '23514';
+    END IF;
+    RETURN NULL;
+END
+$body$;
+CREATE CONSTRAINT TRIGGER committed_active_graph_required
+    AFTER INSERT OR UPDATE ON component_registry.deployment_generation
+    DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION component_registry.require_committed_active_graph();
+
 REVOKE ALL ON ALL TABLES IN SCHEMA component_registry FROM PUBLIC, cripta;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA component_registry FROM PUBLIC, cripta;
 GRANT USAGE ON SCHEMA component_registry TO cripta_component_registry_writer;
