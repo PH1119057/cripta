@@ -270,6 +270,7 @@ def test_committed_generation_cannot_be_left_without_active_graph(admin):
 
 
 def registry_plan(generation, previous=None, revision="a", rollback_of=None):
+    import importlib
     from datetime import UTC, datetime
 
     from bybit_workbench.component_compatibility_registry import (
@@ -280,8 +281,8 @@ def registry_plan(generation, previous=None, revision="a", rollback_of=None):
         ProvidedContract,
         RequiredContract,
     )
-    from component_registry_writer import build_plan
 
+    build_plan = importlib.import_module("component_registry_writer").build_plan
     provider = ComponentRelease("provider", revision, revision*40, revision*64, revision*64)
     consumer = ComponentRelease("consumer", "b", "b"*40, "b"*64, "b"*64)
     first = ContractVersion.parse("1.0.0")

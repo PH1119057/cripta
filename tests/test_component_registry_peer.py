@@ -2,31 +2,31 @@
 from __future__ import annotations
 
 import copy
+import importlib
+import os
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
 
-from bybit_workbench.component_compatibility_registry import (  # noqa: E402
-    ActiveSelection,
-    ComponentRelease,
-)
-from component_registry_peer import (  # noqa: E402
-    RegistryPeer,
-    decode_plan,
-    serve_request,
-    verified_peer_program,
-    wire_plan,
-)
-from component_registry_receipts import canonical  # noqa: E402
-from component_registry_writer import (  # noqa: E402
-    RegistryObservation,
-    RegistryWriteBlocked,
-    build_plan,
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+peer = importlib.import_module("component_registry_peer")
+receipts = importlib.import_module("component_registry_receipts")
+writer = importlib.import_module("component_registry_writer")
+
+RegistryPeer = peer.RegistryPeer
+decode_plan = peer.decode_plan
+serve_request = peer.serve_request
+verified_peer_program = peer.verified_peer_program
+wire_plan = peer.wire_plan
+canonical = receipts.canonical
+RegistryObservation = writer.RegistryObservation
+RegistryWriteBlocked = writer.RegistryWriteBlocked
+build_plan = writer.build_plan
 
 
 def plan():
@@ -119,3 +119,25 @@ def test_verified_child_program_has_exact_module_closure():
     compile(program, "<verified-peer-test>", "exec")
     with pytest.raises(RegistryWriteBlocked, match="MODULE_SCOPE"):
         verified_peer_program(sources[:-1])
+    if sys.platform != "linux":
+        return
+    import pwd
+
+    try:
+        postgres_uid = pwd.getpwnam("postgres").pw_uid
+    except KeyError:
+        postgres_uid = -1
+    if os.geteuid() == postgres_uid:
+        pytest.skip("never invoke production peer from postgres actor in unit test")
+    # Exercise the exact verified module-loading program. The actor guard
+    # must reject BEFORE connecting to any PostgreSQL instance.
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program], input=b"",
+        capture_output=True, cwd="/", timeout=15, check=False,
+    )
+    assert child.returncode == 0, child.stderr.decode()
+    reply = receipts.parse(child.stdout)
+    assert reply["status"] == "BLOCKED"
+    assert reply["code"] in (
+        "COMPONENT_REGISTRY_PEER_OS_ACTOR", "DB_OR_TRANSPORT_OUTCOME_UNVERIFIED",
+    )

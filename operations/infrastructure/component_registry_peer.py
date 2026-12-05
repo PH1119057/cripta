@@ -162,7 +162,9 @@ class RegistryPeer:
         reply = _bounded(self.runner(raw))
         if reply.get("status") == "BLOCKED":
             code = reply.get("code")
-            _need(isinstance(code, str) and _CODE.fullmatch(code) is not None,
+            _need(set(reply) == {"schema", "status", "code"}
+                  and type(reply["schema"]) is int and reply["schema"] == 1
+                  and isinstance(code, str) and _CODE.fullmatch(code) is not None,
                   "ERROR_FORMAT")
             raise RegistryWriteBlocked("COMPONENT_REGISTRY_PEER_" + code)
         _need(set(reply) == {"schema", "op", "status", "result"}
