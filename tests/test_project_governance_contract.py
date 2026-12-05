@@ -132,7 +132,14 @@ def test_security_is_mandatory_base_preread_and_all_current_docs_are_project_sou
 
     assert "`SECURITY*.md` — обязательный technical security baseline" in interaction
     bootstrap = _read("operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt")
-    if "## 3. Три РАБОЧИХ контура" in bootstrap:
+    current_workstream_heading = any(
+        marker in bootstrap
+        for marker in (
+            "## 3. Три РАБОЧИХ контура",
+            "## 3. Четыре WORKSTREAMS",
+        )
+    )
+    if current_workstream_heading:
         # New mandatory full-read: META + WORK + SECURITY, with INDEX routing.
         assert "docs/SECURITY.md" in work
         assert "docs/SECURITY.md" in index
@@ -343,7 +350,14 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
     assert len(template) <= 8000
     assert len(template.replace("\n", "\r\n")) <= 8000
 
-    if "## 3. Три РАБОЧИХ контура" in template:
+    current_workstream_heading = any(
+        marker in template
+        for marker in (
+            "## 3. Три РАБОЧИХ контура",
+            "## 3. Четыре WORKSTREAMS",
+        )
+    )
+    if current_workstream_heading:
         markers = (
             "Project Instructions ≤8000 символов",
             "Source ≤12 файлов (сейчас 11)",
@@ -360,6 +374,7 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
             "DOCS",
             "CORE",
             "RESEARCH",
+            "MAINTENANCE",
         )
     else:
         markers = (
@@ -377,6 +392,41 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
     assert "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt" in index
     assert "derived UI bootstrap artifact" in index
     assert len(ACTIVE_PROJECT_SOURCE_FAMILIES) == 11
+
+
+def test_maintenance_workstream_is_canonical_but_not_claimed_implemented() -> None:
+    development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
+    index = _read("docs/DOCUMENTATION_INDEX_RU.md")
+    interaction = _read("docs/CHATGPT_INTERACTION_RULES_RU.md")
+    work = _read("docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md")
+    readme = _read("README.md")
+    agents = _read("AGENTS.md")
+    bootstrap = _read("operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt")
+
+    for content in (interaction, work, index, readme, agents, bootstrap):
+        assert "MAINTENANCE" in content
+
+    for path in (
+        "operations/maintenance/**",
+        "tests/maintenance/**",
+        "scripts/maintenance/**",
+        ".github/scripts/maintenance/**",
+        ".github/workflows/maintenance-*.yml",
+    ):
+        assert path in development
+
+    for token in (
+        "MAINTENANCE_CANON=YES",
+        "MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED",
+        "MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED",
+    ):
+        assert token in development
+        assert token in index
+
+    assert "SOURCE MERGED" in development
+    assert "!= MAINTENANCE TOOL INSTALLED" in development
+    assert "!= MAINTENANCE JOB AUTHORIZED" in development
+    assert "MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE" in development
 
 
 def test_default_ci_workflows_do_not_run_windows_jobs() -> None:

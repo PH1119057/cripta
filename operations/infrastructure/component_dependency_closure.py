@@ -1,0 +1,278 @@
+"""Immutable dependency bundles, owned by the existing release controller.
+
+The controller holds the release lock and admits the package inputs, staging
+directory and dependency parent. No system package, service or DB writes here.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+from collections.abc import Mapping
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+_MANIFEST = "DEPENDENCY_MANIFEST.json"
+_PYTHON = "usr/bin/python3.12"
+_LOADER = "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+_LAUNCHER = "usr/bin/python"
+_SHA = re.compile(r"[a-f0-9]{64}\Z")
+_NAME = re.compile(r"[A-Za-z0-9_.+@-]+\Z")
+_LIMIT = 1024**3
+LAUNCHER = b"""#!/bin/sh
+set -eu
+case "$0" in /*) ;; *) exit 126 ;; esac
+bin=${0%/*}
+unset LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH PYTHONHOME
+exec "$bin/../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" --inhibit-cache \
+    --library-path "$bin/../lib/x86_64-linux-gnu" --argv0 "$0" "$bin/python3.12" "$@"
+"""
+
+
+class DependencyClosureBlocked(RuntimeError):
+    pass
+
+
+def _need(ok: bool, reason: str) -> None:
+    if not ok:
+        raise DependencyClosureBlocked("COMPONENT_DEPENDENCY_" + reason)
+
+
+def digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _valid_path(name: str) -> bool:
+    p = PurePosixPath(name)
+    return (not p.is_absolute() and p.as_posix() == name and bool(p.parts)
+            and all(x not in (".", "..") and _NAME.fullmatch(x) for x in p.parts)
+            and name != _MANIFEST)
+
+
+def _records(raw: bytes, expected: str) -> dict[str, Any]:
+    _need(_SHA.fullmatch(expected) is not None and 0 < len(raw) <= 8 * 1024**2
+          and digest(raw) == expected, "MANIFEST_DIGEST")
+    data = json.loads(raw)
+    _need(isinstance(data, dict) and set(data) == {"schema", "inputs", "files"}
+          and type(data["schema"]) is int and data["schema"] == 1
+          and canonical(data) == raw, "MANIFEST_SCHEMA")
+    inputs = data["inputs"]
+    _need(isinstance(inputs, dict) and bool(inputs) and all(
+        _NAME.fullmatch(k) and isinstance(v, str) and _SHA.fullmatch(v)
+        for k, v in inputs.items()
+    ), "INPUT_IDENTITY")
+    files = data["files"]
+    _need(isinstance(files, dict) and 0 < len(files) <= 20000
+          and {_PYTHON, _LOADER, _LAUNCHER} <= files.keys(), "FILE_SET")
+    for name, row in files.items():
+        _need(_valid_path(name) and isinstance(row, dict)
+              and set(row) == {"sha256", "size", "mode"}, "FILE_RECORD")
+        _need(isinstance(row["sha256"], str) and _SHA.fullmatch(row["sha256"]) is not None
+              and type(row["size"]) is int and 0 <= row["size"] <= _LIMIT
+              and type(row["mode"]) is int and row["mode"] in (0o444, 0o555), "FILE_RECORD")
+    _need(sum(r["size"] for r in files.values()) <= _LIMIT, "SIZE_LIMIT")
+    _need(all(files[p]["mode"] == 0o555 for p in (_PYTHON, _LOADER, _LAUNCHER))
+          and files[_LAUNCHER]["sha256"] == digest(LAUNCHER), "LAUNCHER_IDENTITY")
+    return files
+
+
+def _directory(path: Path, uid: int, *, sealed: bool = False) -> None:
+    st = path.lstat()
+    _need(path.is_absolute() and path.resolve() == path and stat.S_ISDIR(st.st_mode)
+          and st.st_uid == uid and not st.st_mode & 0o022, "DIRECTORY")
+    if sealed:
+        _need(stat.S_IMODE(st.st_mode) == 0o555, "DIRECTORY_MODE")
+
+
+def _tree(root: Path, files: Mapping[str, Any], uid: int, *, sealed: bool) -> None:
+    _directory(root, uid, sealed=sealed)
+    found: set[str] = set()
+    expected_dirs = {p.as_posix() for name in files for p in PurePosixPath(name).parents
+                     if p.as_posix() != "."}
+    seen_dirs: set[str] = set()
+    for base, dirs, names in os.walk(root, followlinks=False):
+        for name in dirs:
+            path = Path(base) / name
+            _directory(path, uid, sealed=sealed)
+            seen_dirs.add(path.relative_to(root).as_posix())
+        for name in names:
+            path = Path(base) / name
+            rel = path.relative_to(root).as_posix()
+            st = path.lstat()
+            _need(stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_nlink == 1
+                  and not st.st_mode & 0o022, "FILE_TYPE_OWNER")
+            if sealed and rel == _MANIFEST:
+                _need(stat.S_IMODE(st.st_mode) == 0o444, "MANIFEST_MODE")
+                continue
+            _need(rel in files and rel not in found, "UNEXPECTED_FILE")
+            row = files[rel]
+            _need(st.st_size == row["size"] and _file_digest(path) == row["sha256"], "FILE_BYTES")
+            if sealed:
+                _need(stat.S_IMODE(st.st_mode) == row["mode"], "FILE_MODE")
+            found.add(rel)
+    _need(found == set(files) and seen_dirs == expected_dirs, "TREE_INCOMPLETE")
+
+
+def _sync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def verify_bundle(parent: Path, expected: str, *, owner_uid: int = 0) -> Path:
+    _need(_SHA.fullmatch(expected) is not None, "DIGEST")
+    _directory(parent, owner_uid)
+    root = parent / expected
+    _directory(root, owner_uid, sealed=True)
+    path = root / _MANIFEST
+    st = path.lstat()
+    _need(stat.S_ISREG(st.st_mode) and st.st_uid == owner_uid and st.st_nlink == 1
+          and stat.S_IMODE(st.st_mode) == 0o444 and st.st_size <= 8 * 1024**2, "MANIFEST_FILE")
+    _tree(root, _records(path.read_bytes(), expected), owner_uid, sealed=True)
+    return root
+
+
+def prepare_bundle(
+    source: Path, parent: Path, raw: bytes, expected: str, *, owner_uid: int = 0,
+) -> Path:
+    """Seal a reviewed materialized input; existing bundles are never edited."""
+    _need(os.geteuid() == owner_uid, "WRITER_ACTOR")
+    _directory(parent, owner_uid)
+    files = _records(raw, expected)
+    _tree(source, files, owner_uid, sealed=False)
+    target = parent / expected
+    if target.exists() or target.is_symlink():
+        return verify_bundle(parent, expected, owner_uid=owner_uid)
+    stage = Path(tempfile.mkdtemp(prefix=".dependency-", dir=parent))
+    try:
+        for name, row in sorted(files.items()):
+            path = stage / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with (source / name).open("rb") as src, path.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fchmod(dst.fileno(), row["mode"])
+                os.fsync(dst.fileno())
+        with (stage / _MANIFEST).open("xb") as dst:
+            dst.write(raw)
+            dst.flush()
+            os.fchmod(dst.fileno(), 0o444)
+            os.fsync(dst.fileno())
+        dirs = sorted((p for p in stage.rglob("*") if p.is_dir()),
+                      key=lambda p: len(p.parts), reverse=True)
+        for path in [*dirs, stage]:
+            path.chmod(0o555)
+            _sync(path)
+        _tree(stage, files, owner_uid, sealed=True)
+        _need(not target.exists() and not target.is_symlink(), "PUBLISH_RACE")
+        os.rename(stage, target)
+        _sync(parent)
+        return verify_bundle(parent, expected, owner_uid=owner_uid)
+    finally:
+        if stage.exists():
+            stage.chmod(0o700)
+            for path in stage.rglob("*"):
+                if path.is_dir():
+                    path.chmod(0o700)
+            shutil.rmtree(stage)
+
+
+def _ticks(proc: Path) -> str:
+    return (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+
+
+def verify_loaded(root: Path, pid: int) -> None:
+    """ELF mapping readback; the controller independently verifies PID scope."""
+    _need(type(pid) is int and pid > 0, "PID")
+    proc = Path("/proc") / str(pid)
+    ticks = _ticks(proc)
+    _need(os.readlink(proc / "exe") == str(root / _LOADER), "LOADER")
+    mapped: set[Path] = set()
+    for line in (proc / "maps").read_text().splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6 or not fields[5].startswith("/") or fields[4] == "0":
+            continue
+        _need(not fields[5].endswith(" (deleted)"), "DELETED_MAPPING")
+        path = Path(fields[5])
+        major, minor = (int(n, 16) for n in fields[3].split(":"))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            _need(stat.S_ISREG(st.st_mode) and
+                  (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+                  == (major, minor, int(fields[4])), "MAPPING_IDENTITY")
+            if handle.read(4) == b"\x7fELF":
+                _need(path.is_relative_to(root) and path.resolve() == path, "EXTERNAL_ELF")
+                mapped.add(path)
+    _need({root / _LOADER, root / _PYTHON} <= mapped
+          and _ticks(proc) == ticks, "LOADED_IDENTITY")
+
+
+class DependencyRegistryWriter:
+    """Controller admission around the existing registry writer, no new DB actor."""
+
+    def __init__(self, writer: Any, parent: Path, *, owner_uid: int = 0):
+        self._writer = writer
+        self.parent = parent
+        self.owner_uid = owner_uid
+
+    def prepare_dependency(self, source: Path, raw: bytes, expected: str) -> Path:
+        return prepare_bundle(source, self.parent, raw, expected, owner_uid=self.owner_uid)
+
+    def _roots(self, index: bytes | None) -> dict[str, Path]:
+        if index is None:
+            return {}
+        return {
+            component: verify_bundle(
+                self.parent, member["release"]["dependency_closure_digest"],
+                owner_uid=self.owner_uid,
+            )
+            for component, member in json.loads(index)["members"].items()
+        }
+
+    def _loaded(self, index: bytes | None, pids: Mapping[str, tuple[int, ...]]) -> None:
+        roots = self._roots(index)
+        flat = [pid for group in pids.values() for pid in group]
+        _need(set(pids) == set(roots) and all(pids.values()) and len(flat) == len(set(flat)),
+              "PROCESS_SCOPE")
+        for component, root in roots.items():
+            for pid in pids[component]:
+                verify_loaded(root, pid)
+
+    def prepare(self, plan: Any) -> str:
+        self._roots(plan.index)
+        return self._writer.prepare(plan)
+
+    def begin_activation(self, plan: Any) -> bytes:
+        self._roots(plan.index)
+        return self._writer.begin_activation(plan)
+
+    def activate(
+        self, plan: Any, *, verified_physical_index: bytes,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        _need(plan.index == verified_physical_index, "PHYSICAL_INDEX")
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.activate(plan, verified_physical_index=verified_physical_index)
+
+    def reconcile(
+        self, *, verified_physical_index: bytes | None,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.reconcile(verified_physical_index=verified_physical_index)

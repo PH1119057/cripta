@@ -1231,9 +1231,14 @@ def _load_registry_writer(
     )
     sources = tuple((name, git_bytes("show", reviewed_main + ":" + path))
                     for name, path in paths)
+    host_source = (
+        "component_dependency_closure",
+        git_bytes("show", reviewed_main +
+                  ":operations/infrastructure/component_dependency_closure.py"),
+    )
     loaded = []
     try:
-        for name, data in sources:
+        for name, data in (*sources, host_source):
             _need(name not in sys.modules and 0 < len(data) <= 1024*1024,
                   "REGISTRY_MODULE_IDENTITY")
             module = types.ModuleType(name)
@@ -1245,9 +1250,12 @@ def _load_registry_writer(
         writer = sys.modules["component_registry_writer"]
         receipts = sys.modules["component_registry_receipts"]
         source_check()
-        return writer.RegistryWriter(
+        backend = writer.RegistryWriter(
             peer.RegistryPeer(peer.local_runner(sources)),
             receipts.ReceiptDirectory(root, owner_uid=0),
+        )
+        return sys.modules[host_source[0]].DependencyRegistryWriter(
+            backend, _COMPONENTS / "dependencies", owner_uid=0,
         )
     except BaseException:
         for name in reversed(loaded):

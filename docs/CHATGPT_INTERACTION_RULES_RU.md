@@ -1,7 +1,7 @@
 # CRIPTA — правила взаимодействия ChatGPT с владельцем
 
-**Версия:** 1.17
-**Дата:** 2026-12-03
+**Версия:** 1.19
+**Дата:** 2026-12-05
 **Статус:** обязательный канонический META-контракт взаимодействия
 
 Этот документ регулирует способ совместной работы владельца проекта и ChatGPT.
@@ -359,9 +359,9 @@ CANON UPDATE
 
 Новый чат при продолжении разработки, research или документации после mandatory/routed pre-read обязан **сначала найти предыдущее незавершённое задание**, а не автоматически создавать другую ветку. Exact task/Issue/PR, GitHub branches и server worktrees/dirty state/job проверяются по `DEVELOPMENT_RELEASE §50.4`. GitHub branch без локальных байтов не является полным WIP snapshot; память/старые чаты не подтверждают current статус. При неоднозначности — HARD_STOP для mutation и owner decision. Тот же worktree продолжать только после actor/writer/job verification. Не смешивать task continuity с принятием исторических файлов за current canon.
 
-# 17. Трёхконтурное чтение и запрет необоснованного отказа — OWNER DIRECTION 2026-11-14
+# 17. Четыре workstreams и запрет необоснованного отказа — OWNER DIRECTION 2026-11-14 / 2026-12-05
 
-Организационные контуры `DOCS / CORE / RESEARCH` из DEVELOPMENT_RELEASE §50 определяют маршрут работы, а не изменяют пять верхнеуровневых слоёв ARCH §1. `SECURITY.md` — единый общий baseline; копировать его полный текст в остальные документы не нужно.
+Организационные workstreams `DOCS / CORE / RESEARCH / MAINTENANCE` из DEVELOPMENT_RELEASE §50 определяют маршрут работы, а не изменяют пять верхнеуровневых слоёв ARCH §1. `MAINTENANCE` означает isolated operational utility development, а не разрешение на cleanup/DB/service mutation. `SECURITY.md` — единый общий baseline; копировать его полный текст в остальные документы не нужно.
 
 ## 17.0 Доверие к действующим рабочим источникам
 
@@ -377,7 +377,7 @@ Project Source не является конкурирующим каноном, 
 
 ## 17.2 Перед каждым содержательным запросом
 
-Определить DOCS/CORE/RESEARCH, read-only либо mutation и применимый маршрут. Проверить GitHub main HEAD; при изменении SHA установить изменившиеся релевантные документы и перечитать их. При том же SHA, task, actor, target paths и unchanged contract не повторять полное чтение уже проверенных разделов внутри чата. При смене route, новой правовой/технической границе или отказе — targeted re-read. Memory, Project Source и старые чаты не являются current server/GitHub truth; недоступное verification помечать `NOT CHECKED HERE`, не выдумывать.
+Определить DOCS/CORE/RESEARCH/MAINTENANCE, read-only либо mutation и применимый маршрут. Проверить GitHub main HEAD; при изменении SHA установить изменившиеся релевантные документы и перечитать их. При том же SHA, task, actor, target paths и unchanged contract не повторять полное чтение уже проверенных разделов внутри чата. При смене route, новой правовой/технической границе или отказе — targeted re-read. Memory, Project Source и старые чаты не являются current server/GitHub truth; недоступное verification помечать `NOT CHECKED HERE`, не выдумывать.
 
 ## 17.3 Перед отказом, возражением или сообщением о невозможности
 
@@ -404,6 +404,12 @@ runtime behavior/stability и не закрыта. До mutation обязате�
 EVENT -> OWNER -> INPUT/IPC/TABLE -> LOCK/GATE -> MUTATION -> EVIDENCE ->
 NEXT OWNER. Safety incident допускает только bounded containment, не второй
 repair.
+
+Это ограничение локально для одной CORE repair-chain одного исполнителя. Оно
+не означает, что GitHub `main` «занят», и не блокирует отдельные `docs/*`,
+`research/*`, `maintenance/*` или непересекающиеся workstreams других task owners/executors.
+Продвижение `main` требует refresh/reconcile ветки и проверки фактических
+конфликтов, а не ожидания завершения любой другой задачи.
 
 Для длинной разработки owner-facing checkpoint начинается с
 Проблема / Что делаю / Ожидаемый результат, а заканчивается явным

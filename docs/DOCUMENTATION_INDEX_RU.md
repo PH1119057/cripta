@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.76
+**Версия:** 3.78
 **Дата:** 2026-12-05
 **Статус:** канонический индекс документации
 
@@ -104,7 +104,11 @@ Base new-chat reading contract — OWNER DIRECTION 2026-11-14:
 - INDEX §1–9 mandatory to choose the exact current owner / task route; INDEX §17 additionally before any documentation change.
 - ROUTED TARGET: ARCH (ownership/architecture), GLOSSARY (exact terms/tokens), MAP (actual current actor/path/release/status), TC / OBS (Core subject), DEV (Git/PostgreSQL/server mutation/deploy), RESEARCH_COMPUTE (Research). Read all affected routes for cross-contour work, but do not reread unchanged full documents on every reply.
 - Every substantive turn: check GitHub main SHA; reread modified relevant docs if SHA moved, reuse already-checked sections for unchanged SHA/task. Before refusal / rights objection: **select operation owner first (DEV §13.1)**, then META §17.3 + DEV §19.5–19.6 + MAP §1.4 and live tool/actor/DB/authorization evidence. Test fixture grants, canonical SQL grants, production ACL and transaction-concurrency behavior remain separate facts.
-- Three process workstreams DOCS / CORE / RESEARCH (DEV §50) are not the five product architecture layers (ARCH §1). SECURITY remains one global canon without copying full text.
+- Four process workstreams DOCS / CORE / RESEARCH / MAINTENANCE (DEV §50) are not the five product architecture layers (ARCH §1). MAINTENANCE is isolated operational utility source, not authorization to execute cleanup/DB/service mutation. SECURITY remains one global canon without copying full text.
+- Single-task CORE repair is an executor/task-chain mutex, not a repository or
+  `main` mutex. Independent DOCS/RESEARCH/MAINTENANCE and non-overlapping workstreams may
+  proceed concurrently; remote `main` movement requires branch reconciliation,
+  not waiting for an unrelated task (DEV §47, §50, §52.8–52.10).
 - Project Source matching main: working current copy to read/apply, not a conflicting second canon. Memory/old chats retain owner decisions and task continuity, not live runtime/ACL evidence.
 - Owner one-off internal workflow exception: META §4.1; follow execution by the one question whether permanent canon update is required. Actual security, LIVE and architecture gates stay in force.
 - Long research jobs independent of SentinelX tool invocation: RESEARCH_COMPUTE §8.1 / DEV §19.5.1; approved durable server runner/job only.
@@ -117,6 +121,9 @@ Then route:
   docs/DEVELOPMENT_RELEASE_RULES_RU*.md
 - research / replay / OOS / holdout / large data / long compute / data forensic ->
   docs/RESEARCH_COMPUTE_RULES_RU*.md
+- operational maintenance utility / retention / compaction / backup verification /
+  disk-WAL-log-cache housekeeping -> docs/DEVELOPMENT_RELEASE_RULES_RU*.md;
+  additionally ARCH/OBS/TC when the utility touches their owned data/contracts;
 - любой server-side script/service/job, который пишет на filesystem или меняет
   effective actor -> дополнительно docs/DEVELOPMENT_RELEASE_RULES_RU*.md
   (§5.1 и §19.1–19.4) + current server profile из
@@ -608,7 +615,7 @@ Documentation cleanup не имеет права молча превращать
 
 ```text
 CURRENT_GITHUB_MAIN_VERIFIED
-THREE_CONTOUR_READING_AND_REFRESH_GATE
+FOUR_WORKSTREAM_READING_AND_REFRESH_GATE
 NO_UNVERIFIED_REFUSAL_GATE
 ROOT_BOOTSTRAP_LINKS
 PROJECT_SOURCE_SET
@@ -767,10 +774,44 @@ mutation-задачи. Audit обязан отделять proven от not-prove
 long-task checkpoints используют Проблема / Что делаю / Ожидаемый результат
 и явный конечный status.
 
+Это serialization одной CORE repair-chain конкретного executor/task owner, а
+не repository-wide lock. Открытая CORE-ветка, PR или незавершённый runtime gate
+не делают `main` «занятым» для независимого DOCS/RESEARCH/MAINTENANCE либо иного
+непересекающегося workstream. Такие ветки синхронизируются с новым `main` перед
+merge и останавливаются только на фактическом конфликте/общем deploy lock.
+
 META §17.5 и WORK §13 только маршрутизируют правило; README / AGENTS /
 Project Instructions bootstrap синхронизированы в этом documentation cycle.
 Active 11-file Project Source set, routing, architecture, Strategy, LIVE, DB
 roles и runtime не изменяются.
+
+## 17.13 Independent MAINTENANCE workstream — OWNER DECISION 2026-12-05
+
+Canonical owner: DEVELOPMENT_RELEASE §50.1. MAINTENANCE is the fourth process
+workstream for isolated non-trading operational utilities under exact target
+paths; it is not a sixth product architecture layer, permanent branch, separate
+repository authority or permission to execute destructive work. Existing
+maintenance-like CORE files remain CORE until a separately tested migration.
+
+Source merge, tool installation, job authorization and verified execution are
+four different states. Retention/compaction/cleanup still obey exact actor,
+permissions, backup/rollback, locks, ARCH §61 and server/DB mutation gates.
+Shared runtime/dependencies/migrations/Release Controller changes remain
+CORE/cross-contour.
+
+This docs merge does not implement the branch classifier, scope tests,
+maintenance CI or generic component rail. Required next CORE changeset:
+scope-checker + positive/negative tests + independent install/rollback rail.
+Until that runtime/tooling acceptance:
+
+```text
+MAINTENANCE_CANON=YES
+MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED
+MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED
+```
+
+Current Project Source remains 11 files; no new root directory, service,
+permission, production job, data deletion, deploy or LIVE change is created.
 
 # 18. Observation contour / capability-conservation revision — 2026-10-02
 

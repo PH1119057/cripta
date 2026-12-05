@@ -27,7 +27,7 @@ HARD GATE для нового чата/задачи: META §17.6 требует 
 NOT_CHECKED_HERE; без него не начинать code/DB/service mutation и не объявлять
 исправление проверенным. CI/commit/deploy/PID не являются E2E proof (DEV §52).
 
-Для нового чата: целиком `docs/CHATGPT_INTERACTION_RULES_RU*.md`, `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md`, `docs/SECURITY.md`; INDEX §1–9 для authority/route и §17 перед docs mutation. Project Source matching main — рабочая копия current docs; memory/past chats = owner decisions/continuity, не live runtime proof. ARCH/GLOSSARY/MAP/routed docs — точные релевантные разделы по DOCS/CORE/RESEARCH, а не весь набор при каждой реплике.
+Для нового чата: целиком `docs/CHATGPT_INTERACTION_RULES_RU*.md`, `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md`, `docs/SECURITY.md`; INDEX §1–9 для authority/route и §17 перед docs mutation. Project Source matching main — рабочая копия current docs; memory/past chats = owner decisions/continuity, не live runtime proof. ARCH/GLOSSARY/MAP/routed docs — точные релевантные разделы по DOCS/CORE/RESEARCH/MAINTENANCE, а не весь набор при каждой реплике.
 
 Перед каждым содержательным ответом: current GitHub SHA, task route, свежесть релевантного канона. До отказа/спора о правах — **сначала выбрать штатный actor по операции (DEV §13.1)**, затем META §17.3 + DEV §19.5–19.6 + MAP §1.4 + actual capabilities / effective actor / DB grants / project authorization. Test fixture grants ≠ canonical SQL grants ≠ production ACL; race ≠ permission fault. Уже данное owner approval не спрашивать повторно без отдельного обязательного gate. Разовое внутреннее process exception — META §4.1; после исполнения спросить, сохранить ли в каноне. Long research runs — независимый approved server job по RESEARCH §8.1 / DEV §19.5.1, не SentinelX tool session.
 
@@ -180,12 +180,20 @@ Recovery/reconnect tasks require ARCH + TRADING_CONTOUR + GLOSSARY + DEVELOPMENT
 Каждая задача — отдельный актуальный-base worktree и scoped branch:
 `research/*` для `research/**` / `tests/research/**` /
 `scripts/research/**`; `docs/*` только для canonical docs и bootstrap;
-`core/*` для executable code / tests / CI. Cross-contour `cross/*`
+`core/*` для shared/application executable code / tests / CI;
+`maintenance/*` — только для exact isolated maintenance target paths после
+внедрения scope enforcement по DEV §50.1. Cross-contour `cross/*`
 требует явного OWNER DECISION и review marker. Никогда не добавлять
 посторонние files, не обходить gate сменой branch name; не выполнять
 source-sync или deploy из isolated research worktree. Owner правил:
 `docs/DEVELOPMENT_RELEASE_RULES_RU.md §50`; research publication:
 `docs/RESEARCH_COMPUTE_RULES_RU.md §24`.
+
+Открытая ветка/PR другого scope не делает `main` занятым. Независимые
+workstreams идут параллельно; движение remote `main` требует refresh/reconcile
+ветки и affected checks, а не ожидания чужой задачи. Блокируют только
+фактическое пересечение файлов/контрактов, та же task/worktree/publisher
+identity, required GitHub gate либо общий production deploy lock.
 
 ## Repository root topology
 
@@ -211,7 +219,19 @@ CORE mutation следует DEVELOPMENT_RELEASE §52.8–52.11: одна active
 causal map до mutation, unrelated findings только Fix list / tech debt, никаких
 попутных repairs. Новый независимый fix запрещён до merge + exact deploy +
 runtime behavior/stability + закрытия текущей задачи; safety exception =
-bounded containment only. Audit показывает proven и not-proven paths.
+bounded containment only. Это mutex одной CORE repair-chain одного executor,
+а не repository-wide lock: отдельные DOCS/RESEARCH/MAINTENANCE и непересекающиеся
+workstreams других task owners/executors не блокируются. Audit показывает
+proven и not-proven paths.
+
+## MAINTENANCE workstream
+
+MAINTENANCE — четвёртый process workstream, не architecture layer и не
+долгоживущая ветка. Exact target paths, исключения и staged enablement — DEV
+§50.1. Publication/install/job authorization/execution различаются. До
+отдельного CORE changeset scope checker и component rail остаются
+`NOT_IMPLEMENTED`; docs merge не разрешает destructive cleanup, DB/service
+mutation или обход текущего scope gate.
 
 ## Git housekeeping checkpoint — 2026-10-22
 
