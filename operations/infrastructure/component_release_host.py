@@ -577,6 +577,59 @@ def _fresh_backup() -> dict[str, Any]:
     return marker
 
 
+def _release_backup(
+    component: str, baseline: str, *, prior_manifest_sha256: str | None,
+) -> dict[str, Any]:
+    """Reference an already verified immutable predecessor, not a system dump.
+
+    Caller has verified the complete prior closure and dependency identity
+    under the release lock. The legacy first-adoption path has not yet proved
+    that independent rollback scope; preserve its existing backup gate.
+    """
+    _need(component in ("PRIVATE_RUNTIME", "ENTRY_OBSERVER")
+          and _SHA.fullmatch(baseline) is not None, "ROLLBACK_REFERENCE_SCOPE")
+    if prior_manifest_sha256 is None:
+        return _fresh_backup()
+    _need(_DIGEST.fullmatch(prior_manifest_sha256) is not None,
+          "ROLLBACK_REFERENCE_DIGEST")
+    root = component_release_root(component, baseline)
+    _protected(root, directory=True)
+    marker = root / "INSTALLED_COMMIT"
+    manifest = root / "COMPONENT_MANIFEST.json"
+    _protected(marker)
+    _protected(manifest)
+    _need(marker.read_bytes() == (baseline + "\n").encode("ascii"),
+          "ROLLBACK_REFERENCE_COMMIT")
+    _need(_hash(manifest.read_bytes()) == prior_manifest_sha256,
+          "ROLLBACK_REFERENCE_MANIFEST")
+    return {
+        "mode": "COMPONENT_IMMUTABLE_REFERENCE",
+        "component": component,
+        "prior_commit": baseline,
+        "prior_root": str(root),
+        "prior_manifest_sha256": prior_manifest_sha256,
+        "db_scope": ("NONE" if component == "PRIVATE_RUNTIME"
+                     else "APPEND_ONLY_ADOPTION_RECONCILIATION"),
+    }
+
+
+def _verify_rollback_checkpoint(
+    root: Path, manifest: bytes, bindings: dict[str, bytes],
+) -> None:
+    """Verify only the durable files owned by this release attempt."""
+    _protected(root, directory=True)
+    _protected(root / "manifest.json")
+    _need((root / "manifest.json").read_bytes() == manifest,
+          "ROLLBACK_CHECKPOINT_MANIFEST")
+    _need(bool(bindings), "ROLLBACK_CHECKPOINT_BINDINGS")
+    for name, expected in bindings.items():
+        _need(Path(name).name == name and name not in ("", ".", "..", "manifest.json"),
+              "ROLLBACK_CHECKPOINT_SCOPE")
+        path = root / name
+        _protected(path)
+        _need(path.read_bytes() == expected, "ROLLBACK_CHECKPOINT_BINDING")
+
+
 def _cripta_read(
     root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
     observer_signed: bool = False,
@@ -1373,8 +1426,14 @@ def run_component_release(
         _need(_SHA.fullmatch(legacy_commit) is not None, "LEGACY_BASELINE_DRIFT")
         legacy = _LEGACY / "releases" / legacy_commit
         _need((_LEGACY / "current").resolve() == legacy, "LEGACY_BASELINE_DRIFT")
+        prior_manifest_sha256 = None
         if successor:
             prior_root = _verify_prior_successor(plan, reviewed_main, git_bytes, state_root, units)
+            # Exact predecessor closure/manifest was verified against its
+            # accepted journal under this same exclusive release lock.
+            prior_manifest_sha256 = _hash(
+                (prior_root / "COMPONENT_MANIFEST.json").read_bytes(),
+            )
         else:
             _need(legacy_commit == plan["baseline"], "LEGACY_BASELINE_DRIFT")
             prior_root = legacy
@@ -1383,7 +1442,9 @@ def run_component_release(
             for path in (_PRIVATE, *_SHARED):
                 _need((prior_root / path).read_bytes()
                       == git_bytes("show", plan["baseline"] + ":" + path), "LEGACY_CODE_DRIFT")
-        backup = _fresh_backup()
+        backup = _release_backup(
+            "PRIVATE_RUNTIME", plan["baseline"], prior_manifest_sha256=prior_manifest_sha256,
+        )
         helper_main = plan["helper_commit"] if successor else reviewed_main
         root, files, manifest = prepare_candidate(plan, helper_main, git_bytes, gid)
         _candidate_import(root)
@@ -1418,17 +1479,22 @@ def run_component_release(
         backup_dir = _attempt_backup(backup_root, request_sha, attempt)
         backup_dir.mkdir(mode=0o700)
         _syncdir(backup_root)
-        for unit, data in previous.items():
-            _write(backup_dir / (unit + ".prior.json"), _json({
+        prior_bindings = {
+            unit + ".prior.json": _json({
                 "binding_hex": data.hex() if data is not None else None,
                 "unit": _unit(unit),
-            }), 0, 0o600)
-        _write(backup_dir / "manifest.json", _json({
+            }) for unit, data in previous.items()
+        }
+        for name, data in prior_bindings.items():
+            _write(backup_dir / name, data, 0, 0o600)
+        backup_manifest = _json({
             "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
             "candidate_sha256": _hash(manifest), "backup": backup, "neighbors": neighbors,
             "dependent_identity": dependent_identity,
-        }), 0, 0o600)
+        })
+        _write(backup_dir / "manifest.json", backup_manifest, 0, 0o600)
         _syncdir(backup_dir)
+        _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
         if attempt == 1:
             _write(journal, _json({"phase": "ADMISSION", "main": reviewed_main,
                                    "request_sha256": request_sha}) + b"\n", 0, 0o600)
@@ -1450,6 +1516,12 @@ def run_component_release(
 
         def preflight() -> object:
             source_check()
+            _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
+            if successor:
+                _need(_release_backup(
+                    "PRIVATE_RUNTIME", plan["baseline"],
+                    prior_manifest_sha256=prior_manifest_sha256,
+                ) == backup, "ROLLBACK_REFERENCE_DRIFT")
             _verify_artifact(root, files, plan["dependency_fingerprint"], manifest)
             if successor:
                 _protected(marker)

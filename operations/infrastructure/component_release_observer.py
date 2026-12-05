@@ -30,7 +30,7 @@ import observer_retained_resume_865 as retained
 from component_release_host import (
     _ENV,
     _cripta_read,
-    _fresh_backup,
+    _release_backup,
     _hash,
     _json,
     _loaded,
@@ -42,6 +42,7 @@ from component_release_host import (
     _record,
     _syncdir,
     _unit,
+    _verify_rollback_checkpoint,
     _verify_venv,
     _write,
     archive_files,
@@ -1196,7 +1197,10 @@ def run_observer_release(
     else:
         new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
     candidate_manifest_sha = _hash((root / "COMPONENT_MANIFEST.json").read_bytes())
-    backup = _fresh_backup()
+    prior_manifest_sha256 = plan["baseline_manifest_sha256"] if successor else None
+    backup = _release_backup(
+        "ENTRY_OBSERVER", plan["baseline"], prior_manifest_sha256=prior_manifest_sha256,
+    )
     _socket_preflight()
     initial = read_db()
     if successor and not adopted_resume:
@@ -1260,15 +1264,18 @@ def run_observer_release(
     retained.validate_retained(initial, evidence, technical_retained=True)
     backup_dir = _observer_backup(backup_root, request_sha, attempt)
     backup_dir.mkdir(mode=0o700)
+    prior_bindings = {"prior.service": old}
     _write(backup_dir / "prior.service", old, 0, 0o400)
-    _write(backup_dir / "manifest.json", _json({
+    backup_manifest = _json({
         "main": reviewed_main, "backup": backup, "prior_unit_sha256": _hash(old),
         "candidate_unit_sha256": _hash(new), "neighbors": neighbors,
         "retained_journal_sha256": plan["retained_journal_sha256"],
         "initial": initial,
-    }), 0, 0o600)
+    })
+    _write(backup_dir / "manifest.json", backup_manifest, 0, 0o600)
     _syncdir(backup_dir)
     _syncdir(backup_root)
+    _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
     if attempt == 1:
         admission = {"phase": "ADMISSION", "main": reviewed_main, "request_sha256": request_sha}
         if superseded_sha is not None:
@@ -1294,6 +1301,12 @@ def run_observer_release(
 
     def before() -> object:
         source_check()
+        _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
+        if successor:
+            _need(_release_backup(
+                "ENTRY_OBSERVER", plan["baseline"],
+                prior_manifest_sha256=prior_manifest_sha256,
+            ) == backup, "OBSERVER_ROLLBACK_REFERENCE_DRIFT")
         check_neighbors(neighbors)
         _need(gap.retained_db_matches(read_db(), initial), "OBSERVER_PRESTART_DB_DRIFT")
         retained.validate_retained(initial, evidence, technical_retained=True)
@@ -1341,7 +1354,7 @@ def run_observer_release(
             _need(gap.retained_db_matches(read_db(), initial)
                   and _protected_neighbors(sub) == neighbors,
                   "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
-            _fresh_backup()
+            # binding.before() rechecked the exact scoped rollback checkpoint.
 
         recheck_adoption()
         _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))
