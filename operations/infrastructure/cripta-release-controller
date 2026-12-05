@@ -988,8 +988,10 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
     if _source_state() != (target, True) or current_main() != (target, target_tree):
         raise ControllerError("COMPONENT_REQUEST_SOURCE_MOVED")
     raw = _component_git_bytes("show", target + ":" + _COMPONENT_REQUEST)
-    if _git("ls-tree", target, "--",
-            "operations/infrastructure/component_release_observer_request.json"):
+    selection = json.loads(raw)
+    if not isinstance(selection, dict):
+        raise ControllerError("COMPONENT_REQUEST_FORMAT")
+    if selection.get("component") == "ENTRY_OBSERVER":
         families = _run([
             "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "RestrictAddressFamilies",
         ])

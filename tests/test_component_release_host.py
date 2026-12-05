@@ -712,3 +712,48 @@ def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, m
             state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
         )
     assert calls == ["actual-adapter-entered"]
+
+
+
+def test_fixed_selector_supports_private_and_observer_without_relabeling_history():
+    payload = json.dumps(plan()).encode()
+    main = "a"*40
+    selector = {"schema_version": 4, "component": "PRIVATE_RUNTIME",
+                "request_sha256": host._hash(payload)}
+    raw = json.dumps(selector).encode()
+    assert host._component_selector(raw) == selector
+    reads = []
+
+    def git(*args):
+        reads.append(args)
+        return raw if args[-1] == main + ":" + host._SELECTOR_PATH else payload
+
+    assert host._private_request_at(main, git) == payload
+    assert reads == [
+        ("show", main + ":" + host._SELECTOR_PATH),
+        ("show", main + ":" + host._SELECTED_PAYLOADS["PRIVATE_RUNTIME"]),
+    ]
+    assert host._private_request_at(main, lambda *a: payload) == payload
+    with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_DIGEST"):
+        host._selected_payload(selector, main, lambda *a: b"wrong")
+    observer = {**selector, "component": "ENTRY_OBSERVER", "sub_account": plan()["sub_account"],
+                "historical_private_request_commit": main}
+    assert host._component_selector(json.dumps(observer).encode()) == observer
+
+
+@pytest.mark.parametrize("component", ["MARKET_SOURCE", "ENTRY", "EXIT", "DISPATCHER",
+                                       "GATEWAY", "DASHBOARD_PRESENTATION"])
+def test_known_but_unimplemented_selector_never_falls_back(component):
+    request = {"schema_version": 4, "component": component, "request_sha256": "a"*64}
+    with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_ADAPTER_NOT_IMPLEMENTED"):
+        host._component_selector(json.dumps(request).encode())
+
+
+@pytest.mark.parametrize("extra", [
+    {"path": "../../other"}, {"module": "untrusted"}, {"command": "arbitrary"},
+    {"component": "UNKNOWN"}, {"request_sha256": "invalid"},
+])
+def test_selector_rejects_unreviewed_paths_and_authority(extra):
+    request = {"schema_version": 4, "component": "PRIVATE_RUNTIME", "request_sha256": "a"*64}
+    with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_"):
+        host._component_selector(json.dumps({**request, **extra}).encode())

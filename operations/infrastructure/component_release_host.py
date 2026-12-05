@@ -1127,8 +1127,7 @@ def _verify_prior_successor(
     state_root: Path, units: tuple[str, ...],
 ) -> Path:
     """Admit only the exact previously accepted component, never legacy by guess."""
-    request_path = "operations/infrastructure/component_release_request.json"
-    prior_raw = git_bytes("show", plan["prior_request_commit"] + ":" + request_path)
+    prior_raw = _private_request_at(plan["prior_request_commit"], git_bytes)
     prior = parse_request(prior_raw)
     prior_sha = _hash(prior_raw)
     journal = state_root / ("component-" + prior_sha + ".jsonl")
@@ -1145,7 +1144,7 @@ def _verify_prior_successor(
                   and row.get("request_sha256") == prior_sha for row in events),
           "SUCCESSOR_PRIOR_RECEIPT")
     git_bytes("merge-base", "--is-ancestor", prior_main, main)
-    _need(git_bytes("show", prior_main + ":" + request_path) == prior_raw,
+    _need(_private_request_at(prior_main, git_bytes) == prior_raw,
           "SUCCESSOR_PRIOR_REQUEST_DRIFT")
     verify_successor_prior_plan(plan, prior, prior_main)
     verify_source_scope(prior, prior_main, git_bytes)
@@ -1204,7 +1203,6 @@ def _accepted_private_root(
     """Re-attest a completed release, not a new private startup or trading proof."""
     last = events[-1]
     accepted_main = last.get("reviewed_main")
-    request_path = "operations/infrastructure/component_release_request.json"
     _need(last.get("phase") == "COMPONENT_RELEASE_COMMITTED"
           and last.get("installed") == plan["payload"]
           and isinstance(accepted_main, str) and _SHA.fullmatch(accepted_main) is not None
@@ -1212,7 +1210,7 @@ def _accepted_private_root(
                   and row.get("request_sha256") == _hash(raw) for row in events),
           "PRIVATE_ACCEPTED_RECEIPT_DRIFT")
     git_bytes("merge-base", "--is-ancestor", accepted_main, reviewed_main)
-    _need(git_bytes("show", accepted_main + ":" + request_path) == raw,
+    _need(_private_request_at(accepted_main, git_bytes) == raw,
           "PRIVATE_ACCEPTED_REQUEST_DRIFT")
     root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
     marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
@@ -1357,6 +1355,64 @@ def _historical_neighbor_matcher(
     return matches
 
 
+_SELECTOR_PATH = "operations/infrastructure/component_release_request.json"
+# Fixed registry, never a path/module/unit supplied by a request. A known
+# component without a complete adapter must fail before any host mutation.
+_SELECTED_PAYLOADS = {
+    "PRIVATE_RUNTIME": "operations/infrastructure/component_release_private_runtime_request.json",
+    "ENTRY_OBSERVER": "operations/infrastructure/component_release_observer_request.json",
+}
+_KNOWN_COMPONENTS = frozenset({
+    "PRIVATE_RUNTIME", "ENTRY_OBSERVER", "MARKET_SOURCE", "ENTRY", "EXIT",
+    "DISPATCHER", "GATEWAY", "DASHBOARD_PRESENTATION",
+})
+
+
+def _component_selector(raw: bytes) -> dict[str, Any] | None:
+    _need(len(raw) <= 16384, "REQUEST_BOUNDS")
+    value = json.loads(raw)
+    if not isinstance(value, dict) or value.get("schema_version") != 4:
+        return None
+    _need(type(value["schema_version"]) is int, "SELECTED_COMPONENT_SCHEMA")
+    component = value.get("component")
+    _need(isinstance(component, str) and component in _KNOWN_COMPONENTS,
+          "SELECTED_COMPONENT_SCOPE")
+    _need(component in _SELECTED_PAYLOADS, "SELECTED_COMPONENT_ADAPTER_NOT_IMPLEMENTED")
+    fields = {"schema_version", "component", "request_sha256"}
+    if component == "ENTRY_OBSERVER":
+        fields |= {"sub_account", "historical_private_request_commit"}
+    _need(set(value) == fields and isinstance(value["request_sha256"], str)
+          and _DIGEST.fullmatch(value["request_sha256"]) is not None,
+          "SELECTED_COMPONENT_IDENTITY")
+    if component == "ENTRY_OBSERVER":
+        _need(isinstance(value["sub_account"], str)
+              and _SUB.fullmatch(value["sub_account"]) is not None
+              and isinstance(value["historical_private_request_commit"], str)
+              and _SHA.fullmatch(value["historical_private_request_commit"]) is not None,
+              "SELECTED_COMPONENT_IDENTITY")
+    return value
+
+
+def _selected_payload(selection: dict[str, Any], main: str,
+                      git_bytes: Callable[..., bytes]) -> bytes:
+    path = _SELECTED_PAYLOADS[selection["component"]]
+    raw = git_bytes("show", main + ":" + path)
+    _need(len(raw) <= 16384 and _hash(raw) == selection["request_sha256"],
+          "SELECTED_COMPONENT_DIGEST")
+    return raw
+
+
+def _private_request_at(main: str, git_bytes: Callable[..., bytes]) -> bytes:
+    """Preserve historical direct request bytes and new selector identity."""
+    raw = git_bytes("show", main + ":" + _SELECTOR_PATH)
+    selection = _component_selector(raw)
+    if selection is not None:
+        _need(selection["component"] == "PRIVATE_RUNTIME", "HISTORICAL_PRIVATE_REQUEST_SCOPE")
+        raw = _selected_payload(selection, main, git_bytes)
+    parse_request(raw)
+    return raw
+
+
 def _selected_observer_request(raw: bytes) -> dict[str, Any] | None:
     _need(len(raw) <= 16384, "REQUEST_BOUNDS")
     value = json.loads(raw)
@@ -1384,7 +1440,6 @@ def _run_selected_observer(
 ) -> str:
     """The same verified management entrypoint and exclusive release lock."""
     request_path = "operations/infrastructure/component_release_request.json"
-    observer_path = "operations/infrastructure/component_release_observer_request.json"
     sub = selection["sub_account"]
     _protected(state_root, directory=True)
     _protected(lock_path)
@@ -1394,8 +1449,7 @@ def _run_selected_observer(
         source_check()
         _need(git_bytes("show", reviewed_main + ":" + request_path) == raw,
               "SELECTED_COMPONENT_REQUEST_DRIFT")
-        observer_raw = git_bytes("show", reviewed_main + ":" + observer_path)
-        _need(_hash(observer_raw) == selection["request_sha256"], "SELECTED_COMPONENT_DIGEST")
+        observer_raw = _selected_payload(selection, reviewed_main, git_bytes)
         matcher: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None
 
         def historical_neighbors(saved: dict[str, Any], current: dict[str, Any]) -> bool:
@@ -1408,7 +1462,7 @@ def _run_selected_observer(
                 # live signed startup or deploy it again.
                 prior_main = selection["historical_private_request_commit"]
                 git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
-                prior_raw = git_bytes("show", prior_main + ":" + request_path)
+                prior_raw = _private_request_at(prior_main, git_bytes)
                 plan = parse_request(prior_raw)
                 _need(plan["sub_account"] == sub, "HISTORICAL_PRIVATE_ACCOUNT")
                 journal = state_root / ("component-" + _hash(prior_raw) + ".jsonl")
@@ -1438,7 +1492,24 @@ def run_component_release(
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
-    selection = _selected_observer_request(raw)
+    selection = _component_selector(raw)
+    if selection is not None and selection["component"] == "PRIVATE_RUNTIME":
+        # The reviewed selector chooses only this immutable payload. Keep
+        # the historical journal keyed by the payload, not selector bytes.
+        selector_raw = raw
+        raw = _selected_payload(selection, reviewed_main, git_bytes)
+        upstream_check = source_check
+
+        def selected_source_check() -> None:
+            upstream_check()
+            _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == selector_raw
+                  and _selected_payload(selection, reviewed_main, git_bytes) == raw,
+                  "SELECTED_COMPONENT_REQUEST_DRIFT")
+
+        source_check = selected_source_check
+        selection = None
+    elif selection is None:
+        selection = _selected_observer_request(raw)
     if selection is not None:
         return _run_selected_observer(
             raw, selection, reviewed_main=reviewed_main, git_bytes=git_bytes,
@@ -1459,6 +1530,7 @@ def run_component_release(
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        source_check()
         if journal.exists():
             _protected(journal)
             events = [json.loads(line) for line in journal.read_bytes().splitlines()]
