@@ -208,13 +208,16 @@ class GenerationTests(unittest.TestCase):
         running = selected + ["GENERATION_START_INTENT", "GENERATION_LOADED"]
         self.assertEqual(runtime.generation_progress(running + ["GENERATION_RUNTIME_ACCEPTED"]),
                          runtime.GenerationProgress(True, True, True, True, True))
-        self.assertTrue(runtime.generation_progress(selected + ["GENERATION_LOADED"]).loaded_observed)
+        self.assertTrue(
+            runtime.generation_progress(selected + ["GENERATION_LOADED"]).loaded_observed,
+        )
         for phases in (
             ["GENERATION_SELECTED"],
             ["GENERATION_SELECTION_INTENT", "GENERATION_SELECTED"],
             prefix + ["GENERATION_START_INTENT"],
             selected + ["GENERATION_START_INTENT", "GENERATION_START_INTENT"],
-            selected + ["GENERATION_START_INTENT", "GENERATION_ACTIVATION_DEFERRED:UPSTREAM_NOT_READY"],
+            selected + ["GENERATION_START_INTENT",
+                        "GENERATION_ACTIVATION_DEFERRED:UPSTREAM_NOT_READY"],
             selected + ["GENERATION_RUNTIME_ACCEPTED"],
             running + ["GENERATION_RUNTIME_ACCEPTED", "GENERATION_LOADED"],
         ):
