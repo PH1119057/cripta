@@ -715,3 +715,181 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         if self._stopped_check is not None:
             self.prove_stopped()
         super().start_owned(candidate=candidate)
+
+
+@dataclass(frozen=True)
+class GenerationReadback:
+    """Exact physical selection; a loaded process is separate evidence."""
+
+    disk: str
+    manager: str
+    reload_required: bool
+    running: bool
+
+
+def _full_unit_manager_matches(fields: Mapping[str, str], raw: bytes) -> bool:
+    lines = raw.decode("utf-8").splitlines()
+    roots = [line.removeprefix("WorkingDirectory=") for line in lines
+             if line.startswith("WorkingDirectory=")]
+    commands = [line.removeprefix("ExecStart=") for line in lines
+                if line.startswith("ExecStart=")]
+    if len(roots) != 1 or len(commands) != 1 or not commands[0].startswith("/"):
+        return False
+    cmd = commands[0]
+    executable = cmd.split(" ", 1)[0]
+    prefix = ("{ path=" + executable + " ; argv[]=" + cmd + " ; ignore_errors=no ; ")
+    return fields.get("WorkingDirectory") == roots[0] and (
+        fields.get("ExecStart", "").startswith(prefix)
+        and fields["ExecStart"].endswith(" }")
+    )
+
+
+def read_component_generation(
+    io: FullUnitComponentBindings, *, boot_state: str,
+) -> GenerationReadback:
+    """Read both disk and manager, not just a commit marker or package.
+
+    The initial migration is for a stopped whole-unit owner only. Existing
+    enabled/disabled policy is preserved; an exact candidate already loaded
+    by the service manager is observed, never started again. The enclosing
+    Release Controller must hold its lock and attest the immutable closure.
+    """
+    _need(isinstance(io, FullUnitComponentBindings) and not io.restart_dependents
+          and not any(io._previous_running.values()) and len(io.bindings) == 1,
+          "GENERATION_STOPPED_OWNER_SCOPE")
+    binding = io.bindings[0]
+    assert binding.prior is not None
+    io._verify_stop_scope()
+    disk = io._read(io._path(binding.unit))
+    _need(disk in (binding.prior, binding.candidate), "GENERATION_BINDING_UNKNOWN")
+    disk_name = "CANDIDATE" if disk == binding.candidate else "PRIOR"
+    props = (
+        "Id", "LoadState", "ActiveState", "SubState", "MainPID", "NRestarts",
+        "WorkingDirectory", "ExecStart", "FragmentPath", "DropInPaths",
+        "NeedDaemonReload", "UnitFileState",
+    )
+    args = ["show", binding.unit]
+    for prop in props:
+        args.extend(("-p", prop))
+    fields = dict(line.split("=", 1) for line in io._ctl(*args).splitlines() if "=" in line)
+    _need(set(fields) == set(props) and fields["Id"] == binding.unit
+          and fields["LoadState"] == "loaded"
+          and fields["FragmentPath"] == str(io._path(binding.unit))
+          and not fields["DropInPaths"]
+          and boot_state in {"enabled", "enabled-runtime", "disabled", "static", "indirect"}
+          and fields["UnitFileState"] == boot_state
+          and fields["NeedDaemonReload"] in {"yes", "no"}
+          and fields["MainPID"].isdigit() and fields["NRestarts"].isdigit(),
+          "GENERATION_MANAGER_SCOPE")
+    matches = [name for name, raw in (
+        ("PRIOR", binding.prior), ("CANDIDATE", binding.candidate),
+    ) if _full_unit_manager_matches(fields, raw)]
+    _need(len(matches) == 1, "GENERATION_MANAGER_UNKNOWN")
+    manager = matches[0]
+    reload_required = fields["NeedDaemonReload"] == "yes"
+    _need(disk_name == manager or reload_required, "GENERATION_MANAGER_DRIFT")
+    running = fields["ActiveState"] == "active"
+    if running:
+        _need(fields["SubState"] == "running" and int(fields["MainPID"]) > 0
+              and fields["NRestarts"] == "0"
+              and disk_name == manager == "CANDIDATE" and not reload_required,
+              "GENERATION_RUNNING_IDENTITY")
+        io._loaded_check(binding.unit, True)
+        _need(io._state(binding.unit)["MainPID"] == fields["MainPID"],
+              "GENERATION_PROCESS_CHANGED")
+    else:
+        _need(fields["MainPID"] == "0" and (
+            (fields["ActiveState"], fields["SubState"]) in
+            {("inactive", "dead"), ("failed", "failed")}
+        ), "GENERATION_STOPPED_STATE_UNKNOWN")
+    _need(io._read(io._path(binding.unit)) == disk, "GENERATION_BINDING_DRIFT")
+    return GenerationReadback(disk_name, manager, reload_required, running)
+
+
+def _generation_record(record: Callable[[str], None], phase: str) -> None:
+    try:
+        record(phase)
+    except Exception:
+        raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_UNVERIFIED") from None
+
+
+def _selected_generation(state: GenerationReadback) -> bool:
+    return state.disk == state.manager == "CANDIDATE" and not state.reload_required
+
+
+def select_component_generation(
+    io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
+    intent_exists: bool, selected_committed: bool,
+) -> GenerationReadback:
+    """Select immutable software without attempting functional activation.
+
+    The adapter's preflight must verify the exact artifact, immutable prior
+    rollback and durable request/intent; the flags are parsed from that
+    ledger, not caller authorization. On interruption reconcile the actual
+    unit before any further side effect. No readiness or signed call here.
+    """
+    _need(not selected_committed or intent_exists, "GENERATION_INTENT_MISSING")
+    prior = io._preflight()
+    io.verify_neighbors(prior)
+    state = read_component_generation(io, boot_state=boot_state)
+    if selected_committed:
+        _need(_selected_generation(state), "GENERATION_COMMITTED_DRIFT")
+        return state
+    if not intent_exists:
+        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+              "GENERATION_INTENT_REQUIRED")
+        _generation_record(record, "GENERATION_SELECTION_INTENT")
+    if state.disk == "PRIOR":
+        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+              "GENERATION_PRIOR_OUTCOME_UNKNOWN")
+        _generation_record(record, "GENERATION_BINDING_INTENT")
+        io.switch(to_candidate=True)
+        state = read_component_generation(io, boot_state=boot_state)
+        _need(state.disk == "CANDIDATE", "GENERATION_SWITCH_UNVERIFIED")
+    if state.reload_required:
+        _need(not state.running, "GENERATION_RELOAD_RUNNING")
+        _generation_record(record, "GENERATION_RELOAD_INTENT")
+        io.reload()
+        state = read_component_generation(io, boot_state=boot_state)
+    _need(_selected_generation(state), "GENERATION_SELECTION_UNVERIFIED")
+    io.verify_neighbors(prior)
+    _generation_record(record, "GENERATION_SELECTED")
+    return state
+
+
+def activate_component_generation(
+    io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
+    admit: Callable[[], str | None], start_intent_exists: bool,
+) -> str:
+    """Resume an already selected generation, not the old deployment.
+
+    The consumer adapter owns admission and behavior acceptance. A typed
+    operational deferral is not a rollback of installed software. An unknown
+    previous start cannot be repeated until the adapter reconciles its outcome.
+    No financial or DB mutation is performed by this mechanical phase.
+    """
+    prior = io._preflight()
+    io.verify_neighbors(prior)
+    state = read_component_generation(io, boot_state=boot_state)
+    _need(_selected_generation(state), "GENERATION_NOT_SELECTED")
+    if not state.running:
+        _need(not start_intent_exists, "GENERATION_START_OUTCOME_UNKNOWN")
+        reason = admit()
+        if reason is not None:
+            _need(re.fullmatch(r"[A-Z][A-Z0-9_]{2,139}", reason) is not None,
+                  "GENERATION_DEFERRAL_REASON")
+            _generation_record(record, "GENERATION_ACTIVATION_DEFERRED:" + reason)
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        # A boot/start by the existing service manager may have occurred
+        # during admission. Re-read before deciding whether to start.
+        state = read_component_generation(io, boot_state=boot_state)
+        _need(_selected_generation(state), "GENERATION_SELECTION_DRIFT")
+        if not state.running:
+            _generation_record(record, "GENERATION_START_INTENT")
+            io.start_owned(candidate=True)
+            state = read_component_generation(io, boot_state=boot_state)
+    _need(_selected_generation(state) and state.running, "GENERATION_LOADED_UNVERIFIED")
+    io.verify(candidate=True)
+    io.verify_neighbors(prior)
+    _generation_record(record, "GENERATION_LOADED")
+    return "COMPONENT_GENERATION_LOADED"
