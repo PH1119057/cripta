@@ -19,6 +19,7 @@ class FakeGeneration:
         self.new = self.unit_bytes("b")
         self.disk = self.manager = self.old
         self.running = False
+        self.failed = False
         self.reload_required = False
         self.boot_state = "enabled"
         self.calls = []
@@ -51,8 +52,8 @@ class FakeGeneration:
         cmd = self.manager.decode().split("ExecStart=")[1].strip()
         state = {
             "Id": self.unit, "LoadState": "loaded",
-            "ActiveState": "active" if self.running else "inactive",
-            "SubState": "running" if self.running else "dead",
+            "ActiveState": "active" if self.running else "failed" if self.failed else "inactive",
+            "SubState": "running" if self.running else "failed" if self.failed else "dead",
             "MainPID": "123" if self.running else "0", "NRestarts": "0",
             "WorkingDirectory": root,
             "ExecStart": "{ path=" + cmd.split()[0] + " ; argv[]=" + cmd
@@ -177,3 +178,45 @@ class GenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "JOURNAL_UNVERIFIED"):
             f.select(record=deny)
         self.assertEqual(f.calls, [])
+
+    def test_failed_boot_cannot_be_repeated_as_an_unattempted_start(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+        f.failed = True
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "START_OUTCOME_UNKNOWN"):
+            f.activate()
+        self.assertEqual(f.calls, [])
+
+    def test_boot_during_deferral_is_observed_not_reported_stopped(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+
+        def admit():
+            f.running = True
+            return "UPSTREAM_NOT_READY"
+
+        self.assertEqual(f.activate(admit), "COMPONENT_GENERATION_LOADED")
+        self.assertEqual(f.calls, [])
+
+    def test_journal_phases_are_not_interchangeable(self):
+        prefix = ["GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT"]
+        selected = prefix + ["GENERATION_RELOAD_INTENT", "GENERATION_SELECTED"]
+        self.assertEqual(runtime.generation_progress([]), runtime.GenerationProgress())
+        self.assertFalse(runtime.generation_progress(prefix).selected_committed)
+        self.assertEqual(runtime.generation_progress(selected),
+                         runtime.GenerationProgress(True, True, False, False, False))
+        running = selected + ["GENERATION_START_INTENT", "GENERATION_LOADED"]
+        self.assertEqual(runtime.generation_progress(running + ["GENERATION_RUNTIME_ACCEPTED"]),
+                         runtime.GenerationProgress(True, True, True, True, True))
+        self.assertTrue(runtime.generation_progress(selected + ["GENERATION_LOADED"]).loaded_observed)
+        for phases in (
+            ["GENERATION_SELECTED"],
+            ["GENERATION_SELECTION_INTENT", "GENERATION_SELECTED"],
+            prefix + ["GENERATION_START_INTENT"],
+            selected + ["GENERATION_START_INTENT", "GENERATION_START_INTENT"],
+            selected + ["GENERATION_START_INTENT", "GENERATION_ACTIVATION_DEFERRED:UPSTREAM_NOT_READY"],
+            selected + ["GENERATION_RUNTIME_ACCEPTED"],
+            running + ["GENERATION_RUNTIME_ACCEPTED", "GENERATION_LOADED"],
+        ):
+            with self.subTest(phases=phases), self.assertRaises(runtime.ComponentTransitionBlocked):
+                runtime.generation_progress(phases)

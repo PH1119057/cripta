@@ -725,6 +725,7 @@ class GenerationReadback:
     manager: str
     reload_required: bool
     running: bool
+    failed: bool = False
 
 
 def _full_unit_manager_matches(fields: Mapping[str, str], raw: bytes) -> bool:
@@ -803,7 +804,8 @@ def read_component_generation(
             {("inactive", "dead"), ("failed", "failed")}
         ), "GENERATION_STOPPED_STATE_UNKNOWN")
     _need(io._read(io._path(binding.unit)) == disk, "GENERATION_BINDING_DRIFT")
-    return GenerationReadback(disk_name, manager, reload_required, running)
+    return GenerationReadback(disk_name, manager, reload_required, running,
+                              fields["ActiveState"] == "failed")
 
 
 def _generation_record(record: Callable[[str], None], phase: str) -> None:
@@ -873,17 +875,19 @@ def activate_component_generation(
     state = read_component_generation(io, boot_state=boot_state)
     _need(_selected_generation(state), "GENERATION_NOT_SELECTED")
     if not state.running:
-        _need(not start_intent_exists, "GENERATION_START_OUTCOME_UNKNOWN")
+        _need(not start_intent_exists and not state.failed,
+              "GENERATION_START_OUTCOME_UNKNOWN")
         reason = admit()
-        if reason is not None:
+        # The existing service manager may have started the enabled unit
+        # during admission. Re-read before recording either deferral or start.
+        state = read_component_generation(io, boot_state=boot_state)
+        _need(_selected_generation(state) and not state.failed,
+              "GENERATION_SELECTION_OR_START_OUTCOME_UNKNOWN")
+        if not state.running and reason is not None:
             _need(re.fullmatch(r"[A-Z][A-Z0-9_]{2,139}", reason) is not None,
                   "GENERATION_DEFERRAL_REASON")
             _generation_record(record, "GENERATION_ACTIVATION_DEFERRED:" + reason)
             return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
-        # A boot/start by the existing service manager may have occurred
-        # during admission. Re-read before deciding whether to start.
-        state = read_component_generation(io, boot_state=boot_state)
-        _need(_selected_generation(state), "GENERATION_SELECTION_DRIFT")
         if not state.running:
             _generation_record(record, "GENERATION_START_INTENT")
             io.start_owned(candidate=True)
@@ -893,3 +897,53 @@ def activate_component_generation(
     io.verify_neighbors(prior)
     _generation_record(record, "GENERATION_LOADED")
     return "COMPONENT_GENERATION_LOADED"
+
+
+@dataclass(frozen=True)
+class GenerationProgress:
+    intent_exists: bool = False
+    selected_committed: bool = False
+    start_intent_exists: bool = False
+    loaded_observed: bool = False
+    accepted: bool = False
+
+
+def generation_progress(phases: list[str]) -> GenerationProgress:
+    """Parse the current intent ledger; flags never come from an operator CLI.
+
+    A recorded intent is not proof of completion. Repeated binding/reload
+    intents are allowed only after independent physical reconciliation by
+    the actuator. An attempted start is never silently cleared.
+    """
+    if not phases:
+        return GenerationProgress()
+    _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
+    selected = started = loaded = accepted = binding_intent = False
+    for phase in phases[1:]:
+        _need(not accepted, "GENERATION_JOURNAL_AFTER_TERMINAL")
+        if phase == "GENERATION_BINDING_INTENT":
+            _need(not selected, "GENERATION_JOURNAL_BINDING_ORDER")
+            binding_intent = True
+        elif phase == "GENERATION_RELOAD_INTENT":
+            _need(binding_intent and not selected, "GENERATION_JOURNAL_RELOAD_ORDER")
+        elif phase == "GENERATION_SELECTED":
+            _need(binding_intent and not selected, "GENERATION_JOURNAL_SELECTION_ORDER")
+            selected = True
+        elif re.fullmatch(r"GENERATION_ACTIVATION_DEFERRED:[A-Z][A-Z0-9_]{2,139}", phase):
+            _need(selected and not started and not loaded, "GENERATION_JOURNAL_DEFERRAL_ORDER")
+        elif phase == "GENERATION_START_INTENT":
+            _need(selected and not started and not loaded, "GENERATION_JOURNAL_START_ORDER")
+            started = True
+        elif phase == "GENERATION_LOADED":
+            # Existing enabled-unit boot can load the candidate without an
+            # explicit controller start. The actuator still verifies its PID.
+            _need(selected, "GENERATION_JOURNAL_LOADED_ORDER")
+            loaded = True
+        elif phase in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
+            _need(loaded, "GENERATION_JOURNAL_SAMPLE_ORDER")
+        elif phase == "GENERATION_RUNTIME_ACCEPTED":
+            _need(loaded, "GENERATION_JOURNAL_ACCEPTANCE_ORDER")
+            accepted = True
+        else:
+            raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_PHASE")
+    return GenerationProgress(True, selected, started, loaded, accepted)
