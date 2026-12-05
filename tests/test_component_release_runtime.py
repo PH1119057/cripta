@@ -468,7 +468,9 @@ def test_market_source_whole_unit_successor_preserves_all_other_bytes():
     with pytest.raises(runtime.ComponentTransitionBlocked, match="UNIT_SCOPE"):
         runtime.component_units("MARKET_SOURCE", ("postgresql.service",))
     with pytest.raises(runtime.ComponentTransitionBlocked, match="FULL_UNIT_PRIOR_BYTES"):
-        runtime.full_unit_successor("MARKET_SOURCE", _market_source_unit(old) + old.encode(), old, new)
+        runtime.full_unit_successor(
+            "MARKET_SOURCE", _market_source_unit(old) + old.encode(), old, new,
+        )
 
 
 @pytest.fixture
@@ -530,3 +532,90 @@ def test_native_writer_proof_rejects_switch_before_any_binding_write(native_full
         actor.switch(to_candidate=True)
     with pytest.raises(RuntimeError, match="NATIVE_SOURCE_OLD_EPOCH_NOT_TERMINAL"):
         actor.start_owned(candidate=True)
+
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_native_full_unit_generic_transition_preserves_neighbors_and_rollback(
+    native_full_unit, tmp_path, monkeypatch, fail,
+):
+    from types import SimpleNamespace
+
+    actor, proofs = native_full_unit
+    unit = actor.units[0]
+    path = tmp_path / unit
+    old = _market_source_unit("a"*40)
+    new = _market_source_unit("b"*40)
+    path.write_bytes(old)
+    running = True
+    calls = []
+    journal = []
+
+    def state(name):
+        assert name == unit
+        return {"ActiveState": "active" if running else "inactive",
+                "SubState": "running" if running else "dead",
+                "MainPID": "42" if running else "0", "NRestarts": "0"}
+
+    def ctl(*args):
+        nonlocal running
+        calls.append(args)
+        if args[0] == "show":
+            assert args[1] == unit
+            return f"Id={unit}\nBoundBy=\nRequiredBy=\nConsistsOf=\nPropagatesStopTo=\n"
+        if args[0] == "daemon-reload":
+            assert not running
+        else:
+            assert args[1:] == (unit,)
+            assert args[0] in ("start", "stop")
+            running = args[0] == "start"
+        return ""
+
+    def stopped():
+        assert not running
+        proofs.append("terminal-owner-proof")
+
+    lstat = Path.lstat
+
+    def root_parent(target):
+        info = lstat(target)
+        if target == tmp_path:
+            return SimpleNamespace(st_mode=info.st_mode & ~0o022, st_uid=0)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", root_parent)
+    actor._path = lambda _: path
+    actor._read = lambda target: target.read_bytes()
+    actor._state = state
+    actor._ctl = ctl
+    actor._stopped_check = stopped
+    actor._scope_check = lambda: None
+    actor._loaded_check = lambda _unit, candidate: (
+        pytest.fail("wrong loaded binding") if path.read_bytes() != (new if candidate else old)
+        else None
+    )
+    actor._neighbor_check = lambda prior: (
+        pytest.fail("neighbor changed") if prior != {"neighbor": "unchanged"} else None
+    )
+
+    def accept():
+        if fail:
+            raise RuntimeError("candidate own function failed")
+
+    if fail:
+        with pytest.raises(runtime.ComponentTransitionBlocked, match="ROLLBACK_VERIFIED"):
+            runtime.transition_component(
+                actor, record=journal.append, exercise_rollback=False,
+                scope_only=True, accept=accept,
+            )
+        assert path.read_bytes() == old and running
+        assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    else:
+        assert runtime.transition_component(
+            actor, record=journal.append, exercise_rollback=False,
+            scope_only=True, accept=accept,
+        ) == "COMPONENT_RUNTIME_ACCEPTED"
+        assert path.read_bytes() == new and running
+    changes = [call for call in calls if call[0] in ("stop", "start")]
+    assert changes == [("stop", unit), ("start", unit)] * (2 if fail else 1)
+    assert len(proofs) >= (6 if fail else 3)
