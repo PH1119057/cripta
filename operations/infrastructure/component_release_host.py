@@ -633,11 +633,14 @@ def _verify_rollback_checkpoint(
 def record_deferred_activation(
     state_root: Path, raw: bytes, *, component: str, payload: str,
     baseline: str, artifact_sha256: str, prior_unit_sha256: str, reason: str,
+    rollback_journal_sha256: str | None = None,
+    retained_checkpoint_sha256: str | None = None,
 ) -> str:
     """Record package verification, never selected/loaded or behavior acceptance.
 
-    Called under the existing release lock before any activation intent.
-    Immutable receipt is idempotent and is not a cutover/rollback journal.
+    Called under the existing release lock before a NEW activation intent.
+    Prior physical rollback must be independently reconciled by the adapter.
+    Immutable receipt is idempotent and does not replace a cutover journal.
     """
     _need(component == "ENTRY_OBSERVER" and _SHA.fullmatch(payload) is not None
           and _SHA.fullmatch(baseline) is not None and payload != baseline
@@ -648,13 +651,25 @@ def record_deferred_activation(
     _protected(state_root, directory=True)
     request = _hash(raw)
     path = state_root / ("component-" + request + ".deferred.json")
+    reconciled = rollback_journal_sha256 is not None
+    _need((not reconciled and retained_checkpoint_sha256 is None)
+          or (reconciled and _DIGEST.fullmatch(rollback_journal_sha256 or "") is not None
+              and _DIGEST.fullmatch(retained_checkpoint_sha256 or "") is not None),
+          "DEFERRED_ROLLBACK_PROOF")
     receipt = _json({
-        "schema": "COMPONENT_ACTIVATION_DEFERRED_V1",
+        "schema": ("COMPONENT_ACTIVATION_DEFERRED_V2" if reconciled
+                   else "COMPONENT_ACTIVATION_DEFERRED_V1"),
         "request_sha256": request, "component": component,
         "package_commit": payload, "package_manifest_sha256": artifact_sha256,
         "selected_commit": baseline, "prior_unit_sha256": prior_unit_sha256,
         "loaded_commit": None, "runtime_behavior": "NOT_VERIFIED",
-        "activation": "NOT_ATTEMPTED", "reason": reason,
+        "activation": "NOT_REATTEMPTED" if reconciled else "NOT_ATTEMPTED",
+        "reason": reason,
+        **({
+            "physical_rollback": "RECONCILED",
+            "rollback_journal_sha256": rollback_journal_sha256,
+            "retained_checkpoint_sha256": retained_checkpoint_sha256,
+        } if reconciled else {}),
     }) + b"\n"
     if path.exists() or path.is_symlink():
         _protected(path)

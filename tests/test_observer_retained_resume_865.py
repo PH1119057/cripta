@@ -581,3 +581,31 @@ def test_no_order_resume_historical_inventory_can_progress(adopted_rollback):
         adapter._reconcile_adopted_rollback(
             *args[:-2], current, args[-1], technical_retained=True,
         )
+
+
+
+def test_terminal_checkpoint_is_historical_only():
+    observer = importlib.import_module("component_release_observer")
+    before, evidence = initial()
+    before["boundaries"] = {"5": BASE.isoformat(), "15": BASE.isoformat()}
+    current = copy.deepcopy(before)
+    current["source"][-1] = "GAP"
+    observer._reconcile_advanced_checkpoint(
+        before, current, evidence, technical_retained=True, terminal_history=True,
+    )
+    with pytest.raises(RuntimeError, match="OTHER_DRIFT"):
+        observer._reconcile_advanced_checkpoint(before, current, evidence, technical_retained=True)
+    with pytest.raises(gap.GapEvidenceBlocked, match="SOURCE_IDENTITY_DRIFT"):
+        resume.validate_retained(current, evidence, technical_retained=True)
+    for mutation in ("owner", "history", "cursor"):
+        invalid = copy.deepcopy(current)
+        if mutation == "owner":
+            invalid["observer_locks"] = invalid["owner_count"] = 1
+        elif mutation == "history":
+            invalid["history"]["bridges"] = "changed"
+        else:
+            invalid["rows"][0]["last_publication_id"] -= 1
+        with pytest.raises(RuntimeError):
+            observer._reconcile_advanced_checkpoint(
+                before, invalid, evidence, technical_retained=True, terminal_history=True,
+            )

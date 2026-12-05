@@ -73,3 +73,42 @@ def test_deferred_package_receipt_never_claims_selection_or_loaded(tmp_path, mon
         host.record_deferred_activation(
             tmp_path, b"request", **{**fields, "artifact_sha256": "e" * 64},
         )
+
+
+
+def test_terminal_history_receipt_keeps_prior_rollback_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "_protected", lambda *a, **kw: a[0].lstat())
+    monkeypatch.setattr(host, "_write", lambda path, raw, *_: path.write_bytes(raw))
+    monkeypatch.setattr(host, "_syncdir", lambda *_: None)
+    fields = dict(component="ENTRY_OBSERVER", payload="a"*40, baseline="b"*40,
+                  artifact_sha256="c"*64, prior_unit_sha256="d"*64,
+                  reason="UPSTREAM_RETAINED_SESSION_TERMINAL_GAP",
+                  rollback_journal_sha256="e"*64, retained_checkpoint_sha256="f"*64)
+    assert host.record_deferred_activation(tmp_path, b"request", **fields) == (
+        "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+    )
+    path, = tmp_path.iterdir()
+    receipt = json.loads(path.read_bytes())
+    assert receipt["physical_rollback"] == "RECONCILED"
+    assert receipt["activation"] == "NOT_REATTEMPTED"
+    assert receipt["runtime_behavior"] == "NOT_VERIFIED"
+    assert receipt["rollback_journal_sha256"] == "e"*64
+    with pytest.raises(RuntimeError, match="DEFERRED_ROLLBACK_PROOF"):
+        host.record_deferred_activation(
+            tmp_path, b"request", **{**fields, "retained_checkpoint_sha256": None},
+        )
+
+
+def test_terminal_probe_selects_ended_pinned_epoch_not_active(monkeypatch):
+    programs = []
+    monkeypatch.setattr(observer, "_read_probe",
+                        lambda root, program: programs.append(program) or {})
+    observer._db(Path("/candidate"), "a"*32, include_bridges=True, terminal_history=True)
+    assert "state='GAP' AND ended_at IS NOT NULL" in programs[0]
+    assert "cp.checked_at>" in programs[0]
+    assert "state='ACTIVE'" not in programs[0]
+    compile(programs[0], "<terminal-readonly-probe>", "exec")
+    observer._db(Path("/candidate"), "a"*32, include_bridges=True)
+    assert "state='ACTIVE'" in programs[1]
+    with pytest.raises(RuntimeError, match="OBSERVER_TERMINAL_HISTORY_SCOPE"):
+        observer._db(Path("/candidate"), "a"*32, terminal_history=True)
