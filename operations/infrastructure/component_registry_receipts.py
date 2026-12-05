@@ -239,6 +239,7 @@ class ReceiptDirectory:
              or (not db_unavailable and db_index == active), "DB_DIVERGENCE")
         value = parse(active)
         generation = value["generation_id"]
+        need(self._read(_index_name(generation)) == active, "INDEX_DRIFT")
         member = value["members"].get(component)
         need(member is not None and member["release"] == loaded_release
              and loaded_release.get("component_id") == component, "LOADED_IDENTITY")

@@ -305,8 +305,9 @@ def registry_writer(admin, tmp_path):
     from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
-    from operations.infrastructure.component_registry_writer import RegistryWriter
     from component_registry_receipts import ReceiptDirectory
+
+    from operations.infrastructure.component_registry_writer import RegistryWriter
 
     admin.commit()
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
@@ -331,14 +332,17 @@ def test_controller_writer_prepare_activate_and_exact_rollback(registry_writer):
     assert writer.prepare(first) == "PREPARED"
     assert writer.prepare(first) == "ALREADY_PREPARED"
     assert writer.receipts.active() is None
-    assert writer.activate(first) == "ACTIVATED"
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
     assert writer.receipts.active() == first.index
     second = registry_plan("writer-g2", "writer-g1", "c")
     assert writer.prepare(second) == "PREPARED"
-    assert writer.activate(second) == "ACTIVATED"
+    writer.begin_activation(second)
+    assert writer.activate(second, verified_physical_index=second.index) == "ACTIVATED"
     rollback = registry_plan("writer-g3", "writer-g2", "a", rollback_of="writer-g2")
     assert writer.prepare(rollback) == "PREPARED"
-    assert writer.activate(rollback) == "ACTIVATED"
+    writer.begin_activation(rollback)
+    assert writer.activate(rollback, verified_physical_index=rollback.index) == "ACTIVATED"
     assert writer.receipts.active() == rollback.index
     with writer._transaction() as db:
         assert active(db) == [("writer-g3",)]
@@ -355,7 +359,8 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
     writer = registry_writer
     first = registry_plan("writer-g1")
     writer.prepare(first)
-    writer.activate(first)
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
     second = registry_plan("writer-g2", "writer-g1", "c")
     writer.prepare(second)
     event = writer._event
@@ -366,25 +371,34 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
         return event(db, plan, kind, **kwargs)
 
     monkeypatch.setattr(writer, "_event", fail_before)
+    writer.begin_activation(second)
     with pytest.raises(RuntimeError, match="before commit"):
-        writer.activate(second)
+        writer.activate(second, verified_physical_index=second.index)
     assert writer.receipts.pending() is not None
-    assert writer.reconcile() == "NOT_ACTIVATED"
+    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+
+    # DB rolled back but the candidate is still physically selected:
+    # never clear the fence until the existing actuator restores the baseline.
+    with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_DB_DIVERGENCE"):
+        writer.reconcile(verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    assert writer.reconcile(verified_physical_index=first.index) == "NOT_ACTIVATED"
     assert writer.receipts.active() == first.index
     monkeypatch.setattr(writer, "_event", event)
 
     reconcile = writer.reconcile
 
-    def fail_after():
+    def fail_after(**kwargs):
         raise RuntimeError("after commit")
 
     monkeypatch.setattr(writer, "reconcile", fail_after)
+    writer.begin_activation(second)
     with pytest.raises(RuntimeError, match="after commit"):
-        writer.activate(second)
+        writer.activate(second, verified_physical_index=second.index)
     assert writer.receipts.pending() is not None
     assert writer.receipts.active() == first.index
     monkeypatch.setattr(writer, "reconcile", reconcile)
-    assert writer.reconcile() == "ACTIVATED"
+    assert writer.reconcile(verified_physical_index=second.index) == "ACTIVATED"
     assert writer.receipts.active() == second.index
 
 
@@ -394,12 +408,37 @@ def test_writer_rejects_stale_and_immutable_plan(registry_writer):
     writer = registry_writer
     first = registry_plan("writer-g1")
     writer.prepare(first)
-    writer.activate(first)
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
     with pytest.raises(RegistryWriteBlocked, match="PREVIOUS_SELECTION_DRIFT"):
         writer.prepare(registry_plan("writer-stale"))
     second = registry_plan("writer-g2", "writer-g1", "c")
     writer.prepare(second)
     from component_registry_receipts import ReceiptBlocked
+
     with pytest.raises(ReceiptBlocked, match="IMMUTABLE_DRIFT"):
         writer.prepare(registry_plan("writer-g2", "writer-g1", "d"))
     assert writer.receipts.active() == first.index
+
+
+def test_writer_requires_fence_and_exact_physical_readback(registry_writer):
+    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    with pytest.raises(RegistryWriteBlocked, match="FENCE_REQUIRED"):
+        writer.activate(first, verified_physical_index=first.index)
+    writer.begin_activation(first)
+    with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_IDENTITY"):
+        writer.activate(first, verified_physical_index=b"foreign")
+    assert writer.receipts.pending() is not None
+    assert writer.reconcile(verified_physical_index=None) == "NOT_ACTIVATED"
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+    writer.activate(second, verified_physical_index=second.index)
+    with pytest.raises(RegistryWriteBlocked, match="ROLLBACK_MEMBER_DRIFT"):
+        writer.prepare(registry_plan("writer-g3", "writer-g2", "d", rollback_of="writer-g2"))

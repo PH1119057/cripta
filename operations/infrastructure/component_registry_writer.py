@@ -279,11 +279,38 @@ class RegistryWriter:
             self.receipts.verify_index(active)
         return active
 
+    def _verify_rollback(self, db: Any, plan: RegistryPlan) -> None:
+        if plan.rollback_of is None:
+            return
+        _need(plan.rollback_of == plan.previous_generation, "ROLLBACK_TARGET")
+        prior = self._generation(db, plan.rollback_of)
+        _need(prior is not None and prior[0] == "ACTIVE" and prior[1] is not None,
+              "ROLLBACK_HISTORY")
+        assert prior is not None
+        target = prior[1]
+        baseline = self._generation(db, target)
+        _need(baseline is not None and baseline[0] == "SUPERSEDED", "ROLLBACK_BASELINE")
+        members = db.execute(
+            "SELECT component_id,release_id,installed_at FROM "
+            "component_registry.deployment_generation_component WHERE generation_id=%s",
+            (target,),
+        ).fetchall()
+        _need(sorted(members, key=lambda row: row[0]) == [row[:3] for row in plan.members],
+              "ROLLBACK_MEMBER_DRIFT")
+        resolutions = db.execute(
+            "SELECT " + _RESOLUTION_COLUMNS + " FROM "
+            "component_registry.compatibility_resolution WHERE generation_id=%s",
+            (target,),
+        ).fetchall()
+        _need(sorted(resolutions, key=lambda row: (row[0], row[2])) == list(plan.resolutions),
+              "ROLLBACK_RESOLUTION_DRIFT")
+
     def prepare(self, plan: RegistryPlan) -> str:
         """Durable candidate, no activation; an exact resume is idempotent."""
         with self._transaction() as db:
             _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
             self._previous(db, plan)
+            self._verify_rollback(db, plan)
             self.receipts.stage(plan.index, dict(plan.receipts))
             if self._generation(db, plan.generation_id) is not None:
                 self._verify_prepared(db, plan)
@@ -324,19 +351,38 @@ class RegistryWriter:
             self._verify_prepared(db, plan)
         return "PREPARED"
 
-    def activate(self, plan: RegistryPlan) -> str:
-        """After physical identity verification, commit graph then reconcile receipt.
-
-        Any exception after the fence leaves a recoverable pending operation.
-        Never infer rollback from an exception raised at COMMIT.
-        """
+    def begin_activation(self, plan: RegistryPlan) -> bytes:
+        """Durable fence BEFORE the existing component actuator is invoked."""
         with self._transaction() as db:
             _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
             previous = self._previous(db, plan)
             self._verify_prepared(db, plan)
+            self._verify_rollback(db, plan)
             _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
                       for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
-            self.receipts.begin(previous, plan.index)
+            return self.receipts.begin(previous, plan.index)
+
+    def activate(self, plan: RegistryPlan, *, verified_physical_index: bytes) -> str:
+        """Commit only after independent physical readback of the candidate.
+
+        Any exception after the fence leaves a recoverable pending operation.
+        Never infer rollback from an exception raised at COMMIT. The host
+        adapter must supply observed, not expected, physical identity evidence.
+        """
+        with self._transaction() as db:
+            _need(verified_physical_index == plan.index, "PHYSICAL_IDENTITY")
+            previous = self._previous(db, plan)
+            self._verify_prepared(db, plan)
+            self._verify_rollback(db, plan)
+            raw = self.receipts.pending()
+            _need(raw is not None, "FENCE_REQUIRED")
+            assert raw is not None
+            _need(parse(raw) == {
+                "schema": 1, "previous_generation": plan.previous_generation,
+                "previous_index_digest": digest(previous) if previous is not None else None,
+                "candidate_generation": plan.generation_id,
+                "candidate_index_digest": digest(plan.index),
+            }, "FENCE_IDENTITY")
             if plan.previous_generation is not None:
                 _need(db.execute(
                     "UPDATE component_registry.deployment_generation "
@@ -350,10 +396,10 @@ class RegistryWriter:
             ).rowcount == 1, "ACTIVATE_DRIFT")
             _need(self._active_index(db) == plan.index, "ACTIVE_GRAPH_DRIFT")
             self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE")
-        return self.reconcile()
+        return self.reconcile(verified_physical_index=verified_physical_index)
 
-    def reconcile(self) -> str:
-        """No side effect until the actual committed DB state is known."""
+    def reconcile(self, *, verified_physical_index: bytes | None) -> str:
+        """Unknown DB or physical outcome must leave the pending fence intact."""
         with self._transaction() as db:
             raw = self.receipts.pending()
             _need(raw is not None, "NO_PENDING")
@@ -364,6 +410,7 @@ class RegistryWriter:
             assert generation is not None
             _need(generation[1] == marker["previous_generation"], "CANDIDATE_LINEAGE_DRIFT")
             active = self._active_index(db)
+            _need(verified_physical_index == active, "PHYSICAL_DB_DIVERGENCE")
             if generation[0] == "ACTIVE":
                 event = "ROLLBACK" if generation[2] else "ACTIVATE"
                 evidence = db.execute(
