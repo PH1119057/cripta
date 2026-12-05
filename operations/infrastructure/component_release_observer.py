@@ -28,6 +28,7 @@ import component_release_observer_gap_recovery_865 as historical
 import observer_gap_acceptance_865 as gap
 import observer_retained_resume_865 as retained
 from component_release_host import (
+    ComponentGenerationJournal,
     _ENV,
     _cripta_read,
     _release_backup,
@@ -50,12 +51,17 @@ from component_release_host import (
 )
 from component_release_runtime import (
     FullUnitComponentBindings,
+    activate_component_generation,
     component_release_root,
+    generation_progress,
+    read_component_generation,
     retryable_verified_rollback,
+    rollback_component_generation,
+    select_component_generation,
     transition_component,
 )
 
-from observer_signed_stability_865 import ReleaseTiming
+from observer_signed_stability_865 import ReleaseTiming, SignedStabilityWindow
 
 HistoricalNeighborMatcher = Callable[[dict[str, Any], dict[str, Any]], bool]
 
@@ -1264,6 +1270,433 @@ def _adopt_successor_with_retry(
             recheck()
 
 
+def _generation_boot_state() -> str:
+    value = ObserverUnitBindings._ctl("show", _UNIT, "--value", "-p", "UnitFileState").strip()
+    _need(value in {"enabled", "enabled-runtime", "disabled", "static", "indirect"},
+          "OBSERVER_GENERATION_BOOT_POLICY")
+    return value
+
+
+def _generation_history_paths(root: Path, state_root: Path, request: str) -> dict[str, Path]:
+    return {
+        "historical_journal": state_root / ("observer-component-" + request + ".jsonl"),
+        "deferred_receipt": state_root / ("component-" + request + ".deferred.json"),
+        "consumed_journal": root.parent.parent / "journal" / (retained.PAYLOAD + ".gap-v1.jsonl"),
+    }
+
+
+def _generation_history_hashes(paths: dict[str, Path]) -> dict[str, str]:
+    result = {}
+    for key, path in paths.items():
+        info = _protected(path)
+        _need(0 < info.st_size <= 16 * 1024 * 1024, "OBSERVER_GENERATION_HISTORY_BOUNDS")
+        result[key] = _hash(path.read_bytes())
+    return result
+
+
+def _generation_snapshot_hash(db: dict[str, Any]) -> str:
+    return _hash(_json({k: v for k, v in db.items() if k not in ("counts", "financial")}))
+
+
+class _GenerationUpstreamDeferred(RuntimeError):
+    """Known dependency/read failure, never a candidate regression."""
+
+
+def _generation_failure_deferral(
+    root: Path, cutover: datetime,
+) -> tuple[str, dict[str, str]] | None:
+    """Only a proved stopped worker's typed functional refusal is deferred."""
+    raw = ObserverUnitBindings._ctl(
+        "show", _UNIT, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
+        "-p", "MainPID", "-p", "ExecMainCode", "-p", "ExecMainStatus", "-p", "ExecMainPID",
+        "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic",
+        "-p", "InvocationID",
+    )
+    state = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    monotonic = ("ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic")
+    if not (state.get("Id") == _UNIT and state.get("MainPID") == "0"
+            and state.get("ActiveState") == state.get("SubState") == "failed"
+            and state.get("ExecMainCode") == "1" and state.get("ExecMainStatus") == "42"
+            and re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is not None
+            and state["InvocationID"] != "0"*32
+            and all(state.get(k, "").isdigit() for k in (*monotonic, "ExecMainPID"))
+            and 0 < int(state[monotonic[0]]) <= int(state[monotonic[1]])
+            and int(state["ExecMainPID"]) > 0):
+        return None
+    try:
+        status = json.loads(historical._STATUS.read_bytes())
+    except FileNotFoundError:
+        return None
+    if not (status.get("source_commit") == root.name and status.get("state") == "BLOCKED"
+            and status.get("observer_ready") is False and status.get("trading_effect") == "NONE"
+            and cutover <= gap.stamp(status["updated_at"]) <= datetime.now(UTC)):
+        return None
+    code = str(status.get("reason", "")).rsplit(":", 1)[-1]
+    return (code, state) if code in {
+        "R06_OPEN_OR_PENDING_OR_ARMED_CANNOT_CUTOVER",
+        "R06_NEW_5M_BOOTSTRAP_TIMEOUT",
+        "R06_NEW_PUBLICATION_UNVERIFIED",
+        "R06_START_PUBLICATION_STALE_OR_CHANGED",
+        "R06_SOURCE_EPOCH_UNAVAILABLE",
+        "P90_PRIVATE_IPC_FLAT_BLOCKED_P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE",
+        "P90_REAL_FLAT_RECONCILIATION_READ_UNAVAILABLE",
+    } else None
+
+
+def _run_fresh_observer_generation(
+    ledger: ComponentGenerationJournal, *, raw: bytes, plan: dict[str, Any],
+    root: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, sub: str,
+    timing: ReleaseTiming, admission: dict[str, Any] | None = None,
+) -> str:
+    """Same permanent rail, new epoch evidence; never replays historical adoption."""
+    paths = _generation_history_paths(root, state_root, _hash(raw))
+    prior_root = root.parent / plan["baseline"]
+    old = (prior_root / "pinned_observer.service").read_bytes()
+    staged_main = _existing_stage_main(root, raw, reviewed_main, git_bytes)
+    new = _prepare_successor(plan, reviewed_main, git_bytes, root, old, staged_main=staged_main)
+    artifact = _hash((root / "COMPONENT_MANIFEST.json").read_bytes())
+    backup = _release_backup(
+        "ENTRY_OBSERVER", plan["baseline"], prior_manifest_sha256=plan["baseline_manifest_sha256"],
+    )
+    history = _generation_history_hashes(paths)
+    deferred = json.loads(paths["deferred_receipt"].read_bytes())
+    _need(deferred["schema"] == "COMPONENT_ACTIVATION_DEFERRED_V2"
+          and deferred["request_sha256"] == _hash(raw)
+          and deferred["package_commit"] == root.name
+          and deferred["selected_commit"] == plan["baseline"]
+          and deferred["package_manifest_sha256"] == artifact
+          and deferred["prior_unit_sha256"] == _hash(old)
+          and deferred["rollback_journal_sha256"] == history["historical_journal"]
+          and history["consumed_journal"] == plan["retained_journal_sha256"],
+          "OBSERVER_GENERATION_HISTORICAL_RECEIPT")
+    immutable = {
+        "component": "ENTRY_OBSERVER", "package_commit": root.name,
+        "baseline": plan["baseline"], "artifact_sha256": artifact,
+        "prior_unit_sha256": _hash(old), "candidate_unit_sha256": _hash(new),
+        "backup": backup, "history": history,
+    }
+    if admission is not None:
+        _need(not ledger.exists(), "OBSERVER_GENERATION_DUPLICATE_ADMISSION")
+        _need(deferred["retained_checkpoint_sha256"] ==
+              _generation_snapshot_hash(admission["retained"]), "OBSERVER_GENERATION_RETAINED_HASH")
+        ledger.create({**immutable, **admission, "reviewed_main": reviewed_main,
+                       "boot_state": _generation_boot_state(),
+                       "cutover": datetime.now(UTC).isoformat()})
+    saved, events = ledger.read()
+    _need(all(saved[k] == v for k, v in immutable.items())
+          and deferred["retained_checkpoint_sha256"] ==
+          _generation_snapshot_hash(saved["retained"]), "OBSERVER_GENERATION_ADMISSION_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", saved["reviewed_main"], reviewed_main)
+    _need(git_bytes("show", saved["reviewed_main"] + ":" + _REQUEST) == raw,
+          "OBSERVER_GENERATION_REQUEST_DRIFT")
+    initial = saved["initial"]
+    producer = plan["producer"]
+    cutover = gap.stamp(saved["cutover"])
+    neighbors = saved["neighbors"]
+    boot_state = saved["boot_state"]
+    progress = generation_progress([row["phase"] for row in events])
+
+    def validate_repin(candidate: dict[str, Any], prior: dict[str, Any]) -> None:
+        gap.validate_fresh_generation_baseline(
+            candidate, saved["retained"], session=candidate["source"][0],
+            previous_session=plan["source_session"], producer=producer, payload=root.name,
+        )
+        _need(candidate["history"] == prior["history"] and candidate["prior"] == prior["prior"],
+              "OBSERVER_GENERATION_REPIN_HISTORY_DRIFT")
+
+    gap.validate_fresh_generation_baseline(
+        initial, saved["retained"], session=initial["source"][0],
+        previous_session=plan["source_session"], producer=producer, payload=root.name,
+    )
+    previous = initial
+    for event in events:
+        if event["phase"] == "GENERATION_EPOCH_REPINNED":
+            candidate = event["evidence"]["initial"]
+            _need(not previous["rows"], "OBSERVER_GENERATION_REPIN_AFTER_BOOTSTRAP")
+            validate_repin(candidate, initial)
+            initial = previous = candidate
+        elif event["phase"] in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
+            previous = {**initial, **event["evidence"]["checkpoint"]}
+    session = initial["source"][0]
+    historical.SOURCE_SESSION = session
+    historical.PAYLOAD = root.name
+    historical._GAP = gap
+
+    def check_neighbors(prior: object) -> None:
+        _need(_protected_neighbors(sub) == prior, "OBSERVER_GENERATION_NEIGHBOR_DRIFT")
+
+    def preflight() -> object:
+        source_check()
+        _need(_generation_history_hashes(paths) == history
+              and _hash((root / "COMPONENT_MANIFEST.json").read_bytes()) == artifact
+              and _release_backup(
+                  "ENTRY_OBSERVER", plan["baseline"],
+                  prior_manifest_sha256=plan["baseline_manifest_sha256"],
+              ) == backup, "OBSERVER_GENERATION_IMMUTABLE_DRIFT")
+        check_neighbors(neighbors)
+        return neighbors
+
+    def loaded_check(unit: str, candidate: bool) -> None:
+        _need(unit == _UNIT and candidate, "OBSERVER_GENERATION_LOADED_SCOPE")
+        _identity(root)
+
+    def read_db(*, rollback: bool = False) -> dict[str, Any]:
+        return _db(root, session, include_bridges=True, rollback_history=rollback)
+
+    def validate_db(db: dict[str, Any], *, startup: bool, contained: bool = False) -> bool:
+        nonlocal previous
+        progressed = gap.validate_sample(
+            db, initial, previous, session=session, producer=producer, payload=root.name,
+            cutover=cutover, startup=startup, contained=contained, technical_retained=True,
+            historical_terminal=contained and db["source"] == [session, producer, "GAP"],
+        )
+        _need(db["owner_count"] == db["observer_locks"]
+              and db["bridge_rows"] == initial["bridge_rows"], "OBSERVER_GENERATION_DB_PARITY")
+        previous = db
+        return progressed
+
+    def source_admission() -> str | None:
+        try:
+            source = _read_probe(root, _SOURCE_PROBE)
+        except RuntimeError as exc:
+            if str(exc) == "COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT":
+                return "UPSTREAM_READ_TIMEOUT"
+            raise
+        if source.get("session") != session:
+            return "UPSTREAM_EPOCH_CHANGED"
+        _need(source.get("state") == "ACTIVE" and source.get("source_commit") == producer
+              and source.get("advisory_owner_count") == 1, "OBSERVER_GENERATION_SOURCE_IDENTITY")
+        if not _five_cursors_ready(source, {"session": session}, producer, datetime.now(UTC)):
+            return "UPSTREAM_CURSORS_NOT_READY"
+        return None
+
+    def scope_check() -> None:
+        reason = source_admission()
+        if reason is not None:
+            raise _GenerationUpstreamDeferred(reason)
+
+    def rollback_scope() -> None:
+        validate_db(read_db(rollback=True), startup=True, contained=True)
+
+    binding = ObserverUnitBindings(
+        commit=root.name, old=old, new=new, preflight=preflight, loaded_check=loaded_check,
+        signed_check=None, neighbor_check=check_neighbors, prior_commit=plan["baseline"],
+        scope_check=scope_check, rollback_scope_check=rollback_scope,
+    )
+
+    def record(phase: str) -> None:
+        ledger.record(phase)
+
+    preflight()
+    if progress.rollback_started:
+        _need(progress.rolled_back, "OBSERVER_GENERATION_ROLLBACK_OUTCOME_UNKNOWN")
+        actual = read_component_generation(binding, boot_state=boot_state)
+        _need(actual.disk == actual.manager == "PRIOR" and not actual.running
+              and not actual.reload_required, "OBSERVER_GENERATION_ROLLBACK_DRIFT")
+        rollback_scope()
+        return "COMPONENT_GENERATION_ROLLED_BACK"
+    selected = select_component_generation(
+        binding, boot_state=boot_state, record=record,
+        intent_exists=progress.intent_exists, selected_committed=progress.selected_committed,
+    )
+    if progress.failed_start_reconciled and not selected.running:
+        reconciled = next(row for row in reversed(events)
+                          if row["phase"].startswith("GENERATION_START_RECONCILED:"))
+        observed = _generation_failure_deferral(root, cutover)
+        _need(observed is not None and selected.failed
+              and reconciled["phase"] == "GENERATION_START_RECONCILED:" + observed[0]
+              and reconciled["evidence"]["exit_identity"] == observed[1],
+              "OBSERVER_GENERATION_RECONCILED_INVOCATION_DRIFT")
+    if progress.accepted:
+        _need(selected.running, "OBSERVER_GENERATION_ACCEPTED_PROCESS_ABSENT")
+        receipt = events[-1]["evidence"]["receipt"]
+        _need(receipt["identity"] == _identity(root), "OBSERVER_GENERATION_ACCEPTED_IDENTITY")
+        scope_check()
+        validate_db(read_db(), startup=False)
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    # A source may have ended while software was selected but not started.
+    # Re-pin only before ANY current-epoch checkpoint or unresolved start.
+    # The original GAP and all previous epoch rows remain immutable.
+    if not selected.running and not progress.start_intent_exists and not progress.loaded_observed:
+        reason = source_admission()
+        if reason == "UPSTREAM_EPOCH_CHANGED":
+            proof = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
+                "__PINNED_SOURCE_SESSION__", json.dumps(plan["source_session"]),
+            ))
+            _need(_retained_source_terminal_gap(proof, plan["source_session"], producer),
+                  "OBSERVER_GENERATION_REPIN_SOURCE")
+            current = next(row[0] for row in proof["rows"] if row[2] == "ACTIVE")
+            candidate = _db(root, current, include_bridges=True)
+            _need(not previous["rows"], "OBSERVER_GENERATION_REPIN_AFTER_BOOTSTRAP")
+            validate_repin(candidate, initial)
+            ledger.record("GENERATION_EPOCH_REPINNED", initial=candidate)
+            initial = previous = candidate
+            session = current
+            historical.SOURCE_SESSION = session
+
+    def admit() -> str | None:
+        reason = source_admission()
+        if reason is not None:
+            return reason
+        db = read_db()
+        validate_db(db, startup=True, contained=True)
+        _need(not db["rows"], "OBSERVER_GENERATION_UNEXPECTED_PRESTART_CURSOR")
+        return None
+
+    def deferred_failure() -> bool:
+        actual = read_component_generation(binding, boot_state=boot_state)
+        if not actual.failed:
+            return False
+        _, rows = ledger.read()
+        attempts = [gap.stamp(row["at"]) for row in rows
+                    if row["phase"] in {"GENERATION_START_INTENT", "GENERATION_LOADED"}]
+        # A previous invocation's status is not a current exit receipt.
+        observed = _generation_failure_deferral(root, max([cutover, *attempts]))
+        if observed is None:
+            return False
+        reason, exit_identity = observed
+        _need(actual.disk == actual.manager == "CANDIDATE"
+              and not actual.reload_required and not actual.running,
+              "OBSERVER_GENERATION_DEFERRED_IDENTITY")
+        db = read_db(rollback=True)
+        validate_db(db, startup=True, contained=True)
+        _need(not db["rows"], "OBSERVER_GENERATION_DEFERRED_CURSOR_PRESENT")
+        _need(_generation_failure_deferral(root, max([cutover, *attempts])) == observed,
+              "OBSERVER_GENERATION_EXIT_IDENTITY_DRIFT")
+        ledger.record("GENERATION_START_RECONCILED:" + reason, exit_identity=exit_identity,
+                      checkpoint_sha256=_generation_snapshot_hash(db))
+        return True
+
+    try:
+        result = activate_component_generation(
+            binding, boot_state=boot_state, record=record, admit=admit,
+            start_intent_exists=progress.start_intent_exists or progress.loaded_observed,
+            failed_start_reconciled=progress.failed_start_reconciled,
+        )
+    except RuntimeError as exc:
+        if str(exc) == "COMPONENT_TRANSITION_GENERATION_JOURNAL_UNVERIFIED":
+            raise
+        _, latest = ledger.read()
+        pending = generation_progress([row["phase"] for row in latest])
+        if pending.start_intent_exists or pending.loaded_observed:
+            if deferred_failure():
+                return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        raise
+    if result == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED":
+        return result
+    identity = _identity(root)
+
+    def collect(*, startup: bool) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        binding.verify(candidate=True)
+        _need(_identity(root) == identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
+        check_neighbors(neighbors)
+        scope_check()
+        db = read_db()
+        owners = _observer_socket_owners(db["owner_pids"])
+        _need(len(owners) == db["owner_count"] == db["observer_locks"]
+              and all(all(row.get(k) == identity[k] for k in identity) for row in owners),
+              "OBSERVER_GENERATION_SOCKET_OWNER_DRIFT")
+        progressed = validate_db(db, startup=startup)
+        ready, status = historical._status_for_startup(cutover) if startup else (
+            False, json.loads(historical._STATUS.read_bytes())
+        )
+        if not startup:
+            ready = historical._ready_status(status)
+        if status.get("reason") in ("R06_PUBLICATION_AGE_WAIT", "R06_DISPATCH_PIN_EXPIRED") or (
+            status.get("state") == "DEGRADED_WAITING_CLOSED_REF"
+        ):
+            historical._assert_degraded_fence(db, status)
+        _need(_identity(root) == identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
+        sample = {
+            "identity": identity, "owners": owners, "owner_count": db["owner_count"],
+            "financial": db["financial"], "financial_counts": db["counts"],
+            "observer_ready": ready,
+        }
+        ledger.record("GENERATION_STARTUP_SAMPLE" if startup else "GENERATION_STABILITY_SAMPLE",
+                      sample=sample, checkpoint={k: db[k] for k in (
+                          "rows", "transitions", "boundaries",
+                      )})
+        return sample, db, progressed
+
+    try:
+        deadline = time.monotonic() + timing.startup_seconds
+        seen_owner = False
+        while time.monotonic() < deadline:
+            sample, db, advanced = collect(startup=True)
+            _need(not seen_owner or db["owner_count"] == 1, "OBSERVER_GENERATION_OWNER_LOST")
+            seen_owner = seen_owner or db["owner_count"] == 1
+            if sample["observer_ready"] and seen_owner and advanced:
+                break
+            time.sleep(timing.startup_poll_seconds)
+        else:
+            ledger.record("GENERATION_BEHAVIOR_DEFERRED:OBSERVER_STARTUP_NOT_READY")
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        first: dict[str, dict[str, Any]] | None = None
+        window = SignedStabilityWindow(
+            time.monotonic(), identity, verification_scope="NO_ORDER_RETAINED", timing=timing,
+        )
+        while True:
+            sample, db, advanced = collect(startup=False)
+            before = window.window_started
+            result = window.observe(sample, monotonic_at=time.monotonic(),
+                                    observed_at=datetime.now(UTC),
+                                    closed_boundaries=db["boundaries"], progressed=advanced)
+            if window.window_started is None:
+                first = None
+            elif before is None:
+                first = gap.rows_by_scope(db["rows"])
+            if result == "STABILITY_ACCEPTED":
+                final = gap.rows_by_scope(db["rows"])
+                gap.require(first is not None and all(
+                    final[k]["last_publication_id"] > first[k]["last_publication_id"]
+                    for k in first
+                ), "GENERATION_NO_WINDOW_PROGRESS")
+                break
+            time.sleep(timing.sample_seconds)
+        log = subprocess.run([
+            "/usr/bin/journalctl", "-b", "-u", _UNIT, "_PID=" + str(identity["pid"]),
+            "--since", cutover.strftime("%Y-%m-%d %H:%M:%S UTC"), "--no-pager",
+        ], capture_output=True, text=True, timeout=20)
+        _need(log.returncode == 0 and not re.search(
+            r"NativeSourceProofUnavailable|status=4[23]|Main process exited|"
+            r"Traceback|R06_PG_ONLY_BLOCKED", log.stdout,
+        ), "OBSERVER_GENERATION_TERMINAL_RUNTIME_FAULT")
+        recovery = {
+            "closed_ref_events": historical._closed_ref_events(log.stdout),
+            "publication_age_events": historical._age_events(log.stdout),
+        }
+        sample, db, _ = collect(startup=False)
+        _need(sample["observer_ready"], "OBSERVER_GENERATION_FINAL_NOT_READY")
+        preflight()
+        ledger.record("GENERATION_RUNTIME_ACCEPTED", receipt={
+            **window.receipt(), **recovery, "state": "OBSERVER_FRESH_GENERATION_PASS",
+            "selected_commit": root.name, "loaded_commit": root.name, "identity": identity,
+            "source_session": session, "producer": producer,
+            "historical_session": plan["source_session"], "cutover": cutover.isoformat(),
+            "last_checkpoints": db["rows"], "transitions": db["transitions"],
+            "history": db["history"], "neighbors_unchanged": True,
+            "financial_mutation": False, "exchange_readiness": "NOT_CHECKED",
+        })
+        return "COMPONENT_RUNTIME_ACCEPTED"
+    except _GenerationUpstreamDeferred as exc:
+        ledger.record("GENERATION_BEHAVIOR_DEFERRED:" + str(exc))
+        return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    except gap.GapEvidenceBlocked as exc:
+        # A proven lineage/provenance failure is a technical failure, not
+        # an Exchange gate. The generic rail restores the exact prior unit.
+        rollback_component_generation(
+            binding, boot_state=boot_state, record=record, cause=str(exc),
+        )
+        return "COMPONENT_GENERATION_ROLLED_BACK"
+    except RuntimeError as exc:
+        if str(exc) != "COMPONENT_TRANSITION_GENERATION_JOURNAL_UNVERIFIED" and deferred_failure():
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        raise
+
+
+
 def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1277,6 +1710,14 @@ def run_observer_release(
     successor = plan["schema_version"] in (2, 3)
     source_check()
     root = component_release_root("ENTRY_OBSERVER", plan["payload"])
+    generation = ComponentGenerationJournal(state_root, raw)
+    if generation.exists():
+        _need(plan["schema_version"] in (2, 3), "OBSERVER_GENERATION_REQUEST_SCOPE")
+        return _run_fresh_observer_generation(
+            generation, raw=raw, plan=plan, root=root, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            sub=sub, timing=timing,
+        )
     owner = root.parent.parent
     consumed = owner / "journal" / (retained.PAYLOAD + ".gap-v1.jsonl")
     _protected(consumed)
@@ -1389,11 +1830,26 @@ def run_observer_release(
             source_check()
             _need(_unit(_UNIT) == state and ObserverUnitBindings._read(unit_path) == old,
                   "OBSERVER_PRIOR_UNIT_DRIFT")
-            return record_deferred_activation(
+            deferred = record_deferred_activation(
                 state_root, raw, component="ENTRY_OBSERVER", payload=plan["payload"],
                 baseline=plan["baseline"], artifact_sha256=candidate_manifest_sha,
                 prior_unit_sha256=_hash(old), reason="UPSTREAM_RETAINED_SESSION_TERMINAL_GAP",
                 **historical_receipt,
+            )
+            if not adopted_resume:
+                return deferred
+            session = next(row[0] for row in proof["rows"] if row[2] == "ACTIVE")
+            fresh = _db(root, session, include_bridges=True)
+            gap.validate_fresh_generation_baseline(
+                fresh, stopped, session=session, previous_session=evidence.session,
+                producer=plan["producer"], payload=root.name,
+            )
+            return _run_fresh_observer_generation(
+                generation, raw=raw, plan=plan, root=root, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+                sub=sub, timing=timing, admission={
+                    "retained": stopped, "initial": fresh, "neighbors": neighbors,
+                },
             )
     initial = read_db()
     if successor and not adopted_resume:

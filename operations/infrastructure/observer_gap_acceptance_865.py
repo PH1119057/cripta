@@ -76,8 +76,12 @@ def retained_db_matches(before: dict[str, Any], after: dict[str, Any]) -> bool:
 
 
 def validate_baseline(snapshot: dict[str, Any], *, session: str,
-                      producer: str, previous_release: str) -> None:
-    financial_off(snapshot)
+                      producer: str, previous_release: str,
+                      technical_retained: bool = False) -> None:
+    if technical_retained:
+        financial_observation(snapshot)
+    else:
+        financial_off(snapshot)
     require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
     require(snapshot["owner_count"] == 0, "PRESTART_OWNER_PRESENT")
     require(not snapshot["rows"] and not snapshot["transitions"], "NEW_EPOCH_ALREADY_EXISTS")
@@ -96,6 +100,37 @@ def validate_baseline(snapshot: dict[str, Any], *, session: str,
                 "PREVIOUS_CURSOR_INVALID")
     require(set(snapshot["history"]) == {"checkpoints", "transitions", "bridges"},
             "HISTORY_INVENTORY")
+
+
+def validate_fresh_generation_baseline(
+    snapshot: dict[str, Any], retained: dict[str, Any], *,
+    session: str, previous_session: str, producer: str, payload: str,
+) -> None:
+    """Bind a new empty epoch to the exact reconciled terminal checkpoints.
+
+    This is technical evidence only, not authorization to create cursors.
+    The runtime still owns the existing future-boundary and signed gates.
+    Neither source row nor historical checkpoint is changed by this verifier.
+    """
+    validate_baseline(snapshot, session=session, producer=producer,
+                      previous_release=payload, technical_retained=True)
+    financial_observation(retained)
+    require(session != previous_session and retained["source"] ==
+            [previous_session, producer, "GAP"], "FRESH_RETAINED_EPOCH_IDENTITY")
+    require(retained["owner_count"] == retained["observer_locks"] ==
+            snapshot["observer_locks"] == 0, "FRESH_RETAINED_OWNER_PRESENT")
+    old = rows_by_scope(retained["rows"])
+    prior = rows_by_scope(snapshot["prior"])
+    for scope, row in prior.items():
+        require(row["source_session_id"] == previous_session
+                and {k: v for k, v in row.items() if k not in ("source_state", "ended_at")}
+                == old[scope], "FRESH_RETAINED_CHECKPOINT_DRIFT")
+        require(stamp(row["checked_at"]) <= stamp(row["ended_at"]),
+                "FRESH_RETAINED_CHECKPOINT_AFTER_GAP")
+    require(snapshot["registrations"] == retained["registrations"]
+            and snapshot["history"]["bridges"] == retained["history"]["bridges"]
+            and snapshot["bridge_rows"] == retained["bridge_rows"],
+            "FRESH_RETAINED_REGISTRATION_OR_BRIDGE_DRIFT")
 
 
 def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],

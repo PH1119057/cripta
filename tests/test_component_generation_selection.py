@@ -1,0 +1,225 @@
+"""Independent installed/loaded generation mechanics; no live service calls."""
+from __future__ import annotations
+
+import importlib
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+runtime = importlib.import_module("component_release_runtime")
+
+
+class FakeGeneration:
+    def __init__(self):
+        self.io = object.__new__(runtime.FullUnitComponentBindings)
+        self.unit = "cripta-universal-entry-observer.service"
+        self.path = Path("/etc/systemd/system") / self.unit
+        self.old = self.unit_bytes("a")
+        self.new = self.unit_bytes("b")
+        self.disk = self.manager = self.old
+        self.running = False
+        self.failed = False
+        self.reload_required = False
+        self.boot_state = "enabled"
+        self.calls = []
+        self.events = []
+        self.io.bindings = (runtime.UnitBinding(self.unit, self.old, self.new),)
+        self.io._previous_running = {self.unit: False}
+        self.io.restart_dependents = ()
+        self.io._preflight = lambda: "neighbors"
+        self.io._verify_stop_scope = lambda: None
+        self.io._path = lambda unit: self.path
+        self.io._read = lambda path: self.disk
+        self.io._ctl = self.ctl
+        self.io._state = lambda unit: {"MainPID": "123" if self.running else "0"}
+        self.io._loaded_check = self.loaded
+        self.io.verify_neighbors = self.neighbors
+        self.io.switch = self.switch
+        self.io.reload = self.reload
+        self.io.start_owned = self.start
+        self.io.verify = self.verify
+
+    @staticmethod
+    def unit_bytes(name):
+        root = "/srv/component/" + name
+        return (f"[Service]\nWorkingDirectory={root}\n"
+                f"ExecStart={root}/python -B {root}/worker.py\n").encode()
+
+    def ctl(self, *args):
+        assert args[:2] == ("show", self.unit)
+        root = self.manager.decode().split("WorkingDirectory=")[1].splitlines()[0]
+        cmd = self.manager.decode().split("ExecStart=")[1].strip()
+        state = {
+            "Id": self.unit, "LoadState": "loaded",
+            "ActiveState": "active" if self.running else "failed" if self.failed else "inactive",
+            "SubState": "running" if self.running else "failed" if self.failed else "dead",
+            "MainPID": "123" if self.running else "0", "NRestarts": "0",
+            "WorkingDirectory": root,
+            "ExecStart": "{ path=" + cmd.split()[0] + " ; argv[]=" + cmd
+                         + " ; ignore_errors=no ; start_time=[n/a] }",
+            "FragmentPath": str(self.path), "DropInPaths": "",
+            "NeedDaemonReload": "yes" if self.reload_required else "no",
+            "UnitFileState": self.boot_state,
+        }
+        return "\n".join(f"{k}={v}" for k, v in state.items())
+
+    def loaded(self, unit, candidate):
+        assert unit == self.unit and candidate and self.running and self.manager == self.new
+
+    @staticmethod
+    def neighbors(prior):
+        assert prior == "neighbors"
+
+    def switch(self, *, to_candidate):
+        assert to_candidate and not self.running
+        self.calls.append("switch")
+        self.disk = self.new
+        self.reload_required = True
+
+    def reload(self):
+        assert not self.running
+        self.calls.append("reload")
+        self.manager = self.disk
+        self.reload_required = False
+
+    def start(self, *, candidate):
+        assert candidate and not self.running and self.disk == self.manager == self.new
+        self.calls.append("start")
+        self.running = True
+
+    def verify(self, *, candidate):
+        self.loaded(self.unit, candidate)
+
+    def select(self, *, intent=False, committed=False, record=None):
+        return runtime.select_component_generation(
+            self.io, boot_state="enabled", record=record or self.events.append,
+            intent_exists=intent, selected_committed=committed,
+        )
+
+    def activate(self, admit=lambda: None, *, started=False):
+        return runtime.activate_component_generation(
+            self.io, boot_state="enabled", record=self.events.append,
+            admit=admit, start_intent_exists=started,
+        )
+
+
+class GenerationTests(unittest.TestCase):
+    def test_selection_is_not_activation_or_readiness(self):
+        f = FakeGeneration()
+        state = f.select()
+        self.assertEqual(state, runtime.GenerationReadback("CANDIDATE", "CANDIDATE", False, False))
+        self.assertEqual(f.calls, ["switch", "reload"])
+        self.assertEqual(f.events, ["GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT",
+                                    "GENERATION_RELOAD_INTENT", "GENERATION_SELECTED"])
+        self.assertEqual(f.activate(lambda: "UPSTREAM_NOT_READY"),
+                         "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED")
+        self.assertEqual(f.calls, ["switch", "reload"])
+        self.assertTrue(f.disk == f.new and not f.running)
+        self.assertEqual(f.select(intent=True, committed=True), state)
+        self.assertEqual(f.activate(), "COMPONENT_GENERATION_LOADED")
+        self.assertEqual(f.calls, ["switch", "reload", "start"])
+
+    def test_reconcile_candidate_disk_before_reload_without_repeat_switch(self):
+        f = FakeGeneration()
+        f.disk = f.new
+        f.reload_required = True
+        state = f.select(intent=True)
+        self.assertFalse(state.running)
+        self.assertEqual(f.calls, ["reload"])
+        self.assertEqual(f.events, ["GENERATION_RELOAD_INTENT", "GENERATION_SELECTED"])
+
+    def test_resume_already_loaded_does_not_repeat_start_or_readiness(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+        f.running = True
+        self.assertTrue(f.select(intent=True, committed=True).running)
+
+        def reject():
+            raise AssertionError("readiness must not be used to invent loaded identity")
+
+        self.assertEqual(f.activate(reject, started=True), "COMPONENT_GENERATION_LOADED")
+        self.assertEqual(f.calls, [])
+
+    def test_unknown_previous_start_cannot_be_repeated(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "START_OUTCOME_UNKNOWN"):
+            f.activate(started=True)
+        self.assertEqual(f.calls, [])
+
+    def test_ambiguous_or_changed_selection_never_mutates(self):
+        for condition in ("no_intent", "wrong_boot", "wrong_manager", "active_prior",
+                          "receipt_drift"):
+            with self.subTest(condition=condition):
+                f = FakeGeneration()
+                intent = committed = False
+                if condition == "no_intent":
+                    f.disk = f.manager = f.new
+                elif condition == "wrong_boot":
+                    f.boot_state = "disabled"
+                elif condition == "wrong_manager":
+                    f.disk = f.new
+                    intent = True
+                elif condition == "active_prior":
+                    f.running = True
+                else:
+                    intent = committed = True
+                with self.assertRaises(runtime.ComponentTransitionBlocked):
+                    f.select(intent=intent, committed=committed)
+                self.assertEqual(f.calls, [])
+
+    def test_durable_intent_before_any_side_effect(self):
+        f = FakeGeneration()
+
+        def deny(phase):
+            raise OSError("journal unavailable")
+
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "JOURNAL_UNVERIFIED"):
+            f.select(record=deny)
+        self.assertEqual(f.calls, [])
+
+    def test_failed_boot_cannot_be_repeated_as_an_unattempted_start(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+        f.failed = True
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "START_OUTCOME_UNKNOWN"):
+            f.activate()
+        self.assertEqual(f.calls, [])
+
+    def test_boot_during_deferral_is_observed_not_reported_stopped(self):
+        f = FakeGeneration()
+        f.disk = f.manager = f.new
+
+        def admit():
+            f.running = True
+            return "UPSTREAM_NOT_READY"
+
+        self.assertEqual(f.activate(admit), "COMPONENT_GENERATION_LOADED")
+        self.assertEqual(f.calls, [])
+
+    def test_journal_phases_are_not_interchangeable(self):
+        prefix = ["GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT"]
+        selected = prefix + ["GENERATION_RELOAD_INTENT", "GENERATION_SELECTED"]
+        self.assertEqual(runtime.generation_progress([]), runtime.GenerationProgress())
+        self.assertFalse(runtime.generation_progress(prefix).selected_committed)
+        self.assertEqual(runtime.generation_progress(selected),
+                         runtime.GenerationProgress(True, True, False, False, False))
+        running = selected + ["GENERATION_START_INTENT", "GENERATION_LOADED"]
+        self.assertEqual(runtime.generation_progress(running + ["GENERATION_RUNTIME_ACCEPTED"]),
+                         runtime.GenerationProgress(True, True, True, True, True))
+        self.assertTrue(
+            runtime.generation_progress(selected + ["GENERATION_LOADED"]).loaded_observed,
+        )
+        for phases in (
+            ["GENERATION_SELECTED"],
+            ["GENERATION_SELECTION_INTENT", "GENERATION_SELECTED"],
+            prefix + ["GENERATION_START_INTENT"],
+            selected + ["GENERATION_START_INTENT", "GENERATION_START_INTENT"],
+            selected + ["GENERATION_START_INTENT",
+                        "GENERATION_ACTIVATION_DEFERRED:UPSTREAM_NOT_READY"],
+            selected + ["GENERATION_RUNTIME_ACCEPTED"],
+            running + ["GENERATION_RUNTIME_ACCEPTED", "GENERATION_LOADED"],
+        ):
+            with self.subTest(phases=phases), self.assertRaises(runtime.ComponentTransitionBlocked):
+                runtime.generation_progress(phases)
