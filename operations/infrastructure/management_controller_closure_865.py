@@ -52,7 +52,7 @@ UNIT_FIELDS = (
     "Id", "ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths",
     "NoNewPrivileges", "WorkingDirectory", "ActiveState", "MainPID", "NRestarts",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "Type",
-    "RestrictAddressFamilies",
+    "RestrictAddressFamilies", "Job",
 )
 NEIGHBORS = (
     "cripta-native-public-trade-source.service", "cripta-universal-entry-observer.service",
@@ -130,10 +130,15 @@ def show(unit: str, fields: tuple[str, ...]) -> dict[str, str]:
 
 def normalize_unit(row: dict[str, str]) -> dict:
     fixed = {"Id": SERVICE, "User": "root", "Group": "root", "ProtectSystem": "strict",
-             "NoNewPrivileges": "yes", "WorkingDirectory": "", "ActiveState": "inactive",
+             "NoNewPrivileges": "yes", "WorkingDirectory": "",
              "MainPID": "0", "NRestarts": "0", "FragmentPath": UNIT.as_posix(),
              "DropInPaths": "", "NeedDaemonReload": "no", "Type": "oneshot"}
     require(all(row.get(k) == v for k, v in fixed.items()), "MANAGEMENT_UNIT_PROPERTIES")
+    active = row.get("ActiveState")
+    require(active in ("inactive", "failed")
+            and row.get("Job", "" if active == "inactive" else None) in ("", "0"),
+            "MANAGEMENT_UNIT_NOT_QUIESCENT")
+    fixed["ActiveState"] = active
     argv = ["/usr/bin/python3", (DIR / "cripta-release-controller").as_posix()]
     prefix = "{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ;"
     require(row.get("ExecStart", "").startswith(prefix)
@@ -191,6 +196,27 @@ def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes
 def check_record(actual: object, expected: dict) -> None:
     require(isinstance(actual, dict) and canonical(actual) == canonical(expected),
             "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+
+
+def check_installed_record(actual: object, expected: dict) -> None:
+    """Historical installed identity is not a current service-success assertion.
+
+    The only volatile difference permitted here is a verified quiescent
+    inactive/failed state. Preserve the original sealed receipt verbatim;
+    compare every static property and byte identity without relabeling it.
+    """
+    require(isinstance(actual, dict) and isinstance(actual.get("effective_systemd"), dict),
+            "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+    old_state = actual["effective_systemd"].get("ActiveState")
+    new_state = expected["effective_systemd"].get("ActiveState")
+    require(old_state in ("inactive", "failed") and new_state in ("inactive", "failed"),
+            "MANAGEMENT_UNIT_NOT_QUIESCENT")
+    historical = {**expected, "effective_systemd": {
+        **expected["effective_systemd"], "ActiveState": old_state,
+    }}
+    historical.pop("seal_sha256")
+    historical["seal_sha256"] = digest(canonical(historical))
+    check_record(actual, historical)
 
 
 def inspect(commit: str, tree: str, reviewed: str, material: dict[str, bytes]) -> dict:
@@ -286,9 +312,14 @@ def snapshot() -> dict:
 
 
 def inactive() -> None:
-    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
-    require(row == {"ActiveState": "inactive", "MainPID": "0", "NRestarts": "0",
-                    "DropInPaths": "", "NeedDaemonReload": "no"}, "CONTROLLER_NOT_INACTIVE")
+    # A failed oneshot is quiescent if there is no process or pending job.
+    # Never reset-failed, start or stop a service merely to update its bytes.
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths",
+                         "NeedDaemonReload", "Job"))
+    require(all(row.get(k) == v for k, v in {
+        "MainPID": "0", "NRestarts": "0", "DropInPaths": "", "NeedDaemonReload": "no",
+    }.items()) and row.get("ActiveState") in ("inactive", "failed")
+            and row.get("Job") in ("", "0"), "CONTROLLER_NOT_INACTIVE")
 
 
 def inventory(root: Path) -> dict:
@@ -361,11 +392,13 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
 
 def _inactive_reconcile() -> None:
     """During a journaled unit update only, allow the pending daemon reload."""
-    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths",
+                         "NeedDaemonReload", "Job"))
     require(all(row.get(k) == v for k, v in {
-        "ActiveState": "inactive", "MainPID": "0", "NRestarts": "0", "DropInPaths": "",
-    }.items()) and row.get("NeedDaemonReload") in ("yes", "no"),
-            "CONTROLLER_RECONCILE_NOT_INACTIVE")
+        "MainPID": "0", "NRestarts": "0", "DropInPaths": "",
+    }.items()) and row.get("NeedDaemonReload") in ("yes", "no")
+            and row.get("ActiveState") in ("inactive", "failed")
+            and row.get("Job") in ("", "0"), "CONTROLLER_RECONCILE_NOT_INACTIVE")
 
 
 def exchange_directories(left: Path, right: Path) -> None:
@@ -457,8 +490,10 @@ def prior_material(marker: dict) -> dict[str, bytes]:
 
 
 def verify_prior(marker: dict, material: dict[str, bytes], live: dict[str, bytes]) -> None:
-    check_record(marker, record(marker["management_controller_commit"], marker["source_tree"],
-                                marker["reviewed_head"], material, live, show(SERVICE, UNIT_FIELDS)))
+    check_installed_record(marker, record(
+        marker["management_controller_commit"], marker["source_tree"],
+        marker["reviewed_head"], material, live, show(SERVICE, UNIT_FIELDS),
+    ))
 
 
 def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, bytes],
@@ -532,9 +567,10 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
         state = last_event(backup)
         if state == "COMMITTED":
             proof = inspect(commit, tree, reviewed, material)
-            check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), proof)
+            saved = json.loads(read_exact(MARKER, 0, gid, 0o640))
+            check_installed_record(saved, proof)
             verify_controller_imports(material)
-            return proof
+            return saved
         if state == "ROLLED_BACK":
             verify_prior(old_marker, old, closure_material(DIR))
             check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
