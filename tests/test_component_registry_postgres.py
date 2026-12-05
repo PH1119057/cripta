@@ -77,7 +77,8 @@ def resolve(db, generation):
         "INSERT INTO component_registry.compatibility_resolution "
         "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
         "provider_component_id,provider_release_id,provider_contract_key,resolution,reason) "
-        "VALUES (%s,'consumer','v1','input','provider','v1','facts1','COMPATIBLE','CONTRACT_MATCH')",
+        "VALUES (%s,'consumer','v1','input','provider','v1','facts1',"
+        "'COMPATIBLE','CONTRACT_MATCH')",
         (generation,),
     )
 
@@ -135,7 +136,10 @@ def test_graph_activation_and_transaction_rollback(writer):
 
     seed_releases(writer)
     prepare(writer, "g1")
-    with pytest.raises(psycopg.errors.CheckViolation, match="GRAPH_UNRESOLVED"), writer.transaction():
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="GRAPH_UNRESOLVED"),
+        writer.transaction(),
+    ):
         activate(writer, "g1")
     resolve(writer, "g1")
     activate(writer, "g1")
@@ -209,7 +213,10 @@ def test_database_rejects_incompatible_provision(writer):
         ("2"*64,),
     )
     prepare(writer, "g1")
-    with pytest.raises(psycopg.errors.CheckViolation, match="CONTRACT_MISMATCH"), writer.transaction():
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="CONTRACT_MISMATCH"),
+        writer.transaction(),
+    ):
         writer.execute(
             "INSERT INTO component_registry.compatibility_resolution "
             "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
