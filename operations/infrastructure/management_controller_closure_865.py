@@ -207,6 +207,8 @@ def check_installed_record(actual: object, expected: dict) -> None:
     """
     require(isinstance(actual, dict) and isinstance(actual.get("effective_systemd"), dict),
             "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+    if canonical(actual) == canonical(expected):
+        return
     old_state = actual["effective_systemd"].get("ActiveState")
     new_state = expected["effective_systemd"].get("ActiveState")
     require(old_state in ("inactive", "failed") and new_state in ("inactive", "failed"),
