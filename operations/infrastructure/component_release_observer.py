@@ -49,8 +49,7 @@ from component_release_host import (
     record_deferred_activation,
 )
 from component_release_runtime import (
-    SystemdComponentBindings,
-    UnitBinding,
+    FullUnitComponentBindings,
     component_release_root,
     retryable_verified_rollback,
     transition_component,
@@ -239,7 +238,7 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
     return plan
 
 
-class ObserverUnitBindings(SystemdComponentBindings):
+class ObserverUnitBindings(FullUnitComponentBindings):
     """The prepared Observer has a complete pinned unit, not a legacy drop-in."""
 
     @staticmethod
@@ -258,12 +257,11 @@ class ObserverUnitBindings(SystemdComponentBindings):
                     else _successor_unit(old, prior_commit, commit))
         _need(new == expected, "OBSERVER_UNIT_DELTA")
         super().__init__(
-            component="ENTRY_OBSERVER", units=(_UNIT,), commit=commit,
-            previous={_UNIT: old}, previous_running={_UNIT: False},
+            component="ENTRY_OBSERVER", commit=commit, prior_commit=prior_commit,
+            old=old, new=new, previous_running=False,
             preflight=preflight, loaded_check=loaded_check, signed_check=signed_check,
             neighbor_check=neighbor_check, scope_check=scope_check,
         )
-        self.bindings = (UnitBinding(_UNIT, old, new),)
 
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
