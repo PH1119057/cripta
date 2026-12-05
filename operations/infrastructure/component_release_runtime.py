@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _SUB = re.compile(r"cripta-private-runtime@(ta-[0-9a-f]{32})\.service\Z")
@@ -94,6 +94,87 @@ class _JournalUnavailable(RuntimeError):
 def _need(ok: bool, code: str) -> None:
     if not ok:
         raise ComponentTransitionBlocked("COMPONENT_TRANSITION_" + code)
+
+
+
+def prove_automatic_restart(
+    *, unit: str, prior: dict[str, Any], current: dict[str, Any],
+    observed_us: int, records: list[dict[str, Any]], allowed_exit: int,
+) -> dict[str, Any]:
+    """Prove one exact automatic restart, not a permission to start a unit."""
+    def hex_id(value: object) -> bool:
+        return (isinstance(value, str)
+                and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+                and value != "0" * 32)
+
+    old, new = prior["identity"], current["identity"]
+    boot, invocation = current["boot_id"], current["invocation_id"]
+    count = current["restarts"]
+    _need(old["commit"] == new["commit"] and old["pid"] != new["pid"]
+          and type(old["pid"]) is int and old["pid"] > 0
+          and type(new["pid"]) is int and new["pid"] > 0
+          and type(old["start_ticks"]) is int and type(new["start_ticks"]) is int
+          and 0 < old["start_ticks"] < new["start_ticks"]
+          and type(count) is int and type(prior["restarts"]) is int
+          and count == prior["restarts"] + 1 and prior["restarts"] >= 0
+          and hex_id(boot) and hex_id(invocation)
+          and type(current["started_us"]) is int and current["started_us"] > 0
+          and type(observed_us) is int and observed_us > 0
+          and type(allowed_exit) is int and 0 < allowed_exit < 256,
+          "AUTOMATIC_RESTART_IDENTITY")
+    _need(0 < len(records) <= 128, "AUTOMATIC_RESTART_JOURNAL_BOUNDS")
+    manager: list[dict[str, Any]] = []
+    for row in records:
+        _need(isinstance(row, dict) and row.get("_BOOT_ID") == boot
+              and isinstance(row.get("__REALTIME_TIMESTAMP"), str)
+              and row["__REALTIME_TIMESTAMP"].isdigit()
+              and isinstance(row.get("__MONOTONIC_TIMESTAMP"), str)
+              and row["__MONOTONIC_TIMESTAMP"].isdigit(),
+              "AUTOMATIC_RESTART_JOURNAL_IDENTITY")
+        if int(row["__REALTIME_TIMESTAMP"]) <= observed_us:
+            continue
+        if row.get("_PID") == "1":
+            _need(row.get("UNIT") == unit, "AUTOMATIC_RESTART_UNIT")
+            manager.append(row)
+    manager.sort(key=lambda row: int(row["__MONOTONIC_TIMESTAMP"]))
+    _need(len(manager) == 3, "AUTOMATIC_RESTART_MANAGER_CHAIN")
+    exit_row, restart_row, start_row = manager
+    old_invocation = exit_row.get("INVOCATION_ID")
+    _need(hex_id(old_invocation) and old_invocation != invocation
+          and exit_row.get("MESSAGE_ID") == "98e322203f7a4ed290d09fe03c09fe15"
+          and exit_row.get("EXIT_CODE") == "exited"
+          and exit_row.get("EXIT_STATUS") == str(allowed_exit)
+          and restart_row.get("MESSAGE_ID") == "5eb03494b6584870a536b337290809b3"
+          and restart_row.get("INVOCATION_ID") == old_invocation
+          and restart_row.get("N_RESTARTS") == str(count)
+          and start_row.get("MESSAGE_ID") == "39f53479d3a045ac8e11786248231fbf"
+          and start_row.get("INVOCATION_ID") == invocation
+          and int(exit_row["__MONOTONIC_TIMESTAMP"])
+          < int(restart_row["__MONOTONIC_TIMESTAMP"]) < current["started_us"]
+          <= int(start_row["__MONOTONIC_TIMESTAMP"])
+          and int(exit_row["__REALTIME_TIMESTAMP"])
+          < int(restart_row["__REALTIME_TIMESTAMP"])
+          <= int(start_row["__REALTIME_TIMESTAMP"]),
+          "AUTOMATIC_RESTART_EXIT_CHAIN")
+    if prior.get("invocation_id") is not None:
+        _need(prior["invocation_id"] == old_invocation and prior.get("boot_id") == boot
+              and type(prior.get("started_us")) is int
+              and prior["started_us"] < int(exit_row["__MONOTONIC_TIMESTAMP"]),
+              "AUTOMATIC_RESTART_PRIOR_INVOCATION")
+    else:
+        _need(any(row.get("_PID") == str(old["pid"])
+                  and row.get("_SYSTEMD_INVOCATION_ID") == old_invocation
+                  and observed_us < int(row["__REALTIME_TIMESTAMP"])
+                  <= int(exit_row["__REALTIME_TIMESTAMP"])
+                  and int(row["__MONOTONIC_TIMESTAMP"])
+                  < int(exit_row["__MONOTONIC_TIMESTAMP"])
+                  for row in records), "AUTOMATIC_RESTART_LEGACY_PID_UNVERIFIED")
+    return {
+        "prior_invocation_id": old_invocation, "current_invocation_id": invocation,
+        "boot_id": boot, "exit_status": allowed_exit, "restarts": count,
+        "exit_us": int(exit_row["__REALTIME_TIMESTAMP"]),
+        "started_us": int(start_row["__REALTIME_TIMESTAMP"]),
+    }
 
 
 def private_units(units: tuple[str, ...]) -> tuple[str, ...]:
