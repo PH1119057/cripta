@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.76
+**Версия:** 3.77
 **Дата:** 2026-12-05
 **Статус:** канонический индекс документации
 
@@ -105,6 +105,10 @@ Base new-chat reading contract — OWNER DIRECTION 2026-11-14:
 - ROUTED TARGET: ARCH (ownership/architecture), GLOSSARY (exact terms/tokens), MAP (actual current actor/path/release/status), TC / OBS (Core subject), DEV (Git/PostgreSQL/server mutation/deploy), RESEARCH_COMPUTE (Research). Read all affected routes for cross-contour work, but do not reread unchanged full documents on every reply.
 - Every substantive turn: check GitHub main SHA; reread modified relevant docs if SHA moved, reuse already-checked sections for unchanged SHA/task. Before refusal / rights objection: **select operation owner first (DEV §13.1)**, then META §17.3 + DEV §19.5–19.6 + MAP §1.4 and live tool/actor/DB/authorization evidence. Test fixture grants, canonical SQL grants, production ACL and transaction-concurrency behavior remain separate facts.
 - Three process workstreams DOCS / CORE / RESEARCH (DEV §50) are not the five product architecture layers (ARCH §1). SECURITY remains one global canon without copying full text.
+- Single-task CORE repair is an executor/task-chain mutex, not a repository or
+  `main` mutex. Independent DOCS/RESEARCH and non-overlapping workstreams may
+  proceed concurrently; remote `main` movement requires branch reconciliation,
+  not waiting for an unrelated task (DEV §47, §50, §52.8–52.10).
 - Project Source matching main: working current copy to read/apply, not a conflicting second canon. Memory/old chats retain owner decisions and task continuity, not live runtime/ACL evidence.
 - Owner one-off internal workflow exception: META §4.1; follow execution by the one question whether permanent canon update is required. Actual security, LIVE and architecture gates stay in force.
 - Long research jobs independent of SentinelX tool invocation: RESEARCH_COMPUTE §8.1 / DEV §19.5.1; approved durable server runner/job only.
@@ -766,6 +770,12 @@ runtime-behavior verification и stability gate до следующей неза
 mutation-задачи. Audit обязан отделять proven от not-proven paths; owner-facing
 long-task checkpoints используют Проблема / Что делаю / Ожидаемый результат
 и явный конечный status.
+
+Это serialization одной CORE repair-chain конкретного executor/task owner, а
+не repository-wide lock. Открытая CORE-ветка, PR или незавершённый runtime gate
+не делают `main` «занятым» для независимого DOCS/RESEARCH либо иного
+непересекающегося workstream. Такие ветки синхронизируются с новым `main` перед
+merge и останавливаются только на фактическом конфликте/общем deploy lock.
 
 META §17.5 и WORK §13 только маршрутизируют правило; README / AGENTS /
 Project Instructions bootstrap синхронизированы в этом documentation cycle.

@@ -182,6 +182,12 @@ GitHub PR scope checker проверяет изменённые пути, а з�
 для исследований дополнительно `RESEARCH_COMPUTE §24`. Изолированная
 ветка не равна publication, deployment или торговому LIVE.
 
+Открытая ветка/PR другого scope не означает, что `main` занят. Независимые
+workstreams выполняются параллельно; продвижение `main` требует обновить базу,
+разрешить только фактические конфликты и повторить affected checks. Ждать
+чужую задачу нужно только при реальном пересечении файлов/контрактов или общем
+production deploy lock.
+
 ## Новый чат и незавершённая задача
 
 Перед созданием новой ветки по прежней задаче исполнитель проверяет
@@ -197,6 +203,9 @@ EVENT -> OWNER -> INPUT/IPC/TABLE -> LOCK/GATE -> MUTATION -> EVIDENCE ->
 NEXT OWNER. Попутные findings только в Fix list / tech debt, без кода/PR/
 restart/deploy. Следующая независимая mutation начинается только после exact
 deploy, runtime behavior/stability и закрытия текущей задачи.
+Это mutex одной CORE repair-chain одного исполнителя, а не всего repository:
+он не блокирует отдельные DOCS/RESEARCH и непересекающиеся workstreams других
+task owners/executors.
 
 ## Git cleanup: CHECKED HERE 2026-10-22
 
