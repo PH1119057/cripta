@@ -505,3 +505,78 @@ def test_pending_recovery_restarts_full_stability_window(tmp_path, monkeypatch):
     assert s.ledger.read()[1][-1]["evidence"]["receipt"]["identity"] == s.identity
     assert s.fake.calls == ["switch", "reload", "start"]
     s.assert_history()
+
+
+def test_epoch_change_after_load_and_durable_recovery_resume(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    s.ready = True
+    record = s.ledger.record
+
+    def interrupted(phase, **evidence):
+        record(phase, **evidence)
+        if phase == "GENERATION_STABILITY_SAMPLE":
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s.ledger, "record", interrupted)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    monkeypatch.setattr(s.ledger, "record", record)
+    _, events = s.ledger.read()
+    last = events[-1]["evidence"]["checkpoint"]
+    terminal = {
+        "source": ["new", "producer", "GAP"], "ended_at": s.now.isoformat(),
+        "history": copy.deepcopy(s.initial["history"]),
+        "rows": copy.deepcopy(last["rows"]), "transitions": copy.deepcopy(last["transitions"]),
+    }
+    original_identity = dict(s.identity)
+    s.sleep(5)
+    restarted_at = s.now
+    s.session = "next"
+    s.identity = {"pid": 789, "start_ticks": 999, "commit": "candidate"}
+    s.fake.pid, s.fake.restarts = "789", "1"
+    s.restarts, s.invocation, s.started_us = 1, "c"*32, 2000
+
+    def proof(prior, current, at):
+        assert prior["identity"] == original_identity and current["identity"] == s.identity
+        return {"started_us": int(restarted_at.timestamp()*1_000_000)}
+
+    monkeypatch.setattr(observer, "_generation_restart_proof", proof)
+    s.initial["source"] = ["next", "producer", "ACTIVE"]
+    s.initial["prior"] = [
+        {**row, "source_state": "GAP", "ended_at": terminal["ended_at"]}
+        for row in terminal["rows"]
+    ]
+    s.initial["history"]["checkpoints"] = "includes-new-terminal"
+    s.initial["history"]["transitions"] = "includes-new-terminal"
+
+    def recovery_db(root, session, old_session):
+        assert session == "next" and old_session == "new"
+        return {**s.db(root, session), "recovery": copy.deepcopy(terminal)}
+
+    monkeypatch.setattr(observer, "_generation_recovery_db", recovery_db)
+    s.bootstrapped = False
+    # A restarted worker still waiting for its future closed boundary must
+    # not trigger a new start, rollback or false acceptance.
+    assert s.run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    assert "GENERATION_RECOVERY_VERIFIED" not in s.phases()
+    s.sleep(300)
+    s.fence = s.now
+    s.bootstrapped = True
+
+    def recovery_interrupted(phase, **evidence):
+        record(phase, **evidence)
+        if phase == "GENERATION_RECOVERY_VERIFIED":
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s.ledger, "record", recovery_interrupted)
+    with pytest.raises(RollbackInterrupted):
+        s.run()
+    monkeypatch.setattr(s.ledger, "record", record)
+    started = s.elapsed
+    assert s.run() == "COMPONENT_RUNTIME_ACCEPTED"
+    assert s.elapsed - started >= 1800
+    assert s.phases().count("GENERATION_RECOVERY_VERIFIED") == 1
+    receipt = s.ledger.read()[1][-1]["evidence"]["receipt"]
+    assert receipt["source_session"] == "next" and receipt["identity"] == s.identity
+    assert s.fake.calls == ["switch", "reload", "start"]
+    s.assert_history()
