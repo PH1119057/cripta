@@ -1,0 +1,474 @@
+"""Disposable PostgreSQL only: actual registry DDL, ACL, graph and transaction guards."""
+from __future__ import annotations
+
+import os
+
+import pytest
+
+DSN = os.environ.get("CRIPTA_TRADE_LIFECYCLE_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="explicit disposable PostgreSQL required")
+
+
+@pytest.fixture
+def admin():
+    import psycopg
+
+    with psycopg.connect(DSN) as conn:
+        assert conn.info.dbname == "cripta_integration", "production database forbidden"
+        assert conn.execute("SELECT current_user,session_user").fetchone() == (
+            "postgres", "postgres",
+        )
+        try:
+            yield conn
+        finally:
+            conn.rollback()
+
+
+@pytest.fixture
+def writer(admin):
+    admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+    assert admin.execute("SELECT current_user").fetchone() == (
+        "cripta_component_registry_writer",
+    )
+    return admin
+
+
+def seed_releases(db):
+    for component, rev in (("provider", "a"), ("consumer", "b")):
+        db.execute(
+            "INSERT INTO component_registry.component_release "
+            "(component_id,release_id,source_commit,artifact_digest,"
+            "dependency_closure_digest,contract_manifest_digest) "
+            "VALUES (%s,'v1',%s,%s,%s,%s)",
+            (component, rev*40, rev*64, rev*64, rev*64),
+        )
+    db.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+        "schema_behavior_digest) VALUES ('provider','v1','facts1','PROVIDES','facts','1.0.0',%s)",
+        ("1"*64,),
+    )
+    db.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,minimum_version,"
+        "maximum_exclusive,provider_component_id,schema_behavior_digest) "
+        "VALUES ('consumer','v1','input','REQUIRES','facts','1.0.0','2.0.0','provider',%s)",
+        ("1"*64,),
+    )
+
+
+def prepare(db, generation, previous=None):
+    db.execute(
+        "INSERT INTO component_registry.deployment_generation "
+        "(generation_id,state,previous_generation_id) VALUES (%s,'PREPARED',%s)",
+        (generation, previous),
+    )
+    for component in ("consumer", "provider"):
+        db.execute(
+            "INSERT INTO component_registry.deployment_generation_component "
+            "(generation_id,component_id,release_id,installed_at,receipt_digest) "
+            "VALUES (%s,%s,'v1',now(),%s)",
+            (generation, component, "2"*64),
+        )
+
+
+def resolve(db, generation):
+    db.execute(
+        "INSERT INTO component_registry.compatibility_resolution "
+        "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
+        "provider_component_id,provider_release_id,provider_contract_key,resolution,reason) "
+        "VALUES (%s,'consumer','v1','input','provider','v1','facts1',"
+        "'COMPATIBLE','CONTRACT_MATCH')",
+        (generation,),
+    )
+
+
+def activate(db, generation):
+    db.execute(
+        "UPDATE component_registry.deployment_generation "
+        "SET state='ACTIVE',activated_at=now() WHERE generation_id=%s",
+        (generation,),
+    )
+
+
+def supersede(db, generation):
+    db.execute(
+        "UPDATE component_registry.deployment_generation "
+        "SET state='SUPERSEDED',superseded_at=now() WHERE generation_id=%s",
+        (generation,),
+    )
+
+
+def active(db):
+    return db.execute(
+        "SELECT generation_id FROM component_registry.deployment_generation "
+        "WHERE state='ACTIVE'"
+    ).fetchall()
+
+
+def test_actual_registry_acl(admin):
+    import psycopg
+
+    assert admin.execute(
+        "SELECT rolcanlogin,rolsuper,rolcreaterole,rolinherit "
+        "FROM pg_roles WHERE rolname='cripta_component_registry_writer'"
+    ).fetchone() == (False, False, False, False)
+    assert admin.execute(
+        "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='component_registry'"
+    ).fetchone() == ("postgres",)
+    assert admin.execute(
+        "SELECT pg_has_role('cripta','cripta_component_registry_writer','MEMBER'),"
+        "has_schema_privilege('cripta','component_registry','USAGE'),"
+        "has_schema_privilege('cripta','component_registry','CREATE')"
+    ).fetchone() == (False, False, False)
+    admin.execute("SET LOCAL ROLE cripta")
+    for statement in (
+        "SELECT * FROM component_registry.component_release",
+        "DELETE FROM component_registry.component_release",
+        "UPDATE component_registry.deployment_generation SET state='ACTIVE'",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+            admin.execute(statement)
+
+
+def test_graph_activation_and_transaction_rollback(writer):
+    import psycopg
+
+    seed_releases(writer)
+    prepare(writer, "g1")
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="GRAPH_UNRESOLVED"),
+        writer.transaction(),
+    ):
+        activate(writer, "g1")
+    resolve(writer, "g1")
+    activate(writer, "g1")
+    prepare(writer, "g2", "g1")
+    resolve(writer, "g2")
+    with pytest.raises(psycopg.errors.UniqueViolation), writer.transaction():
+        activate(writer, "g2")
+    assert active(writer) == [("g1",)]
+    with pytest.raises(RuntimeError, match="simulated failure"), writer.transaction():
+        supersede(writer, "g1")
+        raise RuntimeError("simulated failure")
+    assert active(writer) == [("g1",)]
+    with writer.transaction():
+        supersede(writer, "g1")
+        activate(writer, "g2")
+    assert active(writer) == [("g2",)]
+    with pytest.raises(psycopg.errors.CheckViolation, match="TRANSITION"), writer.transaction():
+        activate(writer, "g1")
+
+
+def test_release_contract_event_immutability_and_prepared_scope(writer):
+    import psycopg
+
+    seed_releases(writer)
+    prepare(writer, "g1")
+    resolve(writer, "g1")
+    activate(writer, "g1")
+    writer.execute(
+        "INSERT INTO component_registry.compatibility_event "
+        "(event_id,generation_id,event_kind,evidence) VALUES ('e1','g1','ACTIVATE','{}')"
+    )
+    for statement in (
+        "UPDATE component_registry.component_release SET source_commit=repeat('a',40)",
+        "DELETE FROM component_registry.component_contract",
+        "DELETE FROM component_registry.compatibility_event",
+        "UPDATE component_registry.compatibility_resolution SET reason='forged'",
+        "UPDATE component_registry.deployment_generation SET previous_generation_id=NULL",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), writer.transaction():
+            writer.execute(statement)
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="RELEASE_ALREADY_SELECTED"),
+        writer.transaction(),
+    ):
+        writer.execute(
+            "INSERT INTO component_registry.component_contract "
+            "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+            "schema_behavior_digest) VALUES ('provider','v1','new','PROVIDES','other','1.0.0',%s)",
+            ("3"*64,),
+        )
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="GENERATION_NOT_PREPARED"),
+        writer.transaction(),
+    ):
+        writer.execute(
+            "INSERT INTO component_registry.deployment_generation_component "
+            "(generation_id,component_id,release_id,installed_at,receipt_digest) "
+            "VALUES ('g1','provider','v1',now(),%s)",
+            ("2"*64,),
+        )
+
+
+def test_database_rejects_incompatible_provision(writer):
+    import psycopg
+
+    seed_releases(writer)
+    writer.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+        "schema_behavior_digest) VALUES ('provider','v1','wrong','PROVIDES','facts','2.0.0',%s)",
+        ("2"*64,),
+    )
+    prepare(writer, "g1")
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="CONTRACT_MISMATCH"),
+        writer.transaction(),
+    ):
+        writer.execute(
+            "INSERT INTO component_registry.compatibility_resolution "
+            "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
+            "provider_component_id,provider_release_id,provider_contract_key,resolution,reason) "
+            "VALUES ('g1','consumer','v1','input','provider','v1','wrong','COMPATIBLE','FORGED')"
+        )
+    assert writer.execute(
+        "SELECT count(*) FROM component_registry.compatibility_resolution"
+    ).fetchone() == (0,)
+
+
+def test_committed_generation_cannot_be_left_without_active_graph(admin):
+    """Exercise the actual COMMIT boundary, not a simulated Python exception."""
+    import psycopg
+
+    try:
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        seed_releases(admin)
+        prepare(admin, "committed-g1")
+        resolve(admin, "committed-g1")
+        activate(admin, "committed-g1")
+        admin.commit()
+
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        supersede(admin, "committed-g1")
+        with pytest.raises(psycopg.errors.CheckViolation, match="ACTIVE_GRAPH_REQUIRED"):
+            admin.commit()
+        admin.rollback()
+        assert active(admin) == [("committed-g1",)]
+
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        prepare(admin, "committed-g2", "committed-g1")
+        resolve(admin, "committed-g2")
+        supersede(admin, "committed-g1")
+        activate(admin, "committed-g2")
+        admin.commit()
+        assert active(admin) == [("committed-g2",)]
+    finally:
+        admin.rollback()
+        # The fixture asserts exact disposable database and postgres identity.
+        # No production cleanup path; only the synthetic registry test rows.
+        admin.execute(
+            "TRUNCATE component_registry.compatibility_event,"
+            "component_registry.compatibility_resolution,"
+            "component_registry.deployment_generation_component,"
+            "component_registry.deployment_generation,"
+            "component_registry.component_contract,"
+            "component_registry.component_release"
+        )
+        admin.commit()
+
+
+def registry_plan(generation, previous=None, revision="a", rollback_of=None):
+    import importlib
+    from datetime import UTC, datetime
+
+    from bybit_workbench.component_compatibility_registry import (
+        ActiveSelection,
+        ComponentRelease,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    build_plan = importlib.import_module("component_registry_writer").build_plan
+    provider = ComponentRelease("provider", revision, revision*40, revision*64, revision*64)
+    consumer = ComponentRelease("consumer", "b", "b"*40, "b"*64, "b"*64)
+    first = ContractVersion.parse("1.0.0")
+    end = ContractVersion.parse("2.0.0")
+    return build_plan(
+        generation_id=generation, previous_generation=previous, rollback_of=rollback_of,
+        selected=tuple(ActiveSelection(generation, r, generation, r)
+                       for r in (provider, consumer)),
+        provided=(ProvidedContract("provider", revision, "facts", first, "1"*64),),
+        required=(RequiredContract("consumer", "b", "input", "provider", "facts",
+                                   ContractRange(first, end), "1"*64),),
+        installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
+                      for r in (provider, consumer)},
+    )
+
+
+@pytest.fixture
+def registry_writer(admin, tmp_path):
+    import os
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    from component_registry_receipts import ReceiptDirectory
+    from component_registry_writer import RegistryDatabase, RegistryWriter
+
+    admin.commit()
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    try:
+        yield RegistryWriter(RegistryDatabase(admin, expected_database="cripta_integration"), store)
+    finally:
+        admin.rollback()
+        admin.execute(
+            "TRUNCATE component_registry.compatibility_event,"
+            "component_registry.compatibility_resolution,"
+            "component_registry.deployment_generation_component,"
+            "component_registry.deployment_generation,"
+            "component_registry.component_contract,"
+            "component_registry.component_release"
+        )
+        admin.commit()
+
+
+def test_controller_writer_prepare_activate_and_exact_rollback(registry_writer):
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    assert writer.prepare(first) == "PREPARED"
+    assert writer.prepare(first) == "ALREADY_PREPARED"
+    assert writer.receipts.active() is None
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
+    assert writer.receipts.active() == first.index
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    assert writer.prepare(second) == "PREPARED"
+    writer.begin_activation(second)
+    assert writer.activate(second, verified_physical_index=second.index) == "ACTIVATED"
+    rollback = registry_plan("writer-g3", "writer-g2", "a", rollback_of="writer-g2")
+    assert writer.prepare(rollback) == "PREPARED"
+    writer.begin_activation(rollback)
+    assert writer.activate(rollback, verified_physical_index=rollback.index) == "ACTIVATED"
+    assert writer.receipts.active() == rollback.index
+    with writer.database._transaction() as db:
+        assert active(db) == [("writer-g3",)]
+        assert db.execute(
+            "SELECT state FROM component_registry.deployment_generation "
+            "WHERE generation_id='writer-g1'"
+        ).fetchone() == ("SUPERSEDED",)
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.compatibility_event"
+        ).fetchone() == (6,)
+
+
+def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    event = writer.database._event
+
+    def fail_before(db, plan, kind, **kwargs):
+        if kind == "ACTIVATE":
+            raise RuntimeError("before commit")
+        return event(db, plan, kind, **kwargs)
+
+    monkeypatch.setattr(writer.database, "_event", fail_before)
+    writer.begin_activation(second)
+    with pytest.raises(RuntimeError, match="before commit"):
+        writer.activate(second, verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    from component_registry_writer import RegistryWriteBlocked
+
+    # DB rolled back but the candidate is still physically selected:
+    # never clear the fence until the existing actuator restores the baseline.
+    with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_DB_DIVERGENCE"):
+        writer.reconcile(verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    assert writer.reconcile(verified_physical_index=first.index) == "NOT_ACTIVATED"
+    assert writer.receipts.active() == first.index
+    monkeypatch.setattr(writer.database, "_event", event)
+
+    reconcile = writer.reconcile
+
+    def fail_after(**kwargs):
+        raise RuntimeError("after commit")
+
+    monkeypatch.setattr(writer, "reconcile", fail_after)
+    writer.begin_activation(second)
+    with pytest.raises(RuntimeError, match="after commit"):
+        writer.activate(second, verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    assert writer.receipts.active() == first.index
+    monkeypatch.setattr(writer, "reconcile", reconcile)
+    assert writer.reconcile(verified_physical_index=second.index) == "ACTIVATED"
+    assert writer.receipts.active() == second.index
+
+
+def test_writer_rejects_stale_and_immutable_plan(registry_writer):
+    from component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
+    with pytest.raises(RegistryWriteBlocked, match="PREVIOUS_SELECTION_DRIFT"):
+        writer.prepare(registry_plan("writer-stale"))
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    from component_registry_receipts import ReceiptBlocked
+
+    with pytest.raises(ReceiptBlocked, match="IMMUTABLE_DRIFT"):
+        writer.prepare(registry_plan("writer-g2", "writer-g1", "d"))
+    assert writer.receipts.active() == first.index
+
+
+def test_writer_requires_fence_and_exact_physical_readback(registry_writer):
+    from component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    with pytest.raises(RegistryWriteBlocked, match="FENCE_REQUIRED"):
+        writer.activate(first, verified_physical_index=first.index)
+    writer.begin_activation(first)
+    with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_IDENTITY"):
+        writer.activate(first, verified_physical_index=b"foreign")
+    assert writer.receipts.pending() is not None
+    assert writer.reconcile(verified_physical_index=None) == "NOT_ACTIVATED"
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+    writer.activate(second, verified_physical_index=second.index)
+    with pytest.raises(RegistryWriteBlocked, match="ROLLBACK_MEMBER_DRIFT"):
+        writer.prepare(registry_plan("writer-g3", "writer-g2", "d", rollback_of="writer-g2"))
+
+
+def test_fixed_peer_commits_and_transport_loss_reconciles(registry_writer):
+    from component_registry_peer import RegistryPeer, serve_request
+
+    writer = registry_writer
+    database = writer.database
+    first = registry_plan("peer-g1")
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    writer.prepare(first)
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
+    second = registry_plan("peer-g2", "peer-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+
+    def lost_response(raw):
+        result = serve_request(raw, database)
+        if b'"op":"ACTIVATE"' in raw:
+            raise RuntimeError("transport lost after commit")
+        return result
+
+    writer.database = RegistryPeer(lost_response)
+    with pytest.raises(RuntimeError, match="transport lost"):
+        writer.activate(second, verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    assert writer.receipts.active() == first.index
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    assert writer.reconcile(verified_physical_index=second.index) == "ACTIVATED"
+    assert writer.receipts.active() == second.index

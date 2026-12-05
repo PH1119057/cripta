@@ -1194,6 +1194,67 @@ def _load_observer_adapter(
     return sys.modules[names[-1]]
 
 
+def _load_registry_writer(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    """Construct the registry backend inside the existing verified release rail.
+
+    The registry directory is prepared separately under the same admitted root
+    actor. This factory does not create the schema, select a graph, start a
+    service or enable any migration automatically.
+    """
+    import types
+
+    _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None,
+          "REGISTRY_CONTROLLER_ACTOR")
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "REGISTRY_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    lock_info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((held.st_dev, held.st_ino) == (lock_info.st_dev, lock_info.st_ino),
+          "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    source_check()
+    root = state_root / "component-registry"
+    info = _protected(root, directory=True)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
+          "REGISTRY_RECEIPT_ROOT")
+    paths = (
+        ("bybit_workbench.component_compatibility_registry",
+         "src/bybit_workbench/component_compatibility_registry.py"),
+        ("component_registry_receipts", "operations/infrastructure/component_registry_receipts.py"),
+        ("component_registry_writer", "operations/infrastructure/component_registry_writer.py"),
+        ("component_registry_peer", "operations/infrastructure/component_registry_peer.py"),
+    )
+    sources = tuple((name, git_bytes("show", reviewed_main + ":" + path))
+                    for name, path in paths)
+    loaded = []
+    try:
+        for name, data in sources:
+            _need(name not in sys.modules and 0 < len(data) <= 1024*1024,
+                  "REGISTRY_MODULE_IDENTITY")
+            module = types.ModuleType(name)
+            module.__file__ = str(closure / (name.rsplit(".", 1)[-1] + ".py"))
+            sys.modules[name] = module
+            loaded.append(name)
+            exec(compile(data, module.__file__, "exec"), module.__dict__)
+        peer = sys.modules["component_registry_peer"]
+        writer = sys.modules["component_registry_writer"]
+        receipts = sys.modules["component_registry_receipts"]
+        source_check()
+        return writer.RegistryWriter(
+            peer.RegistryPeer(peer.local_runner(sources)),
+            receipts.ReceiptDirectory(root, owner_uid=0),
+        )
+    except BaseException:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+        raise
+
+
 def _verify_prior_successor(
     plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
     state_root: Path, units: tuple[str, ...],
