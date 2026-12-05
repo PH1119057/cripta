@@ -11,15 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_component_generation_journal import journal
-from test_component_generation_selection import FakeGeneration
-from test_observer_generation_fresh_baseline import snapshots
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 observer = importlib.import_module("component_release_observer")
 host = importlib.import_module("component_release_host")
 runtime = importlib.import_module("component_release_runtime")
 gap = importlib.import_module("observer_gap_acceptance_865")
+journal = importlib.import_module("test_component_generation_journal").journal
+FakeGeneration = importlib.import_module("test_component_generation_selection").FakeGeneration
+snapshots = importlib.import_module("test_observer_generation_fresh_baseline").snapshots
 T = datetime(2026, 12, 5, 10, tzinfo=UTC)
 
 
