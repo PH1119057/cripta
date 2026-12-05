@@ -106,9 +106,13 @@ def test_terminal_probe_selects_ended_pinned_epoch_not_active(monkeypatch):
     observer._db(Path("/candidate"), "a"*32, include_bridges=True, terminal_history=True)
     assert "state='GAP' AND ended_at IS NOT NULL" in programs[0]
     assert "cp.checked_at>" in programs[0]
-    assert "state='ACTIVE'" not in programs[0]
+    # Financial state and registration observations still intentionally query
+    # their own ACTIVE rows. Only the source SELECT must target terminal GAP.
+    source_select = programs[0].split("source=c.execute(", 1)[1].split("prior=cursors(", 1)[0]
+    assert "state='ACTIVE'" not in source_select
     compile(programs[0], "<terminal-readonly-probe>", "exec")
     observer._db(Path("/candidate"), "a"*32, include_bridges=True)
-    assert "state='ACTIVE'" in programs[1]
+    live_select = programs[1].split("source=c.execute(", 1)[1].split("prior=cursors(", 1)[0]
+    assert "state='ACTIVE'" in live_select
     with pytest.raises(RuntimeError, match="OBSERVER_TERMINAL_HISTORY_SCOPE"):
         observer._db(Path("/candidate"), "a"*32, terminal_history=True)
