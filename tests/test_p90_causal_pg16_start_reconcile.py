@@ -57,9 +57,9 @@ class TestPG16StartReconcile(unittest.TestCase):
             patch.object(pg, "_run", side_effect=pg.C2Blocked("PG16_CHILD_FAILED:pg_ctl:rc=1"))
             as run,
             patch.object(pg, "_admin") as admin,
+            self.assertRaisesRegex(pg.C2Blocked, "PG16_CHILD_FAILED"),
         ):
-            with self.assertRaisesRegex(pg.C2Blocked, "PG16_CHILD_FAILED"):
-                pg._start_cluster()
+            pg._start_cluster()
         run.assert_called_once()
         admin.assert_not_called()
 
@@ -70,16 +70,19 @@ class TestPG16StartReconcile(unittest.TestCase):
             patch.object(pg, "_admin", return_value=MagicMock()),
             patch.object(pg, "_prove_isolated_cluster",
                          side_effect=pg.C2Blocked("C2_PHYSICAL_CLUSTER_IDENTITY_MISMATCH")),
+            self.assertRaisesRegex(pg.C2Blocked, "PHYSICAL_CLUSTER_IDENTITY_MISMATCH"),
         ):
-            with self.assertRaisesRegex(pg.C2Blocked, "PHYSICAL_CLUSTER_IDENTITY_MISMATCH"):
-                pg._start_cluster()
+            pg._start_cluster()
         run.assert_called_once()
 
     def test_stale_state_blocks_before_start(self):
         (self.data / "postmaster.pid").write_text("999999\n")
-        with patch.object(pg, "_pgctl_status", return_value=3), patch.object(pg, "_run") as run:
-            with self.assertRaisesRegex(pg.C2Blocked, "C2_TEST_CLUSTER_STALE_STATE"):
-                pg._start_cluster()
+        with (
+            patch.object(pg, "_pgctl_status", return_value=3),
+            patch.object(pg, "_run") as run,
+            self.assertRaisesRegex(pg.C2Blocked, "C2_TEST_CLUSTER_STALE_STATE"),
+        ):
+            pg._start_cluster()
         run.assert_not_called()
 
     def test_readiness_wait_is_bounded_without_duplicate_start(self):
@@ -88,7 +91,7 @@ class TestPG16StartReconcile(unittest.TestCase):
             patch.object(pg, "_run") as run,
             patch.object(pg, "_admin", side_effect=psycopg.OperationalError("not ready")),
             patch.object(pg.time, "monotonic", side_effect=[0, 16]),
+            self.assertRaisesRegex(pg.C2Blocked, "C2_TEST_CLUSTER_START_OUTCOME_UNKNOWN"),
         ):
-            with self.assertRaisesRegex(pg.C2Blocked, "C2_TEST_CLUSTER_START_OUTCOME_UNKNOWN"):
-                pg._start_cluster()
+            pg._start_cluster()
         run.assert_called_once()
