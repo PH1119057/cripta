@@ -29,7 +29,7 @@ Current Project Source manifest — **11 current files**, authority for mandator
 - [`docs/RESEARCH_COMPUTE_RULES_RU.md`](docs/RESEARCH_COMPUTE_RULES_RU.md)
 - [`docs/SECURITY.md`](docs/SECURITY.md)
 
-Новый чат: целиком META (CHATGPT_INTERACTION), WORK, SECURITY; INDEX §1–9 для выбора current authority и route, INDEX §17 перед документационными изменениями. Project Source matching main — рабочая копия current docs; память/чаты — owner decisions/continuity, не доказательство live ACL/runtime. ARCH/GLOSSARY/MAP и routed docs читать по затронутым главам. DOCS/CORE/RESEARCH — три рабочих контура по DEV §50, не новые пять уровней ARCH.
+Новый чат: целиком META (CHATGPT_INTERACTION), WORK, SECURITY; INDEX §1–9 для выбора current authority и route, INDEX §17 перед документационными изменениями. Project Source matching main — рабочая копия current docs; память/чаты — owner decisions/continuity, не доказательство live ACL/runtime. ARCH/GLOSSARY/MAP и routed docs читать по затронутым главам. DOCS/CORE/RESEARCH/MAINTENANCE — четыре workstreams по DEV §50, не новые уровни ARCH.
 
 Каждый содержательный запрос: GitHub main SHA + актуальный route; перечитывать изменённые релевантные разделы, а не все 11 файлов. До отказа/спора о разрешённой операции — сначала штатный actor по типу операции (DEV §13.1), затем META §17.3, DEV §19.5–19.6, MAP §1.4 и фактические tool/actor/DB/owner gates. Test grants ≠ SQL grants ≠ production ACL; transaction race ≠ дефект прав. Owner one-off process exception — META §4.1; long research job — RESEARCH §8.1 (не долгий SentinelX exec).
 
@@ -176,7 +176,8 @@ The canonical recovery requirements are defined in ARCH, TRADING_CONTOUR, GLOSSA
 
 Один GitHub authority `PH1119057/cripta:main`; независимые scoped workstreams:
 `research/*` (эксперименты), `docs/*` (канон и документация),
-`core/*` (код/тесты/CI). `cross/*` допускается только с явным owner approval.
+`core/*` (shared/application code), `maintenance/*` (isolated non-trading
+operational utilities). `cross/*` допускается только с явным owner approval.
 GitHub PR scope checker проверяет изменённые пути, а защита `main` должна
 делать его required check. Полный контракт — `DEVELOPMENT_RELEASE §50`,
 для исследований дополнительно `RESEARCH_COMPUTE §24`. Изолированная
@@ -187,6 +188,11 @@ workstreams выполняются параллельно; продвижени�
 разрешить только фактические конфликты и повторить affected checks. Ждать
 чужую задачу нужно только при реальном пересечении файлов/контрактов или общем
 production deploy lock.
+
+MAINTENANCE — task branch, не постоянная ветка. Target paths и staged
+enablement определены DEV §50.1. Source merge не равен установке или запуску
+cleanup; scope enforcement и generic maintenance rail пока NOT IMPLEMENTED и
+требуют следующего CORE changeset.
 
 ## Новый чат и незавершённая задача
 
@@ -204,7 +210,7 @@ NEXT OWNER. Попутные findings только в Fix list / tech debt, бе
 restart/deploy. Следующая независимая mutation начинается только после exact
 deploy, runtime behavior/stability и закрытия текущей задачи.
 Это mutex одной CORE repair-chain одного исполнителя, а не всего repository:
-он не блокирует отдельные DOCS/RESEARCH и непересекающиеся workstreams других
+он не блокирует отдельные DOCS/RESEARCH/MAINTENANCE и непересекающиеся workstreams других
 task owners/executors.
 
 ## Git cleanup: CHECKED HERE 2026-10-22
