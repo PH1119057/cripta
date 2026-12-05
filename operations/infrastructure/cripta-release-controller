@@ -1027,7 +1027,8 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
                 source_check=source_check, state_root=CONTROLLER_STATE,
                 backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK,
             )
-            if result not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"):
+            if result not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
+                              "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"):
                 raise ControllerError("COMPONENT_ACCEPTANCE_NOT_TERMINAL")
             return str(result)
         finally:
@@ -1097,6 +1098,10 @@ def main() -> int:
             print("RELEASE_CONTROLLER=" + component_result)
             print("INSTALLED_COMMIT_UNCHANGED=" + runtime_baseline)
             print("OWNER_ARM=UNCHANGED")
+            if component_result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED":
+                print("COMPONENT_SELECTED_GENERATION=UNCHANGED")
+                print("RUNTIME_BEHAVIOR_VERIFIED=NO")
+                return 20
             return 0
         purpose, native_changed = _select_scoped_purpose(
             target=remote_main, runtime_baseline=runtime_baseline,

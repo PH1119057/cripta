@@ -46,6 +46,7 @@ from component_release_host import (
     _verify_venv,
     _write,
     archive_files,
+    record_deferred_activation,
 )
 from component_release_runtime import (
     SystemdComponentBindings,
@@ -120,6 +121,55 @@ with psycopg.connect(
        "account_arms":account_arms[0] if account_arms else None,
     },sort_keys=True))
 '''
+
+
+# A historical GAP is not an ABI error or an active epoch. This bounded
+# read-only query distinguishes the known terminal prerequisite from an
+# unknown/mismatched source. It never rebinds the historical request.
+_RETAINED_SOURCE_PROBE = r'''
+import json
+import psycopg
+with psycopg.connect(
+    "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5 "
+    "options='-c default_transaction_read_only=on -c statement_timeout=7000'",
+) as c:
+    c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    rows=c.execute("""SELECT source_session_id,producer_release_commit,state,ended_at
+        FROM analytics.native_public_trade_source_sessions
+        WHERE market_source_id='ms-bybit-mainnet-public-v1'
+          AND (source_session_id=%s OR state='ACTIVE') ORDER BY source_session_id""",
+        (__PINNED_SOURCE_SESSION__,)).fetchall()
+    locks=c.execute("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+       AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+       AND classid=((hashtextextended(%s,0)>>32)&4294967295)::oid
+       AND objid=(hashtextextended(%s,0)&4294967295)::oid AND objsubid=1
+       AND mode='ExclusiveLock' AND granted""",
+       ("cripta:market-source:native-public-trade:one-producer:v1",)*2).fetchone()
+    print(json.dumps({"rows":[[s,p,state,end is not None] for s,p,state,end in rows],
+                      "owners":locks[0]}))
+'''
+
+
+def _retained_source_terminal_gap(
+    proof: dict[str, Any], session: str, producer: str,
+) -> bool:
+    rows = proof.get("rows")
+    _need(isinstance(rows, list) and all(
+        isinstance(row, list) and len(row) == 4 and type(row[3]) is bool
+        for row in rows
+    ), "OBSERVER_SOURCE_PROOF_FORMAT")
+    pinned = [row for row in rows if row[0] == session]
+    active = [row for row in rows if row[2] == "ACTIVE"]
+    _need(len(pinned) == 1 and pinned[0][1] == producer
+          and len(active) == 1 and active[0][1] == producer
+          and not active[0][3] and type(proof.get("owners")) is int
+          and proof["owners"] == 1, "OBSERVER_MARKETSOURCE_DRIFT")
+    if pinned[0][2:] == ["GAP", True]:
+        _need(len(rows) == 2 and active[0][0] != session,
+              "OBSERVER_MARKETSOURCE_DRIFT")
+        return True
+    _need(len(rows) == 1 and pinned[0] == active[0], "OBSERVER_MARKETSOURCE_DRIFT")
+    return False
 
 
 def _five_cursors_ready(
@@ -770,6 +820,26 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
     return matches[0]
 
 
+def _existing_stage_main(
+    root: Path, raw: bytes, main: str, git_bytes: Callable[..., bytes],
+) -> str | None:
+    """Re-attest a prior immutable stage without inventing a new seal."""
+    if not root.exists() and not root.is_symlink():
+        return None
+    _protected(root, directory=True)
+    manifest = root / "COMPONENT_MANIFEST.json"
+    _protected(manifest)
+    staged = json.loads(manifest.read_bytes()).get("controller_commit")
+    _need(isinstance(staged, str) and re.fullmatch(r"[a-f0-9]{40}", staged) is not None,
+          "OBSERVER_EXISTING_STAGE_MAIN")
+    git_bytes("merge-base", "--is-ancestor", staged, main)
+    _need(git_bytes("show", staged + ":" + _REQUEST) == raw,
+          "OBSERVER_EXISTING_STAGE_REQUEST_DRIFT")
+    # _prepare_successor still verifies the complete exact prior and candidate
+    # inventories, dependencies, rehearsal, manifest and pinned unit bytes.
+    return staged
+
+
 def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
                        root: Path, old: bytes, *, staged_main: str | None = None) -> bytes:
     """Stage or re-attest the exact Observer closure, never reseal an old stage."""
@@ -1182,6 +1252,8 @@ def run_observer_release(
             staged_main = history[0]["main"]
         elif journal.exists():
             staged_main, _ = _successor_retry_history(journal, _hash(raw), reviewed_main, git_bytes)
+        else:
+            staged_main = _existing_stage_main(root, raw, reviewed_main, git_bytes)
         status = json.loads(historical._STATUS.read_bytes())
         if adopted_resume:
             # This is a historical stopped-generation status, NOT current
@@ -1202,6 +1274,23 @@ def run_observer_release(
         "ENTRY_OBSERVER", plan["baseline"], prior_manifest_sha256=prior_manifest_sha256,
     )
     _socket_preflight()
+    # No new activation intent or adoption is allowed against a terminal
+    # retained epoch. Report the verified installed package independently
+    # from the selected service generation. Existing intent journals require
+    # their original reconciliation rail, never a deferred success receipt.
+    if successor and not journal.exists() and not journal.is_symlink():
+        proof = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
+            "__PINNED_SOURCE_SESSION__", json.dumps(evidence.session),
+        ))
+        if _retained_source_terminal_gap(proof, evidence.session, plan["producer"]):
+            source_check()
+            _need(_unit(_UNIT) == state and ObserverUnitBindings._read(unit_path) == old,
+                  "OBSERVER_PRIOR_UNIT_DRIFT")
+            return record_deferred_activation(
+                state_root, raw, component="ENTRY_OBSERVER", payload=plan["payload"],
+                baseline=plan["baseline"], artifact_sha256=candidate_manifest_sha,
+                prior_unit_sha256=_hash(old), reason="UPSTREAM_RETAINED_SESSION_TERMINAL_GAP",
+            )
     initial = read_db()
     if successor and not adopted_resume:
         _prior_accepted(plan, root, state_root, backup_root, initial, evidence)

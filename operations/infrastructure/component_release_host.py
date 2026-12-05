@@ -630,6 +630,43 @@ def _verify_rollback_checkpoint(
         _need(path.read_bytes() == expected, "ROLLBACK_CHECKPOINT_BINDING")
 
 
+def record_deferred_activation(
+    state_root: Path, raw: bytes, *, component: str, payload: str,
+    baseline: str, artifact_sha256: str, prior_unit_sha256: str, reason: str,
+) -> str:
+    """Record package verification, never selected/loaded or behavior acceptance.
+
+    Called under the existing release lock before any activation intent.
+    Immutable receipt is idempotent and is not a cutover/rollback journal.
+    """
+    _need(component == "ENTRY_OBSERVER" and _SHA.fullmatch(payload) is not None
+          and _SHA.fullmatch(baseline) is not None and payload != baseline
+          and _DIGEST.fullmatch(artifact_sha256) is not None
+          and _DIGEST.fullmatch(prior_unit_sha256) is not None
+          and reason == "UPSTREAM_RETAINED_SESSION_TERMINAL_GAP",
+          "DEFERRED_ACTIVATION_SCOPE")
+    _protected(state_root, directory=True)
+    request = _hash(raw)
+    path = state_root / ("component-" + request + ".deferred.json")
+    receipt = _json({
+        "schema": "COMPONENT_ACTIVATION_DEFERRED_V1",
+        "request_sha256": request, "component": component,
+        "package_commit": payload, "package_manifest_sha256": artifact_sha256,
+        "selected_commit": baseline, "prior_unit_sha256": prior_unit_sha256,
+        "loaded_commit": None, "runtime_behavior": "NOT_VERIFIED",
+        "activation": "NOT_ATTEMPTED", "reason": reason,
+    }) + b"\n"
+    if path.exists() or path.is_symlink():
+        _protected(path)
+        _need(path.read_bytes() == receipt, "DEFERRED_ACTIVATION_RECEIPT_DRIFT")
+    else:
+        _write(path, receipt, 0, 0o600)
+        _syncdir(state_root)
+        _protected(path)
+        _need(path.read_bytes() == receipt, "DEFERRED_ACTIVATION_RECEIPT_DRIFT")
+    return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+
 def _cripta_read(
     root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
     observer_signed: bool = False,
