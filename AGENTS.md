@@ -187,6 +187,12 @@ source-sync или deploy из isolated research worktree. Owner правил:
 `docs/DEVELOPMENT_RELEASE_RULES_RU.md §50`; research publication:
 `docs/RESEARCH_COMPUTE_RULES_RU.md §24`.
 
+Открытая ветка/PR другого scope не делает `main` занятым. Независимые
+workstreams идут параллельно; движение remote `main` требует refresh/reconcile
+ветки и affected checks, а не ожидания чужой задачи. Блокируют только
+фактическое пересечение файлов/контрактов, та же task/worktree/publisher
+identity, required GitHub gate либо общий production deploy lock.
+
 ## Repository root topology
 
 Target root: `.github/` system + `docs/`, `engine/`, `research/`,
@@ -211,7 +217,10 @@ CORE mutation следует DEVELOPMENT_RELEASE §52.8–52.11: одна active
 causal map до mutation, unrelated findings только Fix list / tech debt, никаких
 попутных repairs. Новый независимый fix запрещён до merge + exact deploy +
 runtime behavior/stability + закрытия текущей задачи; safety exception =
-bounded containment only. Audit показывает proven и not-proven paths.
+bounded containment only. Это mutex одной CORE repair-chain одного executor,
+а не repository-wide lock: отдельные DOCS/RESEARCH и непересекающиеся
+workstreams других task owners/executors не блокируются. Audit показывает
+proven и not-proven paths.
 
 ## Git housekeeping checkpoint — 2026-10-22
 

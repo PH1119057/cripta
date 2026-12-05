@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.29 · 2026-12-05
+**Версия:** 2.30 · 2026-12-05
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2006,6 +2006,16 @@ Conflicting modifications require explicit integration and applicable tests;
 a later commit must include already accepted changes rather than implicitly
 reverting them.
 
+Здесь **нет repository-wide mutex и состояния «`main` занят другой задачей»**.
+Открытая CORE-ветка/PR, выполняющаяся разработка или продвижение remote `main`
+не блокируют отдельные `docs/*`, `research/*` либо иной непересекающийся
+workstream. Продвижение `main` означает обычный refresh/reconcile ветки перед
+publication/merge, разрешение только фактических конфликтов и повтор affected
+checks. Оно не требует ждать завершения несвязанной ветки. Ожидание допустимо
+только при доказанном пересечении изменяемых файлов/контрактов, одной и той же
+task/worktree/publisher identity, required GitHub gate либо production deploy
+lock; предполагаемый будущий конфликт не является блокером.
+
 **Publishing source is not deploying production.** Documentation-only changes
 may be published while another release is being prepared, provided they do not
 silently change active canon, mandatory routing, release content or LIVE rights.
@@ -2255,6 +2265,13 @@ unknown top-level path.
 
 Каждая независимая работа начинается от проверенного актуального remote `main`, имеет ровно один task owner, отдельную тематическую ветку и isolated worktree. Перед публикацией проверить новый remote head, разрешить изменения upstream без force push и без перезаписи чужих изменений, явно перечислить изменённые пути, выполнить относящиеся к задаче тесты и сохранить research evidence. При совпадении изменяемых canonical файлов параллельных задач один editorial integration owner последовательно разрешает PR; изоляция веток не устраняет текстовые конфликты в одном файле автоматически.
 
+`Актуальный remote main` — это проверяемая и обновляемая база, а не глобальная
+блокировка на время чужой работы. Независимый workstream может начаться от
+текущего `main`, продолжаться параллельно и перед merge принять новые upstream
+commits обычной Git-интеграцией. Временная integration branch или ожидание
+чужого merge нужны только для конкретного доказанного пересечения, а не потому,
+что в репозитории уже открыт другой PR.
+
 ### 50.1 Три стандартных типа веток
 
 - `research/<task>`: только `research/**`, `tests/research/**`, `scripts/research/**`; source snapshot / manifests / large run outputs по RESEARCH_COMPUTE §17 — на data-disk, без vendor datasets и outputs в Git. Исключение: точный `operations/dashboard/instrument_research_catalog.json` допускается только с независимой владельческой регистрацией `owner-approved-ledger-registration`, отдельным QC и контрактом RESEARCH_COMPUTE §23. Это не разрешает менять Dashboard code.
@@ -2285,7 +2302,7 @@ Discovery в порядке:
 
 Если найден **один доказанно совпадающий** незавершённый worktree и подтверждены writer/ownership/permission gates, продолжить **в нём же** с сохранением staged/unstaged/untracked файлов и точной source snapshot, не делать reset/rebase/checkout-clean/force push и не терять уже выполненную работу. Если есть только GitHub branch/PR, можно безопасно продолжить от неё в новом разрешённом isolated worktree только после проверки, что локальные dirty/untracked материалы отсутствуют либо отдельно сохранены и учтены. Для старой ветки с неправильным scope нужен отдельный owner-approved migration plan, а не скрытое переименование.
 
-Если найдено несколько кандидатов, неизвестен активный writer/job, невозможно прочитать server state при подозрении на dirty worktree, расходятся ветка и снимок либо есть конкурирующий publisher: `TASK_RESUME=AMBIGUOUS`, `HARD_STOP=YES`, `OWNER_DECISION_REQUIRED=YES` **для создания/изменения веток и повторного запуска работы**. Дать владельцу найденные exact task/branch/worktree/commit/job IDs и безопасные варианты. Не объявлять отсутствие доступа доказательством отсутствия работы.
+Если найдено несколько кандидатов, неизвестен активный writer/job, невозможно прочитать server state при подозрении на dirty worktree, расходятся ветка и снимок либо есть конкурирующий publisher **той же task/branch/worktree или тех же непубликовавшихся bytes**: `TASK_RESUME=AMBIGUOUS`, `HARD_STOP=YES`, `OWNER_DECISION_REQUIRED=YES` **для создания/изменения веток и повторного запуска этой же работы**. Дать владельцу найденные exact task/branch/worktree/commit/job IDs и безопасные варианты. Независимая задача с другим scope и isolated worktree не становится `AMBIGUOUS` из-за открытой CORE/DOCS/RESEARCH ветки; она проходит собственный discovery и может выполняться параллельно по §47/§50.1. Не объявлять отсутствие доступа доказательством отсутствия работы.
 
 Только после `TASK_DISCOVERY=PASS` и `EXISTING_TASK_MATCH=NONE` (либо explicit owner decision о новой независимой работе после сохранения старого evidence) разрешено создать новую scoped branch по §50.1. Прежде чем начинать длительную работу или прерывать чат, оставить discoverable durable task checkpoint в связанном GitHub Issue либо существующем PR, с task ID, целью, контуром, branch, точным worktree path, base/HEAD SHA, staged/unstaged/untracked summary, writer/actor, job ID/status, evidence/backup location, проверенными результатами, blockers и **одним следующим действием**. Не класть secrets/raw большие datasets в GitHub. GitHub Issue/PR — указатель продолжения, **не** отдельный source authority и **не** резервная копия dirty files. При завершении закрыть task tracker и снять active status после независимого remote verification; cleanup отдельных worktrees/branches по §50.3.
 
@@ -2872,10 +2889,13 @@ tests, без big-bang rewrite.
 ### 52.8 Single-task causal repair invariant — OWNER DECISION 2026-11-17 (#829)
 
 Для одного исполнителя/ChatGPT в CORE mutation одновременно ведётся **одна
-активная repair/development задача**. Это не запрещает независимые workstreams
-других owners по §47; текущий исполнитель не переключается на второй repair без
-явной reprioritization владельца. До первой source/DB/service mutation
-обязательна task map:
+активная repair/development задача**. Это локальный mutex одной CORE causal
+repair-chain, а не repository-wide mutex, не блокировка GitHub `main` и не
+запрет параллельных веток. Он не запрещает независимые `docs/*`, `research/*`
+и непересекающиеся workstreams других task owners/executors по §47/§50.1;
+текущий исполнитель не переключается на второй CORE repair без явной
+reprioritization владельца. До первой source/DB/service mutation обязательна
+task map:
 
 ~~~text
 ACTIVE TASK / PRIMARY DEFECT
@@ -2972,6 +2992,12 @@ rollback. Универсальное «подождали N минут» не з
 Разрешены read-only наблюдение/forensic и safety containment, но **новая
 независимая CORE mutation задача не начинается**, пока текущая не закрыта либо
 владелец явно не прервал/переприоритизировал её.
+
+Этот запрет относится к следующей CORE mutation того же executor/task chain.
+Он не останавливает независимую DOCS/RESEARCH работу или непересекающийся CORE
+workstream другого task owner/executor. Если документационный changeset меняет
+контракт, от которого зависит незавершённая CORE-задача, это конкретное
+пересечение интегрируется явно; само наличие CORE-задачи блокером не является.
 
 После stable checkpoint применяется §40: STOP. Следующая разработка начинается
 как новая задача, а не продолжение текущего changeset.

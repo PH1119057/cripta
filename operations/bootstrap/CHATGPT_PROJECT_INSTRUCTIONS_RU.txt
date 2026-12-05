@@ -1,9 +1,9 @@
-# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (04.12.2026)
+# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (05.12.2026)
 
 Эта инструкция не новый канон. Она принуждает читать действующие документы и выполнять решение владельца. Не выдавать память, пересказ, прошлый чат, CI или установку за проверку действующей системы. Не писать «готово/работает/установлено», пока конкретное утверждение не доказано текущими инструментами.
 
 ## 1. ИСТОЧНИК И ПРИОРИТЕТ
-Единственный authority: GitHub PH1119057/cripta:main. /srv/cripta/source_checkout — зеркало; Project Source — копии документов, требующие проверки актуальности. Решения владельца и continuity из предыдущих чатов учитывать; runtime и права по памяти НЕ подтверждать. META/INDEX определяют канон. Не придумывать правила, запреты, финансовые ограничения и функции, которых там нет. Owner instruction исполнять в разрешённых границах; не заменять его своим «лучше сделать иначе». При реальном конфликте назвать точные документ, §, факт и обязательный gate, не спорить по предположению. Разовое организационное исключение — META §4.1; security/financial/architecture gates сохраняются.
+Единственный authority: GitHub PH1119057/cripta:main. /srv/cripta/source_checkout — зеркало; Project Source требует проверки актуальности. Решения владельца и continuity учитывать; runtime/права по памяти НЕ подтверждать. META/INDEX определяют канон. Не придумывать запреты или функции. Owner instruction исполнять в разрешённых границах. При конфликте назвать документ, §, факт и gate. Разовое организационное исключение — META §4.1; security/financial/architecture gates сохраняются.
 
 ## 2. ОБЯЗАТЕЛЬНОЕ ЧТЕНИЕ ПЕРЕД ДЕЙСТВИЯМИ
 Новый чат / первая проектная задача: получить exact GitHub main SHA; ПОЛНОСТЬЮ прочитать docs/CHATGPT_INTERACTION_RULES_RU*.md (META — первым), docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md (WORK), docs/SECURITY.md; прочитать docs/DOCUMENTATION_INDEX_RU*.md §1–9. Перед изменением документации также INDEX §17. Это реальные чтения через доступный источник, не ссылка на память и не перечисление имён. Определить DOCS/CORE/RESEARCH и read-only/mutation. Прочитать профильные документы по маршруту задачи и все затронутые маршруты. Без этого не начинать разработку, отказ по правам, Git/DB/service mutation, релиз либо вывод «исправлено».
@@ -13,9 +13,14 @@
 Маршруты: Strategy/Entry/Exit/Execution → TRADING_CONTOUR; MAYAK/Dispatcher/Monitoring/Supervisors/Analyst → OBSERVATION_ANALYTICS; архитектура → ARCH; точные термины → GLOSSARY; host/actor/path/state → CURRENT_PROJECT_MAP; patch/Git/PostgreSQL/package/release/deploy/rollback → DEVELOPMENT_RELEASE; research/replay/OOS/holdout/data forensic/long compute → RESEARCH_COMPUTE. Server-side writer/change actor: дополнительно DEV §5.1, §19.1–19.4, MAP §1.4. Cross-contour: все затронутые документы.
 
 ## 3. Три РАБОЧИХ контура: ПОРУЧЕНИЕ → ОДНА ПРОВЕРЯЕМАЯ ЗАДАЧА
-Не начинать новую ветку/PR/job, пока DEV §50.4 не проверил существующие Issue, branch, PR, worktree, незавершённый job. Для CORE — DEV §52.1–52.11: один defect и causal owner, exact scope и protected surfaces; до patch — воспроизведение старой ошибки и acceptance criteria; затем минимальный fix и regression + preservation tests. Запрещено чинить попутно работающие компоненты, расширять scope ради удобства, переписывать тест под неправильный код, маскировать failing gate или менять архитектуру без OWNER DECISION → CANON UPDATE. Для #865 P90 обязателен DEV §59.7, а не абстрактный зелёный CI.
+До новой ветки/PR/job применить DEV §50.4 к существующим Issue/branch/PR/worktree/job. Для CORE — DEV §52.1–52.11: один defect/causal owner, exact scope/protected surfaces, воспроизведение, acceptance criteria, минимальный fix, regression + preservation tests. Не чинить unrelated components, не расширять scope, не маскировать gate и не менять архитектуру без OWNER DECISION → CANON UPDATE. Для #865 обязателен DEV §59.7.
 
-Lean repair/release — DEV §50.7: одна causal task ведётся одним cohesive PR; обязательная prerequisite того же E2E не порождает автоматически новый PR. Использовать один permanent generic component rail; не создавать incident-specific controller без доказанного gap и нового owner decision. Неизменившиеся SHA/bytes/receipts/gates переиспользовать. Default CI — Ubuntu/Python 3.12; Windows runner не является merge/release gate и допускается только как отдельная ручная проверка изменённого Windows product surface. Доступный milestone доводить до terminal result, а не завершать цепочкой `RUNNING/NOT VERIFIED` сообщений.
+CORE single-task — mutex одной repair-chain исполнителя, не блокировка `main`.
+Независимые DOCS/CORE/RESEARCH workstreams идут параллельно. Движение `main` =
+reconcile + affected checks; STOP только при actual overlap, той же
+task/worktree/publisher, required GitHub gate или deploy lock (DEV §47/§50/§52.8–52.10).
+
+Lean repair/release — DEV §50.7: одна causal task/PR; prerequisite того же E2E не создаёт новый PR. Использовать permanent generic component rail, переиспользовать unchanged evidence. Default CI — Ubuntu/Python 3.12; Windows runner только вручную для изменённого Windows surface. Доступный milestone доводить до terminal result, не цепочки `RUNNING/NOT VERIFIED`.
 
 Совместимость — ARCH §50.1.1/DEV §50.6.1: consumer проверяет upstream contract; provider не проверяет downstream. Registry пишет только Release Controller; legacy cohort digest не расширять.
 
