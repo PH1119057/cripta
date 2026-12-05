@@ -1,0 +1,221 @@
+"""Disposable PostgreSQL only: actual registry DDL, ACL, graph and transaction guards."""
+from __future__ import annotations
+
+import os
+
+import pytest
+
+DSN = os.environ.get("CRIPTA_TRADE_LIFECYCLE_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="explicit disposable PostgreSQL required")
+
+
+@pytest.fixture
+def admin():
+    import psycopg
+
+    with psycopg.connect(DSN) as conn:
+        assert conn.info.dbname == "cripta_integration", "production database forbidden"
+        assert conn.execute("SELECT current_user,session_user").fetchone() == (
+            "postgres", "postgres",
+        )
+        try:
+            yield conn
+        finally:
+            conn.rollback()
+
+
+@pytest.fixture
+def writer(admin):
+    admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+    assert admin.execute("SELECT current_user").fetchone() == (
+        "cripta_component_registry_writer",
+    )
+    return admin
+
+
+def seed_releases(db):
+    for component, rev in (("provider", "a"), ("consumer", "b")):
+        db.execute(
+            "INSERT INTO component_registry.component_release "
+            "(component_id,release_id,source_commit,artifact_digest,"
+            "dependency_closure_digest,contract_manifest_digest) "
+            "VALUES (%s,'v1',%s,%s,%s,%s)",
+            (component, rev*40, rev*64, rev*64, rev*64),
+        )
+    db.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+        "schema_behavior_digest) VALUES ('provider','v1','facts1','PROVIDES','facts','1.0.0',%s)",
+        ("1"*64,),
+    )
+    db.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,minimum_version,"
+        "maximum_exclusive,provider_component_id,schema_behavior_digest) "
+        "VALUES ('consumer','v1','input','REQUIRES','facts','1.0.0','2.0.0','provider',%s)",
+        ("1"*64,),
+    )
+
+
+def prepare(db, generation, previous=None):
+    db.execute(
+        "INSERT INTO component_registry.deployment_generation "
+        "(generation_id,state,previous_generation_id) VALUES (%s,'PREPARED',%s)",
+        (generation, previous),
+    )
+    for component in ("consumer", "provider"):
+        db.execute(
+            "INSERT INTO component_registry.deployment_generation_component "
+            "(generation_id,component_id,release_id,installed_at,receipt_digest) "
+            "VALUES (%s,%s,'v1',now(),%s)",
+            (generation, component, "2"*64),
+        )
+
+
+def resolve(db, generation):
+    db.execute(
+        "INSERT INTO component_registry.compatibility_resolution "
+        "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
+        "provider_component_id,provider_release_id,provider_contract_key,resolution,reason) "
+        "VALUES (%s,'consumer','v1','input','provider','v1','facts1','COMPATIBLE','CONTRACT_MATCH')",
+        (generation,),
+    )
+
+
+def activate(db, generation):
+    db.execute(
+        "UPDATE component_registry.deployment_generation "
+        "SET state='ACTIVE',activated_at=now() WHERE generation_id=%s",
+        (generation,),
+    )
+
+
+def supersede(db, generation):
+    db.execute(
+        "UPDATE component_registry.deployment_generation "
+        "SET state='SUPERSEDED',superseded_at=now() WHERE generation_id=%s",
+        (generation,),
+    )
+
+
+def active(db):
+    return db.execute(
+        "SELECT generation_id FROM component_registry.deployment_generation "
+        "WHERE state='ACTIVE'"
+    ).fetchall()
+
+
+def test_actual_registry_acl(admin):
+    import psycopg
+
+    assert admin.execute(
+        "SELECT rolcanlogin,rolsuper,rolcreaterole,rolinherit "
+        "FROM pg_roles WHERE rolname='cripta_component_registry_writer'"
+    ).fetchone() == (False, False, False, False)
+    assert admin.execute(
+        "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='component_registry'"
+    ).fetchone() == ("postgres",)
+    assert admin.execute(
+        "SELECT pg_has_role('cripta','cripta_component_registry_writer','MEMBER'),"
+        "has_schema_privilege('cripta','component_registry','USAGE'),"
+        "has_schema_privilege('cripta','component_registry','CREATE')"
+    ).fetchone() == (False, False, False)
+    admin.execute("SET LOCAL ROLE cripta")
+    for statement in (
+        "SELECT * FROM component_registry.component_release",
+        "DELETE FROM component_registry.component_release",
+        "UPDATE component_registry.deployment_generation SET state='ACTIVE'",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+            admin.execute(statement)
+
+
+def test_graph_activation_and_transaction_rollback(writer):
+    import psycopg
+
+    seed_releases(writer)
+    prepare(writer, "g1")
+    with pytest.raises(psycopg.errors.CheckViolation, match="GRAPH_UNRESOLVED"), writer.transaction():
+        activate(writer, "g1")
+    resolve(writer, "g1")
+    activate(writer, "g1")
+    prepare(writer, "g2", "g1")
+    resolve(writer, "g2")
+    with pytest.raises(psycopg.errors.UniqueViolation), writer.transaction():
+        activate(writer, "g2")
+    assert active(writer) == [("g1",)]
+    with pytest.raises(RuntimeError, match="simulated failure"), writer.transaction():
+        supersede(writer, "g1")
+        raise RuntimeError("simulated failure")
+    assert active(writer) == [("g1",)]
+    with writer.transaction():
+        supersede(writer, "g1")
+        activate(writer, "g2")
+    assert active(writer) == [("g2",)]
+    with pytest.raises(psycopg.errors.CheckViolation, match="TRANSITION"), writer.transaction():
+        activate(writer, "g1")
+
+
+def test_release_contract_event_immutability_and_prepared_scope(writer):
+    import psycopg
+
+    seed_releases(writer)
+    prepare(writer, "g1")
+    resolve(writer, "g1")
+    activate(writer, "g1")
+    writer.execute(
+        "INSERT INTO component_registry.compatibility_event "
+        "(event_id,generation_id,event_kind,evidence) VALUES ('e1','g1','ACTIVATE','{}')"
+    )
+    for statement in (
+        "UPDATE component_registry.component_release SET source_commit=repeat('a',40)",
+        "DELETE FROM component_registry.component_contract",
+        "DELETE FROM component_registry.compatibility_event",
+        "UPDATE component_registry.compatibility_resolution SET reason='forged'",
+        "UPDATE component_registry.deployment_generation SET previous_generation_id=NULL",
+    ):
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), writer.transaction():
+            writer.execute(statement)
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="RELEASE_ALREADY_SELECTED"),
+        writer.transaction(),
+    ):
+        writer.execute(
+            "INSERT INTO component_registry.component_contract "
+            "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+            "schema_behavior_digest) VALUES ('provider','v1','new','PROVIDES','other','1.0.0',%s)",
+            ("3"*64,),
+        )
+    with (
+        pytest.raises(psycopg.errors.CheckViolation, match="GENERATION_NOT_PREPARED"),
+        writer.transaction(),
+    ):
+        writer.execute(
+            "INSERT INTO component_registry.deployment_generation_component "
+            "(generation_id,component_id,release_id,installed_at,receipt_digest) "
+            "VALUES ('g1','provider','v1',now(),%s)",
+            ("2"*64,),
+        )
+
+
+def test_database_rejects_incompatible_provision(writer):
+    import psycopg
+
+    seed_releases(writer)
+    writer.execute(
+        "INSERT INTO component_registry.component_contract "
+        "(component_id,release_id,contract_key,direction,contract_id,contract_version,"
+        "schema_behavior_digest) VALUES ('provider','v1','wrong','PROVIDES','facts','2.0.0',%s)",
+        ("2"*64,),
+    )
+    prepare(writer, "g1")
+    with pytest.raises(psycopg.errors.CheckViolation, match="CONTRACT_MISMATCH"), writer.transaction():
+        writer.execute(
+            "INSERT INTO component_registry.compatibility_resolution "
+            "(generation_id,consumer_component_id,consumer_release_id,requirement_id,"
+            "provider_component_id,provider_release_id,provider_contract_key,resolution,reason) "
+            "VALUES ('g1','consumer','v1','input','provider','v1','wrong','COMPATIBLE','FORGED')"
+        )
+    assert writer.execute(
+        "SELECT count(*) FROM component_registry.compatibility_resolution"
+    ).fetchone() == (0,)
