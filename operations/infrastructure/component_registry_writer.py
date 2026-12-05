@@ -389,7 +389,6 @@ class RegistryDatabase:
             _need(self._active_index(db) == plan.index, "ACTIVE_GRAPH_DRIFT")
             self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE")
 
-
     def observe(self, generation_id: str) -> RegistryObservation:
         with self._transaction() as db:
             active = self._active_index(db)

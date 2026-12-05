@@ -280,7 +280,7 @@ def registry_plan(generation, previous=None, revision="a", rollback_of=None):
         ProvidedContract,
         RequiredContract,
     )
-    from operations.infrastructure.component_registry_writer import build_plan
+    from component_registry_writer import build_plan
 
     provider = ComponentRelease("provider", revision, revision*40, revision*64, revision*64)
     consumer = ComponentRelease("consumer", "b", "b"*40, "b"*64, "b"*64)
@@ -306,8 +306,7 @@ def registry_writer(admin, tmp_path):
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
     from component_registry_receipts import ReceiptDirectory
-
-    from operations.infrastructure.component_registry_writer import RegistryDatabase, RegistryWriter
+    from component_registry_writer import RegistryDatabase, RegistryWriter
 
     admin.commit()
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
@@ -375,7 +374,7 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
     with pytest.raises(RuntimeError, match="before commit"):
         writer.activate(second, verified_physical_index=second.index)
     assert writer.receipts.pending() is not None
-    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+    from component_registry_writer import RegistryWriteBlocked
 
     # DB rolled back but the candidate is still physically selected:
     # never clear the fence until the existing actuator restores the baseline.
@@ -403,7 +402,7 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
 
 
 def test_writer_rejects_stale_and_immutable_plan(registry_writer):
-    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+    from component_registry_writer import RegistryWriteBlocked
 
     writer = registry_writer
     first = registry_plan("writer-g1")
@@ -422,7 +421,7 @@ def test_writer_rejects_stale_and_immutable_plan(registry_writer):
 
 
 def test_writer_requires_fence_and_exact_physical_readback(registry_writer):
-    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+    from component_registry_writer import RegistryWriteBlocked
 
     writer = registry_writer
     first = registry_plan("writer-g1")
@@ -442,3 +441,33 @@ def test_writer_requires_fence_and_exact_physical_readback(registry_writer):
     writer.activate(second, verified_physical_index=second.index)
     with pytest.raises(RegistryWriteBlocked, match="ROLLBACK_MEMBER_DRIFT"):
         writer.prepare(registry_plan("writer-g3", "writer-g2", "d", rollback_of="writer-g2"))
+
+
+def test_fixed_peer_commits_and_transport_loss_reconciles(registry_writer):
+    from component_registry_peer import RegistryPeer, serve_request
+
+    writer = registry_writer
+    database = writer.database
+    first = registry_plan("peer-g1")
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    writer.prepare(first)
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
+    second = registry_plan("peer-g2", "peer-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+
+    def lost_response(raw):
+        result = serve_request(raw, database)
+        if b'"op":"ACTIVATE"' in raw:
+            raise RuntimeError("transport lost after commit")
+        return result
+
+    writer.database = RegistryPeer(lost_response)
+    with pytest.raises(RuntimeError, match="transport lost"):
+        writer.activate(second, verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    assert writer.receipts.active() == first.index
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    assert writer.reconcile(verified_physical_index=second.index) == "ACTIVATED"
+    assert writer.receipts.active() == second.index
