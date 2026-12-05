@@ -1,0 +1,378 @@
+"""Directed registry transaction library for the permanent Release Controller.
+
+No standalone entrypoint, arbitrary SQL, connection credentials or service
+mutation. The controller's existing release lock and exact Git/artifact/actor
+admission must cover prepare, physical selection, activate and reconciliation.
+The connection is supplied by the separately verified postgres control actor;
+runtime connections are rejected. No production adapter is enabled by this
+library alone. Receipt files are staged before DB activation; pending fences
+prevent offline stale selection after an interrupted cross-store commit.
+"""
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from bybit_workbench.component_compatibility_registry import (
+    ActiveSelection,
+    ComponentRelease,
+    ProvidedContract,
+    RequiredContract,
+    ResolutionState,
+    resolve_required_inputs,
+)
+from component_registry_receipts import ReceiptDirectory, canonical, digest, index_bytes, parse
+
+_ROLE = "cripta_component_registry_writer"
+# A transaction-local serialization key for this registry only. The host
+# release lock is still mandatory across DB and filesystem operations.
+_LOCK = (1358431501, 865)
+_RELEASE_COLUMNS = (
+    "component_id,release_id,source_commit,artifact_digest,"
+    "dependency_closure_digest,contract_manifest_digest"
+)
+_CONTRACT_COLUMNS = (
+    "component_id,release_id,contract_key,direction,contract_id,contract_version,"
+    "minimum_version,maximum_exclusive,provider_component_id,schema_behavior_digest,optional"
+)
+_MEMBER_COLUMNS = "component_id,release_id,installed_at,receipt_digest"
+_RESOLUTION_COLUMNS = (
+    "consumer_component_id,consumer_release_id,requirement_id,"
+    "provider_component_id,provider_release_id,provider_contract_key,resolution,reason"
+)
+
+
+class RegistryWriteBlocked(RuntimeError):
+    pass
+
+
+def _need(ok: bool, code: str) -> None:
+    if not ok:
+        raise RegistryWriteBlocked("COMPONENT_REGISTRY_WRITER_" + code)
+
+
+def _provided_key(contract: ProvidedContract) -> str:
+    return "provide:" + digest(canonical([contract.contract_id, str(contract.version)]))
+
+
+@dataclass(frozen=True, slots=True)
+class RegistryPlan:
+    generation_id: str
+    previous_generation: str | None
+    rollback_of: str | None
+    releases: tuple[tuple[Any, ...], ...]
+    contracts: tuple[tuple[Any, ...], ...]
+    members: tuple[tuple[Any, ...], ...]
+    resolutions: tuple[tuple[Any, ...], ...]
+    index: bytes
+    receipts: tuple[tuple[str, bytes], ...]
+
+
+def build_plan(
+    *, generation_id: str, previous_generation: str | None,
+    selected: tuple[ActiveSelection, ...], provided: tuple[ProvidedContract, ...],
+    required: tuple[RequiredContract, ...], installed_at: dict[str, datetime],
+    rollback_of: str | None = None,
+) -> RegistryPlan:
+    """Build the candidate graph from independently attested artifact identities.
+
+    Candidate identity evidence is supplied by the controller, not fabricated
+    from a caller-selected commit or inferred from a previous registry row.
+    """
+    releases_by_component = {s.release.component_id: s.release for s in selected}
+    _need(bool(generation_id) and bool(selected) and generation_id != previous_generation
+          and generation_id != rollback_of
+          and len(releases_by_component) == len(selected)
+          and set(installed_at) == set(releases_by_component), "PLAN_IDENTITY")
+    for selection in selected:
+        _need(selection.generation_id == generation_id
+              and selection.verified_generation_id == generation_id
+              and selection.release == selection.verified_release, "ARTIFACT_UNVERIFIED")
+    for contract in (*provided, *required):
+        release = releases_by_component.get(contract.component_id)
+        _need(release is not None and release.release_id == contract.release_id,
+              "CONTRACT_RELEASE_NOT_SELECTED")
+
+    contracts = [
+        (c.component_id, c.release_id, _provided_key(c), "PROVIDES", c.contract_id,
+         str(c.version), None, None, None, c.schema_behavior_digest, False)
+        for c in provided
+    ] + [
+        (c.component_id, c.release_id, c.requirement_id, "REQUIRES", c.contract_id,
+         None, str(c.versions.minimum), str(c.versions.maximum_exclusive),
+         c.provider_component_id, c.schema_behavior_digest, c.optional)
+        for c in required
+    ]
+    _need(len({row[:3] for row in contracts}) == len(contracts), "CONTRACT_KEY_AMBIGUOUS")
+    contracts.sort(key=lambda row: row[:3])
+    releases, members, resolutions, receipt_rows = [], [], [], []
+    index_members = {}
+    for component, release in sorted(releases_by_component.items()):
+        installed = installed_at[component]
+        _need(isinstance(installed, datetime) and installed.tzinfo is not None
+              and installed.utcoffset() is not None, "INSTALLED_AT")
+        installed = installed.astimezone(UTC)
+        own_contracts = [row for row in contracts if row[:2] == (component, release.release_id)]
+        manifest_digest = digest(canonical(own_contracts))
+        releases.append((
+            component, release.release_id, release.source_commit, release.artifact_digest,
+            release.dependency_closure_digest, manifest_digest,
+        ))
+        decisions = resolve_required_inputs(
+            generation_id=generation_id, consumer=release,
+            requirements=required, selected=selected, provided=provided,
+        )
+        local = []
+        for decision in decisions:
+            provider, contract = decision.provider, decision.provider_contract
+            resolutions.append((
+                component, release.release_id, decision.requirement.requirement_id,
+                provider.component_id if provider else None,
+                provider.release_id if provider else None,
+                _provided_key(contract) if contract else None,
+                decision.state.value, decision.reason,
+            ))
+            local.append({
+                "requirement": asdict(decision.requirement),
+                "state": decision.state.value, "reason": decision.reason,
+                "provider": asdict(provider) if provider else None,
+                "provider_contract": asdict(contract) if contract else None,
+            })
+        raw = canonical({
+            "schema": 1, "generation_id": generation_id, "release": asdict(release),
+            "installed_at": installed.isoformat(), "contract_manifest_digest": manifest_digest,
+            "resolutions": local,
+        })
+        receipt_rows.append((component, raw))
+        members.append((component, release.release_id, installed, digest(raw)))
+        index_members[component] = {"release": asdict(release), "receipt_digest": digest(raw)}
+    return RegistryPlan(
+        generation_id, previous_generation, rollback_of, tuple(releases),
+        tuple(contracts), tuple(members), tuple(resolutions),
+        index_bytes(generation_id, index_members), tuple(receipt_rows),
+    )
+
+
+class RegistryWriter:
+    """Single writer transaction boundary, using the existing controller lock.
+
+    expected_database is fixed by the verified DB adapter (production cripta,
+    disposable integration test database in tests), never a release request.
+    No connection or elevated role is created by this class.
+    """
+
+    def __init__(self, db: Any, receipts: ReceiptDirectory, *, expected_database: str):
+        self.db = db
+        self.receipts = receipts
+        self.expected_database = expected_database
+
+    @contextmanager
+    def _transaction(self) -> Iterator[Any]:
+        # An outer transaction/savepoint could report success before COMMIT.
+        _need(self.db.info.transaction_status == 0, "OUTER_TRANSACTION_REQUIRED")
+        with self.db.transaction():
+            db = self.db
+            _need(db.execute(
+                "SELECT current_user,session_user,current_database()"
+            ).fetchone() == ("postgres", "postgres", self.expected_database), "DB_ACTOR")
+            db.execute("SET LOCAL ROLE cripta_component_registry_writer")
+            db.execute("SET LOCAL lock_timeout='3s'")
+            db.execute("SET LOCAL statement_timeout='20s'")
+            _need(db.execute("SELECT current_user,session_user").fetchone()
+                  == (_ROLE, "postgres"), "DB_WRITER_ROLE")
+            db.execute("SELECT pg_advisory_xact_lock(%s,%s)", _LOCK)
+            yield db
+
+    @staticmethod
+    def _active_index(db: Any) -> bytes | None:
+        rows = db.execute(
+            "SELECT generation_id FROM component_registry.deployment_generation "
+            "WHERE state='ACTIVE'"
+        ).fetchall()
+        _need(len(rows) <= 1, "ACTIVE_GENERATION_AMBIGUOUS")
+        if not rows:
+            return None
+        generation = rows[0][0]
+        selected = db.execute(
+            "SELECT r.component_id,r.release_id,r.source_commit,r.artifact_digest,"
+            "r.dependency_closure_digest,m.receipt_digest "
+            "FROM component_registry.deployment_generation_component m "
+            "JOIN component_registry.component_release r USING(component_id,release_id) "
+            "WHERE m.generation_id=%s ORDER BY r.component_id", (generation,),
+        ).fetchall()
+        members = {
+            row[0]: {"release": asdict(ComponentRelease(*row[:5])), "receipt_digest": row[5]}
+            for row in selected
+        }
+        _need(bool(members) and len(members) == len(selected), "ACTIVE_GRAPH_IDENTITY")
+        return index_bytes(generation, members)
+
+    @staticmethod
+    def _generation(db: Any, generation: str) -> tuple[Any, ...] | None:
+        return db.execute(
+            "SELECT state,previous_generation_id,rollback_of "
+            "FROM component_registry.deployment_generation WHERE generation_id=%s",
+            (generation,),
+        ).fetchone()
+
+    @staticmethod
+    def _verify_release(db: Any, row: tuple[Any, ...], contracts: tuple[tuple[Any, ...], ...]):
+        actual = db.execute(
+            "SELECT " + _RELEASE_COLUMNS + " FROM component_registry.component_release "
+            "WHERE component_id=%s AND release_id=%s", row[:2],
+        ).fetchone()
+        _need(actual == row, "IMMUTABLE_RELEASE_DRIFT")
+        actual_contracts = db.execute(
+            "SELECT " + _CONTRACT_COLUMNS + " FROM component_registry.component_contract "
+            "WHERE component_id=%s AND release_id=%s", row[:2],
+        ).fetchall()
+        expected = [c for c in contracts if c[:2] == row[:2]]
+        _need(sorted(actual_contracts, key=lambda c: c[:3]) == expected,
+              "IMMUTABLE_CONTRACT_DRIFT")
+
+    @staticmethod
+    def _event(db: Any, plan: RegistryPlan, kind: str, *, verify_only: bool = False) -> None:
+        event_id = digest(canonical([plan.generation_id, kind]))
+        evidence = {"index_digest": digest(plan.index), "previous": plan.previous_generation,
+                    "rollback_of": plan.rollback_of}
+        if not verify_only:
+            db.execute(
+                "INSERT INTO component_registry.compatibility_event "
+                "(event_id,generation_id,event_kind,evidence) VALUES (%s,%s,%s,%s::jsonb)",
+                (event_id, plan.generation_id, kind, canonical(evidence).decode("ascii")),
+            )
+        _need(db.execute(
+            "SELECT generation_id,event_kind,evidence FROM "
+            "component_registry.compatibility_event WHERE event_id=%s", (event_id,),
+        ).fetchone() == (plan.generation_id, kind, evidence), "EVENT_DRIFT")
+
+    def _verify_prepared(self, db: Any, plan: RegistryPlan) -> None:
+        _need(self._generation(db, plan.generation_id)
+              == ("PREPARED", plan.previous_generation, plan.rollback_of), "PREPARED_IDENTITY")
+        for row in plan.releases:
+            self._verify_release(db, row, plan.contracts)
+        actual = db.execute(
+            "SELECT " + _MEMBER_COLUMNS + " FROM "
+            "component_registry.deployment_generation_component WHERE generation_id=%s",
+            (plan.generation_id,),
+        ).fetchall()
+        _need(sorted(actual, key=lambda row: row[0]) == list(plan.members), "MEMBER_DRIFT")
+        actual = db.execute(
+            "SELECT " + _RESOLUTION_COLUMNS + " FROM "
+            "component_registry.compatibility_resolution WHERE generation_id=%s",
+            (plan.generation_id,),
+        ).fetchall()
+        _need(sorted(actual, key=lambda row: (row[0], row[2])) == list(plan.resolutions),
+              "RESOLUTION_DRIFT")
+        self._event(db, plan, "PREPARE", verify_only=True)
+        self.receipts.verify_index(plan.index)
+
+    def _previous(self, db: Any, plan: RegistryPlan) -> bytes | None:
+        active = self._active_index(db)
+        generation = parse(active)["generation_id"] if active is not None else None
+        _need(generation == plan.previous_generation and self.receipts.active() == active,
+              "PREVIOUS_SELECTION_DRIFT")
+        if active is not None:
+            self.receipts.verify_index(active)
+        return active
+
+    def prepare(self, plan: RegistryPlan) -> str:
+        """Durable candidate, no activation; an exact resume is idempotent."""
+        with self._transaction() as db:
+            _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
+            self._previous(db, plan)
+            self.receipts.stage(plan.index, dict(plan.receipts))
+            if self._generation(db, plan.generation_id) is not None:
+                self._verify_prepared(db, plan)
+                return "ALREADY_PREPARED"
+            for row in plan.releases:
+                result = db.execute(
+                    "INSERT INTO component_registry.component_release (" + _RELEASE_COLUMNS
+                    + ") VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING", row,
+                )
+                if result.rowcount == 1:
+                    for contract in plan.contracts:
+                        if contract[:2] == row[:2]:
+                            db.execute(
+                                "INSERT INTO component_registry.component_contract ("
+                                + _CONTRACT_COLUMNS + ") VALUES ("
+                                + ",".join(["%s"]*11) + ")", contract,
+                            )
+                self._verify_release(db, row, plan.contracts)
+            db.execute(
+                "INSERT INTO component_registry.deployment_generation "
+                "(generation_id,state,previous_generation_id,rollback_of) "
+                "VALUES (%s,'PREPARED',%s,%s)",
+                (plan.generation_id, plan.previous_generation, plan.rollback_of),
+            )
+            for row in plan.members:
+                db.execute(
+                    "INSERT INTO component_registry.deployment_generation_component "
+                    "(generation_id," + _MEMBER_COLUMNS + ") VALUES (%s,%s,%s,%s,%s)",
+                    (plan.generation_id, *row),
+                )
+            for row in plan.resolutions:
+                db.execute(
+                    "INSERT INTO component_registry.compatibility_resolution (generation_id,"
+                    + _RESOLUTION_COLUMNS + ") VALUES (" + ",".join(["%s"]*9) + ")",
+                    (plan.generation_id, *row),
+                )
+            self._event(db, plan, "PREPARE")
+            self._verify_prepared(db, plan)
+        return "PREPARED"
+
+    def activate(self, plan: RegistryPlan) -> str:
+        """After physical identity verification, commit graph then reconcile receipt.
+
+        Any exception after the fence leaves a recoverable pending operation.
+        Never infer rollback from an exception raised at COMMIT.
+        """
+        with self._transaction() as db:
+            _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
+            previous = self._previous(db, plan)
+            self._verify_prepared(db, plan)
+            _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
+                      for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
+            self.receipts.begin(previous, plan.index)
+            if plan.previous_generation is not None:
+                _need(db.execute(
+                    "UPDATE component_registry.deployment_generation "
+                    "SET state='SUPERSEDED',superseded_at=transaction_timestamp() "
+                    "WHERE generation_id=%s AND state='ACTIVE'", (plan.previous_generation,),
+                ).rowcount == 1, "SUPERSEDE_DRIFT")
+            _need(db.execute(
+                "UPDATE component_registry.deployment_generation "
+                "SET state='ACTIVE',activated_at=transaction_timestamp() "
+                "WHERE generation_id=%s AND state='PREPARED'", (plan.generation_id,),
+            ).rowcount == 1, "ACTIVATE_DRIFT")
+            _need(self._active_index(db) == plan.index, "ACTIVE_GRAPH_DRIFT")
+            self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE")
+        return self.reconcile()
+
+    def reconcile(self) -> str:
+        """No side effect until the actual committed DB state is known."""
+        with self._transaction() as db:
+            raw = self.receipts.pending()
+            _need(raw is not None, "NO_PENDING")
+            assert raw is not None
+            marker = parse(raw)
+            generation = self._generation(db, marker["candidate_generation"])
+            _need(generation is not None, "CANDIDATE_OUTCOME_UNKNOWN")
+            assert generation is not None
+            _need(generation[1] == marker["previous_generation"], "CANDIDATE_LINEAGE_DRIFT")
+            active = self._active_index(db)
+            if generation[0] == "ACTIVE":
+                event = "ROLLBACK" if generation[2] else "ACTIVATE"
+                evidence = db.execute(
+                    "SELECT evidence FROM component_registry.compatibility_event "
+                    "WHERE generation_id=%s AND event_kind=%s",
+                    (marker["candidate_generation"], event),
+                ).fetchall()
+                _need(evidence == [({
+                    "index_digest": marker["candidate_index_digest"],
+                    "previous": generation[1], "rollback_of": generation[2],
+                },)], "ACTIVATION_EVENT_UNVERIFIED")
+            return self.receipts.reconcile(db_active=active, candidate_state=generation[0])

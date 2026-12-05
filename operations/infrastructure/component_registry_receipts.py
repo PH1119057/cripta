@@ -122,11 +122,10 @@ class ReceiptDirectory:
                     handle.flush()
                     os.fchmod(handle.fileno(), 0o400)
                     os.fsync(handle.fileno())
-                if immutable:
-                    os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory,
-                            follow_symlinks=False)
-                else:
-                    os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+                # The existing exclusive release lock serializes trusted
+                # writers. Atomic rename avoids an extra hard link surviving
+                # a crash between link() and unlink().
+                os.replace(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
                 os.fsync(directory)
             finally:
                 try:

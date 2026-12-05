@@ -267,3 +267,139 @@ def test_committed_generation_cannot_be_left_without_active_graph(admin):
             "component_registry.component_release"
         )
         admin.commit()
+
+
+def registry_plan(generation, previous=None, revision="a", rollback_of=None):
+    from datetime import UTC, datetime
+
+    from bybit_workbench.component_compatibility_registry import (
+        ActiveSelection,
+        ComponentRelease,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+    from operations.infrastructure.component_registry_writer import build_plan
+
+    provider = ComponentRelease("provider", revision, revision*40, revision*64, revision*64)
+    consumer = ComponentRelease("consumer", "b", "b"*40, "b"*64, "b"*64)
+    first = ContractVersion.parse("1.0.0")
+    end = ContractVersion.parse("2.0.0")
+    return build_plan(
+        generation_id=generation, previous_generation=previous, rollback_of=rollback_of,
+        selected=tuple(ActiveSelection(generation, r, generation, r)
+                       for r in (provider, consumer)),
+        provided=(ProvidedContract("provider", revision, "facts", first, "1"*64),),
+        required=(RequiredContract("consumer", "b", "input", "provider", "facts",
+                                   ContractRange(first, end), "1"*64),),
+        installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
+                      for r in (provider, consumer)},
+    )
+
+
+@pytest.fixture
+def registry_writer(admin, tmp_path):
+    import os
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    from operations.infrastructure.component_registry_writer import RegistryWriter
+    from component_registry_receipts import ReceiptDirectory
+
+    admin.commit()
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    try:
+        yield RegistryWriter(admin, store, expected_database="cripta_integration")
+    finally:
+        admin.rollback()
+        admin.execute(
+            "TRUNCATE component_registry.compatibility_event,"
+            "component_registry.compatibility_resolution,"
+            "component_registry.deployment_generation_component,"
+            "component_registry.deployment_generation,"
+            "component_registry.component_contract,"
+            "component_registry.component_release"
+        )
+        admin.commit()
+
+
+def test_controller_writer_prepare_activate_and_exact_rollback(registry_writer):
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    assert writer.prepare(first) == "PREPARED"
+    assert writer.prepare(first) == "ALREADY_PREPARED"
+    assert writer.receipts.active() is None
+    assert writer.activate(first) == "ACTIVATED"
+    assert writer.receipts.active() == first.index
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    assert writer.prepare(second) == "PREPARED"
+    assert writer.activate(second) == "ACTIVATED"
+    rollback = registry_plan("writer-g3", "writer-g2", "a", rollback_of="writer-g2")
+    assert writer.prepare(rollback) == "PREPARED"
+    assert writer.activate(rollback) == "ACTIVATED"
+    assert writer.receipts.active() == rollback.index
+    with writer._transaction() as db:
+        assert active(db) == [("writer-g3",)]
+        assert db.execute(
+            "SELECT state FROM component_registry.deployment_generation "
+            "WHERE generation_id='writer-g1'"
+        ).fetchone() == ("SUPERSEDED",)
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.compatibility_event"
+        ).fetchone() == (6,)
+
+
+def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    writer.activate(first)
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    event = writer._event
+
+    def fail_before(db, plan, kind, **kwargs):
+        if kind == "ACTIVATE":
+            raise RuntimeError("before commit")
+        return event(db, plan, kind, **kwargs)
+
+    monkeypatch.setattr(writer, "_event", fail_before)
+    with pytest.raises(RuntimeError, match="before commit"):
+        writer.activate(second)
+    assert writer.receipts.pending() is not None
+    assert writer.reconcile() == "NOT_ACTIVATED"
+    assert writer.receipts.active() == first.index
+    monkeypatch.setattr(writer, "_event", event)
+
+    reconcile = writer.reconcile
+
+    def fail_after():
+        raise RuntimeError("after commit")
+
+    monkeypatch.setattr(writer, "reconcile", fail_after)
+    with pytest.raises(RuntimeError, match="after commit"):
+        writer.activate(second)
+    assert writer.receipts.pending() is not None
+    assert writer.receipts.active() == first.index
+    monkeypatch.setattr(writer, "reconcile", reconcile)
+    assert writer.reconcile() == "ACTIVATED"
+    assert writer.receipts.active() == second.index
+
+
+def test_writer_rejects_stale_and_immutable_plan(registry_writer):
+    from operations.infrastructure.component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    first = registry_plan("writer-g1")
+    writer.prepare(first)
+    writer.activate(first)
+    with pytest.raises(RegistryWriteBlocked, match="PREVIOUS_SELECTION_DRIFT"):
+        writer.prepare(registry_plan("writer-stale"))
+    second = registry_plan("writer-g2", "writer-g1", "c")
+    writer.prepare(second)
+    from component_registry_receipts import ReceiptBlocked
+    with pytest.raises(ReceiptBlocked, match="IMMUTABLE_DRIFT"):
+        writer.prepare(registry_plan("writer-g2", "writer-g1", "d"))
+    assert writer.receipts.active() == first.index
