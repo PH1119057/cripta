@@ -191,3 +191,82 @@ class RecoveryEvidenceTests(unittest.TestCase):
                     current["bridge_rows"].append({"foreign": True})
                 with self.assertRaises(gap.GapEvidenceBlocked):
                     verify_epoch(initial, previous, current)
+
+class MultiRestartEvidenceTests(unittest.TestCase):
+    @staticmethod
+    def chain(count=3):
+        prior, current, rows = restart_evidence()
+        previous = NEW
+        for hop in range(2, count + 1):
+            next_id = f"{hop+12:032x}"
+            extra = copy.deepcopy(rows[:3])
+            extra[0]["INVOCATION_ID"] = extra[1]["INVOCATION_ID"] = previous
+            extra[1]["N_RESTARTS"] = str(hop)
+            extra[2]["INVOCATION_ID"] = next_id
+            for row in extra:
+                row["__MONOTONIC_TIMESTAMP"] = str(
+                    int(row["__MONOTONIC_TIMESTAMP"]) + (hop-1)*3000
+                )
+                row["__REALTIME_TIMESTAMP"] = str(
+                    int(row["__REALTIME_TIMESTAMP"]) + (hop-1)*30000
+                )
+            rows.extend(extra)
+            previous = next_id
+        current.update(restarts=count, invocation_id=previous,
+                       started_us=4000+(count-1)*3000)
+        return prior, current, rows
+
+    def test_complete_chain_from_exact_and_legacy_anchor(self):
+        for count in (1, 2, 3, 42):
+            with self.subTest(count=count):
+                prior, current, rows = self.chain(count)
+                proof = verify_restart(prior, current, list(reversed(rows)))
+                self.assertEqual(len(proof["chain"]), count)
+                self.assertEqual(proof["chain"][-1]["current_invocation_id"],
+                                 current["invocation_id"])
+                self.assertEqual(proof["restarts"], count)
+                for key in ("invocation_id", "boot_id", "started_us"):
+                    prior.pop(key)
+                rows.append({"_PID": "123", "_SYSTEMD_INVOCATION_ID": OLD,
+                             "_BOOT_ID": BOOT, "__REALTIME_TIMESTAMP": "19000",
+                             "__MONOTONIC_TIMESTAMP": "1900"})
+                self.assertEqual(verify_restart(prior, current, rows), proof)
+
+    def test_chain_from_nonzero_durable_counter(self):
+        prior, current, rows = self.chain()
+        prior.update(restarts=4)
+        current.update(restarts=7)
+        for hop in range(3):
+            rows[3*hop+1]["N_RESTARTS"] = str(hop+5)
+        proof = verify_restart(prior, current, rows)
+        self.assertEqual([row["restarts"] for row in proof["chain"]], [5, 6, 7])
+
+    def test_incomplete_or_foreign_chain_is_never_accepted(self):
+        for fault in ("missing", "counter_gap", "manual", "exit42", "reuse",
+                      "wrong_link", "boot", "clock", "final", "overflow"):
+            with self.subTest(fault=fault):
+                prior, current, rows = self.chain()
+                if fault == "missing":
+                    rows.pop(4)
+                elif fault == "counter_gap":
+                    rows[4]["N_RESTARTS"] = "3"
+                elif fault == "manual":
+                    rows[4]["MESSAGE_ID"] = "manual-stop"
+                elif fault == "exit42":
+                    rows[3]["EXIT_STATUS"] = "42"
+                elif fault == "reuse":
+                    rows[5]["INVOCATION_ID"] = OLD
+                    rows[6]["INVOCATION_ID"] = rows[7]["INVOCATION_ID"] = OLD
+                elif fault == "wrong_link":
+                    rows[3]["INVOCATION_ID"] = "f"*32
+                elif fault == "boot":
+                    rows[4]["_BOOT_ID"] = "f"*32
+                elif fault == "clock":
+                    rows[3]["__REALTIME_TIMESTAMP"] = "35000"
+                elif fault == "final":
+                    current["invocation_id"] = "f"*32
+                else:
+                    prior, current, rows = self.chain(43)
+                with self.assertRaises(runtime.ComponentTransitionBlocked):
+                    verify_restart(prior, current, rows)
+
