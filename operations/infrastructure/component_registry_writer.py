@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from bybit_workbench.component_compatibility_registry import (
     ActiveSelection,
@@ -156,17 +156,32 @@ def build_plan(
     )
 
 
-class RegistryWriter:
-    """Single writer transaction boundary, using the existing controller lock.
+@dataclass(frozen=True, slots=True)
+class RegistryObservation:
+    active: bytes | None
+    candidate: tuple[Any, ...] | None
+    activation_evidence: tuple[dict[str, Any], ...]
+
+
+class RegistryBackend(Protocol):
+    """Fixed typed operations; never arbitrary SQL from the root controller."""
+
+    def observe(self, generation_id: str) -> RegistryObservation: ...
+    def prepare(self, plan: RegistryPlan, previous: bytes | None) -> str: ...
+    def verify_candidate(self, plan: RegistryPlan, previous: bytes | None) -> None: ...
+    def activate(self, plan: RegistryPlan, previous: bytes | None) -> None: ...
+
+
+class RegistryDatabase:
+    """Database side only; no receipt or controller filesystem writes.
 
     expected_database is fixed by the verified DB adapter (production cripta,
     disposable integration test database in tests), never a release request.
     No connection or elevated role is created by this class.
     """
 
-    def __init__(self, db: Any, receipts: ReceiptDirectory, *, expected_database: str):
+    def __init__(self, db: Any, *, expected_database: str):
         self.db = db
-        self.receipts = receipts
         self.expected_database = expected_database
 
     @contextmanager
@@ -268,16 +283,12 @@ class RegistryWriter:
         _need(sorted(actual, key=lambda row: (row[0], row[2])) == list(plan.resolutions),
               "RESOLUTION_DRIFT")
         self._event(db, plan, "PREPARE", verify_only=True)
-        self.receipts.verify_index(plan.index)
 
-    def _previous(self, db: Any, plan: RegistryPlan) -> bytes | None:
+    def _previous(self, db: Any, plan: RegistryPlan, expected: bytes | None) -> None:
         active = self._active_index(db)
         generation = parse(active)["generation_id"] if active is not None else None
-        _need(generation == plan.previous_generation and self.receipts.active() == active,
+        _need(generation == plan.previous_generation and active == expected,
               "PREVIOUS_SELECTION_DRIFT")
-        if active is not None:
-            self.receipts.verify_index(active)
-        return active
 
     def _verify_rollback(self, db: Any, plan: RegistryPlan) -> None:
         if plan.rollback_of is None:
@@ -305,13 +316,11 @@ class RegistryWriter:
         _need(sorted(resolutions, key=lambda row: (row[0], row[2])) == list(plan.resolutions),
               "ROLLBACK_RESOLUTION_DRIFT")
 
-    def prepare(self, plan: RegistryPlan) -> str:
+    def prepare(self, plan: RegistryPlan, previous: bytes | None) -> str:
         """Durable candidate, no activation; an exact resume is idempotent."""
         with self._transaction() as db:
-            _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
-            self._previous(db, plan)
+            self._previous(db, plan, previous)
             self._verify_rollback(db, plan)
-            self.receipts.stage(plan.index, dict(plan.receipts))
             if self._generation(db, plan.generation_id) is not None:
                 self._verify_prepared(db, plan)
                 return "ALREADY_PREPARED"
@@ -351,38 +360,21 @@ class RegistryWriter:
             self._verify_prepared(db, plan)
         return "PREPARED"
 
-    def begin_activation(self, plan: RegistryPlan) -> bytes:
-        """Durable fence BEFORE the existing component actuator is invoked."""
-        with self._transaction() as db:
-            _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
-            previous = self._previous(db, plan)
-            self._verify_prepared(db, plan)
-            self._verify_rollback(db, plan)
-            _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
-                      for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
-            return self.receipts.begin(previous, plan.index)
+    def _admit_candidate(self, db: Any, plan: RegistryPlan, previous: bytes | None) -> None:
+        self._previous(db, plan, previous)
+        self._verify_prepared(db, plan)
+        self._verify_rollback(db, plan)
+        _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
+                  for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
 
-    def activate(self, plan: RegistryPlan, *, verified_physical_index: bytes) -> str:
-        """Commit only after independent physical readback of the candidate.
-
-        Any exception after the fence leaves a recoverable pending operation.
-        Never infer rollback from an exception raised at COMMIT. The host
-        adapter must supply observed, not expected, physical identity evidence.
-        """
+    def verify_candidate(self, plan: RegistryPlan, previous: bytes | None) -> None:
         with self._transaction() as db:
-            _need(verified_physical_index == plan.index, "PHYSICAL_IDENTITY")
-            previous = self._previous(db, plan)
-            self._verify_prepared(db, plan)
-            self._verify_rollback(db, plan)
-            raw = self.receipts.pending()
-            _need(raw is not None, "FENCE_REQUIRED")
-            assert raw is not None
-            _need(parse(raw) == {
-                "schema": 1, "previous_generation": plan.previous_generation,
-                "previous_index_digest": digest(previous) if previous is not None else None,
-                "candidate_generation": plan.generation_id,
-                "candidate_index_digest": digest(plan.index),
-            }, "FENCE_IDENTITY")
+            self._admit_candidate(db, plan, previous)
+
+    def activate(self, plan: RegistryPlan, previous: bytes | None) -> None:
+        """Commit exactly the admitted graph; the root side owns the fence."""
+        with self._transaction() as db:
+            self._admit_candidate(db, plan, previous)
             if plan.previous_generation is not None:
                 _need(db.execute(
                     "UPDATE component_registry.deployment_generation "
@@ -396,30 +388,90 @@ class RegistryWriter:
             ).rowcount == 1, "ACTIVATE_DRIFT")
             _need(self._active_index(db) == plan.index, "ACTIVE_GRAPH_DRIFT")
             self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE")
+
+
+    def observe(self, generation_id: str) -> RegistryObservation:
+        with self._transaction() as db:
+            active = self._active_index(db)
+            generation = self._generation(db, generation_id)
+            evidence = ()
+            if generation is not None and generation[0] == "ACTIVE":
+                event = "ROLLBACK" if generation[2] else "ACTIVATE"
+                evidence = tuple(row[0] for row in db.execute(
+                    "SELECT evidence FROM component_registry.compatibility_event "
+                    "WHERE generation_id=%s AND event_kind=%s", (generation_id, event),
+                ).fetchall())
+            return RegistryObservation(active, generation, evidence)
+
+
+class RegistryWriter:
+    """Controller side: root-owned receipts plus the bounded DB backend.
+
+    The existing exclusive release lock must cover the full physical and
+    registry operation. DB calls each own their real transaction; this class
+    never opens a privileged database connection or changes systemd units.
+    """
+
+    def __init__(self, database: RegistryBackend, receipts: ReceiptDirectory):
+        self.database = database
+        self.receipts = receipts
+
+    def _previous(self, plan: RegistryPlan) -> bytes | None:
+        active = self.database.observe(plan.generation_id).active
+        generation = parse(active)["generation_id"] if active is not None else None
+        _need(generation == plan.previous_generation and self.receipts.active() == active,
+              "PREVIOUS_SELECTION_DRIFT")
+        if active is not None:
+            self.receipts.verify_index(active)
+        return active
+
+    def prepare(self, plan: RegistryPlan) -> str:
+        _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
+        previous = self._previous(plan)
+        self.receipts.stage(plan.index, dict(plan.receipts))
+        return self.database.prepare(plan, previous)
+
+    def begin_activation(self, plan: RegistryPlan) -> bytes:
+        """Durable fence BEFORE the existing component actuator is invoked."""
+        _need(self.receipts.pending() is None, "RECONCILE_REQUIRED")
+        previous = self._previous(plan)
+        self.receipts.verify_index(plan.index)
+        self.database.verify_candidate(plan, previous)
+        return self.receipts.begin(previous, plan.index)
+
+    def activate(self, plan: RegistryPlan, *, verified_physical_index: bytes) -> str:
+        """Commit only after independent physical readback of the candidate."""
+        _need(verified_physical_index == plan.index, "PHYSICAL_IDENTITY")
+        previous = self._previous(plan)
+        self.receipts.verify_index(plan.index)
+        raw = self.receipts.pending()
+        _need(raw is not None, "FENCE_REQUIRED")
+        assert raw is not None
+        _need(parse(raw) == {
+            "schema": 1, "previous_generation": plan.previous_generation,
+            "previous_index_digest": digest(previous) if previous is not None else None,
+            "candidate_generation": plan.generation_id,
+            "candidate_index_digest": digest(plan.index),
+        }, "FENCE_IDENTITY")
+        # Never infer rollback from an exception at COMMIT or a transport loss.
+        self.database.activate(plan, previous)
         return self.reconcile(verified_physical_index=verified_physical_index)
 
     def reconcile(self, *, verified_physical_index: bytes | None) -> str:
         """Unknown DB or physical outcome must leave the pending fence intact."""
-        with self._transaction() as db:
-            raw = self.receipts.pending()
-            _need(raw is not None, "NO_PENDING")
-            assert raw is not None
-            marker = parse(raw)
-            generation = self._generation(db, marker["candidate_generation"])
-            _need(generation is not None, "CANDIDATE_OUTCOME_UNKNOWN")
-            assert generation is not None
-            _need(generation[1] == marker["previous_generation"], "CANDIDATE_LINEAGE_DRIFT")
-            active = self._active_index(db)
-            _need(verified_physical_index == active, "PHYSICAL_DB_DIVERGENCE")
-            if generation[0] == "ACTIVE":
-                event = "ROLLBACK" if generation[2] else "ACTIVATE"
-                evidence = db.execute(
-                    "SELECT evidence FROM component_registry.compatibility_event "
-                    "WHERE generation_id=%s AND event_kind=%s",
-                    (marker["candidate_generation"], event),
-                ).fetchall()
-                _need(evidence == [({
-                    "index_digest": marker["candidate_index_digest"],
-                    "previous": generation[1], "rollback_of": generation[2],
-                },)], "ACTIVATION_EVENT_UNVERIFIED")
-            return self.receipts.reconcile(db_active=active, candidate_state=generation[0])
+        raw = self.receipts.pending()
+        _need(raw is not None, "NO_PENDING")
+        assert raw is not None
+        marker = parse(raw)
+        observed = self.database.observe(marker["candidate_generation"])
+        generation = observed.candidate
+        _need(generation is not None, "CANDIDATE_OUTCOME_UNKNOWN")
+        assert generation is not None
+        _need(generation[1] == marker["previous_generation"], "CANDIDATE_LINEAGE_DRIFT")
+        _need(verified_physical_index == observed.active, "PHYSICAL_DB_DIVERGENCE")
+        if generation[0] == "ACTIVE":
+            _need(observed.activation_evidence == ({
+                "index_digest": marker["candidate_index_digest"],
+                "previous": generation[1], "rollback_of": generation[2],
+            },), "ACTIVATION_EVENT_UNVERIFIED")
+        return self.receipts.reconcile(db_active=observed.active, candidate_state=generation[0])

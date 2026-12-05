@@ -307,12 +307,12 @@ def registry_writer(admin, tmp_path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
     from component_registry_receipts import ReceiptDirectory
 
-    from operations.infrastructure.component_registry_writer import RegistryWriter
+    from operations.infrastructure.component_registry_writer import RegistryDatabase, RegistryWriter
 
     admin.commit()
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
     try:
-        yield RegistryWriter(admin, store, expected_database="cripta_integration")
+        yield RegistryWriter(RegistryDatabase(admin, expected_database="cripta_integration"), store)
     finally:
         admin.rollback()
         admin.execute(
@@ -344,7 +344,7 @@ def test_controller_writer_prepare_activate_and_exact_rollback(registry_writer):
     writer.begin_activation(rollback)
     assert writer.activate(rollback, verified_physical_index=rollback.index) == "ACTIVATED"
     assert writer.receipts.active() == rollback.index
-    with writer._transaction() as db:
+    with writer.database._transaction() as db:
         assert active(db) == [("writer-g3",)]
         assert db.execute(
             "SELECT state FROM component_registry.deployment_generation "
@@ -363,14 +363,14 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
     writer.activate(first, verified_physical_index=first.index)
     second = registry_plan("writer-g2", "writer-g1", "c")
     writer.prepare(second)
-    event = writer._event
+    event = writer.database._event
 
     def fail_before(db, plan, kind, **kwargs):
         if kind == "ACTIVATE":
             raise RuntimeError("before commit")
         return event(db, plan, kind, **kwargs)
 
-    monkeypatch.setattr(writer, "_event", fail_before)
+    monkeypatch.setattr(writer.database, "_event", fail_before)
     writer.begin_activation(second)
     with pytest.raises(RuntimeError, match="before commit"):
         writer.activate(second, verified_physical_index=second.index)
@@ -384,7 +384,7 @@ def test_writer_recovers_before_and_after_commit(registry_writer, monkeypatch):
     assert writer.receipts.pending() is not None
     assert writer.reconcile(verified_physical_index=first.index) == "NOT_ACTIVATED"
     assert writer.receipts.active() == first.index
-    monkeypatch.setattr(writer, "_event", event)
+    monkeypatch.setattr(writer.database, "_event", event)
 
     reconcile = writer.reconcile
 
