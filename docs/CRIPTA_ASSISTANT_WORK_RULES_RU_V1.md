@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.15 · 2026-12-05
+**Версия:** 3.16 · 2026-12-06
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -79,6 +79,13 @@ decision -> update canon -> only then implementation.
 
 If code differs from canon, that is FINDING, not permission to rewrite either
 side silently.
+
+Operational errors follow META §11.1 / DEV §19.6.4 `PRE_OWNER_BLOCKER_GATE`.
+`STOP_OPERATION` stops the exact affected call; `STOP_RELEASE` forbids release
+until required tests/evidence pass, not causal repair; `TERMINAL_HARD_STOP`
+stops only the dependent task after recovery exhaustion or a mandatory gate.
+Fixable failures are not terminal status. Preserve mandatory architecture,
+security, financial, safety and rollback stops; continue independent work.
 
 ## 4.1 Terminology Hard Stop
 
@@ -441,6 +448,10 @@ forensic/class-wide correction, not more blind iterations.
   отдельно затронутого Windows product surface;
 - exact tool denial останавливает только exact operation/surface; обычная
   local/GitHub source development продолжается без маскировки denied payload;
+- до owner-facing blocker обязателен META §11.1 `PRE_OWNER_BLOCKER_GATE`:
+  classification, target reconciliation, targeted canon reread, штатный repair
+  и verification; исправимый operational gap не является Hard Stop;
+  после recovery PASS продолжить исходную задачу, сохранить WIP/checkpoint;
 - доступный job/milestone доводится до terminal result, а не передаётся цепочкой
   промежуточных `RUNNING/NOT VERIFIED` сообщений.
 

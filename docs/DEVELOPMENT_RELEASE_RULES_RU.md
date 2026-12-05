@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.31 · 2026-12-05
+**Версия:** 2.32 · 2026-12-06
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -841,8 +841,8 @@ sudo=false)` проверяет `file_ops.access=rw` и закономерно �
 Это **не** доказывает потери отдельного административного маршрута.
 Штатный `sentinel_edit(..., sudo=true)` использует существующий
 operator-controlled `sudoers` gate для защищённого файла; `file_ops`
-не расширяется. Он не даёт произвольных root-прав и не отменяет
-независимое разрешение владельца на exact изменение.
+не расширяется. Он не даёт произвольных root-прав. Действующая owner
+authorization точечного административного изменения проверяется ниже.
 
 Для уже owner-approved точечной записи в `allowed_commands`:
 сначала проверить exact actor/host и capabilities; вызвать структурированный
@@ -856,9 +856,30 @@ diff. Затем теми же аргументами и `dry_run=false` вып�
 self-restart сначала проверить состояние — не повторять mutation вслепую.
 Никогда не добавлять generic `sudo`, не менять `/etc` на `file_ops rw`
 и не использовать другой actor/скрипт как обход запрета. При реальном
-отказе sudoers/tool-security — `HARD_STOP` с классификацией по §19.6.
+отказе sudoers/tool-security — остановить exact repair rail, классифицировать
+по §19.6 и продолжить независимую работу; escalation только по §19.6.4.
 Эта запись документирует проверенный штатный канал, а не создаёт
 автоматическое разрешение на будущие deploy/LIVE/Exchange mutations.
+
+**OWNER DECISION 2026-12-05 / 2026-12-06 — SENTINEL_POLICY_GAP.** Если
+capabilities подтверждают, что единственный недостающий prerequisite — узкий
+prefix для уже owner-approved exact operation, сначала проверить canonical
+actor, target paths, side-effect class, Unix/DB grants и отдельную доступность
+штатного административного rail. Owner заранее одобрил только минимальную
+регистрацию такого prefix в рамках этого поручения; исполнитель не спрашивает повторное согласие.
+Выполнить разрешённый structured allowlist repair по описанной процедуре:
+проверить exact capabilities, dry-run + один ожидаемый diff + YAML validation,
+применение + backup/readback, restart только SentinelX, ping + подтверждение
+точного prefix, затем продолжить исходную операцию при всех остальных gates.
+`SENTINEL_POLICY_GAP` != `OWNER_ACTION_REQUIRED`. Parser mismatch, неизвестная
+capability, новый actor/path/operation class или explicit security denial не
+являются доказанным policy gap. Не регистрировать wildcard, generic sudo,
+более широкий prefix или меняющий scope доступ. Не изменять policy для обхода
+явного tool-security/sudoers запрета. Если штатный repair rail не допускает
+точечное изменение, прекратить этот путь; не подменять actor/tool/transport.
+Новое полномочие — отдельное решение владельца; не считать его уже выданным.
+Это уточнение применяется также к §19.6/§19.6.1; общий запрет произвольного
+расширения policy сохраняется.
 
 **Проверка точной команды SentinelX до запуска (OWNER DECISION 2026-10-24).**
 Аккаунтный или интерфейсный режим «полный доступ» не является доказательством
@@ -951,8 +972,8 @@ approval не расширяются. Detailed owner: RESEARCH_COMPUTE §8.1.
 |---|---|---|
 | `Этот вызов инструмента был заблокирован системами безопасности OpenAI` | OpenAI tool-security gate; host execution НЕ доказано | Записать факт; без обхода защит, без предположений о конкретном сработавшем правиле |
 | `The tool failed internally` / connector internal error без security-denial token | Outcome и достижение target неизвестны; кандидат на временный transport/orchestrator failure, но не доказанный security denial | Сначала reconcile job/result/live state; затем bounded retry §19.6.1 только при безопасной повторяемости |
-| `command_not_allowed` | SentinelX command allowlist / parser | Проверить capabilities/§19.5 и точную форму уже разрешённой команды; не расширять policy самостоятельно |
-| `Permission denied` / `EACCES` из реального host stdout/stderr | Unix filesystem gate для конкретного effective actor/path | Read-only actor/path preflight; до mutation §5.1, §19.1–19.4 |
+| `command_not_allowed` | SentinelX policy/parser; `SENTINEL_POLICY_GAP` только при доказанном narrow missing prefix | Capabilities, canonical form, §19.5; штатный repair при действующем разрешении, иначе §19.6.4; не обходить denial |
+| `Permission denied` / `EACCES` из реального host stdout/stderr | `UNIX_PERMISSION_GAP` для exact effective actor/path | Read-only actor/path preflight, исправить причинный permission contract только в утверждённом scope; §5.1, §19.1–19.4 |
 | `agent did not respond` / timeout / job_id | Неопределённый транспорт/исполнение; не доказан ни отказ Unix, ни падение host | Проверить job notifications, host/PID/result manifest; не дублировать тяжёлый job |
 | HTTP `429` (подтверждённый rate limit, не quota/billing exhaustion), `500` / `502` / `503` / `504`, network reset, временная ошибка соединения GitHub/OpenAI API/другого API | Потенциально временный отказ; неизвестно, исполнен ли запрос | Сначала проверить фактический результат и `error.code`/`Retry-After`, затем bounded retry ниже, только если безопасно |
 | `returncode=0` с корректным output | Конкретная команда завершилась | Не распространять этот PASS на другие paths/actors/mutations |
@@ -999,8 +1020,9 @@ artifacts, lock/job или завершённом результате.
   действует ограниченный ручной retry ниже; не менять tool, actor, права,
   transport или payload ради обхода защиты;
 - SentinelX `command_not_allowed`: проверить capabilities и документированную
-  форму разрешённого маршрута, но не отправлять тот же отвергнутый вызов
-  пять раз и не расширять policy самостоятельно;
+  форму разрешённого маршрута; для уже owner-approved exact operation пройти
+  `SENTINEL_POLICY_GAP` repair из §19.5 и затем продолжить, но не отправлять
+  отвергнутый вызов пять раз и не расширять actor/target/mutation class;
 - Unix `EACCES`/`EPERM`, отказ авторизации GitHub `401`/`403`, явный
   запрет ресурса: остановить mutation, зафиксировать точные права/условия;
   backoff без изменения причины не заменяет авторизацию.
@@ -1016,14 +1038,14 @@ artifacts, lock/job или завершённом результате.
 обычную попытку тем же разрешённым маршрутом при всех остальных
 действующих gates. Не изменять actor, payload, credential, transport,
 полномочия или название операции для обхода tool-security. При повторном
-явном security-denial остановиться, сохранить evidence и сообщить
-`BLOCKED_UPSTREAM_OPENAI`; не считать это `EACCES` или постоянным запретом
+явном security-denial остановить exact path, сохранить evidence
+`BLOCKED_UPSTREAM_OPENAI` и применить §19.6.4; не считать это `EACCES` или постоянным запретом
 всего GitHub/сервера. Owner approval не отменяет ограничений платформы,
 не санкционирует deploy, migration или LIVE-arm.
 
-После пяти исчерпанных **временных** повторов сообщить точный уровень
-ошибки, проверенный результат или unknown outcome, уже выполненные
-части, источник evidence и допустимое следующее действие.
+После исчерпания bounded retry сохранить exact evidence, продолжить
+независимую работу и применить §19.6.4; owner escalation только при
+доказанной необходимости. Не прекращать задачу после первого transient.
 Не утверждать, что GitHub недоступен, только потому что SentinelX
 отклонил отдельную серверную команду: инструменты и уровни отказа
 проверяются независимо. Не рекомендовать перезапуск агента без
@@ -1073,7 +1095,7 @@ HTTP status, error.type/error.code, request ID, Retry-After (если досту
 | 429 с credit_balance_exhausted, organization_spend_limit_exceeded, project_spend_limit_exceeded, organization_usage_limit_exceeded или иным quota/billing limit | Не transient: повтор без исправления лимита не поможет; самостоятельно менять credentials, project или billing запрещено |
 | OpenAI API transport exception/timeout, HTTP 500/503 или иной подтверждённый transient 5xx | Проверить, не исполнен ли запрос; затем §19.6.1 и Retry-After, не дублируя job или mutation с неизвестным исходом |
 | HTTP 401/403 или явный security denial | Записать точный уровень отказа и остановить запрещённую операцию; без смены actor, ключа, transport или маскировки payload ради обхода |
-| BLOCKED_UPSTREAM_OPENAI | Не выполнять автоматический retry. При отдельном явном «повтори» выполнить процедуру ручной попытки §19.6.1, только если текущий tool-security gate её допускает; повторный отказ зафиксировать и остановиться |
+| BLOCKED_UPSTREAM_OPENAI | Не выполнять автоматический retry. При отдельном явном «повтори» одна попытка §19.6.1, только если tool-security допускает; повторный отказ прекращает exact path, не независимую работу; §19.6.4 |
 
 Пять попыток из §19.6.1 — верхняя граница при доказанной временной ошибке,
 а не требование повторять любой OpenAI-отказ. При Retry-After длиннее
@@ -1096,27 +1118,42 @@ backoff нельзя, сохранить checkpoint и использовать 
 
 ### 19.6.3 Машиночитаемая классификация и замещающее evidence — OWNER DECISION 2026-12-02
 
-Controller/orchestrator обязан сохранять один из точных terminal tokens:
+Controller/orchestrator различает operation disposition и task status:
 
 ```text
 TOOL_TRANSIENT
+SENTINEL_POLICY_GAP
+UNIX_PERMISSION_GAP
 APPLICATION_BLOCKED
-SECURITY_DENIED
+SECURITY_DENIED_EXACT_PATH
 OUTCOME_UNKNOWN
+OWNER_ACTION_REQUIRED
+TERMINAL_HARD_STOP
 COMPLETED
 ```
+
+Первые четыре — recoverable disposition, не terminal task status.
+`OUTCOME_UNKNOWN` требует reconciliation до повторной mutation;
+`SECURITY_DENIED_EXACT_PATH` прекращает только запрещённый путь. Последние
+три task dispositions определяются по §19.6.4, не по одному tool response.
+Существующие machine tokens `SECURITY_DENIED`, `BLOCKED_UPSTREAM_OPENAI`
+сохраняются как compatible source evidence для `SECURITY_DENIED_EXACT_PATH`;
+не переименовывать runtime/API/DB identifiers этим DOCS changeset. Process
+states из GLOSSARY §15 не заменяются этой operational классификацией.
 
 Для каждого вызова сохраняются `operation_id`, tool/surface, exact actor,
 payload hash без secret values, attempt number, started/finished monotonic time,
 request/job ID, side-effect class, host reached (`YES/NO/UNKNOWN`) и result.
 Retry budget определяется token, а не общим словом `BLOCKED`:
 
-- `TOOL_TRANSIENT` — bounded backoff §19.6.1;
+- `TOOL_TRANSIENT` — reconcile, automatic bounded backoff §19.6.1 только при safe retry;
+- `SENTINEL_POLICY_GAP` — exact capabilities + approved narrow repair §19.5;
+- `UNIX_PERMISSION_GAP` — exact actor/path/ACL/sandbox/DB preflight, §19.1–19.5;
 - `APPLICATION_BLOCKED` — причинный ремонт приложения, не blind retry;
-- `SECURITY_DENIED` — без автоматического retry; после одной отдельно
-  приказанной неизменённой попытки exact tool path прекращается;
+- `SECURITY_DENIED_EXACT_PATH` — без автоматического retry и обхода; §19.6.1;
 - `OUTCOME_UNKNOWN` — только reconciliation, mutation не дублировать;
-- `COMPLETED` — PASS относится только к exact operation/actor/target.
+- `COMPLETED` — PASS относится только к exact operation/actor/target;
+  task completion требует всех acceptance gates.
 
 `SECURITY_DENIED` блокирует конкретную operation через конкретную tool surface,
 а не автоматически всю задачу. Исполнитель обязан продолжить независимые
@@ -1159,6 +1196,66 @@ credential paths. Screenshot допускается только как допо
 owner-approved implementation/review/release cycle. До receipt dependent
 production mutation остаётся `NOT VERIFIED`, но незатронутая работа не
 останавливается.
+
+### 19.6.4 Pre-owner blocker reporting gate — OWNER DECISION 2026-12-05 / 2026-12-06
+
+`PRE_OWNER_BLOCKER_GATE` (META §11.1/§17.3) обязателен до owner-facing refusal.
+`OWNER_REPORT_PENDING=YES` — checkpoint, не task status. State machine:
+
+```text
+OBSERVED_ERROR -> CLASSIFY_EXACT_LAYER -> RECONCILE_TARGET_STATE
+-> TARGETED_CANON_REREAD -> APPLY_EXISTING_RECOVERY_ROUTE -> VERIFY_RESULT
+RECOVERY_PASS -> CONTINUE_FROM_LAST_CONFIRMED_STEP
+RECOVERY_EXHAUSTED + MANDATORY_DEPENDENCY -> OWNER_ACTION_REQUIRED or TERMINAL_HARD_STOP
+ALL_ACCEPTANCE_GATES_PASS -> COMPLETED
+```
+
+| Disposition | Required transition |
+|---|---|
+| TOOL_TRANSIENT | Reconcile target, then automatic bounded retry §19.6.1 if safe |
+| SENTINEL_POLICY_GAP | Approved narrow §19.5 repair, readback, continue |
+| UNIX_PERMISSION_GAP | Verify actor/path/permission contract, authorized causal repair |
+| APPLICATION_BLOCKED | Reproduce and repair defect, regression/preservation tests |
+| SECURITY_DENIED_EXACT_PATH | No automatic retry/bypass; independent work; explicit retry §19.6.1 only |
+| OUTCOME_UNKNOWN | Reconciliation only; no duplicate mutation |
+| RECOVERY_PASS | Continue original task, not a completion report |
+| RECOVERY_EXHAUSTED | Check remaining mandatory dependency, independent stages, then escalate |
+
+`STOP_OPERATION` прекращает exact affected operation; `STOP_RELEASE` запрещает
+release до PASS gates, но не causal repair/test. `TERMINAL_HARD_STOP` означает
+доказанную невозможность зависимой задачи в разрешённых границах, не global stop.
+Не ослаблять mandatory security, architecture, finance, Exchange, backup/rollback,
+position/Exit protection и LIVE gates. Для уже подтверждённого риска немедленно
+выполнить допустимое containment и обязательную SECURITY notification, не ждать
+retry budget. Неизвестный non-idempotent production outcome — немедленный STOP
+для зависимой mutation и reconciliation; допустима немедленная owner escalation.
+
+Owner-facing `OWNER_ACTION_REQUIRED=YES` только для genuinely new owner decision/
+permission, неизвестного non-idempotent production outcome, immediate safety/data/
+rollback risk либо исчерпанных штатных recovery/retry/reconciliation путей, если
+оставшийся path действительно обязателен и требует действия владельца. Если
+действия владельца нет, но mandatory dependent task не может продолжаться —
+`TERMINAL_HARD_STOP`. Завершённая задача — `COMPLETED`, не blocker. Исправимый
+code/test/CI/installer fault или разрешённый policy gap не является основанием
+для escalation. Первый `SECURITY_DENIED` не повторяется автоматически и не
+становится глобальным Hard Stop. Исторический denial относится к exact attempt,
+не к независимым разрешённым операциям.
+
+```text
+SENTINEL_POLICY_GAP != OWNER_ACTION_REQUIRED
+SECURITY_DENIED_EXACT_PATH != GLOBAL_HARD_STOP
+FIXABLE_FAILURE != TERMINAL_STATUS
+RECOVERY_PASS != TASK_COMPLETED
+CANON_READ != CANON_EXECUTED
+```
+
+Terminal receipt: exact task/operation, token, actor/scope, source SHA, evidence,
+reconciliation result, recovery route/actions/results, independent work finished,
+remaining mandatory dependency and owner action (if any). Before interruption
+save WIP/checkpoint via §50.4; no assumed background execution. Honest progress
+updates do not request intervention or certify task completion. This section
+clarifies earlier failure-report wording; not an additional implementation or
+permission contract and not proof that a model follows the state machine.
 
 ## 20. Git sync — только exact changeset
 

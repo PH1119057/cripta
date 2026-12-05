@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.78
-**Дата:** 2026-12-05
+**Версия:** 3.79
+**Дата:** 2026-12-06
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -617,6 +617,7 @@ Documentation cleanup не имеет права молча превращать
 CURRENT_GITHUB_MAIN_VERIFIED
 FOUR_WORKSTREAM_READING_AND_REFRESH_GATE
 NO_UNVERIFIED_REFUSAL_GATE
+PRE_OWNER_BLOCKER_GATE
 ROOT_BOOTSTRAP_LINKS
 PROJECT_SOURCE_SET
 BASE_PRE_READ
@@ -812,6 +813,25 @@ MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED
 
 Current Project Source remains 11 files; no new root directory, service,
 permission, production job, data deletion, deploy or LIVE change is created.
+
+## 17.14 Pre-owner blocker reporting gate — OWNER DECISION 2026-12-05 / 2026-12-06
+
+Canonical owners: META §11.1/§17.3 and DEV §19.5–19.6.4; WORK §4/§13
+and root/UI bootstrap are derived routes. `PRE_OWNER_BLOCKER_GATE=REQUIRED`
+before owner-facing refusal: classify → reconcile → canon reread → authorized
+recovery → verification → continue. `SENTINEL_POLICY_GAP` only for already
+approved exact operation and permitted narrow admin prerequisite, not explicit
+security denial. No broader actor/target/operation class or policy bypass.
+`STOP_OPERATION`, `STOP_RELEASE` and `TERMINAL_HARD_STOP` are distinct; fixed
+failure does not complete task. `SECURITY_DENIED_EXACT_PATH` does not block
+independent authorized stages; retain legacy machine tokens. Escalate only per
+META §11.1/DEV §19.6.4, preserve immediate safety notification and all mandatory
+gates. These provisions clarify old refusal/STOP/retry wording. Governance tests
+verify section-specific transitions and bootstrap consistency, not model behavior.
+One owner-approved changeset: four docs, README, AGENTS, exact UI template and
+`tests/test_project_governance_contract.py` via DEV §50.2 cross-contour review;
+no new Source file, runtime/code/CI enforcement, SentinelX config, production,
+architecture, DB permission or LIVE changes. UI sync separately verified per §17.10.
 
 # 18. Observation contour / capability-conservation revision — 2026-10-02
 
