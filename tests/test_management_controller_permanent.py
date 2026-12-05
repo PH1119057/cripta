@@ -71,3 +71,96 @@ def test_source_only_main_does_not_relabel_or_reinstall(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rail, "update_existing", forbidden)
     assert rail._permanent_update({"commit": old}, {}, 107) == marker
+
+
+
+@pytest.fixture
+def launcher_pair(tmp_path, monkeypatch):
+    live, stage, backups = (tmp_path / n for n in ("live", "stage", "backups"))
+    for path in (live, stage, backups):
+        path.mkdir()
+    old, new, tree, reviewed = "a"*40, "b"*40, "c"*40, "d"*40
+    material = {path: path.encode() for path, _, _ in rail.FILES}
+    for path, commit, permanent in ((live, old, False), (stage, new, True)):
+        (path / "controller.py").write_bytes(commit.encode())
+        seal = {"commit": commit, "tree": tree, "reviewed_head": reviewed,
+                "blobs": {}, "installer_blob": rail.blob(commit.encode()), "ci_pass": True}
+        if permanent:
+            seal["schema_version"] = 3
+        (path / "SOURCE_MANIFEST.json").write_bytes(rail.canonical(seal))
+    marker = tmp_path / "marker.json"
+    marker.write_text(json.dumps({"management_controller_commit": old}))
+    monkeypatch.setattr(rail, "LAUNCH", live)
+    monkeypatch.setattr(rail, "LAUNCH_STAGE", stage)
+    monkeypatch.setattr(rail, "BACKUPS", backups)
+    monkeypatch.setattr(rail, "MARKER", marker)
+    monkeypatch.setattr(rail, "directory", lambda *a: None)
+    monkeypatch.setattr(rail, "read_exact", lambda path, *_: path.read_bytes())
+    monkeypatch.setattr(rail, "inactive", lambda: None)
+    monkeypatch.setattr(rail, "snapshot", lambda: {"neighbor": "unchanged"})
+    monkeypatch.setattr(rail, "git", lambda *a: a[-1].split(":")[0].encode())
+    monkeypatch.setattr(rail, "source_material", lambda *a: material)
+    monkeypatch.setattr(rail, "_current_management_target",
+                        lambda *_: (new, tree, reviewed, material))
+    monkeypatch.setattr(rail, "_verify_source_head", lambda *a: None)
+    monkeypatch.setattr(rail, "verify_prior", lambda *a: None)
+    monkeypatch.setattr(rail, "prior_material", lambda _: material)
+    monkeypatch.setattr(rail, "closure_material", lambda _: material)
+
+    def write(path, raw, *_):
+        path.write_bytes(raw)
+
+    def exchange(left, right):
+        temp = tmp_path / "exchange"
+        left.rename(temp)
+        right.rename(left)
+        temp.rename(right)
+
+    monkeypatch.setattr(rail, "write", write)
+    monkeypatch.setattr(rail, "replace_marker", write)
+    monkeypatch.setattr(rail, "syncdir", lambda *_: None)
+    monkeypatch.setattr(rail, "exchange_directories", exchange)
+    return live, stage, backups, old, new
+
+
+def test_promote_sealed_launcher_without_worker_or_controller_update(launcher_pair):
+    live, stage, backups, old, new = launcher_pair
+    proof = rail._promote_permanent_launcher(107)
+    assert proof["state"] == "MANAGEMENT_LAUNCHER_PROMOTED"
+    assert not proof["controller_updated"] and not proof["worker_restarted"]
+    assert (live / "controller.py").read_bytes() == new.encode()
+    assert (stage / "controller.py").read_bytes() == old.encode()
+    assert rail.last_event(backups / ("management-launcher-promotion-" + new)) == "COMMITTED"
+    rail._reconcile_launcher_promotion(107)
+
+
+@pytest.mark.parametrize("point", ["before_exchange", "after_exchange"])
+def test_launcher_promotion_crash_reconciles_exact_generations(launcher_pair, point):
+    live, stage, backups, old, new = launcher_pair
+
+    class Crash(BaseException):
+        pass
+
+    def fault(at):
+        if at == point:
+            raise Crash()
+
+    with pytest.raises(Crash):
+        rail._promote_permanent_launcher(107, fault=fault)
+    if point == "before_exchange":
+        assert (live / "controller.py").read_bytes() == old.encode()
+        rail._promote_permanent_launcher(107)
+    else:
+        assert (live / "controller.py").read_bytes() == new.encode()
+        rail._reconcile_launcher_promotion(107)
+    assert (live / "controller.py").read_bytes() == new.encode()
+    assert (stage / "controller.py").read_bytes() == old.encode()
+    assert rail.last_event(backups / ("management-launcher-promotion-" + new)) == "COMMITTED"
+
+
+def test_launcher_promotion_rejects_tampered_stage(launcher_pair):
+    live, stage, _, old, _ = launcher_pair
+    (stage / "controller.py").write_bytes(b"unexpected")
+    with pytest.raises(rail.Blocked, match="LAUNCH_SEAL"):
+        rail._promote_permanent_launcher(107)
+    assert (live / "controller.py").read_bytes() == old.encode()

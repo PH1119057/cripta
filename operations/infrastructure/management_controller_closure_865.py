@@ -31,6 +31,9 @@ SOURCE = Path("/srv/cripta/source_checkout")
 BACKUPS = Path("/data/cripta/script_archive/release_backups")
 LOCK = Path("/run/lock/cripta-install-verified-release.lock")
 LAUNCH = Path("/usr/local/libexec/cripta-management-closure-v2-865")
+# Fixed same-parent staging generation, not a second permanent controller.
+# After atomic promotion this directory retains the complete legacy launcher.
+LAUNCH_STAGE = LAUNCH.with_name(".cripta-management-closure-v3-stage")
 SELF = "operations/infrastructure/management_controller_closure_865.py"
 FILES = (
     ("operations/infrastructure/cripta-release-controller", DIR / "cripta-release-controller", 0o755),
@@ -866,26 +869,141 @@ def _permanent_update(seal: dict, bootstrap: dict[str, bytes], gid: int) -> dict
                            admission_check=lambda: _verify_source_head(commit, tree))
 
 
+def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
+    directory(path, 0, 0, 0o700)
+    require({p.name for p in path.iterdir()} == {"controller.py", "SOURCE_MANIFEST.json"},
+            "LAUNCH_FILE_SET")
+    raw = read_exact(path / "controller.py", 0, 0, 0o400)
+    manifest = read_exact(path / "SOURCE_MANIFEST.json", 0, 0, 0o400)
+    seal = json.loads(manifest)
+    fields = {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
+    require(isinstance(seal, dict)
+            and (set(seal) == fields
+                 or (set(seal) == fields | {"schema_version"}
+                     and seal["schema_version"] == 3))
+            and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
+            and all(isinstance(seal[k], str) and re.fullmatch("[0-9a-f]{40}", seal[k])
+                    is not None for k in ("commit", "tree", "reviewed_head")),
+            "LAUNCH_SEAL")
+    require(git("show", seal["commit"] + ":" + SELF) == raw, "LAUNCH_SOURCE_DRIFT")
+    return seal, raw, manifest
+
+
+def _launcher_promotion_intent(old: tuple[dict, bytes, bytes],
+                               new: tuple[dict, bytes, bytes]) -> dict:
+    require("schema_version" not in old[0] and new[0].get("schema_version") == 3,
+            "LAUNCH_PROMOTION_GENERATIONS")
+    return {
+        "schema": "MANAGEMENT_LAUNCHER_PROMOTION_V1",
+        "old_commit": old[0]["commit"], "new_commit": new[0]["commit"],
+        "old_installer_sha256": digest(old[1]), "old_manifest_sha256": digest(old[2]),
+        "new_installer_sha256": digest(new[1]), "new_manifest_sha256": digest(new[2]),
+    }
+
+
+def _promotion_backup(commit: str) -> Path:
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "LAUNCH_PROMOTION_COMMIT")
+    return BACKUPS / ("management-launcher-promotion-" + commit)
+
+
+def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
+    """One-time verified bootstrap using the existing management actor/lock.
+
+    Both complete generations are root-sealed. The caller is the fixed staged
+    no-argument file. Never install workers, reset systemd or touch a database.
+    """
+    inject = fault if fault is not None else lambda point: None
+    inactive()
+    old, new = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    intent = _launcher_promotion_intent(old, new)
+    bootstrap = source_material(old[0]["commit"], old[0]["tree"], old[0]["blobs"])
+    commit, tree, reviewed, material = _current_management_target(old[0], bootstrap)
+    require((commit, tree, reviewed) == (
+        new[0]["commit"], new[0]["tree"], new[0]["reviewed_head"],
+    ), "LAUNCH_PROMOTION_REVIEW_DRIFT")
+    require(source_material(commit, tree, new[0]["blobs"]) == material,
+            "LAUNCH_PROMOTION_CLOSURE_DRIFT")
+    _unresolved_management_updates(commit)
+    directory(BACKUPS, 0, 0, 0o700)
+    backup = _promotion_backup(commit)
+    old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+    verify_prior(old_marker, prior_material(old_marker), closure_material(DIR))
+    before = snapshot()
+    record = {**intent, "before": before}
+    if backup.exists() or backup.is_symlink():
+        directory(backup, 0, 0, 0o700)
+        require(json.loads(read_exact(backup / "intent.json", 0, 0, 0o600)) == record
+                and last_event(backup) in ("PREPARED", "EXCHANGE_INTENT"),
+                "LAUNCH_PROMOTION_PRIOR_OUTCOME")
+    else:
+        backup.mkdir(mode=0o700)
+        syncdir(BACKUPS)
+        write(backup / "intent.json", canonical(record), 0o600)
+        journal_event(backup, "PREPARED")
+    _verify_source_head(commit, tree)
+    inactive()
+    require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+            "LAUNCH_PROMOTION_COMPARE_AND_SWAP")
+    journal_event(backup, "EXCHANGE_INTENT")
+    inject("before_exchange")
+    exchange_directories(LAUNCH, LAUNCH_STAGE)
+    inject("after_exchange")
+    try:
+        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+                "LAUNCH_PROMOTION_READBACK")
+        require(snapshot() == before, "LAUNCH_PROMOTION_NEIGHBOR_DRIFT")
+        journal_event(backup, "COMMITTED")
+    except Exception:
+        # Only an exactly identified complete generation may be exchanged back.
+        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+                "LAUNCH_PROMOTION_UNKNOWN")
+        exchange_directories(LAUNCH, LAUNCH_STAGE)
+        require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+                "LAUNCH_PROMOTION_ROLLBACK_UNKNOWN")
+        journal_event(backup, "ROLLED_BACK")
+        raise
+    return {"state": "MANAGEMENT_LAUNCHER_PROMOTED", **intent,
+            "controller_updated": False, "worker_restarted": False}
+
+
+def _reconcile_launcher_promotion(gid: int) -> None:
+    """Recover only the exact atomic exchange; never replay an unknown write."""
+    if not LAUNCH_STAGE.exists() and not LAUNCH_STAGE.is_symlink():
+        # A separately sealed initial v3 installation has no legacy stage.
+        return
+    inactive()
+    new, old = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    intent = _launcher_promotion_intent(old, new)
+    backup = _promotion_backup(new[0]["commit"])
+    directory(backup, 0, 0, 0o700)
+    saved = json.loads(read_exact(backup / "intent.json", 0, 0, 0o600))
+    require(set(saved) == set(intent) | {"before"}
+            and all(saved[k] == v for k, v in intent.items()),
+            "LAUNCH_PROMOTION_INTENT_DRIFT")
+    state = last_event(backup)
+    if state == "COMMITTED":
+        return
+    require(state == "EXCHANGE_INTENT", "LAUNCH_PROMOTION_UNKNOWN")
+    old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+    verify_prior(old_marker, prior_material(old_marker), closure_material(DIR))
+    require(snapshot() == saved["before"], "LAUNCH_PROMOTION_NEIGHBOR_DRIFT")
+    journal_event(backup, "COMMITTED")
+
+
 def main() -> int:
     import fcntl
     import grp
 
+    launch_path = Path(__file__).parent
     require(sys.platform == "linux" and os.geteuid() == 0 and len(sys.argv) == 1
-            and Path(__file__) == LAUNCH / "controller.py", "SEALED_ROOT_NOARG_REQUIRED")
-    directory(LAUNCH, 0, 0, 0o700)
-    require({p.name for p in LAUNCH.iterdir()} == {"controller.py", "SOURCE_MANIFEST.json"},
-            "LAUNCH_FILE_SET")
-    raw = read_exact(LAUNCH / "controller.py", 0, 0, 0o400)
-    seal = json.loads(read_exact(LAUNCH / "SOURCE_MANIFEST.json", 0, 0, 0o400))
-    fields = {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
-    permanent = set(seal) == fields | {"schema_version"} and seal["schema_version"] == 3
-    require((set(seal) == fields or permanent)
-            and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
-            and re.fullmatch("[0-9a-f]{40}", seal["reviewed_head"]) is not None,
-            "LAUNCH_SEAL")
+            and launch_path in (LAUNCH, LAUNCH_STAGE)
+            and Path(__file__) == launch_path / "controller.py",
+            "SEALED_ROOT_NOARG_REQUIRED")
+    seal, _raw, _manifest = _launcher_material(launch_path)
+    permanent = seal.get("schema_version") == 3
+    promoting = launch_path == LAUNCH_STAGE
+    require(not promoting or permanent, "LAUNCH_PROMOTION_STAGE_REQUIRED")
     commit, tree = seal["commit"], seal["tree"]
-    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "SOURCE_COMMIT")
-    require(git("show", commit + ":" + SELF) == raw, "LAUNCH_SOURCE_DRIFT")
     material = source_material(commit, tree, seal["blobs"])
     if not permanent:
         _verify_source_head(commit, tree)
@@ -899,7 +1017,10 @@ def main() -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run(preflight_args())
         gid = grp.getgrnam("cripta").gr_gid
-        if permanent:
+        if promoting:
+            proof = _promote_permanent_launcher(gid)
+        elif permanent:
+            _reconcile_launcher_promotion(gid)
             proof = _permanent_update(seal, material, gid)
         else:
             _verify_source_head(commit, tree)
