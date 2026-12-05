@@ -906,6 +906,8 @@ class GenerationProgress:
     start_intent_exists: bool = False
     loaded_observed: bool = False
     accepted: bool = False
+    rollback_started: bool = False
+    rolled_back: bool = False
 
 
 def generation_progress(phases: list[str]) -> GenerationProgress:
@@ -919,8 +921,25 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         return GenerationProgress()
     _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
     selected = started = loaded = accepted = binding_intent = False
+    rollback_started = rolled_back = False
+    rollback_phases = (
+        "GENERATION_ROLLBACK_STOP_INTENT", "GENERATION_ROLLBACK_BINDING_INTENT",
+        "GENERATION_ROLLBACK_RELOAD_INTENT", "GENERATION_ROLLBACK_START_INTENT",
+        "GENERATION_ROLLBACK_IDENTITY_VERIFIED", "GENERATION_ROLLBACK_SCOPE_VERIFIED",
+        "GENERATION_ROLLBACK_VERIFIED",
+    )
+    rollback_offset = 0
     for phase in phases[1:]:
-        _need(not accepted, "GENERATION_JOURNAL_AFTER_TERMINAL")
+        _need(not accepted and not rolled_back, "GENERATION_JOURNAL_AFTER_TERMINAL")
+        if rollback_started:
+            _need(phase == rollback_phases[rollback_offset], "GENERATION_JOURNAL_ROLLBACK_ORDER")
+            rollback_offset += 1
+            rolled_back = rollback_offset == len(rollback_phases)
+            continue
+        if re.fullmatch(r"GENERATION_ROLLBACK_CAUSE:[A-Z][A-Z0-9_]{2,159}", phase):
+            _need(selected, "GENERATION_JOURNAL_ROLLBACK_ORDER")
+            rollback_started = True
+            continue
         if phase == "GENERATION_BINDING_INTENT":
             _need(not selected, "GENERATION_JOURNAL_BINDING_ORDER")
             binding_intent = True
@@ -941,9 +960,38 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
             loaded = True
         elif phase in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
             _need(loaded, "GENERATION_JOURNAL_SAMPLE_ORDER")
+        elif re.fullmatch(r"GENERATION_BEHAVIOR_DEFERRED:[A-Z][A-Z0-9_]{2,159}", phase):
+            _need(selected and (started or loaded), "GENERATION_JOURNAL_BEHAVIOR_ORDER")
         elif phase == "GENERATION_RUNTIME_ACCEPTED":
             _need(loaded, "GENERATION_JOURNAL_ACCEPTANCE_ORDER")
             accepted = True
         else:
             raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_PHASE")
-    return GenerationProgress(True, selected, started, loaded, accepted)
+    return GenerationProgress(True, selected, started, loaded, accepted,
+                              rollback_started, rolled_back)
+
+
+def rollback_component_generation(
+    io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
+    cause: str,
+) -> None:
+    """Contain a proven technical candidate failure on the existing actuator.
+
+    Unknown physical state or missing journal prevents further commands.
+    No automatic retry of a partial rollback; reconcile its outcome first.
+    """
+    _need(re.fullmatch(r"[A-Z][A-Z0-9_]{2,159}", cause) is not None,
+          "GENERATION_ROLLBACK_REASON")
+    prior = io._preflight()
+    io.verify_neighbors(prior)
+    state = read_component_generation(io, boot_state=boot_state)
+    _need(_selected_generation(state) and io.reconcile(),
+          "GENERATION_ROLLBACK_OUTCOME_UNKNOWN")
+    _generation_record(record, "GENERATION_ROLLBACK_CAUSE:" + cause)
+    _switch(io, lambda phase: _generation_record(record, "GENERATION_" + phase),
+            to_candidate=False, scope_only=True)
+    state = read_component_generation(io, boot_state=boot_state)
+    _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+          "GENERATION_ROLLBACK_IDENTITY")
+    io.verify_neighbors(prior)
+    _generation_record(record, "GENERATION_ROLLBACK_VERIFIED")

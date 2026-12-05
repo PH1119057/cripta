@@ -32,6 +32,7 @@ from component_release_exit_legacy_prepare import _fingerprint_venv
 from component_release_runtime import (
     SystemdComponentBindings,
     component_release_root,
+    generation_progress,
     pinned_binding,
     retryable_verified_rollback,
     transient_read_failure,
@@ -680,6 +681,77 @@ def record_deferred_activation(
         _protected(path)
         _need(path.read_bytes() == receipt, "DEFERRED_ACTIVATION_RECEIPT_DRIFT")
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+
+class ComponentGenerationJournal:
+    """One request's immutable selection admission and append-only outcomes.
+
+    The existing controller holds the release lock. A truncated write is an
+    unknown outcome. No service or authorization operation belongs here.
+    """
+
+    def __init__(self, state_root: Path, raw: bytes):
+        _protected(state_root, directory=True)
+        self.path = state_root / ("component-" + _hash(raw) + ".generation.jsonl")
+        self.request_sha256 = _hash(raw)
+
+    def exists(self) -> bool:
+        return self.path.exists() or self.path.is_symlink()
+
+    def read(self) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        info = _protected(self.path)
+        _need(stat.S_IMODE(info.st_mode) == 0o600 and info.st_gid == 0
+              and 0 < info.st_size <= 16 * 1024 * 1024, "GENERATION_JOURNAL_IDENTITY")
+        raw = self.path.read_bytes()
+        _need(raw.endswith(b"\n"), "GENERATION_JOURNAL_TRUNCATED")
+        rows = [json.loads(line) for line in raw.splitlines()]
+        _need(bool(rows) and all(isinstance(row, dict) for row in rows),
+              "GENERATION_JOURNAL_FORMAT")
+        header = rows[0]
+        _need(set(header) == {"schema", "phase", "request_sha256", "admission"}
+              and header["schema"] == "COMPONENT_GENERATION_JOURNAL_V1"
+              and header["phase"] == "GENERATION_ADMISSION"
+              and header["request_sha256"] == self.request_sha256
+              and isinstance(header["admission"], dict),
+              "GENERATION_JOURNAL_ADMISSION")
+        previous = _hash(_json(header))
+        for row in rows[1:]:
+            _need(set(row) == {"phase", "at", "prior_sha256", "evidence"}
+                  and row["prior_sha256"] == previous
+                  and isinstance(row["phase"], str) and isinstance(row["evidence"], dict),
+                  "GENERATION_JOURNAL_CHAIN")
+            at = datetime.fromisoformat(row["at"])
+            _need(at.utcoffset() == timedelta(0), "GENERATION_JOURNAL_CLOCK")
+            previous = _hash(_json(row))
+        _need(raw == b"".join(_json(row) + b"\n" for row in rows),
+              "GENERATION_JOURNAL_CANONICAL_BYTES")
+        generation_progress([row["phase"] for row in rows[1:]])
+        return header["admission"], rows[1:]
+
+    def create(self, admission: dict[str, Any]) -> None:
+        _need(not self.exists(), "GENERATION_JOURNAL_ALREADY_PRESENT")
+        header = {
+            "schema": "COMPONENT_GENERATION_JOURNAL_V1",
+            "phase": "GENERATION_ADMISSION", "request_sha256": self.request_sha256,
+            "admission": admission,
+        }
+        _write(self.path, _json(header) + b"\n", 0, 0o600)
+        _syncdir(self.path.parent)
+        _need(self.read() == (admission, []), "GENERATION_JOURNAL_WRITE_READBACK")
+
+    def record(self, phase: str, **evidence: object) -> None:
+        admission, rows = self.read()
+        generation_progress([*(row["phase"] for row in rows), phase])
+        previous = rows[-1] if rows else {
+            "schema": "COMPONENT_GENERATION_JOURNAL_V1",
+            "phase": "GENERATION_ADMISSION", "request_sha256": self.request_sha256,
+            "admission": admission,
+        }
+        _record(self.path, phase, prior_sha256=_hash(_json(previous)), evidence=evidence)
+        confirmed, events = self.read()
+        _need(confirmed == admission and events[:-1] == rows
+              and events[-1]["phase"] == phase and events[-1]["evidence"] == evidence,
+              "GENERATION_JOURNAL_WRITE_READBACK")
 
 
 def _cripta_read(
