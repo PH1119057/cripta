@@ -1144,8 +1144,11 @@ def _verify_prior_successor(
                   and row.get("request_sha256") == prior_sha for row in events),
           "SUCCESSOR_PRIOR_RECEIPT")
     git_bytes("merge-base", "--is-ancestor", prior_main, main)
-    _need(_private_request_at(prior_main, git_bytes) == prior_raw,
-          "SUCCESSOR_PRIOR_REQUEST_DRIFT")
+    try:
+        verified_prior_raw = _private_request_at(prior_main, git_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError("COMPONENT_HOST_SUCCESSOR_PRIOR_REQUEST_DRIFT") from None
+    _need(verified_prior_raw == prior_raw, "SUCCESSOR_PRIOR_REQUEST_DRIFT")
     verify_successor_prior_plan(plan, prior, prior_main)
     verify_source_scope(prior, prior_main, git_bytes)
     root = component_release_root("PRIVATE_RUNTIME", plan["baseline"])
@@ -1210,8 +1213,11 @@ def _accepted_private_root(
                   and row.get("request_sha256") == _hash(raw) for row in events),
           "PRIVATE_ACCEPTED_RECEIPT_DRIFT")
     git_bytes("merge-base", "--is-ancestor", accepted_main, reviewed_main)
-    _need(_private_request_at(accepted_main, git_bytes) == raw,
-          "PRIVATE_ACCEPTED_REQUEST_DRIFT")
+    try:
+        accepted_raw = _private_request_at(accepted_main, git_bytes)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError("COMPONENT_HOST_PRIVATE_ACCEPTED_REQUEST_DRIFT") from None
+    _need(accepted_raw == raw, "PRIVATE_ACCEPTED_REQUEST_DRIFT")
     root = component_release_root("PRIVATE_RUNTIME", plan["payload"])
     marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
     _protected(marker)

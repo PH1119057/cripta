@@ -372,7 +372,7 @@ def test_private_bundle_contains_exact_producer_closure_and_keeps_abi_gate(tmp_p
 
 
 def test_market_source_stage_reuses_existing_archive_shape_without_install_grant(tmp_path):
-    from component_release_bundle import _MARKET_SOURCE_REQUIRED, _MARKET_SOURCE_ENTRYPOINT
+    from component_release_bundle import _MARKET_SOURCE_ENTRYPOINT, _MARKET_SOURCE_REQUIRED
 
     repo = tmp_path / "market-source"
     repo.mkdir()
