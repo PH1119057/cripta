@@ -226,3 +226,44 @@ def test_database_rejects_incompatible_provision(writer):
     assert writer.execute(
         "SELECT count(*) FROM component_registry.compatibility_resolution"
     ).fetchone() == (0,)
+
+
+def test_committed_generation_cannot_be_left_without_active_graph(admin):
+    """Exercise the actual COMMIT boundary, not a simulated Python exception."""
+    import psycopg
+
+    try:
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        seed_releases(admin)
+        prepare(admin, "committed-g1")
+        resolve(admin, "committed-g1")
+        activate(admin, "committed-g1")
+        admin.commit()
+
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        supersede(admin, "committed-g1")
+        with pytest.raises(psycopg.errors.CheckViolation, match="ACTIVE_GRAPH_REQUIRED"):
+            admin.commit()
+        admin.rollback()
+        assert active(admin) == [("committed-g1",)]
+
+        admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+        prepare(admin, "committed-g2", "committed-g1")
+        resolve(admin, "committed-g2")
+        supersede(admin, "committed-g1")
+        activate(admin, "committed-g2")
+        admin.commit()
+        assert active(admin) == [("committed-g2",)]
+    finally:
+        admin.rollback()
+        # The fixture asserts exact disposable database and postgres identity.
+        # No production cleanup path; only the synthetic registry test rows.
+        admin.execute(
+            "TRUNCATE component_registry.compatibility_event,"
+            "component_registry.compatibility_resolution,"
+            "component_registry.deployment_generation_component,"
+            "component_registry.deployment_generation,"
+            "component_registry.component_contract,"
+            "component_registry.component_release"
+        )
+        admin.commit()
