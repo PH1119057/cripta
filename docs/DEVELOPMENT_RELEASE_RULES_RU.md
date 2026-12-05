@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.28 · 2026-12-05
+**Версия:** 2.29 · 2026-12-05
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -572,6 +572,44 @@ RUNTIME RELEASE RETENTION
   paths и итоговое количество удалённых generation;
 - изменение этого retention contract является owner decision и не даёт права
   на LIVE/OWNER ARM, Exchange mutation или удаление иных data classes.
+
+### 14.1.2 Component-local rollback checkpoint — OWNER DECISION 2026-12-05 (#849)
+
+For an independently scoped component release, backup scope is exactly the
+reviewed release mutation scope (§50.6 / §50.7.1). A fresh full-system backup
+or a repeated checksum scan of its PostgreSQL/project/configuration archives
+is not a component-release gate. Do not start a full dump for a code-only
+component deployment. The independent disaster-recovery schedule and the
+two verified system generations in §14.2 remain unchanged.
+
+The rollback checkpoint records the previous exact immutable artifact and
+its verified manifest/closure/dependency identity, affected unit bindings,
+configuration and metadata/markers, and the reviewed affected DB scope.
+Reuse the protected existing artifact by reference when its bytes, identity,
+availability and rollback retention are proven; do not copy unchanged
+release trees or unrelated owners. Preserve the prior generation throughout
+cutover, acceptance and applicable rollback. Verify durable checkpoint bytes
+before mutation and recheck the relevant scope on resume. A missing or
+tampered rollback artifact/checkpoint is a technical blocker.
+
+For code-only changes without release-owned SQL mutation, DB backup scope
+is NONE. For a release-owned DB change, record and verify the precise affected
+schema/data and adequate scoped recovery/restore evidence before mutation.
+Existing append-only Observer adoption keeps immutable history, its exact
+pre/post checkpoint evidence and transactional reconciliation; code rollback
+must not rewind production trading/market rows or erase an accepted adoption.
+A shared/legacy transition whose component-local rollback is not yet proven
+retains its existing reviewed rollback requirements until that scope is
+proven; it is not a reason to impose a system-backup gate on independent
+successor releases. Broader backup is justified only by a genuinely broader
+reviewed mutation/recovery scope. No change to the scheduled system backup,
+retention, DB/Unix roles, trading gates or actual Exchange objects.
+
+Acceptance: independent successors can prepare and switch with a missing or
+stale system-backup marker; no full-system archive reads/hashes on that rail.
+Verify prior-artifact/checkpoint rejection, affected DB recovery, resume,
+rollback and untouched neighbors. Reuse existing evidence by exact identity;
+do not turn operational market/trading readiness into a backup prerequisite.
 
 ## 14.2 Retention verified system backups
 

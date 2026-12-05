@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.75
+**Версия:** 3.76
 **Дата:** 2026-12-05
 **Статус:** канонический индекс документации
 
@@ -522,6 +522,19 @@ ExitPlan; Exchange-authoritative recovery — ARCH §§46–47, DEV §45.
 backup, rollback и scoped component behavior. Это уточнение не вводит
 новых торговых чисел, допусков, процессов, Source или ролей.
 Implementation remains separately verified through existing CORE #849/#865.
+
+## 17.1.12 Component-local rollback checkpoint — OWNER DECISION 2026-12-05 (#849)
+
+Canonical owner: DEVELOPMENT_RELEASE §14.1.2; §§14.1, 14.2, 50.6, 50.7.1
+retain independent component rollback and system disaster recovery.
+Ordinary independent releases back up only the actual mutation scope;
+no fresh full-system dump or repeated full-archive hashing as release gate.
+Prior protected immutable artifacts are reused by exact verified reference.
+Release-owned DB changes require adequate scoped recovery evidence; no
+rewind of current trading/market rows during code rollback. Existing system
+backup schedule and retention, security, role, financial and architecture
+contracts remain unchanged. No new active Source, path, routing or bootstrap.
+Implementation remains separately verified in the single active CORE #849 task.
 
 ## 17.2 Нумерация и ссылки
 
