@@ -23,6 +23,10 @@ _SUB = re.compile(r"cripta-private-runtime@(ta-[0-9a-f]{32})\.service\Z")
 _BINDING = "99-cripta-component-release.conf"
 _COMPONENT_ROOT = Path("/srv/cripta/components")
 _UNIT_ROOT = Path("/etc/systemd/system")
+_FULL_UNIT_OWNERS = {
+    "ENTRY_OBSERVER": "cripta-universal-entry-observer.service",
+    "MARKET_SOURCE": "cripta-native-public-trade-source.service",
+}
 _SYSTEMCTL = "/usr/bin/systemctl"
 # Reverse dependencies which can propagate an explicit stop to another unit.
 _STOP_EDGES = ("BoundBy", "RequiredBy", "ConsistsOf", "PropagatesStopTo")
@@ -104,7 +108,7 @@ def component_units(component: str, units: tuple[str, ...]) -> tuple[str, ...]:
         return private_units(units)
     fixed = {
         "EXIT": ("cripta-universal-exit-consumer.service",),
-        "ENTRY_OBSERVER": ("cripta-universal-entry-observer.service",),
+        **{component: (unit,) for component, unit in _FULL_UNIT_OWNERS.items()},
     }
     _need(component in fixed and units == fixed.get(component), "UNIT_SCOPE")
     return units
@@ -127,12 +131,43 @@ def coordinated_restart_units(
 
 def component_release_root(component: str, commit: str) -> Path:
     roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
-             "ENTRY_OBSERVER": "entry_observer"}
+             "ENTRY_OBSERVER": "entry_observer", "MARKET_SOURCE": "market_source"}
     _need(component in roots and _SHA.fullmatch(commit) is not None, "RELEASE_IDENTITY")
     return _COMPONENT_ROOT / roots[component] / "releases" / commit
 
 
+def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) -> bytes:
+    """Replace only the reviewed immutable root and the exact release marker.
+
+    The selected adapter must independently attest the prior unit bytes and
+    candidate closure. This pure function never confers installation rights.
+    """
+    _need(component in _FULL_UNIT_OWNERS and baseline != commit, "FULL_UNIT_SCOPE")
+    prior = str(component_release_root(component, baseline)).encode("ascii")
+    new = str(component_release_root(component, commit)).encode("ascii")
+    old_sha, new_sha = baseline.encode("ascii"), commit.encode("ascii")
+    if component == "ENTRY_OBSERVER":
+        count = 8
+        marker = b"Environment=CRIPTA_RELEASE_COMMIT=" + old_sha + b"\n"
+    else:
+        count = 6
+        marker = b"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT=" + old_sha + b" "
+    _need(len(old) <= 16384 and old.count(prior) == count
+          and old.count(marker) == 1 and old.count(old_sha) == count + 1
+          and new not in old and new_sha not in old,
+          "FULL_UNIT_PRIOR_BYTES")
+    result = old.replace(prior, new).replace(marker, marker.replace(old_sha, new_sha), 1)
+    _need(old_sha not in result and result.count(new) == count
+          and result.count(new_sha) == count + 1
+          and result.replace(new, prior).replace(marker.replace(old_sha, new_sha), marker, 1)
+              == old, "FULL_UNIT_SUCCESSOR_BYTES")
+    return result
+
+
 def pinned_binding(component: str, unit: str, commit: str) -> bytes:
+    # The native producer already uses a whole pinned unit, not a legacy
+    # drop-in. Never permit two competing bindings for the same writer.
+    _need(component != "MARKET_SOURCE", "FULL_UNIT_BINDING_REQUIRED")
     root = component_release_root(component, commit)
     entry = {
         "PRIVATE_RUNTIME": "operations/connectivity/private_runtime.py",
@@ -186,6 +221,7 @@ class ComponentActuator(Protocol):
     def verify(self, *, candidate: bool) -> None: ...
     def verify_signed(self) -> None: ...
     def verify_scope(self) -> None: ...
+    def verify_rollback_scope(self) -> None: ...
     def verify_neighbors(self, prior: object) -> None: ...
 
 
@@ -206,7 +242,10 @@ def _switch(
     io.verify(candidate=to_candidate)
     record(prefix + "IDENTITY_VERIFIED")
     if scope_only:
-        io.verify_scope()
+        if to_candidate:
+            io.verify_scope()
+        else:
+            io.verify_rollback_scope()
         record(prefix + "SCOPE_VERIFIED")
     else:
         io.verify_signed()
@@ -239,6 +278,8 @@ def transition_component(
     if scope_only:
         _need(isinstance(io, SystemdComponentBindings)
               and (io.units == ("cripta-universal-entry-observer.service",)
+                   or (isinstance(io, FullUnitComponentBindings)
+                       and io.units == (_FULL_UNIT_OWNERS["MARKET_SOURCE"],))
                    or (len(io.units) == 2 and io.units[0] == "cripta-private-runtime.service"
                        and _SUB.fullmatch(io.units[1]) is not None))
               and io._scope_check is not None and io._signed_check is None,
@@ -318,6 +359,8 @@ class SystemdComponentBindings:
                   (component == "ENTRY_OBSERVER" and not restart_dependents
                    and not any(previous_running.values()))
                   or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
+                  or (component == "MARKET_SOURCE" and isinstance(self, FullUnitComponentBindings)
+                      and not restart_dependents and all(previous_running.values()))
               )), "SCOPE_VERIFICATION_OWNER")
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
         _need(set(previous_running) == set(self.units)
@@ -331,14 +374,19 @@ class SystemdComponentBindings:
         ), "DEPENDENT_RESTART_PROOF_MISSING")
         self._dependent_identity = dependent_identity
         self._dependent_baseline: dict[str, str] = {}
-        self.bindings = tuple(UnitBinding(
-            unit, previous[unit], pinned_binding(component, unit, commit)
-        ) for unit in self.units)
+        self.bindings = self._build_bindings(component, commit, previous)
         self._preflight = preflight
         self._loaded_check = loaded_check
         self._signed_check = signed_check
         self._scope_check = scope_check
         self._neighbor_check = neighbor_check
+
+    def _build_bindings(
+        self, component: str, commit: str, previous: Mapping[str, bytes | None],
+    ) -> tuple[UnitBinding, ...]:
+        return tuple(UnitBinding(
+            unit, previous[unit], pinned_binding(component, unit, commit)
+        ) for unit in self.units)
 
     @staticmethod
     def _ctl(*args: str) -> str:
@@ -598,5 +646,72 @@ class SystemdComponentBindings:
         assert self._scope_check is not None
         self._scope_check()
 
+    def verify_rollback_scope(self) -> None:
+        """Default preserves the same owner proof in both directions.
+
+        A stopped prior owner may override this with an independently
+        verified historical physical rollback proof, not live readiness.
+        """
+        self.verify_scope()
+
     def verify_neighbors(self, prior: object) -> None:
         self._neighbor_check(prior)
+
+
+class FullUnitComponentBindings(SystemdComponentBindings):
+    """One shared actuator for reviewed whole-unit independent successors.
+
+    The adapter supplies exact artifact, dependency, contract and rollback
+    admission. Native source requires its own stopped-writer/terminal-epoch
+    proof BEFORE switching either way; no downstream signed inventory gate.
+    This is not a new privileged entrypoint or a deployment authorization.
+    """
+
+    def __init__(
+        self, *, component: str, commit: str, prior_commit: str | None,
+        old: bytes, new: bytes, previous_running: bool,
+        preflight: Callable[[], object], loaded_check: Callable[[str, bool], None],
+        signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
+        scope_check: Callable[[], None] | None = None,
+        stopped_check: Callable[[], None] | None = None,
+    ) -> None:
+        _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
+        if component == "MARKET_SOURCE":
+            _need(prior_commit is not None and previous_running is True
+                  and stopped_check is not None and scope_check is not None
+                  and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
+        else:
+            _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
+        if prior_commit is not None:
+            _need(new == full_unit_successor(component, old, prior_commit, commit),
+                  "FULL_UNIT_DELTA")
+        # Legacy Observer first adoption still has its reviewed adapter's
+        # exact builder. No other component may supply a non-successor unit.
+        self._full_unit = _FULL_UNIT_OWNERS[component]
+        self._full_candidate = new
+        self._stopped_check = stopped_check
+        super().__init__(
+            component=component, units=(self._full_unit,), commit=commit,
+            previous={self._full_unit: old}, previous_running={self._full_unit: previous_running},
+            preflight=preflight, loaded_check=loaded_check, signed_check=signed_check,
+            neighbor_check=neighbor_check, scope_check=scope_check,
+        )
+
+    def _build_bindings(
+        self, component: str, commit: str, previous: Mapping[str, bytes | None],
+    ) -> tuple[UnitBinding, ...]:
+        return (UnitBinding(self._full_unit, previous[self._full_unit], self._full_candidate),)
+
+    def _path(self, unit: str) -> Path:
+        _need(unit == self._full_unit, "FULL_UNIT_SCOPE")
+        return _UNIT_ROOT / unit
+
+    def prove_stopped(self) -> None:
+        super().prove_stopped()
+        if self._stopped_check is not None:
+            self._stopped_check()
+
+    def start_owned(self, *, candidate: bool) -> None:
+        if self._stopped_check is not None:
+            self.prove_stopped()
+        super().start_owned(candidate=candidate)

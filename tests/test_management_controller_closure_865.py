@@ -81,6 +81,35 @@ class ClosureTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(rail.Blocked):
                 rail.normalize_unit({**props(), field: value})
 
+    def test_failed_quiescent_oneshot_is_not_a_running_controller(self):
+        failed = {**props(), "ActiveState": "failed", "Job": ""}
+        proof = rail.record("a" * 40, "b" * 40, "c" * 40,
+                            self.material, self.material, failed)
+        self.assertEqual(proof["effective_systemd"]["ActiveState"], "failed")
+        rail.check_installed_record(self.proof, proof)
+        rail.check_installed_record(proof, self.proof)
+        self.assertNotEqual(self.proof["seal_sha256"], proof["seal_sha256"])
+        for update in ({"Job": "123"}, {"MainPID": "12"}, {"ActiveState": "activating"}):
+            with self.subTest(update=update), self.assertRaises(rail.Blocked):
+                rail.normalize_unit({**failed, **update})
+        forged = copy.deepcopy(self.proof)
+        forged["effective_systemd"]["ActiveState"] = "failed"
+        with self.assertRaises(rail.Blocked):
+            rail.check_installed_record(forged, proof)
+
+    def test_quiescence_checks_actual_job_without_reset(self):
+        row = {"ActiveState": "failed", "MainPID": "0", "NRestarts": "0",
+               "DropInPaths": "", "NeedDaemonReload": "no", "Job": ""}
+        with patch.object(rail, "show", return_value=row), patch.object(rail, "run") as run:
+            rail.inactive()
+            rail._inactive_reconcile()
+            run.assert_not_called()
+        with patch.object(rail, "show", return_value={**row, "Job": "123"}):
+            with self.assertRaises(rail.Blocked):
+                rail.inactive()
+            with self.assertRaises(rail.Blocked):
+                rail._inactive_reconcile()
+
     def test_actual_metadata_failure_propagates(self):
         with (patch.object(rail, "directory"),
               patch.object(rail.Path, "iterdir",

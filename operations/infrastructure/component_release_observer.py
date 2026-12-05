@@ -30,7 +30,7 @@ import observer_retained_resume_865 as retained
 from component_release_host import (
     _ENV,
     _cripta_read,
-    _fresh_backup,
+    _release_backup,
     _hash,
     _json,
     _loaded,
@@ -42,13 +42,14 @@ from component_release_host import (
     _record,
     _syncdir,
     _unit,
+    _verify_rollback_checkpoint,
     _verify_venv,
     _write,
     archive_files,
+    record_deferred_activation,
 )
 from component_release_runtime import (
-    SystemdComponentBindings,
-    UnitBinding,
+    FullUnitComponentBindings,
     component_release_root,
     retryable_verified_rollback,
     transition_component,
@@ -121,6 +122,55 @@ with psycopg.connect(
 '''
 
 
+# A historical GAP is not an ABI error or an active epoch. This bounded
+# read-only query distinguishes the known terminal prerequisite from an
+# unknown/mismatched source. It never rebinds the historical request.
+_RETAINED_SOURCE_PROBE = r'''
+import json
+import psycopg
+with psycopg.connect(
+    "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5 "
+    "options='-c default_transaction_read_only=on -c statement_timeout=7000'",
+) as c:
+    c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    rows=c.execute("""SELECT source_session_id,producer_release_commit,state,ended_at
+        FROM analytics.native_public_trade_source_sessions
+        WHERE market_source_id='ms-bybit-mainnet-public-v1'
+          AND (source_session_id=%s OR state='ACTIVE') ORDER BY source_session_id""",
+        (__PINNED_SOURCE_SESSION__,)).fetchall()
+    locks=c.execute("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+       AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+       AND classid=((hashtextextended(%s,0)>>32)&4294967295)::oid
+       AND objid=(hashtextextended(%s,0)&4294967295)::oid AND objsubid=1
+       AND mode='ExclusiveLock' AND granted""",
+       ("cripta:market-source:native-public-trade:one-producer:v1",)*2).fetchone()
+    print(json.dumps({"rows":[[s,p,state,end is not None] for s,p,state,end in rows],
+                      "owners":locks[0]}))
+'''
+
+
+def _retained_source_terminal_gap(
+    proof: dict[str, Any], session: str, producer: str,
+) -> bool:
+    rows = proof.get("rows")
+    _need(isinstance(rows, list) and all(
+        isinstance(row, list) and len(row) == 4 and type(row[3]) is bool
+        for row in rows
+    ), "OBSERVER_SOURCE_PROOF_FORMAT")
+    pinned = [row for row in rows if row[0] == session]
+    active = [row for row in rows if row[2] == "ACTIVE"]
+    _need(len(pinned) == 1 and pinned[0][1] == producer
+          and len(active) == 1 and active[0][1] == producer
+          and not active[0][3] and type(proof.get("owners")) is int
+          and proof["owners"] == 1, "OBSERVER_MARKETSOURCE_DRIFT")
+    if pinned[0][2:] == ["GAP", True]:
+        _need(len(rows) == 2 and active[0][0] != session,
+              "OBSERVER_MARKETSOURCE_DRIFT")
+        return True
+    _need(len(rows) == 1 and pinned[0] == active[0], "OBSERVER_MARKETSOURCE_DRIFT")
+    return False
+
+
 def _five_cursors_ready(
     state: dict[str, object], loaded: dict[str, object],
     expected_commit: str, now: datetime,
@@ -188,7 +238,7 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
     return plan
 
 
-class ObserverUnitBindings(SystemdComponentBindings):
+class ObserverUnitBindings(FullUnitComponentBindings):
     """The prepared Observer has a complete pinned unit, not a legacy drop-in."""
 
     @staticmethod
@@ -201,18 +251,21 @@ class ObserverUnitBindings(SystemdComponentBindings):
         preflight: Callable[[], object], loaded_check: Callable[[str, bool], None],
         signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
         prior_commit: str | None = None, scope_check: Callable[[], None] | None = None,
+        rollback_scope_check: Callable[[], None] | None = None,
     ) -> None:
+        _need(rollback_scope_check is None or (scope_check is not None and signed_check is None),
+              "OBSERVER_ROLLBACK_PROOF_SCOPE")
+        self._rollback_scope_check = rollback_scope_check
         self.prior_commit = prior_commit
         expected = (historical.build_unit(old) if prior_commit is None
                     else _successor_unit(old, prior_commit, commit))
         _need(new == expected, "OBSERVER_UNIT_DELTA")
         super().__init__(
-            component="ENTRY_OBSERVER", units=(_UNIT,), commit=commit,
-            previous={_UNIT: old}, previous_running={_UNIT: False},
+            component="ENTRY_OBSERVER", commit=commit, prior_commit=prior_commit,
+            old=old, new=new, previous_running=False,
             preflight=preflight, loaded_check=loaded_check, signed_check=signed_check,
             neighbor_check=neighbor_check, scope_check=scope_check,
         )
-        self.bindings = (UnitBinding(_UNIT, old, new),)
 
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
@@ -222,6 +275,14 @@ class ObserverUnitBindings(SystemdComponentBindings):
                 and state["MainPID"] == "0"):
             return
         super()._verify_service_state(unit, state, candidate=candidate, initial=initial)
+
+
+    def verify_rollback_scope(self) -> None:
+        if self._rollback_scope_check is None:
+            super().verify_rollback_scope()
+        else:
+            self.prove_stopped()
+            self._rollback_scope_check()
 
 
 def _read_probe(root: Path, program: str) -> dict[str, Any]:
@@ -236,8 +297,35 @@ def _read_probe(root: Path, program: str) -> dict[str, Any]:
     return value
 
 
-def _db(root: Path, session: str, *, include_bridges: bool = False) -> dict[str, Any]:
+def _db(root: Path, session: str, *, include_bridges: bool = False,
+        terminal_history: bool = False, rollback_history: bool = False) -> dict[str, Any]:
     program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
+    _need(not (terminal_history and rollback_history), "OBSERVER_TERMINAL_HISTORY_SCOPE")
+    if terminal_history or rollback_history:
+        _need(rollback_history or include_bridges, "OBSERVER_TERMINAL_HISTORY_SCOPE")
+        # The historical session's actual terminal state, not the unrelated
+        # current producer epoch. Prove the retained cursor did not advance
+        # after termination, in the SAME repeatable-read transaction.
+        token = """WHERE market_source_id='ms-bybit-mainnet-public-v1' AND state='ACTIVE'"""
+        _need(program.count(token) == 1, "OBSERVER_TERMINAL_PROBE_SCOPE")
+        program = program.replace(token, """WHERE market_source_id='ms-bybit-mainnet-public-v1'
+          AND source_session_id=%s AND state='GAP' AND ended_at IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM strategy_entry.p90_scoped_native_consumer_checkpoints cp
+            WHERE cp.source_session_id=analytics.native_public_trade_source_sessions.source_session_id
+              AND cp.checked_at>analytics.native_public_trade_source_sessions.ended_at
+          )""", 1)
+        token = '          )""").fetchall()'
+        _need(program.count(token) == 1, "OBSERVER_TERMINAL_PROBE_SCOPE")
+        program = program.replace(token, '          )""",(session,)).fetchall()', 1)
+        if rollback_history:
+            token = "AND source_session_id=%s AND state='GAP' AND ended_at IS NOT NULL"
+            _need(program.count(token) == 1, "OBSERVER_TERMINAL_PROBE_SCOPE")
+            program = program.replace(token, """AND source_session_id=%s
+              AND ((state='ACTIVE' AND ended_at IS NULL)
+                   OR (state='GAP' AND ended_at IS NOT NULL))""", 1)
+        program = program.replace("R06_ACTIVE_SOURCE_UNVERIFIED",
+                                  "R06_TERMINAL_SOURCE_UNVERIFIED", 1)
     if include_bridges:
         token = '    print(json.dumps({"source":'
         _need(program.count(token) == 1, "OBSERVER_BRIDGE_PROBE_SCOPE")
@@ -381,13 +469,47 @@ def _observer_socket_owners(backend_pids: list[int]) -> list[dict[str, Any]]:
     return owners
 
 
+def _verify_stopped_rollback_history(
+    initial: dict[str, Any], previous: dict[str, Any], current: dict[str, Any],
+    evidence: retained.RetainedEvidence, producer: str,
+) -> None:
+    """A restored stopped unit does not depend on a new upstream epoch.
+
+    The read-only pinned snapshot proves the original source and retained
+    lineage. It cannot authorize startup or establish live readiness.
+    """
+    _need(current["owner_count"] == current["observer_locks"] == 0
+          and current.get("owner_pids", []) == [], "OBSERVER_ROLLBACK_OWNER_PRESENT")
+    terminal = current["source"] == [evidence.session, producer, "GAP"]
+    _need(current["source"] == [evidence.session, producer, "GAP" if terminal else "ACTIVE"],
+          "OBSERVER_ROLLBACK_SOURCE_IDENTITY")
+    _need(current.get("bridge_rows") == initial.get("bridge_rows"),
+          "OBSERVER_ROLLBACK_BRIDGE_DRIFT")
+    _need(gap.validate_sample(
+        current, initial, previous, session=evidence.session, producer=producer,
+        payload=evidence.payload, cutover=evidence.original_cutover,
+        startup=True, contained=True, bootstrap_payload=evidence.bootstrap_payload,
+        technical_retained=True, historical_terminal=terminal,
+    ), "OBSERVER_ROLLBACK_CHECKPOINT_LINEAGE")
+    _need(set(current["boundaries"]) == set(previous["boundaries"]) == {"5", "15"}
+          and all(gap.stamp(previous["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
+                  for tf, value in current["boundaries"].items()),
+          "OBSERVER_ROLLBACK_BOUNDARY_DRIFT")
+
+
 def _reconcile_advanced_checkpoint(
     saved: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
-    *, technical_retained: bool = False,
+    *, technical_retained: bool = False, terminal_history: bool = False,
 ) -> None:
     """A verified stopped rollback may have durably advanced, never rewind it."""
     retained.validate_retained(saved, evidence, technical_retained=technical_retained)
     allowed = {"rows", "boundaries"}
+    if terminal_history:
+        _need(technical_retained and current["source"] ==
+              [evidence.session, retained.PRODUCER, "GAP"]
+              and current["observer_locks"] == current["owner_count"] == 0,
+              "OBSERVER_TERMINAL_HISTORY_SCOPE")
+        allowed.add("source")
     if technical_retained:
         allowed.update(("financial", "counts"))
         gap.financial_observation(current)
@@ -398,7 +520,7 @@ def _reconcile_advanced_checkpoint(
         current, saved, saved, session=evidence.session, producer=retained.PRODUCER,
         payload=evidence.payload, bootstrap_payload=evidence.bootstrap_payload,
         cutover=evidence.original_cutover, startup=True, contained=True,
-        technical_retained=technical_retained,
+        technical_retained=technical_retained, historical_terminal=terminal_history,
     ), "OBSERVER_ADVANCED_CHECKPOINT_LINEAGE")
     _need(set(current["boundaries"]) == set(saved["boundaries"]) == {"5", "15"}
           and all(gap.stamp(saved["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
@@ -635,7 +757,7 @@ def _reconcile_adopted_rollback(
     main: str, git_bytes: Callable[..., bytes], old: bytes, new: bytes,
     neighbors: dict[str, Any], current: dict[str, Any], evidence: retained.RetainedEvidence,
     *, historical_neighbors: HistoricalNeighborMatcher = _neighbor_prior_matches,
-    technical_retained: bool = False,
+    technical_retained: bool = False, terminal_history: bool = False,
 ) -> tuple[int, dict[str, Any], retained.RetainedEvidence, str]:
     events, starts = _adopted_rollback_history(journal, request_sha, main, git_bytes)
     saved_rows = []
@@ -670,10 +792,12 @@ def _reconcile_adopted_rollback(
     proof = replace(evidence, rows=adopted["rows"], history=adopted["history"],
                     payload=plan["payload"])
     previous = adopted
-    for snapshot in [*saved_rows[1:], current]:
+    snapshots = [*saved_rows[1:], current]
+    for index, snapshot in enumerate(snapshots):
         _reconcile_advanced_checkpoint(
             previous, snapshot, replace(proof, rows=previous["rows"]),
             technical_retained=technical_retained,
+            terminal_history=terminal_history and index == len(snapshots) - 1,
         )
         previous = snapshot
     return len(starts) + 1, saved_rows[0], replace(proof, rows=current["rows"]), adopted_sha
@@ -767,6 +891,26 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         matches.append(_hash(raw))
     _need(len(matches) == 1, "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
     return matches[0]
+
+
+def _existing_stage_main(
+    root: Path, raw: bytes, main: str, git_bytes: Callable[..., bytes],
+) -> str | None:
+    """Re-attest a prior immutable stage without inventing a new seal."""
+    if not root.exists() and not root.is_symlink():
+        return None
+    _protected(root, directory=True)
+    manifest = root / "COMPONENT_MANIFEST.json"
+    _protected(manifest)
+    staged = json.loads(manifest.read_bytes()).get("controller_commit")
+    _need(isinstance(staged, str) and re.fullmatch(r"[a-f0-9]{40}", staged) is not None,
+          "OBSERVER_EXISTING_STAGE_MAIN")
+    git_bytes("merge-base", "--is-ancestor", staged, main)
+    _need(git_bytes("show", staged + ":" + _REQUEST) == raw,
+          "OBSERVER_EXISTING_STAGE_REQUEST_DRIFT")
+    # _prepare_successor still verifies the complete exact prior and candidate
+    # inventories, dependencies, rehearsal, manifest and pinned unit bytes.
+    return staged
 
 
 def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
@@ -1181,6 +1325,8 @@ def run_observer_release(
             staged_main = history[0]["main"]
         elif journal.exists():
             staged_main, _ = _successor_retry_history(journal, _hash(raw), reviewed_main, git_bytes)
+        else:
+            staged_main = _existing_stage_main(root, raw, reviewed_main, git_bytes)
         status = json.loads(historical._STATUS.read_bytes())
         if adopted_resume:
             # This is a historical stopped-generation status, NOT current
@@ -1196,8 +1342,59 @@ def run_observer_release(
     else:
         new = _verify_candidate(plan, reviewed_main, git_bytes, root, old)
     candidate_manifest_sha = _hash((root / "COMPONENT_MANIFEST.json").read_bytes())
-    backup = _fresh_backup()
+    prior_manifest_sha256 = plan["baseline_manifest_sha256"] if successor else None
+    backup = _release_backup(
+        "ENTRY_OBSERVER", plan["baseline"], prior_manifest_sha256=prior_manifest_sha256,
+    )
     _socket_preflight()
+    # No new activation intent or adoption against a terminal retained epoch.
+    # A previous adoption must be reconciled from its immutable journals,
+    # backup bindings and actual stopped historical checkpoints first.
+    if successor and (adopted_resume or
+                      (not journal.exists() and not journal.is_symlink())):
+        proof = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
+            "__PINNED_SOURCE_SESSION__", json.dumps(evidence.session),
+        ))
+        if _retained_source_terminal_gap(proof, evidence.session, plan["producer"]):
+            historical_receipt: dict[str, str] = {}
+            if adopted_resume:
+                journal_sha = _hash(journal.read_bytes())
+                stopped = _db(root, evidence.session, include_bridges=True,
+                              terminal_history=True)
+                neighbors = _protected_neighbors(sub)
+                _, preadoption, _, _ = _reconcile_adopted_rollback(
+                    plan, journal, backup_root, _hash(raw), reviewed_main, git_bytes,
+                    old, new, neighbors, stopped, evidence,
+                    historical_neighbors=historical_neighbors, technical_retained=True,
+                    terminal_history=True,
+                )
+                _prior_accepted(plan, root, state_root, backup_root, preadoption, evidence)
+                if plan["schema_version"] == 3:
+                    superseded_sha = _reconcile_superseded_adoption(
+                        plan, root, state_root, backup_root, reviewed_main, git_bytes,
+                        old, neighbors, preadoption, historical_neighbors=historical_neighbors,
+                    )
+                    first = json.loads(journal.read_bytes().splitlines()[0])
+                    _need(first.get("superseded_journal_sha256") == superseded_sha,
+                          "OBSERVER_SUPERSEDED_JOURNAL_DRIFT")
+                _need(_hash(journal.read_bytes()) == journal_sha
+                      and _protected_neighbors(sub) == neighbors,
+                      "OBSERVER_TERMINAL_RECONCILIATION_DRIFT")
+                historical_receipt = {
+                    "rollback_journal_sha256": journal_sha,
+                    "retained_checkpoint_sha256": _hash(_json({
+                        k: v for k, v in stopped.items() if k not in ("counts", "financial")
+                    })),
+                }
+            source_check()
+            _need(_unit(_UNIT) == state and ObserverUnitBindings._read(unit_path) == old,
+                  "OBSERVER_PRIOR_UNIT_DRIFT")
+            return record_deferred_activation(
+                state_root, raw, component="ENTRY_OBSERVER", payload=plan["payload"],
+                baseline=plan["baseline"], artifact_sha256=candidate_manifest_sha,
+                prior_unit_sha256=_hash(old), reason="UPSTREAM_RETAINED_SESSION_TERMINAL_GAP",
+                **historical_receipt,
+            )
     initial = read_db()
     if successor and not adopted_resume:
         _prior_accepted(plan, root, state_root, backup_root, initial, evidence)
@@ -1260,15 +1457,18 @@ def run_observer_release(
     retained.validate_retained(initial, evidence, technical_retained=True)
     backup_dir = _observer_backup(backup_root, request_sha, attempt)
     backup_dir.mkdir(mode=0o700)
+    prior_bindings = {"prior.service": old}
     _write(backup_dir / "prior.service", old, 0, 0o400)
-    _write(backup_dir / "manifest.json", _json({
+    backup_manifest = _json({
         "main": reviewed_main, "backup": backup, "prior_unit_sha256": _hash(old),
         "candidate_unit_sha256": _hash(new), "neighbors": neighbors,
         "retained_journal_sha256": plan["retained_journal_sha256"],
         "initial": initial,
-    }), 0, 0o600)
+    })
+    _write(backup_dir / "manifest.json", backup_manifest, 0, 0o600)
     _syncdir(backup_dir)
     _syncdir(backup_root)
+    _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
     if attempt == 1:
         admission = {"phase": "ADMISSION", "main": reviewed_main, "request_sha256": request_sha}
         if superseded_sha is not None:
@@ -1283,17 +1483,26 @@ def run_observer_release(
                 ),
                 prior_journal_sha256=_hash(journal.read_bytes()))
 
+    rollback_history_proof: dict[str, Any] = {}
+
     def record(phase: str) -> None:
         nonlocal cutover
         if phase == "DEPLOY_START_INTENT":
             cutover = datetime.now(UTC)
-        _record(journal, phase)
+        _record(journal, phase, **(rollback_history_proof if phase == "ROLLBACK_SCOPE_VERIFIED"
+                                  else {}))
 
     def check_neighbors(prior: object) -> None:
         _need(_protected_neighbors(sub) == prior, "OBSERVER_NEIGHBOR_DRIFT")
 
     def before() -> object:
         source_check()
+        _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
+        if successor:
+            _need(_release_backup(
+                "ENTRY_OBSERVER", plan["baseline"],
+                prior_manifest_sha256=prior_manifest_sha256,
+            ) == backup, "OBSERVER_ROLLBACK_REFERENCE_DRIFT")
         check_neighbors(neighbors)
         _need(gap.retained_db_matches(read_db(), initial), "OBSERVER_PRESTART_DB_DRIFT")
         retained.validate_retained(initial, evidence, technical_retained=True)
@@ -1323,10 +1532,24 @@ def run_observer_release(
             _need(db["observer_locks"] == 0, "OBSERVER_ROLLBACK_OWNER_PRESENT")
             previous = db
 
+    def rollback_scope_check() -> None:
+        nonlocal previous
+        check_neighbors(neighbors)
+        # The adapter has already re-attested the restored unit and PID=0.
+        # Do not require a currently ready producer to prove stopped rollback.
+        db = _db(root, evidence.session, include_bridges=successor, rollback_history=True)
+        _verify_stopped_rollback_history(initial, previous, db, evidence, plan["producer"])
+        rollback_history_proof.update(
+            source=db["source"], checkpoint_sha256=_hash(_json(db["rows"])),
+            behavior="NOT_VERIFIED",
+        )
+        previous = db
+
     binding = ObserverUnitBindings(
         commit=root.name, old=old, new=new, preflight=before, loaded_check=loaded_check,
         signed_check=None, scope_check=scope_check, neighbor_check=check_neighbors,
         prior_commit=plan["baseline"] if successor else None,
+        rollback_scope_check=rollback_scope_check,
     )
 
     if adopted_resume:
@@ -1341,7 +1564,7 @@ def run_observer_release(
             _need(gap.retained_db_matches(read_db(), initial)
                   and _protected_neighbors(sub) == neighbors,
                   "OBSERVER_SUCCESSOR_PREADOPTION_DRIFT")
-            _fresh_backup()
+            # binding.before() rechecked the exact scoped rollback checkpoint.
 
         recheck_adoption()
         _record(journal, "SUCCESSOR_ADOPTION_INTENT", baseline_sha256=_hash(_json(initial)))

@@ -439,3 +439,215 @@ def test_private_scope_transition_does_not_invoke_exchange_proof():
     assert "COMPONENT_ROLLBACK_EXERCISED" in journal
     assert "ROLLBACK_SCOPE_VERIFIED" in journal
     assert not any("SIGNED_VERIFIED" in phase for phase in journal)
+
+
+
+def _market_source_unit(commit):
+    root = str(runtime.component_release_root("MARKET_SOURCE", commit))
+    return (
+        "[Service]\nUser=cripta\nGroup=cripta\n"
+        "EnvironmentFile=/etc/cripta/release.env\n"
+        f"Environment=PYTHONPATH={root}/src:{root}\n"
+        f"WorkingDirectory={root}\n"
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"{root}/.venv/bin/python {root}/operations/monitoring/native_public_trade_source.py\n"
+        f"ReadOnlyPaths={root}\n"
+        "ReadWritePaths=/var/lib/cripta/native_public_trade_source\n"
+    ).encode()
+
+
+def test_market_source_whole_unit_successor_preserves_all_other_bytes():
+    old, new = "a"*40, "b"*40
+    unit = runtime._FULL_UNIT_OWNERS["MARKET_SOURCE"]
+    assert runtime.component_units("MARKET_SOURCE", (unit,)) == (unit,)
+    assert runtime.full_unit_successor("MARKET_SOURCE", _market_source_unit(old), old, new) == (
+        _market_source_unit(new)
+    )
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="FULL_UNIT_BINDING_REQUIRED"):
+        runtime.pinned_binding("MARKET_SOURCE", unit, new)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="UNIT_SCOPE"):
+        runtime.component_units("MARKET_SOURCE", ("postgresql.service",))
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="FULL_UNIT_PRIOR_BYTES"):
+        runtime.full_unit_successor(
+            "MARKET_SOURCE", _market_source_unit(old) + old.encode(), old, new,
+        )
+
+
+@pytest.fixture
+def native_full_unit(monkeypatch):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    old, new = "a"*40, "b"*40
+    stopped_proofs = []
+    actor = runtime.FullUnitComponentBindings(
+        component="MARKET_SOURCE", prior_commit=old, commit=new,
+        old=_market_source_unit(old), new=_market_source_unit(new), previous_running=True,
+        preflight=lambda: {"neighbor": "unchanged"}, loaded_check=lambda *_: None,
+        signed_check=None, scope_check=lambda: None, neighbor_check=lambda _: None,
+        stopped_check=lambda: stopped_proofs.append("terminal-owner-proof"),
+    )
+    return actor, stopped_proofs
+
+
+def test_native_full_unit_cannot_select_unrelated_unit_or_skip_writer_proof(native_full_unit):
+    actor, stopped_proofs = native_full_unit
+    unit = actor.units[0]
+    assert actor._path(unit) == Path("/etc/systemd/system") / unit
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="FULL_UNIT_SCOPE"):
+        actor._path("cripta-universal-entry-observer.service")
+    actor._state = lambda _: {"ActiveState": "inactive", "MainPID": "0"}
+    actor.prove_stopped()
+    assert stopped_proofs == ["terminal-owner-proof"]
+    actor._state = lambda _: {"ActiveState": "active", "MainPID": "42"}
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="UNIT_STOP_UNKNOWN"):
+        actor.prove_stopped()
+    assert stopped_proofs == ["terminal-owner-proof"]
+
+
+def test_native_full_unit_requires_own_epoch_not_financial_snapshot(monkeypatch):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    old, new = "a"*40, "b"*40
+    args = dict(component="MARKET_SOURCE", prior_commit=old, commit=new,
+                old=_market_source_unit(old), new=_market_source_unit(new),
+                previous_running=True, preflight=lambda: {}, loaded_check=lambda *_: None,
+                signed_check=None, scope_check=lambda: None, neighbor_check=lambda _: None)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_SOURCE_PROOF_REQUIRED"):
+        runtime.FullUnitComponentBindings(**args)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_SOURCE_PROOF_REQUIRED"):
+        runtime.FullUnitComponentBindings(
+            **{**args, "signed_check": lambda: None, "scope_check": None},
+            stopped_check=lambda: None,
+        )
+
+
+def test_native_writer_proof_rejects_switch_before_any_binding_write(native_full_unit, monkeypatch):
+    actor, _ = native_full_unit
+    actor._state = lambda _: {"ActiveState": "inactive", "MainPID": "0"}
+
+    def reject():
+        raise RuntimeError("NATIVE_SOURCE_OLD_EPOCH_NOT_TERMINAL")
+
+    actor._stopped_check = reject
+    monkeypatch.setattr(actor, "_read", lambda _: pytest.fail("must prove no writer before switch"))
+    with pytest.raises(RuntimeError, match="NATIVE_SOURCE_OLD_EPOCH_NOT_TERMINAL"):
+        actor.switch(to_candidate=True)
+    with pytest.raises(RuntimeError, match="NATIVE_SOURCE_OLD_EPOCH_NOT_TERMINAL"):
+        actor.start_owned(candidate=True)
+
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_native_full_unit_generic_transition_preserves_neighbors_and_rollback(
+    native_full_unit, tmp_path, monkeypatch, fail,
+):
+    from types import SimpleNamespace
+
+    actor, proofs = native_full_unit
+    unit = actor.units[0]
+    path = tmp_path / unit
+    old = _market_source_unit("a"*40)
+    new = _market_source_unit("b"*40)
+    path.write_bytes(old)
+    running = True
+    calls = []
+    journal = []
+
+    def state(name):
+        assert name == unit
+        return {"ActiveState": "active" if running else "inactive",
+                "SubState": "running" if running else "dead",
+                "MainPID": "42" if running else "0", "NRestarts": "0"}
+
+    def ctl(*args):
+        nonlocal running
+        calls.append(args)
+        if args[0] == "show":
+            assert args[1] == unit
+            return f"Id={unit}\nBoundBy=\nRequiredBy=\nConsistsOf=\nPropagatesStopTo=\n"
+        if args[0] == "daemon-reload":
+            assert not running
+        else:
+            assert args[1:] == (unit,)
+            assert args[0] in ("start", "stop")
+            running = args[0] == "start"
+        return ""
+
+    def stopped():
+        assert not running
+        proofs.append("terminal-owner-proof")
+
+    lstat = Path.lstat
+
+    def root_parent(target):
+        info = lstat(target)
+        if target == tmp_path:
+            return SimpleNamespace(st_mode=info.st_mode & ~0o022, st_uid=0)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", root_parent)
+    actor._path = lambda _: path
+    actor._read = lambda target: target.read_bytes()
+    actor._state = state
+    actor._ctl = ctl
+    actor._stopped_check = stopped
+    actor._scope_check = lambda: None
+    actor._loaded_check = lambda _unit, candidate: (
+        pytest.fail("wrong loaded binding") if path.read_bytes() != (new if candidate else old)
+        else None
+    )
+    actor._neighbor_check = lambda prior: (
+        pytest.fail("neighbor changed") if prior != {"neighbor": "unchanged"} else None
+    )
+
+    def accept():
+        if fail:
+            raise RuntimeError("candidate own function failed")
+
+    if fail:
+        with pytest.raises(runtime.ComponentTransitionBlocked, match="ROLLBACK_VERIFIED"):
+            runtime.transition_component(
+                actor, record=journal.append, exercise_rollback=False,
+                scope_only=True, accept=accept,
+            )
+        assert path.read_bytes() == old and running
+        assert journal[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    else:
+        assert runtime.transition_component(
+            actor, record=journal.append, exercise_rollback=False,
+            scope_only=True, accept=accept,
+        ) == "COMPONENT_RUNTIME_ACCEPTED"
+        assert path.read_bytes() == new and running
+    changes = [call for call in calls if call[0] in ("stop", "start")]
+    assert changes == [("stop", unit), ("start", unit)] * (2 if fail else 1)
+    assert len(proofs) >= (6 if fail else 3)
+
+
+
+def test_scoped_rollback_is_distinct_from_unavailable_candidate_function():
+    class ScopedActuator(Actuator, runtime.SystemdComponentBindings):
+        units = ("cripta-universal-entry-observer.service",)
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_scope(self):
+            self.calls.append("candidate-scope")
+
+        def verify_rollback_scope(self):
+            assert not self.running and not self.candidate
+            self.calls.append("stopped-history")
+
+    actor = ScopedActuator(prior_running=False)
+    journal = []
+
+    def fail():
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_MARKETSOURCE_DRIFT")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(
+            actor, record=journal.append, exercise_rollback=False,
+            accept=fail, scope_only=True,
+        )
+    assert actor.calls.count("candidate-scope") == 1
+    assert actor.calls.count("stopped-history") == 1
+    assert journal[-2:] == ["ROLLBACK_SCOPE_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED"]
+    assert runtime.verified_rollback_receipt(journal)
+    assert not runtime.retryable_verified_rollback(journal)

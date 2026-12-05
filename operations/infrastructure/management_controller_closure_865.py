@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """#865 B1: deploy and attest the four-file management closure, not a release.
 
-No arguments. Root OS actor; Git reads as cripta; DB SELECT as cripta.
+No arguments. Root OS actor; Git reads as cripta. No DB access.
 Read: sealed launcher manifest, immutable Git objects, old controller/unit,
-systemd manager, read-only safety snapshot. Write/create/rename/delete only:
+systemd manager, technical neighbor snapshot. Write/create/rename/delete only:
 controller dir and same-parent staging/rollback dirs, exact controller unit
 and its atomic staging file, release marker, root-only backup/receipt.
 No service starts/stops/restarts, no DB writes or trading/runtime changes.
@@ -31,6 +31,9 @@ SOURCE = Path("/srv/cripta/source_checkout")
 BACKUPS = Path("/data/cripta/script_archive/release_backups")
 LOCK = Path("/run/lock/cripta-install-verified-release.lock")
 LAUNCH = Path("/usr/local/libexec/cripta-management-closure-v2-865")
+# Fixed same-parent staging generation, not a second permanent controller.
+# After atomic promotion this directory retains the complete legacy launcher.
+LAUNCH_STAGE = LAUNCH.with_name(".cripta-management-closure-v3-stage")
 SELF = "operations/infrastructure/management_controller_closure_865.py"
 FILES = (
     ("operations/infrastructure/cripta-release-controller", DIR / "cripta-release-controller", 0o755),
@@ -52,7 +55,7 @@ UNIT_FIELDS = (
     "Id", "ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths",
     "NoNewPrivileges", "WorkingDirectory", "ActiveState", "MainPID", "NRestarts",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "Type",
-    "RestrictAddressFamilies",
+    "RestrictAddressFamilies", "Job",
 )
 NEIGHBORS = (
     "cripta-native-public-trade-source.service", "cripta-universal-entry-observer.service",
@@ -66,18 +69,7 @@ NEIGHBORS = (
     "cripta-safety-observer.service", "cripta-runtime-recovery-supervisor.service",
     "cripta-dashboard.service", "postgresql@16-main.service",
 )
-SQL = """SELECT json_build_object(
- 'role',current_user,'session',session_user,'readonly',current_setting('transaction_read_only'),
- 'gate',(SELECT enabled FROM control.execution_gates WHERE mode='mainnet'),
- 'permissions',(SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
- 'arm',(SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
- 'account_arm',(SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'),
- 'pending',(SELECT count(*) FROM runtime.trade_commands
-   WHERE state NOT IN ('completed','failed','cancelled','rejected')),
- 'counts',ARRAY[(SELECT count(*) FROM strategy_entry.execution_requests),
-                (SELECT count(*) FROM strategy_exit.execution_requests),
-                (SELECT count(*) FROM runtime.trade_commands)]
-);"""
+
 
 
 class Blocked(RuntimeError):
@@ -141,10 +133,15 @@ def show(unit: str, fields: tuple[str, ...]) -> dict[str, str]:
 
 def normalize_unit(row: dict[str, str]) -> dict:
     fixed = {"Id": SERVICE, "User": "root", "Group": "root", "ProtectSystem": "strict",
-             "NoNewPrivileges": "yes", "WorkingDirectory": "", "ActiveState": "inactive",
+             "NoNewPrivileges": "yes", "WorkingDirectory": "",
              "MainPID": "0", "NRestarts": "0", "FragmentPath": UNIT.as_posix(),
              "DropInPaths": "", "NeedDaemonReload": "no", "Type": "oneshot"}
     require(all(row.get(k) == v for k, v in fixed.items()), "MANAGEMENT_UNIT_PROPERTIES")
+    active = row.get("ActiveState")
+    require(active in ("inactive", "failed")
+            and row.get("Job", "" if active == "inactive" else None) in ("", "0"),
+            "MANAGEMENT_UNIT_NOT_QUIESCENT")
+    fixed["ActiveState"] = active
     argv = ["/usr/bin/python3", (DIR / "cripta-release-controller").as_posix()]
     prefix = "{ path=" + argv[0] + " ; argv[]=" + " ".join(argv) + " ; ignore_errors=no ;"
     require(row.get("ExecStart", "").startswith(prefix)
@@ -202,6 +199,29 @@ def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes
 def check_record(actual: object, expected: dict) -> None:
     require(isinstance(actual, dict) and canonical(actual) == canonical(expected),
             "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+
+
+def check_installed_record(actual: object, expected: dict) -> None:
+    """Historical installed identity is not a current service-success assertion.
+
+    The only volatile difference permitted here is a verified quiescent
+    inactive/failed state. Preserve the original sealed receipt verbatim;
+    compare every static property and byte identity without relabeling it.
+    """
+    require(isinstance(actual, dict) and isinstance(actual.get("effective_systemd"), dict),
+            "MANAGEMENT_CONTROLLER_DEPLOY_V2_INVALID")
+    if canonical(actual) == canonical(expected):
+        return
+    old_state = actual["effective_systemd"].get("ActiveState")
+    new_state = expected["effective_systemd"].get("ActiveState")
+    require(old_state in ("inactive", "failed") and new_state in ("inactive", "failed"),
+            "MANAGEMENT_UNIT_NOT_QUIESCENT")
+    historical = {**expected, "effective_systemd": {
+        **expected["effective_systemd"], "ActiveState": old_state,
+    }}
+    historical.pop("seal_sha256")
+    historical["seal_sha256"] = digest(canonical(historical))
+    check_record(actual, historical)
 
 
 def inspect(commit: str, tree: str, reviewed: str, material: dict[str, bytes]) -> dict:
@@ -290,23 +310,21 @@ def snapshot() -> dict:
     units = {u: show(u, fields) for u in NEIGHBORS}
     require(all(r.get("NeedDaemonReload") == "no" for r in units.values()),
             "NEIGHBOR_UNIT_PENDING_RELOAD")
-    d = json.loads(run(
-        ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
-         "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
-         "/usr/bin/psql", "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432",
-         "-U", "cripta", "-d", "cripta", "-v", "ON_ERROR_STOP=1", "-qAt"],
-        data=SQL.encode()))
-    require(all(d.get(k) == v for k, v in {
-        "role": "cripta", "session": "cripta", "readonly": "on", "gate": 0,
-        "permissions": 0, "arm": 0, "account_arm": 0, "pending": 0,
-    }.items()), "FINANCIAL_SAFETY_SNAPSHOT")
-    return {"units": units, "db": d, "global_commit": (STATE / "INSTALLED_COMMIT").read_text()}
+    # A code-only management update has no DB or Exchange write authority.
+    # Natural inventory/command changes must not veto its install or rollback
+    # (DEV 44.1). Preserve actual software identity and neighbor unit state.
+    return {"units": units, "global_commit": (STATE / "INSTALLED_COMMIT").read_text()}
 
 
 def inactive() -> None:
-    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
-    require(row == {"ActiveState": "inactive", "MainPID": "0", "NRestarts": "0",
-                    "DropInPaths": "", "NeedDaemonReload": "no"}, "CONTROLLER_NOT_INACTIVE")
+    # A failed oneshot is quiescent if there is no process or pending job.
+    # Never reset-failed, start or stop a service merely to update its bytes.
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths",
+                         "NeedDaemonReload", "Job"))
+    require(all(row.get(k) == v for k, v in {
+        "MainPID": "0", "NRestarts": "0", "DropInPaths": "", "NeedDaemonReload": "no",
+    }.items()) and row.get("ActiveState") in ("inactive", "failed")
+            and row.get("Job") in ("", "0"), "CONTROLLER_NOT_INACTIVE")
 
 
 def inventory(root: Path) -> dict:
@@ -356,6 +374,8 @@ def _code_only(material: dict[str, bytes]) -> dict[str, bytes]:
 
 
 def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozenset[str]:
+    expected = {source for source, _, _ in FILES}
+    require(set(old) == set(material) == expected, "UPDATE_CLOSURE_FILE_SET")
     changed = frozenset(p for p in material if material[p] != old[p])
     if changed == COMPONENT_UPDATE_FILES:
         unit = _unit_source()
@@ -369,17 +389,21 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
                        and old[unit].replace(old_family, new_family) == material[unit])
         require(timeout or diagnostics, "UPDATE_UNIT_TIMEOUT_SCOPE")
     else:
-        require(changed == UPDATE_FILES, "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
+        # One reviewed controller/helper file is sufficient. An unchanged
+        # file must not be edited just to satisfy a historical two-file shape.
+        require(bool(changed) and changed <= UPDATE_FILES, "UPDATE_CODE_SCOPE")
     return changed
 
 
 def _inactive_reconcile() -> None:
     """During a journaled unit update only, allow the pending daemon reload."""
-    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths", "NeedDaemonReload"))
+    row = show(SERVICE, ("ActiveState", "MainPID", "NRestarts", "DropInPaths",
+                         "NeedDaemonReload", "Job"))
     require(all(row.get(k) == v for k, v in {
-        "ActiveState": "inactive", "MainPID": "0", "NRestarts": "0", "DropInPaths": "",
-    }.items()) and row.get("NeedDaemonReload") in ("yes", "no"),
-            "CONTROLLER_RECONCILE_NOT_INACTIVE")
+        "MainPID": "0", "NRestarts": "0", "DropInPaths": "",
+    }.items()) and row.get("NeedDaemonReload") in ("yes", "no")
+            and row.get("ActiveState") in ("inactive", "failed")
+            and row.get("Job") in ("", "0"), "CONTROLLER_RECONCILE_NOT_INACTIVE")
 
 
 def exchange_directories(left: Path, right: Path) -> None:
@@ -471,12 +495,14 @@ def prior_material(marker: dict) -> dict[str, bytes]:
 
 
 def verify_prior(marker: dict, material: dict[str, bytes], live: dict[str, bytes]) -> None:
-    check_record(marker, record(marker["management_controller_commit"], marker["source_tree"],
-                                marker["reviewed_head"], material, live, show(SERVICE, UNIT_FIELDS)))
+    check_installed_record(marker, record(
+        marker["management_controller_commit"], marker["source_tree"],
+        marker["reviewed_head"], material, live, show(SERVICE, UNIT_FIELDS),
+    ))
 
 
 def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, bytes],
-                    gid: int, *, fault=None) -> dict:
+                    gid: int, *, fault=None, admission_check=None) -> dict:
     """Exact reviewed management update under the existing exclusive release lock.
 
     The code directory switches atomically. The only permitted separate unit
@@ -546,9 +572,10 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
         state = last_event(backup)
         if state == "COMMITTED":
             proof = inspect(commit, tree, reviewed, material)
-            check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), proof)
+            saved = json.loads(read_exact(MARKER, 0, gid, 0o640))
+            check_installed_record(saved, proof)
             verify_controller_imports(material)
-            return proof
+            return saved
         if state == "ROLLED_BACK":
             verify_prior(old_marker, old, closure_material(DIR))
             check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
@@ -561,6 +588,8 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
             raise Blocked("UPDATE_ROLLBACK_UNVERIFIED") from rollback
         raise Blocked("UPDATE_RECOVERED_REVIEW_REQUIRED")
 
+    if admission_check is not None:
+        admission_check()
     old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
     old = prior_material(old_marker)
     verify_prior(old_marker, old, closure_material(DIR))
@@ -606,6 +635,8 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
         inactive()
         verify_prior(old_marker, old, closure_material(DIR))
         check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
+        if admission_check is not None:
+            admission_check()
         journal_event(backup, "EXCHANGE_INTENT")
         inject("before_exchange")
         exchange_directories(DIR, stage)
@@ -743,29 +774,241 @@ def preflight_args() -> list[str]:
     return args
 
 
+def _verify_source_head(commit: str, tree: str) -> None:
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None
+            and re.fullmatch("[0-9a-f]{40}", tree) is not None,
+            "MANAGEMENT_TARGET_IDENTITY")
+    require(git("rev-parse", "HEAD").decode().strip() == commit
+            and git("status", "--porcelain=v1", "--untracked-files=all") == b""
+            and git("ls-remote", "origin", "refs/heads/main").decode().split()
+                == [commit, "refs/heads/main"]
+            and git("rev-parse", commit + "^{tree}").decode().strip() == tree,
+            "EXACT_SOURCE_NOT_READY")
+
+
+def _verified_main_evidence(bootstrap: dict[str, bytes]) -> dict:
+    """Use only the GitHub reader from the sealed bootstrap, not mutable checkout.
+
+    A stable, reviewed no-argument launcher never interprets user-supplied
+    targets or executes arbitrary modules from a candidate worktree.
+    """
+    path = "operations/infrastructure/release_controller_github.py"
+    with tempfile.TemporaryDirectory(prefix="cripta-management-evidence-") as tmp:
+        root = Path(tmp)
+        write(root / "release_controller_github.py", bootstrap[path], 0o400)
+        program = """import json, sys
+sys.path.insert(0, sys.argv[1])
+from release_controller_github import current_main, release_evidence
+head, tree = current_main()
+evidence = release_evidence(head)
+print(json.dumps({"commit": evidence.remote_main, "tree": evidence.target_tree,
+                  "reviewed": evidence.merged_pr_head, "checks": evidence.required_checks,
+                  "pr": evidence.merged_pr_number, "observed": [head, tree]}))
+"""
+        return json.loads(run(
+            ["/usr/bin/python3", "-I", "-B", "-c", program, str(root)], timeout=120,
+        ))
+
+
+def _current_management_target(
+    seal: dict, bootstrap: dict[str, bytes],
+) -> tuple[str, str, str, dict[str, bytes]]:
+    evidence = _verified_main_evidence(bootstrap)
+    commit, tree, reviewed = (evidence.get(k) for k in ("commit", "tree", "reviewed"))
+    require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) is not None
+                for v in (commit, tree, reviewed))
+            and evidence.get("observed") == [commit, tree]
+            and type(evidence.get("pr")) is int and evidence["pr"] > 0,
+            "MANAGEMENT_REVIEW_IDENTITY")
+    checks = evidence.get("checks")
+    require(isinstance(checks, dict) and checks.get("scope") == "success"
+            and checks.get("quality") == "success"
+            and all(v == "success" for v in checks.values()), "REQUIRED_CI_NOT_PASS")
+    _verify_source_head(commit, tree)
+    git("merge-base", "--is-ancestor", seal["commit"], commit)
+    # Only these four fixed objects can be selected by the permanent launcher.
+    blobs = {}
+    for path, _, mode in FILES:
+        listing = git("ls-tree", commit, "--", path).decode().rstrip("\n")
+        expected_mode = "100755" if mode & 0o111 else "100644"
+        match = re.fullmatch(expected_mode + r" blob ([0-9a-f]{40})\t" + re.escape(path),
+                             listing)
+        require(match is not None, "MANAGEMENT_TARGET_BLOB:" + path)
+        blobs[path] = match.group(1)
+    return commit, tree, reviewed, source_material(commit, tree, blobs)
+
+
+def _unresolved_management_updates(target: str) -> None:
+    """Do not begin a different generation while a prior exchange is unknown."""
+    prefix = "management-closure-update-865-"
+    for path in BACKUPS.glob(prefix + "*"):
+        require(re.fullmatch("[0-9a-f]{40}", path.name.removeprefix(prefix)) is not None,
+                "MANAGEMENT_JOURNAL_NAME")
+        directory(path, 0, 0, 0o700)
+        if path.name != prefix + target:
+            require(last_event(path) in ("COMMITTED", "ROLLED_BACK"),
+                    "MANAGEMENT_PRIOR_OUTCOME_RECONCILE_FIRST")
+
+
+def _permanent_update(seal: dict, bootstrap: dict[str, bytes], gid: int) -> dict:
+    """Independent management-only invocation; never executes a component request."""
+    commit, tree, reviewed, material = _current_management_target(seal, bootstrap)
+    _unresolved_management_updates(commit)
+    backup = BACKUPS / ("management-closure-update-865-" + commit)
+    if not backup.exists() and not backup.is_symlink():
+        old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+        old = prior_material(old_marker)
+        verify_prior(old_marker, old, closure_material(DIR))
+        git("merge-base", "--is-ancestor", old_marker["management_controller_commit"], commit)
+        if old == material:
+            # Do not relabel the installed generation for source-only commits.
+            verify_controller_imports(old)
+            return old_marker
+    _verify_source_head(commit, tree)
+    return update_existing(commit, tree, reviewed, material, gid,
+                           admission_check=lambda: _verify_source_head(commit, tree))
+
+
+def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
+    directory(path, 0, 0, 0o700)
+    require({p.name for p in path.iterdir()} == {"controller.py", "SOURCE_MANIFEST.json"},
+            "LAUNCH_FILE_SET")
+    raw = read_exact(path / "controller.py", 0, 0, 0o400)
+    manifest = read_exact(path / "SOURCE_MANIFEST.json", 0, 0, 0o400)
+    seal = json.loads(manifest)
+    fields = {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
+    require(isinstance(seal, dict)
+            and (set(seal) == fields
+                 or (set(seal) == fields | {"schema_version"}
+                     and seal["schema_version"] == 3))
+            and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
+            and all(isinstance(seal[k], str) and re.fullmatch("[0-9a-f]{40}", seal[k])
+                    is not None for k in ("commit", "tree", "reviewed_head")),
+            "LAUNCH_SEAL")
+    require(git("show", seal["commit"] + ":" + SELF) == raw, "LAUNCH_SOURCE_DRIFT")
+    return seal, raw, manifest
+
+
+def _launcher_promotion_intent(old: tuple[dict, bytes, bytes],
+                               new: tuple[dict, bytes, bytes]) -> dict:
+    require("schema_version" not in old[0] and new[0].get("schema_version") == 3,
+            "LAUNCH_PROMOTION_GENERATIONS")
+    return {
+        "schema": "MANAGEMENT_LAUNCHER_PROMOTION_V1",
+        "old_commit": old[0]["commit"], "new_commit": new[0]["commit"],
+        "old_installer_sha256": digest(old[1]), "old_manifest_sha256": digest(old[2]),
+        "new_installer_sha256": digest(new[1]), "new_manifest_sha256": digest(new[2]),
+    }
+
+
+def _promotion_backup(commit: str) -> Path:
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "LAUNCH_PROMOTION_COMMIT")
+    return BACKUPS / ("management-launcher-promotion-" + commit)
+
+
+def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
+    """One-time verified bootstrap using the existing management actor/lock.
+
+    Both complete generations are root-sealed. The caller is the fixed staged
+    no-argument file. Never install workers, reset systemd or touch a database.
+    """
+    inject = fault if fault is not None else lambda point: None
+    inactive()
+    old, new = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    intent = _launcher_promotion_intent(old, new)
+    bootstrap = source_material(old[0]["commit"], old[0]["tree"], old[0]["blobs"])
+    commit, tree, reviewed, material = _current_management_target(old[0], bootstrap)
+    require((commit, tree, reviewed) == (
+        new[0]["commit"], new[0]["tree"], new[0]["reviewed_head"],
+    ), "LAUNCH_PROMOTION_REVIEW_DRIFT")
+    require(source_material(commit, tree, new[0]["blobs"]) == material,
+            "LAUNCH_PROMOTION_CLOSURE_DRIFT")
+    _unresolved_management_updates(commit)
+    directory(BACKUPS, 0, 0, 0o700)
+    backup = _promotion_backup(commit)
+    old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+    verify_prior(old_marker, prior_material(old_marker), closure_material(DIR))
+    before = snapshot()
+    record = {**intent, "before": before}
+    if backup.exists() or backup.is_symlink():
+        directory(backup, 0, 0, 0o700)
+        require(json.loads(read_exact(backup / "intent.json", 0, 0, 0o600)) == record
+                and last_event(backup) in ("PREPARED", "EXCHANGE_INTENT"),
+                "LAUNCH_PROMOTION_PRIOR_OUTCOME")
+    else:
+        backup.mkdir(mode=0o700)
+        syncdir(BACKUPS)
+        write(backup / "intent.json", canonical(record), 0o600)
+        journal_event(backup, "PREPARED")
+    _verify_source_head(commit, tree)
+    inactive()
+    require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+            "LAUNCH_PROMOTION_COMPARE_AND_SWAP")
+    journal_event(backup, "EXCHANGE_INTENT")
+    inject("before_exchange")
+    exchange_directories(LAUNCH, LAUNCH_STAGE)
+    inject("after_exchange")
+    try:
+        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+                "LAUNCH_PROMOTION_READBACK")
+        require(snapshot() == before, "LAUNCH_PROMOTION_NEIGHBOR_DRIFT")
+        journal_event(backup, "COMMITTED")
+    except Exception:
+        # Only an exactly identified complete generation may be exchanged back.
+        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+                "LAUNCH_PROMOTION_UNKNOWN")
+        exchange_directories(LAUNCH, LAUNCH_STAGE)
+        require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+                "LAUNCH_PROMOTION_ROLLBACK_UNKNOWN")
+        journal_event(backup, "ROLLED_BACK")
+        raise
+    return {"state": "MANAGEMENT_LAUNCHER_PROMOTED", **intent,
+            "controller_updated": False, "worker_restarted": False}
+
+
+def _reconcile_launcher_promotion(gid: int) -> None:
+    """Recover only the exact atomic exchange; never replay an unknown write."""
+    if not LAUNCH_STAGE.exists() and not LAUNCH_STAGE.is_symlink():
+        # A separately sealed initial v3 installation has no legacy stage.
+        return
+    inactive()
+    new, old = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    intent = _launcher_promotion_intent(old, new)
+    backup = _promotion_backup(new[0]["commit"])
+    directory(backup, 0, 0, 0o700)
+    saved = json.loads(read_exact(backup / "intent.json", 0, 0, 0o600))
+    require(set(saved) == set(intent) | {"before"}
+            and all(saved[k] == v for k, v in intent.items()),
+            "LAUNCH_PROMOTION_INTENT_DRIFT")
+    state = last_event(backup)
+    if state == "COMMITTED":
+        return
+    require(state == "EXCHANGE_INTENT", "LAUNCH_PROMOTION_UNKNOWN")
+    old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+    verify_prior(old_marker, prior_material(old_marker), closure_material(DIR))
+    require(snapshot() == saved["before"], "LAUNCH_PROMOTION_NEIGHBOR_DRIFT")
+    journal_event(backup, "COMMITTED")
+
+
 def main() -> int:
     import fcntl
     import grp
 
+    launch_path = Path(__file__).parent
     require(sys.platform == "linux" and os.geteuid() == 0 and len(sys.argv) == 1
-            and Path(__file__) == LAUNCH / "controller.py", "SEALED_ROOT_NOARG_REQUIRED")
-    directory(LAUNCH, 0, 0, 0o700)
-    require({p.name for p in LAUNCH.iterdir()} == {"controller.py", "SOURCE_MANIFEST.json"},
-            "LAUNCH_FILE_SET")
-    raw = read_exact(LAUNCH / "controller.py", 0, 0, 0o400)
-    seal = json.loads(read_exact(LAUNCH / "SOURCE_MANIFEST.json", 0, 0, 0o400))
-    require(set(seal) == {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
-            and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
-            and re.fullmatch("[0-9a-f]{40}", seal["reviewed_head"]) is not None,
-            "LAUNCH_SEAL")
+            and launch_path in (LAUNCH, LAUNCH_STAGE)
+            and Path(__file__) == launch_path / "controller.py",
+            "SEALED_ROOT_NOARG_REQUIRED")
+    seal, _raw, _manifest = _launcher_material(launch_path)
+    permanent = seal.get("schema_version") == 3
+    promoting = launch_path == LAUNCH_STAGE
+    require(not promoting or permanent, "LAUNCH_PROMOTION_STAGE_REQUIRED")
     commit, tree = seal["commit"], seal["tree"]
-    require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "SOURCE_COMMIT")
-    require(git("rev-parse", "HEAD").decode().strip() == commit
-            and git("status", "--porcelain=v1", "--untracked-files=all") == b""
-            and git("ls-remote", "origin", "refs/heads/main").decode().split()[0] == commit
-            and git("show", commit + ":" + SELF) == raw, "EXACT_SOURCE_NOT_READY")
     material = source_material(commit, tree, seal["blobs"])
-    require((SOURCE / FILES[-1][0]).read_bytes() == material[FILES[-1][0]], "UNIT_SOURCE_DRIFT")
+    if not permanent:
+        _verify_source_head(commit, tree)
+        require((SOURCE / FILES[-1][0]).read_bytes() == material[FILES[-1][0]],
+                "UNIT_SOURCE_DRIFT")
     fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW)
     try:
         s = os.fstat(fd)
@@ -773,7 +1016,15 @@ def main() -> int:
                 and stat.S_IMODE(s.st_mode) == 0o600, "RELEASE_LOCK_IDENTITY")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run(preflight_args())
-        proof = deploy(commit, tree, seal["reviewed_head"], material, grp.getgrnam("cripta").gr_gid)
+        gid = grp.getgrnam("cripta").gr_gid
+        if promoting:
+            proof = _promote_permanent_launcher(gid)
+        elif permanent:
+            _reconcile_launcher_promotion(gid)
+            proof = _permanent_update(seal, material, gid)
+        else:
+            _verify_source_head(commit, tree)
+            proof = deploy(commit, tree, seal["reviewed_head"], material, gid)
         print(json.dumps(proof, sort_keys=True))
         return 0
     finally:

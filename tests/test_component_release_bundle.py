@@ -368,3 +368,52 @@ def test_private_bundle_contains_exact_producer_closure_and_keeps_abi_gate(tmp_p
             repo=repo, baseline=base, target=_git(repo, "rev-parse", "HEAD"),
             component="PRIVATE_RUNTIME", output=tmp_path / "must-not-create.zip",
         )
+
+
+
+def test_market_source_stage_reuses_existing_archive_shape_without_install_grant(tmp_path):
+    from component_release_bundle import _MARKET_SOURCE_ENTRYPOINT, _MARKET_SOURCE_REQUIRED
+
+    repo = tmp_path / "market-source"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "MarketSource Bundle Test")
+    for rel in (*_MARKET_SOURCE_REQUIRED, "src/bybit_workbench/shared.py",
+                "operations/monitoring/universal_entry_shadow.py"):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(rel + "\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "baseline")
+    baseline = _git(repo, "rev-parse", "HEAD")
+    (repo / _MARKET_SOURCE_ENTRYPOINT).write_text("changed producer\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "producer only")
+    target = _git(repo, "rev-parse", "HEAD")
+    output = tmp_path / "market-source.zip"
+    manifest = stage_component_bundle(
+        repo=repo, baseline=baseline, target=target, component="MARKET_SOURCE", output=output,
+    )
+    assert manifest["candidate_units"] == ["cripta-native-public-trade-source.service"]
+    assert not manifest["install_authorized"]
+    assert manifest["status"] == "STAGED_ONLY_NOT_DEPLOYABLE"
+    assert manifest["runtime_dependency_abi"] == "NOT_ATTESTED"
+    with zipfile.ZipFile(output) as archive:
+        assert set(_MARKET_SOURCE_REQUIRED) <= set(archive.namelist())
+        assert archive.read(_MARKET_SOURCE_ENTRYPOINT) == b"changed producer\n"
+        assert manifest["dependency_lock_sha256"] == hashlib.sha256(
+            archive.read(manifest["dependency_lock"])
+        ).hexdigest()
+        assert manifest["unit_source_sha256"] == hashlib.sha256(
+            archive.read(manifest["unit_source"])
+        ).hexdigest()
+    (repo / _MARKET_SOURCE_REQUIRED[1]).unlink()
+    _git(repo, "add", "-u")
+    _git(repo, "commit", "-m", "missing union adapter")
+    broken = _git(repo, "rev-parse", "HEAD")
+    out = tmp_path / "broken.zip"
+    with pytest.raises(ValueError, match="BUNDLE_MARKET_SOURCE_CLOSURE_MISSING"):
+        stage_component_bundle(repo=repo, baseline=target, target=broken,
+                               component="MARKET_SOURCE", output=out)
+    assert not out.exists()

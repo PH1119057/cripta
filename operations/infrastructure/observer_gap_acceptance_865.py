@@ -102,14 +102,25 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
                     previous: dict[str, Any], *, session: str, producer: str,
                     payload: str, cutover: datetime, startup: bool,
                     contained: bool = False, bootstrap_payload: str | None = None,
-                    technical_retained: bool = False) -> bool:
-    """Validate new rows without pretending that a new frame continues an old GAP."""
+                    technical_retained: bool = False,
+                    historical_terminal: bool = False) -> bool:
+    """Validate lineage; terminal history is never runtime readiness.
+
+    Only a stopped, technical rollback reconciliation may examine a GAP
+    snapshot. Normal startup and live acceptance still require ACTIVE.
+    """
     if technical_retained:
         financial_observation(snapshot)
     else:
         financial_off(snapshot)
         require(snapshot["counts"] == initial["counts"], "FINANCIAL_COUNTS_DRIFT")
-    require(snapshot["source"] == [session, producer, "ACTIVE"], "SOURCE_IDENTITY_DRIFT")
+    if historical_terminal:
+        require(technical_retained and startup and contained
+                and snapshot["owner_count"] == 0
+                and initial["source"] == previous["source"] == [session, producer, "ACTIVE"],
+                "TERMINAL_HISTORY_SCOPE")
+    require(snapshot["source"] == [session, producer, "GAP" if historical_terminal else "ACTIVE"],
+            "SOURCE_IDENTITY_DRIFT")
     require(snapshot["history"] == initial["history"] and snapshot["prior"] == initial["prior"],
             "HISTORICAL_ROWS_DRIFT")
     require(snapshot["registrations"] == initial["registrations"], "REGISTRATION_DRIFT")

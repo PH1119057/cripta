@@ -207,3 +207,24 @@ def test_private_producer_has_explicit_owner_but_shared_ipc_requires_review() ->
     }
     assert not result.install_authorized
     assert "cripta-universal-exit-consumer.service" not in result.candidate_units
+
+
+
+def test_market_source_exact_owner_not_all_monitoring_or_market_data():
+    from component_release_plan import MARKET_SOURCE_OWNED
+
+    result = plan_paths(MARKET_SOURCE_OWNED)
+    assert result.components == ("MARKET_SOURCE",)
+    assert result.candidate_units == ("cripta-native-public-trade-source.service",)
+    assert result.release_scope == "COMPONENT_CANDIDATE"
+    assert not result.install_authorized
+    for shared in (
+        "src/bybit_workbench/market_data/unknown_consumer_contract.py",
+        "operations/systemd/cripta-native-public-trade-source.service",
+        "operations/runtime/runtime_requirements.lock",
+    ):
+        mixed = plan_paths([MARKET_SOURCE_OWNED[0], shared])
+        assert mixed.release_scope == "COMPATIBILITY_REVIEW_REQUIRED"
+        assert mixed.requires_review
+    mixed = plan_paths([MARKET_SOURCE_OWNED[0], "operations/monitoring/universal_entry_shadow.py"])
+    assert mixed.release_scope == "MULTI_COMPONENT_REVIEW_REQUIRED"
