@@ -862,6 +862,7 @@ def select_component_generation(
 def activate_component_generation(
     io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
     admit: Callable[[], str | None], start_intent_exists: bool,
+    failed_start_reconciled: bool = False,
 ) -> str:
     """Resume an already selected generation, not the old deployment.
 
@@ -875,13 +876,13 @@ def activate_component_generation(
     state = read_component_generation(io, boot_state=boot_state)
     _need(_selected_generation(state), "GENERATION_NOT_SELECTED")
     if not state.running:
-        _need(not start_intent_exists and not state.failed,
+        _need(not start_intent_exists and (not state.failed or failed_start_reconciled),
               "GENERATION_START_OUTCOME_UNKNOWN")
         reason = admit()
         # The existing service manager may have started the enabled unit
         # during admission. Re-read before recording either deferral or start.
         state = read_component_generation(io, boot_state=boot_state)
-        _need(_selected_generation(state) and not state.failed,
+        _need(_selected_generation(state) and (not state.failed or failed_start_reconciled),
               "GENERATION_SELECTION_OR_START_OUTCOME_UNKNOWN")
         if not state.running and reason is not None:
             _need(re.fullmatch(r"[A-Z][A-Z0-9_]{2,139}", reason) is not None,
@@ -908,6 +909,7 @@ class GenerationProgress:
     accepted: bool = False
     rollback_started: bool = False
     rolled_back: bool = False
+    failed_start_reconciled: bool = False
 
 
 def generation_progress(phases: list[str]) -> GenerationProgress:
@@ -921,7 +923,7 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         return GenerationProgress()
     _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
     selected = started = loaded = accepted = binding_intent = False
-    rollback_started = rolled_back = False
+    rollback_started = rolled_back = failed_start_reconciled = False
     rollback_phases = (
         "GENERATION_ROLLBACK_STOP_INTENT", "GENERATION_ROLLBACK_BINDING_INTENT",
         "GENERATION_ROLLBACK_RELOAD_INTENT", "GENERATION_ROLLBACK_START_INTENT",
@@ -953,11 +955,17 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         elif phase == "GENERATION_START_INTENT":
             _need(selected and not started and not loaded, "GENERATION_JOURNAL_START_ORDER")
             started = True
+            failed_start_reconciled = False
+        elif re.fullmatch(r"GENERATION_START_RECONCILED:[A-Z][A-Z0-9_]{2,159}", phase):
+            _need(selected and (started or loaded), "GENERATION_JOURNAL_RECONCILE_ORDER")
+            started = loaded = False
+            failed_start_reconciled = True
         elif phase == "GENERATION_LOADED":
             # Existing enabled-unit boot can load the candidate without an
             # explicit controller start. The actuator still verifies its PID.
             _need(selected, "GENERATION_JOURNAL_LOADED_ORDER")
             loaded = True
+            failed_start_reconciled = False
         elif phase in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
             _need(loaded, "GENERATION_JOURNAL_SAMPLE_ORDER")
         elif re.fullmatch(r"GENERATION_BEHAVIOR_DEFERRED:[A-Z][A-Z0-9_]{2,159}", phase):
@@ -968,7 +976,7 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         else:
             raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_PHASE")
     return GenerationProgress(True, selected, started, loaded, accepted,
-                              rollback_started, rolled_back)
+                              rollback_started, rolled_back, failed_start_reconciled)
 
 
 def rollback_component_generation(

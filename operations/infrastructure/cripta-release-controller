@@ -1040,7 +1040,9 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
                 backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK,
             )
             if result not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
-                              "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"):
+                              "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                              "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED",
+                              "COMPONENT_GENERATION_ROLLED_BACK"):
                 raise ControllerError("COMPONENT_ACCEPTANCE_NOT_TERMINAL")
             return str(result)
         finally:
@@ -1101,8 +1103,16 @@ def main() -> int:
             print("RELEASE_CONTROLLER=" + component_result)
             print("LEGACY_GLOBAL_RUNTIME_NOT_DEPLOYED=YES")
             print("OWNER_ARM=UNCHANGED")
-            if component_result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED":
-                print("COMPONENT_SELECTED_GENERATION=UNCHANGED")
+            if component_result in (
+                "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED",
+                "COMPONENT_GENERATION_ROLLED_BACK",
+            ):
+                print("COMPONENT_SELECTED_GENERATION=" + {
+                    "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED": "UNCHANGED",
+                    "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED": "CANDIDATE_VERIFIED",
+                    "COMPONENT_GENERATION_ROLLED_BACK": "PRIOR_RESTORED",
+                }[component_result])
                 print("RUNTIME_BEHAVIOR_VERIFIED=NO")
                 return 20
             return 0
