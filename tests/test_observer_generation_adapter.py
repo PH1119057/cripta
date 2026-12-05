@@ -345,3 +345,102 @@ def test_worker_deferral_requires_exact_terminal_invocation(tmp_path, monkeypatc
     assert observer._generation_failure_deferral(root, T - timedelta(seconds=1)) != first
     state["ExecMainExitTimestampMonotonic"] = "99"
     assert observer._generation_failure_deferral(root, T - timedelta(seconds=1)) is None
+
+
+class RollbackInterrupted(BaseException):
+    """Simulated process loss, not a candidate runtime error."""
+
+
+@pytest.mark.parametrize("edge", ["stop", "binding", "reload"])
+def test_resume_rollback_after_physical_side_effect(tmp_path, monkeypatch, edge):
+    s = Scenario(tmp_path, monkeypatch)
+    s.ready = s.fault = True
+    original_stop, original_switch, original_reload = s.stop, s.switch, s.fake.io.reload
+
+    def stop():
+        original_stop()
+        if edge == "stop":
+            raise RollbackInterrupted
+
+    def switch(*, to_candidate):
+        original_switch(to_candidate=to_candidate)
+        if edge == "binding" and not to_candidate:
+            raise RollbackInterrupted
+
+    def reload():
+        original_reload()
+        if edge == "reload" and s.fake.manager == s.fake.old:
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s, "stop", stop)
+    monkeypatch.setattr(s, "switch", switch)
+    monkeypatch.setattr(s.fake.io, "reload", reload)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    assert runtime.generation_progress(s.phases()).rollback_started
+    assert not runtime.generation_progress(s.phases()).rolled_back
+    assert s.run() == "COMPONENT_GENERATION_ROLLED_BACK"
+    assert s.fake.calls == ["switch", "reload", "start", "stop", "rollback", "reload"]
+    assert s.phases()[-1] == "GENERATION_ROLLBACK_VERIFIED"
+    before = s.ledger.path.read_bytes()
+    assert s.run() == "COMPONENT_GENERATION_ROLLED_BACK"
+    assert s.ledger.path.read_bytes() == before
+    s.assert_history()
+
+
+@pytest.mark.parametrize("edge", [
+    "GENERATION_ROLLBACK_CAUSE:ENTRY_OBSERVER_865_GAP_HISTORICAL_ROWS_DRIFT",
+    "GENERATION_ROLLBACK_STOP_INTENT",
+    "GENERATION_ROLLBACK_BINDING_INTENT",
+    "GENERATION_ROLLBACK_RELOAD_INTENT",
+    "GENERATION_ROLLBACK_START_INTENT",
+    "GENERATION_ROLLBACK_IDENTITY_VERIFIED",
+    "GENERATION_ROLLBACK_SCOPE_VERIFIED",
+    "GENERATION_ROLLBACK_VERIFIED",
+])
+def test_resume_rollback_after_durable_intent(tmp_path, monkeypatch, edge):
+    s = Scenario(tmp_path, monkeypatch)
+    s.ready = s.fault = True
+    record = s.ledger.record
+
+    def interrupted(phase, **evidence):
+        record(phase, **evidence)
+        if phase == edge:
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s.ledger, "record", interrupted)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    monkeypatch.setattr(s.ledger, "record", record)
+    assert s.run() == "COMPONENT_GENERATION_ROLLED_BACK"
+    assert s.fake.calls == ["switch", "reload", "start", "stop", "rollback", "reload"]
+    assert s.phases().count(edge) == 1
+    s.assert_history()
+
+
+def test_rollback_resume_rejects_pending_job_and_unexpected_binding(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    s.ready = s.fault = True
+    original_stop = s.stop
+
+    def stop():
+        original_stop()
+        raise RollbackInterrupted
+
+    monkeypatch.setattr(s, "stop", stop)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    before = s.ledger.path.read_bytes()
+    calls = list(s.fake.calls)
+    s.fake.job = "99"
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="MANAGER_SCOPE"):
+        s.run()
+    s.fake.job = ""
+    s.fake.disk = b"unknown unit"
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="BINDING_UNKNOWN"):
+        s.run()
+    assert s.fake.calls == calls
+    assert s.ledger.path.read_bytes() == before
+    s.fake.disk = s.fake.new
+    assert s.run() == "COMPONENT_GENERATION_ROLLED_BACK"
+    s.assert_history()
