@@ -692,6 +692,11 @@ class SystemdComponentBindings:
             self._ctl("start", unit)
             self._await_started(unit, lambda unit=unit: self._check_dependent(unit))
 
+    def _verify_generation_running(self, unit: str, state: dict[str, str]) -> None:
+        """Default remains a single exact, uninterrupted loaded process."""
+        _need(state["NRestarts"] == "0", "GENERATION_RUNNING_IDENTITY")
+        self._loaded_check(unit, True)
+
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
     ) -> None:
@@ -874,10 +879,9 @@ def read_component_generation(
     running = fields["ActiveState"] == "active"
     if running:
         _need(fields["SubState"] == "running" and int(fields["MainPID"]) > 0
-              and fields["NRestarts"] == "0"
               and disk_name == manager == "CANDIDATE" and not reload_required,
               "GENERATION_RUNNING_IDENTITY")
-        io._loaded_check(binding.unit, True)
+        io._verify_generation_running(binding.unit, fields)
         _need(io._state(binding.unit)["MainPID"] == fields["MainPID"],
               "GENERATION_PROCESS_CHANGED")
     else:
@@ -1053,6 +1057,8 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
             _need(selected, "GENERATION_JOURNAL_LOADED_ORDER")
             loaded = True
             failed_start_reconciled = False
+        elif phase == "GENERATION_RECOVERY_VERIFIED":
+            _need(selected and loaded, "GENERATION_JOURNAL_RECOVERY_ORDER")
         elif phase in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
             _need(loaded, "GENERATION_JOURNAL_SAMPLE_ORDER")
         elif re.fullmatch(r"GENERATION_BEHAVIOR_DEFERRED:[A-Z][A-Z0-9_]{2,159}", phase):

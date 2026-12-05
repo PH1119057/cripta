@@ -54,6 +54,7 @@ from component_release_runtime import (
     activate_component_generation,
     component_release_root,
     generation_progress,
+    prove_automatic_restart,
     read_component_generation,
     resume_component_generation_rollback,
     retryable_verified_rollback,
@@ -259,10 +260,12 @@ class ObserverUnitBindings(FullUnitComponentBindings):
         signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
         prior_commit: str | None = None, scope_check: Callable[[], None] | None = None,
         rollback_scope_check: Callable[[], None] | None = None,
+        generation_check: Callable[[dict[str, str]], None] | None = None,
     ) -> None:
         _need(rollback_scope_check is None or (scope_check is not None and signed_check is None),
               "OBSERVER_ROLLBACK_PROOF_SCOPE")
         self._rollback_scope_check = rollback_scope_check
+        self._generation_check = generation_check
         self.prior_commit = prior_commit
         expected = (historical.build_unit(old) if prior_commit is None
                     else _successor_unit(old, prior_commit, commit))
@@ -274,12 +277,24 @@ class ObserverUnitBindings(FullUnitComponentBindings):
             neighbor_check=neighbor_check, scope_check=scope_check,
         )
 
+    def _verify_generation_running(self, unit: str, state: dict[str, str]) -> None:
+        if self._generation_check is None:
+            super()._verify_generation_running(unit, state)
+        else:
+            _need(unit == _UNIT, "OBSERVER_GENERATION_LOADED_SCOPE")
+            self._generation_check(state)
+
     def _verify_service_state(
         self, unit: str, state: dict[str, str], *, candidate: bool, initial: bool = False,
     ) -> None:
         if (self.prior_commit is not None and initial and not candidate
                 and state["ActiveState"] == "failed" and state["SubState"] == "failed"
                 and state["MainPID"] == "0"):
+            return
+        if candidate and self._generation_check is not None:
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0, "OBSERVER_GENERATION_LIVENESS")
+            self._verify_generation_running(unit, state)
             return
         super()._verify_service_state(unit, state, candidate=candidate, initial=initial)
 
@@ -402,11 +417,11 @@ def _verify_candidate(
     return new
 
 
-def _identity(root: Path) -> dict[str, Any]:
+def _identity(root: Path, *, expected_restarts: int = 0) -> dict[str, Any]:
     state = _loaded(_UNIT, root, _ENTRY, commit=root.name)
     proof = historical._advisory_process_identity(state["pid"])
     _need(proof == {"pid": state["pid"], "start_ticks": int(state["ticks"]),
-                    "commit": root.name} and state["restarts"] == "0",
+                    "commit": root.name} and state["restarts"] == str(expected_restarts),
           "OBSERVER_LOADED_IDENTITY")
     return dict(proof)
 
@@ -1344,6 +1359,110 @@ def _generation_failure_deferral(
     } else None
 
 
+
+def _generation_invocation(root: Path) -> dict[str, Any] | None:
+    """Capture exact process and manager identity without altering a service."""
+    props = ("Id", "ActiveState", "SubState", "MainPID", "NRestarts", "Job",
+             "InvocationID", "ExecMainPID", "ExecMainStartTimestampMonotonic")
+    args = ["show", _UNIT]
+    for key in props:
+        args.extend(("-p", key))
+
+    def read() -> dict[str, str]:
+        return dict(line.split("=", 1) for line in
+                    ObserverUnitBindings._ctl(*args).splitlines() if "=" in line)
+
+    state = read()
+    _need(set(state) == set(props) and state["Id"] == _UNIT
+          and state["MainPID"].isdigit() and state["NRestarts"].isdigit(),
+          "OBSERVER_GENERATION_INVOCATION_FORMAT")
+    if state["ActiveState"] != "active":
+        _need(state["MainPID"] == "0" and state["Job"] in {"", "0"}
+              and (state["ActiveState"], state["SubState"]) in
+              {("inactive", "dead"), ("failed", "failed")},
+              "OBSERVER_GENERATION_INVOCATION_PENDING")
+        return None
+    _need(state["SubState"] == "running" and state["Job"] in {"", "0"}
+          and state["ExecMainPID"] == state["MainPID"]
+          and int(state["MainPID"]) > 0
+          and re.fullmatch(r"[0-9a-f]{32}", state["InvocationID"]) is not None
+          and state["InvocationID"] != "0"*32
+          and state["ExecMainStartTimestampMonotonic"].isdigit()
+          and int(state["ExecMainStartTimestampMonotonic"]) > 0,
+          "OBSERVER_GENERATION_INVOCATION_IDENTITY")
+    count = int(state["NRestarts"])
+    identity = _identity(root, expected_restarts=count)
+    _need(identity["pid"] == int(state["MainPID"]) and read() == state,
+          "OBSERVER_GENERATION_INVOCATION_DRIFT")
+    return {
+        "identity": identity, "restarts": count,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", ""),
+        "invocation_id": state["InvocationID"],
+        "started_us": int(state["ExecMainStartTimestampMonotonic"]),
+    }
+
+
+def _generation_restart_proof(
+    prior: dict[str, Any], current: dict[str, Any], observed_at: datetime,
+) -> dict[str, Any]:
+    """Require the actual PID1 exit/restart/start chain, not NRestarts alone."""
+    fields = ("MESSAGE_ID,_PID,_BOOT_ID,__MONOTONIC_TIMESTAMP,__REALTIME_TIMESTAMP,"
+              "UNIT,INVOCATION_ID,_SYSTEMD_INVOCATION_ID,EXIT_CODE,EXIT_STATUS,N_RESTARTS")
+    base = ["/usr/bin/journalctl", "-b", "-u", _UNIT, "--no-pager", "-o", "json",
+            "--output-fields=" + fields,
+            "--since", observed_at.strftime("%Y-%m-%d %H:%M:%S.%f UTC")]
+
+    def read(args: list[str]) -> list[dict[str, Any]]:
+        result = subprocess.run([*base, *args], capture_output=True, text=True, timeout=20)
+        _need(result.returncode == 0 and len(result.stdout) <= 131072,
+              "OBSERVER_GENERATION_RESTART_JOURNAL")
+        return [json.loads(line) for line in result.stdout.splitlines() if line]
+
+    rows = read(["_PID=1", "--lines=129", "--grep",
+                 "Main process exited|Scheduled restart job|Started |Stopped |Stopping |Starting "])
+    if prior.get("invocation_id") is None:
+        rows += read(["_PID=" + str(prior["identity"]["pid"]), "--lines=1"])
+    return prove_automatic_restart(
+        unit=_UNIT, prior=prior, current=current,
+        observed_us=int(observed_at.timestamp()*1_000_000), records=rows, allowed_exit=43,
+    )
+
+
+def _generation_recovery_db(root: Path, session: str, old_session: str) -> dict[str, Any]:
+    """One repeatable-read snapshot includes both epochs and untouched history."""
+    program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
+    token = '    print(json.dumps({"source":'
+    _need(program.count(token) == 1, "OBSERVER_GENERATION_RECOVERY_PROBE_SCOPE")
+    body = r'''
+    bridge_rows=docs("SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
+                     "ORDER BY to_jsonb(b)::text")
+    old_session=__OLD_SESSION__
+    old_source=docs("""SELECT jsonb_build_array(source_session_id,producer_release_commit,state,
+                         to_jsonb(s)->>'ended_at')
+        FROM analytics.native_public_trade_source_sessions s
+        WHERE source_session_id=%s AND market_source_id='ms-bybit-mainnet-public-v1'
+        AND state='GAP' AND ended_at IS NOT NULL""",(old_session,))
+    if len(old_source)!=1: raise RuntimeError("R06_RECOVERY_TERMINAL_SOURCE_UNVERIFIED")
+    old_rows=cursors(docs("""SELECT to_jsonb(c)
+        FROM strategy_entry.p90_scoped_native_consumer_checkpoints c
+        WHERE source_session_id=%s ORDER BY strategy_id""",(old_session,)))
+    old_transitions=docs("""SELECT to_jsonb(t)
+        FROM strategy_entry.p90_r06_fresh_epoch_transitions t
+        WHERE source_session_id=%s ORDER BY strategy_id""",(old_session,))
+    old_history={"bridges":history["bridges"]}
+    for label,table in (("checkpoints","p90_scoped_native_consumer_checkpoints"),
+                        ("transitions","p90_r06_fresh_epoch_transitions")):
+        sql=("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text)::text,'[]') "
+             "FROM strategy_entry."+table+" t WHERE source_session_id NOT IN (%s,%s)")
+        old_history[label]=hashlib.sha256(scalar(sql,(old_session,session)).encode()).hexdigest()
+    recovery={"source":old_source[0][:3],"ended_at":old_source[0][3],
+              "rows":old_rows,"transitions":old_transitions,"history":old_history}
+    print(json.dumps({"bridge_rows":bridge_rows,"recovery":recovery,"source":'''
+    return _read_probe(root, program.replace(token, body.replace(
+        "__OLD_SESSION__", json.dumps(old_session),
+    ), 1))
+
+
 def _run_fresh_observer_generation(
     ledger: ComponentGenerationJournal, *, raw: bytes, plan: dict[str, Any],
     root: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
@@ -1411,14 +1530,47 @@ def _run_fresh_observer_generation(
         previous_session=plan["source_session"], producer=producer, payload=root.name,
     )
     previous = initial
+    invocation_cutover = cutover
+    anchor: dict[str, Any] | None = None
+    anchor_at = cutover
     for event in events:
         if event["phase"] == "GENERATION_EPOCH_REPINNED":
             candidate = event["evidence"]["initial"]
             _need(not previous["rows"], "OBSERVER_GENERATION_REPIN_AFTER_BOOTSTRAP")
             validate_repin(candidate, initial)
             initial = previous = candidate
+        elif event["phase"] == "GENERATION_RECOVERY_VERIFIED":
+            evidence = event["evidence"]
+            recovered = evidence["snapshot"]
+            if recovered["source"][0] != initial["source"][0]:
+                cutover = gap.validate_epoch_recovery(
+                    recovered, initial, previous, producer=producer, payload=root.name,
+                    cutover=cutover, restarted_at=gap.stamp(evidence["restarted_at"]),
+                )
+                initial = {k: v for k, v in recovered.items() if k != "recovery"}
+            else:
+                gap.validate_sample(
+                    recovered, initial, previous, session=initial["source"][0],
+                    producer=producer, payload=root.name, cutover=cutover,
+                    startup=False, technical_retained=True,
+                )
+            previous = {k: v for k, v in recovered.items() if k != "recovery"}
+            invocation_cutover = gap.stamp(evidence["restarted_at"])
         elif event["phase"] in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
             previous = {**initial, **event["evidence"]["checkpoint"]}
+        evidence = event["evidence"]
+        if event["phase"] == "GENERATION_RUNTIME_ACCEPTED":
+            receipt = evidence["receipt"]
+            anchor = receipt.get("invocation") or {"identity": receipt["identity"], "restarts": 0}
+            anchor_at = gap.stamp(event["at"])
+        elif "invocation" in evidence:
+            anchor = evidence["invocation"]
+            anchor_at = gap.stamp(event["at"])
+        elif event["phase"] in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
+            anchor = {"identity": evidence["sample"]["identity"], "restarts": 0}
+            anchor_at = gap.stamp(event["at"])
+        elif event["phase"].startswith("GENERATION_START_RECONCILED:"):
+            anchor = None
     session = initial["source"][0]
     historical.SOURCE_SESSION = session
     historical.PAYLOAD = root.name
@@ -1438,9 +1590,26 @@ def _run_fresh_observer_generation(
         check_neighbors(neighbors)
         return neighbors
 
+    expected_run: dict[str, Any] | None = None
+
+    def generation_check(state: dict[str, str]) -> None:
+        nonlocal expected_run
+        current = _generation_invocation(root)
+        _need(current is not None, "OBSERVER_GENERATION_PROCESS_ABSENT")
+        assert current is not None
+        _need(current["identity"]["pid"] == int(state["MainPID"])
+              and current["restarts"] == int(state["NRestarts"]),
+              "OBSERVER_GENERATION_MANAGER_PROCESS_DRIFT")
+        if expected_run is None:
+            _need(current["restarts"] == 0, "OBSERVER_GENERATION_UNATTESTED_RESTART")
+            expected_run = current
+        elif current != expected_run:
+            _generation_restart_proof(expected_run, current, anchor_at)
+            raise _GenerationUpstreamDeferred("AUTOMATIC_RESTART_OBSERVED")
+
     def loaded_check(unit: str, candidate: bool) -> None:
         _need(unit == _UNIT and candidate, "OBSERVER_GENERATION_LOADED_SCOPE")
-        _identity(root)
+        _identity(root, expected_restarts=expected_run["restarts"] if expected_run else 0)
 
     def read_db(*, rollback: bool = False) -> dict[str, Any]:
         return _db(root, session, include_bridges=True, rollback_history=rollback)
@@ -1484,10 +1653,20 @@ def _run_fresh_observer_generation(
         commit=root.name, old=old, new=new, preflight=preflight, loaded_check=loaded_check,
         signed_check=None, neighbor_check=check_neighbors, prior_commit=plan["baseline"],
         scope_check=scope_check, rollback_scope_check=rollback_scope,
+        generation_check=generation_check,
     )
 
     def record(phase: str) -> None:
-        ledger.record(phase)
+        nonlocal anchor, anchor_at
+        if phase == "GENERATION_LOADED":
+            current = _generation_invocation(root)
+            _need(current is not None and current == expected_run,
+                  "OBSERVER_GENERATION_LOAD_RECEIPT")
+            ledger.record(phase, invocation=current)
+            anchor = current
+            anchor_at = datetime.now(UTC)
+        else:
+            ledger.record(phase)
 
     preflight()
     if progress.rollback_started:
@@ -1496,6 +1675,21 @@ def _run_fresh_observer_generation(
             phases=[row["phase"] for row in events],
         )
         return "COMPONENT_GENERATION_ROLLED_BACK"
+    # Do not accept a new PID until its exact automatic restart is proved.
+    # This is read-only, under the same release lock, before any actuator call.
+    current = _generation_invocation(root) if progress.selected_committed else None
+    restart = None
+    if current is not None and anchor is not None:
+        if current["identity"] != anchor["identity"]:
+            restart = _generation_restart_proof(anchor, current, anchor_at)
+        else:
+            _need(current["restarts"] == anchor["restarts"]
+                  and (anchor.get("invocation_id") is None or current == anchor),
+                  "OBSERVER_GENERATION_INVOCATION_DRIFT")
+    elif current is not None:
+        _need(current["restarts"] == 0 and not progress.accepted,
+              "OBSERVER_GENERATION_UNATTESTED_RESTART")
+    expected_run = current
     selected = select_component_generation(
         binding, boot_state=boot_state, record=record,
         intent_exists=progress.intent_exists, selected_committed=progress.selected_committed,
@@ -1508,12 +1702,67 @@ def _run_fresh_observer_generation(
               and reconciled["phase"] == "GENERATION_START_RECONCILED:" + observed[0]
               and reconciled["evidence"]["exit_identity"] == observed[1],
               "OBSERVER_GENERATION_RECONCILED_INVOCATION_DRIFT")
+    if restart is not None:
+        assert current is not None
+        restarted_at = datetime.fromtimestamp(restart["started_us"]/1_000_000, tz=UTC)
+        source = _read_probe(root, _SOURCE_PROBE)
+        target = source["session"]
+        _need(source["source_commit"] == producer and source["state"] == "ACTIVE"
+              and source["advisory_owner_count"] == 1, "OBSERVER_GENERATION_RECOVERY_SOURCE")
+        if not _five_cursors_ready(source, {"session": target}, producer, datetime.now(UTC)):
+            if not progress.accepted:
+                ledger.record("GENERATION_BEHAVIOR_DEFERRED:UPSTREAM_CURSORS_NOT_READY")
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        recovered = (read_db() if target == session else
+                     _generation_recovery_db(root, target, session))
+        # A fresh worker may still be waiting for its mandatory future boundary.
+        # Incomplete evidence is not a technical rollback or permission to start.
+        if not recovered["rows"] or recovered["owner_count"] == 0:
+            if not progress.accepted:
+                ledger.record("GENERATION_BEHAVIOR_DEFERRED:RECOVERY_BOOTSTRAP_PENDING")
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        if target != session:
+            recovered_cutover = gap.validate_epoch_recovery(
+                recovered, initial, previous, producer=producer, payload=root.name,
+                cutover=cutover, restarted_at=restarted_at,
+            )
+        else:
+            recovered_cutover = cutover
+            gap.validate_sample(
+                recovered, initial, previous, session=session, producer=producer,
+                payload=root.name, cutover=cutover, startup=False, technical_retained=True,
+            )
+        owners = _observer_socket_owners(recovered["owner_pids"])
+        _need(len(owners) == recovered["owner_count"] == recovered["observer_locks"] == 1
+              and all(all(row.get(k) == current["identity"][k] for k in current["identity"])
+                      for row in owners)
+              and recovered["bridge_rows"] == initial["bridge_rows"]
+              and _generation_invocation(root) == current,
+              "OBSERVER_GENERATION_RECOVERY_OWNER")
+        historical.SOURCE_SESSION = target
+        ready, _ = historical._status_for_startup(restarted_at)
+        if not ready:
+            if not progress.accepted:
+                ledger.record("GENERATION_BEHAVIOR_DEFERRED:RECOVERY_NOT_READY")
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        preflight()
+        if not progress.accepted:
+            ledger.record("GENERATION_RECOVERY_VERIFIED", snapshot=recovered,
+                          invocation=current, restart=restart,
+                          restarted_at=restarted_at.isoformat())
+        if target != session:
+            initial = {k: v for k, v in recovered.items() if k != "recovery"}
+        previous = {k: v for k, v in recovered.items() if k != "recovery"}
+        session, cutover, invocation_cutover = target, recovered_cutover, restarted_at
+        anchor, anchor_at = current, datetime.now(UTC)
+
     if progress.accepted:
-        _need(selected.running, "OBSERVER_GENERATION_ACCEPTED_PROCESS_ABSENT")
-        receipt = events[-1]["evidence"]["receipt"]
-        _need(receipt["identity"] == _identity(root), "OBSERVER_GENERATION_ACCEPTED_IDENTITY")
+        _need(selected.running and current is not None, "OBSERVER_GENERATION_ACCEPTED_PROCESS_ABSENT")
         scope_check()
-        validate_db(read_db(), startup=False)
+        db = read_db()
+        validate_db(db, startup=False)
+        _need(_generation_invocation(root) == current, "OBSERVER_GENERATION_ACCEPTED_IDENTITY")
+        # Historical acceptance is not rewritten. Current proof is separate.
         return "COMPONENT_ALREADY_ACCEPTED"
 
     # A source may have ended while software was selected but not started.
@@ -1586,11 +1835,19 @@ def _run_fresh_observer_generation(
         raise
     if result == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED":
         return result
-    identity = _identity(root)
+    assert expected_run is not None
+    identity = expected_run["identity"]
 
     def collect(*, startup: bool) -> tuple[dict[str, Any], dict[str, Any], bool]:
+        nonlocal anchor_at
+        current_run = _generation_invocation(root)
+        _need(current_run is not None, "OBSERVER_GENERATION_PROCESS_ABSENT")
+        assert current_run is not None
+        if current_run != expected_run:
+            assert expected_run is not None
+            _generation_restart_proof(expected_run, current_run, anchor_at)
+            raise _GenerationUpstreamDeferred("AUTOMATIC_RESTART_OBSERVED")
         binding.verify(candidate=True)
-        _need(_identity(root) == identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
         check_neighbors(neighbors)
         scope_check()
         db = read_db()
@@ -1599,7 +1856,7 @@ def _run_fresh_observer_generation(
               and all(all(row.get(k) == identity[k] for k in identity) for row in owners),
               "OBSERVER_GENERATION_SOCKET_OWNER_DRIFT")
         progressed = validate_db(db, startup=startup)
-        ready, status = historical._status_for_startup(cutover) if startup else (
+        ready, status = historical._status_for_startup(invocation_cutover) if startup else (
             False, json.loads(historical._STATUS.read_bytes())
         )
         if not startup:
@@ -1608,16 +1865,17 @@ def _run_fresh_observer_generation(
             status.get("state") == "DEGRADED_WAITING_CLOSED_REF"
         ):
             historical._assert_degraded_fence(db, status)
-        _need(_identity(root) == identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
+        _need(_generation_invocation(root) == expected_run, "OBSERVER_GENERATION_PROCESS_DRIFT")
         sample = {
             "identity": identity, "owners": owners, "owner_count": db["owner_count"],
             "financial": db["financial"], "financial_counts": db["counts"],
             "observer_ready": ready,
         }
         ledger.record("GENERATION_STARTUP_SAMPLE" if startup else "GENERATION_STABILITY_SAMPLE",
-                      sample=sample, checkpoint={k: db[k] for k in (
+                      sample=sample, invocation=expected_run, checkpoint={k: db[k] for k in (
                           "rows", "transitions", "boundaries",
                       )})
+        anchor_at = datetime.now(UTC)
         return sample, db, progressed
 
     try:
@@ -1657,7 +1915,7 @@ def _run_fresh_observer_generation(
             time.sleep(timing.sample_seconds)
         log = subprocess.run([
             "/usr/bin/journalctl", "-b", "-u", _UNIT, "_PID=" + str(identity["pid"]),
-            "--since", cutover.strftime("%Y-%m-%d %H:%M:%S UTC"), "--no-pager",
+            "--since", invocation_cutover.strftime("%Y-%m-%d %H:%M:%S UTC"), "--no-pager",
         ], capture_output=True, text=True, timeout=20)
         _need(log.returncode == 0 and not re.search(
             r"NativeSourceProofUnavailable|status=4[23]|Main process exited|"
@@ -1673,7 +1931,7 @@ def _run_fresh_observer_generation(
         ledger.record("GENERATION_RUNTIME_ACCEPTED", receipt={
             **window.receipt(), **recovery, "state": "OBSERVER_FRESH_GENERATION_PASS",
             "selected_commit": root.name, "loaded_commit": root.name, "identity": identity,
-            "source_session": session, "producer": producer,
+            "invocation": expected_run, "source_session": session, "producer": producer,
             "historical_session": plan["source_session"], "cutover": cutover.isoformat(),
             "last_checkpoints": db["rows"], "transitions": db["transitions"],
             "history": db["history"], "neighbors_unchanged": True,
