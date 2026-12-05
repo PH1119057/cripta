@@ -101,7 +101,7 @@ def prove_automatic_restart(
     *, unit: str, prior: dict[str, Any], current: dict[str, Any],
     observed_us: int, records: list[dict[str, Any]], allowed_exit: int,
 ) -> dict[str, Any]:
-    """Prove one exact automatic restart, not a permission to start a unit."""
+    """Prove the entire bounded automatic restart chain, never start a unit."""
     def hex_id(value: object) -> bool:
         return (isinstance(value, str)
                 and re.fullmatch(r"[0-9a-f]{32}", value) is not None
@@ -116,7 +116,7 @@ def prove_automatic_restart(
           and type(old["start_ticks"]) is int and type(new["start_ticks"]) is int
           and 0 < old["start_ticks"] < new["start_ticks"]
           and type(count) is int and type(prior["restarts"]) is int
-          and count == prior["restarts"] + 1 and prior["restarts"] >= 0
+          and count > prior["restarts"] >= 0
           and hex_id(boot) and hex_id(invocation)
           and type(current["started_us"]) is int and current["started_us"] > 0
           and type(observed_us) is int and observed_us > 0
@@ -137,25 +137,47 @@ def prove_automatic_restart(
             _need(row.get("UNIT") == unit, "AUTOMATIC_RESTART_UNIT")
             manager.append(row)
     manager.sort(key=lambda row: int(row["__MONOTONIC_TIMESTAMP"]))
-    _need(len(manager) == 3, "AUTOMATIC_RESTART_MANAGER_CHAIN")
-    exit_row, restart_row, start_row = manager
-    old_invocation = exit_row.get("INVOCATION_ID")
-    _need(hex_id(old_invocation) and old_invocation != invocation
-          and exit_row.get("MESSAGE_ID") == "98e322203f7a4ed290d09fe03c09fe15"
-          and exit_row.get("EXIT_CODE") == "exited"
-          and exit_row.get("EXIT_STATUS") == str(allowed_exit)
-          and restart_row.get("MESSAGE_ID") == "5eb03494b6584870a536b337290809b3"
-          and restart_row.get("INVOCATION_ID") == old_invocation
-          and restart_row.get("N_RESTARTS") == str(count)
-          and start_row.get("MESSAGE_ID") == "39f53479d3a045ac8e11786248231fbf"
-          and start_row.get("INVOCATION_ID") == invocation
-          and int(exit_row["__MONOTONIC_TIMESTAMP"])
-          < int(restart_row["__MONOTONIC_TIMESTAMP"]) < current["started_us"]
-          <= int(start_row["__MONOTONIC_TIMESTAMP"])
-          and int(exit_row["__REALTIME_TIMESTAMP"])
-          < int(restart_row["__REALTIME_TIMESTAMP"])
-          <= int(start_row["__REALTIME_TIMESTAMP"]),
-          "AUTOMATIC_RESTART_EXIT_CHAIN")
+    delta = count - prior["restarts"]
+    _need(len(manager) == 3 * delta, "AUTOMATIC_RESTART_MANAGER_CHAIN")
+    old_invocation = manager[0].get("INVOCATION_ID")
+    _need(hex_id(old_invocation), "AUTOMATIC_RESTART_PRIOR_INVOCATION")
+    expected_invocation = old_invocation
+    seen = {old_invocation}
+    previous_monotonic = 0
+    previous_realtime = observed_us
+    chain = []
+    for offset in range(delta):
+        exit_row, restart_row, start_row = manager[3*offset:3*offset+3]
+        next_invocation = start_row.get("INVOCATION_ID")
+        times = [int(row["__MONOTONIC_TIMESTAMP"])
+                 for row in (exit_row, restart_row, start_row)]
+        wall = [int(row["__REALTIME_TIMESTAMP"])
+                for row in (exit_row, restart_row, start_row)]
+        expected_count = prior["restarts"] + offset + 1
+        _need(hex_id(next_invocation) and next_invocation not in seen
+              and exit_row.get("INVOCATION_ID") == expected_invocation
+              and exit_row.get("MESSAGE_ID") == "98e322203f7a4ed290d09fe03c09fe15"
+              and exit_row.get("EXIT_CODE") == "exited"
+              and exit_row.get("EXIT_STATUS") == str(allowed_exit)
+              and restart_row.get("MESSAGE_ID") == "5eb03494b6584870a536b337290809b3"
+              and restart_row.get("INVOCATION_ID") == expected_invocation
+              and restart_row.get("N_RESTARTS") == str(expected_count)
+              and start_row.get("MESSAGE_ID") == "39f53479d3a045ac8e11786248231fbf"
+              and previous_monotonic < times[0] < times[1] < times[2]
+              and previous_realtime < wall[0] < wall[1] <= wall[2],
+              "AUTOMATIC_RESTART_EXIT_CHAIN")
+        chain.append({
+            "prior_invocation_id": expected_invocation, "current_invocation_id": next_invocation,
+            "restarts": expected_count, "exit_us": wall[0], "started_us": wall[2],
+        })
+        seen.add(next_invocation)
+        expected_invocation = next_invocation
+        previous_monotonic, previous_realtime = times[2], wall[2]
+    _need(expected_invocation == invocation
+          and int(manager[-2]["__MONOTONIC_TIMESTAMP"]) < current["started_us"]
+          <= int(manager[-1]["__MONOTONIC_TIMESTAMP"]),
+          "AUTOMATIC_RESTART_FINAL_INVOCATION")
+    exit_row = manager[0]
     if prior.get("invocation_id") is not None:
         _need(prior["invocation_id"] == old_invocation and prior.get("boot_id") == boot
               and type(prior.get("started_us")) is int
@@ -172,8 +194,9 @@ def prove_automatic_restart(
     return {
         "prior_invocation_id": old_invocation, "current_invocation_id": invocation,
         "boot_id": boot, "exit_status": allowed_exit, "restarts": count,
-        "exit_us": int(exit_row["__REALTIME_TIMESTAMP"]),
-        "started_us": int(start_row["__REALTIME_TIMESTAMP"]),
+        "exit_us": chain[-1]["exit_us"],
+        "started_us": chain[-1]["started_us"],
+        "chain": chain,
     }
 
 
