@@ -90,3 +90,17 @@ def test_generation_rollback_terminal_order():
     assert runtime.generation_progress(phases).rolled_back
     with pytest.raises(runtime.ComponentTransitionBlocked):
         runtime.generation_progress(phases + ["GENERATION_LOADED"])
+
+
+def test_generation_repin_only_before_unresolved_start_or_loaded():
+    start = ["GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT",
+             "GENERATION_SELECTED"]
+    repin = "GENERATION_EPOCH_REPINNED"
+    assert runtime.generation_progress(start + [repin]).selected_committed
+    for phase in ("GENERATION_START_INTENT", "GENERATION_LOADED"):
+        with pytest.raises(runtime.ComponentTransitionBlocked):
+            runtime.generation_progress(start + [phase, repin])
+    recovered = start + ["GENERATION_START_INTENT",
+                         "GENERATION_START_RECONCILED:UPSTREAM_NOT_READY", repin]
+    progress = runtime.generation_progress(recovered)
+    assert not progress.start_intent_exists and progress.failed_start_reconciled

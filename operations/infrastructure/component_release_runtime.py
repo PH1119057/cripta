@@ -950,6 +950,8 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         elif phase == "GENERATION_SELECTED":
             _need(binding_intent and not selected, "GENERATION_JOURNAL_SELECTION_ORDER")
             selected = True
+        elif phase == "GENERATION_EPOCH_REPINNED":
+            _need(selected and not started and not loaded, "GENERATION_JOURNAL_REPIN_ORDER")
         elif re.fullmatch(r"GENERATION_ACTIVATION_DEFERRED:[A-Z][A-Z0-9_]{2,139}", phase):
             _need(selected and not started and not loaded, "GENERATION_JOURNAL_DEFERRAL_ORDER")
         elif phase == "GENERATION_START_INTENT":

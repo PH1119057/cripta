@@ -1299,6 +1299,10 @@ def _generation_snapshot_hash(db: dict[str, Any]) -> str:
     return _hash(_json({k: v for k, v in db.items() if k not in ("counts", "financial")}))
 
 
+class _GenerationUpstreamDeferred(RuntimeError):
+    """Known dependency/read failure, never a candidate regression."""
+
+
 def _generation_failure_deferral(root: Path, cutover: datetime) -> str | None:
     """Only a proved stopped worker's typed functional refusal is deferred."""
     raw = ObserverUnitBindings._ctl(
@@ -1310,7 +1314,10 @@ def _generation_failure_deferral(root: Path, cutover: datetime) -> str | None:
             and state.get("ActiveState") == state.get("SubState") == "failed"
             and state.get("ExecMainCode") == "1" and state.get("ExecMainStatus") == "42"):
         return None
-    status = json.loads(historical._STATUS.read_bytes())
+    try:
+        status = json.loads(historical._STATUS.read_bytes())
+    except FileNotFoundError:
+        return None
     if not (status.get("source_commit") == root.name and status.get("state") == "BLOCKED"
             and status.get("observer_ready") is False and status.get("trading_effect") == "NONE"
             and gap.stamp(status["updated_at"]) >= cutover):
@@ -1375,24 +1382,37 @@ def _run_fresh_observer_generation(
     _need(git_bytes("show", saved["reviewed_main"] + ":" + _REQUEST) == raw,
           "OBSERVER_GENERATION_REQUEST_DRIFT")
     initial = saved["initial"]
-    session = initial["source"][0]
     producer = plan["producer"]
-    gap.validate_fresh_generation_baseline(
-        initial, saved["retained"], session=session, previous_session=plan["source_session"],
-        producer=producer, payload=root.name,
-    )
-    historical.SOURCE_SESSION = session
-    historical.PAYLOAD = root.name
-    historical._GAP = gap
     cutover = gap.stamp(saved["cutover"])
     neighbors = saved["neighbors"]
     boot_state = saved["boot_state"]
     progress = generation_progress([row["phase"] for row in events])
+
+    def validate_repin(candidate: dict[str, Any], prior: dict[str, Any]) -> None:
+        gap.validate_fresh_generation_baseline(
+            candidate, saved["retained"], session=candidate["source"][0],
+            previous_session=plan["source_session"], producer=producer, payload=root.name,
+        )
+        _need(candidate["history"] == prior["history"] and candidate["prior"] == prior["prior"],
+              "OBSERVER_GENERATION_REPIN_HISTORY_DRIFT")
+
+    gap.validate_fresh_generation_baseline(
+        initial, saved["retained"], session=initial["source"][0],
+        previous_session=plan["source_session"], producer=producer, payload=root.name,
+    )
     previous = initial
     for event in events:
-        if event["phase"] in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
+        if event["phase"] == "GENERATION_EPOCH_REPINNED":
+            candidate = event["evidence"]["initial"]
+            _need(not previous["rows"], "OBSERVER_GENERATION_REPIN_AFTER_BOOTSTRAP")
+            validate_repin(candidate, initial)
+            initial = previous = candidate
+        elif event["phase"] in {"GENERATION_STARTUP_SAMPLE", "GENERATION_STABILITY_SAMPLE"}:
             previous = {**initial, **event["evidence"]["checkpoint"]}
-    last_identity: dict[str, Any] | None = None
+    session = initial["source"][0]
+    historical.SOURCE_SESSION = session
+    historical.PAYLOAD = root.name
+    historical._GAP = gap
 
     def check_neighbors(prior: object) -> None:
         _need(_protected_neighbors(sub) == prior, "OBSERVER_GENERATION_NEIGHBOR_DRIFT")
@@ -1427,8 +1447,25 @@ def _run_fresh_observer_generation(
         previous = db
         return progressed
 
+    def source_admission() -> str | None:
+        try:
+            source = _read_probe(root, _SOURCE_PROBE)
+        except RuntimeError as exc:
+            if str(exc) == "COMPONENT_HOST_OBSERVER_DB_READ_TIMEOUT":
+                return "UPSTREAM_READ_TIMEOUT"
+            raise
+        if source.get("session") != session:
+            return "UPSTREAM_EPOCH_CHANGED"
+        _need(source.get("state") == "ACTIVE" and source.get("source_commit") == producer
+              and source.get("advisory_owner_count") == 1, "OBSERVER_GENERATION_SOURCE_IDENTITY")
+        if not _five_cursors_ready(source, {"session": session}, producer, datetime.now(UTC)):
+            return "UPSTREAM_CURSORS_NOT_READY"
+        return None
+
     def scope_check() -> None:
-        _check_source(root, session, producer)
+        reason = source_admission()
+        if reason is not None:
+            raise _GenerationUpstreamDeferred(reason)
 
     def rollback_scope() -> None:
         validate_db(read_db(rollback=True), startup=True, contained=True)
@@ -1462,21 +1499,42 @@ def _run_fresh_observer_generation(
         validate_db(read_db(), startup=False)
         return "COMPONENT_ALREADY_ACCEPTED"
 
+    # A source may have ended while software was selected but not started.
+    # Re-pin only before ANY current-epoch checkpoint or unresolved start.
+    # The original GAP and all previous epoch rows remain immutable.
+    if not selected.running and not progress.start_intent_exists and not progress.loaded_observed:
+        reason = source_admission()
+        if reason == "UPSTREAM_EPOCH_CHANGED":
+            proof = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
+                "__PINNED_SOURCE_SESSION__", json.dumps(plan["source_session"]),
+            ))
+            _need(_retained_source_terminal_gap(proof, plan["source_session"], producer),
+                  "OBSERVER_GENERATION_REPIN_SOURCE")
+            current = next(row[0] for row in proof["rows"] if row[2] == "ACTIVE")
+            candidate = _db(root, current, include_bridges=True)
+            _need(not previous["rows"], "OBSERVER_GENERATION_REPIN_AFTER_BOOTSTRAP")
+            validate_repin(candidate, initial)
+            ledger.record("GENERATION_EPOCH_REPINNED", initial=candidate)
+            initial = previous = candidate
+            session = current
+            historical.SOURCE_SESSION = session
+
     def admit() -> str | None:
-        source = _read_probe(root, _SOURCE_PROBE)
-        if source.get("session") != session:
-            return "UPSTREAM_EPOCH_CHANGED"
-        _need(source.get("state") == "ACTIVE" and source.get("source_commit") == producer
-              and source.get("advisory_owner_count") == 1, "OBSERVER_GENERATION_SOURCE_IDENTITY")
-        if not _five_cursors_ready(source, {"session": session}, producer, datetime.now(UTC)):
-            return "UPSTREAM_CURSORS_NOT_READY"
+        reason = source_admission()
+        if reason is not None:
+            return reason
         db = read_db()
         validate_db(db, startup=True, contained=True)
         _need(not db["rows"], "OBSERVER_GENERATION_UNEXPECTED_PRESTART_CURSOR")
         return None
 
     def deferred_failure() -> bool:
-        reason = _generation_failure_deferral(root, cutover)
+        _, rows = ledger.read()
+        attempts = [gap.stamp(row["at"]) for row in rows
+                    if row["phase"] in {"GENERATION_START_INTENT", "GENERATION_LOADED"}]
+        # A status from a previous failed invocation cannot reconcile the
+        # current start intent. The current manager also has to prove exit 42.
+        reason = _generation_failure_deferral(root, max([cutover, *attempts]))
         if reason is None:
             return False
         actual = read_component_generation(binding, boot_state=boot_state)
@@ -1506,11 +1564,10 @@ def _run_fresh_observer_generation(
     if result == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED":
         return result
     identity = _identity(root)
-    last_identity = identity
 
     def collect(*, startup: bool) -> tuple[dict[str, Any], dict[str, Any], bool]:
         binding.verify(candidate=True)
-        _need(_identity(root) == last_identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
+        _need(_identity(root) == identity, "OBSERVER_GENERATION_PROCESS_DRIFT")
         check_neighbors(neighbors)
         scope_check()
         db = read_db()
@@ -1593,6 +1650,9 @@ def _run_fresh_observer_generation(
             "financial_mutation": False, "exchange_readiness": "NOT_CHECKED",
         })
         return "COMPONENT_RUNTIME_ACCEPTED"
+    except _GenerationUpstreamDeferred as exc:
+        ledger.record("GENERATION_BEHAVIOR_DEFERRED:" + str(exc))
+        return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
     except gap.GapEvidenceBlocked as exc:
         # A proven lineage/provenance failure is a technical failure, not
         # an Exchange gate. The generic rail restores the exact prior unit.
