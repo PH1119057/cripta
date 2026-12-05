@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -132,6 +136,142 @@ class ClosureTests(unittest.TestCase):
         root = self.seal()
         with self.assertRaisesRegex(dep.DependencyClosureBlocked, "LOADER"):
             dep.verify_loaded(root, os.getpid())
+
+
+    def package_recipe(self):
+        cache = self.root / "packages"
+        cache.mkdir(mode=0o700)
+        deb_root = self.root / "deb"
+        (deb_root / "DEBIAN").mkdir(parents=True)
+        (deb_root / "DEBIAN").chmod(0o755)
+        (deb_root / "DEBIAN/control").write_text(
+            "Package: cripta-fixture\nVersion: 1\nArchitecture: all\n"
+            "Maintainer: Test <test@example.invalid>\nDescription: Test only\n"
+        )
+        (deb_root / "DEBIAN/control").chmod(0o644)
+        recipe = {}
+        for name, data in self.files.items():
+            if name == dep._LAUNCHER:
+                continue
+            if name.endswith(".py"):
+                recipe[name] = ["fixture.whl", "a.py"]
+            else:
+                recipe[name] = ["fixture.deb", name]
+                path = deb_root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(deb_root),
+                        str(cache / "fixture.deb")], check=True, capture_output=True)
+        with zipfile.ZipFile(cache / "fixture.whl", "w") as archive:
+            archive.writestr("a.py", self.files["usr/lib/python3.12/site-packages/a.py"])
+        for path in cache.iterdir():
+            path.chmod(0o600)
+        manifest = json.loads(self.manifest)
+        manifest["inputs"] = {p.name: dep.digest(p.read_bytes()) for p in cache.iterdir()}
+        return cache, manifest, recipe
+
+    def materialize(self, cache, manifest, recipe):
+        raw = dep.canonical(manifest)
+        mapping = dep.canonical(recipe)
+        return dep.materialize_packages(
+            cache, self.parent, raw, dep.digest(raw), mapping, dep.digest(mapping),
+            owner_uid=self.uid,
+        )
+
+    def test_reviewed_deb_wheel_materialization_and_reuse(self):
+        cache, manifest, recipe = self.package_recipe()
+        root = self.materialize(cache, manifest, recipe)
+        self.assertEqual(root, self.materialize(cache, manifest, recipe))
+        for name, data in self.files.items():
+            self.assertEqual(data, (root / name).read_bytes())
+        self.assertEqual([root], list(self.parent.iterdir()))
+
+    def test_package_tamper_and_missing_member_fail_before_publish(self):
+        cache, manifest, recipe = self.package_recipe()
+        wheel = cache / "fixture.whl"
+        original = wheel.read_bytes()
+        wheel.write_bytes(b"tampered")
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_BYTES"):
+            self.materialize(cache, manifest, recipe)
+        wheel.write_bytes(original)
+        recipe["usr/lib/python3.12/site-packages/a.py"][1] = "missing.py"
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_MEMBER_MISSING"):
+            self.materialize(cache, manifest, recipe)
+        self.assertEqual([], list(self.parent.iterdir()))
+
+    def test_duplicate_and_symlink_wheel_members_rejected(self):
+        cache, manifest, recipe = self.package_recipe()
+        path = cache / "fixture.whl"
+        for duplicate in (False, True):
+            with zipfile.ZipFile(path, "w") as archive:
+                if duplicate:
+                    archive.writestr("a.py", b"answer = 42\n")
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        archive.writestr("a.py", b"answer = 42\n")
+                else:
+                    info = zipfile.ZipInfo("a.py")
+                    info.create_system = 3
+                    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    archive.writestr(info, b"answer = 42\n")
+            manifest["inputs"][path.name] = dep.digest(path.read_bytes())
+            with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_MEMBER"):
+                self.materialize(cache, manifest, recipe)
+        self.assertEqual([], list(self.parent.iterdir()))
+
+    def test_recipe_and_output_hash_are_independently_required(self):
+        cache, manifest, recipe = self.package_recipe()
+        raw = dep.canonical(manifest)
+        mapping = dep.canonical(recipe)
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "RECIPE_DIGEST"):
+            dep.materialize_packages(cache, self.parent, raw, dep.digest(raw),
+                                     mapping, "f" * 64, owner_uid=self.uid)
+        name = "usr/lib/python3.12/site-packages/a.py"
+        manifest["files"][name]["sha256"] = "f" * 64
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_OUTPUT_BYTES"):
+            self.materialize(cache, manifest, recipe)
+        recipe.pop(name)
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "RECIPE_FILE_SET"):
+            self.materialize(cache, manifest, recipe)
+        self.assertEqual([], list(self.parent.iterdir()))
+
+    def test_reviewed_alias_and_writer_adapter(self):
+        cache, manifest, recipe = self.package_recipe()
+        alias = "usr/lib/x86_64-linux-gnu/loader-alias.so"
+        loader = dep._LOADER
+        recipe[alias] = recipe[loader]
+        manifest["files"][alias] = manifest["files"][loader]
+        raw, mapping = dep.canonical(manifest), dep.canonical(recipe)
+        writer = Mock()
+        adapter = dep.DependencyRegistryWriter(writer, self.parent, owner_uid=self.uid)
+        root = adapter.prepare_reviewed_packages(
+            cache, raw, dep.digest(raw), mapping, dep.digest(mapping),
+        )
+        self.assertEqual(self.files[loader], (root / alias).read_bytes())
+        self.assertNotEqual((root / alias).stat().st_ino, (root / loader).stat().st_ino)
+        writer.prepare.assert_not_called()
+
+    def test_invalid_archive_and_missing_input(self):
+        cache, manifest, recipe = self.package_recipe()
+        wheel = cache / "fixture.whl"
+        wheel.write_bytes(b"not a zip")
+        manifest["inputs"][wheel.name] = dep.digest(wheel.read_bytes())
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_DECODE"):
+            self.materialize(cache, manifest, recipe)
+        wheel.unlink()
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_FILE"):
+            self.materialize(cache, manifest, recipe)
+        self.assertEqual([], list(self.parent.iterdir()))
+
+    def test_package_input_link_rejected(self):
+        cache, manifest, recipe = self.package_recipe()
+        path = cache / "fixture.whl"
+        elsewhere = self.root / "external.whl"
+        path.rename(elsewhere)
+        path.symlink_to(elsewhere)
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "PACKAGE_FILE"):
+            self.materialize(cache, manifest, recipe)
+        self.assertEqual([], list(self.parent.iterdir()))
 
 
 if __name__ == "__main__":

@@ -371,6 +371,8 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
             "RESEARCH §8.1",
             "runtime не зависит напрямую от research artifacts",
             "SentinelX",
+            "PRE_OWNER_BLOCKER_GATE",
+            "SENTINEL_POLICY_GAP",
             "DOCS",
             "CORE",
             "RESEARCH",
@@ -393,6 +395,97 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
     assert "derived UI bootstrap artifact" in index
     assert len(ACTIVE_PROJECT_SOURCE_FAMILIES) == 11
 
+
+def test_pre_owner_blocker_gate_requires_recovery_before_escalation() -> None:
+    interaction = _read("docs/CHATGPT_INTERACTION_RULES_RU.md")
+    development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
+    work = _read("docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md")
+    index = _read("docs/DOCUMENTATION_INDEX_RU.md")
+    readme = _read("README.md")
+    agents = _read("AGENTS.md")
+    bootstrap = _read("operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt")
+
+    for content in (interaction, development, work, index, readme, agents, bootstrap):
+        assert "PRE_OWNER_BLOCKER_GATE" in content
+    for content in (interaction, development, index, readme, agents, bootstrap):
+        assert "SENTINEL_POLICY_GAP" in content
+    for content in (interaction, development, work, index, readme, agents, bootstrap):
+        for token in ("STOP_OPERATION", "STOP_RELEASE", "TERMINAL_HARD_STOP"):
+            assert token in content
+
+    meta_gate = interaction.split("### PRE_OWNER_BLOCKER_GATE", 1)[1].split("# 12.", 1)[0]
+    assert "OWNER_REPORT_PENDING=YES" in meta_gate
+    assert "CANON_READ_RECEIPT" in meta_gate
+    assert "не заменяет исполнение" in meta_gate
+    assert "Не откладывать safety notification" in meta_gate
+    policy = development.split("## 19.5 ", 1)[1].split("### 19.5.1 ", 1)[0]
+    assert "не спрашивает повторное согласие" in policy
+    assert "structured allowlist repair" in policy
+    for marker in (
+        "dry_run=true",
+        "dry_run=false",
+        'validator_preset="yaml"',
+        'sentinel_restart(service="sentinelx-cloud-core")',
+        'sentinel_capabilities(detail="full")',
+        "Не регистрировать wildcard",
+        "Не изменять policy для обхода",
+    ):
+        assert marker in policy
+    retry = development.split("## 19.6 ", 1)[1].split("### 19.6.2 ", 1)[0]
+    assert "не расширять policy самостоятельно" not in retry
+
+
+def test_pre_owner_blocker_gate_transitions_and_stops_are_scoped() -> None:
+    development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
+    states = development.split("### 19.6.3 ", 1)[1].split("### 19.6.4 ", 1)[0]
+    gate = development.split("### 19.6.4 ", 1)[1].split("## 20.", 1)[0]
+    expected = (
+        "TOOL_TRANSIENT",
+        "SENTINEL_POLICY_GAP",
+        "UNIX_PERMISSION_GAP",
+        "APPLICATION_BLOCKED",
+        "SECURITY_DENIED_EXACT_PATH",
+        "OUTCOME_UNKNOWN",
+        "OWNER_ACTION_REQUIRED",
+        "TERMINAL_HARD_STOP",
+        "COMPLETED",
+    )
+    assert states.split("```text\n", 1)[1].split("\n```", 1)[0].splitlines() == list(expected)
+    assert "terminal tokens" not in states
+    assert "`SECURITY_DENIED`, `BLOCKED_UPSTREAM_OPENAI`" in states
+    assert "не переименовывать runtime/API/DB identifiers" in states
+    transitions = {
+        "TOOL_TRANSIENT": "Reconcile target, then automatic bounded retry",
+        "SENTINEL_POLICY_GAP": "Approved narrow §19.5 repair, readback, continue",
+        "UNIX_PERMISSION_GAP": "Verify actor/path/permission contract",
+        "APPLICATION_BLOCKED": "Reproduce and repair defect",
+        "SECURITY_DENIED_EXACT_PATH": "No automatic retry/bypass; independent work",
+        "OUTCOME_UNKNOWN": "Reconciliation only; no duplicate mutation",
+        "RECOVERY_PASS": "Continue original task",
+        "RECOVERY_EXHAUSTED": "Check remaining mandatory dependency, independent stages",
+    }
+    for token, action in transitions.items():
+        assert f"| {token} | {action}" in gate
+    for marker in (
+        "SENTINEL_POLICY_GAP != OWNER_ACTION_REQUIRED",
+        "SECURITY_DENIED_EXACT_PATH != GLOBAL_HARD_STOP",
+        "FIXABLE_FAILURE != TERMINAL_STATUS",
+        "RECOVERY_PASS != TASK_COMPLETED",
+        "CANON_READ != CANON_EXECUTED",
+        "ALL_ACCEPTANCE_GATES_PASS -> COMPLETED",
+        "RECOVERY_EXHAUSTED + MANDATORY_DEPENDENCY",
+        "OWNER_ACTION_REQUIRED=YES",
+        "немедленный STOP",
+        "не повторяется автоматически",
+        "Before interruption",
+    ):
+        assert marker in gate
+    bootstrap = _read("operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt")
+    stop = bootstrap.split("## 8. ОБЯЗАТЕЛЬНЫЙ STOP", 1)[1]
+    assert "продолжать causal repair" in stop
+    assert "только reconciliation" in stop
+    assert "не выполнять зависимую mutation" in stop
+    assert "RECOVERY_PASS ≠ TASK_COMPLETED" in stop
 
 def test_maintenance_workstream_is_canonical_but_not_claimed_implemented() -> None:
     development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")

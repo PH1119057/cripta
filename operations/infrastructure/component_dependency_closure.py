@@ -6,15 +6,21 @@ directory and dependency parent. No system package, service or DB writes here.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
+import selectors
 import shutil
 import stat
+import subprocess
+import tarfile
 import tempfile
+import time
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 _MANIFEST = "DEPENDENCY_MANIFEST.json"
 _PYTHON = "usr/bin/python3.12"
@@ -192,6 +198,175 @@ def prepare_bundle(
             shutil.rmtree(stage)
 
 
+def _copy_exact(source: BinaryIO, target: BinaryIO, size: int, expected: str, reason: str) -> None:
+    hashed = hashlib.sha256()
+    remaining = size
+    while remaining:
+        block = source.read(min(1024**2, remaining))
+        _need(bool(block), reason)
+        target.write(block)
+        hashed.update(block)
+        remaining -= len(block)
+    _need(not source.read(1) and hashed.hexdigest() == expected, reason)
+
+
+def _snapshot_package(source: Path, target: Path, expected: str, uid: int) -> None:
+    info = source.lstat()
+    _need(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1
+          and not info.st_mode & 0o022 and 0 < info.st_size <= _LIMIT, "PACKAGE_FILE")
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src, target.open("xb") as dst:
+        actual = os.fstat(src.fileno())
+        _need(actual == info, "PACKAGE_FILE")
+        _copy_exact(src, dst, info.st_size, expected, "PACKAGE_BYTES")
+        os.fchmod(dst.fileno(), 0o600)
+
+
+def _deb_payload(package: Path, target: BinaryIO) -> None:
+    """Read only the package data stream; never install or run maintainer scripts."""
+    deadline = time.monotonic() + 120
+    total = 0
+    with subprocess.Popen(
+        ["/usr/bin/dpkg-deb", "--fsys-tarfile", str(package)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    ) as process:
+        assert process.stdout is not None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    left = deadline - time.monotonic()
+                    _need(left > 0 and bool(selector.select(left)), "PACKAGE_TIMEOUT")
+                    block = os.read(process.stdout.fileno(), 1024**2)
+                    if not block:
+                        break
+                    total += len(block)
+                    _need(total <= _LIMIT, "PACKAGE_EXPANSION_LIMIT")
+                    target.write(block)
+            _need(process.wait(timeout=max(0.1, deadline - time.monotonic())) == 0,
+                  "PACKAGE_DECODE")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    target.seek(0)
+
+
+def _output(source: BinaryIO, root: Path, name: str, row: Mapping[str, Any]) -> None:
+    target = root / name
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Inherited ACL/umask must not make a staging parent writable by other actors.
+    for directory in target.parents:
+        if directory == root:
+            break
+        directory.chmod(0o700)
+    with target.open("xb") as dst:
+        _copy_exact(source, dst, row["size"], row["sha256"], "PACKAGE_OUTPUT_BYTES")
+        os.fchmod(dst.fileno(), 0o600)
+
+
+def _extract_selected(
+    package: Path, root: Path, selections: Mapping[str, str], files: Mapping[str, Any],
+    scratch: Path,
+) -> None:
+    # A reviewed alias may select the same regular source member twice. Never
+    # follow an archive link, use archive-supplied target paths, or extractall.
+    outputs: dict[str, list[str]] = {}
+    for target, member_name in selections.items():
+        outputs.setdefault(member_name, []).append(target)
+    names = set(outputs)
+    found: set[str] = set()
+    if package.suffix == ".deb":
+        with tempfile.TemporaryFile(dir=scratch) as expanded:
+            _deb_payload(package, expanded)
+            with tarfile.open(fileobj=expanded, mode="r:") as archive:
+                for index, member in enumerate(archive):
+                    _need(index < 50000, "PACKAGE_MEMBER_LIMIT")
+                    name = member.name.removeprefix("./")
+                    if name not in names:
+                        continue
+                    _need(name not in found and member.type in (tarfile.REGTYPE, tarfile.AREGTYPE),
+                          "PACKAGE_MEMBER")
+                    found.add(name)
+                    for output in outputs[name]:
+                        _need(member.size == files[output]["size"], "PACKAGE_OUTPUT_BYTES")
+                        data = archive.extractfile(member)
+                        _need(data is not None, "PACKAGE_MEMBER")
+                        assert data is not None
+                        with data:
+                            _output(data, root, output, files[output])
+    else:
+        _need(package.suffix == ".whl", "PACKAGE_FORMAT")
+        with zipfile.ZipFile(package) as wheel:
+            _need(len(wheel.infolist()) <= 50000, "PACKAGE_MEMBER_LIMIT")
+            for entry in wheel.infolist():
+                name = entry.filename
+                if name not in names:
+                    continue
+                kind = stat.S_IFMT(entry.external_attr >> 16)
+                _need(name not in found and not entry.is_dir() and not entry.flag_bits & 1
+                      and kind in (0, stat.S_IFREG), "PACKAGE_MEMBER")
+                found.add(name)
+                for output in outputs[name]:
+                    _need(entry.file_size == files[output]["size"], "PACKAGE_OUTPUT_BYTES")
+                    with wheel.open(entry) as data:
+                        _output(data, root, output, files[output])
+    _need(found == names, "PACKAGE_MEMBER_MISSING")
+
+
+def materialize_packages(
+    cache: Path, parent: Path, raw: bytes, expected: str, recipe_raw: bytes,
+    recipe_digest: str, *, owner_uid: int = 0,
+) -> Path:
+    """Build the exact reviewed closure from hash-pinned DEBs and wheels.
+
+    The existing controller must independently admit the Git manifest, recipe,
+    upstream package provenance, cache path and release lock. This verifies
+    the reviewed bytes, not upstream repository signatures. No system install,
+    downloads, package code execution, or production activation takes place.
+    """
+    _need(os.geteuid() == owner_uid, "WRITER_ACTOR")
+    _directory(cache, owner_uid)
+    _directory(parent, owner_uid)
+    files = _records(raw, expected)
+    inputs = json.loads(raw)["inputs"]
+    _need(0 < len(recipe_raw) <= 8 * 1024**2 and digest(recipe_raw) == recipe_digest,
+          "RECIPE_DIGEST")
+    recipe = json.loads(recipe_raw)
+    _need(isinstance(recipe, dict) and canonical(recipe) == recipe_raw
+          and set(recipe) == set(files) - {_LAUNCHER}, "RECIPE_FILE_SET")
+    groups: dict[str, dict[str, str]] = {}
+    for target, row in recipe.items():
+        _need(isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row)
+              and row[0] in inputs and Path(row[0]).suffix in (".deb", ".whl")
+              and _valid_path(row[1]), "RECIPE_MEMBER")
+        groups.setdefault(row[0], {})[target] = row[1]
+    _need(set(groups) == set(inputs), "RECIPE_INPUT_SET")
+    if (parent / expected).exists() or (parent / expected).is_symlink():
+        return verify_bundle(parent, expected, owner_uid=owner_uid)
+    with tempfile.TemporaryDirectory(prefix=".materialize-", dir=parent) as work:
+        scratch = Path(work)
+        scratch.chmod(0o700)
+        payload = scratch / "payload"
+        payload.mkdir(mode=0o700)
+        payload.chmod(0o700)
+        for package, members in sorted(groups.items()):
+            snapshot = scratch / package
+            _need((cache / package).is_file(), "PACKAGE_FILE")
+            _snapshot_package(cache / package, snapshot, inputs[package], owner_uid)
+            try:
+                _extract_selected(snapshot, payload, members, files, scratch)
+            except subprocess.TimeoutExpired:
+                raise DependencyClosureBlocked("COMPONENT_DEPENDENCY_PACKAGE_TIMEOUT") from None
+            except (tarfile.TarError, zipfile.BadZipFile, EOFError):
+                raise DependencyClosureBlocked("COMPONENT_DEPENDENCY_PACKAGE_DECODE") from None
+            snapshot.unlink()
+        with io.BytesIO(LAUNCHER) as launcher:
+            _output(launcher, payload, _LAUNCHER, files[_LAUNCHER])
+        return prepare_bundle(payload, parent, raw, expected, owner_uid=owner_uid)
+
+
 def _ticks(proc: Path) -> str:
     return (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
 
@@ -233,6 +408,14 @@ class DependencyRegistryWriter:
 
     def prepare_dependency(self, source: Path, raw: bytes, expected: str) -> Path:
         return prepare_bundle(source, self.parent, raw, expected, owner_uid=self.owner_uid)
+
+    def prepare_reviewed_packages(
+        self, cache: Path, raw: bytes, expected: str, recipe_raw: bytes, recipe_digest: str,
+    ) -> Path:
+        return materialize_packages(
+            cache, self.parent, raw, expected, recipe_raw, recipe_digest,
+            owner_uid=self.owner_uid,
+        )
 
     def _roots(self, index: bytes | None) -> dict[str, Path]:
         if index is None:

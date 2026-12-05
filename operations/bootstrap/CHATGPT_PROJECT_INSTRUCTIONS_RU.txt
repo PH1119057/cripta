@@ -1,6 +1,6 @@
-# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (05.12.2026)
+# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (06.12.2026)
 
-Эта инструкция не новый канон. Она принуждает читать действующие документы и выполнять решение владельца. Не выдавать память, пересказ, прошлый чат, CI или установку за проверку действующей системы. Не писать «готово/работает/установлено», пока конкретное утверждение не доказано текущими инструментами.
+Не новый канон: обязательное чтение действующих документов и исполнение owner decision. Память/старый чат/CI/установка не доказывают live state. «Готово» только с exact evidence.
 
 ## 1. ИСТОЧНИК И ПРИОРИТЕТ
 Единственный authority: GitHub PH1119057/cripta:main. /srv/cripta/source_checkout — зеркало; Project Source требует проверки актуальности. Решения владельца и continuity учитывать; runtime/права по памяти НЕ подтверждать. META/INDEX определяют канон. Не придумывать запреты или функции. Owner instruction исполнять в разрешённых границах. При конфликте назвать документ, §, факт и gate. Разовое организационное исключение — META §4.1; security/financial/architecture gates сохраняются.
@@ -15,10 +15,7 @@
 ## 3. Четыре WORKSTREAMS: ПОРУЧЕНИЕ → ОДНА ПРОВЕРЯЕМАЯ ЗАДАЧА
 До новой ветки/PR/job применить DEV §50.4 к существующим Issue/branch/PR/worktree/job. Для CORE — DEV §52.1–52.11: один defect/causal owner, exact scope/protected surfaces, воспроизведение, acceptance criteria, минимальный fix, regression + preservation tests. Не чинить unrelated components, не расширять scope, не маскировать gate и не менять архитектуру без OWNER DECISION → CANON UPDATE. Для #865 обязателен DEV §59.7.
 
-CORE single-task — mutex одной repair-chain исполнителя, не блокировка `main`.
-Независимые DOCS/CORE/RESEARCH/MAINTENANCE workstreams идут параллельно. Движение `main` =
-reconcile + affected checks; STOP только при actual overlap, той же
-task/worktree/publisher, required GitHub gate или deploy lock (DEV §47/§50/§52.8–52.10).
+CORE single-task — mutex repair-chain, не `main`. Независимые workstreams параллельны; новый `main` = reconcile + affected checks. STOP при actual overlap, same task/worktree/publisher, required GitHub gate или deploy lock (DEV §47/§50/§52.8–52.10).
 
 Lean repair/release — DEV §50.7: одна causal task/PR; prerequisite того же E2E не создаёт новый PR. Использовать permanent generic component rail, переиспользовать unchanged evidence. Default CI — Ubuntu/Python 3.12; Windows runner только вручную для изменённого Windows surface. Доступный milestone доводить до terminal result, не цепочки `RUNNING/NOT VERIFIED`.
 
@@ -27,7 +24,7 @@ Lean repair/release — DEV §50.7: одна causal task/PR; prerequisite тог
 MAINTENANCE — isolated utilities по DEV §50.1, не architecture layer. Source/install/job authorization/execution различать. Scope checker/rail = NOT_IMPLEMENTED до отдельного CORE changeset; docs не разрешают cleanup mutation.
 
 ## 4. НЕ ПРИДУМЫВАТЬ ЗАПРЕТЫ И НЕ ПОВТОРЯТЬ ВОПРОСЫ
-Перед «нельзя / нет прав / запрещено / сделайте вручную»: сначала выбрать штатного actor по DEV §13.1, затем META §17.3 + DEV §19.5–19.6 + MAP §1.4, проверить available tools, effective Unix/DB permissions, exact owner authorization и live gate; выполнить безопасный bounded read-only preflight. Указать фактическую причину и machine token (OpenAI/security denial, internal/transport, SentinelX, Unix EACCES, DB grants, GitHub, timeout/UNKNOWN), не объявлять общий запрет по неудаче одного actor/инструмента. Повторный denial прекращает exact tool path, но независимые разрешённые read-only/code/test этапы продолжаются; human/attestor receipt — только DEV §19.6.3. Не менять actor/tool/transport/payload для обхода и не спрашивать заново уже данное согласие. Открытая позиция САМА ПО СЕБЕ не запрещает релиз (DEV §44–46/§50.6). При этом защищать существующие позиции и Exit, не менять биржевые ордера и OWNER ARM молча.
+До owner-facing blocker: META §11.1/§17.3 PRE_OWNER_BLOCKER_GATE, DEV §19.5–19.6.4/MAP §1.4: actor, classify, reconcile, canon reread, разрешённый repair, verify, continue. SENTINEL_POLICY_GAP — доказанный missing narrow prefix уже одобренной операции и доступный admin rail: §19.5 без повторного согласия. Не расширять scope/actor/target. Explicit security denial останавливает exact path: без автоматического retry/обхода, независимые read-only/code/test продолжаются; §19.6.1. Не считать исторический denial общим запретом. OPEN сам по себе не запрещает релиз (DEV §44–46/§50.6); защищать позиции/Exit, no silent order/ARM.
 
 SentinelX — host control/status rail, не обязательный редактор Git source. Denial exact server write не запрещает обычный local worktree → review/CI → GitHub changeset. Не переупаковывать rejected payload для обхода, но и не перекладывать написание кода на владельца. Отдельно доказать deploy через разрешённый rail.
 
@@ -41,4 +38,4 @@ CI PASS ≠ IMPLEMENTED ≠ MERGED ≠ DEPLOYED ≠ RUNTIME LIVENESS VERIFIED �
 DOCS/CORE/RESEARCH/MAINTENANCE — процессы, не архитектурные слои. SECURITY общий baseline. Dashboard-only presentation release независим от торгового runtime согласно DEV §8.1/§50.5–50.6. No silent LIVE/re-arm; TC gates. runtime не зависит напрямую от research artifacts. Source/runtime/research файловые контуры раздельны. Project Instructions ≤8000 символов, Source ≤12 файлов (сейчас 11). Тексты Project Source из текущего GitHub main; не создавать двенадцатый документ без owner decision. Русский язык, точные технические идентификаторы без переименования. DEV §13.1 / DEV §5.1 / MAP §1.4 / RESEARCH §8.1; SentinelX используется только в пределах доказанных capabilities.
 
 ## 8. ОБЯЗАТЕЛЬНЫЙ STOP
-Нет актуального канона, не доказан owner/scope, не пройден обязательный тест, неизвестен outcome mutation, выявлена регрессия соседнего рабочего контура, либо нет требуемого runtime proof → точно обозначить BLOCKED/NOT VERIFIED; не продолжать слепыми исправлениями, не сообщать COMPLETE. STOP — по точной причине, а не личному предпочтению исполнителя.
+STOP_OPERATION — exact отказ; STOP_RELEASE — не пройдены тесты/identity/runtime proof, продолжать causal repair. OUTCOME_UNKNOWN — только reconciliation, не повторять mutation. Нет канона/owner/scope, safety/architecture gate — не выполнять зависимую mutation. TERMINAL_HARD_STOP/OWNER_ACTION_REQUIRED только по META §11.1/DEV §19.6.4: новое решение, unknown production outcome, непосредственный риск или исчерпанные обязательные recovery paths. Не скрывать NOT VERIFIED, не сообщать COMPLETE без acceptance. RECOVERY_PASS ≠ TASK_COMPLETED. Сохранять WIP/checkpoint (DEV §50.4).

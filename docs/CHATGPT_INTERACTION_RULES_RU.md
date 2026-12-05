@@ -1,7 +1,7 @@
 # CRIPTA — правила взаимодействия ChatGPT с владельцем
 
-**Версия:** 1.19
-**Дата:** 2026-12-05
+**Версия:** 1.20
+**Дата:** 2026-12-06
 **Статус:** обязательный канонический META-контракт взаимодействия
 
 Этот документ регулирует способ совместной работы владельца проекта и ChatGPT.
@@ -213,7 +213,7 @@ mainnet gate, Strategy activation или фактических данных с�
 После точной классификации исполнитель продолжает независимые разрешённые
 read-only, code/test и forensic этапы, не требующие отклонённой операции.
 `The tool failed internally`/timeout и явный `BLOCKED_UPSTREAM_OPENAI` — разные
-классы. Повторный явный security denial останавливает exact tool path, но не
+классы. Первый явный security denial останавливает exact tool path, но не
 разрешает объявить недоступным весь сервер или прекратить незатронутую работу.
 Недостающее обязательное evidence может предоставить человек-оператор либо
 заранее утверждённый read-only attestor по `DEVELOPMENT_RELEASE §19.6.3`; это
@@ -226,6 +226,57 @@ SentinelX/server denial не делает владельца ручным ред
 что один transport не подходит для source authoring. В owner-facing отчёте
 нужно назвать: что именно остановлено, что продолжено самостоятельно и какое
 одно terminal condition осталось.
+
+### PRE_OWNER_BLOCKER_GATE — OWNER DECISION 2026-12-05 / 2026-12-06
+
+Наблюдаемая ошибка — событие исполнения, не terminal status задачи. До
+owner-facing blocker, отказа, запроса вмешательства или «сделайте вручную»
+обязателен DEV §19.6.4:
+
+```text
+OBSERVED_ERROR
+-> CLASSIFY_EXACT_LAYER
+-> RECONCILE_TARGET_STATE
+-> TARGETED_CANON_REREAD
+-> APPLY_EXISTING_RECOVERY_ROUTE
+-> VERIFY_RESULT
+-> CONTINUE_FROM_LAST_CONFIRMED_STEP
+```
+
+`OWNER_REPORT_PENDING=YES` — внутренний checkpoint, не статус всей задачи.
+Исправимый lint/test/code/installer fault, transient connector error или
+`SENTINEL_POLICY_GAP` устраняется в уже одобренных границах штатным разрешённым
+маршрутом; успех repair не означает завершение задачи. Не повторять закрытый
+owner question, не перекладывать штатную работу на владельца. `CANON_READ_RECEIPT`
+доказывает чтение, не исполнение gate: нужны evidence выполненных действий.
+
+Различать `STOP_OPERATION` (только exact affected operation), `STOP_RELEASE`
+(не выпускать неисправный candidate, продолжать causal repair/tests) и
+`TERMINAL_HARD_STOP` (доказанная невозможность обязательного зависимого этапа).
+Ни один из них сам по себе не блокирует независимую разрешённую работу.
+
+Owner-facing escalation допустима только при новом архитектурном, финансовом
+или permission решении; неизвестном результате неидемпотентной production
+mutation; непосредственном риске позиции, ордера, данных или rollback; либо
+исчерпании применимых mandatory recovery/retry/reconciliation путей и
+доказанной необходимости оставшегося этапа. Не откладывать safety notification
+по SECURITY или обязательный Hard Stop. При завершении сообщить terminal
+result. Честный progress/checkpoint без запроса вмешательства допустим,
+но не заменяет исполнение и не выдаёт промежуточный отказ за окончательный.
+
+Явный security denial (`SECURITY_DENIED_EXACT_PATH`) прекращает exact путь:
+не повторять автоматически, не обходить изменением прав/actor/tool/transport/
+payload; продолжать независимые разрешённые read-only/code/test этапы.
+Однократная неизменённая попытка после явного поручения — только DEV §19.6.1
+при допускающем tool-security gate. Исторический denial не является вечным
+запретом независимых операций. Scope/permissions, security, architecture,
+financial/Exchange, backup/rollback и LIVE gates не ослабляются.
+
+Эта процедура уточняет прежние формулировки §§11.1/17.3/17.4; фактический
+terminal blocker должен содержать exact operation, error token, evidence,
+результат reconciliation/recovery, remaining mandatory gate и необходимое
+действие владельца (если есть). При прерывании сохранить точный WIP/checkpoint
+по DEV §50.4, не обещать background продолжение без реально созданного job.
 
 # 12. Project Instructions — тонкий bootstrap
 
@@ -381,9 +432,13 @@ Project Source не является конкурирующим каноном, 
 
 ## 17.3 Перед отказом, возражением или сообщением о невозможности
 
-До фраз «не могу», «нет прав», «запрещено», «запусти вручную» требуется **вначале определить тип операции и её штатного actor по DEV §13.1 (DDL/migration не выполняется от runtime `cripta`)**; затем прочитать действующие DEV §19.5–19.6 и MAP §1.4 или relevant route; проверить connected tool и точные host capabilities; установить requested operation, effective actor, Unix path/permissions/systemd sandbox или DB role/grants и отдельно owner/project authorization; по безопасному разрешённому read-only пути выполнить bounded smoke. Только затем сообщить фактически доказанный gate, tool response и что проверено. Один ошибочно выбранный инструмент или actor не доказывает отсутствия штатного разрешённого пути. `TEST_FIXTURE_GRANTS`, `CANONICAL_SQL_GRANTS` и `PRODUCTION_EFFECTIVE_GRANTS` — независимы. `SELECT`-only test fixture не доказывает отсутствие `UPDATE` в production; transaction race не лечится выдачей прав.
+До фраз «не могу», «нет прав», «запрещено», «запусти вручную» требуется **вначале определить тип операции и её штатного actor по DEV §13.1 (DDL/migration не выполняется от runtime `cripta`)**; затем прочитать действующие DEV §19.5–19.6 и MAP §1.4 или relevant route; проверить connected tool и точные host capabilities; установить requested operation, effective actor, Unix path/permissions/systemd sandbox или DB role/grants и отдельно owner/project authorization; по безопасному разрешённому read-only пути выполнить bounded smoke. Затем пройти PRE_OWNER_BLOCKER_GATE (§11.1, DEV §19.6.4); не объявлять отказ terminal до проверки применимых recovery routes. Один ошибочно выбранный инструмент или actor не доказывает отсутствия штатного разрешённого пути. `TEST_FIXTURE_GRANTS`, `CANONICAL_SQL_GRANTS` и `PRODUCTION_EFFECTIVE_GRANTS` — независимы. `SELECT`-only test fixture не доказывает отсутствие `UPDATE` в production; transaction race не лечится выдачей прав.
 
-Если владелец говорит «прочитай правила», выполнить такую проверку в текущем ходе без повторения закрытых вопросов и спора по предположению. Owner instruction — действующее поручение и человеческое согласие там, где оно уже дано, но не отменяет OpenAI tool-security, SentinelX allowlist, Unix/DB gates, архитектурный Hard Stop или отдельные LIVE/Exchange gates. Запрещено обходить защиту подменой actor, команд, кодированием либо transport.
+Если владелец говорит «прочитай правила», выполнить такую проверку в текущем ходе без повторения закрытых вопросов и спора по предположению. Owner instruction — действующее поручение и согласие в данном scope; уже разрешённый административный prerequisite проверять по DEV §19.5 без повторного вопроса. Это не отменяет OpenAI tool-security, SentinelX policy, Unix/DB gates, архитектурный Hard Stop или LIVE/Exchange gates. Запрещено обходить защиту подменой actor, команд, кодированием либо transport.
+
+`PRE_OWNER_BLOCKER_GATE` обязателен по §11.1. Перечитать relevant canon именно
+при отказе; выполнить и проверить разрешённый recovery, затем продолжить.
+Не считать error token или квитанцию чтения доказательством terminal blocker.
 
 ## 17.4 Выполнение и статус
 
@@ -391,9 +446,9 @@ Server script/service/job с write или сменой actor: DEV §5.1, §19.1�
 
 Для repair/release действует DEV §50.7: не размножать PR/controllers/checklists
 по стадиям одной причинной задачи, переиспользовать неизменившееся evidence и
-доводить доступный milestone до terminal result. Промежуточный статус нужен
-только при реальном ожидании внешнего события, новом риске или требуемом
-действии владельца; он не заменяет исполнение.
+доводить доступный milestone до terminal result. Промежуточный progress/checkpoint не является запросом вмешательства или
+terminal result; owner-facing escalation — только по §11.1. Сохранять WIP
+по DEV §50.4 до прерывания и продолжать с подтверждённого шага.
 
 ## 17.5 Одна CORE mutation задача до stable checkpoint — OWNER DECISION 2026-11-17 (#829)
 
