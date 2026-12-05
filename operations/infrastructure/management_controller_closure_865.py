@@ -462,7 +462,7 @@ def verify_prior(marker: dict, material: dict[str, bytes], live: dict[str, bytes
 
 
 def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, bytes],
-                    gid: int, *, fault=None) -> dict:
+                    gid: int, *, fault=None, admission_check=None) -> dict:
     """Exact reviewed management update under the existing exclusive release lock.
 
     The code directory switches atomically. The only permitted separate unit
@@ -547,6 +547,8 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
             raise Blocked("UPDATE_ROLLBACK_UNVERIFIED") from rollback
         raise Blocked("UPDATE_RECOVERED_REVIEW_REQUIRED")
 
+    if admission_check is not None:
+        admission_check()
     old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
     old = prior_material(old_marker)
     verify_prior(old_marker, old, closure_material(DIR))
@@ -592,6 +594,8 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
         inactive()
         verify_prior(old_marker, old, closure_material(DIR))
         check_record(json.loads(read_exact(MARKER, 0, gid, 0o640)), old_marker)
+        if admission_check is not None:
+            admission_check()
         journal_event(backup, "EXCHANGE_INTENT")
         inject("before_exchange")
         exchange_directories(DIR, stage)
@@ -729,6 +733,101 @@ def preflight_args() -> list[str]:
     return args
 
 
+def _verify_source_head(commit: str, tree: str) -> None:
+    require(re.fullmatch("[0-9a-f]{40}", commit) is not None
+            and re.fullmatch("[0-9a-f]{40}", tree) is not None,
+            "MANAGEMENT_TARGET_IDENTITY")
+    require(git("rev-parse", "HEAD").decode().strip() == commit
+            and git("status", "--porcelain=v1", "--untracked-files=all") == b""
+            and git("ls-remote", "origin", "refs/heads/main").decode().split()
+                == [commit, "refs/heads/main"]
+            and git("rev-parse", commit + "^{tree}").decode().strip() == tree,
+            "EXACT_SOURCE_NOT_READY")
+
+
+def _verified_main_evidence(bootstrap: dict[str, bytes]) -> dict:
+    """Use only the GitHub reader from the sealed bootstrap, not mutable checkout.
+
+    A stable, reviewed no-argument launcher never interprets user-supplied
+    targets or executes arbitrary modules from a candidate worktree.
+    """
+    path = "operations/infrastructure/release_controller_github.py"
+    with tempfile.TemporaryDirectory(prefix="cripta-management-evidence-") as tmp:
+        root = Path(tmp)
+        write(root / "release_controller_github.py", bootstrap[path], 0o400)
+        program = """import json, sys
+sys.path.insert(0, sys.argv[1])
+from release_controller_github import current_main, release_evidence
+head, tree = current_main()
+evidence = release_evidence(head)
+print(json.dumps({"commit": evidence.remote_main, "tree": evidence.target_tree,
+                  "reviewed": evidence.merged_pr_head, "checks": evidence.required_checks,
+                  "pr": evidence.merged_pr_number, "observed": [head, tree]}))
+"""
+        return json.loads(run(
+            ["/usr/bin/python3", "-I", "-B", "-c", program, str(root)], timeout=120,
+        ))
+
+
+def _current_management_target(
+    seal: dict, bootstrap: dict[str, bytes],
+) -> tuple[str, str, str, dict[str, bytes]]:
+    evidence = _verified_main_evidence(bootstrap)
+    commit, tree, reviewed = (evidence.get(k) for k in ("commit", "tree", "reviewed"))
+    require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) is not None
+                for v in (commit, tree, reviewed))
+            and evidence.get("observed") == [commit, tree]
+            and type(evidence.get("pr")) is int and evidence["pr"] > 0,
+            "MANAGEMENT_REVIEW_IDENTITY")
+    checks = evidence.get("checks")
+    require(isinstance(checks, dict) and checks.get("scope") == "success"
+            and checks.get("quality") == "success"
+            and all(v == "success" for v in checks.values()), "REQUIRED_CI_NOT_PASS")
+    _verify_source_head(commit, tree)
+    git("merge-base", "--is-ancestor", seal["commit"], commit)
+    # Only these four fixed objects can be selected by the permanent launcher.
+    blobs = {}
+    for path, _, mode in FILES:
+        listing = git("ls-tree", commit, "--", path).decode().rstrip("\n")
+        expected_mode = "100755" if mode & 0o111 else "100644"
+        match = re.fullmatch(expected_mode + r" blob ([0-9a-f]{40})\t" + re.escape(path),
+                             listing)
+        require(match is not None, "MANAGEMENT_TARGET_BLOB:" + path)
+        blobs[path] = match.group(1)
+    return commit, tree, reviewed, source_material(commit, tree, blobs)
+
+
+def _unresolved_management_updates(target: str) -> None:
+    """Do not begin a different generation while a prior exchange is unknown."""
+    prefix = "management-closure-update-865-"
+    for path in BACKUPS.glob(prefix + "*"):
+        require(re.fullmatch("[0-9a-f]{40}", path.name.removeprefix(prefix)) is not None,
+                "MANAGEMENT_JOURNAL_NAME")
+        directory(path, 0, 0, 0o700)
+        if path.name != prefix + target:
+            require(last_event(path) in ("COMMITTED", "ROLLED_BACK"),
+                    "MANAGEMENT_PRIOR_OUTCOME_RECONCILE_FIRST")
+
+
+def _permanent_update(seal: dict, bootstrap: dict[str, bytes], gid: int) -> dict:
+    """Independent management-only invocation; never executes a component request."""
+    commit, tree, reviewed, material = _current_management_target(seal, bootstrap)
+    _unresolved_management_updates(commit)
+    backup = BACKUPS / ("management-closure-update-865-" + commit)
+    if not backup.exists() and not backup.is_symlink():
+        old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
+        old = prior_material(old_marker)
+        verify_prior(old_marker, old, closure_material(DIR))
+        git("merge-base", "--is-ancestor", old_marker["management_controller_commit"], commit)
+        if old == material:
+            # Do not relabel the installed generation for source-only commits.
+            verify_controller_imports(old)
+            return old_marker
+    _verify_source_head(commit, tree)
+    return update_existing(commit, tree, reviewed, material, gid,
+                           admission_check=lambda: _verify_source_head(commit, tree))
+
+
 def main() -> int:
     import fcntl
     import grp
@@ -740,18 +839,20 @@ def main() -> int:
             "LAUNCH_FILE_SET")
     raw = read_exact(LAUNCH / "controller.py", 0, 0, 0o400)
     seal = json.loads(read_exact(LAUNCH / "SOURCE_MANIFEST.json", 0, 0, 0o400))
-    require(set(seal) == {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
+    fields = {"commit", "tree", "reviewed_head", "blobs", "installer_blob", "ci_pass"}
+    permanent = set(seal) == fields | {"schema_version"} and seal["schema_version"] == 3
+    require((set(seal) == fields or permanent)
             and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
             and re.fullmatch("[0-9a-f]{40}", seal["reviewed_head"]) is not None,
             "LAUNCH_SEAL")
     commit, tree = seal["commit"], seal["tree"]
     require(re.fullmatch("[0-9a-f]{40}", commit) is not None, "SOURCE_COMMIT")
-    require(git("rev-parse", "HEAD").decode().strip() == commit
-            and git("status", "--porcelain=v1", "--untracked-files=all") == b""
-            and git("ls-remote", "origin", "refs/heads/main").decode().split()[0] == commit
-            and git("show", commit + ":" + SELF) == raw, "EXACT_SOURCE_NOT_READY")
+    require(git("show", commit + ":" + SELF) == raw, "LAUNCH_SOURCE_DRIFT")
     material = source_material(commit, tree, seal["blobs"])
-    require((SOURCE / FILES[-1][0]).read_bytes() == material[FILES[-1][0]], "UNIT_SOURCE_DRIFT")
+    if not permanent:
+        _verify_source_head(commit, tree)
+        require((SOURCE / FILES[-1][0]).read_bytes() == material[FILES[-1][0]],
+                "UNIT_SOURCE_DRIFT")
     fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW)
     try:
         s = os.fstat(fd)
@@ -759,7 +860,12 @@ def main() -> int:
                 and stat.S_IMODE(s.st_mode) == 0o600, "RELEASE_LOCK_IDENTITY")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         run(preflight_args())
-        proof = deploy(commit, tree, seal["reviewed_head"], material, grp.getgrnam("cripta").gr_gid)
+        gid = grp.getgrnam("cripta").gr_gid
+        if permanent:
+            proof = _permanent_update(seal, material, gid)
+        else:
+            _verify_source_head(commit, tree)
+            proof = deploy(commit, tree, seal["reviewed_head"], material, gid)
         print(json.dumps(proof, sort_keys=True))
         return 0
     finally:
