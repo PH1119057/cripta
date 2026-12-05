@@ -28,6 +28,7 @@ class Scenario:
         self.elapsed = 0.0
         self.ready = False
         self.fault = False
+        self.freeze_after_first_stability = False
         self.bootstrapped = False
         self.pub = 10
         self.initial, self.old_db = snapshots()
@@ -168,7 +169,8 @@ class Scenario:
         result["source"] = [session, "producer", "ACTIVE"]
         if not self.bootstrapped:
             return result
-        self.pub += 1
+        if not self.freeze_after_first_stability or self.pub < 12:
+            self.pub += 1
         result["owner_count"] = result["observer_locks"] = int(self.fake.running)
         result["owner_pids"] = [456] if self.fake.running else []
         result["boundaries"] = {
@@ -305,3 +307,41 @@ def test_existing_generation_journal_dispatches_before_retained_replay(tmp_path,
     )
     assert result == "RESUME"
     assert calls == [s.ledger.path]
+
+
+def test_checkpoint_progress_must_occur_inside_accepted_window(tmp_path, monkeypatch):
+    s = Scenario(tmp_path, monkeypatch)
+    s.ready = True
+    s.freeze_after_first_stability = True
+    assert s.run(first=True) == "COMPONENT_GENERATION_ROLLED_BACK"
+    assert "GENERATION_ROLLBACK_CAUSE:ENTRY_OBSERVER_865_GAP_GENERATION_NO_WINDOW_PROGRESS" \
+        in s.phases()
+    assert s.fake.calls == ["switch", "reload", "start", "stop", "rollback", "reload"]
+    s.assert_history()
+
+
+def test_worker_deferral_requires_exact_terminal_invocation(tmp_path, monkeypatch):
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({
+        "source_commit": "candidate", "state": "BLOCKED", "observer_ready": False,
+        "trading_effect": "NONE", "updated_at": T.isoformat(),
+        "reason": "R06_PG_ONLY_BLOCKED:R06FreshCutoverBlocked:"
+                  "R06_OPEN_OR_PENDING_OR_ARMED_CANNOT_CUTOVER",
+    }))
+    monkeypatch.setattr(observer.historical, "_STATUS", status)
+    state = {
+        "Id": observer._UNIT, "MainPID": "0", "ActiveState": "failed", "SubState": "failed",
+        "ExecMainCode": "1", "ExecMainStatus": "42", "ExecMainPID": "123",
+        "ExecMainStartTimestampMonotonic": "100", "ExecMainExitTimestampMonotonic": "200",
+        "InvocationID": "a"*32,
+    }
+    monkeypatch.setattr(observer.ObserverUnitBindings, "_ctl",
+                        lambda *a: "\n".join(f"{k}={v}" for k, v in state.items()))
+    root = tmp_path / "candidate"
+    first = observer._generation_failure_deferral(root, T - timedelta(seconds=1))
+    assert first == ("R06_OPEN_OR_PENDING_OR_ARMED_CANNOT_CUTOVER", state)
+    assert observer._generation_failure_deferral(root, T + timedelta(seconds=1)) is None
+    state["InvocationID"] = "b"*32
+    assert observer._generation_failure_deferral(root, T - timedelta(seconds=1)) != first
+    state["ExecMainExitTimestampMonotonic"] = "99"
+    assert observer._generation_failure_deferral(root, T - timedelta(seconds=1)) is None

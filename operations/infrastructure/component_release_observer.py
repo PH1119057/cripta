@@ -50,7 +50,6 @@ from component_release_host import (
     record_deferred_activation,
 )
 from component_release_runtime import (
-    ComponentTransitionBlocked,
     FullUnitComponentBindings,
     activate_component_generation,
     component_release_root,
@@ -1303,16 +1302,26 @@ class _GenerationUpstreamDeferred(RuntimeError):
     """Known dependency/read failure, never a candidate regression."""
 
 
-def _generation_failure_deferral(root: Path, cutover: datetime) -> str | None:
+def _generation_failure_deferral(
+    root: Path, cutover: datetime,
+) -> tuple[str, dict[str, str]] | None:
     """Only a proved stopped worker's typed functional refusal is deferred."""
     raw = ObserverUnitBindings._ctl(
         "show", _UNIT, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
-        "-p", "MainPID", "-p", "ExecMainCode", "-p", "ExecMainStatus",
+        "-p", "MainPID", "-p", "ExecMainCode", "-p", "ExecMainStatus", "-p", "ExecMainPID",
+        "-p", "ExecMainStartTimestampMonotonic", "-p", "ExecMainExitTimestampMonotonic",
+        "-p", "InvocationID",
     )
     state = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    monotonic = ("ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic")
     if not (state.get("Id") == _UNIT and state.get("MainPID") == "0"
             and state.get("ActiveState") == state.get("SubState") == "failed"
-            and state.get("ExecMainCode") == "1" and state.get("ExecMainStatus") == "42"):
+            and state.get("ExecMainCode") == "1" and state.get("ExecMainStatus") == "42"
+            and re.fullmatch(r"[0-9a-f]{32}", state.get("InvocationID", "")) is not None
+            and state["InvocationID"] != "0"*32
+            and all(state.get(k, "").isdigit() for k in (*monotonic, "ExecMainPID"))
+            and 0 < int(state[monotonic[0]]) <= int(state[monotonic[1]])
+            and int(state["ExecMainPID"]) > 0):
         return None
     try:
         status = json.loads(historical._STATUS.read_bytes())
@@ -1320,10 +1329,10 @@ def _generation_failure_deferral(root: Path, cutover: datetime) -> str | None:
         return None
     if not (status.get("source_commit") == root.name and status.get("state") == "BLOCKED"
             and status.get("observer_ready") is False and status.get("trading_effect") == "NONE"
-            and gap.stamp(status["updated_at"]) >= cutover):
+            and cutover <= gap.stamp(status["updated_at"]) <= datetime.now(UTC)):
         return None
     code = str(status.get("reason", "")).rsplit(":", 1)[-1]
-    return code if code in {
+    return (code, state) if code in {
         "R06_OPEN_OR_PENDING_OR_ARMED_CANNOT_CUTOVER",
         "R06_NEW_5M_BOOTSTRAP_TIMEOUT",
         "R06_NEW_PUBLICATION_UNVERIFIED",
@@ -1491,6 +1500,14 @@ def _run_fresh_observer_generation(
         binding, boot_state=boot_state, record=record,
         intent_exists=progress.intent_exists, selected_committed=progress.selected_committed,
     )
+    if progress.failed_start_reconciled and not selected.running:
+        reconciled = next(row for row in reversed(events)
+                          if row["phase"].startswith("GENERATION_START_RECONCILED:"))
+        observed = _generation_failure_deferral(root, cutover)
+        _need(observed is not None and selected.failed
+              and reconciled["phase"] == "GENERATION_START_RECONCILED:" + observed[0]
+              and reconciled["evidence"]["exit_identity"] == observed[1],
+              "OBSERVER_GENERATION_RECONCILED_INVOCATION_DRIFT")
     if progress.accepted:
         _need(selected.running, "OBSERVER_GENERATION_ACCEPTED_PROCESS_ABSENT")
         receipt = events[-1]["evidence"]["receipt"]
@@ -1529,22 +1546,26 @@ def _run_fresh_observer_generation(
         return None
 
     def deferred_failure() -> bool:
+        actual = read_component_generation(binding, boot_state=boot_state)
+        if not actual.failed:
+            return False
         _, rows = ledger.read()
         attempts = [gap.stamp(row["at"]) for row in rows
                     if row["phase"] in {"GENERATION_START_INTENT", "GENERATION_LOADED"}]
-        # A status from a previous failed invocation cannot reconcile the
-        # current start intent. The current manager also has to prove exit 42.
-        reason = _generation_failure_deferral(root, max([cutover, *attempts]))
-        if reason is None:
+        # A previous invocation's status is not a current exit receipt.
+        observed = _generation_failure_deferral(root, max([cutover, *attempts]))
+        if observed is None:
             return False
-        actual = read_component_generation(binding, boot_state=boot_state)
-        _need(actual.disk == actual.manager == "CANDIDATE" and actual.failed
+        reason, exit_identity = observed
+        _need(actual.disk == actual.manager == "CANDIDATE"
               and not actual.reload_required and not actual.running,
               "OBSERVER_GENERATION_DEFERRED_IDENTITY")
         db = read_db(rollback=True)
         validate_db(db, startup=True, contained=True)
         _need(not db["rows"], "OBSERVER_GENERATION_DEFERRED_CURSOR_PRESENT")
-        ledger.record("GENERATION_START_RECONCILED:" + reason,
+        _need(_generation_failure_deferral(root, max([cutover, *attempts])) == observed,
+              "OBSERVER_GENERATION_EXIT_IDENTITY_DRIFT")
+        ledger.record("GENERATION_START_RECONCILED:" + reason, exit_identity=exit_identity,
                       checkpoint_sha256=_generation_snapshot_hash(db))
         return True
 
@@ -1554,7 +1575,9 @@ def _run_fresh_observer_generation(
             start_intent_exists=progress.start_intent_exists or progress.loaded_observed,
             failed_start_reconciled=progress.failed_start_reconciled,
         )
-    except (ComponentTransitionBlocked, RuntimeError):
+    except RuntimeError as exc:
+        if str(exc) == "COMPONENT_TRANSITION_GENERATION_JOURNAL_UNVERIFIED":
+            raise
         _, latest = ledger.read()
         pending = generation_progress([row["phase"] for row in latest])
         if pending.start_intent_exists or pending.loaded_observed:
@@ -1610,19 +1633,26 @@ def _run_fresh_observer_generation(
         else:
             ledger.record("GENERATION_BEHAVIOR_DEFERRED:OBSERVER_STARTUP_NOT_READY")
             return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
-        first = gap.rows_by_scope(db["rows"])
+        first: dict[str, dict[str, Any]] | None = None
         window = SignedStabilityWindow(
             time.monotonic(), identity, verification_scope="NO_ORDER_RETAINED", timing=timing,
         )
         while True:
             sample, db, advanced = collect(startup=False)
+            before = window.window_started
             result = window.observe(sample, monotonic_at=time.monotonic(),
                                     observed_at=datetime.now(UTC),
                                     closed_boundaries=db["boundaries"], progressed=advanced)
+            if window.window_started is None:
+                first = None
+            elif before is None:
+                first = gap.rows_by_scope(db["rows"])
             if result == "STABILITY_ACCEPTED":
                 final = gap.rows_by_scope(db["rows"])
-                _need(all(final[k]["last_publication_id"] > first[k]["last_publication_id"]
-                          for k in first), "OBSERVER_GENERATION_NO_WINDOW_PROGRESS")
+                gap.require(first is not None and all(
+                    final[k]["last_publication_id"] > first[k]["last_publication_id"]
+                    for k in first
+                ), "GENERATION_NO_WINDOW_PROGRESS")
                 break
             time.sleep(timing.sample_seconds)
         log = subprocess.run([
@@ -1660,8 +1690,8 @@ def _run_fresh_observer_generation(
             binding, boot_state=boot_state, record=record, cause=str(exc),
         )
         return "COMPONENT_GENERATION_ROLLED_BACK"
-    except RuntimeError:
-        if deferred_failure():
+    except RuntimeError as exc:
+        if str(exc) != "COMPONENT_TRANSITION_GENERATION_JOURNAL_UNVERIFIED" and deferred_failure():
             return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
         raise
 
