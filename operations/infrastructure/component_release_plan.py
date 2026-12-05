@@ -27,10 +27,21 @@ PRIVATE_SHARED_ABI = frozenset((
     "src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py",
 ))
 
+# Exact producer-owned entrypoints and publication writer modules.
+# Do not classify the entire market_data/ or monitoring/ tree: consumers
+# and shared read/ABI modules must still receive explicit review.
+MARKET_SOURCE_OWNED = (
+    "operations/monitoring/native_public_trade_source.py",
+    "operations/monitoring/public_market_source_union_capture.py",
+    "src/bybit_workbench/market_data/market_publication.py",
+    "src/bybit_workbench/market_data/source_stall_diagnostics.py",
+)
+
 # Prefixes here are CODE OWNERSHIP candidates, not claims of a compatible
 # deployment bundle. Shared imports/ABI are validated at a later gate.
 COMPONENT_PATHS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("PRIVATE_RUNTIME", "exact", (PRIVATE_ENTRYPOINT,)),
+    ("MARKET_SOURCE", "exact", MARKET_SOURCE_OWNED),
     ("EXIT", "prefix", ("src/bybit_workbench/universal_exit/",)),
     ("ENTRY", "prefix", ("src/bybit_workbench/universal_entry/",)),
     ("DISPATCHER", "prefix", ("operations/dispatcher_v2/",)),
@@ -52,6 +63,7 @@ COMPONENT_PATHS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 # shared: a plan is not permission to restart ALL matching instances.
 COMPONENT_UNITS: dict[str, tuple[str, ...]] = {
     "EXIT": ("cripta-universal-exit-consumer.service",),
+    "MARKET_SOURCE": ("cripta-native-public-trade-source.service",),
     "PRIVATE_RUNTIME": ("cripta-private-runtime.service", "cripta-private-runtime@*.service"),
     "ENTRY": (
         "cripta-universal-entry-consumer.service",

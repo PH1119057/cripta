@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 
 from component_release_plan import (
+    MARKET_SOURCE_OWNED,
     PRIVATE_ENTRYPOINT,
     PRIVATE_SHARED_ABI,
     git_changed_paths,
@@ -67,7 +68,13 @@ _PRIVATE_REQUIRED = (
     "uv.lock",
     *sorted(PRIVATE_SHARED_ABI),
 )
+# Existing verified native source archive closure (not a deployment grant).
+_MARKET_SOURCE_ENTRYPOINT = MARKET_SOURCE_OWNED[0]
+_MARKET_SOURCE_LOCK = "operations/runtime/runtime_requirements.lock"
+_MARKET_SOURCE_UNIT = "operations/systemd/cripta-native-public-trade-source.service"
+_MARKET_SOURCE_REQUIRED = (*MARKET_SOURCE_OWNED[:3], _MARKET_SOURCE_LOCK, _MARKET_SOURCE_UNIT)
 _COMPONENT_SOURCES: dict[str, tuple[str, ...]] = {
+    "MARKET_SOURCE": ("src/", "operations/monitoring/", _MARKET_SOURCE_LOCK, _MARKET_SOURCE_UNIT),
     "PRIVATE_RUNTIME": ("src/", *_PRIVATE_REQUIRED),
     "EXIT": ("src/", *_EXIT_REQUIRED),
     "ENTRY": ("src/", "operations/connectivity/universal_entry_consumer.py"),
@@ -158,6 +165,10 @@ def stage_component_bundle(
         path for path, _mode in tracked
     }:
         raise ValueError("BUNDLE_OBSERVER_CLOSURE_MISSING")
+    if component == "MARKET_SOURCE" and not set(_MARKET_SOURCE_REQUIRED) <= {
+        path for path, _mode in tracked
+    }:
+        raise ValueError("BUNDLE_MARKET_SOURCE_CLOSURE_MISSING")
     if component != "DASHBOARD_PRESENTATION" and not any(
         path.startswith("src/") for path, _mode in tracked
     ):
@@ -166,6 +177,7 @@ def stage_component_bundle(
         _EXIT_ENTRYPOINT if component == "EXIT"
         else _OBSERVER_ENTRYPOINT if component == "ENTRY_OBSERVER"
         else PRIVATE_ENTRYPOINT if component == "PRIVATE_RUNTIME"
+        else _MARKET_SOURCE_ENTRYPOINT if component == "MARKET_SOURCE"
         else selectors[-1]
     )
     if not any(path == executable_selector or (
@@ -219,6 +231,16 @@ def stage_component_bundle(
                     "dependency_lock": "uv.lock",
                     "dependency_lock_sha256": files["uv.lock"],
                     "shared_ipc_abi_review": list(plan.requires_review),
+                    "runtime_dependency_abi": "NOT_ATTESTED",
+                    "unit_pinning": "NOT_ATTESTED",
+                })
+            if component == "MARKET_SOURCE":
+                manifest.update({
+                    "entrypoint": _MARKET_SOURCE_ENTRYPOINT,
+                    "dependency_lock": _MARKET_SOURCE_LOCK,
+                    "dependency_lock_sha256": files[_MARKET_SOURCE_LOCK],
+                    "unit_source": _MARKET_SOURCE_UNIT,
+                    "unit_source_sha256": files[_MARKET_SOURCE_UNIT],
                     "runtime_dependency_abi": "NOT_ATTESTED",
                     "unit_pinning": "NOT_ATTESTED",
                 })
