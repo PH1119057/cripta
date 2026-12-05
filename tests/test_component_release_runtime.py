@@ -619,3 +619,35 @@ def test_native_full_unit_generic_transition_preserves_neighbors_and_rollback(
     changes = [call for call in calls if call[0] in ("stop", "start")]
     assert changes == [("stop", unit), ("start", unit)] * (2 if fail else 1)
     assert len(proofs) >= (6 if fail else 3)
+
+
+
+def test_scoped_rollback_is_distinct_from_unavailable_candidate_function():
+    class ScopedActuator(Actuator, runtime.SystemdComponentBindings):
+        units = ("cripta-universal-entry-observer.service",)
+        _scope_check = staticmethod(lambda: None)
+        _signed_check = None
+
+        def verify_scope(self):
+            self.calls.append("candidate-scope")
+
+        def verify_rollback_scope(self):
+            assert not self.running and not self.candidate
+            self.calls.append("stopped-history")
+
+    actor = ScopedActuator(prior_running=False)
+    journal = []
+
+    def fail():
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_MARKETSOURCE_DRIFT")
+
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(
+            actor, record=journal.append, exercise_rollback=False,
+            accept=fail, scope_only=True,
+        )
+    assert actor.calls.count("candidate-scope") == 1
+    assert actor.calls.count("stopped-history") == 1
+    assert journal[-2:] == ["ROLLBACK_SCOPE_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED"]
+    assert runtime.verified_rollback_receipt(journal)
+    assert not runtime.retryable_verified_rollback(journal)

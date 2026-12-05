@@ -221,6 +221,7 @@ class ComponentActuator(Protocol):
     def verify(self, *, candidate: bool) -> None: ...
     def verify_signed(self) -> None: ...
     def verify_scope(self) -> None: ...
+    def verify_rollback_scope(self) -> None: ...
     def verify_neighbors(self, prior: object) -> None: ...
 
 
@@ -241,7 +242,10 @@ def _switch(
     io.verify(candidate=to_candidate)
     record(prefix + "IDENTITY_VERIFIED")
     if scope_only:
-        io.verify_scope()
+        if to_candidate:
+            io.verify_scope()
+        else:
+            io.verify_rollback_scope()
         record(prefix + "SCOPE_VERIFIED")
     else:
         io.verify_signed()
@@ -641,6 +645,14 @@ class SystemdComponentBindings:
         _need(self._scope_check is not None, "SCOPE_VERIFICATION_REQUIRED")
         assert self._scope_check is not None
         self._scope_check()
+
+    def verify_rollback_scope(self) -> None:
+        """Default preserves the same owner proof in both directions.
+
+        A stopped prior owner may override this with an independently
+        verified historical physical rollback proof, not live readiness.
+        """
+        self.verify_scope()
 
     def verify_neighbors(self, prior: object) -> None:
         self._neighbor_check(prior)

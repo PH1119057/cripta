@@ -251,7 +251,11 @@ class ObserverUnitBindings(FullUnitComponentBindings):
         preflight: Callable[[], object], loaded_check: Callable[[str, bool], None],
         signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
         prior_commit: str | None = None, scope_check: Callable[[], None] | None = None,
+        rollback_scope_check: Callable[[], None] | None = None,
     ) -> None:
+        _need(rollback_scope_check is None or (scope_check is not None and signed_check is None),
+              "OBSERVER_ROLLBACK_PROOF_SCOPE")
+        self._rollback_scope_check = rollback_scope_check
         self.prior_commit = prior_commit
         expected = (historical.build_unit(old) if prior_commit is None
                     else _successor_unit(old, prior_commit, commit))
@@ -273,6 +277,14 @@ class ObserverUnitBindings(FullUnitComponentBindings):
         super()._verify_service_state(unit, state, candidate=candidate, initial=initial)
 
 
+    def verify_rollback_scope(self) -> None:
+        if self._rollback_scope_check is None:
+            super().verify_rollback_scope()
+        else:
+            self.prove_stopped()
+            self._rollback_scope_check()
+
+
 def _read_probe(root: Path, program: str) -> dict[str, Any]:
     try:
         value = json.loads(_cripta_read(
@@ -286,10 +298,11 @@ def _read_probe(root: Path, program: str) -> dict[str, Any]:
 
 
 def _db(root: Path, session: str, *, include_bridges: bool = False,
-        terminal_history: bool = False) -> dict[str, Any]:
+        terminal_history: bool = False, rollback_history: bool = False) -> dict[str, Any]:
     program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
-    if terminal_history:
-        _need(include_bridges, "OBSERVER_TERMINAL_HISTORY_SCOPE")
+    _need(not (terminal_history and rollback_history), "OBSERVER_TERMINAL_HISTORY_SCOPE")
+    if terminal_history or rollback_history:
+        _need(rollback_history or include_bridges, "OBSERVER_TERMINAL_HISTORY_SCOPE")
         # The historical session's actual terminal state, not the unrelated
         # current producer epoch. Prove the retained cursor did not advance
         # after termination, in the SAME repeatable-read transaction.
@@ -305,6 +318,12 @@ def _db(root: Path, session: str, *, include_bridges: bool = False,
         token = '          )""").fetchall()'
         _need(program.count(token) == 1, "OBSERVER_TERMINAL_PROBE_SCOPE")
         program = program.replace(token, '          )""",(session,)).fetchall()', 1)
+        if rollback_history:
+            token = "AND source_session_id=%s AND state='GAP' AND ended_at IS NOT NULL"
+            _need(program.count(token) == 1, "OBSERVER_TERMINAL_PROBE_SCOPE")
+            program = program.replace(token, """AND source_session_id=%s
+              AND ((state='ACTIVE' AND ended_at IS NULL)
+                   OR (state='GAP' AND ended_at IS NOT NULL))""", 1)
         program = program.replace("R06_ACTIVE_SOURCE_UNVERIFIED",
                                   "R06_TERMINAL_SOURCE_UNVERIFIED", 1)
     if include_bridges:
@@ -448,6 +467,34 @@ def _observer_socket_owners(backend_pids: list[int]) -> list[dict[str, Any]]:
         )
         owners.append({"backend_pid": backend, **process})
     return owners
+
+
+def _verify_stopped_rollback_history(
+    initial: dict[str, Any], previous: dict[str, Any], current: dict[str, Any],
+    evidence: retained.RetainedEvidence, producer: str,
+) -> None:
+    """A restored stopped unit does not depend on a new upstream epoch.
+
+    The read-only pinned snapshot proves the original source and retained
+    lineage. It cannot authorize startup or establish live readiness.
+    """
+    _need(current["owner_count"] == current["observer_locks"] == 0
+          and current.get("owner_pids", []) == [], "OBSERVER_ROLLBACK_OWNER_PRESENT")
+    terminal = current["source"] == [evidence.session, producer, "GAP"]
+    _need(current["source"] == [evidence.session, producer, "GAP" if terminal else "ACTIVE"],
+          "OBSERVER_ROLLBACK_SOURCE_IDENTITY")
+    _need(current.get("bridge_rows") == initial.get("bridge_rows"),
+          "OBSERVER_ROLLBACK_BRIDGE_DRIFT")
+    _need(gap.validate_sample(
+        current, initial, previous, session=evidence.session, producer=producer,
+        payload=evidence.payload, cutover=evidence.original_cutover,
+        startup=True, contained=True, bootstrap_payload=evidence.bootstrap_payload,
+        technical_retained=True, historical_terminal=terminal,
+    ), "OBSERVER_ROLLBACK_CHECKPOINT_LINEAGE")
+    _need(set(current["boundaries"]) == set(previous["boundaries"]) == {"5", "15"}
+          and all(gap.stamp(previous["boundaries"][tf]) <= gap.stamp(value) <= datetime.now(UTC)
+                  for tf, value in current["boundaries"].items()),
+          "OBSERVER_ROLLBACK_BOUNDARY_DRIFT")
 
 
 def _reconcile_advanced_checkpoint(
@@ -1436,11 +1483,14 @@ def run_observer_release(
                 ),
                 prior_journal_sha256=_hash(journal.read_bytes()))
 
+    rollback_history_proof: dict[str, Any] = {}
+
     def record(phase: str) -> None:
         nonlocal cutover
         if phase == "DEPLOY_START_INTENT":
             cutover = datetime.now(UTC)
-        _record(journal, phase)
+        _record(journal, phase, **(rollback_history_proof if phase == "ROLLBACK_SCOPE_VERIFIED"
+                                  else {}))
 
     def check_neighbors(prior: object) -> None:
         _need(_protected_neighbors(sub) == prior, "OBSERVER_NEIGHBOR_DRIFT")
@@ -1482,10 +1532,24 @@ def run_observer_release(
             _need(db["observer_locks"] == 0, "OBSERVER_ROLLBACK_OWNER_PRESENT")
             previous = db
 
+    def rollback_scope_check() -> None:
+        nonlocal previous
+        check_neighbors(neighbors)
+        # The adapter has already re-attested the restored unit and PID=0.
+        # Do not require a currently ready producer to prove stopped rollback.
+        db = _db(root, evidence.session, include_bridges=successor, rollback_history=True)
+        _verify_stopped_rollback_history(initial, previous, db, evidence, plan["producer"])
+        rollback_history_proof.update(
+            source=db["source"], checkpoint_sha256=_hash(_json(db["rows"])),
+            behavior="NOT_VERIFIED",
+        )
+        previous = db
+
     binding = ObserverUnitBindings(
         commit=root.name, old=old, new=new, preflight=before, loaded_check=loaded_check,
         signed_check=None, scope_check=scope_check, neighbor_check=check_neighbors,
         prior_commit=plan["baseline"] if successor else None,
+        rollback_scope_check=rollback_scope_check,
     )
 
     if adopted_resume:

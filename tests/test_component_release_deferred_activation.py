@@ -116,3 +116,17 @@ def test_terminal_probe_selects_ended_pinned_epoch_not_active(monkeypatch):
     assert "state='ACTIVE'" in live_select
     with pytest.raises(RuntimeError, match="OBSERVER_TERMINAL_HISTORY_SCOPE"):
         observer._db(Path("/candidate"), "a"*32, terminal_history=True)
+
+
+
+def test_rollback_probe_is_pinned_and_does_not_require_current_active_epoch(monkeypatch):
+    programs = []
+    monkeypatch.setattr(observer, "_read_probe",
+                        lambda root, program: programs.append(program) or {})
+    observer._db(Path("/candidate"), "a"*32, include_bridges=True, rollback_history=True)
+    source = programs[0].split("source=c.execute(", 1)[1].split("prior=cursors(", 1)[0]
+    assert "source_session_id=%s" in source
+    assert "state='ACTIVE' AND ended_at IS NULL" in source
+    assert "state='GAP' AND ended_at IS NOT NULL" in source
+    assert "cp.checked_at>" in source
+    compile(programs[0], "<rollback-readonly-probe>", "exec")

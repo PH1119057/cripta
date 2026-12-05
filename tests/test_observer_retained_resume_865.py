@@ -609,3 +609,36 @@ def test_terminal_checkpoint_is_historical_only():
             observer._reconcile_advanced_checkpoint(
                 before, invalid, evidence, technical_retained=True, terminal_history=True,
             )
+
+
+
+def test_stopped_rollback_history_does_not_require_live_producer():
+    observer = importlib.import_module("component_release_observer")
+    before, evidence = initial()
+    before["boundaries"] = {"5": BASE.isoformat(), "15": BASE.isoformat()}
+    previous = copy.deepcopy(before)
+    previous["owner_count"] = previous["observer_locks"] = 1
+    current = copy.deepcopy(before)
+    current["source"][-1] = "GAP"
+    observer._verify_stopped_rollback_history(
+        before, previous, current, evidence, resume.PRODUCER,
+    )
+    # The same stopped GAP is not an accepted live sample.
+    with pytest.raises(gap.GapEvidenceBlocked, match="SOURCE_IDENTITY_DRIFT"):
+        resume.validate_retained(current, evidence, technical_retained=True)
+    for mutation in ("owner", "wrong_source", "regressed_cursor", "bridge", "history"):
+        invalid = copy.deepcopy(current)
+        if mutation == "owner":
+            invalid["owner_count"] = invalid["observer_locks"] = 1
+        elif mutation == "wrong_source":
+            invalid["source"][0] = "another"
+        elif mutation == "regressed_cursor":
+            invalid["rows"][0]["last_publication_id"] -= 1
+        elif mutation == "bridge":
+            invalid["bridge_rows"] = ["changed"]
+        else:
+            invalid["history"]["bridges"] = "changed"
+        with pytest.raises(RuntimeError):
+            observer._verify_stopped_rollback_history(
+                before, previous, invalid, evidence, resume.PRODUCER,
+            )
