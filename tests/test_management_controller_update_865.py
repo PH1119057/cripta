@@ -315,3 +315,63 @@ def test_socket_diagnostics_only_exact_address_family_delta(fixture, monkeypatch
     new[path] += b"ReadWritePaths=/\n"
     with pytest.raises(rail.Blocked):
         rail._update_scope(old, new)
+
+
+
+@pytest.mark.parametrize("changed", sorted(rail.UPDATE_FILES))
+def test_single_reviewed_management_file_update(fixture, changed):
+    old, new = fixture[-2:]
+    new.clear()
+    new.update(old)
+    new[changed] = b"# reviewed single-file change\n"
+    result = invoke(fixture)
+    assert result["management_controller_commit"] == "d"*40
+    assert_material(fixture, new)
+    assert journal(fixture)[-1]["event"] == "COMMITTED"
+    assert invoke(fixture) == result
+
+
+@pytest.mark.parametrize("point", ["after_first_file", "after_exchange", "after_marker"])
+def test_single_file_update_rollback(fixture, point):
+    old, new = fixture[-2:]
+    new.clear()
+    new.update(old)
+    changed = "operations/infrastructure/cripta-release-controller"
+    new[changed] = b"# reviewed controller\n"
+
+    def fault(at):
+        if at == point:
+            raise OSError("single-file fixture fault")
+
+    with pytest.raises(OSError):
+        invoke(fixture, fault)
+    assert_material(fixture, old)
+    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+
+
+def test_management_scope_rejects_empty_extra_and_security_gate_delta(fixture):
+    old = fixture[-2]
+    gate = "operations/infrastructure/release_controller_gate.py"
+    with pytest.raises(rail.Blocked, match="UPDATE_CODE_SCOPE"):
+        rail._update_scope(old, old)
+    with pytest.raises(rail.Blocked, match="UPDATE_CLOSURE_FILE_SET"):
+        rail._update_scope(old, {**old, "unreviewed.py": b"new"})
+    with pytest.raises(rail.Blocked, match="UPDATE_CODE_SCOPE"):
+        rail._update_scope(old, {**old, gate: b"changed security gate"})
+
+
+def test_management_snapshot_does_not_query_trading_inventory(tmp_path, monkeypatch):
+    monkeypatch.setattr(rail, "STATE", tmp_path)
+    (tmp_path / "INSTALLED_COMMIT").write_text("a" * 40 + "\n")
+    units = {"MainPID": "10", "NRestarts": "0", "ActiveState": "active",
+             "ExecMainStartTimestampMonotonic": "100", "NeedDaemonReload": "no"}
+    monkeypatch.setattr(rail, "show", lambda *_: dict(units))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("technical management update queried DB or trading inventory")
+
+    monkeypatch.setattr(rail, "run", forbidden)
+    assert rail.snapshot() == {
+        "units": dict.fromkeys(rail.NEIGHBORS, units),
+        "global_commit": "a" * 40 + "\n",
+    }

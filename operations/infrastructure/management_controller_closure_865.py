@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """#865 B1: deploy and attest the four-file management closure, not a release.
 
-No arguments. Root OS actor; Git reads as cripta; DB SELECT as cripta.
+No arguments. Root OS actor; Git reads as cripta. No DB access.
 Read: sealed launcher manifest, immutable Git objects, old controller/unit,
-systemd manager, read-only safety snapshot. Write/create/rename/delete only:
+systemd manager, technical neighbor snapshot. Write/create/rename/delete only:
 controller dir and same-parent staging/rollback dirs, exact controller unit
 and its atomic staging file, release marker, root-only backup/receipt.
 No service starts/stops/restarts, no DB writes or trading/runtime changes.
@@ -66,18 +66,7 @@ NEIGHBORS = (
     "cripta-safety-observer.service", "cripta-runtime-recovery-supervisor.service",
     "cripta-dashboard.service", "postgresql@16-main.service",
 )
-SQL = """SELECT json_build_object(
- 'role',current_user,'session',session_user,'readonly',current_setting('transaction_read_only'),
- 'gate',(SELECT enabled FROM control.execution_gates WHERE mode='mainnet'),
- 'permissions',(SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
- 'arm',(SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
- 'account_arm',(SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'),
- 'pending',(SELECT count(*) FROM runtime.trade_commands
-   WHERE state NOT IN ('completed','failed','cancelled','rejected')),
- 'counts',ARRAY[(SELECT count(*) FROM strategy_entry.execution_requests),
-                (SELECT count(*) FROM strategy_exit.execution_requests),
-                (SELECT count(*) FROM runtime.trade_commands)]
-);"""
+
 
 
 class Blocked(RuntimeError):
@@ -290,17 +279,10 @@ def snapshot() -> dict:
     units = {u: show(u, fields) for u in NEIGHBORS}
     require(all(r.get("NeedDaemonReload") == "no" for r in units.values()),
             "NEIGHBOR_UNIT_PENDING_RELOAD")
-    d = json.loads(run(
-        ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/env",
-         "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
-         "/usr/bin/psql", "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432",
-         "-U", "cripta", "-d", "cripta", "-v", "ON_ERROR_STOP=1", "-qAt"],
-        data=SQL.encode()))
-    require(all(d.get(k) == v for k, v in {
-        "role": "cripta", "session": "cripta", "readonly": "on", "gate": 0,
-        "permissions": 0, "arm": 0, "account_arm": 0, "pending": 0,
-    }.items()), "FINANCIAL_SAFETY_SNAPSHOT")
-    return {"units": units, "db": d, "global_commit": (STATE / "INSTALLED_COMMIT").read_text()}
+    # A code-only management update has no DB or Exchange write authority.
+    # Natural inventory/command changes must not veto its install or rollback
+    # (DEV 44.1). Preserve actual software identity and neighbor unit state.
+    return {"units": units, "global_commit": (STATE / "INSTALLED_COMMIT").read_text()}
 
 
 def inactive() -> None:
@@ -356,6 +338,8 @@ def _code_only(material: dict[str, bytes]) -> dict[str, bytes]:
 
 
 def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozenset[str]:
+    expected = {source for source, _, _ in FILES}
+    require(set(old) == set(material) == expected, "UPDATE_CLOSURE_FILE_SET")
     changed = frozenset(p for p in material if material[p] != old[p])
     if changed == COMPONENT_UPDATE_FILES:
         unit = _unit_source()
@@ -369,7 +353,9 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
                        and old[unit].replace(old_family, new_family) == material[unit])
         require(timeout or diagnostics, "UPDATE_UNIT_TIMEOUT_SCOPE")
     else:
-        require(changed == UPDATE_FILES, "UPDATE_SCOPE_NOT_EXACT_TWO_FILES")
+        # One reviewed controller/helper file is sufficient. An unchanged
+        # file must not be edited just to satisfy a historical two-file shape.
+        require(bool(changed) and changed <= UPDATE_FILES, "UPDATE_CODE_SCOPE")
     return changed
 
 
