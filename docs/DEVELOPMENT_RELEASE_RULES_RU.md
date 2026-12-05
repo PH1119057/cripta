@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.30 · 2026-12-05
+**Версия:** 2.31 · 2026-12-05
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2219,7 +2219,7 @@ Sequence: (1) disarm writers and timers in dependency order; prove no writes/cli
 Never move running PGDATA, drop unique history, change Strategy/Entry/Exit/analytics code, use uncontrolled root/recursive permission escalation or silently deploy a different release. Archive and new operational DB are distinct. Source sync is not deploy. R10b/R11/R12 status remains NOT COMPLETE until independent canonical gates PASS.
 ## 50. Изоляция Git workstreams и границы публикации — OWNER DECISION 2026-10-22
 
-**Authority неизменен:** единственный канонический publisher — GitHub `PH1119057/cripta:main`. Research, docs, code и Dashboard остаются в одном репозитории; это разделение процесса, НЕ перенос capability, source roots или stores. Изолированные ветки/worktrees не дают отдельного authority; публикация в `main` не является deploy, а deploy не является LIVE-arm. Existing worktrees/branches/PRs не удаляются, не переписываются и не сливаются автоматически.
+**Authority неизменен:** единственный канонический publisher — GitHub `PH1119057/cripta:main`. Research, docs, core code, operational maintenance и Dashboard остаются в одном репозитории; это разделение процесса, НЕ перенос capability, source roots или stores. Изолированные ветки/worktrees не дают отдельного authority; публикация в `main` не является deploy, а deploy не является LIVE-arm. Existing worktrees/branches/PRs не удаляются, не переписываются и не сливаются автоматически.
 
 ### 50.0 Canonical repository root topology — OWNER DECISION 2026-11-15
 
@@ -2272,17 +2272,55 @@ commits обычной Git-интеграцией. Временная integratio
 чужого merge нужны только для конкретного доказанного пересечения, а не потому,
 что в репозитории уже открыт другой PR.
 
-### 50.1 Три стандартных типа веток
+### 50.1 Четыре стандартных типа веток — MAINTENANCE added by OWNER DECISION 2026-12-05
 
 - `research/<task>`: только `research/**`, `tests/research/**`, `scripts/research/**`; source snapshot / manifests / large run outputs по RESEARCH_COMPUTE §17 — на data-disk, без vendor datasets и outputs в Git. Исключение: точный `operations/dashboard/instrument_research_catalog.json` допускается только с независимой владельческой регистрацией `owner-approved-ledger-registration`, отдельным QC и контрактом RESEARCH_COMPUTE §23. Это не разрешает менять Dashboard code.
 - `docs/<task>`: только `docs/**`, root `README.md`, `AGENTS.md` и точный derived `operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt`. Изменения по INDEX §17; authoring/верификация канона не равны patch или runtime release. Исследовательский исполнитель не вправе параллельно переписывать эти файлы своей research веткой.
-- `core/<task>`: executable `src/**`, `operations/**` за исключением каталога research JSON и derived Project Instructions, `tests/**` за исключением `tests/research/**`, `scripts/**` за исключением `scripts/research/**`, CI `.github/workflows/**` и `.github/scripts/**`, и exact active build root files (`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `.gitattributes`, `bybit_workbench.spec`). Canonical docs и чужие research outputs не менять. Любой опасный trading/control/mutation change сохраняет полные release, rollback и LIVE gates.
+- `maintenance/<task>`: только target paths `operations/maintenance/**`, `tests/maintenance/**`, `scripts/maintenance/**`, `.github/scripts/maintenance/**` и `.github/workflows/maintenance-*.yml`. Workstream владеет reusable non-trading host/DB/service housekeeping: retention/compaction, backup/restore verification, disk/WAL/log/cache cleanup, bounded inventory/diagnostics и их собственными installers/tests. Он не владеет trading runtime, shared application modules, DB schema migrations, Strategy/Entry/Exit/Execution, canonical docs, research data/methods, Dashboard либо общим Release Controller.
+- `core/<task>`: executable `src/**`, shared/application `operations/**` за исключением maintenance target paths, `tests/**` за исключением `tests/research/**` и `tests/maintenance/**`, `scripts/**` за исключением `scripts/research/**` и `scripts/maintenance/**`, shared CI `.github/workflows/**` / `.github/scripts/**` за исключением maintenance target paths, и exact active build root files (`pyproject.toml`, `uv.lock`, `.python-version`, `.gitignore`, `.gitattributes`, `bybit_workbench.spec`). Canonical docs, чужие research outputs и isolated maintenance files не менять. Любой опасный trading/control/mutation change сохраняет полные release, rollback и LIVE gates.
+
+`maintenance/<task>` — отдельная краткоживущая task branch от актуального
+`main`, а не постоянный fork и не второй source authority. Existing
+maintenance-like files вне target paths остаются CORE до отдельной tested
+migration; нельзя молча переклассифицировать или переместить их ради имени.
+Изменение shared dependency/build files, DB migrations, runtime imports либо
+общего Release Controller является CORE/cross-contour change, а не
+MAINTENANCE escape hatch.
+
+Publication, installation и выполнение maintenance job разделены:
+
+```text
+SOURCE MERGED
+!= MAINTENANCE TOOL INSTALLED
+!= MAINTENANCE JOB AUTHORIZED
+!= MAINTENANCE JOB EXECUTED / VERIFIED
+```
+
+Установка/обновление maintenance tooling должна использовать отдельный generic
+component rail и не переключать global trading runtime, не рестартовать
+торговые службы и не менять финансовые gates. Сам retention/compaction/cleanup
+job по-прежнему требует exact actor, permission preflight, backup/rollback,
+concurrency/lock, applicable ARCH §61 retention и server/DB mutation gates.
+Merge source или install utility не разрешают destructive execution.
+
+**Staged enablement:** текущий scope checker ещё не распознаёт
+`maintenance/*`, target paths и maintenance CI/release rail. Первый следующий
+CORE implementation changeset обязан добавить их вместе с positive/negative
+scope tests и generic component installation/rollback tests. До его merge и
+runtime verification:
+
+```text
+MAINTENANCE_CANON=YES
+MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED
+MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED
+MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE
+```
 
 Точный scope checker является **implementation**, а не вторым владельцем архитектуры. Неизвестные пути и переименования проверяются по обоим старым/новым путям и блокируются fail-closed. Смена имени ветки не может заменить approved cross-contour review.
 
 ### 50.2 Межконтурные changesets
 
-Если один необходимый changeset затрагивает более одного контура (например, CANON UPDATE + CI implementation), используется `cross/<task>` с отдельным явным OWNER DECISION, `owner-approved-cross-contour` review marker и проверкой всех affected routes; это не general escape hatch. При касании research catalogue дополнительно нужен `owner-approved-ledger-registration` и record-level QC. Маркер не заменяет реальное подтверждение владельца, applicable canon update и GitHub review; другие неклассифицированные пути остаются запрещёнными.
+Если один необходимый changeset затрагивает более одного контура (например, CANON UPDATE + CI implementation либо maintenance utility + shared dependency), используется `cross/<task>` с отдельным явным OWNER DECISION, `owner-approved-cross-contour` review marker и проверкой всех affected routes; это не general escape hatch. При касании research catalogue дополнительно нужен `owner-approved-ledger-registration` и record-level QC. Маркер не заменяет реальное подтверждение владельца, applicable canon update и GitHub review; другие неклассифицированные пути остаются запрещёнными.
 
 ### 50.3 Merge gate / legacy / завершение
 
@@ -2302,7 +2340,7 @@ Discovery в порядке:
 
 Если найден **один доказанно совпадающий** незавершённый worktree и подтверждены writer/ownership/permission gates, продолжить **в нём же** с сохранением staged/unstaged/untracked файлов и точной source snapshot, не делать reset/rebase/checkout-clean/force push и не терять уже выполненную работу. Если есть только GitHub branch/PR, можно безопасно продолжить от неё в новом разрешённом isolated worktree только после проверки, что локальные dirty/untracked материалы отсутствуют либо отдельно сохранены и учтены. Для старой ветки с неправильным scope нужен отдельный owner-approved migration plan, а не скрытое переименование.
 
-Если найдено несколько кандидатов, неизвестен активный writer/job, невозможно прочитать server state при подозрении на dirty worktree, расходятся ветка и снимок либо есть конкурирующий publisher **той же task/branch/worktree или тех же непубликовавшихся bytes**: `TASK_RESUME=AMBIGUOUS`, `HARD_STOP=YES`, `OWNER_DECISION_REQUIRED=YES` **для создания/изменения веток и повторного запуска этой же работы**. Дать владельцу найденные exact task/branch/worktree/commit/job IDs и безопасные варианты. Независимая задача с другим scope и isolated worktree не становится `AMBIGUOUS` из-за открытой CORE/DOCS/RESEARCH ветки; она проходит собственный discovery и может выполняться параллельно по §47/§50.1. Не объявлять отсутствие доступа доказательством отсутствия работы.
+Если найдено несколько кандидатов, неизвестен активный writer/job, невозможно прочитать server state при подозрении на dirty worktree, расходятся ветка и снимок либо есть конкурирующий publisher **той же task/branch/worktree или тех же непубликовавшихся bytes**: `TASK_RESUME=AMBIGUOUS`, `HARD_STOP=YES`, `OWNER_DECISION_REQUIRED=YES` **для создания/изменения веток и повторного запуска этой же работы**. Дать владельцу найденные exact task/branch/worktree/commit/job IDs и безопасные варианты. Независимая задача с другим scope и isolated worktree не становится `AMBIGUOUS` из-за открытой CORE/DOCS/RESEARCH/MAINTENANCE ветки; она проходит собственный discovery и может выполняться параллельно по §47/§50.1. Не объявлять отсутствие доступа доказательством отсутствия работы.
 
 Только после `TASK_DISCOVERY=PASS` и `EXISTING_TASK_MATCH=NONE` (либо explicit owner decision о новой независимой работе после сохранения старого evidence) разрешено создать новую scoped branch по §50.1. Прежде чем начинать длительную работу или прерывать чат, оставить discoverable durable task checkpoint в связанном GitHub Issue либо существующем PR, с task ID, целью, контуром, branch, точным worktree path, base/HEAD SHA, staged/unstaged/untracked summary, writer/actor, job ID/status, evidence/backup location, проверенными результатами, blockers и **одним следующим действием**. Не класть secrets/raw большие datasets в GitHub. GitHub Issue/PR — указатель продолжения, **не** отдельный source authority и **не** резервная копия dirty files. При завершении закрыть task tracker и снять active status после независимого remote verification; cleanup отдельных worktrees/branches по §50.3.
 
@@ -2891,8 +2929,8 @@ tests, без big-bang rewrite.
 Для одного исполнителя/ChatGPT в CORE mutation одновременно ведётся **одна
 активная repair/development задача**. Это локальный mutex одной CORE causal
 repair-chain, а не repository-wide mutex, не блокировка GitHub `main` и не
-запрет параллельных веток. Он не запрещает независимые `docs/*`, `research/*`
-и непересекающиеся workstreams других task owners/executors по §47/§50.1;
+запрет параллельных веток. Он не запрещает независимые `docs/*`, `research/*`,
+`maintenance/*` и непересекающиеся workstreams других task owners/executors по §47/§50.1;
 текущий исполнитель не переключается на второй CORE repair без явной
 reprioritization владельца. До первой source/DB/service mutation обязательна
 task map:
@@ -2994,8 +3032,8 @@ rollback. Универсальное «подождали N минут» не з
 владелец явно не прервал/переприоритизировал её.
 
 Этот запрет относится к следующей CORE mutation того же executor/task chain.
-Он не останавливает независимую DOCS/RESEARCH работу или непересекающийся CORE
-workstream другого task owner/executor. Если документационный changeset меняет
+Он не останавливает независимую DOCS/RESEARCH/MAINTENANCE работу или
+непересекающийся CORE workstream другого task owner/executor. Если документационный changeset меняет
 контракт, от которого зависит незавершённая CORE-задача, это конкретное
 пересечение интегрируется явно; само наличие CORE-задачи блокером не является.
 

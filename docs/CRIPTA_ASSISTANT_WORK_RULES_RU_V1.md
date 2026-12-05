@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.14 · 2026-12-05
+**Версия:** 3.15 · 2026-12-05
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -462,7 +462,7 @@ unrelated findings только в Fix list / tech debt, и следующая C
 задачи. Green audit обязан явно отделять proven paths от not-proven paths.
 
 Этот mutex ограничен одной CORE causal chain одного исполнителя. Он не делает
-GitHub `main` занятым и не блокирует независимые DOCS/RESEARCH либо
+GitHub `main` занятым и не блокирует независимые DOCS/RESEARCH/MAINTENANCE либо
 непересекающиеся workstreams других task owners/executors. Новый remote `main`
 для такой ветки означает sync/reconcile и повтор affected checks; ждать чужой
 ветки нужно только при доказанном конфликте или общем production deploy lock.
@@ -471,9 +471,9 @@ GitHub `main` занятым и не блокирует независимые D
 
 Before starting a supposedly new Git branch/worktree or rerunning a job on a previously discussed task, apply `DEVELOPMENT_RELEASE §50.4`: discover matching GitHub Issue/PR/branch, registered server worktree (including dirty/untracked bytes), active writer and actual job state; reuse the one exact verified unfinished task. Never infer that GitHub contains local uncommitted changes. Ambiguous or inaccessible pending work is a mutation HARD STOP, not permission to start over. Persist task ID/HEAD/worktree/job/evidence/next-step checkpoint for future chats; keep the one GitHub main authority unchanged.
 
-## 15. DOCS / CORE / RESEARCH and refusal-preflight
+## 15. DOCS / CORE / RESEARCH / MAINTENANCE and refusal-preflight
 
-DEV §50 defines three **workstream** scopes, not a replacement of ARCH §1 five technical layers. DOCS owns canon/index/bootstrap; CORE owns runtime/trading/observability/DB/Git/release; RESEARCH owns datasets/replay/OOS/evidence and jobs. SECURITY is one common canon. Эти workstreams могут выполняться параллельно в isolated branches/worktrees; открытый PR другого scope не создаёт repository-wide lock. Context reuse requires exact SHA/task equivalence, not old-chat confidence.
+DEV §50 defines four **workstream** scopes, not a replacement of ARCH §1 five technical layers. DOCS owns canon/index/bootstrap; CORE owns shared application/runtime/trading/release code; RESEARCH owns datasets/replay/OOS/evidence and jobs; MAINTENANCE owns only isolated non-trading operational utilities in exact target paths. Maintenance source/install/job authorization are separate states. SECURITY is one common canon. Workstreams могут выполняться параллельно в isolated branches/worktrees; открытый PR другого scope не создаёт repository-wide lock. Context reuse requires exact SHA/task equivalence, not old-chat confidence.
 
 Before any denial or technical objection to an owner-approved task, classify exact operation and correct Unix/DB actor **first** per DEV §13.1. Do not ask `cripta` to run migration/DDL, do not confuse a test-only `SELECT` grant with production ACL, and do not suggest privilege escalation to fix transaction races. META §17.3 requires the current DEV §19.5–19.6 / MAP §1.4 / specialized route and an exact tool-capability/actor/path/DB/authorization proof. Never mislabel a tool policy block as Unix permission or a wrong actor as no server rights. WORK §12.1 exact ENTRY/EXIT/COST/FILTERS/DATASET/POSITION report requirements stay in force until any future approved consolidation with RESEARCH_COMPUTE.
 
