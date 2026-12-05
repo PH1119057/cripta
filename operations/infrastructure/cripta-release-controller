@@ -382,7 +382,7 @@ def _cripta_test(flag: str, path: Path) -> bool:
     return result.returncode == 0
 
 
-def _actor_paths_ok() -> bool:
+def _source_actor_paths_ok() -> bool:
     sync = RUNTIME_ROOT / "current" / "operations" / "infrastructure" / "cripta-source-sync"
     checks = [
         ("-r", sync),
@@ -391,15 +391,25 @@ def _actor_paths_ok() -> bool:
         ("-x", SOURCE),
         ("-w", SOURCE / ".git"),
         ("-x", SOURCE / ".git"),
-        ("-w", RUNTIME_ROOT / "releases"),
-        ("-x", RUNTIME_ROOT / "releases"),
-        ("-w", TOOLING_ROOT / "releases"),
-        ("-x", TOOLING_ROOT / "releases"),
     ]
     index = SOURCE / ".git" / "index"
     if index.exists():
         checks.append(("-w", index))
     return all(_cripta_test(flag, item) for flag, item in checks) and _sandbox_ok()
+
+
+def _actor_paths_ok() -> bool:
+    # Legacy FULL installer only. Component adapters verify their own
+    # declared paths, identities and rollback under the exclusive lock.
+    checks = [
+        ("-w", RUNTIME_ROOT / "releases"),
+        ("-x", RUNTIME_ROOT / "releases"),
+        ("-w", TOOLING_ROOT / "releases"),
+        ("-x", TOOLING_ROOT / "releases"),
+    ]
+    return _source_actor_paths_ok() and all(
+        _cripta_test(flag, item) for flag, item in checks
+    )
 
 
 def _rollback_ready(baseline: str, runtime: Path, tooling: Path) -> bool:
@@ -1050,6 +1060,50 @@ def main() -> int:
     purpose = "UNKNOWN"
     configure_operation_ledger(OperationLedger(CONTROLLER_STATE / "operations.sqlite3"))
     try:
+        source_head, source_clean = _source_state()
+
+        remote_main, remote_tree = current_main()
+        if _git_remote_main() != remote_main:
+            raise ControllerError("REMOTE_TRANSPORT_IDENTITY_MISMATCH")
+        evidence = release_evidence(remote_main)
+        if evidence.target_tree != remote_tree:
+            raise ControllerError("REMOTE_TREE_EVIDENCE_MISMATCH")
+        source_fast_forward_ok = source_can_fast_forward(source_head, remote_main)
+
+        release_lock_available = _installer_lock_free()
+
+        if not source_clean:
+            raise ControllerError("SOURCE_DIRTY")
+        if not source_fast_forward_ok:
+            raise ControllerError("SOURCE_NOT_FAST_FORWARD")
+        if not _sandbox_ok():
+            raise ControllerError("CONTROLLER_SANDBOX_INVALID")
+        if source_head != remote_main and not _source_actor_paths_ok():
+            raise ControllerError("SOURCE_ACTOR_PATH_DENIED")
+        if not release_lock_available:
+            raise ControllerError("RELEASE_LOCKED")
+        if any(
+            evidence.required_checks.get(key) != "success"
+            for key in ("scope", "quality")
+        ) or any(value != "success" for value in evidence.required_checks.values()):
+            raise ControllerError("REQUIRED_CI_NOT_PASS")
+
+        # This is only source-mirror fast-forward, never runtime deployment.
+        if source_head != remote_main:
+            _sync_source(remote_main)
+        # Dispatch the explicitly selected component before inspecting the
+        # unrelated legacy global runtime/tooling and Dashboard baselines.
+        component_result = _run_reviewed_component(remote_main, remote_tree)
+        if component_result is not None:
+            _audit(component_result, target=remote_main, global_runtime="NOT_CHECKED_HERE")
+            print("RELEASE_CONTROLLER=" + component_result)
+            print("LEGACY_GLOBAL_RUNTIME_NOT_DEPLOYED=YES")
+            print("OWNER_ARM=UNCHANGED")
+            if component_result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED":
+                print("COMPONENT_SELECTED_GENERATION=UNCHANGED")
+                print("RUNTIME_BEHAVIOR_VERIFIED=NO")
+                return 20
+            return 0
         runtime_baseline, runtime_path = _commit_from_current(RUNTIME_ROOT)
         tooling_baseline, tooling_path = _commit_from_current(TOOLING_ROOT)
         if runtime_baseline != tooling_baseline:
@@ -1063,46 +1117,9 @@ def main() -> int:
             # identity. Only Dashboard-purpose requests require a valid UI baseline.
             dashboard_baseline = None
             dashboard_path = None
-        source_head, source_clean = _source_state()
-
-        remote_main, remote_tree = current_main()
-        if _git_remote_main() != remote_main:
-            raise ControllerError("REMOTE_TRANSPORT_IDENTITY_MISMATCH")
-        evidence = release_evidence(remote_main)
-        if evidence.target_tree != remote_tree:
-            raise ControllerError("REMOTE_TREE_EVIDENCE_MISMATCH")
-        source_fast_forward_ok = source_can_fast_forward(source_head, remote_main)
-
         actor_paths_ok = _actor_paths_ok()
-        release_lock_available = _installer_lock_free()
-
-        if not source_clean:
-            raise ControllerError("SOURCE_DIRTY")
-        if not source_fast_forward_ok:
-            raise ControllerError("SOURCE_NOT_FAST_FORWARD")
         if not actor_paths_ok:
             raise ControllerError("ACTOR_PATH_DENIED")
-        if not release_lock_available:
-            raise ControllerError("RELEASE_LOCKED")
-        if any(
-            evidence.required_checks.get(key) != "success"
-            for key in ("scope", "quality")
-        ) or any(value != "success" for value in evidence.required_checks.values()):
-            raise ControllerError("REQUIRED_CI_NOT_PASS")
-
-        # This is only source-mirror fast-forward, never runtime deployment.
-        _sync_source(remote_main)
-        component_result = _run_reviewed_component(remote_main, remote_tree)
-        if component_result is not None:
-            _audit(component_result, target=remote_main, global_runtime=runtime_baseline)
-            print("RELEASE_CONTROLLER=" + component_result)
-            print("INSTALLED_COMMIT_UNCHANGED=" + runtime_baseline)
-            print("OWNER_ARM=UNCHANGED")
-            if component_result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED":
-                print("COMPONENT_SELECTED_GENERATION=UNCHANGED")
-                print("RUNTIME_BEHAVIOR_VERIFIED=NO")
-                return 20
-            return 0
         purpose, native_changed = _select_scoped_purpose(
             target=remote_main, runtime_baseline=runtime_baseline,
             dashboard_baseline=dashboard_baseline,
