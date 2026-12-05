@@ -168,6 +168,18 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
                 "BOOTSTRAP_MISSING_OR_REGRESSED")
         return False
     require(contained or snapshot["owner_count"] == 1, "BOOTSTRAP_WITHOUT_OWNER")
+    return _validate_checkpoint_lineage(
+        snapshot, initial, previous, session=session, producer=producer,
+        payload=payload, cutover=cutover, bootstrap_payload=bootstrap_payload,
+    )
+
+
+def _validate_checkpoint_lineage(
+    snapshot: dict[str, Any], initial: dict[str, Any], previous: dict[str, Any],
+    *, session: str, producer: str, payload: str, cutover: datetime,
+    bootstrap_payload: str | None = None,
+) -> bool:
+    """Cursor/transition evidence only, never a live owner/readiness claim."""
     rows = rows_by_scope(snapshot["rows"])
     transitions = rows_by_scope(snapshot["transitions"])
     old = rows_by_scope(initial["prior"])
@@ -223,6 +235,55 @@ def validate_sample(snapshot: dict[str, Any], initial: dict[str, Any],
             and len({r["bootstrap_source_at"] for r in rows.values()}) == 1,
             "ATOMIC_BOOTSTRAP_IDENTITY_DRIFT")
     return all(r["last_publication_id"] > r["bootstrap_publication_id"] for r in rows.values())
+
+
+
+def validate_epoch_recovery(
+    snapshot: dict[str, Any], initial: dict[str, Any], previous: dict[str, Any],
+    *, producer: str, payload: str, cutover: datetime, restarted_at: datetime,
+) -> datetime:
+    """Check old terminal cursor lineage and a new ACTIVE epoch in one snapshot."""
+    old_session = initial["source"][0]
+    new_session = snapshot["source"][0]
+    old = snapshot["recovery"]
+    require(new_session != old_session
+            and snapshot["source"] == [new_session, producer, "ACTIVE"]
+            and old["source"] == [old_session, producer, "GAP"]
+            and initial["source"] == previous["source"] == [old_session, producer, "ACTIVE"],
+            "RECOVERY_EPOCH_IDENTITY")
+    ended = stamp(old["ended_at"])
+    require(ended >= cutover and old["history"] == initial["history"]
+            and snapshot["registrations"] == initial["registrations"]
+            and snapshot["history"]["bridges"] == initial["history"]["bridges"]
+            and snapshot["bridge_rows"] == initial["bridge_rows"],
+            "RECOVERY_HISTORICAL_DRIFT")
+    financial_observation(snapshot)
+    require(snapshot["owner_count"] == snapshot["observer_locks"] == 1,
+            "RECOVERY_OWNER_UNVERIFIED")
+    if old["rows"]:
+        _validate_checkpoint_lineage(
+            old, initial, previous, session=old_session, producer=producer,
+            payload=payload, cutover=cutover,
+        )
+        require(all(stamp(row["checked_at"]) <= ended for row in old["rows"]),
+                "RECOVERY_CHECKPOINT_AFTER_GAP")
+        expected = [
+            {**row, "source_state": "GAP", "ended_at": old["ended_at"]}
+            for row in old["rows"]
+        ]
+        require(rows_by_scope(snapshot["prior"]) == rows_by_scope(expected),
+                "RECOVERY_PRIOR_CURSOR_DRIFT")
+    else:
+        require(not previous["rows"] and not old["transitions"]
+                and snapshot["prior"] == initial["prior"]
+                and snapshot["history"] == initial["history"],
+                "RECOVERY_EMPTY_EPOCH_DRIFT")
+    new_cutover = max(ended, restarted_at)
+    require(validate_sample(
+        snapshot, snapshot, snapshot, session=new_session, producer=producer,
+        payload=payload, cutover=new_cutover, startup=False, technical_retained=True,
+    ), "RECOVERY_NEW_CHECKPOINT_NOT_ADVANCED")
+    return new_cutover
 
 
 def publication_age_wait(status: dict[str, Any], *, session: str, producer: str,

@@ -23,6 +23,8 @@ class FakeGeneration:
         self.reload_required = False
         self.boot_state = "enabled"
         self.job = ""
+        self.pid = "123"
+        self.restarts = "0"
         self.calls = []
         self.events = []
         self.io.bindings = (runtime.UnitBinding(self.unit, self.old, self.new),)
@@ -33,7 +35,7 @@ class FakeGeneration:
         self.io._path = lambda unit: self.path
         self.io._read = lambda path: self.disk
         self.io._ctl = self.ctl
-        self.io._state = lambda unit: {"MainPID": "123" if self.running else "0"}
+        self.io._state = lambda unit: {"MainPID": self.pid if self.running else "0"}
         self.io._loaded_check = self.loaded
         self.io.verify_neighbors = self.neighbors
         self.io.switch = self.switch
@@ -55,7 +57,7 @@ class FakeGeneration:
             "Id": self.unit, "LoadState": "loaded",
             "ActiveState": "active" if self.running else "failed" if self.failed else "inactive",
             "SubState": "running" if self.running else "failed" if self.failed else "dead",
-            "MainPID": "123" if self.running else "0", "NRestarts": "0",
+            "MainPID": self.pid if self.running else "0", "NRestarts": self.restarts,
             "WorkingDirectory": root,
             "ExecStart": "{ path=" + cmd.split()[0] + " ; argv[]=" + cmd
                          + " ; ignore_errors=no ; start_time=[n/a] }",
