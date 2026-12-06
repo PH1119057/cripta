@@ -389,10 +389,10 @@ def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
             isinstance(path, str)
             and not path.startswith("/")
             and all(part not in ("", ".", "..") for part in path.split("/"))
-            and not any(c in path for c in ("\\", "\\x00", "\\n", "\\r"))
+            and not any(c in path for c in ("\\", "\x00", "\n", "\r"))
             and (
                 path.startswith(allowed_prefixes)
-                or re.fullmatch(r"\\.github/workflows/maintenance-[^/]+\\.yml", path)
+                or re.fullmatch(r"\.github/workflows/maintenance-[^/]+\.yml", path)
                 is not None
             )
         )
