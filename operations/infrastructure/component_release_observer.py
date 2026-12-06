@@ -1561,6 +1561,23 @@ def _stopped_predecessor_binding(
     )
 
 
+def _stopped_predecessor_status(raw: dict[str, Any]) -> dict[str, Any]:
+    """Preserve the actual terminal fault fields; do not invent an epoch."""
+    status = {k: raw[k] for k in (
+        "state", "observer_ready", "source_commit", "observer_epoch_id",
+        "trading_effect", "updated_at",
+    )}
+    if status["observer_epoch_id"] is None:
+        status.update({k: raw.get(k) for k in (
+            "reason", "fact_source_id", "active_strategies", "symbols",
+        )})
+        sensors = raw.get("sensor_status")
+        status["native_pg_delivery_scope"] = (
+            sensors.get("native_pg_delivery_scope") if isinstance(sensors, dict) else None
+        )
+    return status
+
+
 def admit_stopped_generation_predecessor(
     *, baseline: str, prior_request_main: str, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
@@ -1648,11 +1665,7 @@ def admit_stopped_generation_predecessor(
     # reconciles any committed adoption against its immutable before/after.
     if retained_admission is None:
         snapshot = observed
-        raw_status = json.loads(historical._STATUS.read_bytes())
-        status = {k: raw_status[k] for k in (
-            "state", "observer_ready", "source_commit", "observer_epoch_id",
-            "trading_effect", "updated_at",
-        )}
+        status = _stopped_predecessor_status(json.loads(historical._STATUS.read_bytes()))
     else:
         snapshot = retained_admission["snapshot"]
         status = retained_admission["status"]
