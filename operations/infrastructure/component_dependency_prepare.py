@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -210,5 +211,351 @@ def prepare(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
             _write(path, receipt, 0, 0o400)
             _syncdir(state_root)
         return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+    finally:
+        os.close(fd)
+
+
+# First non-financial owner on the shared dependency activation rail. A new
+# owner requires a reviewed exact binding and its own behavior/rollback proof.
+_LATENCY = "cripta-bybit-latency.service"
+_LATENCY_UNIT = Path("/etc/systemd/system") / _LATENCY
+_LATENCY_PRIOR = "operations/infrastructure/component_dependency_latency_prior.service"
+_LATENCY_ENTRY = "research/server/connectivity/latency_probe.py"
+_LATENCY_STATUS = Path("/var/lib/cripta/connectivity/status.json")
+_LEGACY_RUNTIME = Path("/srv/cripta/runtime")
+_STOP_EDGES = ("BoundBy", "ConsistsOf", "RequiredBy", "RequisiteOf",
+               "PropagatesStopTo", "StopPropagatedFrom", "PartOf", "BindsTo")
+_LATENCY_NEIGHBORS = (
+    "cripta-native-public-trade-source.service",
+    "cripta-universal-entry-observer.service",
+    "cripta-private-runtime.service",
+    "cripta-private-runtime@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-universal-entry-consumer.service",
+    "cripta-universal-entry-consumer@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-universal-exit-consumer.service",
+    "cripta-dashboard.service",
+)
+
+
+class _BindJournalUnavailable(RuntimeError):
+    pass
+
+
+def parse_binding_request(raw: bytes) -> dict[str, Any]:
+    row = json.loads(raw)
+    _need(len(raw) <= 4096 and isinstance(row, dict) and set(row) == {
+        "schema_version", "operation", "component", "dependency_digest",
+        "source_commit", "source_sha256",
+    } and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "BIND_SEALED_DEPENDENCY"
+          and row["component"] == "BYBIT_LATENCY", "BIND_REQUEST")
+    for key, length in (("dependency_digest", 64), ("source_sha256", 64),
+                        ("source_commit", 40)):
+        _need(isinstance(row[key], str) and
+              re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "BIND_REQUEST_IDENTITY")
+    return row
+
+
+def latency_binding(old: bytes, root: Path, dependency: Path) -> bytes:
+    """Only this exact old public-telemetry command may be replaced."""
+    prior = (b"ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
+             b"/srv/cripta/runtime/current/research/server/connectivity/latency_probe.py\n")
+    _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
+          and b"WorkingDirectory=" not in old and b"PYTHONPATH=" not in old,
+          "BIND_PRIOR_COMMAND")
+    new = (
+        "WorkingDirectory=" + str(root) + "\n"
+        "Environment=PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages") + "\n"
+        "ExecStart=" + str(dependency / dep._LAUNCHER) + " -B -S -P "
+        + str(root / "latency_probe.py") + "\n"
+    ).encode("ascii")
+    return old.replace(prior, new, 1)
+
+
+def _latency_unit() -> dict[str, str]:
+    from component_release_host import _ctl
+
+    keys = ("Id", "MainPID", "NRestarts", "ActiveState", "SubState",
+            "NeedDaemonReload", "FragmentPath", "DropInPaths", "User", "Group",
+            "ExecStart", *_STOP_EDGES)
+    args = ["show", _LATENCY]
+    for key in keys:
+        args.extend(("-p", key))
+    fields = dict(line.split("=", 1) for line in _ctl(*args).splitlines() if "=" in line)
+    _need(set(fields) == set(keys) and fields["Id"] == _LATENCY
+          and fields["User"] == fields["Group"] == "cripta"
+          and fields["FragmentPath"] == str(_LATENCY_UNIT)
+          and not fields["DropInPaths"] and all(not fields[key] for key in _STOP_EDGES)
+          and fields["MainPID"].isdigit() and fields["NRestarts"].isdigit(), "BIND_UNIT_SCOPE")
+    return fields
+
+
+def _latency_status() -> dict[str, Any]:
+    row = json.loads(_LATENCY_STATUS.read_bytes())
+    _need(isinstance(row, dict), "BIND_STATUS")
+    return row
+
+
+def _public_sample(row: dict[str, Any], *, started: float, previous: int) -> int:
+    """A live public stream must advance; active systemd alone is insufficient."""
+    _need(row.get("state") == "connected" and type(row.get("messages")) is int
+          and row["messages"] > previous and type(row.get("connected_since_epoch")) is int
+          and row["connected_since_epoch"] >= int(started) - 1
+          and type(row.get("updated_at_epoch")) is int
+          and 0 <= time.time() - row["updated_at_epoch"] <= 5
+          and type(row.get("last_message_epoch_ms")) is int
+          and 0 <= time.time() - row["last_message_epoch_ms"] / 1000 <= 5,
+          "BIND_PUBLIC_PROGRESS")
+    return int(row["messages"])
+
+
+def _latency_import(python: Path, entry: Path, dependency: Path | None) -> None:
+    # Source is exactly the reviewed public telemetry file, whose run() is
+    # protected by __main__. A separate runtime-UID import never starts a stream.
+    command = ["/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+               "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+               "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+               "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+               "--property=TimeoutStartSec=25", "/usr/bin/env"]
+    if dependency is not None:
+        command.extend(["PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+                        str(python), "-B", "-S", "-P"])
+    else:
+        command.extend(["PYTHONNOUSERSITE=1", str(python), "-B"])
+    code = (
+        "import runpy,sys,ssl,websocket;"
+        "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+        "assert callable(m['run']) and m['percentile']([1.0,2.0],0.5)==1.0;"
+        "print('PUBLIC_TELEMETRY_IMPORT_PASS')"
+    )
+    result = subprocess.run([*command, "-c", code, str(entry)], capture_output=True,
+                            text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0 and result.stdout.strip() == "PUBLIC_TELEMETRY_IMPORT_PASS",
+          "BIND_RESTART_IMPORT")
+
+
+def _latency_replace(expected: bytes, desired: bytes) -> None:
+    from component_release_host import _protected, _syncdir, _write
+
+    info = _protected(_LATENCY_UNIT)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
+          and _LATENCY_UNIT.read_bytes() == expected, "BIND_UNIT_DRIFT")
+    with tempfile.TemporaryDirectory(prefix=".cripta-dependency-", dir=_LATENCY_UNIT.parent) as tmp:
+        target = Path(tmp) / _LATENCY
+        _write(target, desired, 0, 0o644)
+        _need(_LATENCY_UNIT.read_bytes() == expected, "BIND_UNIT_DRIFT")
+        os.replace(target, _LATENCY_UNIT)
+        _syncdir(_LATENCY_UNIT.parent)
+    _need(_LATENCY_UNIT.read_bytes() == desired, "BIND_UNIT_READBACK")
+
+
+def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+                    source_check: Callable[[], None], state_root: Path,
+                    backup_root: Path, lock_path: Path) -> str:
+    """Scoped public telemetry activation on the existing root controller.
+
+    Original executable source and original service bytes are retained. The
+    rollback is a *current-system* restart of the previous binding, proven by
+    exact source/import checks; deleted pre-update ELF bytes cannot be revived.
+    No financial owner, permission, DB, package-manager or global runtime write.
+    """
+    from component_release_host import _ctl, _dir, _neighbor_unit, _protected, _record
+    from component_release_host import _syncdir, _write
+
+    plan = parse_binding_request(raw)
+    _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
+    _protected(state_root, directory=True)
+    _protected(backup_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        source_check()
+        _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw, "BIND_REQUEST_DRIFT")
+        digest = plan["dependency_digest"]
+        dependency = dep.verify_bundle(_COMPONENTS / "dependencies", digest, owner_uid=0)
+        installed = state_root / ("dependency-" + digest + ".json")
+        _protected(installed)
+        receipt = json.loads(installed.read_bytes())
+        _need(receipt["state"] == "DEPENDENCY_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+              and receipt["dependency_digest"] == digest
+              and receipt["installed_root"] == str(dependency), "BIND_PACKAGE_RECEIPT")
+        commit = plan["source_commit"]
+        git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+        entry = git_bytes("show", commit + ":" + _LATENCY_ENTRY)
+        _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
+        legacy = _LEGACY_RUNTIME / "releases" / commit
+        _need((_LEGACY_RUNTIME / "current").resolve() == legacy
+              and (legacy / _LATENCY_ENTRY).read_bytes() == entry, "BIND_LEGACY_SOURCE")
+        _need(dep._file_digest(legacy / ".venv/bin/python") ==
+              dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
+        prior = git_bytes("show", reviewed_main + ":" + _LATENCY_PRIOR)
+        root = _COMPONENTS / "bybit_latency" / "releases" / commit
+        candidate = latency_binding(prior, root, dependency)
+        gid = grp.getgrnam("cripta").gr_gid
+        for directory in (root.parent.parent, root.parent, root):
+            _dir(directory, gid)
+        script = root / "latency_probe.py"
+        manifest = dep.canonical({
+            "schema": 1, "component": "BYBIT_LATENCY", "source_commit": commit,
+            "source_sha256": dep.digest(entry), "dependency_digest": digest,
+            "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
+            "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+        })
+        for path, data in ((script, entry), (root / "COMPONENT_MANIFEST.json", manifest)):
+            if not path.exists():
+                _write(path, data, gid, 0o440)
+            _protected(path)
+            _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
+                  "BIND_ARTIFACT_DRIFT")
+        _need({p.name for p in root.iterdir()} == {"latency_probe.py", "COMPONENT_MANIFEST.json"},
+              "BIND_ARTIFACT_SET")
+        _syncdir(root)
+        key = dep.digest(raw)
+        journal = state_root / ("dependency-bind-" + key + ".jsonl")
+        backup = backup_root / ("dependency-bind-" + key)
+        if journal.exists():
+            _protected(journal)
+            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+                  and _LATENCY_UNIT.read_bytes() == candidate, "BIND_RECONCILIATION_REQUIRED")
+            current = _latency_unit()
+            _need(current["ActiveState"] == "active" and current["NRestarts"] == "0",
+                  "BIND_ACCEPTED_RUNTIME_DRIFT")
+            dep.verify_loaded(dependency, int(current["MainPID"]))
+            return "COMPONENT_ALREADY_ACCEPTED"
+        info = _protected(_LATENCY_UNIT)
+        initial = _latency_unit()
+        _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
+              and _LATENCY_UNIT.read_bytes() == prior
+              and initial["ActiveState"] == "active" and initial["SubState"] == "running"
+              and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
+              and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
+        prior_pid = int(initial["MainPID"])
+        prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
+        _need(prior_args == [
+            b"/srv/cripta/runtime/current/.venv/bin/python",
+            b"/srv/cripta/runtime/current/research/server/connectivity/latency_probe.py", b"",
+        ], "BIND_PRIOR_ARGV")
+        _latency_import(legacy / ".venv/bin/python", legacy / _LATENCY_ENTRY, None)
+        _latency_import(dependency / dep._LAUNCHER, script, dependency)
+        prior_status = _latency_status()
+        _need(prior_status.get("state") == "connected" and
+              0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
+        neighbors = {unit: _neighbor_unit(unit) for unit in _LATENCY_NEIGHBORS}
+        backup.mkdir(mode=0o700)
+        _syncdir(backup_root)
+        for name, data in (("prior.service", prior), ("candidate.service", candidate),
+                           ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors))):
+            _write(backup / name, data, 0, 0o600)
+        _syncdir(backup)
+        _write(journal, dep.canonical({
+            "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
+            "backup": str(backup), "prior_pid": prior_pid, "manifest_sha256": dep.digest(manifest),
+        }) + b"\n", 0, 0o600)
+        _syncdir(state_root)
+
+        def record(phase: str, **details: object) -> None:
+            try:
+                _record(journal, phase, **details)
+            except Exception as exc:
+                raise _BindJournalUnavailable("BIND_JOURNAL_UNAVAILABLE") from exc
+
+        def check_neighbors() -> None:
+            _need({u: _neighbor_unit(u) for u in _LATENCY_NEIGHBORS} == neighbors,
+                  "BIND_NEIGHBOR_DRIFT")
+
+        def accept(*, new: bool, started: float) -> dict[str, Any]:
+            expected = candidate if new else prior
+            count, samples, pid = -1, 0, 0
+            window: float | None = None
+            deadline = time.monotonic() + 100
+            while time.monotonic() < deadline:
+                time.sleep(2)
+                current = _latency_unit()
+                _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+                      and _LATENCY_UNIT.read_bytes() == expected, "BIND_RUNTIME_DRIFT")
+                if current["ActiveState"] != "active" or current["SubState"] != "running":
+                    continue
+                observed = int(current["MainPID"])
+                _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
+                proc = Path("/proc") / str(observed)
+                args = (proc / "cmdline").read_bytes().split(b"\0")
+                if new:
+                    _need(str(script).encode() in args, "BIND_LOADED_ENTRY")
+                    dep.verify_loaded(dependency, observed)
+                else:
+                    _need(args == prior_args and dep._file_digest(proc / "exe") ==
+                          dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
+                pid = observed
+                check_neighbors()
+                try:
+                    count = _public_sample(_latency_status(), started=started, previous=count)
+                except RuntimeError:
+                    window = None
+                    continue
+                samples += 1
+                now = time.monotonic()
+                if window is None:
+                    window = now
+                if now - window >= 30:
+                    return {"pid": pid, "samples": samples, "seconds": now - window,
+                            "messages": count}
+            raise RuntimeError("COMPONENT_DEPENDENCY_BIND_PUBLIC_TIMEOUT")
+
+        def no_pending_job() -> bool:
+            return not any(_LATENCY in line.split()
+                           for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
+
+        source_check()
+        _need(_latency_unit() == initial and no_pending_job()
+              and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
+        check_neighbors()
+        try:
+            record("DEPLOY_STOP_INTENT")
+            _ctl("stop", _LATENCY)
+            stopped = _latency_unit()
+            _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
+                  "BIND_STOP_UNVERIFIED")
+            record("DEPLOY_BINDING_INTENT")
+            _latency_replace(prior, candidate)
+            record("DEPLOY_RELOAD_INTENT")
+            _ctl("daemon-reload")
+            started = time.time()
+            record("DEPLOY_START_INTENT")
+            _ctl("start", _LATENCY)
+            evidence = accept(new=True, started=started)
+            check_neighbors()
+            record("COMPONENT_RUNTIME_ACCEPTED", dependency_digest=digest,
+                   source_commit=commit, evidence=evidence, neighbors_unchanged=True)
+            return "COMPONENT_RUNTIME_ACCEPTED"
+        except _BindJournalUnavailable:
+            raise
+        except Exception as exc:
+            record("DEPLOY_FAILED", reason=type(exc).__name__)
+            # Unknown process/manager state is not permission to replay a stop.
+            actual = _LATENCY_UNIT.read_bytes()
+            _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
+            current = _latency_unit()
+            _need(current["ActiveState"] in ("active", "inactive", "failed"),
+                  "BIND_OUTCOME_UNKNOWN")
+            record("ROLLBACK_STOP_INTENT")
+            _ctl("stop", _LATENCY)
+            stopped = _latency_unit()
+            _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
+                  "BIND_ROLLBACK_STOP")
+            if actual == candidate:
+                record("ROLLBACK_BINDING_INTENT")
+                _latency_replace(candidate, prior)
+            record("ROLLBACK_RELOAD_INTENT")
+            _ctl("daemon-reload")
+            started = time.time()
+            record("ROLLBACK_START_INTENT")
+            _ctl("start", _LATENCY)
+            evidence = accept(new=False, started=started)
+            record("COMPONENT_ROLLBACK_VERIFIED", evidence=evidence,
+                   rollback_scope="CURRENT_SYSTEM_RESTART")
+            raise RuntimeError("COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED") from exc
     finally:
         os.close(fd)
