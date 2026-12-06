@@ -219,3 +219,109 @@ def test_pending_confirmed_close_holds_only_affected_strategy(monkeypatch):
     )
     assert blocked == {MAIN_ID: 'R06_SCOPE_AWAITING_CONFIRMED_CANDLE'}
     assert observed == [SUB_ID]
+
+
+@pytest.mark.parametrize(("five_offset", "fifteen_offset", "expected"), [
+    (-5, 0, {"5": 2600, "15": 1001}),
+    (0, -15, {"5": 2601, "15": 1000}),
+    (0, 0, {"5": 2601, "15": 1001}),
+    (-5, -15, {"5": 2600, "15": 1000}),
+])
+def test_independent_pinned_boundaries_preserve_exact_seed(
+    five_offset, fifteen_offset, expected,
+):
+    old = NOW - timedelta(minutes=5)
+    counts = {"5": 2600, "15": 1000}
+    db = StateReader({
+        "version": 1,
+        "by_symbol": {"LTCUSDT": {"geometry_at": old.isoformat()}},
+        "seed_counts_by_symbol": {"LTCUSDT": counts},
+    })
+    ends = {"5": NOW + timedelta(minutes=five_offset),
+            "15": NOW + timedelta(minutes=fifteen_offset)}
+    required = resume.recovery_counts(
+        db, session="s", symbol="LTCUSDT", closed_at=ends["5"], counts=counts,
+        closed_refs={tf: value.isoformat() for tf, value in ends.items()},
+    )
+    assert required == expected
+    history = {
+        tf: tuple(SimpleNamespace(closed_at=end - timedelta(minutes=int(tf)*i))
+                  for i in reversed(range(required[tf])))
+        for tf, end in ends.items()
+    }
+    exact = resume.slice_geometry_seed(history, at=old, counts=counts)
+    assert {tf: len(bars) for tf, bars in exact.items()} == counts
+    assert exact["5"][-1].closed_at == old
+    assert exact["15"][-1].closed_at == NOW - timedelta(minutes=15)
+
+
+@pytest.mark.parametrize("fault", ["missing", "mismatch", "unaligned", "behind", "non_utc"])
+def test_independent_seed_refs_fail_closed(fault):
+    old = NOW - timedelta(minutes=5)
+    counts = {"5": 2600, "15": 1000}
+    db = StateReader({
+        "version": 1,
+        "by_symbol": {"LTCUSDT": {"geometry_at": old.isoformat()}},
+        "seed_counts_by_symbol": {"LTCUSDT": counts},
+    })
+    refs = {"5": old.isoformat(), "15": NOW.isoformat()}
+    if fault == "missing":
+        del refs["15"]
+    elif fault == "mismatch":
+        refs["5"] = NOW.isoformat()
+    elif fault == "unaligned":
+        refs["15"] = (NOW - timedelta(minutes=1)).isoformat()
+    elif fault == "behind":
+        refs["15"] = (NOW - timedelta(minutes=30)).isoformat()
+    elif fault == "non_utc":
+        refs["15"] = NOW.replace(tzinfo=None).isoformat()
+    with pytest.raises(resume.R06ResumeBlocked, match="R06_RESUME_GEOMETRY_TIME_INVALID"):
+        resume.recovery_counts(
+            db, session="s", symbol="LTCUSDT", closed_at=old, counts=counts,
+            closed_refs=refs,
+        )
+
+
+def test_one_pin_uses_both_confirmed_boundaries_for_each_symbol(monkeypatch):
+    old = NOW - timedelta(minutes=5)
+    counts = {"5": 2600, "15": 1000}
+    state = {
+        "version": 1,
+        "by_symbol": {s: {"geometry_at": old.isoformat()} for s in worker.FIVE},
+        "seed_counts_by_symbol": {s: counts for s in worker.FIVE},
+    }
+    pin = worker.EntryPublicationPin(
+        1, "s"*32, "d"*40, NOW, {},
+        {s: {"5": old.isoformat(), "15": NOW.isoformat()} for s in worker.FIVE},
+    )
+
+    class Reader(Transaction):
+        def execute(self, sql, *_args):
+            if "FROM analytics.native_public_trade_source_sessions" in sql:
+                return SimpleNamespace(fetchall=lambda: [(pin.source_session_id, "d"*40)])
+            if "FROM strategy_entry.p90_scoped_native_consumer_checkpoints" in sql:
+                return SimpleNamespace(fetchall=lambda: [(old, state)])
+            assert sql.startswith("SET ")
+            return None
+
+    monkeypatch.setattr(worker, "verify_current_entry_plan_scope", lambda _: worker.FIVE)
+    monkeypatch.setattr(worker, "verify_native_producer_code_compatibility",
+                        lambda **_: frozenset({"d"*40}))
+    monkeypatch.setattr(worker, "read_entry_publication_pin", lambda *_a, **_kw: pin)
+
+    def read_seed(_db, *, pin, symbol, required_counts):
+        assert required_counts == {"5": 2600, "15": 1001}
+        return {
+            tf: tuple(SimpleNamespace(
+                closed_at=datetime.fromisoformat(pin.closed_refs[symbol][tf])
+                - timedelta(minutes=int(tf)*i),
+            ) for i in reversed(range(n)))
+            for tf, n in required_counts.items()
+        }
+
+    monkeypatch.setattr(worker, "read_pinned_closed_seed", read_seed)
+    selected, history, _ = worker._one_pin(Reader(), at=NOW, loaded="d"*40)
+    assert selected == pin and set(history) == set(worker.FIVE)
+    for bars in history.values():
+        exact = resume.slice_geometry_seed(bars, at=old, counts=counts)
+        assert {tf: len(rows) for tf, rows in exact.items()} == counts
