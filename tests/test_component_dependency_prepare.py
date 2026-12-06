@@ -520,7 +520,10 @@ def test_safety_observer_keeps_credential_binding_and_exact_dns_edge():
     new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
     assert b"/candidate/research/server/connectivity/safety_observer.py\n" in new
     assert b"/srv/cripta/runtime/current" not in new
-    assert b"LoadCredentialEncrypted=" + old.split(b"LoadCredentialEncrypted=")[1].split(b"\n")[0] in new
+    credential_line = next(
+        line for line in old.splitlines() if line.startswith(b"LoadCredentialEncrypted=")
+    )
+    assert credential_line in new.splitlines()
     assert b"ReadOnlyPaths=/var/lib/cripta/connectivity\n" in new
     assert b"ReadWritePaths=/var/lib/cripta/safety\n" in new
     fields = {key: "" for key in stage._STOP_EDGES}
