@@ -15,11 +15,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v2')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v3')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
-    'disk_housekeeping/readiness_binding.py',
+    'disk_housekeeping/readiness_binding.py', 'disk_housekeeping/pg_diagnostics_binding.py',
     'disk_housekeeping/entrypoint.py',
 ))
 
@@ -63,11 +63,12 @@ from ..release_transaction import (  # noqa: E402
 )
 from ..systemd_timer_adapter import Systemctl  # noqa: E402
 from . import binding as disk_binding  # noqa: E402
-from . import readiness_binding  # noqa: E402
+from . import pg_diagnostics_binding, readiness_binding  # noqa: E402
 from .binding import ROOT  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
-BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding}
+BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding,
+            'disk_reclaim_pg_diagnostics': pg_diagnostics_binding}
 
 
 def check_config(config: Path, gid: int) -> None:

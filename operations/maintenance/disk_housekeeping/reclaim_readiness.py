@@ -1,7 +1,7 @@
 """Fixed read-only host readiness companion to Disk Housekeeping.
 
-Root only reads protected configuration/backup metadata and invokes the
-fixed diagnostic child as postgres. No production DDL, order/ARM, generic
+Root only reads protected configuration/backup metadata and the fixed
+native postgres service snapshot. No child actor switching. No production DDL, order/ARM, generic
 SQL, service changes or untrusted command inputs. The only writes are a
 bounded root-owned readiness snapshot in its own systemd StateDirectory.
 """
@@ -15,7 +15,6 @@ import os
 import pwd
 import re
 import stat
-import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +33,7 @@ POLICY = Path('/etc/cripta/disk-reclaim-readiness.json')
 MONITOR_PARENT = Path('/var/lib/cripta')
 STATE = Path('/var/lib/cripta-reclaim-readiness')
 BACKUPS = Path('/data/cripta/backups/system')
-PAYLOAD = Path(__file__).resolve().parent
+PG_STATE = Path('/var/lib/cripta-reclaim-pg-diagnostics')
 MAX_JSON = 2*1024**2
 STAMP = re.compile(r'20[0-9]{6}T[0-9]{6}Z')
 
@@ -69,13 +68,8 @@ def settings() -> tuple[dict[str, Any], dict[str, Any]]:
             raise ValueError('CONFIG_METADATA_UNTRUSTED')
     cfg = audit.load_settings(CONFIG)
     policy = protected_json(POLICY, 0)
-    bounds = {'schema_version': (1, 1), 'min_unused_mib': (1, 16384),
-              'min_unused_pct': (1, 100), 'growth_margin_mib': (256, 16384),
-              'diagnostics_interval_seconds': (900, 86400)}
-    if set(policy) != set(bounds) or any(type(policy[k]) is not int
-            or not lo <= policy[k] <= hi for k, (lo, hi) in bounds.items()):
-        raise ValueError('RECLAIM_SETTINGS_INVALID')
-    return cfg, policy
+    return cfg, reclaim_cycle.validate_policy(policy)
+
 
 
 def read_monitor() -> dict[str, Any]:
@@ -148,25 +142,31 @@ def backup_metadata(root: Path, now: datetime) -> dict[str, Any]:
     return result
 
 
-def collect(group: str) -> dict[str, Any]:
-    if group not in ('market', 'native_private'):
-        raise ValueError('INVALID_DIAGNOSTIC_GROUP')
-    run = subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/python3',
-         '-I', '-B', str(PAYLOAD/'reclaim_diagnostics.py'), group],
-        capture_output=True, timeout=42, check=False,
-        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C', 'LC_ALL': 'C'},
-    )
-    if len(run.stdout) > MAX_JSON:
-        raise ValueError('DIAGNOSTICS_TOO_LARGE')
-    data = json.loads(run.stdout)
-    if (not isinstance(data, dict)
-            or data.get('mode') != 'READ_ONLY_PHYSICAL_DIAGNOSTICS'
-            or data.get('authorized') is not False):
-        raise ValueError('DIAGNOSTICS_RESULT_INVALID')
-    if run.returncode:
-        data['complete'] = False
-    return data
+def read_pg_reports() -> dict[str, Any]:
+    uid = pwd.getpwnam('postgres').pw_uid
+    fd = os.open(PG_STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != uid or stat.S_IMODE(st.st_mode) != 0o750:
+            raise ValueError('PG_STATE_DIRECTORY_UNTRUSTED')
+        filefd = os.open('latest.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=fd)
+        with os.fdopen(filefd, 'rb') as handle:
+            st = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1
+                    or stat.S_IMODE(st.st_mode) != 0o600):
+                raise ValueError('PG_STATE_FILE_UNTRUSTED')
+            raw = handle.read(MAX_JSON+1)
+        if len(raw) > MAX_JSON:
+            raise ValueError('PG_STATE_TOO_LARGE')
+        report = json.loads(raw)
+        if (not isinstance(report, dict) or report.get('schema_version') != 1
+                or report.get('mode') != 'READ_ONLY_PG_RECLAIM_MONITOR'
+                or report.get('authorized') is not False):
+            raise ValueError('PG_STATE_CONTRACT_MISMATCH')
+        return report
+    finally:
+        os.close(fd)
 
 
 def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, Any] | None,
@@ -192,24 +192,21 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
     }
     if check_only:
         return result
-    old = previous or {}
-    last = old.get('last_diagnostics_attempt_utc')
-    elapsed = (now-datetime.fromisoformat(last)).total_seconds() if last else None
-    due = (elapsed is None or elapsed < 0 or elapsed >= policy['diagnostics_interval_seconds']
-           or (signal['requested'] and not old.get('signal', {}).get('requested')))
-    if due:
-        result['last_diagnostics_attempt_utc'] = now.isoformat()
-        reports = []
-        for group in ('market', 'native_private'):
-            try:
-                reports.append(collect(group))
-            except (OSError, ValueError, subprocess.SubprocessError):
-                reports.append({'group': group, 'complete': False,
-                                'mode': 'READ_ONLY_PHYSICAL_DIAGNOSTICS'})
+    try:
+        pg = read_pg_reports()
+        age = (now-datetime.fromisoformat(pg['utc'])).total_seconds()
+        if (not 0 <= age <= 2*cfg['monitoring_interval_seconds']+120
+                or pg['system_ssd_settings'] != cfg or pg['policy'] != policy):
+            raise ValueError('PG_STATE_STALE_OR_CONFIG_CHANGED')
+        reports = pg['reports']
+        if not isinstance(reports, list) or len(reports) != 2:
+            raise ValueError('PG_REPORT_GROUP_SET')
+        result['pg_monitor_status'] = 'FRESH'
+        result['last_diagnostics_attempt_utc'] = pg['last_diagnostics_attempt_utc']
         result['diagnostic_summary'] = [
             {k: report.get(k) for k in ('group', 'complete', 'utc', 'wal_bytes',
                                        'database_bytes', 'active_index_jobs',
-                                       'active_vacuum_jobs', 'local_financial')}
+                                       'active_vacuum_jobs', 'local_financial', 'error')}
             for report in reports]
         result['table_summary'] = [
             {'relation': table['relation'], 'complete': table['complete'],
@@ -219,8 +216,7 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
              'physical_reclaim_bytes': None}
             for report in reports for table in report.get('tables', [])
         ]
-        selection = reclaim_cycle.select(reports, cfg, policy, signal, now=datetime.now(UTC))
-        result['selection'] = selection
+        result['selection'] = reclaim_cycle.select(reports, cfg, policy, signal, now=now)
         db_sizes = [r.get('database_bytes') for r in reports]
         if all(type(x) is int and x > 0 for x in db_sizes):
             db = max(db_sizes)
@@ -231,13 +227,10 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
                 else 'ADDITIONAL_RESTORE_PROOF_REQUIRED',
                 'actual_restore_footprint': None,
             }
-    else:
-        result['last_diagnostics_attempt_utc'] = last
-        result['diagnostic_summary'] = old.get('diagnostic_summary', [])
-        result['table_summary'] = old.get('table_summary', [])
-        result['selection'] = {'status': 'WAITING_FOR_FRESH_DIAGNOSTICS',
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        result['pg_monitor_status'] = 'UNVERIFIED:' + type(exc).__name__
+        result['selection'] = {'status': 'DIAGNOSTICS_UNAVAILABLE',
                                'authorized': False, 'candidate': None}
-        result['restore_capacity_screen'] = old.get('restore_capacity_screen')
     return result
 
 

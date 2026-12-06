@@ -25,16 +25,18 @@ CLI or persistent privileged scheduling is supplied by this increment.
 
 ## Readiness companion
 
-The generic first-install controller v2 supports the fixed disk monitor and
-disk_reclaim_readiness bindings, retaining the older installed controller
+The generic first-install controller v3 supports the fixed disk monitor and
+disk_reclaim_readiness and disk_reclaim_pg_diagnostics bindings, retaining the older installed controller
 unchanged. The separate read-only service runs as root solely to read the
-managed config and protected backup metadata and dispatch two fixed
-postgres-actor diagnostic commands. It cannot import or run the write
+managed config, protected backup metadata and the native postgres service's
+bounded snapshot. The postgres diagnostics service is started by systemd
+as User=postgres with read-only credentials; no UID switch in a sandbox. It cannot import or run the write
 executor: that file is not in its immutable payload. Its only writable
 state is /var/lib/cripta-reclaim-readiness/latest.json (root:root 0600).
 It consumes the monitor sample as an advisory signal, independently measures
-the filesystem, schedules diagnostics every configured 900 seconds or on a
-new maintenance transition, and never returns authorization. Screening
+the filesystem, and never returns authorization. The native postgres
+service schedules diagnostics every configured 900 seconds or on its
+independently observed maintenance transition. Both snapshots are bounded. Screening
 parameters are in /etc/cripta/disk-reclaim-readiness.json (root:cripta 0640).
 The previous disk monitor and its settings are preserved.
 

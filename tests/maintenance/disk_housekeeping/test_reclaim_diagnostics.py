@@ -81,6 +81,14 @@ def test_pg16_physical_diagnostics():
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute('CREATE INDEX IF NOT EXISTS fixture_minutes_idx '
                      'ON analytics.market_minutes(id)')
+        for schema in ('control', 'strategy_entry', 'runtime'):
+            conn.execute('CREATE SCHEMA IF NOT EXISTS ' + schema)
+        conn.execute('CREATE TABLE control.execution_gates (mode text, enabled smallint)')
+        conn.execute("INSERT INTO control.execution_gates VALUES ('mainnet', 0)")
+        conn.execute('CREATE TABLE strategy_entry.execution_permissions (enabled boolean)')
+        conn.execute('CREATE TABLE control.live_arm_sessions (state text)')
+        conn.execute('CREATE TABLE control.account_live_arm_sessions (state text)')
+        conn.execute('CREATE TABLE runtime.trade_commands (state text)')
         for name in diag.GROUPS['market']:
             conn.execute('CREATE SCHEMA IF NOT EXISTS ' + name.split('.')[0])
             conn.execute('CREATE TABLE IF NOT EXISTS ' + name + ' (id int)')
@@ -95,4 +103,7 @@ def test_pg16_physical_diagnostics():
         assert row['heaps'][0]['bytes'] > 0
         assert row['indexes'][0]['status'] == 'MEASURED'
         assert report['wal_bytes'] >= 0
+        assert report['local_financial']['status'] == 'LOCAL_GATES_ZERO'
+        assert report['local_financial']['signed'] is False
+        assert report['local_financial']['counts']['mainnet'] == 0
         assert conn.execute("SHOW transaction_read_only").fetchone() == ('on',)

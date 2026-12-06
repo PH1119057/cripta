@@ -14,6 +14,16 @@ GIB = 1024**3
 MIB = 1024**2
 
 
+def validate_policy(policy: dict[str, Any]) -> dict[str, Any]:
+    bounds = {'schema_version': (1, 1), 'min_unused_mib': (1, 16384),
+              'min_unused_pct': (1, 100), 'growth_margin_mib': (256, 16384),
+              'diagnostics_interval_seconds': (900, 86400)}
+    if set(policy) != set(bounds) or any(type(policy[k]) is not int
+            or not lo <= policy[k] <= hi for k, (lo, hi) in bounds.items()):
+        raise ValueError('RECLAIM_SETTINGS_INVALID')
+    return policy
+
+
 def request(sample: dict[str, Any], cfg: dict[str, Any],
             root: dict[str, Any], now: datetime) -> dict[str, Any]:
     """Recalculate capacity independently; never trust sample authorization."""
