@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
     "native_public_trade_hot_retention_ci",
-    ROOT / "operations/monitoring/native_public_trade_hot_retention.py",
+    ROOT / "operations/maintenance/storage_retention/native_public_trade_hot_retention.py",
 )
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)

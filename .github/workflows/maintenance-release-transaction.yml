@@ -1,5 +1,11 @@
 name: maintenance-release-transaction
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'operations/maintenance/**'
+      - 'tests/maintenance/**'
+      - '.github/workflows/maintenance-*.yml'
   pull_request:
     paths:
       - 'operations/maintenance/**'
@@ -18,4 +24,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install 'pytest>=8,<10'
-      - run: python -m pytest -q tests/maintenance
+      - run: >-
+          python -m pytest -q
+          tests/maintenance/test_release_transaction.py
+          tests/maintenance/test_systemd_timer_adapter.py
+          tests/maintenance/test_candidate.py

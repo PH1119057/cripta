@@ -78,6 +78,11 @@ _SUCCESSOR_FIELDS = (_REQUEST_FIELDS - {"manifest_sha256"}) | {
     "baseline_manifest_sha256", "prior_receipt_sha256", "prior_request_sha256",
 }
 _GUARDED_SUCCESSOR_FIELDS = _SUCCESSOR_FIELDS | {"superseded_request_sha256"}
+_GENERATION_SUCCESSOR_FIELDS = {
+    "schema_version", "component", "payload", "baseline", "producer",
+    "source_session", "baseline_manifest_sha256", "prior_request_sha256",
+    "prior_request_main",
+}
 _RESUME = "operations/monitoring/r06_entry_resume.py"
 _REQUEST = "operations/infrastructure/component_release_observer_request.json"
 _WORKER = "operations/monitoring/r06_pg_only_entry.py"
@@ -212,6 +217,17 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
     plan = json.loads(raw)
     _need(isinstance(plan, dict) and type(plan.get("schema_version")) is int
           and plan.get("component") == "ENTRY_OBSERVER", "OBSERVER_REQUEST_FIELDS")
+    if plan["schema_version"] == 4:
+        _need(set(plan) == _GENERATION_SUCCESSOR_FIELDS
+              and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{40}", plan[k])
+                      for k in ("payload", "baseline", "producer", "prior_request_main"))
+              and plan["payload"] != plan["baseline"]
+              and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{64}", plan[k])
+                      for k in ("baseline_manifest_sha256", "prior_request_sha256"))
+              and isinstance(plan["source_session"], str)
+              and re.fullmatch(r"[a-f0-9]{32}", plan["source_session"]),
+              "OBSERVER_GENERATION_SUCCESSOR_REQUEST")
+        return plan
     if plan["schema_version"] in (2, 3):
         guarded = plan["schema_version"] == 3
         fields = _GUARDED_SUCCESSOR_FIELDS if guarded else _SUCCESSOR_FIELDS
@@ -806,7 +822,8 @@ def _reconcile_adopted_rollback(
                   and events[2]["adopted_sha256"] == adopted_sha,
                   "OBSERVER_ADOPTED_RECEIPT_DRIFT")
             _validate_successor_adoption(saved["initial"], adopted,
-                                         plan["baseline"], plan["payload"])
+                                         plan["baseline"], plan["payload"],
+                                         technical_retained=plan.get("schema_version") == 4)
         else:
             _need(not adopted_path.exists() and not adopted_path.is_symlink(),
                   "OBSERVER_ADOPTED_DUPLICATE_RECEIPT")
@@ -837,6 +854,27 @@ def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
     _need(previous.encode() not in result and result.count(newroot) == 8,
           "OBSERVER_SUCCESSOR_UNIT_DRIFT")
     return result
+
+
+def _rehearsal_reviewed_anchor(
+    receipt: dict[str, Any], payload: str, main: str, git_bytes: Callable[..., bytes],
+) -> None:
+    """Both existing rehearsal modes require exact payload ancestry in reviewed main."""
+    mode = receipt.get("mode")
+    if mode == "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL":
+        # The runner checked a clean worktree at the payload itself. It does
+        # not record reviewed_main in this mode. The controller must prove
+        # the payload's inclusion independently, never manufacture a receipt.
+        _need("reviewed_main" not in receipt, "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
+        reviewed = payload
+    else:
+        _need(mode == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+              "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
+        reviewed = receipt.get("reviewed_main")
+    _need(isinstance(reviewed, str) and re.fullmatch(r"[a-f0-9]{40}", reviewed) is not None,
+          "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
+    git_bytes("merge-base", "--is-ancestor", reviewed, main)
+    git_bytes("merge-base", "--is-ancestor", payload, reviewed)
 
 
 def _successor_rehearsal(plan: dict[str, Any], main: str,
@@ -885,19 +923,14 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         receipt = json.loads(raw)
         if receipt.get("expected_commit") != plan["payload"] or receipt.get("state") != "PASS":
             continue
-        _need(receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
-              and receipt.get("github_tree_inventory_sha256") == inventory
+        _need(receipt.get("github_tree_inventory_sha256") == inventory
               and receipt.get("candidate_root") == str(parent / plan["payload"])
               and receipt.get("test_cluster_stopped") is True
               and all(receipt.get(k) is False for k in (
                   "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
                   "exchange_mutation",
               )), "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
-        reviewed = receipt.get("reviewed_main", "")
-        _need(re.fullmatch(r"[a-f0-9]{40}", reviewed) is not None,
-              "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
-        git_bytes("merge-base", "--is-ancestor", reviewed, main)
-        git_bytes("merge-base", "--is-ancestor", plan["payload"], reviewed)
+        _rehearsal_reviewed_anchor(receipt, plan["payload"], main, git_bytes)
         log = path.with_suffix(".preflight.log")
         z = log.lstat()
         _need(log.resolve() == log and z.st_uid == 107 and stat.S_ISREG(z.st_mode)
@@ -935,6 +968,24 @@ def _existing_stage_main(
     return staged
 
 
+def _successor_source_scope(
+    plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
+) -> set[str]:
+    """Exact reviewed Observer closure; never import unrelated main changes."""
+    delta = set(git_bytes("diff", "--no-renames", "--name-only",
+                         plan["baseline"], plan["payload"], "--").decode().splitlines())
+    current = plan["schema_version"] == 4
+    closure_delta = {_WORKER, _RESUME} if plan["schema_version"] in (3, 4) else {_WORKER}
+    test = ("tests/test_r06_scoped_resume_470.py" if current
+            else "tests/test_r06_pg_only_entry_runtime_470.py")
+    reviewed = closure_delta | {test} if current else closure_delta
+    _need(delta == closure_delta | {test}
+          and all(git_bytes("show", plan["payload"] + ":" + p)
+                  == git_bytes("show", main + ":" + p) for p in reviewed),
+          "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
+    return closure_delta
+
+
 def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
                        root: Path, old: bytes, *, staged_main: str | None = None) -> bytes:
     """Stage or re-attest the exact Observer closure, never reseal an old stage."""
@@ -943,14 +994,7 @@ def _prepare_successor(plan: dict[str, Any], main: str, git_bytes: Callable[...,
         git_bytes("merge-base", "--is-ancestor", staged_main, main)
     for commit in (plan["baseline"], plan["payload"], plan["producer"]):
         git_bytes("merge-base", "--is-ancestor", commit, main)
-    delta = set(git_bytes("diff", "--name-only", plan["baseline"], plan["payload"], "--")
-                .decode().splitlines())
-    guarded = plan["schema_version"] == 3
-    closure_delta = {_WORKER, _RESUME} if guarded else {_WORKER}
-    _need(delta == closure_delta | {"tests/test_r06_pg_only_entry_runtime_470.py"}
-          and all(git_bytes("show", plan["payload"] + ":" + p)
-                  == git_bytes("show", main + ":" + p) for p in closure_delta),
-          "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
+    closure_delta = _successor_source_scope(plan, main, git_bytes)
     prior = root.parent / plan["baseline"]
     gid = grp.getgrnam("cripta").gr_gid
     historical._directory(prior, gid, 0o550)
@@ -1093,11 +1137,16 @@ def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
 
 
 def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
-                                 previous: str, payload: str) -> None:
+                                 previous: str, payload: str, *,
+                                 technical_retained: bool = False) -> None:
     """Only one append-only attestation + two exact cursor-release bridges."""
+    allowed = {"rows", "registrations", "history", "bridge_rows"}
+    if technical_retained:
+        gap.financial_observation(before)
+        gap.financial_observation(after)
+        allowed.update(("financial", "counts"))
     _need(set(before) == set(after) and all(
-        before[k] == after[k] for k in before
-        if k not in ("rows", "registrations", "history", "bridge_rows")
+        before[k] == after[k] for k in before if k not in allowed
     ), "OBSERVER_SUCCESSOR_OTHER_DB_DRIFT")
     expected = [{**r, "consumer_release_commit": payload} for r in before["rows"]]
     _need(len(expected) == 2 and all(r["consumer_release_commit"] == previous for r in before["rows"])
@@ -1146,7 +1195,7 @@ stage="CONNECT"
 with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
     autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as c:
     stage="TRANSACTION"
-    guarded=plan["schema_version"]==3
+    guarded=plan["schema_version"] in (3,4)
     if guarded:
         from operations.monitoring.r06_entry_resume import guarded_adoption_transaction
         boundary=guarded_adoption_transaction(c,session=plan["source_session"],producer=plan["producer"])
@@ -1461,6 +1510,185 @@ def _generation_recovery_db(root: Path, session: str, old_session: str) -> dict[
     return _read_probe(root, program.replace(token, body.replace(
         "__OLD_SESSION__", json.dumps(old_session),
     ), 1))
+
+
+
+def _accepted_generation_evidence(
+    ledger: ComponentGenerationJournal, *, baseline: str, producer: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], datetime]:
+    """Use the last terminal acceptance, never the last observed PID as authority."""
+    saved, events = ledger.read()
+    progress = generation_progress([row["phase"] for row in events])
+    _need(progress.accepted and not progress.rollback_started
+          and events[-1]["phase"] == "GENERATION_RUNTIME_ACCEPTED"
+          and saved.get("component") == "ENTRY_OBSERVER"
+          and saved.get("package_commit") == baseline,
+          "OBSERVER_PREDECESSOR_NOT_ACCEPTED")
+    receipt = events[-1]["evidence"]["receipt"]
+    initial = saved["initial"]
+    for event in events[:-1]:
+        if event["phase"] == "GENERATION_EPOCH_REPINNED":
+            initial = event["evidence"]["initial"]
+        elif event["phase"] == "GENERATION_RECOVERY_VERIFIED":
+            snapshot = event["evidence"]["snapshot"]
+            if snapshot["source"][0] != initial["source"][0]:
+                initial = {k: v for k, v in snapshot.items() if k != "recovery"}
+    _need(receipt.get("source_session") == initial["source"][0]
+          and initial["source"][1] == producer
+          and receipt.get("producer") == producer
+          and receipt.get("selected_commit") == receipt.get("loaded_commit") == baseline,
+          "OBSERVER_PREDECESSOR_IDENTITY")
+    return saved, initial, receipt, gap.stamp(events[-1]["at"])
+
+
+def _stopped_predecessor_binding(
+    *, baseline: str, previous: str, old: bytes, unit: bytes,
+) -> ObserverUnitBindings:
+    """A stopped predecessor is read back, never a transition authority."""
+    def unexpected_running(_unit_name: str, _candidate: bool) -> None:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_RUNNING")
+
+    def refuse_transition() -> None:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_READ_ONLY")
+
+    # The shared actuator requires exactly one verification owner, even
+    # for readback. Supply a fail-closed callback, not a fake readiness proof.
+    # read_component_generation only inspects the stopped binding.
+    return ObserverUnitBindings(
+        commit=baseline, old=old, new=unit, preflight=refuse_transition,
+        loaded_check=unexpected_running, signed_check=None, neighbor_check=lambda _: None,
+        prior_commit=previous, scope_check=refuse_transition,
+    )
+
+
+def admit_stopped_generation_predecessor(
+    *, baseline: str, prior_request_main: str, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+    retained_admission: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only successor admission, under the existing controller release lock.
+
+    Reuse protected history, exact installed bytes and actual manager state.
+    This is not activation, registration, or a permission to reset a cursor.
+    The historical request and acceptance journal are never rewritten.
+    """
+    _need(all(re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+              for sha in (baseline, prior_request_main, reviewed_main)),
+          "OBSERVER_PREDECESSOR_SHA")
+    source_check()
+    git_bytes("merge-base", "--is-ancestor", prior_request_main, reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", baseline, reviewed_main)
+    raw = git_bytes("show", prior_request_main + ":" + _REQUEST)
+    plan = parse_observer_request(raw)
+    _need(plan["payload"] == baseline, "OBSERVER_PREDECESSOR_REQUEST")
+    ledger = ComponentGenerationJournal(state_root, raw)
+    saved, initial, receipt, accepted_at = _accepted_generation_evidence(
+        ledger, baseline=baseline, producer=plan["producer"],
+    )
+    prior_journal_sha = _hash(ledger.path.read_bytes())
+    accepted_main = saved["reviewed_main"]
+    git_bytes("merge-base", "--is-ancestor", accepted_main, reviewed_main)
+    _need(git_bytes("show", accepted_main + ":" + _REQUEST) == raw,
+          "OBSERVER_PREDECESSOR_REQUEST_DRIFT")
+    root = component_release_root("ENTRY_OBSERVER", baseline)
+    gid = grp.getgrnam("cripta").gr_gid
+    historical._directory(root, gid, 0o550)
+    historical._secure_tree(root, gid)
+    manifest = historical._regular(root / "COMPONENT_MANIFEST.json", 0, gid, 0o440)
+    meta = json.loads(manifest)
+    _need(_hash(manifest) == saved["artifact_sha256"]
+          and meta["component"] == "ENTRY_OBSERVER" and meta["source_commit"] == baseline
+          and meta["producer_commit"] == plan["producer"]
+          and meta["previous_component_commit"] == plan["baseline"]
+          and meta["migrations"] == "NONE", "OBSERVER_PREDECESSOR_ARTIFACT")
+    paths = meta["source_sha256"]
+    _need(isinstance(paths, dict) and _ENTRY in paths and _WORKER in paths
+          and _RESUME in paths and len(paths) <= 5000, "OBSERVER_PREDECESSOR_INVENTORY")
+    files = archive_files(git_bytes("archive", "--format=tar", baseline, "--", *sorted(paths)))
+    _need(set(files) == set(paths), "OBSERVER_PREDECESSOR_INVENTORY")
+    for name, data in files.items():
+        _need(_hash(data) == paths[name]
+              and historical._regular(root / name, 0, gid, 0o440) == data,
+              "OBSERVER_PREDECESSOR_SOURCE_BYTES")
+    expected = set(paths) | {"COMPONENT_MANIFEST.json", "pinned_observer.service",
+                             "INSTALLED_COMMIT", "COMPONENT_INSTALLED_COMMIT"}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
+              if not p.is_dir() and ".venv" not in p.relative_to(root).parts}
+    _need(actual == expected, "OBSERVER_PREDECESSOR_ARTIFACT_INVENTORY")
+    for name in ("INSTALLED_COMMIT", "COMPONENT_INSTALLED_COMMIT"):
+        _need(historical._regular(root / name, 0, gid, 0o440) == (baseline + "\n").encode(),
+              "OBSERVER_PREDECESSOR_MARKER")
+    _verify_venv(root / ".venv", meta["venv_fingerprint"])
+    _need(_hash((root / historical._LOCK).read_bytes()) == meta["dependency_lock_sha256"],
+          "OBSERVER_PREDECESSOR_DEPENDENCY_LOCK")
+    unit = historical._regular(root / "pinned_observer.service", 0, gid, 0o440)
+    old = historical._regular(
+        root.parent / plan["baseline"] / "pinned_observer.service", 0, gid, 0o440,
+    )
+    _need(_hash(unit) == meta["unit_sha256"] == saved["candidate_unit_sha256"]
+          and _hash(old) == meta["rollback_unit_sha256"] == saved["prior_unit_sha256"],
+          "OBSERVER_PREDECESSOR_UNIT")
+
+    binding = _stopped_predecessor_binding(
+        baseline=baseline, previous=plan["baseline"], old=old, unit=unit,
+    )
+
+    def stopped() -> None:
+        actual_state = read_component_generation(binding, boot_state=saved["boot_state"])
+        _need(actual_state.disk == actual_state.manager == "CANDIDATE"
+              and not actual_state.reload_required and not actual_state.running,
+              "OBSERVER_PREDECESSOR_SELECTION")
+
+    stopped()
+    session = receipt["source_session"]
+    observed = _db(root, session, include_bridges=True)
+    # An earlier admission may be reused only from the protected backup
+    # bound to this successor's journal. Actual stopped ownership and exact
+    # predecessor bytes still have to be proved. The caller separately
+    # reconciles any committed adoption against its immutable before/after.
+    if retained_admission is None:
+        snapshot = observed
+        raw_status = json.loads(historical._STATUS.read_bytes())
+        status = {k: raw_status[k] for k in (
+            "state", "observer_ready", "source_commit", "observer_epoch_id",
+            "trading_effect", "updated_at",
+        )}
+    else:
+        snapshot = retained_admission["snapshot"]
+        status = retained_admission["status"]
+    gap.validate_stopped_predecessor(
+        snapshot, initial, receipt, status, session=session, producer=plan["producer"],
+        payload=baseline, accepted_at=accepted_at,
+    )
+    source_check()
+    stopped()
+    confirmed = _db(root, session, include_bridges=True)
+    for actual in (observed, confirmed):
+        _need(actual["source"] == [session, plan["producer"], "ACTIVE"]
+              and actual["owner_count"] == actual["observer_locks"] == 0
+              and not actual["owner_pids"], "OBSERVER_PREDECESSOR_CURRENT_OWNER")
+    if retained_admission is None:
+        gap.validate_stopped_predecessor(
+            confirmed, initial, receipt, status, session=session, producer=plan["producer"],
+            payload=baseline, accepted_at=accepted_at,
+        )
+        snapshot = confirmed
+    _need(gap.retained_db_matches(confirmed, observed)
+          and _hash(ledger.path.read_bytes()) == prior_journal_sha
+          and _accepted_generation_evidence(
+              ledger, baseline=baseline, producer=plan["producer"],
+          ) == (saved, initial, receipt, accepted_at), "OBSERVER_PREDECESSOR_READBACK_DRIFT")
+    stopped()
+    proof = {"baseline": baseline, "prior_request_sha256": _hash(raw),
+             "manifest_sha256": _hash(manifest), "unit_sha256": _hash(unit),
+             "accepted_receipt_sha256": _hash(_json(receipt)),
+             "prior_journal_sha256": prior_journal_sha,
+             "source_session": session, "producer": plan["producer"], "snapshot": snapshot,
+             "status": status, "original_cutover": receipt["cutover"]}
+    _need(retained_admission is None or proof == retained_admission,
+          "OBSERVER_PREDECESSOR_SAVED_ADMISSION_DRIFT")
+    return proof
+
 
 
 def _run_fresh_observer_generation(
@@ -1955,6 +2183,56 @@ def _run_fresh_observer_generation(
 
 
 
+def _generation_predecessor_context(
+    plan: dict[str, Any], *, raw: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, journal: Path,
+) -> tuple[retained.RetainedEvidence, Path, dict[str, Any]]:
+    """Bind exact reviewed request to a stopped accepted predecessor."""
+    saved = None
+    if journal.exists() or journal.is_symlink():
+        _protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and events[0]["phase"] == "ADMISSION"
+              and events[0]["request_sha256"] == _hash(raw),
+              "OBSERVER_GENERATION_SUCCESSOR_ADMISSION")
+        first = _observer_backup(backup_root, _hash(raw), 1)
+        _protected(first, directory=True)
+        _protected(first / "manifest.json")
+        manifest = json.loads((first / "manifest.json").read_bytes())
+        saved = manifest["predecessor"]
+        _need(events[0].get("predecessor_sha256") == _hash(_json(saved))
+              and manifest["main"] == events[0]["main"]
+              and gap.retained_db_matches(manifest["initial"], saved["snapshot"]),
+              "OBSERVER_GENERATION_SUCCESSOR_BACKUP")
+    proof = admit_stopped_generation_predecessor(
+        baseline=plan["baseline"], prior_request_main=plan["prior_request_main"],
+        reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+        state_root=state_root, retained_admission=saved,
+    )
+    _need(proof["baseline"] == plan["baseline"]
+          and proof["prior_request_sha256"] == plan["prior_request_sha256"]
+          and proof["manifest_sha256"] == plan["baseline_manifest_sha256"]
+          and proof["producer"] == plan["producer"]
+          and proof["source_session"] == plan["source_session"],
+          "OBSERVER_GENERATION_SUCCESSOR_PREDECESSOR")
+    prior_raw = git_bytes("show", plan["prior_request_main"] + ":" + _REQUEST)
+    _need(_hash(prior_raw) == plan["prior_request_sha256"],
+          "OBSERVER_GENERATION_SUCCESSOR_REQUEST_DRIFT")
+    consumed = ComponentGenerationJournal(state_root, prior_raw).path
+    _protected(consumed)
+    _need(_hash(consumed.read_bytes()) == proof["prior_journal_sha256"],
+          "OBSERVER_GENERATION_SUCCESSOR_JOURNAL_DRIFT")
+    snapshot = proof["snapshot"]
+    evidence = retained.RetainedEvidence(
+        session=plan["source_session"], original_cutover=gap.stamp(proof["original_cutover"]),
+        history=snapshot["history"], rows=snapshot["rows"], transitions=snapshot["transitions"],
+        counts=snapshot["counts"], payload=plan["baseline"], bootstrap_payload=plan["baseline"],
+    )
+    retained.validate_retained(snapshot, evidence, technical_retained=True)
+    return evidence, consumed, proof
+
+
 def run_observer_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1965,7 +2243,8 @@ def run_observer_release(
     """Existing no-order retained epoch; never creates a new financial epoch."""
     timing = timing or ReleaseTiming(startup_seconds=660)
     plan = parse_observer_request(raw)
-    successor = plan["schema_version"] in (2, 3)
+    current_successor = plan["schema_version"] == 4
+    successor = plan["schema_version"] in (2, 3, 4)
     source_check()
     root = component_release_root("ENTRY_OBSERVER", plan["payload"])
     generation = ComponentGenerationJournal(state_root, raw)
@@ -1977,9 +2256,34 @@ def run_observer_release(
             sub=sub, timing=timing,
         )
     owner = root.parent.parent
-    consumed = owner / "journal" / (retained.PAYLOAD + ".gap-v1.jsonl")
-    _protected(consumed)
-    evidence = retained.journal_evidence(consumed.read_bytes())
+    journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")
+    loaded_marker = owner / "journal" / (root.name + ".loaded.json")
+    predecessor = None
+    if current_successor:
+        if journal.exists() or journal.is_symlink():
+            _protected(journal)
+            current_history = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            _need(bool(current_history), "OBSERVER_GENERATION_SUCCESSOR_ADMISSION")
+            if current_history[-1]["phase"] == "OBSERVER_RELEASE_COMMITTED":
+                _protected(loaded_marker)
+                receipt = json.loads(loaded_marker.read_bytes())
+                _need(receipt["loaded_commit"] == root.name
+                      and receipt["identity"] == _identity(root)
+                      and current_history[-1]["receipt_sha256"] == _hash(_json(receipt)),
+                      "OBSERVER_ACCEPTED_IDENTITY_DRIFT")
+                return "COMPONENT_ALREADY_ACCEPTED"
+        evidence, consumed, predecessor = _generation_predecessor_context(
+            plan, raw=raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+            journal=journal,
+        )
+        # The request remains immutable. Bind its independently verified
+        # protected history in the existing backup/adoption transaction.
+        plan = {**plan, "retained_journal_sha256": predecessor["prior_journal_sha256"]}
+    else:
+        consumed = owner / "journal" / (retained.PAYLOAD + ".gap-v1.jsonl")
+        _protected(consumed)
+        evidence = retained.journal_evidence(consumed.read_bytes())
     _need(evidence.session == plan["source_session"], "OBSERVER_RETAINED_SESSION")
     historical.SOURCE_SESSION = evidence.session
     historical._GAP = gap
@@ -1990,8 +2294,14 @@ def run_observer_release(
         if successor:
             return _db(root, evidence.session, include_bridges=True)
         return _db(root, evidence.session)
-    journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")
-    loaded_marker = owner / "journal" / (root.name + ".loaded.json")
+    def verify_prior(current: dict[str, Any]) -> None:
+        if predecessor is None:
+            _prior_accepted(plan, root, state_root, backup_root, current, evidence)
+        else:
+            _need(gap.retained_db_matches(current, predecessor["snapshot"])
+                  and _hash(consumed.read_bytes()) == plan["retained_journal_sha256"],
+                  "OBSERVER_GENERATION_SUCCESSOR_BASELINE_DRIFT")
+
     adopted_resume = False
     if journal.exists():
         _protected(journal)
@@ -2049,7 +2359,7 @@ def run_observer_release(
     # No new activation intent or adoption against a terminal retained epoch.
     # A previous adoption must be reconciled from its immutable journals,
     # backup bindings and actual stopped historical checkpoints first.
-    if successor and (adopted_resume or
+    if successor and not current_successor and (adopted_resume or
                       (not journal.exists() and not journal.is_symlink())):
         proof = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
             "__PINNED_SOURCE_SESSION__", json.dumps(evidence.session),
@@ -2111,11 +2421,18 @@ def run_observer_release(
             )
     initial = read_db()
     if successor and not adopted_resume:
-        _prior_accepted(plan, root, state_root, backup_root, initial, evidence)
+        verify_prior(initial)
         evidence = replace(evidence, rows=initial["rows"])
     original_retained_rows = evidence.rows
     _check_source(root, evidence.session, plan["producer"])
-    preflight = _read_probe(root, historical._CANDIDATE_PROBE.replace(
+    candidate_probe = historical._CANDIDATE_PROBE
+    if current_successor:
+        # This is existing same-epoch no-order adoption, not fresh epoch
+        # creation. The guarded bridge still verifies effective Entry safety.
+        exposure = "    _require_no_exposure_or_requests(c)\n"
+        _need(candidate_probe.count(exposure) == 1, "OBSERVER_GENERATION_PROBE_SCOPE")
+        candidate_probe = candidate_probe.replace(exposure, "", 1)
+    preflight = _read_probe(root, candidate_probe.replace(
         "__PINNED_SOURCE_SESSION__", json.dumps(evidence.session),
     ))
     _need(preflight["source_commit"] == root.name and preflight["session"] == evidence.session
@@ -2138,7 +2455,7 @@ def run_observer_release(
             neighbors, initial, evidence, historical_neighbors=historical_neighbors,
             technical_retained=True,
         )
-        _prior_accepted(plan, root, state_root, backup_root, preadoption, evidence)
+        verify_prior(preadoption)
         original_retained_rows = preadoption["rows"]
         evidence = resumed_evidence
     if plan["schema_version"] == 3:
@@ -2178,6 +2495,7 @@ def run_observer_release(
         "candidate_unit_sha256": _hash(new), "neighbors": neighbors,
         "retained_journal_sha256": plan["retained_journal_sha256"],
         "initial": initial,
+        **({"predecessor": predecessor} if predecessor is not None else {}),
     })
     _write(backup_dir / "manifest.json", backup_manifest, 0, 0o600)
     _syncdir(backup_dir)
@@ -2185,6 +2503,8 @@ def run_observer_release(
     _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
     if attempt == 1:
         admission = {"phase": "ADMISSION", "main": reviewed_main, "request_sha256": request_sha}
+        if predecessor is not None:
+            admission["predecessor_sha256"] = _hash(_json(predecessor))
         if superseded_sha is not None:
             admission["superseded_journal_sha256"] = superseded_sha
         _write(journal, _json(admission) + b"\n", 0, 0o600)
@@ -2212,6 +2532,9 @@ def run_observer_release(
     def before() -> object:
         source_check()
         _verify_rollback_checkpoint(backup_dir, backup_manifest, prior_bindings)
+        if predecessor is not None:
+            _need(_hash(consumed.read_bytes()) == plan["retained_journal_sha256"],
+                  "OBSERVER_GENERATION_SUCCESSOR_JOURNAL_DRIFT")
         if successor:
             _need(_release_backup(
                 "ENTRY_OBSERVER", plan["baseline"],
@@ -2295,7 +2618,8 @@ def run_observer_release(
                 _record(journal, "SUCCESSOR_ADOPTION_FAILED", reason=str(exc))
             raise
         adopted = read_db()
-        _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"])
+        _validate_successor_adoption(initial, adopted, plan["baseline"], plan["payload"],
+                                     technical_retained=current_successor)
         _write(backup_dir / "adopted.json", _json(adopted), 0, 0o600)
         _record(journal, "SUCCESSOR_ADOPTED", adopted_sha256=_hash(_json(adopted)))
         initial = adopted

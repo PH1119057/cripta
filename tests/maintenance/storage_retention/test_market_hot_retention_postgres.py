@@ -14,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
-    "market_hot_retention_ci", ROOT / "operations/monitoring/market_hot_retention.py"
+    "market_hot_retention_ci",
+    ROOT / "operations/maintenance/storage_retention/market_hot_retention.py"
 )
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)

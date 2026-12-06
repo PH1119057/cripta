@@ -1,0 +1,67 @@
+name: maintenance-storage-retention
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'operations/maintenance/**'
+      - 'tests/maintenance/**'
+      - '.github/workflows/maintenance-*.yml'
+  pull_request:
+    paths:
+      - "operations/maintenance/**"
+      - "tests/maintenance/**"
+      - "operations/maintenance/storage_retention/market_hot_retention.py"
+      - "operations/maintenance/storage_retention/market_source_hot_retention.py"
+      - "operations/monitoring/public_market_source_union_capture.py"
+      - "src/bybit_workbench/market_data/r11_optional_original_frame_journal.py"
+      - "operations/systemd/cripta-native-public-trade-source.service"
+      - "operations/maintenance/storage_retention/cripta-market-hot-retention.service"
+      - "operations/maintenance/storage_retention/cripta-market-hot-retention.timer"
+      - "operations/infrastructure/install_verified_release.sh"
+      - "tests/maintenance/storage_retention/test_market_hot_retention.py"
+      - "tests/maintenance/storage_retention/test_market_hot_retention_postgres.py"
+      - "tests/maintenance/storage_retention/test_market_source_hot_retention.py"
+      - "tests/maintenance/storage_retention/test_market_source_hot_retention_postgres.py"
+      - "operations/maintenance/storage_retention/native_public_trade_hot_retention.py"
+      - "tests/maintenance/storage_retention/test_native_public_trade_hot_retention.py"
+      - "tests/maintenance/storage_retention/test_native_public_trade_hot_retention_postgres.py"
+      - ".github/workflows/maintenance-storage-retention.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  scoped-retention-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: disposable_retention_ci_only
+          POSTGRES_DB: cripta
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d cripta"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      CRIPTA_RETENTION_INTEGRATION_DSN: "dbname=cripta user=postgres host=127.0.0.1 port=5432 password=disposable_retention_ci_only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install bounded test dependencies
+        run: python -m pip install "psycopg[binary]==3.2.10" "pytest>=8,<10"
+      - name: Run disposable PostgreSQL 16 integration and static scope tests
+        run: |
+          python -m pytest -q \
+            tests/maintenance/storage_retention/test_market_hot_retention.py \
+            tests/maintenance/storage_retention/test_market_hot_retention_postgres.py \
+            tests/maintenance/storage_retention/test_market_source_hot_retention.py \
+            tests/maintenance/storage_retention/test_market_source_hot_retention_postgres.py \
+            tests/maintenance/storage_retention/test_native_public_trade_hot_retention.py \
+            tests/maintenance/storage_retention/test_native_public_trade_hot_retention_postgres.py

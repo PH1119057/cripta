@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'operations/monitoring/market_hot_retention.py'
+ROOT = Path(__file__).resolve().parents[3]
+SOURCE = ROOT / 'operations/maintenance/storage_retention/market_hot_retention.py'
 SPEC = importlib.util.spec_from_file_location('market_hot_retention', SOURCE)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
@@ -80,14 +80,16 @@ def test_unsupported_table_fail_closed():
 
 
 def test_systemd_unit_is_nontrading_postgres_only_and_bounded():
-    service = (ROOT/'operations/systemd/cripta-market-hot-retention.service').read_text()
-    timer = (ROOT/'operations/systemd/cripta-market-hot-retention.timer').read_text()
+    component = ROOT / 'operations/maintenance/storage_retention'
+    service = (component / 'cripta-market-hot-retention.service').read_text()
+    timer = (component / 'cripta-market-hot-retention.timer').read_text()
     assert 'User=postgres' in service
     assert 'Group=postgres' in service
     assert '--apply --batch-limit 5000' in service
     assert 'ProtectSystem=strict' in service
     assert (
-        "ExecStart=/usr/bin/python3 -B /usr/local/libexec/cripta-market-hot-retention.py"
+        "ExecStart=/usr/bin/python3 -B "
+        "/usr/local/libexec/cripta-maintenance/storage_retention/current/market_hot_retention.py"
         in service
     )
     assert 'OnUnitActiveSec=30s' in timer
@@ -135,20 +137,18 @@ def test_historical_report_distinguishes_policy_expiration():
     assert "payload->>'_cripta_hot_telemetry'='EXPIRED_24H'" in report
 
 
-def test_release_installs_inert_units_and_preserves_activation_state():
+def test_global_installer_no_longer_owns_retention_files_or_units():
     installer = (ROOT / "operations/infrastructure/install_verified_release.sh").read_text()
-    assert "operations/systemd/cripta-market-hot-retention.service|" in installer
-    assert "operations/systemd/cripta-market-hot-retention.timer|" in installer
-    assert "cripta-market-hot-retention.service" in installer
-    assert "cripta-market-hot-retention.timer" in installer
+    unit_specs = installer.split("unit_specs=(", 1)[1].split("\n)", 1)[0]
+    managed = installer.split("managed_services=(", 1)[1].split("\n)", 1)[0]
+    for name in ("cripta-market-hot-retention.service", "cripta-market-hot-retention.timer"):
+        assert name not in unit_specs
+        assert name not in managed
+    for helper in ("market_hot_retention.py", "market_source_hot_retention.py",
+                   "native_public_trade_hot_retention.py"):
+        assert helper not in installer
+        assert "cripta-" + helper.replace("_", "-") not in installer
     assert "systemctl enable cripta-market-hot-retention.timer" not in installer
-    assert (
-        'install -o root -g root -m 0644 '
-        '"$runtime_release/operations/monitoring/market_hot_retention.py" '
-        '/usr/local/libexec/cripta-market-hot-retention.py' in installer
-    )
-    assert "/usr/local/libexec/cripta-market-hot-retention.py" in installer
-    assert "/usr/local/libexec/cripta-market-source-hot-retention.py" in installer
     assert "/etc/cripta/release.env" in installer
 
 

@@ -619,9 +619,7 @@ unit_specs=(
   "operations/systemd/cripta-lifecycle-supervisor.service|cripta-lifecycle-supervisor.service|runtime"
   "operations/systemd/cripta-m3-trade-analyst.service|cripta-m3-trade-analyst.service|runtime"
   "operations/systemd/cripta-mayak-v2.service|cripta-mayak-v2.service|runtime"
-  # Installed for reviewed retention cutover, but never enabled automatically.
-  "operations/systemd/cripta-market-hot-retention.service|cripta-market-hot-retention.service|runtime"
-  "operations/systemd/cripta-market-hot-retention.timer|cripta-market-hot-retention.timer|runtime"
+  # Storage retention units are owned by the independent maintenance rail.
   "operations/systemd/cripta-mayak-v2-report.service|cripta-mayak-v2-report.service|runtime"
   "operations/systemd/cripta-mayak-v2-weekly-report.service|cripta-mayak-v2-weekly-report.service|runtime"
   "research/server/monitoring/cripta-opportunity-tracker.service|cripta-opportunity-tracker.service|runtime"
@@ -762,7 +760,7 @@ if [[ -d /etc/systemd/system/cripta-private-runtime.service.d ]]; then
   install -d -m 0700 "$backup/files/etc/systemd/system"
   cp -a /etc/systemd/system/cripta-private-runtime.service.d "$backup/files/etc/systemd/system/"
 fi
-for path in /usr/local/sbin/cripta-apply-incoming /usr/local/sbin/cripta-deploy-dashboard-ui /usr/local/libexec/cripta-release-controller /usr/local/libexec/cripta-real-service-broker /usr/local/libexec/cripta-r06-switch /usr/local/libexec/cripta-market-hot-retention.py /usr/local/libexec/cripta-market-source-hot-retention.py /usr/local/libexec/cripta-native-public-trade-hot-retention.py /etc/cripta/release.env /etc/cripta/market-source/required_public_feeds.json; do
+for path in /usr/local/sbin/cripta-apply-incoming /usr/local/sbin/cripta-deploy-dashboard-ui /usr/local/libexec/cripta-release-controller /usr/local/libexec/cripta-real-service-broker /usr/local/libexec/cripta-r06-switch /etc/cripta/release.env /etc/cripta/market-source/required_public_feeds.json; do
   if [[ -e "$path" || -L "$path" ]]; then
     safe="${path#/}"
     install -d -m 0700 "$backup/files/$(dirname "$safe")"
@@ -795,9 +793,7 @@ managed_services=(
   cripta-lifecycle-supervisor.service
   cripta-m3-trade-analyst.service
   cripta-mayak-v2.service
-  # Preserve exact active/inactive state across releases; new timer defaults OFF.
-  cripta-market-hot-retention.service
-  cripta-market-hot-retention.timer
+  # Storage retention is not a managed trading release service.
   cripta-opportunity-tracker.service
   cripta-position-supervisor.service
   cripta-private-runtime.service
@@ -1259,20 +1255,7 @@ chown root:cripta "$STATE_ROOT/DASHBOARD_UI_COMMIT"
 chmod 0640 "$STATE_ROOT/DASHBOARD_UI_COMMIT"
 
 
-# The postgres migration actor cannot traverse the cripta-owned /srv/cripta/runtime
-# parent (0750). Install one exact root-owned, world-readable, immutable-source
-# script in the approved /usr/local/libexec path instead of expanding privileges.
-install -o root -g root -m 0644 "$runtime_release/operations/monitoring/market_hot_retention.py" /usr/local/libexec/cripta-market-hot-retention.py
-cmp -s "$runtime_release/operations/monitoring/market_hot_retention.py" /usr/local/libexec/cripta-market-hot-retention.py ||
-  die "retention actor path bytes differ from exact installed release"
-
-install -o root -g root -m 0644 "$runtime_release/operations/monitoring/market_source_hot_retention.py" /usr/local/libexec/cripta-market-source-hot-retention.py
-cmp -s "$runtime_release/operations/monitoring/market_source_hot_retention.py" /usr/local/libexec/cripta-market-source-hot-retention.py ||
-  die "market source retention actor path bytes differ from exact installed release"
-
-install -o root -g root -m 0644 "$runtime_release/operations/monitoring/native_public_trade_hot_retention.py" /usr/local/libexec/cripta-native-public-trade-hot-retention.py
-cmp -s "$runtime_release/operations/monitoring/native_public_trade_hot_retention.py" /usr/local/libexec/cripta-native-public-trade-hot-retention.py ||
-  die "native publicTrade retention actor path bytes differ from exact installed release"
+# Maintenance owns retention helper installation and rollback; leave existing bytes untouched.
 
 for spec in "${unit_specs[@]}"; do
   IFS='|' read -r src_rel unit scope <<<"$spec"
@@ -1627,16 +1610,6 @@ except Exception:
           "$service" == "cripta-runtime-recovery-supervisor.service" ]]; then
       systemctl is-active --quiet "$service" ||
         die "required control-plane service inactive after deploy: $service"
-    elif [[ "$native_code_changed" == "1" &&
-            "$service" == "cripta-market-hot-retention.timer" ]]; then
-      systemctl is-active --quiet cripta-native-public-trade-source.service ||
-        die "native source inactive while source-coupled retention timer checked"
-      systemctl is-active --quiet "$service" ||
-        die "source-coupled market retention timer inactive after native cutover"
-    elif [[ "$native_code_changed" == "1" &&
-            "$service" == "cripta-market-hot-retention.service" ]]; then
-      ! systemctl is-failed --quiet "$service" ||
-        die "source-coupled market retention service failed after native cutover"
     elif [[ "${was_active[$service]}" == "1" ]]; then
       systemctl is-active --quiet "$service" || die "service failed after deploy: $service"
     else
@@ -1644,6 +1617,16 @@ except Exception:
     fi
   done
   
+  # Read-only dependency proof; the maintenance rail owns timer/service actuators.
+  if [[ "$native_code_changed" == "1" ]]; then
+    systemctl is-active --quiet cripta-native-public-trade-source.service ||
+      die "native source inactive while source-coupled retention timer checked"
+    systemctl is-active --quiet "cripta-market-hot-retention.timer" ||
+      die "source-coupled market retention timer inactive after native cutover"
+    ! systemctl is-failed --quiet "cripta-market-hot-retention.service" ||
+      die "source-coupled market retention service failed after native cutover"
+  fi
+
   gate_after="$(sql_scalar "SELECT enabled::int FROM control.execution_gates WHERE mode='mainnet'")"
   permissions_after="$(sql_scalar "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true")"
   sessions_after="$(sql_scalar "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'")"

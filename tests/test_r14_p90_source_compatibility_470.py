@@ -179,19 +179,33 @@ def test_r14_854_reviewed_p90_consumer_hashes_bind_current_exact_git_bytes() -> 
     assert all(
         old[key] == new_sha for key, new_sha in reviewed.items() if key != path
     )
-    # The pre-#860 R10 consumer map is IMMUTABLE historical evidence.
-    # Current HEAD intentionally contains new owner-approved Exit recovery
-    # bytes, which must receive their own new explicit reviewed hash vector.
+    # The retained vector has mixed historical provenance: six entries
+    # match #858; the R06 promotion entry was inherited from #865's exact
+    # import-order commit. Do not describe these as one installed release.
+    # Preserve all runtime hashes and attest both immutable Git anchors.
     previous_release = "7068bd5bfc8971d4fb22b69c93e6347e0010019c"
+    promotion_release = "21aa560d5ad6f9e24777d0208b37e732909ab352"
+    promotion = "universal_entry/r06_financial_promotion.py"
     for relative, expected in reviewed.items():
+        anchor = promotion_release if relative == promotion else previous_release
         result = subprocess.run(
-            ["git", "show",
-             f"{previous_release}:src/bybit_workbench/{relative}"],
+            ["git", "show", f"{anchor}:src/bybit_workbench/{relative}"],
             capture_output=True, check=False,
         )
         if result.returncode != 0:
             pytest.skip("exact prior R14 release missing in shallow checkout")
         assert hashlib.sha256(result.stdout).hexdigest() == expected
+    # Pin the actual earlier promotion bytes too, instead of incorrectly
+    # attributing the later inherited hash to the #858 release.
+    earlier = subprocess.check_output(
+        ["git", "show", f"{previous_release}:src/bybit_workbench/{promotion}"],
+    )
+    assert hashlib.sha256(earlier).hexdigest() == (
+        "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178"
+    )
+    assert reviewed[promotion] == (
+        "ff63a1ac6f854dc1e47b509cec852ac6820777363d68024d5fee0dc6c5af73b6"
+    )
 
     assert compat._reviewed_delta_for_origin(
         set(reviewed),
