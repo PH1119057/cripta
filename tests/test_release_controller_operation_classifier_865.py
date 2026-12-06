@@ -399,3 +399,117 @@ def test_secret_argument_values_not_hashed():
     second = operation(payload=["--api-key", "example-key-two", "--query", "x"])
     assert first.identity()["payload_redacted"] is True
     assert first.identity()["payload_hash"] == second.identity()["payload_hash"]
+
+
+def github_operation(path="/commits/main"):
+    payload = {"method": "GET", "path": path, "params": {}}
+    return C.OperationSpec(
+        logical_id="github-get:" + C.safe_payload_hash(payload),
+        tool="urllib.request.urlopen", surface="github-public-api",
+        actor="root:public-unauthenticated", transport="https", encoding="json",
+        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+    )
+
+
+def test_github_http_403_rate_limit_requires_actual_provider_evidence(monkeypatch):
+    from email.message import Message
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    monkeypatch.setattr(C.time, "time", lambda: 1000.0)
+    headers = Message()
+    headers["X-RateLimit-Remaining"] = "0"
+    headers["X-RateLimit-Reset"] = "1120"
+    headers["X-GitHub-Request-Id"] = "req-403"
+    for msg, expected in (
+        ("API rate limit exceeded for fixture", "TOOL_TRANSIENT"),
+        ("Resource not accessible", "SECURITY_DENIED"),
+        ("You have exceeded a secondary rate limit", "TOOL_TRANSIENT"),
+    ):
+        response = C._github_http_error(HTTPError(
+            "https://api.github.com", 403, "Forbidden", headers,
+            BytesIO(json.dumps({"message": msg}).encode()),
+        ))
+        assert C.classify_result(response)[0] == expected
+        assert response.retry_after_seconds >= 120
+        assert response.request_id == "req-403"
+        assert not response.message
+    assert C.classify_result(C.ToolResult(
+        http_status=403, code="rate_limit_error", host_reached="YES",
+        request_id="req-403",
+    ))[0] == "SECURITY_DENIED"
+    assert C.classify_result(C.ToolResult(
+        http_status=403, code="github_primary_rate_limit", host_reached="YES",
+        request_id="req-403", message="BLOCKED_UPSTREAM_OPENAI",
+    ))[0] == "SECURITY_DENIED"
+
+
+def test_github_rate_limit_defers_exact_read_with_reset_and_preserves_budget(tmp_path):
+    clock = Clock()
+    op = github_operation()
+    journal = ledger(tmp_path, clock)
+    ticket = journal.begin(op)
+    result = journal.finish(op, ticket["attempt"], C.ToolResult(
+        http_status=403, code="github_primary_rate_limit", host_reached="YES",
+        request_id="quota-1", retry_after_seconds=120,
+    ))
+    assert result["result"] == "TOOL_TRANSIENT"
+    assert result["retry_reconciled"] is True
+    assert result["retry_not_before_monotonic_ns"] == clock.ns + 120_000_000_000
+    assert result["provider_code"] == "github_primary_rate_limit"
+    assert result["retry_budget_remaining"]["transient"] == 5
+    clock.advance(119)
+    with pytest.raises(C.OperationDenied):
+        journal.begin(op, fresh_read=True)
+    clock.advance(1)
+    journal = ledger(tmp_path, clock)
+    ticket = journal.begin(op, fresh_read=True)
+    assert ticket["retry_budget_remaining"]["transient"] == 4
+    journal.finish(op, ticket["attempt"], C.ToolResult(
+        http_status=200, returncode=0, output_valid=True, host_reached="YES",
+    ))
+    assert journal.history(op)[0]["http_status"] == 403
+    assert journal.state(op)["result"] == "COMPLETED"
+
+
+def test_reviewed_owner_retry_is_exact_one_use_and_old_denial_is_retained(tmp_path, monkeypatch):
+    clock = Clock()
+    op = github_operation()
+    journal = ledger(tmp_path, clock)
+    ticket = journal.begin(op)
+    prior = journal.finish(op, ticket["attempt"], C.ToolResult(
+        http_status=403, host_reached="YES", request_id="old-denial",
+    ))
+    assert prior["result"] == "SECURITY_DENIED"
+    approval = C.ReviewedGitHubReadRetry.parse(json.dumps({
+        "schema_version": 1, "kind": "OWNER_APPROVED_PUBLIC_GITHUB_READ_RETRY",
+        "operation_id": op.operation_id, "exact_path_hash": op.identity()["exact_path_hash"],
+        "attempt": 1, "request_id": "old-denial", "instruction_id": "owner-approved-retry",
+        "expires_at_utc": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+    }))
+    journal = ledger(tmp_path, clock)
+    journal.set_reviewed_github_retry(replace(approval, request_id="wrong"))
+    assert journal.github_retry_instruction(op) is None
+    with pytest.raises(C.OperationDenied):
+        journal.begin(op, owner_instruction=approval.instruction_id)
+    journal = ledger(tmp_path, clock)
+    journal.set_reviewed_github_retry(approval)
+    assert journal.github_retry_instruction(github_operation("/other")) is None
+    assert journal.github_retry_instruction(op) == approval.instruction_id
+    calls = []
+
+    def fake_http(path, params, *, observe):
+        calls.append(path)
+        observe(C.ToolResult(http_status=200, returncode=0, output_valid=True, host_reached="YES"))
+        return {"sha": "a" * 40}
+
+    monkeypatch.setattr(C, "_operation_ledger", journal)
+    monkeypatch.setattr(C, "_get_json_http", fake_http)
+    assert C._get_json("/commits/main") == {"sha": "a" * 40}
+    history = journal.history(op)
+    assert history[0] == prior
+    assert history[1]["owner_retry_used"] is True
+    assert journal.github_retry_instruction(op) is None
+    assert calls == ["/commits/main"]
+    with pytest.raises(C.OperationDenied):
+        journal.begin(op, owner_instruction=approval.instruction_id)

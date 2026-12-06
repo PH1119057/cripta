@@ -19,8 +19,9 @@ def controller(monkeypatch):
           "sys": SimpleNamespace(argv=["controller"], stderr=None),
           "os": SimpleNamespace(geteuid=lambda: 0),
           "CONTROLLER_STATE": Path("/unused"),
-          "OperationLedger": lambda _: object(),
-          "configure_operation_ledger": lambda _: None}
+          "OperationLedger": lambda _: SimpleNamespace(set_reviewed_github_retry=lambda _: None),
+          "configure_operation_ledger": lambda _: None,
+          "_reviewed_github_read_retry": lambda: None}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
     ns.update(GitHubEvidenceError=RuntimeError, ReleaseDenied=RuntimeError,
               OperationDenied=RuntimeError, json=__import__("json"))

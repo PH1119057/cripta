@@ -91,7 +91,36 @@ def _github_headers(headers: Any) -> tuple[str | None, float, str]:
         if not math.isfinite(delay):
             delay = 0
     code = "rate_limit_error" if headers.get("X-RateLimit-Remaining") == "0" else ""
+    if code:
+        reset = headers.get("X-RateLimit-Reset")
+        if isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset):
+            delay = max(delay, int(reset) - time.time() + 1)
     return request_id, max(0, delay), code
+
+
+def _github_http_error(exc: urllib.error.HTTPError) -> ToolResult:
+    """Classify provider quota exhaustion without persisting the raw error body."""
+    request_id, delay, code = _github_headers(exc.headers)
+    if exc.code in (403, 429) and request_id:
+        try:
+            raw = exc.read(8193)
+            body = json.loads(raw) if len(raw) <= 8192 else {}
+            message = body.get("message", "") if isinstance(body, dict) else ""
+        except (OSError, ValueError, UnicodeError):
+            message = ""
+        if isinstance(message, str):
+            normalized = message.lower()
+            if code == "rate_limit_error" and normalized.startswith("api rate limit exceeded"):
+                reset = exc.headers.get("X-RateLimit-Reset") if exc.headers is not None else None
+                if isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset):
+                    code = "github_primary_rate_limit"
+            elif "secondary rate limit" in normalized:
+                code = "github_secondary_rate_limit"
+                delay = max(delay, 60.0)
+    return ToolResult(
+        http_status=exc.code, host_reached="YES", request_id=request_id,
+        retry_after_seconds=delay, code=code,
+    )
 
 
 def _get_json_http(
@@ -127,11 +156,10 @@ def _get_json_http(
                 raise GitHubEvidenceError(f"GITHUB_HTTP_{response.status}")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        request_id, delay, code = _github_headers(exc.headers)
-        report(ToolResult(
-            http_status=exc.code, host_reached="YES", request_id=request_id,
-            retry_after_seconds=delay, code=code,
-        ))
+        outcome = _github_http_error(exc)
+        report(outcome)
+        if outcome.code in _GITHUB_RATE_LIMIT_CODES:
+            raise GitHubEvidenceError("GITHUB_RATE_LIMIT_DEFERRED") from exc
         raise GitHubEvidenceError(f"GITHUB_HTTP_{exc.code}") from exc
     except urllib.error.URLError as exc:
         report(ToolResult(code="network_error"))
@@ -163,7 +191,8 @@ def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
         actor="root:public-unauthenticated", transport="https", encoding="json",
         credential_ref="none", side_effect="READ_ONLY", payload=payload,
     )
-    ticket = ledger.begin(operation, fresh_read=True)
+    instruction = ledger.github_retry_instruction(operation)
+    ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
     responses: list[ToolResult] = []
     try:
         value = _get_json_http(path, params, observe=responses.append)
@@ -425,6 +454,7 @@ TERMINAL_RESULTS = frozenset({
     "OUTCOME_UNKNOWN", "COMPLETED",
 })
 RETRY_DELAYS = (10, 30, 60, 120, 300)
+_GITHUB_RATE_LIMIT_CODES = frozenset({"github_primary_rate_limit", "github_secondary_rate_limit"})
 _HASH256 = re.compile(r"[0-9a-f]{64}\Z")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:@/+-]{1,192}\Z")
 _SECRET_KEY = re.compile(
@@ -552,6 +582,80 @@ class OperationSpec:
         }
 
 
+def _public_github_get(operation: OperationSpec) -> bool:
+    payload = operation.payload
+    return (
+        operation.tool == "urllib.request.urlopen"
+        and operation.surface == "github-public-api"
+        and operation.actor == "root:public-unauthenticated"
+        and operation.transport == "https" and operation.encoding == "json"
+        and operation.credential_ref == "none" and operation.side_effect == "READ_ONLY"
+        and isinstance(payload, dict) and set(payload) == {"method", "path", "params"}
+        and payload["method"] == "GET" and isinstance(payload["path"], str)
+        and payload["path"].startswith("/") and "://" not in payload["path"]
+        and "\\" not in payload["path"] and isinstance(payload["params"], dict)
+        and operation.logical_id == "github-get:" + safe_payload_hash(payload)
+        and not operation.identity()["payload_redacted"]
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedGitHubReadRetry:
+    """One explicit owner decision delivered by the sealed management source.
+
+    Never authorizes a mutation, another actor or another request.
+    The existing ledger consumes the only permitted owner retry.
+    """
+
+    operation_id: str
+    exact_path_hash: str
+    attempt: int
+    request_id: str
+    instruction_id: str
+    expires_at: datetime
+
+    @classmethod
+    def parse(cls, raw: str) -> ReviewedGitHubReadRetry:
+        row = json.loads(raw)
+        if (
+            not isinstance(row, dict)
+            or set(row) != {
+                "schema_version", "kind", "operation_id", "exact_path_hash",
+                "attempt", "request_id", "instruction_id", "expires_at_utc",
+            }
+            or type(row["schema_version"]) is not int or row["schema_version"] != 1
+            or row["kind"] != "OWNER_APPROVED_PUBLIC_GITHUB_READ_RETRY"
+            or not all(isinstance(row[k], str) and _HASH256.fullmatch(row[k])
+                       for k in ("operation_id", "exact_path_hash"))
+            or type(row["attempt"]) is not int or row["attempt"] < 1
+        ):
+            raise OperationDenied("GITHUB_OWNER_RETRY_SCHEMA")
+        return cls(
+            row["operation_id"], row["exact_path_hash"], row["attempt"],
+            _id(row["request_id"]), _id(row["instruction_id"]),
+            _parse_time(row["expires_at_utc"]),
+        )
+
+    def verify(self, operation: OperationSpec, attempt: int, instruction: str) -> bool:
+        return (
+            _public_github_get(operation)
+            and operation.operation_id == self.operation_id
+            and operation.identity()["exact_path_hash"] == self.exact_path_hash
+            and attempt == self.attempt and instruction == self.instruction_id
+            and datetime.now(UTC) < self.expires_at
+        )
+
+    def matches(self, operation: OperationSpec, previous: dict[str, Any]) -> bool:
+        return (
+            self.verify(operation, previous["attempt"], self.instruction_id)
+            and previous["result"] == "SECURITY_DENIED"
+            and previous["reason"] == "HTTP_AUTH_DENIED"
+            and previous["http_status"] == 403 and previous["host_reached"] == "YES"
+            and previous["request_id"] == self.request_id
+            and previous["job_id"] is None
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     """Normalized adapter response. Raw message is examined, never journaled."""
@@ -587,6 +691,12 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
         and "permission denied" in message
     ):
         return "SECURITY_DENIED", "EFFECTIVE_ACTOR_DENIED"
+    if (
+        status in (403, 429) and code in _GITHUB_RATE_LIMIT_CODES
+        and response.host_reached == "YES" and response.request_id
+        and response.job_id is None
+    ):
+        return "TOOL_TRANSIENT", "CONFIRMED_GITHUB_RATE_LIMIT"
     if status in (401, 403):
         return "SECURITY_DENIED", "HTTP_AUTH_DENIED"
     if (
@@ -670,6 +780,23 @@ class OperationLedger:
         self.clock = clock
         self.verify_reconciliation = verify_reconciliation
         self.verify_owner_retry = verify_owner_retry
+        self.github_read_retry: ReviewedGitHubReadRetry | None = None
+
+    def set_reviewed_github_retry(self, approval: ReviewedGitHubReadRetry | None) -> None:
+        if approval is not None:
+            if self.verify_owner_retry is not None or self.github_read_retry is not None:
+                raise OperationDenied("GITHUB_OWNER_RETRY_ALREADY_CONFIGURED")
+            self.github_read_retry = approval
+            self.verify_owner_retry = approval.verify
+
+    def github_retry_instruction(self, operation: OperationSpec) -> str | None:
+        approval = self.github_read_retry
+        if approval is None or operation.operation_id != approval.operation_id:
+            return None
+        previous = self.state(operation)
+        if previous is not None and approval.matches(operation, previous):
+            return approval.instruction_id
+        return None
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -812,6 +939,8 @@ class OperationLedger:
                 elif result == "SECURITY_DENIED":
                     if (
                         owner_instruction is None or owner_used or denied is None
+                        or (self.github_read_retry is not None
+                            and not self.github_read_retry.matches(operation, previous))
                         or previous["retry_budget_remaining"]["owner"] != 1
                         or identity["payload_redacted"]
                         or operation.side_effect == "MUTATION" and not previous["retry_reconciled"]
@@ -884,6 +1013,26 @@ class OperationLedger:
                 budget["transient"] = 0
                 budget["owner"] = int(count == 1 and not record["owner_retry_used"]
                                       and not identity["payload_redacted"])
+            elif (
+                result == "TOOL_TRANSIENT" and reason == "CONFIRMED_GITHUB_RATE_LIMIT"
+                and _public_github_get(operation)
+            ):
+                # A rejected public GET cannot create a job or mutate production.
+                # This exact terminal response is not an unknown outcome.
+                record["provider_code"] = response.code
+                record["reconciliation_sha256"] = _digest({
+                    "kind": "GITHUB_PUBLIC_GET_RATE_LIMIT",
+                    "operation_id": operation.operation_id, "attempt": attempt,
+                    "request_id": response.request_id, "http_status": response.http_status,
+                    "provider_code": response.code,
+                    "retry_after_seconds": response.retry_after_seconds,
+                })
+                record["reconciled_monotonic_ns"] = now
+                if budget["transient"] > 0:
+                    delay = max(RETRY_DELAYS[len(RETRY_DELAYS) - budget["transient"]],
+                                response.retry_after_seconds)
+                    record["retry_not_before_monotonic_ns"] = now + int(delay * 1e9)
+                    record["retry_reconciled"] = True
             elif result in {"APPLICATION_BLOCKED", "COMPLETED"}:
                 budget["transient"] = 0
                 if result == "COMPLETED" and record["owner_retry_used"]:
