@@ -1,9 +1,8 @@
 {
-  "schema_version": 5,
-  "operation": "PREPARE_DEPENDENCY_BUNDLE",
-  "manifest_sha256": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "recipe_sha256": "a794c39111b044841b5fface719323386f0a1257046a2ca30395307b02d6746d",
-  "candidate_work": "common-dependency-candidate-0r7dbtk9",
-  "candidate_receipt_sha256": "15bc4b1e72ebb67fe4481de3c98d7b1c7189fe77088d785d4ff77bc14b99b144",
-  "candidate_source_commit": "b422c2121de4f243f76ee564682f0a229216cb72"
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY",
+  "component": "BYBIT_LATENCY",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+  "source_sha256": "9f83f44491431c34ad78fbf90b7d6d7689a4c25dc0137c43b63c939fe46d05df"
 }

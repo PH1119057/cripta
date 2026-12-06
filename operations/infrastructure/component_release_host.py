@@ -1593,6 +1593,13 @@ def run_component_release(
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
+    if isinstance(value, dict) and value.get("schema_version") == 6:
+        adapter = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
+        return str(adapter.bind_dependency(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root,
+            backup_root=backup_root, lock_path=lock_path,
+        ))
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
