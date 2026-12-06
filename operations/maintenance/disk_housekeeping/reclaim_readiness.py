@@ -209,7 +209,8 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
         result['diagnostic_summary'] = [
             {k: report.get(k) for k in ('group', 'complete', 'utc', 'wal_bytes',
                                        'database_bytes', 'active_index_jobs',
-                                       'active_vacuum_jobs', 'local_financial')} for report in reports]
+                                       'active_vacuum_jobs', 'local_financial')}
+            for report in reports]
         result['table_summary'] = [
             {'relation': table['relation'], 'complete': table['complete'],
              'heap_internal_free_bytes': sum(h['approx_free_bytes'] for h in table['heaps']),

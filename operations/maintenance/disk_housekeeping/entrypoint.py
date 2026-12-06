@@ -140,7 +140,8 @@ def installed_rail(component: str, commit: str) -> Rail:
     protected_directory(UNIT_DIR)
     stage = ROOT / binding.COMPONENT / 'releases' / identity(commit)
     protected_directory(stage)
-    rail = Rail(ROOT, binding.COMPONENT, NewTimerAdapter(binding.policy(stage), UNIT_DIR, Systemctl()))
+    adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, Systemctl())
+    rail = Rail(ROOT, binding.COMPONENT, adapter)
     # Read the journal under the lock in the caller before any actuator.
     return rail
 
