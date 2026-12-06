@@ -1541,6 +1541,26 @@ def _accepted_generation_evidence(
     return saved, initial, receipt, gap.stamp(events[-1]["at"])
 
 
+def _stopped_predecessor_binding(
+    *, baseline: str, previous: str, old: bytes, unit: bytes,
+) -> ObserverUnitBindings:
+    """A stopped predecessor is read back, never a transition authority."""
+    def unexpected_running(_unit_name: str, _candidate: bool) -> None:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_RUNNING")
+
+    def refuse_transition() -> None:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_READ_ONLY")
+
+    # The shared actuator requires exactly one verification owner, even
+    # for readback. Supply a fail-closed callback, not a fake readiness proof.
+    # read_component_generation only inspects the stopped binding.
+    return ObserverUnitBindings(
+        commit=baseline, old=old, new=unit, preflight=refuse_transition,
+        loaded_check=unexpected_running, signed_check=None, neighbor_check=lambda _: None,
+        prior_commit=previous, scope_check=refuse_transition,
+    )
+
+
 def admit_stopped_generation_predecessor(
     *, baseline: str, prior_request_main: str, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
@@ -1609,13 +1629,8 @@ def admit_stopped_generation_predecessor(
           and _hash(old) == meta["rollback_unit_sha256"] == saved["prior_unit_sha256"],
           "OBSERVER_PREDECESSOR_UNIT")
 
-    def unexpected_running(_unit_name: str, _candidate: bool) -> None:
-        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_RUNNING")
-
-    binding = ObserverUnitBindings(
-        commit=baseline, old=old, new=unit, preflight=source_check,
-        loaded_check=unexpected_running, signed_check=None, neighbor_check=lambda _: None,
-        prior_commit=plan["baseline"],
+    binding = _stopped_predecessor_binding(
+        baseline=baseline, previous=plan["baseline"], old=old, unit=unit,
     )
 
     def stopped() -> None:
