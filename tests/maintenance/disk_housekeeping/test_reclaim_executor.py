@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from operations.maintenance.disk_housekeeping import reclaim_cycle as cycle
 from operations.maintenance.disk_housekeeping import reclaim_executor as engine
 
 
@@ -50,18 +51,23 @@ def test_pg16_concurrent_reindex_primitive(scenario):
         target = engine.Target('runtime.position_mode_states', table_oid, index_oid, node,
                                'runtime', 'position_mode_states_pkey', definition)
         before = conn.execute('SELECT * FROM runtime.position_mode_states ORDER BY id').fetchall()
+        selection = {'status': 'GATE_PROVIDER_REQUIRED', 'candidate': {
+            'relation': target.relation, 'table_oid': table_oid, 'oid': index_oid,
+            'relfilenode': node, 'index_schema': target.schema, 'index_name': target.name,
+            'definition': definition,
+        }}
         gate = FixtureGate(denied=scenario=='denied', fail_after=scenario=='postcheck_failed')
         limits = engine.Limits(1000, 30000, 128*1024, 64*1024)
         if scenario == 'denied':
             with pytest.raises(engine.ReclaimBlocked, match='FIXTURE_GATE_DENIED'):
-                engine.reindex_one(conn, target, limits, gate, expected_role='cripta')
+                cycle.execute_selected(conn, selection, limits, gate, expected_role='cripta')
             assert gate.calls == ['before']
         elif scenario == 'postcheck_failed':
             with pytest.raises(engine.OutcomeUnknown, match='RECONCILIATION_REQUIRED'):
-                engine.reindex_one(conn, target, limits, gate, expected_role='cripta')
+                cycle.execute_selected(conn, selection, limits, gate, expected_role='cripta')
             assert gate.calls == ['before', 'record', 'after']
         else:
-            evidence = engine.reindex_one(conn, target, limits, gate, expected_role='cripta')
+            evidence = cycle.execute_selected(conn, selection, limits, gate, expected_role='cripta')
             assert evidence['old_oid'] != evidence['new_oid']
             assert evidence['physical_filesystem_reclaim_bytes'] is None
             assert gate.calls == ['before', 'record', 'after']

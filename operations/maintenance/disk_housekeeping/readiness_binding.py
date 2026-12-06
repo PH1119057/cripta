@@ -6,7 +6,7 @@ from pathlib import Path
 from ..candidate import Component
 from ..new_timer_adapter import NewTimerPolicy
 from ..release_transaction import need
-from .binding import ROOT, PREFIX
+from .binding import PREFIX, ROOT
 
 COMPONENT = 'disk_reclaim_readiness'
 SERVICE = 'cripta-disk-reclaim-readiness.service'
