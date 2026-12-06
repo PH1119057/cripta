@@ -577,12 +577,24 @@ def test_runtime_reader_is_bound_to_authenticated_component(admin):
                 "SELECT * FROM component_registry.component_release",
                 "SELECT * FROM component_registry.compatibility_resolution",
                 "SELECT * FROM component_registry.compatibility_event",
-                "DELETE FROM component_registry.runtime_selected_member",
                 "INSERT INTO component_registry.runtime_reader_binding "
                 "VALUES (0,'foreign','provider')",
             ):
                 with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
                     admin.execute(statement)
+            assert admin.execute(
+                "SELECT has_table_privilege(current_user,"
+                "'component_registry.runtime_selected_member','SELECT'),"
+                "has_table_privilege(current_user,"
+                "'component_registry.runtime_selected_member','INSERT'),"
+                "has_table_privilege(current_user,"
+                "'component_registry.runtime_selected_member','UPDATE'),"
+                "has_table_privilege(current_user,"
+                "'component_registry.runtime_selected_member','DELETE')"
+            ).fetchone() == (True, False, False, False)
+            # A joined view rejects DELETE as non-updatable before ACL checking.
+            with pytest.raises(psycopg.errors.ObjectNotInPrerequisiteState), admin.transaction():
+                admin.execute("DELETE FROM component_registry.runtime_selected_member")
             admin.execute("SET ROLE cripta_component_registry_reader")
             assert admin.execute(
                 "SELECT * FROM component_registry.runtime_selected_member"
