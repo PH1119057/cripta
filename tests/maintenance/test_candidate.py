@@ -40,7 +40,8 @@ def evidence():
     repo = {'full_name': REPOSITORY}
     records = {
         f'{API}/pulls/{PR}': {'number': PR, 'state': 'closed', 'merged': True,
-                             'merge_commit_sha': COMMIT, 'head': {'sha': HEAD, 'repo': repo, 'ref': 'core/example'},
+                             'merge_commit_sha': COMMIT,
+                             'head': {'sha': HEAD, 'repo': repo, 'ref': 'core/example'},
                              'created_at': '2026-12-06T12:00:00Z',
                              'merged_at': '2026-12-06T12:10:00Z',
                              'base': {'ref': 'main', 'repo': repo}},
@@ -195,7 +196,7 @@ def test_new_main_without_affected_drift(evidence, tmp_path):
         prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'rejected')
 
 
-def test_pull_request_target_empty_association_is_bound_to_exact_branch_and_window(evidence, tmp_path):
+def test_empty_association_bound_to_exact_branch_and_window(evidence, tmp_path):
     scope = evidence[f'{API}/actions/runs/1']
     scope['pull_requests'] = []
     assert prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS,
