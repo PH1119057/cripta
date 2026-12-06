@@ -7,7 +7,12 @@ import pytest
 from operations.maintenance.execution_guard import check
 from operations.maintenance.release_transaction import Rail, ReleaseBlocked
 from operations.maintenance.systemd_timer_adapter import (
-    COMMON, SERVICE, Systemctl, SystemdTimerAdapter, TimerPolicy, commands,
+    COMMON,
+    SERVICE,
+    Systemctl,
+    SystemdTimerAdapter,
+    TimerPolicy,
+    commands,
 )
 
 
@@ -49,14 +54,17 @@ class FakeManager(Systemctl):
         data = dict.fromkeys(properties, '')
         data.update(Id=unit, LoadState='loaded', FragmentPath=str(self.unit_dir / unit),
                     DropInPaths='' if service else self.drop, NeedDaemonReload='no',
-                    ActiveState=self.service_state if service else ('active' if self.active else 'inactive'),
+                    ActiveState=(self.service_state if service else
+                                 ('active' if self.active else 'inactive')),
                     UnitFileState='disabled')
         if service:
             data.update(Type='oneshot', User=self.policy.actor, Group=self.policy.group,
                         MainPID='0', ControlPID='0', ProtectSystem='strict', NoNewPrivileges='yes')
             for key in ('ExecStart', 'ExecCondition'):
-                data[key] = '\n'.join('{ path=' + x.split()[0] + ' ; argv[]=' + x +
-                                      ' ; ignore_errors=no ; pid=0 }' for x in commands(self.unit, key))
+                data[key] = '\n'.join(
+                    '{ path=' + x.split()[0] + ' ; argv[]=' + x + ' ; ignore_errors=no ; pid=0 }'
+                    for x in commands(self.unit, key)
+                )
             if self.override_exec is not None:
                 data['ExecStart'] = self.override_exec
         return data
@@ -74,13 +82,16 @@ def host(tmp_path):
     fence = component / 'deployment.pending'
     service = 'cripta-example-maintenance.service'
     timer = 'cripta-example-maintenance.timer'
-    common = '\n[Service]\nType=oneshot\nUser=postgres\nGroup=postgres\nProtectSystem=strict\nNoNewPrivileges=true\n'
+    common = ('\n[Service]\nType=oneshot\nUser=postgres\nGroup=postgres\n'
+              'ProtectSystem=strict\nNoNewPrivileges=true\n')
     legacy = ('[Unit]\nDescription=old' + common + 'ExecStart=/usr/bin/true\n').encode()
     selected = (f'[Unit]\nDescription=new\nConditionPathExists=!{fence}' + common +
-                f'ExecCondition=/usr/bin/python3 -I -B {component}/current/execution_guard.py {fence}\n' +
+                f'ExecCondition=/usr/bin/python3 -I -B {component}/current/execution_guard.py '
+                f'{fence}\n' +
                 'ExecStart=/usr/bin/true\n').encode()
     timer_unit = ('[Timer]\nOnActiveSec=30s\nUnit=' + service + '\n').encode()
-    policy = TimerPolicy(service, timer, 'postgres', 'postgres', legacy, selected, timer_unit, fence)
+    policy = TimerPolicy(service, timer, 'postgres', 'postgres',
+                         legacy, selected, timer_unit, fence)
     (unit_dir / service).write_bytes(legacy)
     (unit_dir / timer).write_bytes(timer_unit)
     manager = FakeManager(unit_dir, runtime_dir, policy)
@@ -105,7 +116,8 @@ def test_cutover_only_resumes_existing_timer(host):
     assert adapter.timer_file.read_bytes() == adapter.policy.timer_unit
     assert manager.active and not rail.fence.exists() and not adapter.drop_file.exists()
     assert ('start', adapter.policy.timer) in manager.calls
-    assert all(args == ('daemon-reload',) or args[1] == adapter.policy.timer for args in manager.calls)
+    assert all(args == ('daemon-reload',) or args[1] == adapter.policy.timer
+               for args in manager.calls)
 
 
 def test_inactive_timer_not_started(host):
@@ -132,7 +144,8 @@ def test_running_job_is_not_stopped(host):
         rail.install(source, manifest)
     assert adapter.service_file.read_bytes() == adapter.policy.legacy_unit
     assert rail._selected() is None and rail.fence.exists()
-    assert all(args == ('daemon-reload',) or args[1] == adapter.policy.timer for args in manager.calls)
+    assert all(args == ('daemon-reload',) or args[1] == adapter.policy.timer
+               for args in manager.calls)
     manager.service_state = 'inactive'
     assert rail.recover()['installed'] is None
     assert manager.active and not rail.fence.exists()
@@ -140,7 +153,8 @@ def test_running_job_is_not_stopped(host):
 
 def test_unknown_loaded_command_blocks_before_mutation(host):
     rail, adapter, manager, source, manifest = host
-    manager.override_exec = '{ path=/usr/bin/false ; argv[]=/usr/bin/false ; ignore_errors=no ; pid=0 }'
+    manager.override_exec = ('{ path=/usr/bin/false ; argv[]=/usr/bin/false ; '
+                             'ignore_errors=no ; pid=0 }')
     with pytest.raises(ReleaseBlocked, match='SYSTEMD_EXEC_COMMAND_MISMATCH'):
         rail.install(source, manifest)
     assert not manager.calls and adapter.service_file.read_bytes() == adapter.policy.legacy_unit
