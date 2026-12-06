@@ -253,3 +253,84 @@ class ReceiptDirectory:
         return {"receipt": body, "control_plane": (
             "DEGRADED_DB_UNAVAILABLE" if db_unavailable else "VERIFIED_DB_SELECTION"
         )}
+
+    def _pending_index(self, marker: dict[str, Any], role: str) -> bytes:
+        generation = marker.get(role + "_generation")
+        need(isinstance(generation, str) and bool(generation), "RECONCILE_REQUIRED")
+        raw = self._read(_index_name(generation))
+        need(raw is not None and digest(raw) == marker.get(role + "_index_digest"),
+             "INDEX_DRIFT")
+        assert raw is not None
+        value = parse(raw)
+        need(value.get("schema") == 1 and value.get("generation_id") == generation
+             and isinstance(value.get("members"), dict), "INDEX_IDENTITY")
+        return raw
+
+    def _pending_member(
+        self, index: dict[str, Any], component: str, loaded_release: dict[str, Any],
+    ) -> dict[str, Any]:
+        member = index["members"].get(component)
+        need(member is not None and member["release"] == loaded_release
+             and loaded_release.get("component_id") == component, "TRANSITION_AFFECTED")
+        generation = index["generation_id"]
+        raw = self._read(_receipt_name(generation, component))
+        need(raw is not None and digest(raw) == member["receipt_digest"], "MEMBER_DIGEST")
+        assert raw is not None
+        body = parse(raw)
+        need(body.get("schema") == 1 and body.get("generation_id") == generation
+             and body.get("release") == loaded_release
+             and isinstance(body.get("resolutions"), list), "MEMBER_IDENTITY")
+        return body
+
+    def read_component(
+        self, component: str, loaded_release: dict[str, Any], *,
+        db_index: bytes | None, db_unavailable: bool = False,
+    ) -> dict[str, Any]:
+        """Controller-local proof for scoped receipt delivery, not release admission.
+
+        Keep the global writer fence. During a transition only an unchanged
+        component with unchanged direct inputs can read its already selected
+        receipt. Never promote a staged receipt or grant financial readiness.
+        The eventual runtime delivery adapter must preserve this distinction.
+        """
+        pending = self.pending()
+        if pending is None:
+            return self.read_selected(component, loaded_release, db_index=db_index,
+                                      db_unavailable=db_unavailable)
+        marker = parse(pending)
+        need(marker.get("schema") == 1 and set(marker) == {
+            "schema", "previous_generation", "previous_index_digest",
+            "candidate_generation", "candidate_index_digest",
+        } and marker["previous_generation"] != marker["candidate_generation"],
+             "RECONCILE_REQUIRED")
+        previous = self._pending_index(marker, "previous")
+        candidate = self._pending_index(marker, "candidate")
+        active = self.active()
+        need(active in (previous, candidate), "SELECTED_DRIFT")
+        need((db_unavailable and db_index is None) or (
+            not db_unavailable and db_index in (previous, candidate)
+            and (active == previous or db_index == candidate)
+        ), "DB_DIVERGENCE")
+        before, after = parse(previous), parse(candidate)
+        old = self._pending_member(before, component, loaded_release)
+        new = self._pending_member(after, component, loaded_release)
+        # Generation IDs change even for unaffected members. All other sealed
+        # evidence, including required contracts and resolution, must match.
+        need({k: v for k, v in old.items() if k != "generation_id"}
+             == {k: v for k, v in new.items() if k != "generation_id"},
+             "TRANSITION_AFFECTED")
+        for resolution in old["resolutions"]:
+            requirement = resolution.get("requirement", {})
+            provider = requirement.get("provider_component_id")
+            need(isinstance(provider, str) and bool(provider), "MEMBER_IDENTITY")
+            prior_member = before["members"].get(provider)
+            next_member = after["members"].get(provider)
+            prior_release = prior_member["release"] if prior_member else None
+            next_release = next_member["release"] if next_member else None
+            need(prior_release == next_release, "TRANSITION_AFFECTED")
+        # Do not read any unrelated receipt. The writer still verifies the
+        # complete graph before activation. Recheck the pointer and fence.
+        need(self.active() == active and self.pending() == pending, "SELECTED_DRIFT")
+        return {"receipt": old if active == previous else new,
+                "control_plane": "DEGRADED_TRANSITION_PENDING",
+                "db_unavailable": db_unavailable}
