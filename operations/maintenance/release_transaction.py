@@ -379,7 +379,11 @@ class Rail:
     def _rollback_initial(self, old: dict[str, Any]) -> dict[str, Any]:
         """Restore the sealed predecessor after the first successful migration."""
         need(old['installed'] is not None and old['previous'] is None, 'NO_PREVIOUS_RELEASE')
-        self._verify_initial_archive(old)
+        if old.get('initial_archive') is not None:
+            self._verify_initial_archive(old)
+        else:
+            need(old.get('service', {}).get('initial_absence') is True,
+                 'INITIAL_ARCHIVE_OR_ABSENCE_PROOF_REQUIRED')
         need(old['manifest']['commit'] == old['installed'], 'BASELINE_MANIFEST_MISMATCH')
         validate(self.releases / identity(old['installed']), old['manifest'], installed=True)
         snapshot = self.adapter.snapshot()
@@ -398,9 +402,11 @@ class Rail:
             need(self._selected() is None, 'ROLLBACK_POINTER_MISMATCH')
             result = {'phase': 'COMMITTED', 'installed': None, 'previous': old['installed'],
                       'manifest': None, 'previous_manifest': old['manifest'], 'loaded': None,
-                      'initial_archive': old['initial_archive'], 'transaction': transaction,
+                      'transaction': transaction,
                       'last_outcome': 'INITIAL_BASELINE_RESTORED', 'recovery_service': target,
                       'service': target}
+            if old.get('initial_archive') is not None:
+                result['initial_archive'] = old['initial_archive']
             self._record(transaction, 'accepted', result)
             durable_json(self.journal, result)
         except Exception:
