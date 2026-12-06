@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "system_ssd": {
+    "target_usage_pct": 70,
+    "maintenance_trigger_pct": 80,
+    "critical_usage_pct": 90,
+    "emergency_usage_pct": 95,
+    "monitoring_interval_seconds": 60,
+    "emergency_reserve_mib": 1024,
+    "predictive_maintenance": true
+  }
+}
