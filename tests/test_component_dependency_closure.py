@@ -100,9 +100,9 @@ class ClosureTests(unittest.TestCase):
 
         self.seal()
         adapter = dep.DependencyRegistryWriter(Mock(), self.parent, owner_uid=self.uid)
-        with patch.object(runtime, "_COMPONENT_ROOT", self.root):
-            with self.assertRaisesRegex(dep.DependencyClosureBlocked, "BINDING_PARENT"):
-                adapter.binding_proof(self.digest)
+        with (patch.object(runtime, "_COMPONENT_ROOT", self.root),
+              self.assertRaisesRegex(dep.DependencyClosureBlocked, "BINDING_PARENT")):
+            adapter.binding_proof(self.digest)
 
     def test_external_symlink_and_hardlink(self):
         path = self.source / "usr/bin/python3.12"
