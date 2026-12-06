@@ -338,3 +338,43 @@ def test_dispatcher_completed_passive_cycle_not_stale_or_trading(monkeypatch):
         with pytest.raises(RuntimeError, match="BIND_DISPATCHER"):
             stage._dispatcher_sample({**row, **change}, started=98, previous=98000,
                                      provenance="a" * 40)
+
+
+def test_position_supervisor_binding_preserves_runtime_directory_and_authority():
+    owner = stage._OWNERS["POSITION_SUPERVISOR"]
+    root = Path(__file__).resolve().parents[1]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "4ce21af897d032f3e55981f1862a65d407b9ec224c9c22035cbe27a58c31c526"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"/candidate/position_supervisor.py\n" in new
+    assert b"RuntimeDirectory=cripta-position-supervisor\n" in new
+    assert b"RuntimeDirectoryMode=0750\n" in new
+    assert b"ProtectSystem=strict\n" in new
+    assert b"Environment=CRIPTA_TRADING_ACCOUNT_ID=" + stage._POSITION_ACCOUNT.encode() in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert len(owner.local_sources) == 14
+
+
+def test_position_supervisor_requires_fresh_information_only_cycles(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {
+        "service": "position_supervisor", "state": "RUNNING",
+        "observed_at": "1970-01-01T00:01:39+00:00",
+        "trading_account_id": stage._POSITION_ACCOUNT, "trading_rights": "NONE",
+        "authority": "POSITION_SUPERVISOR_INFORMATION_ONLY_V36", "open_positions": 0,
+    }
+    assert stage._position_sample(row, started=97, previous=98000) == 99000
+    for change in ({"trading_rights": "LIVE"}, {"open_positions": -1},
+                   {"trading_account_id": "other"}, {"observed_at": "1970-01-01T00:01:20+00:00"}):
+        with pytest.raises(RuntimeError, match="BIND_POSITION"):
+            stage._position_sample({**row, **change}, started=97, previous=98000)
+    baseline = {"snapshots": 100, "transitions": 20}
+    idle = {**baseline, "open_positions": 0, "recent_positions": 0}
+    assert stage._position_accept(idle, baseline) == "NOT_EXERCISED"
+    active = {**idle, "open_positions": 1, "recent_positions": 1, "snapshots": 101}
+    assert stage._position_accept(active, baseline) == "OBSERVED"
+    for change in ({"recent_positions": 0}, {"snapshots": 99}):
+        with pytest.raises(RuntimeError, match="BIND_POSITION"):
+            stage._position_accept({**active, **change}, baseline)

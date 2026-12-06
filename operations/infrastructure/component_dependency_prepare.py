@@ -285,6 +285,28 @@ _OWNERS = {
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
     ),
+    "POSITION_SUPERVISOR": BindingOwner(
+        "POSITION_SUPERVISOR", "cripta-position-supervisor.service", "position_supervisor",
+        "operations/monitoring/position_supervisor.py",
+        "operations/infrastructure/component_dependency_position_prior.service",
+        Path("/run/cripta-position-supervisor/status.json"),
+        local_sources=(
+            "src/bybit_workbench/__init__.py",
+            "src/bybit_workbench/domain/__init__.py",
+            "src/bybit_workbench/domain/intents.py",
+            "src/bybit_workbench/domain/models.py",
+            "src/bybit_workbench/domain/types.py",
+            "src/bybit_workbench/market_data/__init__.py",
+            "src/bybit_workbench/market_data/r12_position_publication.py",
+            "src/bybit_workbench/market_data/shared_closed_candles.py",
+            "src/bybit_workbench/market_identity.py",
+            "src/bybit_workbench/position_supervisor/__init__.py",
+            "src/bybit_workbench/position_supervisor/adapters.py",
+            "src/bybit_workbench/position_supervisor/engine.py",
+            "src/bybit_workbench/position_supervisor/models.py",
+            "src/bybit_workbench/position_supervisor/registry.py",
+        ),
+    ),
     "DISPATCHER_V2": BindingOwner(
         "DISPATCHER_V2", "cripta-dispatcher-v2.service", "dispatcher_v2",
         "operations/monitoring/dispatcher_v2.py",
@@ -376,7 +398,10 @@ def _binding_unit(owner: BindingOwner) -> dict[str, str]:
 def _binding_status(owner: BindingOwner) -> dict[str, Any]:
     _need(owner.status is not None, "BIND_STATUS_PATH")
     assert owner.status is not None
-    row = json.loads(owner.status.read_bytes())
+    try:
+        row = json.loads(owner.status.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("BIND_STATUS_UNAVAILABLE") from exc
     _need(isinstance(row, dict), "BIND_STATUS")
     return row
 
@@ -460,6 +485,29 @@ def _dispatcher_sample(row: dict[str, Any], *, started: float, previous: int,
     return value
 
 
+_POSITION_ACCOUNT = "ta-2122c81ecff14f3b85b102db605212f7"
+
+
+def _position_sample(row: dict[str, Any], *, started: float, previous: int) -> int:
+    """Observe committed information-only cycles without manufacturing positions."""
+    try:
+        stamp = datetime.fromisoformat(row["observed_at"])
+        _need(stamp.tzinfo is not None, "BIND_POSITION_TIME")
+        epoch = stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("BIND_POSITION_TIME") from exc
+    value = int(epoch * 1000)
+    _need(epoch >= started - 1 and 0 <= time.time() - epoch <= 10 and value >= previous
+          and row.get("service") == "position_supervisor"
+          and row.get("state") == "RUNNING"
+          and row.get("trading_account_id") == _POSITION_ACCOUNT
+          and row.get("trading_rights") == "NONE"
+          and row.get("authority") == "POSITION_SUPERVISOR_INFORMATION_ONLY_V36"
+          and type(row.get("open_positions")) is int and row["open_positions"] >= 0,
+          "BIND_POSITION_PROGRESS")
+    return value
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -510,6 +558,16 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for x in (d,builders,contracts,serialization));"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "POSITION_SUPERVISOR":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['exchange_positions']) and callable(m['main']);"
+            "assert all(Path(x.__file__).resolve().is_relative_to(Path(sys.argv[2]))"
+            " for k,x in sys.modules.items() if k.startswith('bybit_workbench'));"
             "print('BIND_IMPORT_PASS')"
         )
     elif owner.component == "M3_TRADE_ANALYST":
@@ -626,6 +684,60 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
           and value.get("stored_coin_contexts") == row["stored_coin_contexts"],
           "BIND_DISPATCHER_DB")
     return value
+
+
+def _position_db(dependency: Path, entry: Path, local: Path,
+                 row: dict[str, Any], started: float) -> dict[str, Any]:
+    """Exact source read-only position identity and durable observation evidence."""
+    code = """
+import json,os,runpy,sys,psycopg
+os.environ["CRIPTA_TRADING_ACCOUNT_ID"]=sys.argv[2]
+module=runpy.run_path(sys.argv[1],run_name="dependency_position_readback")
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    positions=module["exchange_positions"](conn)
+    ids=[p.position_id for p,_ in positions]
+    count=conn.execute("SELECT count(*) FROM supervisor.snapshots").fetchone()[0]
+    transitions=conn.execute("SELECT count(*) FROM supervisor.transitions").fetchone()[0]
+    recent=conn.execute(
+        "SELECT count(DISTINCT position_id) FROM supervisor.snapshots "
+        "WHERE position_id=ANY(%s) AND observed_at_epoch_ms >= %s",
+        (ids,int(sys.argv[3]))).fetchone()[0]
+    tables=conn.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema='supervisor' "
+        "AND table_name IN ('snapshots','transitions','dispatcher_hold_context',"
+        "'position_structure_handoff','exit_economics_snapshots','exit_decisions')").fetchone()[0]
+    index=conn.execute("SELECT to_regclass('supervisor.supervisor_snapshots_position_time') IS NOT NULL").fetchone()[0]
+    print(json.dumps(dict(open_positions=len(ids),recent_positions=recent,
+        snapshots=count,transitions=transitions,existing_tables=tables,index_exists=index)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(local) + ":" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        str(entry), _POSITION_ACCOUNT, str(int(started * 1000) - 1000),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_POSITION_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("existing_tables") == 6
+          and value.get("index_exists") is True
+          and value.get("open_positions") == row["open_positions"]
+          and all(type(value.get(key)) is int and value[key] >= 0
+                  for key in ("open_positions", "recent_positions", "snapshots", "transitions")),
+          "BIND_POSITION_DB")
+    return value
+
+
+def _position_accept(db: dict[str, Any], baseline: dict[str, Any]) -> str:
+    _need(db["snapshots"] >= baseline["snapshots"]
+          and db["transitions"] >= baseline["transitions"], "BIND_POSITION_HISTORY")
+    _need(db["recent_positions"] == db["open_positions"], "BIND_POSITION_OBSERVATION")
+    return "OBSERVED" if db["open_positions"] else "NOT_EXERCISED"
 
 
 def _m3_backend_from_ss(output: str, pid: int) -> int:
@@ -749,6 +861,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         neighbors_to_preserve += ("cripta-health-monitor.service",
                                   "cripta-dispatcher-v2-context-correlator.service",
                                   "cripta-m3-trade-analyst.service")
+    if owner.component == "POSITION_SUPERVISOR":
+        neighbors_to_preserve += (
+            "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
+            "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
+            "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
+        )
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
     _protected(backup_root, directory=True)
@@ -860,6 +978,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         correlator_before: dict[str, Any] | None = None
         m3_before: dict[str, Any] | None = None
         dispatcher_before: dict[str, Any] | None = None
+        position_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -878,6 +997,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
                                provenance=provenance)
             dispatcher_before = _dispatcher_db(dependency, prior_status)
+        elif owner.component == "POSITION_SUPERVISOR":
+            _position_sample(prior_status, started=time.time() - 10, previous=0)
+            position_before = _position_db(dependency, script, root / "src", prior_status, 0)
         elif owner.component == "M3_TRADE_ANALYST":
             m3_before = _m3_db(dependency, prior_pid)
             _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
@@ -897,6 +1019,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
         if dispatcher_before is not None:
             _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
+        if position_before is not None:
+            _write(backup / "position_baseline.json", dep.canonical(position_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -960,6 +1084,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     elif owner.component == "DISPATCHER_V2":
                         value = _dispatcher_sample(row, started=started, previous=count,
                                                    provenance=provenance)
+                    elif owner.component == "POSITION_SUPERVISOR":
+                        value = _position_sample(row, started=started, previous=count)
                     elif owner.component != "M3_TRADE_ANALYST":
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
@@ -989,6 +1115,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
                                 "new_input_processing": "NOT_EXERCISED"}
+                    if owner.component == "POSITION_SUPERVISOR":
+                        assert position_before is not None
+                        db = _position_db(dependency, script, root / "src", row, started)
+                        observed = _position_accept(db, position_before)
+                        return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                                "open_position_processing": observed}
                     assert health_before is not None
                     db = _health_db(dependency)
                     _need(db["id"] > health_before["id"]
