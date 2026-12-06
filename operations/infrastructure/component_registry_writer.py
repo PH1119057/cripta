@@ -452,6 +452,7 @@ class RegistryWriter:
             "candidate_generation": plan.generation_id,
             "candidate_index_digest": digest(plan.index),
         }, "FENCE_IDENTITY")
+        self.receipts.verify_delivery_fence(previous, plan.index)
         # Never infer rollback from an exception at COMMIT or a transport loss.
         self.database.activate(plan, previous)
         return self.reconcile(verified_physical_index=verified_physical_index)

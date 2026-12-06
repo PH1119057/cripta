@@ -300,3 +300,171 @@ def test_scoped_fence_changes_during_read(store, monkeypatch):
     monkeypatch.setattr(store, "pending", changed)
     with pytest.raises(ReceiptBlocked, match="SELECTED_DRIFT"):
         store.read_component("consumer", releases["consumer"], db_index=old)
+
+
+@pytest.fixture
+def delivery(tmp_path):
+    from component_registry_receipts import RuntimeReceiptDirectory
+
+    root = tmp_path / 'runtime'
+    root.mkdir(mode=0o750)
+    root.chmod(0o750)
+    control = tmp_path / 'control'
+    control.mkdir(mode=0o700)
+    runtime = RuntimeReceiptDirectory(root, owner_uid=os.geteuid(), reader_gid=os.getegid())
+    return ReceiptDirectory(control, owner_uid=os.geteuid(), delivery=runtime), runtime
+
+
+def db_member(index, component):
+    import json
+
+    value = json.loads(index)
+    return {'generation_id': value['generation_id'], **value['members'][component]}
+
+
+def test_delivery_activation_and_scoped_fence(delivery):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    assert runtime.read_component('consumer', releases['consumer'],
+                                  db_member=db_member(old, 'consumer'))['control_plane'] == (
+        'VERIFIED_DB_SELECTION'
+    )
+    new, receipts, selected_releases = graph('g2', changed='b')
+    store.stage(new, receipts)
+    store.begin(old, new)
+    for index in (old, new):
+        assert runtime.read_component('consumer', releases['consumer'],
+                                      db_member=db_member(index, 'consumer'))['control_plane'] == (
+            'DEGRADED_TRANSITION_PENDING'
+        )
+    with pytest.raises(ReceiptBlocked, match='TRANSITION_AFFECTED'):
+        runtime.read_component('other', releases['other'], db_member=None, db_unavailable=True)
+    assert store.reconcile(db_active=new, candidate_state='ACTIVE') == 'ACTIVATED'
+    assert runtime.read_component('other', selected_releases['other'],
+                                  db_member=db_member(new, 'other'))['control_plane'] == (
+        'VERIFIED_DB_SELECTION'
+    )
+    assert store.pending() is None
+
+
+def test_delivery_rollback_and_db_divergence(delivery):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    new, receipts, _ = graph('g2', provider='b')
+    store.stage(new, receipts)
+    store.begin(old, new)
+    with pytest.raises(ReceiptBlocked, match='TRANSITION_AFFECTED'):
+        runtime.read_component('consumer', releases['consumer'], db_member=None,
+                               db_unavailable=True)
+    assert store.reconcile(db_active=old, candidate_state='PREPARED') == 'NOT_ACTIVATED'
+    with pytest.raises(ReceiptBlocked, match='DB_DIVERGENCE'):
+        runtime.read_component('consumer', releases['consumer'],
+                               db_member=db_member(new, 'consumer'))
+    assert runtime.read_component('consumer', releases['consumer'], db_member=None,
+                                  db_unavailable=True)['control_plane'] == (
+        'DEGRADED_DB_UNAVAILABLE'
+    )
+
+
+def test_delivery_interrupted_publication_preserves_fence(delivery, monkeypatch):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    new, receipts, next_releases = graph('g2', changed='b')
+    store.stage(new, receipts)
+    store.begin(old, new)
+    publish = runtime.publish
+
+    def interrupted(component, raw):
+        if component == 'other':
+            raise OSError('publication interrupted')
+        publish(component, raw)
+
+    monkeypatch.setattr(runtime, 'publish', interrupted)
+    with pytest.raises(OSError, match='publication interrupted'):
+        store.reconcile(db_active=new, candidate_state='ACTIVE')
+    assert store.pending() is not None and store.active() == new
+    with pytest.raises(ReceiptBlocked, match='TRANSITION_AFFECTED'):
+        runtime.read_component('other', releases['other'], db_member=None, db_unavailable=True)
+    monkeypatch.setattr(runtime, 'publish', publish)
+    assert store.reconcile(db_active=new, candidate_state='ACTIVE') == 'ACTIVATED'
+    assert runtime.read_component('other', next_releases['other'],
+                                  db_member=db_member(new, 'other'))['control_plane'] == (
+        'VERIFIED_DB_SELECTION'
+    )
+
+
+def test_delivery_preparation_failure_keeps_fence(delivery, monkeypatch):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    new, receipts, _ = graph('g2', changed='b')
+    store.stage(new, receipts)
+    publish = runtime.publish
+
+    def interrupted(component, raw):
+        raise OSError('fence publication interrupted')
+
+    monkeypatch.setattr(runtime, 'publish', interrupted)
+    with pytest.raises(OSError, match='fence publication interrupted'):
+        store.begin(old, new)
+    assert store.pending() is not None
+    monkeypatch.setattr(runtime, 'publish', publish)
+    assert store.reconcile(db_active=old, candidate_state='PREPARED') == 'NOT_ACTIVATED'
+    assert runtime.read_component('other', releases['other'],
+                                  db_member=db_member(old, 'other'))['control_plane'] == (
+        'VERIFIED_DB_SELECTION'
+    )
+
+
+def test_delivery_read_rejects_writable_file(delivery):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    p = runtime.root / ('component-' + digest(b'consumer') + '.json')
+    p.chmod(0o660)
+    with pytest.raises(ReceiptBlocked, match='FILE_OWNER_MODE'):
+        runtime.read_component('consumer', releases['consumer'], db_member=None,
+                               db_unavailable=True)
+
+
+def test_delivery_incomplete_fence_cannot_admit_commit(delivery):
+    store, runtime = delivery
+    old, receipts, _ = graph('g1')
+    activate(store, old, receipts)
+    new, receipts, _ = graph('g2', changed='b')
+    store.stage(new, receipts)
+    store.begin(old, new)
+    store.verify_delivery_fence(old, new)
+    (runtime.root / runtime._name('other')).unlink()
+    with pytest.raises(ReceiptBlocked, match='DELIVERY_FENCE_INCOMPLETE'):
+        store.verify_delivery_fence(old, new)
+    assert store.pending() is not None
+
+
+def test_delivery_cannot_be_disabled_during_reconciliation(delivery):
+    store, _ = delivery
+    old, receipts, _ = graph('g1')
+    activate(store, old, receipts)
+    new, receipts, _ = graph('g2', changed='b')
+    store.stage(new, receipts)
+    store.begin(old, new)
+    recovered = ReceiptDirectory(store.root, owner_uid=os.geteuid())
+    with pytest.raises(ReceiptBlocked, match='DELIVERY_BINDING'):
+        recovered.reconcile(db_active=new, candidate_state='ACTIVE')
+    assert store.pending() is not None
+    assert store.reconcile(db_active=new, candidate_state='ACTIVE') == 'ACTIVATED'
+
+
+def test_delivery_wrong_loaded_identity_and_foreign_member(delivery):
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    with pytest.raises(ReceiptBlocked, match='LOADED_IDENTITY'):
+        runtime.read_component('consumer', releases['other'], db_member=None,
+                               db_unavailable=True)
+    with pytest.raises(ReceiptBlocked, match='DB_DIVERGENCE'):
+        runtime.read_component('consumer', releases['consumer'],
+                               db_member=db_member(old, 'other'))

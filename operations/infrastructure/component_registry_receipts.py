@@ -64,17 +64,19 @@ def _receipt_name(generation: str, component: str) -> str:
     return "receipt-" + digest(canonical([generation, component])) + ".json"
 
 
-class ReceiptDirectory:
+class _ReceiptFiles:
     """File operations on a fixed, independently preflighted protected directory.
 
     No symlink following or runtime-writable receipt files. owner_uid is the
     trusted controller owner (root in production), not data from a receipt.
-    Runtime distribution/ACL is a separate adapter responsibility.
+    A reader group is admitted only for the separate runtime projection.
     """
 
-    def __init__(self, root: Path, *, owner_uid: int):
+    def __init__(self, root: Path, *, owner_uid: int, reader_gid: int | None = None):
         self.root = root
         self.owner_uid = owner_uid
+        self.reader_gid = reader_gid
+        self.file_mode = 0o400 if reader_gid is None else 0o440
 
     @contextmanager
     def _directory(self) -> Iterator[int]:
@@ -84,6 +86,9 @@ class ReceiptDirectory:
             info = os.fstat(fd)
             need(info.st_uid == self.owner_uid and info.st_mode & 0o022 == 0,
                  "DIRECTORY_OWNER_MODE")
+            if self.reader_gid is not None:
+                need(info.st_gid == self.reader_gid and stat.S_IMODE(info.st_mode) == 0o750,
+                     "DELIVERY_DIRECTORY_MODE")
             yield fd
         finally:
             os.close(fd)
@@ -100,7 +105,8 @@ class ReceiptDirectory:
             with os.fdopen(fd, "rb") as handle:
                 info = os.fstat(handle.fileno())
                 need(stat.S_ISREG(info.st_mode) and info.st_uid == self.owner_uid
-                     and stat.S_IMODE(info.st_mode) == 0o400 and info.st_nlink == 1
+                     and stat.S_IMODE(info.st_mode) == self.file_mode and info.st_nlink == 1
+                     and (self.reader_gid is None or info.st_gid == self.reader_gid)
                      and 0 < info.st_size <= _MAX, "FILE_OWNER_MODE")
                 raw = handle.read(_MAX + 1)
                 need(len(raw) == info.st_size, "FILE_CHANGED")
@@ -120,7 +126,9 @@ class ReceiptDirectory:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(raw)
                     handle.flush()
-                    os.fchmod(handle.fileno(), 0o400)
+                    if self.reader_gid is not None:
+                        os.fchown(handle.fileno(), self.owner_uid, self.reader_gid)
+                    os.fchmod(handle.fileno(), self.file_mode)
                     os.fsync(handle.fileno())
                 # The existing exclusive release lock serializes trusted
                 # writers. Atomic rename avoids an extra hard link surviving
@@ -134,6 +142,147 @@ class ReceiptDirectory:
                     pass
                 os.fsync(directory)
         need(self._read(name) == raw, "WRITE_READBACK")
+
+
+class RuntimeReceiptDirectory(_ReceiptFiles):
+    """Non-secret per-component projection, read-only to the admitted runtime group.
+
+    Same-UID/group services are not confidential from one another. Only the
+    controller may publish; this adapter never grants permissions or creates
+    the directory. The caller must attest the fixed path and its ancestors.
+    """
+
+    def __init__(self, root: Path, *, owner_uid: int, reader_gid: int):
+        super().__init__(root, owner_uid=owner_uid, reader_gid=reader_gid)
+
+    def binding(self) -> dict[str, Any]:
+        with self._directory() as fd:
+            info = os.fstat(fd)
+            return {"path": str(self.root), "uid": self.owner_uid, "gid": self.reader_gid,
+                    "device": info.st_dev, "inode": info.st_ino}
+
+    @staticmethod
+    def _name(component: str) -> str:
+        need(isinstance(component, str) and bool(component), "MEMBER_IDENTITY")
+        return "component-" + digest(component.encode("utf-8")) + ".json"
+
+    def publish(self, component: str, raw: bytes) -> None:
+        need(os.geteuid() == self.owner_uid, "WRITER")
+        name = self._name(component)
+        if self._read(name) != raw:
+            self._write(name, raw, immutable=False)
+        need(self._read(name) == raw, "WRITE_READBACK")
+
+    def read_component(
+        self, component: str, loaded_release: dict[str, Any], *,
+        db_member: dict[str, Any] | None, db_unavailable: bool = False,
+    ) -> dict[str, Any]:
+        name = self._name(component)
+        raw = self._read(name)
+        need(raw is not None, "NO_SELECTED_GENERATION")
+        assert raw is not None
+        body = parse(raw)
+        need(body.get("schema") == 1 and body.get("component") == component,
+             "MEMBER_IDENTITY")
+        state = body.get("state")
+        need(state != "BLOCKED", "TRANSITION_AFFECTED")
+        need(state in ("SELECTED", "UNCHANGED"), "MEMBER_IDENTITY")
+        receipt = body.get("receipt")
+        members = body.get("db_members")
+        need(isinstance(receipt, dict) and isinstance(members, list)
+             and len(members) == (1 if state == "SELECTED" else 2)
+             and receipt.get("schema") == 1 and receipt.get("release") == loaded_release
+             and loaded_release.get("component_id") == component, "LOADED_IDENTITY")
+        exact = {"generation_id": receipt.get("generation_id"), "release": loaded_release,
+                 "receipt_digest": digest(canonical(receipt))}
+        need(exact in members and all(isinstance(m, dict) and m.get("release") == loaded_release
+                                     for m in members), "MEMBER_DIGEST")
+        need((db_unavailable and db_member is None) or (
+            not db_unavailable and db_member in members
+        ), "DB_DIVERGENCE")
+        need(self._read(name) == raw, "SELECTED_DRIFT")
+        status = "DEGRADED_TRANSITION_PENDING" if state == "UNCHANGED" else (
+            "DEGRADED_DB_UNAVAILABLE" if db_unavailable else "VERIFIED_DB_SELECTION"
+        )
+        return {"receipt": receipt, "control_plane": status, "db_unavailable": db_unavailable}
+
+
+class ReceiptDirectory(_ReceiptFiles):
+    """Controller-local journal; optional fixed runtime projection under the same lock."""
+
+    def __init__(self, root: Path, *, owner_uid: int,
+                 delivery: RuntimeReceiptDirectory | None = None):
+        super().__init__(root, owner_uid=owner_uid)
+        self.delivery = delivery
+
+    def _delivery_binding(self, *, admit: bool = False) -> None:
+        raw = self._read("delivery.json")
+        if self.delivery is None:
+            need(raw is None, "DELIVERY_BINDING")
+            return
+        need(self.delivery.owner_uid == self.owner_uid and self.delivery.root != self.root,
+             "DELIVERY_BINDING")
+        expected = canonical(self.delivery.binding())
+        if admit and raw is None:
+            self._write("delivery.json", expected, immutable=True)
+        else:
+            need(raw == expected, "DELIVERY_BINDING")
+
+    @staticmethod
+    def _projection_member(index: dict[str, Any], component: str) -> dict[str, Any]:
+        return {"generation_id": index["generation_id"], **index["members"][component]}
+
+    def _projection_rows(
+        self, previous: bytes | None, candidate: bytes, *,
+        selected: bytes | None, pending: bool,
+    ) -> Iterator[tuple[str, bytes]]:
+        before = parse(previous) if previous is not None else {"members": {}}
+        after = parse(candidate)
+        current = parse(selected) if selected is not None else {"members": {}}
+        for component in sorted(set(before["members"]) | set(after["members"])):
+            projection: dict[str, Any] = {"schema": 1, "component": component,
+                                          "state": "BLOCKED"}
+            if pending and component in before["members"]:
+                release = before["members"][component]["release"]
+                try:
+                    proof = self.read_component(component, release, db_index=previous)
+                except ReceiptBlocked as exc:
+                    if str(exc) != "COMPONENT_REGISTRY_RECEIPT_TRANSITION_AFFECTED":
+                        raise
+                else:
+                    projection.update(state="UNCHANGED", receipt=proof["receipt"], db_members=[
+                        self._projection_member(before, component),
+                        self._projection_member(after, component),
+                    ])
+            elif not pending and component in current["members"]:
+                release = current["members"][component]["release"]
+                receipt = self._pending_member(current, component, release)
+                projection.update(state="SELECTED", receipt=receipt,
+                                  db_members=[self._projection_member(current, component)])
+            yield component, canonical(projection)
+
+    def _publish_projection(self, previous: bytes | None, candidate: bytes,
+                            *, selected: bytes | None, pending: bool) -> None:
+        self._delivery_binding()
+        if self.delivery is None:
+            return
+        for component, raw in self._projection_rows(
+            previous, candidate, selected=selected, pending=pending,
+        ):
+            self.delivery.publish(component, raw)
+        self._delivery_binding()
+
+    def verify_delivery_fence(self, previous: bytes | None, candidate: bytes) -> None:
+        """Recheck all scoped fences immediately before the registry DB commit."""
+        self._delivery_binding()
+        if self.delivery is None:
+            return
+        for component, raw in self._projection_rows(
+            previous, candidate, selected=previous, pending=True,
+        ):
+            need(self.delivery._read(self.delivery._name(component)) == raw,
+                 "DELIVERY_FENCE_INCOMPLETE")
+        self._delivery_binding()
 
     def active(self) -> bytes | None:
         return self._read(_ACTIVE)
@@ -183,7 +332,10 @@ class ReceiptDirectory:
             "previous_index_digest": digest(previous) if previous is not None else None,
             "candidate_generation": next_id, "candidate_index_digest": digest(candidate),
         })
+        self._delivery_binding(admit=True)
         self._write(_PENDING, marker, immutable=True)
+        self._publish_projection(previous, candidate, selected=previous, pending=True)
+        self.verify_delivery_fence(previous, candidate)
         return marker
 
     def _clear(self, marker: bytes) -> None:
@@ -198,6 +350,7 @@ class ReceiptDirectory:
         Unknown DB outcome is not a parameter value: do not call on failed DB
         read. Pending remains durable until independently observed identity.
         """
+        self._delivery_binding()
         marker = self.pending()
         need(marker is not None, "NO_PENDING")
         assert marker is not None
@@ -218,10 +371,12 @@ class ReceiptDirectory:
         if db_active == candidate and candidate_state == "ACTIVE":
             need(self.active() in (previous, candidate), "SELECTED_DRIFT")
             self._write(_ACTIVE, candidate, immutable=False)
+            self._publish_projection(previous, candidate, selected=candidate, pending=False)
             self._clear(marker)
             return "ACTIVATED"
         if db_active == previous and candidate_state == "PREPARED":
             need(self.active() == previous, "SELECTED_DRIFT")
+            self._publish_projection(previous, candidate, selected=previous, pending=False)
             self._clear(marker)
             return "NOT_ACTIVATED"
         raise ReceiptBlocked("COMPONENT_REGISTRY_RECEIPT_DB_DIVERGENCE")
