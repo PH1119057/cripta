@@ -17,7 +17,7 @@ SETTINGS_FILE = 'reclaim_settings.json'
 SPEC = Component(
     COMPONENT,
     tuple((PREFIX + name, name) for name in (
-        'audit.py', 'monitor.py', 'reclaim_diagnostics.py', 'reclaim_plan.py',
+        'audit.py', 'monitor.py', 'reclaim_plan.py',
         'reclaim_cycle.py', 'reclaim_readiness.py', SETTINGS_FILE, SERVICE, TIMER,
     )) + (('operations/maintenance/execution_guard.py', 'execution_guard.py'),),
     '.github/workflows/maintenance-disk-housekeeping.yml', 'disk-audit-postgres',

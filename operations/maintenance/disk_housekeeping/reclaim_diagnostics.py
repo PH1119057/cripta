@@ -85,7 +85,8 @@ def local_financial_state(reader: Reader) -> dict[str, Any]:
         rows = reader.execute(
             "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'"
         ).fetchall()
-        if len(rows) != 1 or type(rows[0][0]) is not bool:
+        if (len(rows) != 1 or type(rows[0][0]) not in (bool, int)
+                or rows[0][0] not in (0, 1)):
             return {'status': 'UNVERIFIED', 'signed': False}
         counts = {'mainnet': int(rows[0][0])}
         for name, query in (
@@ -210,28 +211,34 @@ def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
     return result
 
 
+def production_collect(group: str) -> dict[str, Any]:
+    if os.geteuid() != pwd.getpwnam('postgres').pw_uid or os.geteuid() == 0:
+        raise RuntimeError('EXACT_POSTGRES_ACTOR_REQUIRED')
+    import psycopg
+    before = {path: volume(path) for path in ('/', '/data/cripta')}
+    with psycopg.connect(host='/var/run/postgresql', port=5432, dbname='cripta',
+                         user='postgres', connect_timeout=3, autocommit=True,
+                         options='-c default_transaction_read_only=on '
+                         '-c statement_timeout=5000 -c lock_timeout=1000 '
+                         '-c search_path=pg_catalog') as conn:
+        report = collect(conn, group)
+    report['volumes_before'] = before
+    report['volumes_after'] = {path: volume(path) for path in before}
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__)
     parser.add_argument('group', choices=tuple(GROUPS))
     args = parser.parse_args()
-    if os.geteuid() != pwd.getpwnam('postgres').pw_uid or os.geteuid() == 0:
-        parser.error('exact postgres Unix actor required')
     import psycopg
     try:
-        before = {path: volume(path) for path in ('/', '/data/cripta')}
-        with psycopg.connect(host='/var/run/postgresql', port=5432, dbname='cripta',
-                             user='postgres', connect_timeout=3, autocommit=True,
-                             options='-c default_transaction_read_only=on '
-                             '-c statement_timeout=5000 -c lock_timeout=1000 '
-                             '-c search_path=pg_catalog') as conn:
-            report = collect(conn, args.group)
-        report['volumes_before'] = before
-        report['volumes_after'] = {path: volume(path) for path in before}
+        report = production_collect(args.group)
         print(json.dumps(report, sort_keys=True, allow_nan=False))
         return int(not report['complete'])
     except (OSError, ValueError, RuntimeError, psycopg.Error) as exc:
         print(json.dumps({'mode': 'READ_ONLY_PHYSICAL_DIAGNOSTICS',
-                          'authorized': False, 'complete': False,
+                          'group': args.group, 'authorized': False, 'complete': False,
                           'error': type(exc).__name__}))
         return 1
 

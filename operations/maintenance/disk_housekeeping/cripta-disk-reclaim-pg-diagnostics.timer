@@ -1,0 +1,12 @@
+[Unit]
+Description=CRIPTA postgres diagnostics scheduling tick
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/disk_reclaim_pg_diagnostics/deployment.pending
+
+[Timer]
+OnActiveSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=cripta-disk-reclaim-pg-diagnostics.service
+
+[Install]
+WantedBy=timers.target
