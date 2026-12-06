@@ -40,7 +40,10 @@ def evidence():
     repo = {'full_name': REPOSITORY}
     records = {
         f'{API}/pulls/{PR}': {'number': PR, 'state': 'closed', 'merged': True,
-                             'merge_commit_sha': COMMIT, 'head': {'sha': HEAD, 'repo': repo},
+                             'merge_commit_sha': COMMIT,
+                             'head': {'sha': HEAD, 'repo': repo, 'ref': 'core/example'},
+                             'created_at': '2026-12-06T12:00:00Z',
+                             'merged_at': '2026-12-06T12:10:00Z',
                              'base': {'ref': 'main', 'repo': repo}},
         f'{API}/git/ref/heads/main': {'object': {'sha': COMMIT}},
         f'{API}/git/commits/{COMMIT}': {'sha': COMMIT, 'tree': {'sha': TREE}},
@@ -55,6 +58,8 @@ def evidence():
             'head_branch': 'core/example' if scope else 'main',
             'repository': repo, 'head_repository': repo,
             'status': 'completed', 'conclusion': 'success',
+            'created_at': '2026-12-06T12:01:00Z',
+            'updated_at': '2026-12-06T12:02:00Z',
             'pull_requests': [{'number': PR, 'head': {'sha': HEAD}, 'base': {'ref': 'main'}}],
         }
         records[f'{API}/actions/runs/{run}/jobs?per_page=100&filter=latest'] = {
@@ -189,3 +194,25 @@ def test_new_main_without_affected_drift(evidence, tmp_path):
     evidence[f'{API}/git/trees/{new_tree}?recursive=1']['tree'][0]['sha'] = 'f' * 40
     with pytest.raises(ReleaseBlocked, match='AFFECTED_MAIN_CONTRACT_CHANGED'):
         prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'rejected')
+
+
+def test_empty_association_bound_to_exact_branch_and_window(evidence, tmp_path):
+    scope = evidence[f'{API}/actions/runs/1']
+    scope['pull_requests'] = []
+    assert prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS,
+                   tmp_path / 'candidate').reviewed_main == COMMIT
+
+
+@pytest.mark.parametrize('key,value,reason', [
+    ('head_branch', 'maintenance/other', 'CI_PR_BINDING_MISMATCH'),
+    ('created_at', '2026-12-06T11:59:59Z', 'CI_PR_TIME_WINDOW_MISMATCH'),
+    ('updated_at', '2026-12-06T12:10:01Z', 'CI_PR_TIME_WINDOW_MISMATCH'),
+    ('pull_requests', None, 'CI_PR_BINDING_MISMATCH'),
+])
+def test_empty_association_does_not_weaken_provenance(evidence, tmp_path, key, value, reason):
+    scope = evidence[f'{API}/actions/runs/1']
+    scope['pull_requests'] = []
+    scope[key] = value
+    with pytest.raises(ReleaseBlocked, match=reason):
+        prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'bad')
+    assert not (tmp_path / 'bad').exists()
