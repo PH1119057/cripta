@@ -17,6 +17,7 @@ import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,8 @@ class BindingOwner:
     entry: str
     prior_fixture: str
     status: Path
+    argv: tuple[str, ...] = ()
+    local_sources: tuple[str, ...] = ()
 
     @property
     def unit_path(self) -> Path:
@@ -266,6 +269,14 @@ _OWNERS = {
         "research/server/monitoring/health_monitor.py",
         "operations/infrastructure/component_dependency_health_prior.service",
         Path("/var/lib/cripta/health/status.json"),
+    ),
+    "DISPATCHER_CONTEXT_CORRELATOR": BindingOwner(
+        "DISPATCHER_CONTEXT_CORRELATOR", "cripta-dispatcher-v2-context-correlator.service",
+        "dispatcher_v2_context_correlator", "operations/monitoring/dispatcher_v2_context_correlator.py",
+        "operations/infrastructure/component_dependency_correlator_prior.service",
+        Path("/var/lib/cripta/dispatcher_v2/context_correlator_status.json"),
+        ("--poll-seconds", "10", "--batch-limit", "1000"),
+        ("src/bybit_workbench/__init__.py", "src/bybit_workbench/market_identity.py"),
     ),
 }
 
@@ -299,16 +310,24 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
 
 def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path) -> bytes:
     """Only the reviewed owner's exact previous command may be replaced."""
+    suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     prior = ("ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
-             "/srv/cripta/runtime/current/" + owner.entry + "\n").encode("ascii")
+             "/srv/cripta/runtime/current/" + owner.entry + suffix + "\n").encode("ascii")
+    if owner.local_sources:
+        prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
+        _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
+        old = old.replace(prior_path, b"", 1)
     _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
           and b"WorkingDirectory=" not in old and b"PYTHONPATH=" not in old,
           "BIND_PRIOR_COMMAND")
+    pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
+    if owner.local_sources:
+        pythonpath = str(root / "src") + ":" + pythonpath
     new = (
         "WorkingDirectory=" + str(root) + "\n"
-        "Environment=PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages") + "\n"
+        "Environment=PYTHONPATH=" + pythonpath + "\n"
         "ExecStart=" + str(dependency / dep._LAUNCHER) + " -B -S -P "
-        + str(root / owner.script_name) + "\n"
+        + str(root / owner.script_name) + suffix + "\n"
     ).encode("ascii")
     return old.replace(prior, new, 1)
 
@@ -367,6 +386,28 @@ def _health_sample(row: dict[str, Any], *, started: float, previous: int) -> int
     return int(stamp)
 
 
+def _correlator_sample(row: dict[str, Any], *, started: float, previous: int,
+                       provenance: str) -> int:
+    """Require a completed causal observation cycle, even if no new event arrived."""
+    try:
+        stamp = datetime.fromisoformat(row["updated_at"])
+        _need(stamp.tzinfo is not None, "BIND_CORRELATOR_TIME")
+        epoch = stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("BIND_CORRELATOR_TIME") from exc
+    value = int(epoch * 1000)
+    _need(epoch >= started - 1 and 0 <= time.time() - epoch <= 22 and value >= previous
+          and row.get("status") == "RUNNING"
+          and row.get("source_commit") == provenance
+          and row.get("correlator_version") == "dispatcher-v2-context-correlator-v2"
+          and row.get("trading_effect") == "NONE"
+          and row.get("observed_context") == "YES" and row.get("consumed_context") == "NO"
+          and type(row.get("linked_total")) is int and row["linked_total"] >= 0
+          and type(row.get("cycle_inserted")) is int and row["cycle_inserted"] >= 0,
+          "BIND_CORRELATOR_PROGRESS")
+    return value
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -375,16 +416,34 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
                "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
                "--property=TimeoutStartSec=25", "/usr/bin/env"]
+    local = (entry.parent / "src" if dependency is not None
+             else _LEGACY_RUNTIME / "current" / "src").resolve()
     if dependency is not None:
-        command.extend(["PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
-                        str(python), "-B", "-S", "-P"])
+        pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
+        if owner.local_sources:
+            pythonpath = str(local) + ":" + pythonpath
+        command.extend(["PYTHONPATH=" + pythonpath, str(python), "-B", "-S", "-P"])
     else:
+        if owner.local_sources:
+            command.append("PYTHONPATH=" + str(local))
         command.extend(["PYTHONNOUSERSITE=1", str(python), "-B"])
     if owner.component == "BYBIT_LATENCY":
         code = (
             "import runpy,sys,ssl,websocket;"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['run']) and m['percentile']([1.0,2.0],0.5)==1.0;"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "import bybit_workbench as pkg;"
+            "from bybit_workbench import market_identity as mi;"
+            "assert Path(pkg.__file__).resolve()==Path(sys.argv[2])/'bybit_workbench/__init__.py';"
+            "assert Path(mi.__file__).resolve()==Path(sys.argv[2])/'bybit_workbench/market_identity.py';"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['correlate']) and callable(m['status_snapshot']);"
             "print('BIND_IMPORT_PASS')"
         )
     else:
@@ -394,7 +453,7 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             "assert callable(m['main']) and callable(m['evaluate']);"
             "print('BIND_IMPORT_PASS')"
         )
-    result = subprocess.run([*command, "-c", code, str(entry)], capture_output=True,
+    result = subprocess.run([*command, "-c", code, str(entry), str(local)], capture_output=True,
                             text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
     _need(result.returncode == 0 and result.stdout.strip() == "BIND_IMPORT_PASS",
           "BIND_RESTART_IMPORT")
@@ -425,6 +484,35 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
     _need(isinstance(value, dict) and type(value.get("id")) is int
           and type(value.get("at_epoch_ms")) is int
           and value.get("state") in ("green", "yellow", "red"), "BIND_HEALTH_DB")
+    return value
+
+
+def _correlator_db(dependency: Path) -> dict[str, Any]:
+    """Use actual runtime credentials and a read-only PostgreSQL transaction."""
+    code = """
+import json,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    count, unsafe = conn.execute("SELECT count(*),count(*) FILTER (WHERE trading_effect IS DISTINCT FROM 'NONE') FROM research_context.dispatcher_v2_event_links").fetchone()
+    assert unsafe == 0
+    assert conn.execute("SELECT has_table_privilege(current_user,'research_context.dispatcher_v2_event_links','INSERT')").fetchone()==(True,)
+    print(json.dumps({"linked_total":count,"non_none_trading_effect":unsafe}))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_CORRELATOR_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and type(value.get("linked_total")) is int
+          and value["linked_total"] >= 0 and value.get("non_none_trading_effect") == 0,
+          "BIND_CORRELATOR_DB")
     return value
 
 
@@ -459,6 +547,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
     plan = parse_binding_request(raw)
     owner = _OWNERS[plan["component"]]
     neighbors_to_preserve = _LATENCY_NEIGHBORS + ((_LATENCY,) if owner.component != "BYBIT_LATENCY" else ())
+    if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+        neighbors_to_preserve += ("cripta-health-monitor.service", "cripta-dispatcher-v2.service")
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
     _protected(backup_root, directory=True)
@@ -491,6 +581,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
               dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
         prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
         root = _COMPONENTS / owner.root_name / "releases" / commit
+        local_files = {name: git_bytes("show", commit + ":" + name)
+                       for name in owner.local_sources}
+        for name, data in local_files.items():
+            _need((legacy / name).read_bytes() == data
+                  and git_bytes("show", baseline + ":" + name) == data,
+                  "BIND_LEGACY_LOCAL_SOURCE")
         candidate = owner_binding(owner, prior, root, dependency)
         key = dep.digest(raw)
         journal = state_root / ("dependency-bind-" + key + ".jsonl")
@@ -514,15 +610,24 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "source_sha256": dep.digest(entry), "dependency_digest": digest,
             "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
             "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+            **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
+               if local_files else {}),
         })
-        for path, data in ((script, entry), (root / "COMPONENT_MANIFEST.json", manifest)):
+        files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
+                 **{root / name: data for name, data in local_files.items()}}
+        directories = {parent for path in files for parent in path.parents
+                       if parent != root and parent.is_relative_to(root)}
+        for directory in sorted(directories, key=lambda path: len(path.parts)):
+            _dir(directory, gid)
+        for path, data in files.items():
             if not path.exists():
                 _write(path, data, gid, 0o440)
             _protected(path)
             _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
                   "BIND_ARTIFACT_DRIFT")
-        _need({p.name for p in root.iterdir()} == {owner.script_name, "COMPONENT_MANIFEST.json"},
-              "BIND_ARTIFACT_SET")
+        _need(set(root.rglob("*")) == set(files) | directories, "BIND_ARTIFACT_SET")
+        for directory in sorted(directories, key=lambda path: -len(path.parts)):
+            _syncdir(directory)
         _syncdir(root)
         if journal.exists():
             _protected(journal)
@@ -545,15 +650,25 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
         _need(prior_args == [
             b"/srv/cripta/runtime/current/.venv/bin/python",
-            ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"), b"",
+            ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"),
+            *(arg.encode("ascii") for arg in owner.argv), b"",
         ], "BIND_PRIOR_ARGV")
         _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
         _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
         prior_status = _binding_status(owner)
         health_before: dict[str, Any] | None = None
+        correlator_before: dict[str, Any] | None = None
+        provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
                   0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
+        elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+            provenance = prior_status.get("source_commit", "")
+            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+                  "BIND_CORRELATOR_PROVENANCE")
+            _correlator_sample(prior_status, started=time.time() - 22, previous=0,
+                               provenance=provenance)
+            correlator_before = _correlator_db(dependency)
         else:
             _health_sample(prior_status, started=time.time() - 22, previous=0)
             health_before = _health_db(dependency)
@@ -564,6 +679,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                            ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors)),
                            ("health_baseline.json", dep.canonical(health_before))):
             _write(backup / name, data, 0, 0o600)
+        if correlator_before is not None:
+            _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -598,7 +715,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                 proc = Path("/proc") / str(observed)
                 args = (proc / "cmdline").read_bytes().split(b"\0")
                 if new:
-                    _need(str(script).encode() in args, "BIND_LOADED_ENTRY")
+                    tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
+                    _need(args[-len(tail):] == tail, "BIND_LOADED_ENTRY")
                     dep.verify_loaded(dependency, observed)
                 else:
                     _need(args == prior_args and dep._file_digest(proc / "exe") ==
@@ -607,9 +725,13 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                 check_neighbors()
                 try:
                     row = _binding_status(owner)
-                    value = (_public_sample(row, started=started, previous=count)
-                             if owner.component == "BYBIT_LATENCY" else
-                             _health_sample(row, started=started, previous=count))
+                    if owner.component == "BYBIT_LATENCY":
+                        value = _public_sample(row, started=started, previous=count)
+                    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                        value = _correlator_sample(row, started=started, previous=count,
+                                                   provenance=provenance)
+                    else:
+                        value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
                     window = None
                     samples = 0
@@ -624,6 +746,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     evidence = {"pid": pid, "samples": samples, "seconds": now - window}
                     if owner.component == "BYBIT_LATENCY":
                         return {**evidence, "messages": count}
+                    if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                        db = _correlator_db(dependency)
+                        _need(db["linked_total"] == row["linked_total"], "BIND_CORRELATOR_DB_COUNT")
+                        return {**evidence, "updated_at_epoch_ms": count,
+                                "source_commit": provenance, "db": db,
+                                "cycle_inserted": row["cycle_inserted"]}
                     assert health_before is not None
                     db = _health_db(dependency)
                     _need(db["id"] > health_before["id"]

@@ -155,7 +155,16 @@ def test_controller_dispatches_fixed_dependency_binding(monkeypatch, tmp_path):
 
 def test_health_owner_exact_binding_preserves_sandbox_and_old_status_contract(monkeypatch):
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    plan = stage.parse_binding_request(b'''{
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY",
+  "component": "HEALTH_MONITOR",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "975a77c4cec754caed68f42c98ee9ff1f012d3c2",
+  "source_sha256": "ea4909fa77b1f82fe4bb39184de1e5ebdeb82697fdbd82879efee604a91730d0",
+  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+}
+''')
     owner = stage._OWNERS[plan["component"]]
     assert owner.component == "HEALTH_MONITOR"
     old = (root / owner.prior_fixture).read_bytes()
@@ -181,3 +190,50 @@ def test_health_owner_exact_binding_preserves_sandbox_and_old_status_contract(mo
                    {"issues": "bad"}, {"checked_at_epoch": 97}):
         with pytest.raises(RuntimeError, match="BIND_HEALTH_PROGRESS"):
             stage._health_sample({**row, **change}, started=97, previous=98)
+
+
+def test_correlator_binding_exact_source_closure_and_args():
+    root = Path(__file__).resolve().parents[1]
+    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    owner = stage._OWNERS[plan["component"]]
+    assert owner.component == "DISPATCHER_CONTEXT_CORRELATOR"
+    assert owner.local_sources == (
+        "src/bybit_workbench/__init__.py", "src/bybit_workbench/market_identity.py",
+    )
+    old = (root / owner.prior_fixture).read_bytes()
+    assert len(old) == 865
+    assert stage.dep.digest(old) == (
+        "153477e0762f84b725e81703ad6ee9d501b809c6350c3372ff21f3166a6bd703"
+    )
+    candidate = Path("/srv/cripta/components/dispatcher_v2_context_correlator/releases") / plan["source_commit"]
+    dependency = Path("/srv/cripta/components/dependencies") / plan["dependency_digest"]
+    new = stage.owner_binding(owner, old, candidate, dependency)
+    assert b"runtime/current" not in new
+    assert ("Environment=PYTHONPATH=" + str(candidate / "src") + ":"
+            + str(dependency / "usr/lib/python3.12/site-packages") + "\n").encode() in new
+    assert b" --poll-seconds 10 --batch-limit 1000\n" in new
+    assert b"EnvironmentFile=/var/lib/cripta/dispatcher_v2/correlator.env\n" in new
+    assert b"ProtectSystem=strict\n" in new
+    assert b"ReadWritePaths=/var/lib/cripta/dispatcher_v2\n" in new
+    for damaged in (old.replace(b"--poll-seconds 10", b"--poll-seconds 1"),
+                    old.replace(b"current/src", b"current/other")):
+        with pytest.raises(RuntimeError, match="BIND_PRIOR"):
+            stage.owner_binding(owner, damaged, candidate, dependency)
+
+
+def test_correlator_accepts_idle_cycle_but_not_stale_or_trading(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"status": "RUNNING", "source_commit": "a" * 40,
+           "correlator_version": "dispatcher-v2-context-correlator-v2",
+           "updated_at": "1970-01-01T00:01:39+00:00", "trading_effect": "NONE",
+           "observed_context": "YES", "consumed_context": "NO",
+           "linked_total": 762, "cycle_inserted": 0}
+    assert stage._correlator_sample(row, started=98, previous=98000,
+                                   provenance="a" * 40) == 99000
+    for change in ({"updated_at": "1970-01-01T00:01:00+00:00"},
+                   {"updated_at": "1970-01-01T00:01:39"},
+                   {"trading_effect": "ENTRY"}, {"consumed_context": "YES"},
+                   {"source_commit": "b" * 40}, {"cycle_inserted": -1}):
+        with pytest.raises(RuntimeError, match="BIND_CORRELATOR"):
+            stage._correlator_sample({**row, **change}, started=98, previous=98000,
+                                     provenance="a" * 40)
