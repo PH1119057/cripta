@@ -53,7 +53,16 @@ def test_input_file_permissions_and_link_boundary(tmp_path):
 
 def test_current_request_and_exact_reviewed_manifest():
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_request((root / stage._REQUEST).read_bytes())
+    plan = stage.parse_request(b'''{
+  "schema_version": 5,
+  "operation": "PREPARE_DEPENDENCY_BUNDLE",
+  "manifest_sha256": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "recipe_sha256": "a794c39111b044841b5fface719323386f0a1257046a2ca30395307b02d6746d",
+  "candidate_work": "common-dependency-candidate-0r7dbtk9",
+  "candidate_receipt_sha256": "15bc4b1e72ebb67fe4481de3c98d7b1c7189fe77088d785d4ff77bc14b99b144",
+  "candidate_source_commit": "b422c2121de4f243f76ee564682f0a229216cb72"
+}
+''')
     manifest = (root / stage._MANIFEST).read_bytes()
     recipe = (root / stage._RECIPE).read_bytes()
     files = stage.dep._records(manifest, plan["manifest_sha256"])
@@ -77,4 +86,54 @@ def test_controller_dispatches_only_fixed_prepare_adapter(monkeypatch, tmp_path)
     adapter.prepare.assert_called_once_with(
         raw, reviewed_main="e" * 40, git_bytes=git, source_check=source,
         state_root=tmp_path, lock_path=tmp_path / "lock",
+    )
+
+
+def test_dependency_binding_request_and_exact_unit():
+    root = Path(__file__).resolve().parents[1]
+    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    assert plan["component"] == "BYBIT_LATENCY"
+    prior = (root / stage._LATENCY_PRIOR).read_bytes()
+    candidate_root = Path("/srv/cripta/components/bybit_latency/releases") / plan["source_commit"]
+    bundle = Path("/srv/cripta/components/dependencies") / plan["dependency_digest"]
+    new = stage.latency_binding(prior, candidate_root, bundle)
+    assert new.count(b"ExecStart=") == 1
+    assert (str(bundle / "usr/bin/python") + " -B -S -P ").encode() in new
+    assert b"ReadWritePaths=/var/lib/cripta/connectivity\n" in new
+    assert b"User=cripta\nGroup=cripta\n" in new
+    assert b"runtime/current" not in new
+    for change in ({"component": "EXIT"}, {"source_commit": "../x"},
+                   {"command": "arbitrary"}, {"schema_version": True}):
+        with pytest.raises(RuntimeError, match="BIND_REQUEST"):
+            stage.parse_binding_request(json.dumps({**plan, **change}).encode())
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_COMMAND"):
+        stage.latency_binding(prior + b"ExecStart=/bin/false\n", candidate_root, bundle)
+
+
+def test_public_progress_requires_current_stream_and_fresh_messages(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"state": "connected", "messages": 101, "connected_since_epoch": 98,
+           "updated_at_epoch": 99, "last_message_epoch_ms": 99500}
+    assert stage._public_sample(row, started=98, previous=100) == 101
+    for change in ({"state": "reconnecting"}, {"messages": 100},
+                   {"connected_since_epoch": 90}, {"last_message_epoch_ms": 90000}):
+        with pytest.raises(RuntimeError, match="BIND_PUBLIC_PROGRESS"):
+            stage._public_sample({**row, **change}, started=98, previous=100)
+
+
+def test_controller_dispatches_fixed_dependency_binding(monkeypatch, tmp_path):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    adapter = Mock()
+    adapter.bind_dependency.return_value = "COMPONENT_RUNTIME_ACCEPTED"
+    monkeypatch.setattr(host, "_load_dependency_prepare", Mock(return_value=adapter))
+    root = Path(__file__).resolve().parents[1]
+    raw = (root / stage._REQUEST).read_bytes()
+    git, check = Mock(), Mock()
+    assert host.run_component_release(
+        raw, reviewed_main="e" * 40, git_bytes=git, source_check=check,
+        state_root=tmp_path, backup_root=tmp_path / "backup", lock_path=tmp_path / "lock",
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    adapter.bind_dependency.assert_called_once_with(
+        raw, reviewed_main="e" * 40, git_bytes=git, source_check=check,
+        state_root=tmp_path, backup_root=tmp_path / "backup", lock_path=tmp_path / "lock",
     )
