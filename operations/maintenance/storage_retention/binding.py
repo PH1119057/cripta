@@ -25,6 +25,8 @@ SPEC = Component(
     '.github/workflows/maintenance-storage-retention.yml',
     'scoped-retention-postgres',
     ('operations/maintenance/candidate.py', 'operations/maintenance/release_transaction.py',
+     'operations/maintenance/host.py',
+     'tests/maintenance/test_host_entrypoint.py',
      'operations/maintenance/systemd_timer_adapter.py', PREFIX.rstrip('/'),
      'tests/maintenance/storage_retention', 'tests/maintenance/test_candidate.py',
      'tests/maintenance/test_release_transaction.py',

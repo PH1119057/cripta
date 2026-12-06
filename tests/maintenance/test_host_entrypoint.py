@@ -1,0 +1,130 @@
+import hashlib
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from operations.maintenance.candidate import API
+from operations.maintenance.host import GitHub, global_interlock
+from operations.maintenance.release_transaction import ReleaseBlocked
+from operations.maintenance.storage_retention import entrypoint as entry
+
+
+def test_legacy_units_are_exact_observed_baseline():
+    assert hashlib.sha256(entry.LEGACY_SERVICE).hexdigest() == (
+        '8f8473be177ff9b1cba33cbe7427bd9a6eb60711dc5d9c7b41c0e57c02d08783'
+    )
+    assert hashlib.sha256(entry.LEGACY_TIMER).hexdigest() == (
+        '65f985783b5e46fa14ae6b9245c9b3c4ca180cf8b365d38c9f6fd60550f3749e'
+    )
+
+
+@pytest.mark.parametrize('path', ['/user', API + '/../../user', API + '/pulls/1?other=1',
+                                  API + '/git/ref/heads/main/extra'])
+def test_api_rejects_noncontract_endpoints(path):
+    api = GitHub()
+    api.opener = MagicMock()
+    with pytest.raises(ReleaseBlocked, match='INVALID_GITHUB_PATH'):
+        api(path)
+    api.opener.open.assert_not_called()
+
+
+def test_api_gets_fixed_host_and_caches_only_immutable_reads():
+    api = GitHub()
+    api.opener = MagicMock()
+    response = api.opener.open.return_value.__enter__.return_value
+    response.status = 200
+    response.geturl.side_effect = lambda: api.opener.open.call_args.args[0].full_url
+    response.read.return_value = b'{"object": {"sha": "test"}}'
+    compare = API + '/compare/' + 'a' * 40 + '...' + 'b' * 40
+    assert api(compare)['object']['sha'] == 'test'
+    blob = API + '/git/blobs/' + 'a' * 40
+    api(blob)
+    api(blob)
+    api(API + '/git/ref/heads/main')
+    api(API + '/git/ref/heads/main')
+    assert api.opener.open.call_count == 4
+    request = api.opener.open.call_args.args[0]
+    assert request.full_url == 'https://api.github.com' + API + '/git/ref/heads/main'
+    assert request.get_method() == 'GET' and not request.has_header('Authorization')
+
+
+def test_api_refuses_changed_response_identity():
+    api = GitHub()
+    api.opener = MagicMock()
+    response = api.opener.open.return_value.__enter__.return_value
+    response.status = 200
+    response.geturl.return_value = 'https://other.example/'
+    with pytest.raises(ReleaseBlocked, match='GITHUB_RESPONSE_IDENTITY'):
+        api(API + '/git/ref/heads/main')
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='exact root-owned lock fixture')
+def test_interlock_excludes_controller_and_second_installer(tmp_path):
+    lock = tmp_path / 'lock'
+    lock.touch(mode=0o600)
+    manager = MagicMock()
+    manager.show.return_value = {'ActiveState': 'activating', 'MainPID': '42'}
+    with pytest.raises(ReleaseBlocked, match='LEGACY_CONTROLLER_ACTIVE'), global_interlock(
+            manager, lock):
+        pytest.fail('active controller admitted')
+    manager.show.return_value = {'ActiveState': 'inactive', 'MainPID': '0'}
+    with global_interlock(manager, lock), pytest.raises(
+            ReleaseBlocked, match='LEGACY_RELEASE_LOCKED'), global_interlock(manager, lock):
+        pytest.fail('concurrent installer admitted')
+    with global_interlock(manager, lock):
+        pass
+
+
+def test_main_movement_blocks_before_host_switch(monkeypatch):
+    main = 'a' * 40
+    monkeypatch.setattr(entry, 'mirror_identity', lambda: (main, True))
+    with pytest.raises(ReleaseBlocked, match='MAIN_MOVED'):
+        entry.checked_main(lambda _: {'object': {'sha': 'b' * 40}}, main)
+    monkeypatch.setattr(entry, 'mirror_identity', lambda: (main, False))
+    with pytest.raises(ReleaseBlocked, match='SOURCE_MIRROR_NOT_CURRENT_CLEAN'):
+        entry.checked_main(lambda _: {'object': {'sha': main}}, main)
+
+
+def test_install_is_bound_to_verified_controller_before_actuation(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(entry, 'ROOT', tmp_path)
+    monkeypatch.setattr(entry.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(entry.os, 'getegid', lambda: 0)
+    monkeypatch.setattr(entry, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(entry, 'legacy_preflight', lambda: calls.append('legacy'))
+    monkeypatch.setattr(entry, 'GitHub', lambda: object())
+    monkeypatch.setattr(entry, 'Systemctl', lambda: object())
+
+    @contextmanager
+    def lock(_):
+        calls.append('lock')
+        yield
+
+    def prepare(api, component, commit, pr, runs, stage):
+        calls.append('prepare')
+        stage.mkdir()
+        (stage / 'SOURCE_PROOF.json').write_text(json.dumps({'tree': 'c' * 40}))
+        return SimpleNamespace(reviewed_main=commit, manifest={})
+
+    def fail(*args):
+        calls.append('verify_controller')
+        raise ReleaseBlocked('CONTROLLER_SOURCE_MISMATCH')
+
+    monkeypatch.setattr(entry, 'global_interlock', lock)
+    monkeypatch.setattr(entry, 'prepare', prepare)
+    monkeypatch.setattr(entry, 'verify_controller', fail)
+    monkeypatch.setattr(entry, 'Rail', lambda *a: pytest.fail('unverified actuator'))
+    with pytest.raises(ReleaseBlocked, match='CONTROLLER_SOURCE_MISMATCH'):
+        entry.install('a' * 40, 1, {})
+    assert calls == ['lock', 'legacy', 'prepare', 'verify_controller']
+    assert not list(Path(tmp_path).iterdir())
+
+
+def test_unsealed_package_is_not_admitted(tmp_path):
+    with pytest.raises(RuntimeError, match='CONTROLLER_DIRECTORY_NOT_PROTECTED'):
+        entry.check_sealed_package(tmp_path)

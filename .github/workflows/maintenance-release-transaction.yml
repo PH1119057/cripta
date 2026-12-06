@@ -29,3 +29,4 @@ jobs:
           tests/maintenance/test_release_transaction.py
           tests/maintenance/test_systemd_timer_adapter.py
           tests/maintenance/test_candidate.py
+          tests/maintenance/test_host_entrypoint.py
