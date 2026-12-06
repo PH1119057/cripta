@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,19 +74,23 @@ class NewTimerAdapter:
         return present
 
     def _status(self, name: str, *, present: bool, strict: bool,
-                allow_active_timer: bool = False) -> dict[str, str]:
+                allow_active_timer: bool = False,
+                allow_running_service: bool = False) -> dict[str, str]:
         is_service = name == self.policy.service
         # Missing units need only the common properties. No PID is inferred
         # from an absent fragment; systemd's actual state and Job are checked.
         props = COMMON + ('Job', 'MainPID', 'ControlPID') if is_service else COMMON + ('Job',)
         values = self.transport.show(name, props)
         expected_path = str(self.unit_dir / name)
-        need(values['Id'] == name and not values['DropInPaths'] and not values['Job'],
+        need(values['Id'] == name and not values['DropInPaths']
+             and (not values['Job'] or (is_service and allow_running_service)),
              'UNIT_IDENTITY_OR_JOB_MISMATCH')
         need(values['ActiveState'] == 'inactive' or
-             (allow_active_timer and not is_service and values['ActiveState'] == 'active'),
+             (allow_active_timer and not is_service and values['ActiveState'] == 'active') or
+             (allow_running_service and is_service and
+              values['ActiveState'] in ('activating', 'active', 'deactivating', 'failed')),
              'UNIT_NOT_INACTIVE')
-        if is_service:
+        if is_service and not allow_running_service:
             need(values['MainPID'] == values['ControlPID'] == '0', 'SERVICE_NOT_DRAINED')
         if values['LoadState'] == 'not-found':
             need(not values['FragmentPath'] and not values['UnitFileState']
@@ -100,13 +105,15 @@ class NewTimerAdapter:
                 need(values['NeedDaemonReload'] == 'no', 'UNIT_RELOAD_REQUIRED')
         return values
 
-    def _attest(self, *, absent: bool = False, allow_active_timer: bool = False) -> None:
+    def _attest(self, *, absent: bool = False, allow_active_timer: bool = False,
+                allow_running_service: bool = False) -> None:
         present = self._files()
         need(present == (set() if absent else {self.policy.service, self.policy.timer}),
              'UNIT_FILE_SET_MISMATCH')
         for name in (self.policy.service, self.policy.timer):
             self._status(name, present=name in present, strict=True,
-                         allow_active_timer=allow_active_timer)
+                         allow_active_timer=allow_active_timer,
+                         allow_running_service=allow_running_service)
         if not absent:
             p = self.policy
             values = self.transport.show(p.service, SERVICE)
@@ -182,3 +189,34 @@ class NewTimerAdapter:
         need(initial.get('initial_absence') is True and current.get('initial_absence') is False,
              'INITIAL_ABSENCE_PROOF_REQUIRED')
         return initial
+
+    def activate(self) -> None:
+        """Explicit job authorization, never called by the install transaction."""
+        need(not self.policy.fence.exists() and not self.policy.fence.is_symlink(),
+             'RECOVERY_REQUIRED')
+        self._attest(allow_active_timer=True, allow_running_service=True)
+        self.transport.run('enable', self.policy.timer)
+        self.transport.run('start', self.policy.timer)
+        self._attest(allow_active_timer=True, allow_running_service=True)
+        timer = self._status(self.policy.timer, present=True, strict=True,
+                             allow_active_timer=True)
+        need(timer['UnitFileState'] == 'enabled' and timer['ActiveState'] == 'active',
+             'TIMER_ACTIVATION_NOT_VERIFIED')
+
+    def deactivate(self, *, drain_seconds: float = 90) -> None:
+        """Prevent new samples and wait naturally for the current read-only job."""
+        need(not self.policy.fence.exists() and not self.policy.fence.is_symlink(),
+             'RECOVERY_REQUIRED')
+        self._attest(allow_active_timer=True, allow_running_service=True)
+        self.transport.run('stop', self.policy.timer)
+        self.transport.run('disable', self.policy.timer)
+        deadline = time.monotonic() + drain_seconds
+        while True:
+            state = self._status(self.policy.service, present=True, strict=True,
+                                 allow_running_service=True)
+            if (state['ActiveState'] == 'inactive' and not state['Job']
+                    and state['MainPID'] == state['ControlPID'] == '0'):
+                break
+            need(time.monotonic() < deadline, 'NATURAL_DRAIN_TIMEOUT')
+            time.sleep(0.2)
+        self._attest()

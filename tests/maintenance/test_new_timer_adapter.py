@@ -34,8 +34,10 @@ class Manager:
         exists = unit is not None
         data.update(Id=name, LoadState='loaded' if exists else 'not-found',
                     FragmentPath=str(self.directory / name) if exists else '',
-                    NeedDaemonReload='no', ActiveState='active' if not service and self.active else 'inactive',
-                    UnitFileState=('static' if service else 'enabled' if self.enabled else 'disabled')
+                    NeedDaemonReload='no',
+                    ActiveState='active' if not service and self.active else 'inactive',
+                    UnitFileState=('static' if service else
+                                   'enabled' if self.enabled else 'disabled')
                     if exists else '')
         if service:
             data.update(MainPID='0', ControlPID='0', Type='oneshot', User=self.policy.actor,
@@ -60,7 +62,8 @@ def setup(tmp_path):
     service_bytes = (f'[Unit]\nConditionPathExists=!{fence}\n[Service]\n'
                      'Type=oneshot\nUser=cripta\nGroup=cripta\n'
                      'ProtectSystem=strict\nNoNewPrivileges=true\n'
-                     f'ExecCondition=/usr/bin/python3 -I -B {component}/current/execution_guard.py {fence}\n'
+                     f'ExecCondition=/usr/bin/python3 -I -B {component}/current/'
+                     f'execution_guard.py {fence}\n'
                      'ExecStart=/usr/bin/true\n').encode()
     timer_bytes = (f'[Unit]\nConditionPathExists=!{fence}\n[Timer]\n'
                    f'OnActiveSec=60s\nUnit={service}\n').encode()
