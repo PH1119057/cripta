@@ -1,9 +1,9 @@
 {
   "schema_version": 6,
   "operation": "BIND_SEALED_DEPENDENCY",
-  "component": "HEALTH_MONITOR",
+  "component": "DISPATCHER_CONTEXT_CORRELATOR",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "975a77c4cec754caed68f42c98ee9ff1f012d3c2",
-  "source_sha256": "ea4909fa77b1f82fe4bb39184de1e5ebdeb82697fdbd82879efee604a91730d0",
+  "source_commit": "3a95477b59656b6ad581c073d2b9a0e5c3bc4c22",
+  "source_sha256": "745781b5b99f433d6b1475bd5cbaffd34ab03747e326e31063e8805ea8661eb6",
   "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 }
