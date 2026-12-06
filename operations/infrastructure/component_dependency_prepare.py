@@ -246,9 +246,10 @@ class BindingOwner:
     root_name: str
     entry: str
     prior_fixture: str
-    status: Path
+    status: Path | None
     argv: tuple[str, ...] = ()
     local_sources: tuple[str, ...] = ()
+    prior_pythonpath: bool = False
 
     @property
     def unit_path(self) -> Path:
@@ -277,6 +278,12 @@ _OWNERS = {
         Path("/var/lib/cripta/dispatcher_v2/context_correlator_status.json"),
         ("--poll-seconds", "10", "--batch-limit", "1000"),
         ("src/bybit_workbench/__init__.py", "src/bybit_workbench/market_identity.py"),
+    ),
+    "M3_TRADE_ANALYST": BindingOwner(
+        "M3_TRADE_ANALYST", "cripta-m3-trade-analyst.service", "m3_trade_analyst",
+        "operations/monitoring/m3_trade_analyst.py",
+        "operations/infrastructure/component_dependency_m3_prior.service",
+        None, prior_pythonpath=True,
     ),
 }
 
@@ -313,7 +320,7 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     prior = ("ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
              "/srv/cripta/runtime/current/" + owner.entry + suffix + "\n").encode("ascii")
-    if owner.local_sources:
+    if owner.local_sources or owner.prior_pythonpath:
         prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
         _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
         old = old.replace(prior_path, b"", 1)
@@ -355,6 +362,8 @@ def _binding_unit(owner: BindingOwner) -> dict[str, str]:
 
 
 def _binding_status(owner: BindingOwner) -> dict[str, Any]:
+    _need(owner.status is not None, "BIND_STATUS_PATH")
+    assert owner.status is not None
     row = json.loads(owner.status.read_bytes())
     _need(isinstance(row, dict), "BIND_STATUS")
     return row
@@ -446,6 +455,13 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             "assert callable(m['correlate']) and callable(m['status_snapshot']);"
             "print('BIND_IMPORT_PASS')"
         )
+    elif owner.component == "M3_TRADE_ANALYST":
+        code = (
+            "import runpy,sys,psycopg;"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['initialize']) and callable(m['refresh']);"
+            "print('BIND_IMPORT_PASS')"
+        )
     else:
         code = (
             "import runpy,sys,psycopg;"
@@ -516,6 +532,88 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
     return value
 
 
+def _m3_backend_from_ss(output: str, pid: int) -> int:
+    """Identify the actual PostgreSQL peer of this systemd MainPID."""
+    rows = [line.split(maxsplit=8) for line in output.splitlines()]
+    rows = [r for r in rows if len(r) == 9 and r[:2] == ["u_str", "ESTAB"]]
+    peers = set()
+    for client in rows:
+        if not re.search(r"\bpid=" + str(pid) + r",", client[8]):
+            continue
+        for server in rows:
+            if (server[4] == "/var/run/postgresql/.s.PGSQL.5432"
+                    and server[5] == client[7] and server[7] == client[5]):
+                found = re.findall(r"\bpid=(\d+),", server[8])
+                _need(len(found) == 1, "BIND_M3_BACKEND_PEER")
+                peers.add(int(found[0]))
+    _need(len(peers) == 1, "BIND_M3_BACKEND_PEER")
+    return peers.pop()
+
+
+def _m3_db(dependency: Path, pid: int) -> dict[str, Any]:
+    """Observe completed refresh transactions without injecting analyst inputs."""
+    sockets = subprocess.run(
+        ["/usr/bin/ss", "-xnpH"], capture_output=True, text=True, timeout=10,
+        check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    backend = _m3_backend_from_ss(sockets.stdout, pid)
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    row=conn.execute(
+        "SELECT pid,extract(epoch from backend_start),extract(epoch from state_change),"
+        "state='idle' AND query='COMMIT' FROM pg_stat_activity WHERE pid=%s AND usename=current_user",
+        (int(sys.argv[1]),)).fetchone()
+    assert row is not None and row[1] is not None and row[2] is not None
+    count,stamp=conn.execute("SELECT count(*),max(updated_at)::text FROM analyst.trade_lifecycles").fetchone()
+    events=conn.execute("SELECT count(*) FROM analyst.lifecycle_events").fetchone()[0]
+    eligible=conn.execute(
+        "SELECT count(*) FROM runtime.trade_commands WHERE command_type='entry' "
+        "AND payload_json::jsonb->>'entry_policy'='m3_full_live_v1' "
+        "AND identity_status='PROVEN' AND trading_account_id IS NOT NULL").fetchone()[0]
+    columns=conn.execute(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema='analyst' "
+        "AND table_name='trade_lifecycles' AND column_name IN "
+        "('actual_net_without_funding','bot_instance_id','entry_command_id','geometry_handoff_id')"
+    ).fetchone()[0]
+    print(json.dumps(dict(backend_pid=row[0],backend_start_ms=int(row[1]*1000),
+        completed_ms=int(row[2]*1000),committed=row[3],lifecycles=count,
+        last_update=stamp,events=events,eligible=eligible,existing_columns=columns)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code, str(backend),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_M3_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("backend_pid") == backend
+          and value.get("existing_columns") == 4
+          and all(type(value.get(key)) is int and value[key] >= 0 for key in
+                  ("backend_start_ms", "completed_ms", "lifecycles", "events", "eligible")),
+          "BIND_M3_DB")
+    return value
+
+
+def _m3_sample(row: dict[str, Any], *, started: float, previous: int,
+               baseline: dict[str, Any]) -> int:
+    """Zero eligible inputs still require fresh, completed DB refresh cycles."""
+    stamp = row["completed_ms"]
+    _need(row["committed"] is True and stamp >= int(started * 1000) - 1000
+          and 0 <= time.time() - stamp / 1000 <= 22 and stamp >= previous,
+          "BIND_M3_PROGRESS")
+    _need(row["eligible"] == baseline["eligible"] == 0
+          and all(row[key] == baseline[key] for key in ("lifecycles", "events", "last_update")),
+          "BIND_M3_HISTORICAL_DRIFT")
+    return stamp
+
+
 def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes) -> None:
     from component_release_host import _protected, _syncdir, _write
 
@@ -547,8 +645,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
     plan = parse_binding_request(raw)
     owner = _OWNERS[plan["component"]]
     neighbors_to_preserve = _LATENCY_NEIGHBORS + ((_LATENCY,) if owner.component != "BYBIT_LATENCY" else ())
-    if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+    if owner.component in ("DISPATCHER_CONTEXT_CORRELATOR", "M3_TRADE_ANALYST"):
         neighbors_to_preserve += ("cripta-health-monitor.service", "cripta-dispatcher-v2.service")
+    if owner.component == "M3_TRADE_ANALYST":
+        neighbors_to_preserve += ("cripta-dispatcher-v2-context-correlator.service",)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
     _protected(backup_root, directory=True)
@@ -655,9 +755,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         ], "BIND_PRIOR_ARGV")
         _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
         _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
-        prior_status = _binding_status(owner)
+        prior_status = _binding_status(owner) if owner.status is not None else {}
         health_before: dict[str, Any] | None = None
         correlator_before: dict[str, Any] | None = None
+        m3_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -669,6 +770,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _correlator_sample(prior_status, started=time.time() - 22, previous=0,
                                provenance=provenance)
             correlator_before = _correlator_db(dependency)
+        elif owner.component == "M3_TRADE_ANALYST":
+            m3_before = _m3_db(dependency, prior_pid)
+            _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
         else:
             _health_sample(prior_status, started=time.time() - 22, previous=0)
             health_before = _health_db(dependency)
@@ -681,6 +785,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _write(backup / name, data, 0, 0o600)
         if correlator_before is not None:
             _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
+        if m3_before is not None:
+            _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -701,6 +807,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         def accept(*, new: bool, started: float) -> dict[str, Any]:
             expected = candidate if new else prior
             count, samples, pid = -1, 0, 0
+            m3_backend: tuple[int, int] | None = None
             window: float | None = None
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -724,13 +831,23 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                 pid = observed
                 check_neighbors()
                 try:
-                    row = _binding_status(owner)
+                    if owner.component == "M3_TRADE_ANALYST":
+                        assert m3_before is not None
+                        row = _m3_db(dependency, pid)
+                        identity = (row["backend_pid"], row["backend_start_ms"])
+                        _need(m3_backend is None or m3_backend == identity, "BIND_M3_BACKEND_DRIFT")
+                        m3_backend = identity
+                        if row["committed"] is not True:
+                            continue
+                        value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                    else:
+                        row = _binding_status(owner)
                     if owner.component == "BYBIT_LATENCY":
                         value = _public_sample(row, started=started, previous=count)
                     elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
                         value = _correlator_sample(row, started=started, previous=count,
                                                    provenance=provenance)
-                    else:
+                    elif owner.component != "M3_TRADE_ANALYST":
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
                     window = None
@@ -752,6 +869,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         return {**evidence, "updated_at_epoch_ms": count,
                                 "source_commit": provenance, "db": db,
                                 "cycle_inserted": row["cycle_inserted"]}
+                    if owner.component == "M3_TRADE_ANALYST":
+                        return {**evidence, "db": row, "completed_ms": count,
+                                "new_input_processing": "NOT_EXERCISED"}
                     assert health_before is not None
                     db = _health_db(dependency)
                     _need(db["id"] > health_before["id"]
