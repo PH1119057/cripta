@@ -1436,6 +1436,13 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         os.close(fd)
 
 
+def _loaded_entry_matches(raw: bytes, script: Path, argv: tuple[str, ...]) -> bool:
+    """Linux procfs cmdline is NUL-separated, including the final terminator."""
+    args = raw.split(b"\0")
+    tail = [str(script).encode(), *(arg.encode("ascii") for arg in argv), b""]
+    return args[-len(tail):] == tail
+
+
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                             source_check: Callable[[], None], state_root: Path,
                             backup_root: Path, dependency: Path) -> str:
@@ -1585,9 +1592,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
               "BIND_ACCEPTED_RUNTIME_DRIFT")
         pid = int(current["MainPID"])
         _need(pid > 0, "BIND_ACCEPTED_PID")
-        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\\0")
-        expected_tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
-        _need(args[-len(expected_tail):] == expected_tail, "BIND_ACCEPTED_ENTRY_DRIFT")
+        _need(_loaded_entry_matches((Path("/proc") / str(pid) / "cmdline").read_bytes(),
+                                    script, owner.argv), "BIND_ACCEPTED_ENTRY_DRIFT")
         dep.verify_loaded(dependency, pid)
         return "COMPONENT_ALREADY_ACCEPTED"
     initial = _binding_unit(owner)
@@ -1745,13 +1751,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             observed = int(current["MainPID"])
             _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
             proc = Path("/proc") / str(observed)
-            args = (proc / "cmdline").read_bytes().split(b"\0")
+            cmdline = (proc / "cmdline").read_bytes()
             if new:
-                tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
-                _need(args[-len(tail):] == tail, "BIND_LOADED_ENTRY")
+                _need(_loaded_entry_matches(cmdline, script, owner.argv), "BIND_LOADED_ENTRY")
                 dep.verify_loaded(dependency, observed)
             else:
-                _need(args == prior_args and dep._file_digest(proc / "exe") ==
+                _need(cmdline.split(b"\0") == prior_args and dep._file_digest(proc / "exe") ==
                       dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
             pid = observed
             check_neighbors()
