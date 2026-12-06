@@ -57,7 +57,9 @@ from ..host import (  # noqa: E402
     GitHub, global_interlock, mirror_identity, protected_directory, verify_controller,
 )
 from ..new_timer_adapter import NewTimerAdapter  # noqa: E402
-from ..release_transaction import Rail, ReleaseBlocked, identity, need, sync_dir, validate  # noqa: E402
+from ..release_transaction import (  # noqa: E402
+    Rail, ReleaseBlocked, identity, need, sync_dir, validate,
+)
 from ..systemd_timer_adapter import Systemctl  # noqa: E402
 from .binding import COMPONENT, ROOT, SPEC, policy  # noqa: E402
 

@@ -18,8 +18,16 @@ class Manager:
         self.fail = False
 
     def run(self, *args):
-        assert args == ('daemon-reload',)
         self.calls.append(args)
+        if args != ('daemon-reload',):
+            assert args[1] == self.policy.timer
+            if args[0] in ('start', 'stop'):
+                self.active = args[0] == 'start'
+            elif args[0] in ('enable', 'disable'):
+                self.enabled = args[0] == 'enable'
+            else:
+                pytest.fail('unexpected command')
+            return ''
         if self.fail:
             self.fail = False
             raise OSError('reload')
@@ -153,3 +161,26 @@ def test_interrupted_removal_restores_installed_pair(setup, monkeypatch):
     assert rail.recover()['installed'] == manifest['commit']
     assert len(list(adapter.unit_dir.iterdir())) == 2
     assert not rail.fence.exists()
+
+
+def test_explicit_activation_and_deactivation(setup):
+    rail, adapter, manager, source, manifest = setup
+    rail.install(source, manifest)
+    assert not manager.active and not manager.enabled
+    assert all(args == ('daemon-reload',) for args in manager.calls)
+    adapter.activate()
+    assert manager.active and manager.enabled
+    adapter.deactivate()
+    assert not manager.active and not manager.enabled
+    assert rail.rollback()['installed'] is None
+    assert all(len(args) == 1 or args[1] == adapter.policy.timer for args in manager.calls)
+
+
+def test_initial_absence_preserved_after_second_install(setup):
+    rail, adapter, manager, source, manifest = setup
+    rail.install(source, manifest)
+    second = {**manifest, 'commit': 'b' * 40}
+    rail.install(source, second)
+    result = rail.rollback()
+    assert result['installed'] == manifest['commit']
+    assert result['initial_absence_snapshot']['initial_absence'] is True

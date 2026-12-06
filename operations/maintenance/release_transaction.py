@@ -337,6 +337,10 @@ class Rail:
                       'transaction': transaction, 'service': snapshot}
             if old.get('initial_archive') is not None:
                 result['initial_archive'] = old['initial_archive']
+            if old.get('initial_absence_snapshot') is not None:
+                result['initial_absence_snapshot'] = old['initial_absence_snapshot']
+            elif old['installed'] is None and snapshot.get('initial_absence') is True:
+                result['initial_absence_snapshot'] = snapshot
             self._record(transaction, 'accepted', result)
             durable_json(self.journal, result)
         except Exception:
@@ -382,12 +386,13 @@ class Rail:
         if old.get('initial_archive') is not None:
             self._verify_initial_archive(old)
         else:
-            need(old.get('service', {}).get('initial_absence') is True,
+            need(old.get('initial_absence_snapshot', {}).get('initial_absence') is True,
                  'INITIAL_ARCHIVE_OR_ABSENCE_PROOF_REQUIRED')
         need(old['manifest']['commit'] == old['installed'], 'BASELINE_MANIFEST_MISMATCH')
         validate(self.releases / identity(old['installed']), old['manifest'], installed=True)
         snapshot = self.adapter.snapshot()
-        target = self.adapter.initial_rollback_snapshot(old['service'], snapshot)
+        initial = old.get('initial_absence_snapshot', old['service'])
+        target = self.adapter.initial_rollback_snapshot(initial, snapshot)
         transaction = uuid.uuid4().hex
         pending = {'phase': 'PENDING', 'transaction': transaction, 'target': None,
                    'baseline': old, 'service': snapshot, 'target_manifest': None}
@@ -407,6 +412,8 @@ class Rail:
                       'service': target}
             if old.get('initial_archive') is not None:
                 result['initial_archive'] = old['initial_archive']
+            if old.get('initial_absence_snapshot') is not None:
+                result['initial_absence_snapshot'] = old['initial_absence_snapshot']
             self._record(transaction, 'accepted', result)
             durable_json(self.journal, result)
         except Exception:

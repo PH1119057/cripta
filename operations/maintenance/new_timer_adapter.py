@@ -40,7 +40,8 @@ class NewTimerAdapter:
              'INVALID_UNIT_POLICY')
         need(policy.fence.is_absolute() and policy.fence.name == 'deployment.pending',
              'INVALID_FENCE_PATH')
-        guard = f'/usr/bin/python3 -I -B {policy.fence.parent}/current/execution_guard.py {policy.fence}'
+        guard = (f'/usr/bin/python3 -I -B {policy.fence.parent}/current/'
+                 f'execution_guard.py {policy.fence}')
         need(commands(policy.service_bytes, 'ExecCondition') == (guard,)
              and all(f'ConditionPathExists=!{policy.fence}'.encode() in data.splitlines()
                      for data in (policy.service_bytes, policy.timer_bytes)),
