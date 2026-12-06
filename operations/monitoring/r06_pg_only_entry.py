@@ -408,6 +408,7 @@ def _one_pin(readonly: Any, *, at: datetime, loaded: str,
                     db, session=pin.source_session_id, symbol=sym,
                     closed_at=datetime.fromisoformat(pin.closed_refs[sym]["5"]),
                     counts=dict(EXISTING_P90_COLD_COUNTS),
+                    closed_refs=pin.closed_refs[sym],
                 ),
             ) for sym in FIVE
         }
