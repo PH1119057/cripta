@@ -1,6 +1,5 @@
 import hashlib
 import os
-from pathlib import Path
 
 import pytest
 
@@ -166,9 +165,8 @@ def test_reject_untrusted_candidate(setup, fault):
 
 def test_one_global_lock(setup):
     rail, service, _, second = setup
-    with rail.locked():
-        with pytest.raises(ReleaseBlocked, match='DEPLOY_LOCKED'):
-            Rail(rail.root, 'other', service).install(*second)
+    with rail.locked(), pytest.raises(ReleaseBlocked, match='DEPLOY_LOCKED'):
+        Rail(rail.root, 'other', service).install(*second)
 
 
 def test_idempotent_install_no_restart(setup):
