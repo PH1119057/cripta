@@ -207,6 +207,33 @@ class RuntimeReceiptDirectory(_ReceiptFiles):
         return {"receipt": receipt, "control_plane": status, "db_unavailable": db_unavailable}
 
 
+    def read_from_registry(
+        self, component: str, loaded_release: dict[str, Any], db: Any, *,
+        expected_database: str = "cripta",
+    ) -> dict[str, Any]:
+        """Verify one selected member using an independently admitted reader session.
+
+        The view binds the authenticated DB role to its own component. No
+        caller-supplied component selector, raw tables or writer access. The
+        caller owns the connection identity, fresh transaction and timeout.
+        An empty result or SQL error is not a DB-unavailable receipt.
+        """
+        rows = db.execute(
+            "SELECT current_database(),generation_id,component_id,release_id,"
+            "source_commit,artifact_digest,dependency_closure_digest,receipt_digest "
+            "FROM component_registry.runtime_selected_member LIMIT 2"
+        ).fetchmany(2)
+        need(len(rows) == 1 and len(rows[0]) == 8, "DB_MEMBER")
+        database, generation, component_id, release_id, source, artifact, closure, seal = rows[0]
+        need(database == expected_database and component_id == component, "DB_MEMBER")
+        member = {"generation_id": generation, "release": {
+            "component_id": component_id, "release_id": release_id,
+            "source_commit": source, "artifact_digest": artifact,
+            "dependency_closure_digest": closure,
+        }, "receipt_digest": seal}
+        return self.read_component(component, loaded_release, db_member=member)
+
+
 class ReceiptDirectory(_ReceiptFiles):
     """Controller-local journal; optional fixed runtime projection under the same lock."""
 

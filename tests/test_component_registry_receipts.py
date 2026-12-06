@@ -468,3 +468,63 @@ def test_delivery_wrong_loaded_identity_and_foreign_member(delivery):
     with pytest.raises(ReceiptBlocked, match='DB_DIVERGENCE'):
         runtime.read_component('consumer', releases['consumer'],
                                db_member=db_member(old, 'other'))
+
+
+def test_runtime_db_reader_exact_member(delivery):
+    from unittest.mock import Mock
+
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    member = db_member(old, 'consumer')
+    release = member['release']
+    db = Mock()
+    db.execute.return_value.fetchmany.return_value = [(
+        'cripta_integration', member['generation_id'], release['component_id'],
+        release['release_id'], release['source_commit'], release['artifact_digest'],
+        release['dependency_closure_digest'], member['receipt_digest'],
+    )]
+    assert runtime.read_from_registry(
+        'consumer', release, db, expected_database='cripta_integration',
+    )['control_plane'] == 'VERIFIED_DB_SELECTION'
+    args = db.execute.call_args.args
+    assert len(args) == 1 and 'component_registry.runtime_selected_member' in args[0]
+    assert db.execute.return_value.fetchmany.call_args.args == (2,)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'foreign', 'wrong_db', 'digest'])
+def test_runtime_db_reader_fails_closed(delivery, fault):
+    from unittest.mock import Mock
+
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    member = db_member(old, 'consumer')
+    release = member['release']
+    row = ['cripta_integration', member['generation_id'], release['component_id'],
+           release['release_id'], release['source_commit'], release['artifact_digest'],
+           release['dependency_closure_digest'], member['receipt_digest']]
+    if fault == 'foreign':
+        row[2] = 'other'
+    if fault == 'wrong_db':
+        row[0] = 'wrong'
+    if fault == 'digest':
+        row[-1] = '0' * 64
+    rows = [] if fault == 'missing' else [row, row] if fault == 'duplicate' else [row]
+    db = Mock()
+    db.execute.return_value.fetchmany.return_value = rows
+    with pytest.raises(ReceiptBlocked, match='DB_(MEMBER|DIVERGENCE)'):
+        runtime.read_from_registry('consumer', release, db,
+                                   expected_database='cripta_integration')
+
+
+def test_runtime_db_reader_does_not_turn_sql_error_into_offline(delivery):
+    from unittest.mock import Mock
+
+    store, runtime = delivery
+    old, receipts, releases = graph('g1')
+    activate(store, old, receipts)
+    db = Mock()
+    db.execute.side_effect = PermissionError('denied')
+    with pytest.raises(PermissionError, match='denied'):
+        runtime.read_from_registry('consumer', releases['consumer'], db)

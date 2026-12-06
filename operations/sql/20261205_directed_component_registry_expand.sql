@@ -302,4 +302,68 @@ GRANT UPDATE (state, activated_at, superseded_at, aborted_at)
     ON component_registry.deployment_generation TO cripta_component_registry_writer;
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA component_registry TO cripta_component_registry_writer;
 
+
+-- Runtime reader admission is independent of registry writer admission.
+-- The migration actor owns this ACL configuration; no runtime or release
+-- writer may bind itself. No login, role membership or component binding is
+-- created here. Provisioning exact authenticated readers is a later gate.
+DO $registry_reader$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cripta_component_registry_reader') THEN
+        CREATE ROLE cripta_component_registry_reader
+            NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_roles r
+        WHERE r.rolname = 'cripta_component_registry_reader'
+          AND NOT (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole
+                   OR r.rolinherit OR r.rolreplication OR r.rolbypassrls)
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_auth_members m WHERE m.roleid = r.oid OR m.member = r.oid
+          )
+    ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_IDENTITY';
+    END IF;
+END
+$registry_reader$;
+
+CREATE TABLE component_registry.runtime_reader_binding (
+    reader_role oid PRIMARY KEY,
+    reader_name name NOT NULL UNIQUE CHECK (
+        reader_name NOT IN ('cripta', 'postgres', 'cripta_component_registry_writer',
+                            'cripta_component_registry_reader')
+    ),
+    component_id text NOT NULL CHECK (component_id <> '')
+);
+
+-- Bind by authenticated session role AND exact catalog identity. The view
+-- has no component selector supplied by the caller and exposes no history,
+-- provider/consumer inventory, metadata, or audit. A SET ROLE to the group
+-- does not gain a binding. The receipt digest commits to the own resolutions.
+-- The view owner is the migration actor; only the narrowly projected SELECT
+-- is available to an admitted reader, never the underlying tables.
+CREATE VIEW component_registry.runtime_selected_member
+WITH (security_barrier = true) AS
+SELECT g.generation_id, m.component_id, m.release_id, r.source_commit,
+       r.artifact_digest, r.dependency_closure_digest, m.receipt_digest
+FROM component_registry.runtime_reader_binding b
+JOIN pg_catalog.pg_roles login
+  ON login.oid = b.reader_role AND login.rolname = b.reader_name
+JOIN component_registry.deployment_generation_component m
+  ON m.component_id = b.component_id
+JOIN component_registry.deployment_generation g
+  ON g.generation_id = m.generation_id AND g.state = 'ACTIVE'
+JOIN component_registry.component_release r
+  ON (r.component_id, r.release_id) = (m.component_id, m.release_id)
+WHERE login.rolname = session_user AND current_user = session_user
+  AND login.rolcanlogin
+  AND NOT (login.rolsuper OR login.rolcreatedb OR login.rolcreaterole
+           OR login.rolreplication OR login.rolbypassrls);
+
+REVOKE ALL ON TABLE component_registry.runtime_reader_binding,
+    component_registry.runtime_selected_member
+    FROM PUBLIC, cripta, cripta_component_registry_writer, cripta_component_registry_reader;
+GRANT USAGE ON SCHEMA component_registry TO cripta_component_registry_reader;
+GRANT SELECT ON component_registry.runtime_selected_member TO cripta_component_registry_reader;
+
 COMMIT;

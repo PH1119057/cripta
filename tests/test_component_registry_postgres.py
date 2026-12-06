@@ -516,3 +516,87 @@ def test_writer_requires_delivered_fence_before_commit(registry_writer):
     member = {"generation_id": "delivery-g2", **json.loads(second.index)["members"]["consumer"]}
     assert delivery.read_component("consumer", old, db_member=member)[
         "control_plane"] == "VERIFIED_DB_SELECTION"
+
+
+def test_runtime_reader_is_bound_to_authenticated_component(admin):
+    import psycopg
+
+    seed_releases(admin)
+    prepare(admin, "reader-g1")
+    resolve(admin, "reader-g1")
+    activate(admin, "reader-g1")
+    prepare(admin, "reader-g2", "reader-g1")
+    resolve(admin, "reader-g2")
+    for role, component in (
+        ("cripta_test_reader_consumer", "consumer"),
+        ("cripta_test_reader_provider", "provider"),
+        ("cripta_test_reader_unbound", None),
+    ):
+        # Fixed disposable test roles; all changes roll back with the fixture.
+        admin.execute(psycopg.sql.SQL("CREATE ROLE {} LOGIN INHERIT").format(
+            psycopg.sql.Identifier(role)
+        ))
+        admin.execute(psycopg.sql.SQL(
+            "GRANT cripta_component_registry_reader TO {}"
+        ).format(psycopg.sql.Identifier(role)))
+        if component is not None:
+            admin.execute(
+                "INSERT INTO component_registry.runtime_reader_binding "
+                "(reader_role,reader_name,component_id) "
+                "SELECT oid,rolname,%s FROM pg_roles WHERE rolname=%s",
+                (component, role),
+            )
+
+    assert admin.execute(
+        "SELECT has_schema_privilege('cripta','component_registry','USAGE'),"
+        "pg_has_role('cripta','cripta_component_registry_reader','MEMBER'),"
+        "has_table_privilege('cripta_component_registry_writer',"
+        "'component_registry.runtime_reader_binding','INSERT')"
+    ).fetchone() == (False, False, False)
+    for role, component in (
+        ("cripta_test_reader_consumer", "consumer"),
+        ("cripta_test_reader_provider", "provider"),
+        ("cripta_test_reader_unbound", None),
+    ):
+        admin.execute(psycopg.sql.SQL("SET SESSION AUTHORIZATION {}").format(
+            psycopg.sql.Identifier(role)
+        ))
+        try:
+            rows = admin.execute(
+                "SELECT generation_id,component_id,release_id,receipt_digest "
+                "FROM component_registry.runtime_selected_member"
+            ).fetchall()
+            assert rows == ([("reader-g1", component, "v1", "2"*64)]
+                            if component is not None else [])
+            assert admin.execute(
+                "SELECT component_id FROM component_registry.runtime_selected_member "
+                "WHERE component_id <> %s", (component or "",),
+            ).fetchall() == []
+            for statement in (
+                "SELECT * FROM component_registry.runtime_reader_binding",
+                "SELECT * FROM component_registry.component_release",
+                "SELECT * FROM component_registry.compatibility_resolution",
+                "SELECT * FROM component_registry.compatibility_event",
+                "DELETE FROM component_registry.runtime_selected_member",
+                "INSERT INTO component_registry.runtime_reader_binding "
+                "VALUES (0,'foreign','provider')",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                    admin.execute(statement)
+            admin.execute("SET ROLE cripta_component_registry_reader")
+            assert admin.execute(
+                "SELECT * FROM component_registry.runtime_selected_member"
+            ).fetchall() == []
+            admin.execute("RESET ROLE")
+        finally:
+            admin.execute("RESET SESSION AUTHORIZATION")
+
+    supersede(admin, "reader-g1")
+    activate(admin, "reader-g2")
+    admin.execute("SET SESSION AUTHORIZATION cripta_test_reader_consumer")
+    try:
+        assert admin.execute(
+            "SELECT generation_id,component_id FROM component_registry.runtime_selected_member"
+        ).fetchall() == [("reader-g2", "consumer")]
+    finally:
+        admin.execute("RESET SESSION AUTHORIZATION")
