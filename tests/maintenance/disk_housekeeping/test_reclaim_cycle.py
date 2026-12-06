@@ -58,6 +58,7 @@ def test_incomplete_diagnostics_cannot_select():
 
 
 def test_readiness_uses_fresh_groups_and_restore_capacity(monkeypatch):
+    from operations.maintenance.disk_housekeeping import reclaim_pg_monitor as pg
     from operations.maintenance.disk_housekeeping import reclaim_readiness as ready
     cfg = audit.load_settings()
     now = datetime.now(UTC)
@@ -77,16 +78,50 @@ def test_readiness_uses_fresh_groups_and_restore_capacity(monkeypatch):
                 'volumes_after': {'/': r, '/data/cripta': data},
                 'wal_bytes': 0, 'active_index_jobs': 0, 'active_vacuum_jobs': 0, 'tables': []}
 
-    monkeypatch.setattr(ready, 'collect', collect)
-    policy = {'min_unused_mib': 128, 'min_unused_pct': 20, 'growth_margin_mib': 256,
-              'diagnostics_interval_seconds': 900}
+    monkeypatch.setattr(pg.reclaim_diagnostics, 'production_collect', collect)
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    native = pg.cycle(cfg, policy, None, now=now)
+    assert native['diagnostics_complete'] and not native['authorized']
+    monkeypatch.setattr(ready, 'read_pg_reports', lambda: native)
     result = ready.evaluate(cfg, policy, None)
     assert calls == ['market', 'native_private']
+    assert result['pg_monitor_status'] == 'FRESH'
     assert result['selection']['status'] == 'NO_ELIGIBLE_INDEX'
     assert result['restore_capacity_screen']['status'] == (
         'INSUFFICIENT_FOR_FULL_SIZE_PLUS_RESERVE')
     assert result['gates']['BACKUP_RESTORE_PROOF'] == 'NOT_VERIFIED'
     assert not result['authorized']
-    second = ready.evaluate(cfg, policy, result)
+    second = pg.cycle(cfg, policy, native, now=now+timedelta(seconds=60))
+    assert len(calls) == 2 and second['diagnostics_complete']
+    stale = {**native, 'utc': (now-timedelta(hours=1)).isoformat()}
+    monkeypatch.setattr(ready, 'read_pg_reports', lambda: stale)
+    assert ready.evaluate(cfg, policy, result)['selection']['status'] == (
+        'DIAGNOSTICS_UNAVAILABLE')
+
+
+def test_native_monitor_remeasures_on_transition_and_preserves_partial(monkeypatch):
+    from operations.maintenance.disk_housekeeping import reclaim_pg_monitor as pg
+    cfg = audit.load_settings()
+    now = datetime.now(UTC)
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    usage = [70]
+    calls = []
+    monkeypatch.setattr(pg.audit, 'filesystem', lambda _: root(usage[0]))
+
+    def collect(group):
+        calls.append(group)
+        if group == 'native_private':
+            raise RuntimeError('fixture')
+        return {'group': group, 'complete': True}
+
+    monkeypatch.setattr(pg.reclaim_diagnostics, 'production_collect', collect)
+    first = pg.cycle(cfg, policy, None, now=now)
+    assert not first['diagnostics_complete'] and not first['authorized']
+    assert first['reports'][1]['error'] == 'RuntimeError'
+    second = pg.cycle(cfg, policy, first, now=now+timedelta(seconds=60))
     assert len(calls) == 2
-    assert second['selection']['status'] == 'WAITING_FOR_FRESH_DIAGNOSTICS'
+    usage[0] = 81
+    third = pg.cycle(cfg, policy, second, now=now+timedelta(seconds=120))
+    assert len(calls) == 4 and third['requested'] and not third['authorized']

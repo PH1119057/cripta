@@ -197,6 +197,21 @@ def test_reclaim_readiness_binding_excludes_write_executor():
 
 def test_reclaim_controller_binding_is_fixed():
     from operations.maintenance.disk_housekeeping import entrypoint
-    assert set(entrypoint.BINDINGS) == {'disk_housekeeping', 'disk_reclaim_readiness'}
+    assert set(entrypoint.BINDINGS) == {
+        'disk_housekeeping', 'disk_reclaim_readiness', 'disk_reclaim_pg_diagnostics',
+    }
     assert entrypoint.BINDINGS['disk_housekeeping'].CONFIG != (
         entrypoint.BINDINGS['disk_reclaim_readiness'].CONFIG)
+
+
+def test_native_pg_binding_and_readiness_have_no_write_executor():
+    from operations.maintenance.disk_housekeeping import pg_diagnostics_binding as pg
+    from operations.maintenance.disk_housekeeping import readiness_binding as ready
+    stage = Path(pg.__file__).parent
+    policy = pg.policy(stage)
+    assert policy.actor == 'postgres' and policy.group == 'postgres'
+    assert policy.fence == pg.FENCE
+    assert 'reclaim_executor.py' not in dict(pg.SPEC.files).values()
+    assert 'reclaim_executor.py' not in dict(ready.SPEC.files).values()
+    assert 'reclaim_diagnostics.py' not in dict(ready.SPEC.files).values()
+    assert pg.preflight_command(stage)[-1] == '--check'

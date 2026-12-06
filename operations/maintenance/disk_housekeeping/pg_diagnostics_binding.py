@@ -7,7 +7,8 @@ from ..candidate import Component
 from ..new_timer_adapter import NewTimerPolicy
 from ..release_transaction import need
 from .binding import PREFIX, ROOT
-from .readiness_binding import CONFIG, SETTINGS_FILE, SPEC as READINESS_SPEC
+from .readiness_binding import CONFIG, SETTINGS_FILE
+from .readiness_binding import SPEC as READINESS_SPEC
 
 COMPONENT = 'disk_reclaim_pg_diagnostics'
 SERVICE = 'cripta-disk-reclaim-pg-diagnostics.service'
