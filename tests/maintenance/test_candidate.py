@@ -29,7 +29,7 @@ RUNS = {SCOPE: 1, QUALITY: 2, RAIL: 3, SPEC.workflow: 4}
 def legacy_service():
     commands = ''.join(f'ExecStart=/usr/bin/python3 -B /usr/local/libexec/{name} '
                        f'--apply --batch-limit {limit}\n'
-                       for name, limit in zip(LEGACY_FILES, LIMITS))
+                       for name, limit in zip(LEGACY_FILES, LIMITS, strict=True))
     return ('[Unit]\nAfter=postgresql@16-main.service\n[Service]\nType=oneshot\n'
             'User=postgres\nGroup=postgres\nProtectSystem=strict\nNoNewPrivileges=true\n'
             + commands + 'TimeoutStartSec=240\n').encode()

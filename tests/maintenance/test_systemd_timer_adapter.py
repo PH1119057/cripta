@@ -23,6 +23,7 @@ class FakeManager(Systemctl):
         self.policy = policy
         self.unit = policy.legacy_unit
         self.drop = ''
+        self.service_drop = ''
         self.active = True
         self.calls = []
         self.fail_reload = False
@@ -37,7 +38,10 @@ class FakeManager(Systemctl):
                 self.fail_reload = False
                 raise OSError('reload')
             self.unit = (self.unit_dir / self.policy.service).read_bytes()
-            drop = self.runtime_dir / (self.policy.timer + '.d') / '90-maintenance-fence.conf'
+            drop = self.unit_dir / (self.policy.timer + '.d') / '90-maintenance-fence.conf'
+            service_drop = self.unit_dir / (self.policy.service + '.d')
+            service_drop = service_drop / '90-maintenance-fence.conf'
+            self.service_drop = str(service_drop) if service_drop.exists() else ''
             self.drop = str(drop) if drop.exists() else ''
         else:
             assert args in (('start', self.policy.timer), ('stop', self.policy.timer))
@@ -53,7 +57,7 @@ class FakeManager(Systemctl):
         assert properties == (SERVICE if service else COMMON)
         data = dict.fromkeys(properties, '')
         data.update(Id=unit, LoadState='loaded', FragmentPath=str(self.unit_dir / unit),
-                    DropInPaths='' if service else self.drop, NeedDaemonReload='no',
+                    DropInPaths=self.service_drop if service else self.drop, NeedDaemonReload='no',
                     ActiveState=(self.service_state if service else
                                  ('active' if self.active else 'inactive')),
                     UnitFileState='disabled')
@@ -183,3 +187,29 @@ def test_systemctl_omits_unset_list_properties_but_not_required_fields(monkeypat
         'Id': 'example.service', 'ExecStart': 'command', 'ExecCondition': ''}
     with pytest.raises(ReleaseBlocked, match='SYSTEMD_READBACK_INCOMPLETE'):
         transport.show('example.service', ('Id', 'ExecStart', 'MainPID'))
+
+
+def test_legacy_service_fence_survives_reboot_and_rollback_until_commit(host, monkeypatch):
+    rail, adapter, manager, source, manifest = host
+    restore = adapter.restore
+    def guarded_restore(snapshot):
+        restore(snapshot)
+        assert rail.fence.is_file()
+        assert rail._state()['phase'] == 'PENDING'
+        assert adapter.service_drop_file.read_bytes() == adapter.drop_bytes
+        assert adapter.service_drop_file.is_relative_to(adapter.unit_dir)
+        assert not list(adapter.runtime_dir.iterdir())
+        # A newly loaded manager after reboot sees the durable guard too.
+        rebooted = FakeManager(adapter.unit_dir, adapter.runtime_dir, adapter.policy)
+        rebooted.run('daemon-reload')
+        assert rebooted.service_drop == str(adapter.service_drop_file)
+        assert manager.service_drop == rebooted.service_drop
+    monkeypatch.setattr(adapter, 'restore', guarded_restore)
+    manager.fail_start = True
+    with pytest.raises(OSError, match='start timer'):
+        rail.install(source, manifest)
+    assert rail._state()['last_outcome'] == 'ROLLED_BACK'
+    assert not rail.fence.exists()
+    assert adapter.service_file.read_bytes() == adapter.policy.legacy_unit
+    # Permanent guard is inert once the transaction fence has been removed.
+    assert adapter.snapshot()['selected'] is False

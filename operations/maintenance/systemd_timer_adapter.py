@@ -125,7 +125,11 @@ class SystemdTimerAdapter:
         self.drain_seconds = drain_seconds
         self.service_file = unit_dir / policy.service
         self.timer_file = unit_dir / policy.timer
-        self.drop_dir = runtime_dir / (policy.timer + '.d')
+        # Both fences must survive host reboot. The service drop-in is a
+        # permanent, inert rail guard when deployment.pending is absent.
+        self.drop_dir = unit_dir / (policy.timer + '.d')
+        self.service_drop_dir = unit_dir / (policy.service + '.d')
+        self.service_drop_file = self.service_drop_dir / '90-maintenance-fence.conf'
         self.drop_file = self.drop_dir / '90-maintenance-fence.conf'
         self.drop_bytes = f'[Unit]\nConditionPathExists=!{policy.fence}\n'.encode()
 
@@ -133,7 +137,12 @@ class SystemdTimerAdapter:
         p = self.policy
         service = self.transport.show(p.service, SERVICE)
         timer = self.transport.show(p.timer, COMMON)
-        for values, unit, path, drop in ((service, p.service, self.service_file, ''),
+        service_drop = ''
+        if self.service_drop_file.exists() or self.service_drop_file.is_symlink():
+            exact_file(self.service_drop_file, self.drop_bytes)
+            service_drop = str(self.service_drop_file)
+        need(not fenced_timer or bool(service_drop), 'DURABLE_SERVICE_FENCE_REQUIRED')
+        for values, unit, path, drop in ((service, p.service, self.service_file, service_drop),
                                          (timer, p.timer, self.timer_file,
                                           str(self.drop_file) if fenced_timer else '')):
             need(values['Id'] == unit and values['LoadState'] == 'loaded'
@@ -171,16 +180,18 @@ class SystemdTimerAdapter:
             st = root.lstat()
             need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
                  and not st.st_mode & 0o022, 'UNSAFE_UNIT_DIRECTORY')
-        self.drop_dir.mkdir(mode=0o755, exist_ok=True)
-        st = self.drop_dir.lstat()
-        need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
-             and not st.st_mode & 0o022, 'UNSAFE_DROPIN_DIRECTORY')
-        need(set(x.name for x in self.drop_dir.iterdir()) <= {self.drop_file.name}, 'UNEXPECTED_TIMER_DROPIN')
-        if self.drop_file.exists() or self.drop_file.is_symlink():
-            exact_file(self.drop_file, self.drop_bytes)
-        else:
-            atomic_unit(self.drop_file, self.drop_bytes)
-        sync_dir(self.runtime_dir)
+        for directory, path in ((self.service_drop_dir, self.service_drop_file),
+                                (self.drop_dir, self.drop_file)):
+            directory.mkdir(mode=0o755, exist_ok=True)
+            st = directory.lstat()
+            need(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+                 and not st.st_mode & 0o022, 'UNSAFE_DROPIN_DIRECTORY')
+            need(set(x.name for x in directory.iterdir()) <= {path.name}, 'UNEXPECTED_DROPIN')
+            if path.exists() or path.is_symlink():
+                exact_file(path, self.drop_bytes)
+            else:
+                atomic_unit(path, self.drop_bytes)
+            sync_dir(self.unit_dir)
         self.transport.run('daemon-reload')
         self._show(fenced_timer=True)
 
@@ -202,7 +213,7 @@ class SystemdTimerAdapter:
         exact_file(self.drop_file, self.drop_bytes)
         self.drop_file.unlink()
         sync_dir(self.drop_dir)
-        sync_dir(self.runtime_dir)
+        sync_dir(self.unit_dir)
         self.transport.run('daemon-reload')
         # Only a pre-existing active timer is resumed, never the oneshot job.
         self.transport.run('start' if snapshot['timer_active'] else 'stop', self.policy.timer)
@@ -221,6 +232,8 @@ class SystemdTimerAdapter:
 
     def _verify_state(self, snapshot: dict[str, Any], *, selected: bool) -> dict[str, str]:
         service, timer = self._attest(selected)
+        if self.policy.fence.exists():
+            exact_file(self.service_drop_file, self.drop_bytes)
         need(timer['UnitFileState'] == snapshot['timer_state'] and service['UnitFileState'] == snapshot['service_state']
              and timer['ActiveState'] == ('active' if snapshot['timer_active'] else 'inactive'), 'TIMER_STATE_MISMATCH')
         return service
