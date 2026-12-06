@@ -91,7 +91,16 @@ def test_controller_dispatches_only_fixed_prepare_adapter(monkeypatch, tmp_path)
 
 def test_dependency_binding_request_and_exact_unit():
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    plan = stage.parse_binding_request(b'''{
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY",
+  "component": "BYBIT_LATENCY",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "b1b6d02cdbf5949a6bc1c1c2e6fb619d2198dcfc",
+  "source_sha256": "9f83f44491431c34ad78fbf90b7d6d7689a4c25dc0137c43b63c939fe46d05df",
+  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+}
+''')
     assert plan["component"] == "BYBIT_LATENCY"
     assert plan["source_commit"] != plan["baseline_commit"]
     prior = (root / stage._LATENCY_PRIOR).read_bytes()
@@ -143,3 +152,32 @@ def test_controller_dispatches_fixed_dependency_binding(monkeypatch, tmp_path):
         raw, reviewed_main="e" * 40, git_bytes=git, source_check=check,
         state_root=tmp_path, backup_root=tmp_path / "backup", lock_path=tmp_path / "lock",
     )
+
+def test_health_owner_exact_binding_preserves_sandbox_and_old_status_contract(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    owner = stage._OWNERS[plan["component"]]
+    assert owner.component == "HEALTH_MONITOR"
+    old = (root / owner.prior_fixture).read_bytes()
+    assert len(old) == 753
+    assert stage.dep.digest(old) == (
+        "0f8f5787e4f2cef26819e8338f31add35c8dde5405b6243074be145182aa7528"
+    )
+    candidate = Path("/srv/cripta/components/health_monitor/releases") / plan["source_commit"]
+    dependency = Path("/srv/cripta/components/dependencies") / plan["dependency_digest"]
+    new = stage.owner_binding(owner, old, candidate, dependency)
+    assert b"ReadWritePaths=/var/lib/cripta/health\n" in new
+    assert b"Requires=data-cripta.mount\n" in new
+    assert b"Environment=CRIPTA_EXPECT_PRIVATE_WS=0\n" in new
+    assert b"runtime/current" not in new
+    assert (str(candidate / "health_monitor.py")).encode() in new
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_COMMAND"):
+        stage.latency_binding(old, candidate, dependency)
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"state": "red", "issues": [{"severity": "red", "code": "disk"}],
+           "checked_at_epoch": 98}
+    assert stage._health_sample(row, started=97, previous=98) == 98
+    for change in ({"checked_at_epoch": 70}, {"state": "unknown"},
+                   {"issues": "bad"}, {"checked_at_epoch": 97}):
+        with pytest.raises(RuntimeError, match="BIND_HEALTH_PROGRESS"):
+            stage._health_sample({**row, **change}, started=97, previous=98)
