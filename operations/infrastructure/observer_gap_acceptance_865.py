@@ -350,9 +350,24 @@ def validate_stopped_predecessor(
             "SUCCESSOR_PREDECESSOR_HISTORY")
     require(snapshot["owner_count"] == snapshot["observer_locks"] == 0
             and not snapshot["owner_pids"], "SUCCESSOR_PREDECESSOR_OWNER")
+    # The terminal R06 exact-seed failure deliberately publishes epoch_id=None,
+    # zero active strategies and the explicit no-order fault scope. It does
+    # not establish session identity; the protected receipt and current
+    # repeatable-read lineage below do. Never accept arbitrary null status.
+    symbols = status.get("symbols")
+    terminal_seed_fault = (
+        "observer_epoch_id" in status and status["observer_epoch_id"] is None
+        and status.get("reason")
+        == "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING"
+        and status.get("fact_source_id") == "ms-bybit-mainnet-public-v1"
+        and type(status.get("active_strategies")) is int and status["active_strategies"] == 0
+        and isinstance(symbols, list) and len(symbols) == len(SYMBOLS)
+        and all(isinstance(symbol, str) for symbol in symbols) and set(symbols) == SYMBOLS
+        and status.get("native_pg_delivery_scope") == "R06_BLOCKED_NO_ORDERS"
+    )
     require(status.get("state") == "BLOCKED" and status.get("observer_ready") is False
             and status.get("source_commit") == payload
-            and status.get("observer_epoch_id") == session
+            and (status.get("observer_epoch_id") == session or terminal_seed_fault)
             and status.get("trading_effect") == "NONE"
             and stamp(status["updated_at"]) >= accepted_at,
             "SUCCESSOR_PREDECESSOR_STATUS")

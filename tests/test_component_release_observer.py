@@ -144,9 +144,7 @@ def test_socket_peer_proof_requires_exact_backend_and_client(monkeypatch):
 
 
 def test_successor_request_and_exact_source_scope(tmp_path):
-    path = (Path(__file__).resolve().parents[1] /
-            "operations/infrastructure/component_release_observer_request.json")
-    plan = observer.parse_observer_request(path.read_bytes())
+    plan = observer.parse_observer_request(_legacy_guarded_request())
     assert plan["schema_version"] == 3
     assert len(plan["superseded_request_sha256"]) == 64
     for patch in (
@@ -485,8 +483,7 @@ def test_successor_retry_history_accepts_only_bounded_typed_serialization_record
 
 
 def test_guarded_request_rejects_missing_or_invalid_prior_identity():
-    root = Path(__file__).resolve().parents[1]
-    plan = json.loads((root / observer._REQUEST).read_bytes())
+    plan = json.loads(_legacy_guarded_request())
     for bad in ("../etc", "f" * 40, None):
         with pytest.raises(RuntimeError, match="SUPERSEDED_REQUEST_IDENTITY"):
             observer.parse_observer_request(
@@ -518,7 +515,7 @@ def test_superseded_adoption_requires_exact_prior_request_and_unchanged_db(
 ):
     args, original, backup, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
     _, _, _, main, old, prior_unit, neighbors, initial, _, _ = args
-    prior = json.loads((Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes())
+    prior = json.loads(_legacy_guarded_request())
     prior.pop("superseded_request_sha256")
     prior["schema_version"] = 2
     prior["payload"] = "b" * 40
@@ -675,7 +672,7 @@ def test_current_generation_evidence_refuses_wrong_prior(accepted_generation_evi
 
 def test_stopped_predecessor_refuses_unreviewed_request_before_artifact(monkeypatch, tmp_path):
     calls = []
-    raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
+    raw = _legacy_guarded_request()
     plan = observer.parse_observer_request(raw)
 
     def git(*args):
@@ -873,3 +870,71 @@ def test_generation_successor_proof_binds_same_epoch_without_reset(monkeypatch, 
     assert evidence.payload == evidence.bootstrap_payload == plan["baseline"]
     assert consumed == ledger and accepted == proof
     assert checks == [((snapshot, evidence), {"technical_retained": True})]
+
+
+def _legacy_guarded_request() -> bytes:
+    """Immutable prior request; independent of the current selector."""
+    return b'''{
+  "schema_version": 3,
+  "component": "ENTRY_OBSERVER",
+  "payload": "dcc8940b7dd2c2a365729951c74ae1ebe3176dae",
+  "baseline": "778cf8c58ffef71e1870f0b845f586cf0c5af37c",
+  "baseline_manifest_sha256": "fee4f4112b5dcba2abfda65b97b92ffdb0368f4007391f8c2e2216a6dba3cbca",
+  "prior_receipt_sha256": "a404a4fe9325fa7d2578f899009289701927829c76d3f6ae03e310b72d86f93b",
+  "prior_request_sha256": "c334e0f31725d2397b951d89f71d39e42bd64fd3cf05f0140c06ad8df5dae56d",
+  "retained_journal_sha256": "694e0fddd77621883aaede7c6ea8eb30d9c1f3ee01e8d7e82bd4e5ec4c978e7a",
+  "producer": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "source_session": "054434dc61584053b74feab94025e3e8",
+  "superseded_request_sha256": "50d49c1fe2e9efa85e4c142c63c558261a1f30b70fbdaa9ee7371ba9bdc9843f"
+}
+'''
+
+
+def test_current_selector_is_exact_generation_successor():
+    raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
+    plan = observer.parse_observer_request(raw)
+    assert plan["schema_version"] == 4
+    assert plan["payload"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
+    assert plan["prior_request_sha256"] == observer._hash(_legacy_guarded_request())
+
+
+def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
+    previous, baseline = "a" * 40, "b" * 40
+    root = str(observer.component_release_root("ENTRY_OBSERVER", previous)).encode()
+    old = (root + b"\n") * 8 + b"Environment=CRIPTA_RELEASE_COMMIT=" + previous.encode() + b"\n"
+    unit = observer._successor_unit(old, previous, baseline)
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    actor = observer._stopped_predecessor_binding(
+        baseline=baseline, previous=previous, old=old, unit=unit,
+    )
+    assert actor.units == (observer._UNIT,)
+    assert actor.bindings[0].candidate == unit
+    assert actor.bindings[0].prior == old
+    with pytest.raises(RuntimeError, match="PREDECESSOR_READ_ONLY"):
+        actor.verify_scope()
+    with pytest.raises(RuntimeError, match="PREDECESSOR_READ_ONLY"):
+        actor._preflight()
+
+def test_stopped_status_projection_keeps_exact_terminal_fault():
+    raw = {
+        "state": "BLOCKED", "observer_ready": False, "source_commit": "a" * 40,
+        "observer_epoch_id": None, "trading_effect": "NONE",
+        "updated_at": "2026-12-06T02:00:02+00:00",
+        "reason": "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
+        "fact_source_id": "ms-bybit-mainnet-public-v1", "active_strategies": 0,
+        "symbols": sorted(observer.gap.SYMBOLS),
+        "sensor_status": {"native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+                          "unrelated": "not included"},
+    }
+    projected = observer._stopped_predecessor_status(raw)
+    assert projected == {
+        **{k: v for k, v in raw.items() if k != "sensor_status"},
+        "native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+    }
+    assert projected["observer_epoch_id"] is None
+    assert "sensor_status" not in projected
+    raw["observer_epoch_id"] = "b" * 32
+    assert set(observer._stopped_predecessor_status(raw)) == {
+        "state", "observer_ready", "source_commit", "observer_epoch_id",
+        "trading_effect", "updated_at",
+    }
