@@ -437,3 +437,31 @@ def test_account_position_sample_and_history_guard(monkeypatch):
     for change in ({"recent_positions": 0}, {"snapshots": 99}):
         with pytest.raises(RuntimeError, match="BIND_ACCOUNT_POSITION"):
             stage._account_position_accept({**active, **change}, idle)
+
+
+def test_opportunity_binding_exact_prior_and_local_closure():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["OPPORTUNITY_TRACKER"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "f412be6942868811f1aa143d2cf9506f205aa3d02f42a12cae6661bd661ee3ca"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"/candidate/opportunity_tracker.py\n" in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert b"ProtectSystem=strict\n" in new
+    assert len(owner.local_sources) == 4
+
+
+def test_opportunity_idle_cycles_require_advancing_transaction_and_source(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {
+        "xact_ms": 98000, "completed_ms": 99000, "completed_read": True,
+        "last_accepted_ms": 99500, "source_session": "s", "producer_commit": "p",
+        "opportunities": 0, "tracking": 0, "checkpoints": 0, "events": 0,
+    }
+    assert stage._opportunity_sample(row, started=97, previous=97000, baseline=row) == 98000
+    for change in ({"xact_ms": 96000}, {"completed_read": False}, {"last_accepted_ms": 80000},
+                   {"source_session": "other"}, {"tracking": 1}, {"events": 1}):
+        with pytest.raises(RuntimeError, match="BIND_OPPORTUNITY"):
+            stage._opportunity_sample({**row, **change}, started=97, previous=97000, baseline=row)
