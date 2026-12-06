@@ -329,6 +329,14 @@ class ComponentActuator(Protocol):
     def verify_neighbors(self, prior: object) -> None: ...
 
 
+class RegistryTransition(Protocol):
+    """Controller-owned registry lifecycle under the existing release lock."""
+
+    def begin(self) -> None: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+
+
 def _switch(
     io: ComponentActuator, record: Callable[[str], None], *, to_candidate: bool,
     scope_only: bool = False,
@@ -363,6 +371,7 @@ def transition_component(
     exercise_rollback: bool = True,
     accept: Callable[[], None] | None = None,
     scope_only: bool = False,
+    registry: RegistryTransition | None = None,
 ) -> str:
     """One bounded deploy/rollback transaction; unknown state never retried.
 
@@ -372,6 +381,10 @@ def transition_component(
     runs the real component behavior/stability proof under the same transaction.
     Acceptance failure must restore the exact prior binding and activity state.
     Omitting it is preparation/testing only, never a completed release.
+    Registry activation requires acceptance and an independently attested prior
+    graph. Its fence covers physical switching, rehearsal and rollback.
+    Commit is outside the mechanical rollback handler: an unknown database
+    outcome must never cause another physical switch.
     """
     def durable(phase: str) -> None:
         try:
@@ -379,6 +392,7 @@ def transition_component(
         except Exception:
             raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
 
+    _need(registry is None or accept is not None, "REGISTRY_ACCEPTANCE_REQUIRED")
     if scope_only:
         _need(isinstance(io, SystemdComponentBindings)
               and (io.units == ("cripta-universal-entry-observer.service",)
@@ -390,6 +404,10 @@ def transition_component(
               "SCOPE_VERIFICATION_OWNER")
     prior = io.before()
     durable("COMPONENT_PREPARED")
+    if registry is not None:
+        durable("COMPONENT_REGISTRY_PREPARE_INTENT")
+        registry.begin()
+        durable("COMPONENT_REGISTRY_FENCED")
     try:
         _switch(io, durable, to_candidate=True, scope_only=scope_only)
         io.verify_neighbors(prior)
@@ -409,8 +427,9 @@ def transition_component(
         else:
             io.verify_signed()
         io.verify_neighbors(prior)
-        durable("COMPONENT_RUNTIME_ACCEPTED")
-        return "COMPONENT_RUNTIME_ACCEPTED"
+        if registry is None:
+            durable("COMPONENT_RUNTIME_ACCEPTED")
+            return "COMPONENT_RUNTIME_ACCEPTED"
     except _JournalUnavailable:
         # Losing the durable intent ledger is not permission to issue another
         # service command. Preserve the physical state for reconciliation.
@@ -425,6 +444,9 @@ def transition_component(
             durable("COMPONENT_FAILURE_RECONCILED")
             _switch(io, durable, to_candidate=False, scope_only=scope_only)
             io.verify_neighbors(prior)
+            if registry is not None:
+                registry.rollback()
+                durable("COMPONENT_REGISTRY_ROLLBACK_VERIFIED")
             durable("COMPONENT_ROLLBACK_VERIFIED")
         except _JournalUnavailable:
             raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
@@ -432,6 +454,22 @@ def transition_component(
             durable("COMPONENT_ROLLBACK_CAUSE:" + _failure_code(rollback_exc))
             raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
         raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
+
+    # The actuator is already accepted; do not roll it back on a lost DB reply.
+    assert registry is not None
+    try:
+        durable("COMPONENT_REGISTRY_ACTIVATION_INTENT")
+        registry.commit()
+        durable("COMPONENT_REGISTRY_ACTIVATED")
+        durable("COMPONENT_RUNTIME_ACCEPTED")
+    except _JournalUnavailable:
+        raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
+    except Exception:
+        durable("COMPONENT_REGISTRY_ACTIVATION_OUTCOME_UNKNOWN")
+        raise ComponentTransitionBlocked(
+            "COMPONENT_TRANSITION_REGISTRY_ACTIVATION_OUTCOME_UNKNOWN"
+        ) from None
+    return "COMPONENT_RUNTIME_ACCEPTED"
 
 
 class SystemdComponentBindings:

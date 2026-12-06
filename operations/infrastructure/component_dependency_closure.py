@@ -18,7 +18,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -459,3 +459,61 @@ class DependencyRegistryWriter:
     ) -> str:
         self._loaded(verified_physical_index, loaded_pids)
         return self._writer.reconcile(verified_physical_index=verified_physical_index)
+
+    def transition_activation(
+        self, plan: Any, readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ) -> RegistryActivation:
+        return RegistryActivation(self, plan, readback)
+
+
+class RegistryActivation:
+    """Bind the existing registry writer to the existing mechanical transaction.
+
+    The trusted controller holds the release lock and supplies independent
+    physical readback (artifact, units, loaded process identity and index).
+    Only an already attested pinned prior graph is supported here. Legacy
+    backfill and runtime receipt distribution remain separate prerequisites.
+    """
+
+    def __init__(
+        self, adapter: DependencyRegistryWriter, plan: Any,
+        readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ):
+        self.adapter = adapter
+        self.plan = plan
+        self.readback = readback
+        self.prior: bytes | None = None
+
+    def begin(self) -> None:
+        _need(self.prior is None, "TRANSITION_ALREADY_BEGUN")
+        prior, pids = self.readback()
+        _need(prior == self.adapter._writer.receipts.active()
+              and json.loads(prior)["generation_id"] == self.plan.previous_generation,
+              "TRANSITION_PRIOR")
+        self.adapter._loaded(prior, pids)
+        self.prior = prior
+        self.adapter.prepare(self.plan)
+        self.adapter.begin_activation(self.plan)
+
+    def commit(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+        try:
+            result = self.adapter.activate(
+                self.plan, verified_physical_index=index, loaded_pids=pids,
+            )
+        except Exception:
+            # A lost response is not evidence of a failed database commit.
+            # Re-read physical selection and reconcile; never replay activation.
+            index, pids = self.readback()
+            _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+            result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
+
+    def rollback(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.prior, "TRANSITION_ROLLBACK_PHYSICAL")
+        result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "NOT_ACTIVATED", "TRANSITION_ROLLBACK_UNVERIFIED")

@@ -651,3 +651,120 @@ def test_scoped_rollback_is_distinct_from_unavailable_candidate_function():
     assert journal[-2:] == ["ROLLBACK_SCOPE_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED"]
     assert runtime.verified_rollback_receipt(journal)
     assert not runtime.retryable_verified_rollback(journal)
+
+class RegistryFixture:
+    def __init__(self, actor, events, *, fail_commit=False, fail_begin=False,
+                 fail_rollback=False):
+        self.actor = actor
+        self.events = events
+        self.fail_commit = fail_commit
+        self.fail_begin = fail_begin
+        self.fail_rollback = fail_rollback
+
+    def begin(self):
+        assert not self.actor.candidate and not self.actor.calls.count("stop")
+        self.events.append("registry_begin")
+        if self.fail_begin:
+            raise RuntimeError("fence failed")
+
+    def commit(self):
+        assert self.actor.candidate and self.actor.running
+        self.events.append("registry_commit")
+        if self.fail_commit:
+            raise RuntimeError("commit outcome unknown")
+
+    def rollback(self):
+        assert not self.actor.candidate and self.actor.running
+        self.events.append("registry_rollback")
+        if self.fail_rollback:
+            raise RuntimeError("rollback outcome unknown")
+
+
+def test_registry_transaction_order():
+    events = []
+    actor = Actuator()
+    actor.calls = events
+    result = runtime.transition_component(
+        actor, record=events.append, registry=RegistryFixture(actor, events),
+        accept=lambda: events.append("accept"),
+    )
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert events.index("registry_begin") < events.index("stop")
+    assert events.index("accept") < events.index("registry_commit")
+    assert events.index("registry_commit") < events.index("COMPONENT_RUNTIME_ACCEPTED")
+    assert [x for x in events if isinstance(x, tuple)] == [
+        ("switch", True), ("switch", False), ("switch", True),
+    ]
+
+
+def test_registry_commit_unknown_no_service_rollback():
+    events = []
+    actor = Actuator()
+    with pytest.raises(runtime.ComponentTransitionBlocked,
+                       match="REGISTRY_ACTIVATION_OUTCOME_UNKNOWN"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events, fail_commit=True),
+            accept=lambda: None, exercise_rollback=False,
+        )
+    assert actor.candidate and actor.running
+    assert actor.calls.count("stop") == 1
+    assert "registry_rollback" not in events
+    assert "COMPONENT_RUNTIME_ACCEPTED" not in events
+
+
+def test_registry_failure_rollback():
+    events = []
+    actor = Actuator(fail=True)
+    actor.calls = events
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+            accept=lambda: None,
+        )
+    assert not actor.candidate and actor.running
+    assert events.index(("switch", False)) < events.index("registry_rollback")
+    assert events[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    assert "registry_commit" not in events
+
+
+def test_registry_unknown_physical_no_replay():
+    events = []
+    actor = Actuator(fail=True, known=False)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="OUTCOME_UNKNOWN"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+            accept=lambda: None,
+        )
+    assert actor.calls.count("stop") == 1 and "registry_rollback" not in events
+
+
+def test_registry_requires_acceptance_before_mutation():
+    events = []
+    actor = Actuator()
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="REGISTRY_ACCEPTANCE_REQUIRED"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+        )
+    assert not events and not actor.calls
+
+
+def test_failed_registry_fence_no_service_change():
+    events = []
+    actor = Actuator()
+    with pytest.raises(RuntimeError, match="fence failed"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events, fail_begin=True),
+            accept=lambda: None,
+        )
+    assert "stop" not in actor.calls
+
+
+def test_failed_registry_rollback_not_reported_as_verified():
+    events = []
+    actor = Actuator(fail=True)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="ROLLBACK_NOT_VERIFIED"):
+        runtime.transition_component(
+            actor, record=events.append,
+            registry=RegistryFixture(actor, events, fail_rollback=True), accept=lambda: None,
+        )
+    assert "COMPONENT_ROLLBACK_VERIFIED" not in events

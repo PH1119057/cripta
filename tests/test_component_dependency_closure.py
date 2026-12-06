@@ -276,3 +276,69 @@ class ClosureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RegistryActivationTests(unittest.TestCase):
+    def setUp(self):
+        self.old = b'{"generation_id":"g1"}'
+        self.new = b'{"generation_id":"g2"}'
+        self.pids = {"entry": (42,)}
+        self.adapter = Mock(spec=dep.DependencyRegistryWriter)
+        self.adapter._writer = Mock()
+        self.adapter._writer.receipts.active.return_value = self.old
+        self.adapter.activate.return_value = "ACTIVATED"
+        self.adapter.reconcile.return_value = "ACTIVATED"
+        self.plan = SimpleNamespace(index=self.new, previous_generation="g1")
+        self.readback = Mock(return_value=(self.old, self.pids))
+        self.tx = dep.RegistryActivation(self.adapter, self.plan, self.readback)
+
+    def test_begin_and_commit(self):
+        self.tx.begin()
+        self.adapter._loaded.assert_called_once_with(self.old, self.pids)
+        self.adapter.prepare.assert_called_once_with(self.plan)
+        self.adapter.begin_activation.assert_called_once_with(self.plan)
+        self.readback.return_value = self.new, self.pids
+        self.tx.commit()
+        self.adapter.activate.assert_called_once_with(
+            self.plan, verified_physical_index=self.new, loaded_pids=self.pids,
+        )
+        self.adapter.reconcile.assert_not_called()
+
+    def test_wrong_prior(self):
+        self.readback.return_value = self.new, self.pids
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "TRANSITION_PRIOR"):
+            self.tx.begin()
+        self.adapter.prepare.assert_not_called()
+
+    def test_lost_reply(self):
+        self.tx.begin()
+        self.readback.return_value = self.new, self.pids
+        self.adapter.activate.side_effect = OSError("lost reply")
+        self.tx.commit()
+        self.adapter.activate.assert_called_once_with(
+            self.plan, verified_physical_index=self.new, loaded_pids=self.pids,
+        )
+        self.adapter.reconcile.assert_called_once_with(
+            verified_physical_index=self.new, loaded_pids=self.pids,
+        )
+
+    def test_unknown_reply(self):
+        self.tx.begin()
+        self.readback.return_value = self.new, self.pids
+        self.adapter.activate.side_effect = OSError("lost reply")
+        self.adapter.reconcile.side_effect = OSError("unavailable")
+        with self.assertRaisesRegex(OSError, "unavailable"):
+            self.tx.commit()
+        self.assertEqual(self.adapter.activate.call_count, 1)
+
+    def test_rollback(self):
+        self.tx.begin()
+        self.adapter.reconcile.return_value = "NOT_ACTIVATED"
+        self.tx.rollback()
+        self.adapter.reconcile.assert_called_once_with(
+            verified_physical_index=self.old, loaded_pids=self.pids,
+        )
+        self.readback.return_value = self.new, self.pids
+        with self.assertRaisesRegex(dep.DependencyClosureBlocked, "TRANSITION_ROLLBACK_PHYSICAL"):
+            self.tx.rollback()
+        self.assertEqual(self.adapter.reconcile.call_count, 1)
