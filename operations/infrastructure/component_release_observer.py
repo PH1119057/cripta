@@ -839,6 +839,27 @@ def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
     return result
 
 
+def _rehearsal_reviewed_anchor(
+    receipt: dict[str, Any], payload: str, main: str, git_bytes: Callable[..., bytes],
+) -> None:
+    """Both existing rehearsal modes require exact payload ancestry in reviewed main."""
+    mode = receipt.get("mode")
+    if mode == "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL":
+        # The runner checked a clean worktree at the payload itself. It does
+        # not record reviewed_main in this mode. The controller must prove
+        # the payload's inclusion independently, never manufacture a receipt.
+        _need("reviewed_main" not in receipt, "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
+        reviewed = payload
+    else:
+        _need(mode == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+              "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
+        reviewed = receipt.get("reviewed_main")
+    _need(isinstance(reviewed, str) and re.fullmatch(r"[a-f0-9]{40}", reviewed) is not None,
+          "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
+    git_bytes("merge-base", "--is-ancestor", reviewed, main)
+    git_bytes("merge-base", "--is-ancestor", payload, reviewed)
+
+
 def _successor_rehearsal(plan: dict[str, Any], main: str,
                          git_bytes: Callable[..., bytes]) -> str:
     parent = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
@@ -885,19 +906,14 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         receipt = json.loads(raw)
         if receipt.get("expected_commit") != plan["payload"] or receipt.get("state") != "PASS":
             continue
-        _need(receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
-              and receipt.get("github_tree_inventory_sha256") == inventory
+        _need(receipt.get("github_tree_inventory_sha256") == inventory
               and receipt.get("candidate_root") == str(parent / plan["payload"])
               and receipt.get("test_cluster_stopped") is True
               and all(receipt.get(k) is False for k in (
                   "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
                   "exchange_mutation",
               )), "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
-        reviewed = receipt.get("reviewed_main", "")
-        _need(re.fullmatch(r"[a-f0-9]{40}", reviewed) is not None,
-              "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
-        git_bytes("merge-base", "--is-ancestor", reviewed, main)
-        git_bytes("merge-base", "--is-ancestor", plan["payload"], reviewed)
+        _rehearsal_reviewed_anchor(receipt, plan["payload"], main, git_bytes)
         log = path.with_suffix(".preflight.log")
         z = log.lstat()
         _need(log.resolve() == log and z.st_uid == 107 and stat.S_ISREG(z.st_mode)

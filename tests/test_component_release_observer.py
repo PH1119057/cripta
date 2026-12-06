@@ -691,3 +691,57 @@ def test_stopped_predecessor_refuses_unreviewed_request_before_artifact(monkeypa
         )
     assert calls[-1] == ("show", "a" * 40 + ":" + observer._REQUEST)
     assert plan["payload"] != "f" * 40
+
+@pytest.mark.parametrize("mode,anchor", [
+    ("OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL", None),
+    ("OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "b" * 40),
+])
+def test_rehearsal_reviewed_anchor_requires_ancestry(mode, anchor):
+    payload, main = "a" * 40, "c" * 40
+    receipt = {"mode": mode}
+    if anchor is not None:
+        receipt["reviewed_main"] = anchor
+    calls = []
+
+    def git_bytes(*args):
+        calls.append(args)
+        return b""
+
+    observer._rehearsal_reviewed_anchor(receipt, payload, main, git_bytes)
+    assert calls == [
+        ("merge-base", "--is-ancestor", anchor or payload, main),
+        ("merge-base", "--is-ancestor", payload, anchor or payload),
+    ]
+
+
+@pytest.mark.parametrize("receipt", [
+    {"mode": "UNREVIEWED"},
+    {"mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL", "reviewed_main": "b" * 40},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "reviewed_main": 42},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "reviewed_main": "bad"},
+])
+def test_rehearsal_reviewed_anchor_refuses_invalid_receipt(receipt):
+    def git_bytes(*args):
+        pytest.fail("invalid evidence must fail before Git ancestry")
+
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REHEARSAL_"):
+        observer._rehearsal_reviewed_anchor(receipt, "a" * 40, "c" * 40, git_bytes)
+
+
+@pytest.mark.parametrize("mode", [
+    "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+    "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+])
+def test_rehearsal_reviewed_anchor_refuses_unmerged_payload(mode):
+    receipt = {"mode": mode}
+    if mode.startswith("OFFLINE_EXACT"):
+        receipt["reviewed_main"] = "b" * 40
+
+    def git_bytes(*args):
+        if args[2] == "a" * 40:
+            raise RuntimeError("NOT_ANCESTOR")
+        return b""
+
+    with pytest.raises(RuntimeError, match="NOT_ANCESTOR"):
+        observer._rehearsal_reviewed_anchor(receipt, "a" * 40, "c" * 40, git_bytes)
