@@ -1,9 +1,9 @@
 {
   "schema_version": 6,
   "operation": "BIND_SEALED_DEPENDENCY",
-  "component": "SHADOW_COMMAND_WORKER",
+  "component": "SAFETY_OBSERVER",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "e1dc41ece64618bcd1444b75a21a602fe93e7828",
-  "source_sha256": "daf4a0d318f2a9656327a71a7e760903c947e52fb9d431a5b6e429fe2611bd00",
+  "source_commit": "f9f5d8997f75afe45b01c910a41fc8035439c463",
+  "source_sha256": "d64768f926bee8d6225cf886547c5986d6a69f26552927a796743f770a09f6aa",
   "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 }

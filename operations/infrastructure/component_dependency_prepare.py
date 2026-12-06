@@ -251,6 +251,7 @@ class BindingOwner:
     local_sources: tuple[str, ...] = ()
     prior_pythonpath: bool = False
     prior_fragment: str | None = None
+    nested_entry: bool = False
 
     @property
     def unit_path(self) -> Path:
@@ -262,7 +263,13 @@ class BindingOwner:
 
     @property
     def script_name(self) -> str:
-        return Path(self.entry).name
+        return self.entry if self.nested_entry else Path(self.entry).name
+
+
+_SAFETY_DROPIN = Path(
+    "/etc/systemd/system/cripta-safety-observer.service.d/10-dns-safety.conf"
+)
+_SAFETY_DROPIN_SHA256 = "c7c353266beb420af0d7bdd5d3e1d6fa4baa2ef7d77793ade64fe97714b5ca2c"
 
 
 _OWNERS = {
@@ -289,6 +296,83 @@ _OWNERS = {
         "operations/monitoring/m3_trade_analyst.py",
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
+    ),
+    "SAFETY_OBSERVER": BindingOwner(
+        "SAFETY_OBSERVER", "cripta-safety-observer.service", "safety_observer",
+        "research/server/connectivity/safety_observer.py",
+        "operations/infrastructure/component_dependency_safety_prior.service",
+        Path("/var/lib/cripta/safety/latest.json"),
+        local_sources=(
+            "src/bybit_workbench/__init__.py",
+            "src/bybit_workbench/app/__init__.py",
+            "src/bybit_workbench/app/config.py",
+            "src/bybit_workbench/app/credentials.py",
+            "src/bybit_workbench/app/live_readiness.py",
+            "src/bybit_workbench/app/state_machine.py",
+            "src/bybit_workbench/domain/__init__.py",
+            "src/bybit_workbench/domain/intents.py",
+            "src/bybit_workbench/domain/models.py",
+            "src/bybit_workbench/domain/types.py",
+            "src/bybit_workbench/exchange/__init__.py",
+            "src/bybit_workbench/exchange/bybit/__init__.py",
+            "src/bybit_workbench/exchange/bybit/acceptance.py",
+            "src/bybit_workbench/exchange/bybit/access_diagnostics.py",
+            "src/bybit_workbench/exchange/bybit/connection.py",
+            "src/bybit_workbench/exchange/bybit/direct_ws.py",
+            "src/bybit_workbench/exchange/bybit/errors.py",
+            "src/bybit_workbench/exchange/bybit/health.py",
+            "src/bybit_workbench/exchange/bybit/mainnet_connection_test.py",
+            "src/bybit_workbench/exchange/bybit/mappers.py",
+            "src/bybit_workbench/exchange/bybit/models.py",
+            "src/bybit_workbench/exchange/bybit/pybit_ws.py",
+            "src/bybit_workbench/exchange/bybit/rate_limit.py",
+            "src/bybit_workbench/exchange/bybit/recovery.py",
+            "src/bybit_workbench/exchange/bybit/rest.py",
+            "src/bybit_workbench/exchange/bybit/streams.py",
+            "src/bybit_workbench/exchange/bybit/synchronizer.py",
+            "src/bybit_workbench/exchange/bybit/testnet_execution.py",
+            "src/bybit_workbench/exchange/bybit/time_calibration.py",
+            "src/bybit_workbench/exchange/bybit/transport.py",
+            "src/bybit_workbench/exchange/bybit/write_transport.py",
+            "src/bybit_workbench/execution/__init__.py",
+            "src/bybit_workbench/execution/commands.py",
+            "src/bybit_workbench/execution/execution_ledger.py",
+            "src/bybit_workbench/execution/order_tracker.py",
+            "src/bybit_workbench/historical/__init__.py",
+            "src/bybit_workbench/historical/gate.py",
+            "src/bybit_workbench/historical/importers.py",
+            "src/bybit_workbench/historical/market_data.py",
+            "src/bybit_workbench/historical/quality.py",
+            "src/bybit_workbench/historical/reporting.py",
+            "src/bybit_workbench/historical/runner.py",
+            "src/bybit_workbench/historical/stress.py",
+            "src/bybit_workbench/historical/validation.py",
+            "src/bybit_workbench/persistence/__init__.py",
+            "src/bybit_workbench/persistence/database.py",
+            "src/bybit_workbench/persistence/event_journal.py",
+            "src/bybit_workbench/persistence/reconciliation.py",
+            "src/bybit_workbench/persistence/trading_journal.py",
+            "src/bybit_workbench/replay/__init__.py",
+            "src/bybit_workbench/replay/engine.py",
+            "src/bybit_workbench/replay/models.py",
+            "src/bybit_workbench/risk/__init__.py",
+            "src/bybit_workbench/risk/engine.py",
+            "src/bybit_workbench/risk/models.py",
+            "src/bybit_workbench/risk/profiles.py",
+            "src/bybit_workbench/stops/__init__.py",
+            "src/bybit_workbench/stops/policies.py",
+            "src/bybit_workbench/strategies/__init__.py",
+            "src/bybit_workbench/strategies/arming.py",
+            "src/bybit_workbench/strategies/base.py",
+            "src/bybit_workbench/strategies/indicators.py",
+            "src/bybit_workbench/strategies/manual.py",
+            "src/bybit_workbench/strategies/power_channel.py",
+            "src/bybit_workbench/strategies/registry.py",
+            "src/bybit_workbench/strategies/runtime.py",
+            "src/bybit_workbench/strategies/state.py",
+            "src/bybit_workbench/strategies/trend_breakout.py",
+        ),
+        nested_entry=True,
     ),
     "SHADOW_COMMAND_WORKER": BindingOwner(
         "SHADOW_COMMAND_WORKER", "cripta-shadow-command-worker.service", "shadow_command_worker",
@@ -386,7 +470,7 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     prior = ("ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
              "/srv/cripta/runtime/current/" + owner.entry + suffix + "\n").encode("ascii")
-    if owner.local_sources or owner.prior_pythonpath:
+    if (owner.local_sources and not owner.nested_entry) or owner.prior_pythonpath:
         prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
         _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
         old = old.replace(prior_path, b"", 1)
@@ -416,6 +500,14 @@ def latency_binding(old: bytes, root: Path, dependency: Path) -> bytes:
     return owner_binding(_OWNERS["BYBIT_LATENCY"], old, root, dependency)
 
 
+def _binding_stop_scope(owner: BindingOwner, fields: dict[str, str]) -> bool:
+    if owner.component == "SAFETY_OBSERVER":
+        return (fields["DropInPaths"] == str(_SAFETY_DROPIN)
+                and fields["PartOf"] == "cripta-dns-override.service"
+                and all(not fields[key] for key in _STOP_EDGES if key != "PartOf"))
+    return not fields["DropInPaths"] and all(not fields[key] for key in _STOP_EDGES)
+
+
 def _binding_unit(owner: BindingOwner) -> dict[str, str]:
     from component_release_host import _ctl
 
@@ -429,8 +521,11 @@ def _binding_unit(owner: BindingOwner) -> dict[str, str]:
     _need(set(fields) == set(keys) and fields["Id"] == owner.unit
           and fields["User"] == fields["Group"] == "cripta"
           and fields["FragmentPath"] in (str(owner.unit_path), str(owner.prior_unit_path))
-          and not fields["DropInPaths"] and all(not fields[key] for key in _STOP_EDGES)
+          and _binding_stop_scope(owner, fields)
           and fields["MainPID"].isdigit() and fields["NRestarts"].isdigit(), "BIND_UNIT_SCOPE")
+    if owner.component == "SAFETY_OBSERVER":
+        _need(dep.digest(_unit_file(_SAFETY_DROPIN)) == _SAFETY_DROPIN_SHA256,
+              "BIND_SAFETY_DNS_DROPIN")
     return fields
 
 
@@ -594,8 +689,8 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
                "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
                "--property=TimeoutStartSec=25", "/usr/bin/env"]
-    local = (entry.parent / "src" if dependency is not None
-             else _LEGACY_RUNTIME / "current" / "src").resolve()
+    local = ((entry.parents[3] if owner.nested_entry else entry.parent) / "src"
+             if dependency is not None else _LEGACY_RUNTIME / "current" / "src").resolve()
     if dependency is not None:
         pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
         if owner.local_sources:
@@ -636,6 +731,19 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for x in (d,builders,contracts,serialization));"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "SAFETY_OBSERVER":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['collect']) and callable(m['api_get']);"
+            "assert m['_SOURCE_ROOT'].resolve()==Path(sys.argv[2]);"
+            "assert {str(Path(x.__file__).resolve().relative_to(Path(sys.argv[2]).parent))"
+            " for k,x in sys.modules.items() if k.startswith('bybit_workbench')"
+            " and getattr(x,'__file__',None)}==set("
+            + repr(owner.local_sources) + ");"
             "print('BIND_IMPORT_PASS')"
         )
     elif owner.component == "SHADOW_COMMAND_WORKER":
@@ -1133,6 +1241,61 @@ def _shadow_command_accept(row: dict[str, Any], *, started: float,
             "new_input_processing": "OBSERVED" if new_terminal else "NOT_EXERCISED"}
 
 
+def _safety_db(dependency: Path, pid: int, preserved_id: int) -> dict[str, Any]:
+    """Use only the observer's durable read outcome metadata, never credentials/payloads."""
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    snap=conn.execute("SELECT id,at_epoch_ms,ok FROM safety.exchange_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    startup=conn.execute(
+        "SELECT id,at_epoch_ms,details_json::jsonb->>'pid' FROM safety.system_events "
+        "WHERE event='observer_startup' ORDER BY id DESC LIMIT 1").fetchone()
+    old=conn.execute("SELECT id,at_epoch_ms,ok FROM safety.exchange_snapshots WHERE id=%s",
+        (int(sys.argv[2]),)).fetchone()
+    assert snap is not None and startup is not None
+    print(json.dumps(dict(id=snap[0],at_ms=snap[1],ok=snap[2],startup_id=startup[0],
+        startup_ms=startup[1],pid_matches=startup[2]==sys.argv[1],preserved=old)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        str(pid), str(preserved_id),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_SAFETY_DB")
+    row = json.loads(result.stdout)
+    _need(isinstance(row, dict)
+          and all(type(row.get(k)) is int and row[k] >= 0 for k in
+                  ("id", "at_ms", "ok", "startup_id", "startup_ms"))
+          and row["ok"] in (0, 1) and row["pid_matches"] is True,
+          "BIND_SAFETY_DB")
+    return row
+
+
+def _safety_sample(status: dict[str, Any], row: dict[str, Any], *, started: float,
+                   previous: int, baseline: dict[str, Any] | None) -> int:
+    stamp = status.get("checked_at_epoch")
+    _need(type(stamp) is int and stamp >= int(started) - 1
+          and 0 <= time.time() - stamp <= 45
+          and row["pid_matches"] is True and row["id"] >= previous
+          and row["at_ms"] // 1000 == stamp
+          and status.get("state") == ("healthy" if row["ok"] == 1 else "error"),
+          "BIND_SAFETY_PROGRESS")
+    if baseline is not None:
+        _need(row["startup_id"] > baseline["startup_id"]
+              and row["startup_ms"] >= int(started * 1000) - 1000
+              and row["id"] > baseline["id"]
+              and row["preserved"] == [baseline[k] for k in ("id", "at_ms", "ok")],
+              "BIND_SAFETY_LINEAGE")
+    return int(row["id"])
+
+
 def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
                      *, prior_template: bytes | None = None) -> None:
     from component_release_host import _protected, _syncdir, _write
@@ -1229,6 +1392,18 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
             "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
         )
+    if owner.component == "SAFETY_OBSERVER":
+        neighbors_to_preserve += (
+            "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
+            "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
+            "cripta-position-supervisor.service", "cripta-opportunity-tracker.service",
+            "cripta-shadow-command-worker.service",
+            "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
+            "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
+            "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
+            "cripta-runtime-recovery-supervisor.service",
+            "cripta-dns-override.service", "systemd-resolved.service",
+        )
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
     _protected(backup_root, directory=True)
@@ -1289,6 +1464,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "source_sha256": dep.digest(entry), "dependency_digest": digest,
             "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
             "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+            **({"preserved_dropin_sha256": _SAFETY_DROPIN_SHA256}
+               if owner.component == "SAFETY_OBSERVER" else {}),
             **({"prior_template": str(owner.prior_unit_path), "instance_prior_absent": True}
                if owner.prior_fragment else {}),
             **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
@@ -1345,6 +1522,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         account_position_before: dict[str, Any] | None = None
         opportunity_before: dict[str, Any] | None = None
         shadow_command_before: dict[str, Any] | None = None
+        safety_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -1369,6 +1547,18 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         elif owner.component == "POSITION_SUPERVISOR":
             _position_sample(prior_status, started=time.time() - 10, previous=0)
             position_before = _position_db(dependency, script, root / "src", prior_status, 0)
+        elif owner.component == "SAFETY_OBSERVER":
+            for _ in range(3):
+                row = _safety_db(dependency, prior_pid, 0)
+                try:
+                    _safety_sample(_binding_status(owner), row, started=time.time() - 45,
+                                   previous=0, baseline=None)
+                except RuntimeError:
+                    time.sleep(1)
+                    continue
+                safety_before = row
+                break
+            _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
         elif owner.component == "SHADOW_COMMAND_WORKER":
             for _ in range(3):
                 row = _shadow_command_db(dependency, prior_pid)
@@ -1421,6 +1611,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         if shadow_command_before is not None:
             _write(backup / "shadow_command_baseline.json",
                    dep.canonical(shadow_command_before), 0, 0o600)
+        if safety_before is not None:
+            _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
+            _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -1441,6 +1634,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         def accept(*, new: bool, started: float) -> dict[str, Any]:
             expected = candidate if new else prior
             count, samples, pid = -1, 0, 0
+            signed_success_samples = 0
             m3_backend: tuple[int, int] | None = None
             opportunity_backend: tuple[int, int] | None = None
             shadow_command_backend: tuple[int, int] | None = None
@@ -1479,6 +1673,11 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         if row["committed"] is not True:
                             continue
                         value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                    elif owner.component == "SAFETY_OBSERVER":
+                        assert safety_before is not None
+                        row = _safety_db(dependency, pid, safety_before["id"])
+                        value = _safety_sample(_binding_status(owner), row, started=started,
+                                               previous=count, baseline=safety_before)
                     elif owner.component == "SHADOW_COMMAND_WORKER":
                         assert shadow_command_before is not None
                         row = _shadow_command_db(dependency, pid)
@@ -1517,6 +1716,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         value = _position_sample(row, started=started, previous=count)
                     elif owner.component not in (
                         "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
+                        "SAFETY_OBSERVER",
                     ):
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
@@ -1525,6 +1725,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     continue
                 if value > count:
                     samples += 1
+                    if owner.component == "SAFETY_OBSERVER" and row["ok"] == 1:
+                        signed_success_samples += 1
                 count = value
                 now = time.monotonic()
                 if window is None:
@@ -1546,6 +1748,11 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
                                 "new_input_processing": "NOT_EXERCISED"}
+                    if owner.component == "SAFETY_OBSERVER":
+                        return {**evidence, "snapshot_id": count, "snapshot": row,
+                                "signed_read_success_samples": signed_success_samples,
+                                "exchange_read_state": "HEALTHY" if row["ok"] else "DEGRADED",
+                                "financial_readiness": "NOT_CHECKED_HERE"}
                     if owner.component == "SHADOW_COMMAND_WORKER":
                         assert shadow_command_before is not None
                         observed = _shadow_command_accept(row, started=started,

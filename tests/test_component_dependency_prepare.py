@@ -508,3 +508,46 @@ def test_shadow_command_preservation_without_flat_or_empty_queue_gate(monkeypatc
             {**baseline, "terminal": {**baseline["terminal"], "3": ["real", "completed", 1, 2]}},
             started=98, baseline=baseline,
         )
+
+
+def test_safety_observer_keeps_credential_binding_and_exact_dns_edge():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["SAFETY_OBSERVER"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "4a211edf72b7266baac81d1dea9b42db466c834329382c848b6854da9700414f"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"/candidate/research/server/connectivity/safety_observer.py\n" in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert b"LoadCredentialEncrypted=" + old.split(b"LoadCredentialEncrypted=")[1].split(b"\n")[0] in new
+    assert b"ReadOnlyPaths=/var/lib/cripta/connectivity\n" in new
+    assert b"ReadWritePaths=/var/lib/cripta/safety\n" in new
+    fields = {key: "" for key in stage._STOP_EDGES}
+    fields.update(DropInPaths=str(stage._SAFETY_DROPIN), PartOf="cripta-dns-override.service")
+    assert stage._binding_stop_scope(owner, fields)
+    assert not stage._binding_stop_scope(stage._OWNERS["HEALTH_MONITOR"], fields)
+    for change in ({"DropInPaths": ""}, {"PartOf": ""}, {"RequiredBy": "foreign.service"}):
+        assert not stage._binding_stop_scope(owner, {**fields, **change})
+    assert len(owner.local_sources) == 68
+
+
+def test_safety_observer_accepts_durable_error_without_faking_financial_readiness(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    baseline = {"id": 10, "at_ms": 92000, "ok": 1, "startup_id": 3}
+    row = {
+        "id": 11, "at_ms": 99000, "ok": 1, "startup_id": 4, "startup_ms": 97000,
+        "pid_matches": True, "preserved": [10, 92000, 1],
+    }
+    status = {"checked_at_epoch": 99, "state": "healthy"}
+    assert stage._safety_sample(status, row, started=97, previous=10, baseline=baseline) == 11
+    assert stage._safety_sample(
+        {**status, "state": "error"}, {**row, "ok": 0},
+        started=97, previous=10, baseline=baseline,
+    ) == 11
+    for change in ({"id": 10}, {"at_ms": 98000}, {"pid_matches": False},
+                   {"startup_id": 3}, {"preserved": None}):
+        with pytest.raises(RuntimeError, match="BIND_SAFETY"):
+            stage._safety_sample(
+                status, {**row, **change}, started=97, previous=10, baseline=baseline,
+            )
