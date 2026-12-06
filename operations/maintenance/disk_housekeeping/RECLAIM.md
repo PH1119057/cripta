@@ -22,3 +22,26 @@ and requires a trusted gate provider and durable intent. On an attempted DDL
 failure or post-check failure, it returns OUTCOME_UNKNOWN for reconciliation,
 never automatically retries or drops an index. No production gate provider,
 CLI or persistent privileged scheduling is supplied by this increment.
+
+## Readiness companion
+
+The generic first-install controller v2 supports the fixed disk monitor and
+disk_reclaim_readiness bindings, retaining the older installed controller
+unchanged. The separate read-only service runs as root solely to read the
+managed config and protected backup metadata and dispatch two fixed
+postgres-actor diagnostic commands. It cannot import or run the write
+executor: that file is not in its immutable payload. Its only writable
+state is /var/lib/cripta-reclaim-readiness/latest.json (root:root 0600).
+It consumes the monitor sample as an advisory signal, independently measures
+the filesystem, schedules diagnostics every configured 900 seconds or on a
+new maintenance transition, and never returns authorization. Screening
+parameters are in /etc/cripta/disk-reclaim-readiness.json (root:cripta 0640).
+The previous disk monitor and its settings are preserved.
+
+A backup filename, manifest or available bytes is not an independent restore.
+The production readiness status explicitly identifies missing restore,
+signed account, consumer, peak scratch/WAL and exact execution authorization
+proof. The installed readiness component must not be advertised as a working
+production compactor. A trusted future actuation binding must implement
+all those independent gates and a durable reconciliation journal before
+calling execute_selected; only the isolated test may exercise the write path.

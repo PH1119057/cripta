@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
-from operations.maintenance.disk_housekeeping import audit, reclaim_cycle as cycle
+from operations.maintenance.disk_housekeeping import audit
+from operations.maintenance.disk_housekeeping import reclaim_cycle as cycle
 
 
 def root(usage):

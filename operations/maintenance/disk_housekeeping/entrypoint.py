@@ -15,10 +15,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v2')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
+    'disk_housekeeping/readiness_binding.py',
     'disk_housekeeping/entrypoint.py',
 ))
 
@@ -61,32 +62,34 @@ from ..release_transaction import (  # noqa: E402
     Rail, ReleaseBlocked, identity, need, sync_dir, validate,
 )
 from ..systemd_timer_adapter import Systemctl  # noqa: E402
-from .binding import COMPONENT, ROOT, SPEC, policy  # noqa: E402
+from . import binding as disk_binding  # noqa: E402
+from . import readiness_binding  # noqa: E402
+from .binding import ROOT  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
-CONFIG = Path('/etc/cripta/disk-housekeeping.json')
+BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding}
 
 
-def check_config(gid: int) -> None:
-    st = CONFIG.lstat()
+def check_config(config: Path, gid: int) -> None:
+    st = config.lstat()
     need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_gid == gid
          and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o640,
          'MANAGED_CONFIG_METADATA_MISMATCH')
     need(0 < st.st_size <= 65536, 'MANAGED_CONFIG_SIZE_INVALID')
 
 
-def provision_config(initial: bytes) -> None:
+def provision_config(config: Path, initial: bytes) -> None:
     """Never overwrite operator settings; retained on component rollback."""
     gid = grp.getgrnam('cripta').gr_gid
-    st = CONFIG.parent.lstat()
+    st = config.parent.lstat()
     need(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and st.st_gid == gid
-         and not st.st_mode & 0o022 and CONFIG.parent.resolve() == CONFIG.parent,
+         and not st.st_mode & 0o022 and config.parent.resolve() == config.parent,
          'MANAGED_CONFIG_PARENT_MISMATCH')
-    if CONFIG.exists() or CONFIG.is_symlink():
-        check_config(gid)
+    if config.exists() or config.is_symlink():
+        check_config(config, gid)
         return
     need(0 < len(initial) <= 65536, 'MANAGED_CONFIG_SIZE_INVALID')
-    with tempfile.NamedTemporaryFile(dir=CONFIG.parent, prefix='.disk-housekeeping-',
+    with tempfile.NamedTemporaryFile(dir=config.parent, prefix='.disk-housekeeping-',
                                      delete=False) as output:
         temp = Path(output.name)
         try:
@@ -96,11 +99,11 @@ def provision_config(initial: bytes) -> None:
             output.flush()
             os.fsync(output.fileno())
             # Atomic create-if-absent; no overwrite even with concurrent admin.
-            os.link(temp, CONFIG)
+            os.link(temp, config)
         finally:
             temp.unlink()
-            sync_dir(CONFIG.parent)
-    check_config(gid)
+            sync_dir(config.parent)
+    check_config(config, gid)
 
 
 def checked_main(api: GitHub, expected: str) -> None:
@@ -108,7 +111,8 @@ def checked_main(api: GitHub, expected: str) -> None:
     need(mirror_identity() == (expected, True), 'SOURCE_MIRROR_NOT_CURRENT_CLEAN')
 
 
-def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
+def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
+    binding = BINDINGS[component]
     need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
     protected_directory(ROOT)
     protected_directory(UNIT_DIR)
@@ -117,31 +121,33 @@ def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
     with global_interlock(manager):
         with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:
             stage = Path(directory) / 'payload'
-            prepared = prepare(api, SPEC, identity(commit), pr, runs, stage)
+            prepared = prepare(api, binding.SPEC, identity(commit), pr, runs, stage)
             proof = json.loads((stage / 'SOURCE_PROOF.json').read_text())
             verify_controller(api, proof['tree'], PACKAGE, CONTROLLER_FILES)
-            adapter = NewTimerAdapter(policy(stage), UNIT_DIR, manager)
+            adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, manager)
             checked_main(api, prepared.reviewed_main)
             # Separate persistent operator config, deliberately not removed by
             # rollback of executable units. No job may start at this stage.
-            provision_config((stage / 'settings.json').read_bytes())
-            return Rail(ROOT, COMPONENT, adapter).install(stage, prepared.manifest)
+            provision_config(binding.CONFIG, (stage / binding.SETTINGS_FILE).read_bytes())
+            return Rail(ROOT, binding.COMPONENT, adapter).install(stage, prepared.manifest)
 
 
-def installed_rail(commit: str) -> Rail:
+def installed_rail(component: str, commit: str) -> Rail:
+    binding = BINDINGS[component]
     need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
     check_package()
     protected_directory(ROOT)
     protected_directory(UNIT_DIR)
-    stage = ROOT / COMPONENT / 'releases' / identity(commit)
+    stage = ROOT / binding.COMPONENT / 'releases' / identity(commit)
     protected_directory(stage)
-    rail = Rail(ROOT, COMPONENT, NewTimerAdapter(policy(stage), UNIT_DIR, Systemctl()))
+    rail = Rail(ROOT, binding.COMPONENT, NewTimerAdapter(policy(stage), UNIT_DIR, Systemctl()))
     # Read the journal under the lock in the caller before any actuator.
     return rail
 
 
-def operate(action: str, commit: str) -> dict:
-    rail = installed_rail(commit)
+def operate(component: str, action: str, commit: str) -> dict:
+    binding = BINDINGS[component]
+    rail = installed_rail(component, commit)
     adapter = rail.adapter
     need(isinstance(adapter, NewTimerAdapter), 'COMPONENT_ADAPTER_MISMATCH')
     assert isinstance(adapter, NewTimerAdapter)
@@ -167,11 +173,9 @@ def operate(action: str, commit: str) -> dict:
             dest = rail.releases / commit
             validate(dest, state['manifest'], installed=True)
             if action == 'activate':
-                check_config(grp.getgrnam('cripta').gr_gid)
+                check_config(binding.CONFIG, grp.getgrnam('cripta').gr_gid)
                 run = subprocess.run(
-                    ['/usr/sbin/runuser', '-u', 'cripta', '--', '/usr/bin/python3',
-                     '-B', str(dest / 'monitor.py'), '--check', '--config', str(CONFIG)],
-                    capture_output=True, timeout=20, check=True,
+                    binding.preflight_command(dest), capture_output=True, timeout=20, check=True,
                     env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'},
                 )
                 check = json.loads(run.stdout)
@@ -180,13 +184,14 @@ def operate(action: str, commit: str) -> dict:
                 adapter.activate()
             else:
                 need(action == 'deactivate', 'INVALID_ACTION')
-                adapter.deactivate()
+                adapter.deactivate(drain_seconds=120)
             return {'installed': commit, 'action': action, 'authorized': False,
                     'loaded_status': 'NOT_EXERCISED'}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--component', choices=tuple(BINDINGS), required=True)
     sub = parser.add_subparsers(dest='action', required=True)
     new = sub.add_parser('install', allow_abbrev=False)
     new.add_argument('commit')
@@ -202,10 +207,11 @@ def main() -> int:
              and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
              'SEALED_CONTROLLER_REQUIRED')
         if args.action == 'install':
-            result = install(args.commit, args.pr, {SCOPE: args.scope, QUALITY: args.quality,
-                RAIL: args.transaction, SPEC.workflow: args.disk})
+            result = install(args.component, args.commit, args.pr, {
+                SCOPE: args.scope, QUALITY: args.quality, RAIL: args.transaction,
+                BINDINGS[args.component].SPEC.workflow: args.disk})
         else:
-            result = operate(args.action, identity(args.commit))
+            result = operate(args.component, args.action, identity(args.commit))
     except (ReleaseBlocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f'MAINTENANCE_BLOCKED={type(exc).__name__}: {exc}', file=sys.stderr)
         return 1
