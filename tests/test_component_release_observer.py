@@ -896,3 +896,21 @@ def test_current_selector_is_exact_generation_successor():
     assert plan["schema_version"] == 4
     assert plan["payload"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
     assert plan["prior_request_sha256"] == observer._hash(_legacy_guarded_request())
+
+
+def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
+    previous, baseline = "a" * 40, "b" * 40
+    root = str(observer.component_release_root("ENTRY_OBSERVER", previous)).encode()
+    old = (root + b"\n") * 8 + b"Environment=CRIPTA_RELEASE_COMMIT=" + previous.encode() + b"\n"
+    unit = observer._successor_unit(old, previous, baseline)
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    actor = observer._stopped_predecessor_binding(
+        baseline=baseline, previous=previous, old=old, unit=unit,
+    )
+    assert actor.units == (observer._UNIT,)
+    assert actor.bindings[0].candidate == unit
+    assert actor.bindings[0].prior == old
+    with pytest.raises(RuntimeError, match="PREDECESSOR_READ_ONLY"):
+        actor.verify_scope()
+    with pytest.raises(RuntimeError, match="PREDECESSOR_READ_ONLY"):
+        actor._preflight()
