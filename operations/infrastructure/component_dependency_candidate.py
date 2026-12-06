@@ -166,6 +166,45 @@ def _run(args: list[str], *, cwd: Path, timeout: int, env: dict[str, str]) -> No
                    stdin=subprocess.DEVNULL)
 
 
+def _secure_input(path: Path, expected: str, size: int | None = None) -> None:
+    """Repair only a hash-verified archive owned by the current scratch actor."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        _need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+              and info.st_nlink == 1 and 0 < info.st_size <= dep._LIMIT
+              and (size is None or info.st_size == size)
+              and hashlib.file_digest(handle, "sha256").hexdigest() == expected,
+              "CACHE_ARCHIVE_IDENTITY")
+        os.fchmod(handle.fileno(), 0o600)
+        actual = path.lstat()
+        _need((actual.st_dev, actual.st_ino, actual.st_uid, actual.st_nlink)
+              == (info.st_dev, info.st_ino, info.st_uid, 1)
+              and stat.S_IMODE(actual.st_mode) == 0o600, "CACHE_ARCHIVE_DRIFT")
+
+
+def _cached_inputs(repo: Path, cache: Path) -> dict[str, str]:
+    dep._directory(cache, os.geteuid())
+    lock = json.loads((repo / _LOCK).read_bytes())
+    inputs = {}
+    for package in lock["packages"]:
+        name = package["package"] + ".deb"
+        _secure_input(cache / name, package["sha256"], package["size"])
+        inputs[name] = package["sha256"]
+    wheel_lock = repo / lock["wheel_lock"]
+    allowed = set(re.findall(r"--hash=sha256:([a-f0-9]{64})", wheel_lock.read_text()))
+    found = set()
+    for wheel in sorted(cache.glob("*.whl")):
+        expected = dep._file_digest(wheel)
+        _need(expected in allowed and expected not in found, "WHEEL_HASH")
+        _secure_input(wheel, expected)
+        found.add(expected)
+        inputs[wheel.name] = expected
+    _need(found == allowed and set(p.name for p in cache.iterdir())
+          == set(inputs) | {"debs", "wheels"}, "CACHE_INPUT_SET")
+    return inputs
+
+
 def _download(repo: Path, cache: Path, env: dict[str, str]) -> dict[str, str]:
     lock = json.loads((repo / _LOCK).read_bytes())
     _need(lock["schema"] == 1 and lock["platform"] == "ubuntu-24.04-amd64",
@@ -203,7 +242,9 @@ def _download(repo: Path, cache: Path, env: dict[str, str]) -> dict[str, str]:
         wheel.rename(cache / wheel.name)
         inputs[wheel.name] = digest
     _need(found == allowed, "WHEEL_SET")
-    return inputs
+    verified = _cached_inputs(repo, cache)
+    _need(verified == inputs, "CACHE_INPUT_DRIFT")
+    return verified
 
 
 def _smoke(root: Path, env: dict[str, str]) -> dict[str, Any]:
@@ -239,7 +280,9 @@ sys.stdin.readline()
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-commit", required=True)
+    parser.add_argument("--resume-work", type=Path)
     args = parser.parse_args()
+    os.umask(0o077)
     repo = Path(__file__).resolve().parents[2]
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0",
            "PYTHONDONTWRITEBYTECODE": "1"}
@@ -250,17 +293,33 @@ def main() -> None:
     dirty = subprocess.check_output(["/usr/bin/git", "-C", str(repo), "status",
                                      "--porcelain=v1"], env=env, text=True)
     _need(head == args.expected_commit and not dirty, "SOURCE_DRIFT")
-    work = Path(tempfile.mkdtemp(prefix="common-dependency-candidate-", dir=_PARENT))
+    if args.resume_work is None:
+        work = Path(tempfile.mkdtemp(prefix="common-dependency-candidate-", dir=_PARENT))
+    else:
+        work = args.resume_work
+        _need(work.parent == _PARENT and work.name.startswith("common-dependency-candidate-")
+              and work.resolve() == work and not (work / "receipt.json").exists(),
+              "RESUME_SCOPE")
+        dep._directory(work, os.geteuid())
     print("CANDIDATE_WORK=" + str(work), flush=True)
     cache = work / "packages"
     parent = work / "bundles"
-    cache.mkdir(mode=0o700)
-    parent.mkdir(mode=0o700)
     env["HOME"] = str(work)
-    inputs = _download(repo, cache, env)
+    if args.resume_work is None:
+        cache.mkdir(mode=0o700)
+        parent.mkdir(mode=0o700)
+        inputs = _download(repo, cache, env)
+    else:
+        dep._directory(parent, os.geteuid())
+        inputs = _cached_inputs(repo, cache)
     raw, recipe = derive(cache, inputs)
-    (work / "DEPENDENCY_MANIFEST.json").write_bytes(raw)
-    (work / "DEPENDENCY_RECIPE.json").write_bytes(recipe)
+    for name, data in (("DEPENDENCY_MANIFEST.json", raw), ("DEPENDENCY_RECIPE.json", recipe)):
+        file = work / name
+        if args.resume_work is None:
+            with file.open("xb") as handle:
+                handle.write(data)
+        else:
+            _need(not file.is_symlink() and file.read_bytes() == data, "RESUME_RECIPE_DRIFT")
     digest = dep.digest(raw)
     root = dep.materialize_packages(cache, parent, raw, digest, recipe, dep.digest(recipe),
                                     owner_uid=os.geteuid())

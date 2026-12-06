@@ -41,3 +41,14 @@ def test_candidate_rejects_wrong_package_hash(tmp_path):
     name = "usr/lib/python3.12/site-packages/test_module.py"
     assert json.loads(recipe)[name] == [path.name, "test_module.py"]
     assert json.loads(manifest)["files"][name]["size"] == 5
+
+def test_secure_candidate_input_checks_hash_before_permission_repair(tmp_path):
+    path = tmp_path / "sample.whl"
+    path.write_bytes(b"verified")
+    path.chmod(0o664)
+    with pytest.raises(RuntimeError, match="CACHE_ARCHIVE_IDENTITY"):
+        candidate._secure_input(path, "f" * 64)
+    assert path.stat().st_mode & 0o777 == 0o664
+    candidate._secure_input(path, hashlib.sha256(b"verified").hexdigest(), 8)
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.read_bytes() == b"verified"
