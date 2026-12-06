@@ -2,9 +2,10 @@
 
 Independent MAINTENANCE component, not a trading runtime owner.
 
-- The timer is a one-minute scheduling tick. The actual sampling and full audit
-  intervals come from settings.json; a longer interval is rounded to the next
-  tick. Every invocation validates the configuration before any state write.
+- The timer schedules the next tick one minute after the previous service
+  finishes, avoiding overlapping jobs and sub-minute timestamp jitter. Actual
+  sampling and full audit intervals come from settings.json; a longer interval
+  is rounded to the next tick. Every invocation validates the configuration before any state write.
 - Full diagnostics run at the configured interval (initially 900 seconds) and
   on transition into maintenance. The last successful detailed report survives
   diagnostic failures. Only two bounded snapshots are retained, no history
@@ -18,6 +19,8 @@ Independent MAINTENANCE component, not a trading runtime owner.
   verified cripta:cripta. The monitor writes only latest.json, diagnostics.json
   and their own atomic temporary files, each limited to 2 MiB. State-directory
   flock prevents overlapping invocations. It cannot create arbitrary directories.
+- The unit deliberately sees host /tmp and /var/tmp (PrivateTmp=false), while
+  ProtectSystem=strict prevents writes outside the designated state directory.
 - The service does not authorize a compaction, change DB grants, delete data,
   pause retention, or manipulate other services. All reported requests are
   authorized=false. A future execution component must consume fresh evidence

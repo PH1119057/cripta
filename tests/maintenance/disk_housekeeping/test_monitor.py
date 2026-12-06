@@ -94,3 +94,15 @@ def test_concurrent_cycle_refused(state, settings):
             monitor.cycle(state, settings, measure=measured(70))
     finally:
         os.close(fd)
+
+def test_unit_observes_real_host_tmp_and_uses_nonoverlapping_tick():
+    from pathlib import Path
+    root = Path(monitor.__file__).parent
+    unit = (root / 'cripta-disk-housekeeping.service').read_text()
+    timer = (root / 'cripta-disk-housekeeping.timer').read_text()
+    assert 'PrivateTmp=false\n' in unit
+    assert 'ProtectSystem=strict\n' in unit
+    assert 'User=cripta\n' in unit
+    assert 'StateDirectory=cripta/disk_housekeeping\n' in unit
+    assert 'OnUnitInactiveSec=60s\n' in timer
+    assert 'deployment.pending' in unit and 'deployment.pending' in timer
