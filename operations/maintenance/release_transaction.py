@@ -4,6 +4,8 @@ Trusted host binding supplies a verified Git/CI manifest, a pre-created root-own
 management root, and a fixed component adapter. This module is not a privileged
 CLI. A service adapter must snapshot/restore its exact units and timer state;
 verify must attest installed/loaded facts, not manufacture a running PID.
+The adapter must enforce deployment.pending at the service invocation boundary;
+select may restore a previously authorized timer, but must never start a job.
 """
 from __future__ import annotations
 
@@ -132,6 +134,7 @@ class Rail:
         self.current = self.component / 'current'
         self.journal = self.component / 'journal.json'
         self.history = self.component / 'history'
+        self.fence = self.component / 'deployment.pending'
         self.adapter = adapter
 
     def _trusted_dir(self, path: Path) -> None:
@@ -217,9 +220,35 @@ class Rail:
         sync_dir(self.releases)
         return dest
 
+    def _fence_exists(self) -> bool:
+        if not self.fence.exists() and not self.fence.is_symlink():
+            return False
+        st = self.fence.lstat()
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+             and st.st_nlink == 1 and not st.st_mode & 0o077, 'UNSAFE_EXECUTION_FENCE')
+        return True
+
+    def _ensure_fence(self, transaction: str) -> None:
+        need(re.fullmatch(r'[0-9a-f]{32}', transaction) is not None, 'INVALID_TRANSACTION')
+        payload = {'transaction': transaction}
+        if self._fence_exists():
+            need(json.loads(self.fence.read_text()) == payload, 'EXECUTION_FENCE_MISMATCH')
+        else:
+            durable_json(self.fence, payload)
+
+    def _clear_fence(self, transaction: str) -> None:
+        need(self._fence_exists(), 'EXECUTION_FENCE_MISSING')
+        self._ensure_fence(transaction)
+        self.fence.unlink()
+        sync_dir(self.component)
+
     def _recover(self, pending: dict[str, Any]) -> None:
         old = pending['baseline']
         try:
+            # Re-establish durable intent before any rollback actuator, even if
+            # the original journal write failed after rename but before fsync.
+            durable_json(self.journal, pending)
+            self._ensure_fence(pending['transaction'])
             self.adapter.quiesce(pending['service'])
             if old['installed'] is not None:
                 need(old['manifest']['commit'] == old['installed'], 'BASELINE_MANIFEST_MISMATCH')
@@ -228,9 +257,12 @@ class Rail:
             self.adapter.restore(pending['service'])
             self.adapter.verify_restored(pending['service'])
             need(self._selected() == old['installed'], 'ROLLBACK_POINTER_MISMATCH')
-            restored = {**old, 'last_outcome': 'ROLLED_BACK'}
+            restored = {**old, 'last_outcome': 'ROLLED_BACK',
+                        'fence_transaction': pending['transaction'],
+                        'recovery_service': pending['service']}
             self._record(pending['transaction'], 'rolled_back', restored)
             durable_json(self.journal, restored)
+            self._clear_fence(pending['transaction'])
         except Exception as exc:
             failed = {**pending, 'phase': 'ROLLBACK_FAILED', 'error': type(exc).__name__}
             self._record(pending['transaction'], 'rollback_failed', failed)
@@ -250,10 +282,22 @@ class Rail:
             else:
                 need(state['phase'] == 'COMMITTED', 'UNKNOWN_JOURNAL_PHASE')
                 need(self._selected() == state['installed'], 'CURRENT_JOURNAL_MISMATCH')
+                if self._fence_exists():
+                    transaction = state.get('fence_transaction', state.get('transaction'))
+                    self._ensure_fence(transaction)
+                    if state.get('last_outcome') == 'ROLLED_BACK':
+                        self.adapter.verify_restored(state['recovery_service'])
+                    else:
+                        dest = self.releases / identity(state['installed'])
+                        need(state['manifest']['commit'] == dest.name, 'BASELINE_MANIFEST_MISMATCH')
+                        validate(dest, state['manifest'], installed=True)
+                        self._attest(dest, state['service'])
+                    self._clear_fence(transaction)
             return self._state()
 
     def _attest(self, dest: Path, snapshot: dict[str, Any]) -> dict[str, Any]:
         evidence = self.adapter.verify(dest, snapshot)
+        need(evidence.get('fence_enforced') is True, 'EXECUTION_FENCE_NOT_ATTESTED')
         need(evidence.get('installed') == dest.name, 'INSTALLED_IDENTITY_MISMATCH')
         need('loaded' in evidence and evidence['loaded'] in (dest.name, None), 'LOADED_IDENTITY_MISMATCH')
         need(self._selected() == dest.name, 'CURRENT_POINTER_MISMATCH')
@@ -274,6 +318,7 @@ class Rail:
         self._record(transaction, 'prepared', pending)
         durable_json(self.journal, pending)
         try:
+            self._ensure_fence(transaction)
             self.adapter.quiesce(snapshot)
             self._switch(dest.name)
             self.adapter.select(dest, snapshot)
@@ -282,17 +327,20 @@ class Rail:
             result = {'phase': 'COMMITTED', 'installed': dest.name, 'previous': old['installed'],
                       'manifest': manifest, 'previous_manifest': old.get('manifest'),
                       'loaded': evidence['loaded'], 'evidence': evidence,
-                      'transaction': transaction}
+                      'transaction': transaction, 'service': snapshot}
             self._record(transaction, 'accepted', result)
             durable_json(self.journal, result)
-            return result
         except Exception:
             self._recover(pending)
             raise
+        # A crash here leaves a committed, fenced release. Recovery attests it
+        # again before lifting the fence; it never guesses or starts a job.
+        self._clear_fence(transaction)
+        return result
 
     def _baseline(self) -> dict[str, Any]:
         old = self._state()
-        need(old['phase'] == 'COMMITTED', 'RECOVERY_REQUIRED')
+        need(old['phase'] == 'COMMITTED' and not self._fence_exists(), 'RECOVERY_REQUIRED')
         need(self._selected() == old['installed'], 'CURRENT_JOURNAL_MISMATCH')
         return old
 
