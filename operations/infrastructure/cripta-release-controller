@@ -37,6 +37,7 @@ from release_controller_github import (
     ToolResult,
     configure_operation_ledger,
     configured_operation_ledger,
+    component_maintenance_advance,
     current_main,
     release_evidence,
     safe_payload_hash,
@@ -972,6 +973,44 @@ def _component_git_bytes(*args: str) -> bytes:
     return result.stdout
 
 
+def _check_pinned_component_source(target: str, target_tree: str) -> None:
+    """Keep the selected reviewed tree pinned across independent publication.
+
+    The initial controller admission still requires exact current main and CI.
+    The component adapter holds the exclusive release lock for its mutations.
+    No subsequently published bytes enter its immutable management closure.
+    """
+    head, clean = _source_state()
+    remote, remote_tree = current_main()
+    if not clean or _git_remote_main() != remote:
+        raise ControllerError("COMPONENT_SOURCE_UNVERIFIED")
+    if head == target and remote == target:
+        if remote_tree != target_tree:
+            raise ControllerError("COMPONENT_SOURCE_TREE_MISMATCH")
+        return
+    if _git("rev-parse", target + "^{tree}") != target_tree:
+        raise ControllerError("COMPONENT_SOURCE_TREE_MISMATCH")
+    paths = component_maintenance_advance(target, remote)
+    if not paths:
+        raise ControllerError("COMPONENT_SOURCE_MOVED")
+    if head != target:
+        if head == remote:
+            if _git("rev-parse", head + "^{tree}") != remote_tree:
+                raise ControllerError("COMPONENT_SOURCE_TREE_MISMATCH")
+        else:
+            component_maintenance_advance(target, head)
+            if not source_can_fast_forward(head, remote):
+                raise ControllerError("COMPONENT_SOURCE_REMOTE_DIVERGENCE")
+    # Neither remote movement during comparison nor dirty mirror is certified.
+    # The next invocation may reconcile another independent advance.
+    if current_main() != (remote, remote_tree) or _git_remote_main() != remote:
+        raise ControllerError("COMPONENT_SOURCE_MOVED_DURING_VERIFY")
+    if _source_state() != (head, True):
+        raise ControllerError("COMPONENT_SOURCE_MOVED_DURING_VERIFY")
+    _audit("COMPONENT_INDEPENDENT_MAINTENANCE_ADVANCE",
+           target=target, remote=remote, source=head, paths=list(paths))
+
+
 def _run_reviewed_component(target: str, target_tree: str) -> str | None:
     """Exact reviewed main selects a prepared component; never falls back to FULL.
 
@@ -1027,12 +1066,7 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
                 raise ControllerError("COMPONENT_HOST_IMPORT_DRIFT")
 
             def source_check() -> None:
-                if (
-                    _source_state() != (target, True)
-                    or current_main() != (target, target_tree)
-                    or _git_remote_main() != target
-                ):
-                    raise ControllerError("COMPONENT_SOURCE_MOVED")
+                _check_pinned_component_source(target, target_tree)
 
             result = host.run_component_release(
                 raw, reviewed_main=target, git_bytes=_component_git_bytes,

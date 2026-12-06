@@ -268,7 +268,30 @@ def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) 
     return result
 
 
-def pinned_binding(component: str, unit: str, commit: str) -> bytes:
+def dependency_bundle_root(expected: str) -> Path:
+    _need(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected) is not None,
+          "DEPENDENCY_DIGEST")
+    return _COMPONENT_ROOT / "dependencies" / expected
+
+
+@dataclass(frozen=True)
+class SealedDependencyProof:
+    """Independent checks supplied by the existing verified controller."""
+
+    digest: str
+    root: Path
+    verify_artifact: Callable[[], None]
+    verify_process: Callable[[int], None]
+
+    def __post_init__(self) -> None:
+        _need(self.root == dependency_bundle_root(self.digest)
+              and callable(self.verify_artifact) and callable(self.verify_process),
+              "DEPENDENCY_PROOF")
+
+
+def pinned_binding(
+    component: str, unit: str, commit: str, *, dependency_digest: str | None = None,
+) -> bytes:
     # The native producer already uses a whole pinned unit, not a legacy
     # drop-in. Never permit two competing bindings for the same writer.
     _need(component != "MARKET_SOURCE", "FULL_UNIT_BINDING_REQUIRED")
@@ -291,6 +314,14 @@ def pinned_binding(component: str, unit: str, commit: str) -> bytes:
         pythonpath = ":".join(str(root / p) for p in (
             "src", "operations/connectivity", "operations/monitoring",
         ))
+    command = f"{root / '.venv/bin/python'} -B {root / entry}{args}"
+    if dependency_digest is not None:
+        bundle = dependency_bundle_root(dependency_digest)
+        pythonpath += ":" + str(bundle / "usr/lib/python3.12/site-packages")
+        # Explicit env assignment wins over the retained release.env. -S/-P
+        # exclude implicit site and script/current-directory search paths.
+        command = (f"/usr/bin/env PYTHONPATH={pythonpath} {bundle / 'usr/bin/python'}"
+                   f" -B -S -P {root / entry}{args}")
     # EnvironmentFile is appended after the legacy shared env: exact component
     # commit and PYTHONPATH are carried by its immutable non-secret release.env.
     # No credentials, user, privileges, service dependencies or sandbox change.
@@ -300,7 +331,7 @@ def pinned_binding(component: str, unit: str, commit: str) -> bytes:
         f"Environment=PYTHONPATH={pythonpath}\n"
         f"EnvironmentFile={root / 'release.env'}\n"
         "ExecStart=\n"
-        f"ExecStart={root / '.venv/bin/python'} -B {root / entry}{args}\n"
+        f"ExecStart={command}\n"
     ).encode("ascii")
 
 
@@ -327,6 +358,14 @@ class ComponentActuator(Protocol):
     def verify_scope(self) -> None: ...
     def verify_rollback_scope(self) -> None: ...
     def verify_neighbors(self, prior: object) -> None: ...
+
+
+class RegistryTransition(Protocol):
+    """Controller-owned registry lifecycle under the existing release lock."""
+
+    def begin(self) -> None: ...
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
 
 
 def _switch(
@@ -363,6 +402,7 @@ def transition_component(
     exercise_rollback: bool = True,
     accept: Callable[[], None] | None = None,
     scope_only: bool = False,
+    registry: RegistryTransition | None = None,
 ) -> str:
     """One bounded deploy/rollback transaction; unknown state never retried.
 
@@ -372,6 +412,10 @@ def transition_component(
     runs the real component behavior/stability proof under the same transaction.
     Acceptance failure must restore the exact prior binding and activity state.
     Omitting it is preparation/testing only, never a completed release.
+    Registry activation requires acceptance and an independently attested prior
+    graph. Its fence covers physical switching, rehearsal and rollback.
+    Commit is outside the mechanical rollback handler: an unknown database
+    outcome must never cause another physical switch.
     """
     def durable(phase: str) -> None:
         try:
@@ -379,6 +423,7 @@ def transition_component(
         except Exception:
             raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
 
+    _need(registry is None or accept is not None, "REGISTRY_ACCEPTANCE_REQUIRED")
     if scope_only:
         _need(isinstance(io, SystemdComponentBindings)
               and (io.units == ("cripta-universal-entry-observer.service",)
@@ -390,6 +435,10 @@ def transition_component(
               "SCOPE_VERIFICATION_OWNER")
     prior = io.before()
     durable("COMPONENT_PREPARED")
+    if registry is not None:
+        durable("COMPONENT_REGISTRY_PREPARE_INTENT")
+        registry.begin()
+        durable("COMPONENT_REGISTRY_FENCED")
     try:
         _switch(io, durable, to_candidate=True, scope_only=scope_only)
         io.verify_neighbors(prior)
@@ -409,8 +458,9 @@ def transition_component(
         else:
             io.verify_signed()
         io.verify_neighbors(prior)
-        durable("COMPONENT_RUNTIME_ACCEPTED")
-        return "COMPONENT_RUNTIME_ACCEPTED"
+        if registry is None:
+            durable("COMPONENT_RUNTIME_ACCEPTED")
+            return "COMPONENT_RUNTIME_ACCEPTED"
     except _JournalUnavailable:
         # Losing the durable intent ledger is not permission to issue another
         # service command. Preserve the physical state for reconciliation.
@@ -425,6 +475,9 @@ def transition_component(
             durable("COMPONENT_FAILURE_RECONCILED")
             _switch(io, durable, to_candidate=False, scope_only=scope_only)
             io.verify_neighbors(prior)
+            if registry is not None:
+                registry.rollback()
+                durable("COMPONENT_REGISTRY_ROLLBACK_VERIFIED")
             durable("COMPONENT_ROLLBACK_VERIFIED")
         except _JournalUnavailable:
             raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
@@ -432,6 +485,22 @@ def transition_component(
             durable("COMPONENT_ROLLBACK_CAUSE:" + _failure_code(rollback_exc))
             raise ComponentTransitionBlocked("COMPONENT_ROLLBACK_NOT_VERIFIED") from None
         raise ComponentTransitionBlocked("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from None
+
+    # The actuator is already accepted; do not roll it back on a lost DB reply.
+    assert registry is not None
+    try:
+        durable("COMPONENT_REGISTRY_ACTIVATION_INTENT")
+        registry.commit()
+        durable("COMPONENT_REGISTRY_ACTIVATED")
+        durable("COMPONENT_RUNTIME_ACCEPTED")
+    except _JournalUnavailable:
+        raise ComponentTransitionBlocked("COMPONENT_JOURNAL_UNVERIFIED") from None
+    except Exception:
+        durable("COMPONENT_REGISTRY_ACTIVATION_OUTCOME_UNKNOWN")
+        raise ComponentTransitionBlocked(
+            "COMPONENT_TRANSITION_REGISTRY_ACTIVATION_OUTCOME_UNKNOWN"
+        ) from None
+    return "COMPONENT_RUNTIME_ACCEPTED"
 
 
 class SystemdComponentBindings:
@@ -443,6 +512,7 @@ class SystemdComponentBindings:
     """
 
     restart_dependents: tuple[str, ...] = ()
+    _dependency_proof: SealedDependencyProof | None = None
 
     def __init__(
         self, *, component: str, units: tuple[str, ...], commit: str,
@@ -455,6 +525,7 @@ class SystemdComponentBindings:
         scope_check: Callable[[], None] | None = None,
         restart_dependents: tuple[str, ...] = (),
         dependent_identity: Callable[[str], str] | None = None,
+        sealed_dependency: SealedDependencyProof | None = None,
     ) -> None:
         _need(os.name == "posix" and os.geteuid() == 0, "ROOT_REQUIRED")
         self.units = component_units(component, units)
@@ -478,9 +549,29 @@ class SystemdComponentBindings:
         ), "DEPENDENT_RESTART_PROOF_MISSING")
         self._dependent_identity = dependent_identity
         self._dependent_baseline: dict[str, str] = {}
+        _need(sealed_dependency is None or (
+            isinstance(sealed_dependency, SealedDependencyProof)
+            and not isinstance(self, FullUnitComponentBindings)
+        ), "DEPENDENCY_PROOF")
+        self._dependency_proof = sealed_dependency
         self.bindings = self._build_bindings(component, commit, previous)
         self._preflight = preflight
         self._loaded_check = loaded_check
+        if sealed_dependency is not None:
+            proof = sealed_dependency
+
+            def checked(unit: str, candidate: bool) -> None:
+                if not candidate:
+                    loaded_check(unit, False)
+                    return
+                before = self._state(unit)
+                _need(before["ActiveState"] == "active" and int(before["MainPID"]) > 0,
+                      "DEPENDENCY_PROCESS_IDENTITY")
+                loaded_check(unit, True)
+                proof.verify_process(int(before["MainPID"]))
+                _need(self._state(unit) == before, "DEPENDENCY_PROCESS_DRIFT")
+
+            self._loaded_check = checked
         self._signed_check = signed_check
         self._scope_check = scope_check
         self._neighbor_check = neighbor_check
@@ -489,7 +580,11 @@ class SystemdComponentBindings:
         self, component: str, commit: str, previous: Mapping[str, bytes | None],
     ) -> tuple[UnitBinding, ...]:
         return tuple(UnitBinding(
-            unit, previous[unit], pinned_binding(component, unit, commit)
+            unit, previous[unit], pinned_binding(
+                component, unit, commit,
+                dependency_digest=(self._dependency_proof.digest
+                                   if self._dependency_proof is not None else None),
+            )
         ) for unit in self.units)
 
     @staticmethod
@@ -567,6 +662,8 @@ class SystemdComponentBindings:
     def before(self) -> object:
         self._verify_stop_scope()
         prior = self._preflight()
+        if self._dependency_proof is not None:
+            self._dependency_proof.verify_artifact()
         for binding in self.bindings:
             _need(self._read(self._path(binding.unit)) == binding.prior, "PRIOR_BINDING_DRIFT")
             state = self._state(binding.unit)
@@ -631,6 +728,8 @@ class SystemdComponentBindings:
 
     def switch(self, *, to_candidate: bool) -> None:
         self.prove_stopped()
+        if to_candidate and self._dependency_proof is not None:
+            self._dependency_proof.verify_artifact()
         for binding in self.bindings:
             path = self._path(binding.unit)
             before = self._read(path)
@@ -706,6 +805,8 @@ class SystemdComponentBindings:
             return
 
     def start_owned(self, *, candidate: bool) -> None:
+        if candidate and self._dependency_proof is not None:
+            self._dependency_proof.verify_artifact()
         for unit in self.units:
             if self._expected_running(unit, candidate=candidate):
                 self._ctl("start", unit)

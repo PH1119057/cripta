@@ -770,3 +770,117 @@ def test_selector_rejects_unreviewed_paths_and_authority(extra):
     request = {"schema_version": 4, "component": "PRIVATE_RUNTIME", "request_sha256": "a"*64}
     with pytest.raises(RuntimeError, match="SELECTED_COMPONENT_"):
         host._component_selector(json.dumps({**request, **extra}).encode())
+
+
+@pytest.fixture
+def registry_delivery_admission(monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    root = Path("/srv/cripta/components")
+    checks = []
+    monkeypatch.setattr(host, "_COMPONENTS", root)
+    monkeypatch.setattr(host.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=109))
+
+    def protected(path, *, directory=False):
+        assert directory
+        checks.append(path)
+        return SimpleNamespace(st_gid=109, st_mode=stat.S_IFDIR | 0o750)
+
+    monkeypatch.setattr(host, "_protected", protected)
+    return root, checks
+
+
+def test_registry_delivery_requires_fixed_root_and_protected_ancestors(
+    registry_delivery_admission,
+):
+    root, checks = registry_delivery_admission
+    assert host._registry_delivery_root() == (root / "registry-receipts", 109)
+    assert checks == [Path("/"), Path("/srv"), Path("/srv/cripta"), root,
+                      root / "registry-receipts"]
+
+
+@pytest.mark.parametrize("fault", ["missing", "ancestor", "wrong_group", "wrong_mode"])
+def test_registry_delivery_admission_fails_closed(
+    registry_delivery_admission, monkeypatch, fault,
+):
+    import stat
+    from types import SimpleNamespace
+
+    root, _ = registry_delivery_admission
+    good = host._protected
+
+    def protected(path, **kwargs):
+        if fault == "missing" and path == root / "registry-receipts":
+            raise FileNotFoundError(path)
+        if fault == "ancestor" and path == root.parent:
+            raise RuntimeError("COMPONENT_HOST_PROTECTED_PATH")
+        if path == root / "registry-receipts":
+            if fault == "wrong_group":
+                return SimpleNamespace(st_gid=0, st_mode=stat.S_IFDIR | 0o750)
+            if fault == "wrong_mode":
+                return SimpleNamespace(st_gid=109, st_mode=stat.S_IFDIR | 0o755)
+        return good(path, **kwargs)
+
+    monkeypatch.setattr(host, "_protected", protected)
+    with pytest.raises((FileNotFoundError, RuntimeError),
+                       match="registry-receipts|PROTECTED_PATH|REGISTRY_DELIVERY_ROOT"):
+        host._registry_delivery_root()
+
+
+def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    source = Path(host.__file__).resolve().parents[2]
+    state = tmp_path / "state"
+    state.mkdir()
+    closure = state / "component-verified-test"
+    closure.mkdir()
+    journal = state / "component-registry"
+    journal.mkdir(mode=0o700)
+    lock = tmp_path / "release.lock"
+    lock.touch()
+    delivery = tmp_path / "registry-receipts"
+    delivery.mkdir(mode=0o750)
+    main = "a" * 40
+    names = (
+        "bybit_workbench.component_compatibility_registry",
+        "component_registry_receipts", "component_registry_writer",
+        "component_registry_peer", "component_dependency_closure",
+    )
+    for name in names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def protected(path, *, directory=False):
+        info = path.stat()
+        assert path.is_dir() == directory
+        return SimpleNamespace(st_gid=0, st_mode=info.st_mode,
+                               st_dev=info.st_dev, st_ino=info.st_ino)
+
+    def git(action, spec):
+        assert action == "show" and spec.startswith(main + ":")
+        return (source / spec.split(":", 1)[1]).read_bytes()
+
+    monkeypatch.setattr(host, "__file__", str(closure / "component_release_host.py"))
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", protected)
+    monkeypatch.setattr(host, "_registry_delivery_root", lambda: (delivery, 109))
+    monkeypatch.setattr(host.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected child"))
+    checks = []
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        adapter = host._load_registry_writer(
+            main, git, lambda: checks.append("source"), state, lock, fd,
+        )
+        store = adapter._writer.receipts
+        assert store.root == journal and store.owner_uid == 0
+        assert store.delivery.root == delivery and store.delivery.reader_gid == 109
+        assert store.delivery.owner_uid == 0
+        assert adapter.parent == host._COMPONENTS / "dependencies"
+        assert checks == ["source", "source"]
+        assert not list(journal.iterdir()) and not list(delivery.iterdir())
+    finally:
+        os.close(fd)
+        for name in names:
+            sys.modules.pop(name, None)

@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         return _stop("C2_PG16_SOURCE_LOCK_ROLE_FAILED")
 
     # Same physically isolated PG16 cluster, independent original-schema check:
-    # actual 66 SQL migrations from the canonical GitHub CI workflow and
+    # actual 67 SQL migrations from the canonical GitHub CI workflow and
     # original private_runtime prestart-recovery query under test role cripta.
     from operations.infrastructure.p90_causal_fullschema_865 import run_full_schema
 

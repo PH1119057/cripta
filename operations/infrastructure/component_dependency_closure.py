@@ -18,9 +18,12 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    from component_release_runtime import SealedDependencyProof
 
 _MANIFEST = "DEPENDENCY_MANIFEST.json"
 _PYTHON = "usr/bin/python3.12"
@@ -396,3 +399,141 @@ def verify_loaded(root: Path, pid: int) -> None:
                 mapped.add(path)
     _need({root / _LOADER, root / _PYTHON} <= mapped
           and _ticks(proc) == ticks, "LOADED_IDENTITY")
+
+
+class DependencyRegistryWriter:
+    """Controller admission around the existing registry writer, no new DB actor."""
+
+    def __init__(self, writer: Any, parent: Path, *, owner_uid: int = 0):
+        self._writer = writer
+        self.parent = parent
+        self.owner_uid = owner_uid
+
+    def prepare_dependency(self, source: Path, raw: bytes, expected: str) -> Path:
+        return prepare_bundle(source, self.parent, raw, expected, owner_uid=self.owner_uid)
+
+    def prepare_reviewed_packages(
+        self, cache: Path, raw: bytes, expected: str, recipe_raw: bytes, recipe_digest: str,
+    ) -> Path:
+        return materialize_packages(
+            cache, self.parent, raw, expected, recipe_raw, recipe_digest,
+            owner_uid=self.owner_uid,
+        )
+
+    def binding_proof(self, expected: str) -> SealedDependencyProof:
+        """Bind an exact reviewed bundle to the existing mechanical actuator."""
+        from component_release_runtime import SealedDependencyProof, dependency_bundle_root
+
+        root = dependency_bundle_root(expected)
+        _need(self.parent == root.parent, "BINDING_PARENT")
+
+        def artifact() -> None:
+            _need(verify_bundle(self.parent, expected, owner_uid=self.owner_uid) == root,
+                  "BINDING_ROOT")
+
+        def process(pid: int) -> None:
+            verify_loaded(root, pid)
+
+        artifact()
+        return SealedDependencyProof(expected, root, artifact, process)
+
+    def _roots(self, index: bytes | None) -> dict[str, Path]:
+        if index is None:
+            return {}
+        return {
+            component: verify_bundle(
+                self.parent, member["release"]["dependency_closure_digest"],
+                owner_uid=self.owner_uid,
+            )
+            for component, member in json.loads(index)["members"].items()
+        }
+
+    def _loaded(self, index: bytes | None, pids: Mapping[str, tuple[int, ...]]) -> None:
+        roots = self._roots(index)
+        flat = [pid for group in pids.values() for pid in group]
+        _need(set(pids) == set(roots) and all(pids.values()) and len(flat) == len(set(flat)),
+              "PROCESS_SCOPE")
+        for component, root in roots.items():
+            for pid in pids[component]:
+                verify_loaded(root, pid)
+
+    def prepare(self, plan: Any) -> str:
+        self._roots(plan.index)
+        return self._writer.prepare(plan)
+
+    def begin_activation(self, plan: Any) -> bytes:
+        self._roots(plan.index)
+        return self._writer.begin_activation(plan)
+
+    def activate(
+        self, plan: Any, *, verified_physical_index: bytes,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        _need(plan.index == verified_physical_index, "PHYSICAL_INDEX")
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.activate(plan, verified_physical_index=verified_physical_index)
+
+    def reconcile(
+        self, *, verified_physical_index: bytes | None,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.reconcile(verified_physical_index=verified_physical_index)
+
+    def transition_activation(
+        self, plan: Any, readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ) -> RegistryActivation:
+        return RegistryActivation(self, plan, readback)
+
+
+class RegistryActivation:
+    """Bind the existing registry writer to the existing mechanical transaction.
+
+    The trusted controller holds the release lock and supplies independent
+    physical readback (artifact, units, loaded process identity and index).
+    Only an already attested pinned prior graph is supported here. Legacy
+    backfill and runtime receipt distribution remain separate prerequisites.
+    """
+
+    def __init__(
+        self, adapter: DependencyRegistryWriter, plan: Any,
+        readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ):
+        self.adapter = adapter
+        self.plan = plan
+        self.readback = readback
+        self.prior: bytes | None = None
+
+    def begin(self) -> None:
+        _need(self.prior is None, "TRANSITION_ALREADY_BEGUN")
+        prior, pids = self.readback()
+        _need(prior == self.adapter._writer.receipts.active()
+              and json.loads(prior)["generation_id"] == self.plan.previous_generation,
+              "TRANSITION_PRIOR")
+        self.adapter._loaded(prior, pids)
+        self.prior = prior
+        self.adapter.prepare(self.plan)
+        self.adapter.begin_activation(self.plan)
+
+    def commit(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+        try:
+            result = self.adapter.activate(
+                self.plan, verified_physical_index=index, loaded_pids=pids,
+            )
+        except Exception:
+            # A lost response is not evidence of a failed database commit.
+            # Re-read physical selection and reconcile; never replay activation.
+            index, pids = self.readback()
+            _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+            result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
+
+    def rollback(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.prior, "TRANSITION_ROLLBACK_PHYSICAL")
+        result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "NOT_ACTIVATED", "TRANSITION_ROLLBACK_UNVERIFIED")
