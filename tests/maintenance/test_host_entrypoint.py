@@ -68,11 +68,13 @@ def test_interlock_excludes_controller_and_second_installer(tmp_path):
     lock = tmp_path / 'lock'
     lock.touch(mode=0o600)
     manager = MagicMock()
-    manager.show.return_value = {'ActiveState': 'activating', 'MainPID': '42'}
+    manager.show.return_value = {'ActiveState': 'activating', 'MainPID': '42',
+                                 'ControlPID': '0', 'Job': '12'}
     with pytest.raises(ReleaseBlocked, match='LEGACY_CONTROLLER_ACTIVE'), global_interlock(
             manager, lock):
         pytest.fail('active controller admitted')
-    manager.show.return_value = {'ActiveState': 'inactive', 'MainPID': '0'}
+    manager.show.return_value = {'ActiveState': 'inactive', 'MainPID': '0',
+                                 'ControlPID': '0', 'Job': ''}
     with global_interlock(manager, lock), pytest.raises(
             ReleaseBlocked, match='LEGACY_RELEASE_LOCKED'), global_interlock(manager, lock):
         pytest.fail('concurrent installer admitted')
@@ -143,3 +145,19 @@ def test_stage_legacy_seals_exact_file_manifest(tmp_path):
             'sha256': hashlib.sha256(data).hexdigest(), 'mode': 0o444, 'uid': 0, 'gid': 0}
     with pytest.raises(ReleaseBlocked, match='LEGACY_ARCHIVE_FILE_SET'):
         entry.stage_legacy(tmp_path / 'invalid', {})
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='exact root-owned lock fixture')
+def test_terminal_failed_controller_is_not_active_writer(tmp_path):
+    lock = tmp_path / 'lock'
+    lock.touch(mode=0o600)
+    manager = MagicMock()
+    state = {'ActiveState': 'failed', 'MainPID': '0', 'ControlPID': '0', 'Job': ''}
+    manager.show.return_value = state
+    with global_interlock(manager, lock):
+        pass
+    for key, value in (('MainPID', '42'), ('ControlPID', '43'), ('Job', '12')):
+        manager.show.return_value = {**state, key: value}
+        with pytest.raises(ReleaseBlocked, match='LEGACY_CONTROLLER_ACTIVE'), global_interlock(
+                manager, lock):
+            pytest.fail('live or queued writer admitted')
