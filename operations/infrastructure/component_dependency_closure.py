@@ -20,7 +20,10 @@ import time
 import zipfile
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    from component_release_runtime import SealedDependencyProof
 
 _MANIFEST = "DEPENDENCY_MANIFEST.json"
 _PYTHON = "usr/bin/python3.12"
@@ -416,6 +419,23 @@ class DependencyRegistryWriter:
             cache, self.parent, raw, expected, recipe_raw, recipe_digest,
             owner_uid=self.owner_uid,
         )
+
+    def binding_proof(self, expected: str) -> SealedDependencyProof:
+        """Bind an exact reviewed bundle to the existing mechanical actuator."""
+        from component_release_runtime import SealedDependencyProof, dependency_bundle_root
+
+        root = dependency_bundle_root(expected)
+        _need(self.parent == root.parent, "BINDING_PARENT")
+
+        def artifact() -> None:
+            _need(verify_bundle(self.parent, expected, owner_uid=self.owner_uid) == root,
+                  "BINDING_ROOT")
+
+        def process(pid: int) -> None:
+            verify_loaded(root, pid)
+
+        artifact()
+        return SealedDependencyProof(expected, root, artifact, process)
 
     def _roots(self, index: bytes | None) -> dict[str, Path]:
         if index is None:

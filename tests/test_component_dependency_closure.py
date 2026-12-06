@@ -74,6 +74,36 @@ class ClosureTests(unittest.TestCase):
         with self.assertRaisesRegex(dep.DependencyClosureBlocked, "FILE_BYTES"):
             self.seal()
 
+    def test_binding_proof_checks_real_seal_and_exact_process(self):
+        import component_release_runtime as runtime
+
+        destination = self.root / "dependencies"
+        self.parent.rename(destination)
+        self.parent = destination
+        root = self.seal()
+        adapter = dep.DependencyRegistryWriter(Mock(), self.parent, owner_uid=self.uid)
+        with patch.object(runtime, "_COMPONENT_ROOT", self.root):
+            proof = adapter.binding_proof(self.digest)
+            self.assertEqual(proof.root, root)
+            proof.verify_artifact()
+            with patch.object(dep, "verify_loaded") as verify:
+                proof.verify_process(42)
+                verify.assert_called_once_with(root, 42)
+            file = root / "usr/bin/python3.12"
+            file.chmod(0o755)
+            with self.assertRaisesRegex(dep.DependencyClosureBlocked, "FILE_MODE"):
+                proof.verify_artifact()
+            file.chmod(0o555)
+
+    def test_binding_proof_rejects_noncanonical_parent(self):
+        import component_release_runtime as runtime
+
+        self.seal()
+        adapter = dep.DependencyRegistryWriter(Mock(), self.parent, owner_uid=self.uid)
+        with patch.object(runtime, "_COMPONENT_ROOT", self.root):
+            with self.assertRaisesRegex(dep.DependencyClosureBlocked, "BINDING_PARENT"):
+                adapter.binding_proof(self.digest)
+
     def test_external_symlink_and_hardlink(self):
         path = self.source / "usr/bin/python3.12"
         path.unlink()
