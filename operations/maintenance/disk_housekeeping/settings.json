@@ -7,6 +7,7 @@
     "emergency_usage_pct": 95,
     "monitoring_interval_seconds": 60,
     "emergency_reserve_mib": 1024,
-    "predictive_maintenance": true
+    "predictive_maintenance": true,
+    "diagnostics_interval_seconds": 900
   }
 }

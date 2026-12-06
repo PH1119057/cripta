@@ -1,0 +1,12 @@
+[Unit]
+Description=CRIPTA disk housekeeping monitor scheduling tick
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/disk_housekeeping/deployment.pending
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=false
+Unit=cripta-disk-housekeeping.service
+
+[Install]
+WantedBy=timers.target

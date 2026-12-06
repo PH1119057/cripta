@@ -1,0 +1,27 @@
+# Disk housekeeping monitor
+
+Independent MAINTENANCE component, not a trading runtime owner.
+
+- The timer is a one-minute scheduling tick. The actual sampling and full audit
+  intervals come from settings.json; a longer interval is rounded to the next
+  tick. Every invocation validates the configuration before any state write.
+- Full diagnostics run at the configured interval (initially 900 seconds) and
+  on transition into maintenance. The last successful detailed report survives
+  diagnostic failures. Only two bounded snapshots are retained, no history
+  archive. The previous lightweight sample preserves the maintenance latch.
+- The installed source payload must be immutable, with the existing execution
+  fence. Provision a separately managed /etc/cripta/disk-housekeeping.json
+  from the reviewed initial settings as root:cripta 0640, not writable by
+  the runtime actor. Do not overwrite existing operator settings at upgrade.
+- The systemd service actor is cripta:cripta. StateDirectory creates the exact
+  /var/lib/cripta/disk_housekeeping leaf (0750), whose parent must already be
+  verified cripta:cripta. The monitor writes only latest.json, diagnostics.json
+  and their own atomic temporary files, each limited to 2 MiB. State-directory
+  flock prevents overlapping invocations. It cannot create arbitrary directories.
+- The service does not authorize a compaction, change DB grants, delete data,
+  pause retention, or manipulate other services. All reported requests are
+  authorized=false. A future execution component must consume fresh evidence
+  and enforce the operation-specific gates independently.
+- Installation and timer activation are separate operations. The current
+  retention-specific legacy binding is not an initial-install adapter for
+  this component. No installation or activation is implied by this source.
