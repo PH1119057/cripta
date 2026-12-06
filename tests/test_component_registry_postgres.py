@@ -472,3 +472,47 @@ def test_fixed_peer_commits_and_transport_loss_reconciles(registry_writer):
     writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
     assert writer.reconcile(verified_physical_index=second.index) == "ACTIVATED"
     assert writer.receipts.active() == second.index
+
+
+def test_writer_requires_delivered_fence_before_commit(registry_writer):
+    import json
+    import os
+
+    from component_registry_receipts import ReceiptBlocked, RuntimeReceiptDirectory
+
+    writer = registry_writer
+    root = writer.receipts.root / "runtime-projection"
+    root.mkdir(mode=0o750)
+    root.chmod(0o750)
+    delivery = RuntimeReceiptDirectory(root, owner_uid=os.geteuid(), reader_gid=os.getegid())
+    writer.receipts.delivery = delivery
+    first = registry_plan("delivery-g1")
+    writer.prepare(first)
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
+    old = json.loads(first.index)["members"]["consumer"]["release"]
+    assert delivery.read_component("consumer", old, db_member=None, db_unavailable=True)[
+        "control_plane"] == "DEGRADED_DB_UNAVAILABLE"
+
+    second = registry_plan("delivery-g2", "delivery-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+    with pytest.raises(ReceiptBlocked, match="TRANSITION_AFFECTED"):
+        delivery.read_component("consumer", old, db_member=None, db_unavailable=True)
+    (root / delivery._name("consumer")).unlink()
+    with pytest.raises(ReceiptBlocked, match="DELIVERY_FENCE_INCOMPLETE"):
+        writer.activate(second, verified_physical_index=second.index)
+    assert writer.receipts.pending() is not None
+    with writer.database._transaction() as db:
+        assert active(db) == [("delivery-g1",)]
+        assert db.execute(
+            "SELECT state FROM component_registry.deployment_generation "
+            "WHERE generation_id='delivery-g2'"
+        ).fetchone() == ("PREPARED",)
+    assert writer.reconcile(verified_physical_index=first.index) == "NOT_ACTIVATED"
+    writer.begin_activation(second)
+    assert writer.activate(second, verified_physical_index=second.index) == "ACTIVATED"
+    assert writer.receipts.pending() is None
+    member = {"generation_id": "delivery-g2", **json.loads(second.index)["members"]["consumer"]}
+    assert delivery.read_component("consumer", old, db_member=member)[
+        "control_plane"] == "VERIFIED_DB_SELECTION"
