@@ -1,0 +1,62 @@
+name: maintenance-disk-housekeeping
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'operations/maintenance/disk_housekeeping/**'
+      - 'tests/maintenance/disk_housekeeping/**'
+      - '.github/workflows/maintenance-disk-housekeeping.yml'
+  pull_request:
+    paths:
+      - 'operations/maintenance/disk_housekeeping/**'
+      - 'tests/maintenance/disk_housekeeping/**'
+      - '.github/workflows/maintenance-disk-housekeeping.yml'
+permissions:
+  contents: read
+jobs:
+  disk-audit-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cripta
+          POSTGRES_PASSWORD: audit-fixture-only
+          POSTGRES_DB: cripta
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd 'pg_isready -U cripta -d cripta'
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CRIPTA_DISK_AUDIT_TEST_DSN: 'host=127.0.0.1 port=5432 dbname=cripta user=cripta password=audit-fixture-only'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'pytest>=8,<10' 'psycopg[binary]>=3.1,<4'
+      - name: Create isolated fixtures
+        run: |
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ['CRIPTA_DISK_AUDIT_TEST_DSN'], autocommit=True) as c:
+              c.execute('CREATE SCHEMA analytics')
+              c.execute('CREATE TABLE audit_fixture (id int)')
+              c.execute('CREATE TABLE analytics.market_minutes (id int, data text)')
+              c.execute("INSERT INTO analytics.market_minutes SELECT i, repeat('x',100) FROM generate_series(1,1000) i")
+              c.execute('DELETE FROM analytics.market_minutes WHERE id < 900')
+          PY
+      - run: python -m pytest -q tests/maintenance/disk_housekeeping
+      - name: Read-only bloat probe against disposable contrib extension
+        run: |
+          python - <<'PY'
+          import os, psycopg
+          with psycopg.connect(os.environ['CRIPTA_DISK_AUDIT_TEST_DSN'], autocommit=True) as c:
+              c.execute('CREATE EXTENSION pgstattuple')
+          PY
+          CRIPTA_DISK_AUDIT_EXPECT_EXTENSION=1 python -m pytest -q tests/maintenance/disk_housekeeping -k pg16
