@@ -1,8 +1,9 @@
 """Directed resolver regression; synthetic contracts, never runtime claims."""
 from __future__ import annotations
 
+import copy
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from bybit_workbench.component_compatibility_registry import (
     ActiveSelection,
@@ -13,6 +14,7 @@ from bybit_workbench.component_compatibility_registry import (
     RegistryIdentityError,
     RequiredContract,
     ResolutionState,
+    resolve_receipt_input,
     resolve_required_inputs,
 )
 
@@ -160,3 +162,76 @@ class DirectedCompatibilityTests(unittest.TestCase):
             replace(self.provider, artifact_digest="not-a-digest")
         with self.assertRaises(RegistryIdentityError):
             replace(self.req, schema_behavior_digest="not-a-digest")
+
+    def receipt(self):
+        decision = self.resolve()[0]
+        return {
+            "schema": 1, "generation_id": GEN, "release": asdict(self.consumer),
+            "resolutions": [{
+                "requirement": asdict(decision.requirement), "state": decision.state.value,
+                "reason": decision.reason, "provider": asdict(self.provider),
+                "provider_contract": asdict(self.provision),
+            }],
+        }
+
+    def receipt_input(self, receipt, requirement=None):
+        return resolve_receipt_input(
+            receipt=receipt, consumer=self.consumer, requirement=requirement or self.req,
+        )
+
+    def test_selected_receipt_only_checks_declared_lane(self):
+        receipt = self.receipt()
+        expected = self.resolve()[0]
+        unrelated = copy.deepcopy(receipt["resolutions"][0])
+        unrelated["requirement"]["requirement_id"] = "unrelated"
+        unrelated["state"] = "invalid"
+        unrelated["provider"] = None
+        receipt["resolutions"].append(unrelated)
+        self.assertEqual(self.receipt_input(receipt), expected)
+
+    def test_selected_receipt_missing_ambiguous_and_drift(self):
+        receipt = self.receipt()
+        self.assertEqual(self.receipt_input({**receipt, "resolutions": []}).reason,
+                         "RECEIPT_REQUIREMENT_MISSING")
+        self.assertEqual(self.receipt_input({
+            **receipt, "resolutions": receipt["resolutions"] * 2,
+        }).reason, "RECEIPT_REQUIREMENT_AMBIGUOUS")
+        changed = replace(self.req, schema_behavior_digest="2"*64)
+        self.assertEqual(self.receipt_input(receipt, changed).reason,
+                         "RECEIPT_REQUIREMENT_DRIFT")
+        for key, value in (("release", asdict(self.provider)), ("generation_id", "")):
+            with self.assertRaisesRegex(RegistryIdentityError, "CONSUMER_IDENTITY"):
+                self.receipt_input({**receipt, key: value})
+
+    def test_selected_receipt_rejects_invalid_provider_proof(self):
+        changes = [
+            ("provider", "component_id", "foreign"),
+            ("provider", "release_id", "foreign"),
+            ("provider_contract", "contract_id", "different"),
+            ("provider_contract", "schema_behavior_digest", "2"*64),
+            ("provider_contract", "version", asdict(V2)),
+            ("provider_contract", "version", None),
+            ("provider_contract", "version", {"major": True, "minor": 0, "patch": 0}),
+        ]
+        for object_key, field, value in changes:
+            with self.subTest(field=field, value=value):
+                receipt = self.receipt()
+                receipt["resolutions"][0][object_key][field] = value
+                result = self.receipt_input(receipt)
+                self.assertEqual(result.state, ResolutionState.BLOCKED_INPUT_CONTRACT)
+                self.assertEqual(result.reason, "RECEIPT_PROVIDER_PROOF_INVALID")
+
+    def test_selected_receipt_preserves_typed_block_and_optional_degradation(self):
+        for optional in (False, True):
+            requirement = replace(self.req, optional=optional)
+            result = self.resolve(requirements=[requirement], provided=[])[0]
+            receipt = self.receipt()
+            receipt["resolutions"] = [{
+                "requirement": asdict(requirement), "state": result.state.value,
+                "reason": result.reason, "provider": asdict(self.provider),
+                "provider_contract": None,
+            }]
+            observed = self.receipt_input(receipt, requirement)
+            self.assertEqual(observed.state, result.state)
+            self.assertEqual(observed.reason, result.reason)
+            self.assertIsNone(observed.provider_contract)

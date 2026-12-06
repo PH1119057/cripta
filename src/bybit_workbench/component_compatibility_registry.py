@@ -8,9 +8,10 @@ row, or authorize a financial action. It never reads downstream consumers.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, dataclass
 from enum import StrEnum
+from typing import Any
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -237,3 +238,76 @@ def resolve_required_inputs(
     contracts = tuple(provided)
     return tuple(_resolve_one(generation_id, r, selections, contracts)
                  for r in sorted(inputs, key=lambda r: r.requirement_id))
+
+def resolve_receipt_input(
+    *, receipt: Mapping[str, Any], consumer: ComponentRelease,
+    requirement: RequiredContract,
+) -> CompatibilityResolution:
+    """Read one declared lane from an independently verified local receipt.
+
+    The caller must first verify the selected receipt, loaded identity and
+    database selection (or report explicit degraded offline control-plane
+    status). This function never reads the graph, trusts a downstream version,
+    or establishes financial authorization, input freshness or actual source
+    provenance. A caller cannot use a missing declaration as compatibility.
+    """
+    generation = receipt.get("generation_id")
+    _need(_identifier(generation) and receipt.get("schema") == 1
+          and receipt.get("release") == asdict(consumer)
+          and requirement.component_id == consumer.component_id
+          and requirement.release_id == consumer.release_id, "CONSUMER_IDENTITY")
+
+    def denied(reason: str) -> CompatibilityResolution:
+        return CompatibilityResolution(
+            generation, requirement, ResolutionState.DEGRADED if requirement.optional else
+            ResolutionState.BLOCKED_INPUT_CONTRACT, reason,
+        )
+
+    resolutions = receipt.get("resolutions")
+    if not isinstance(resolutions, list):
+        return denied("RECEIPT_RESOLUTIONS_INVALID")
+    # Select by the local requirement identity, not by provider version alone.
+    # Rows for other lanes never participate in this resolution.
+    matches = [
+        row for row in resolutions
+        if isinstance(row, dict) and isinstance(row.get("requirement"), dict)
+        and row["requirement"].get("requirement_id") == requirement.requirement_id
+    ]
+    if len(matches) != 1:
+        return denied("RECEIPT_REQUIREMENT_MISSING" if not matches else
+                      "RECEIPT_REQUIREMENT_AMBIGUOUS")
+    row = matches[0]
+    if row["requirement"] != asdict(requirement):
+        return denied("RECEIPT_REQUIREMENT_DRIFT")
+    if row.get("state") != ResolutionState.COMPATIBLE:
+        expected = (ResolutionState.DEGRADED if requirement.optional else
+                    ResolutionState.BLOCKED_INPUT_CONTRACT)
+        reason = row.get("reason")
+        if row.get("state") == expected and reason in (
+            "PROVIDER_MISSING", "PROVIDER_AMBIGUOUS", "PROVIDER_GENERATION_STALE",
+            "PROVIDER_RECEIPT_UNVERIFIED", "PROVIDER_RECEIPT_STALE",
+            "PROVIDER_ARTIFACT_IDENTITY_MISMATCH", "PROVIDER_CONTRACT_MISSING",
+            "CONTRACT_VERSION_INCOMPATIBLE", "CONTRACT_DIGEST_MISMATCH",
+            "PROVIDER_CONTRACT_AMBIGUOUS",
+        ) and row.get("provider_contract") is None:
+            return denied(reason)
+        return denied("RECEIPT_RESOLUTION_INVALID")
+    try:
+        provider = ComponentRelease(**row["provider"])
+        proof = dict(row["provider_contract"])
+        version = ContractVersion(**proof.pop("version"))
+        contract = ProvidedContract(version=version, **proof)
+    except (KeyError, TypeError, ValueError):
+        return denied("RECEIPT_PROVIDER_PROOF_INVALID")
+    if (row.get("reason") != "CONTRACT_MATCH"
+            or provider.component_id != requirement.provider_component_id
+            or contract.component_id != provider.component_id
+            or contract.release_id != provider.release_id
+            or contract.contract_id != requirement.contract_id
+            or not requirement.versions.accepts(contract.version)
+            or contract.schema_behavior_digest != requirement.schema_behavior_digest):
+        return denied("RECEIPT_PROVIDER_PROOF_INVALID")
+    return CompatibilityResolution(
+        generation, requirement, ResolutionState.COMPATIBLE, "CONTRACT_MATCH",
+        provider, contract,
+    )
