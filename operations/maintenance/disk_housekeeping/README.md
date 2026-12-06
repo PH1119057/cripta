@@ -25,6 +25,10 @@ Independent MAINTENANCE component, not a trading runtime owner.
   pause retention, or manipulate other services. All reported requests are
   authorized=false. A future execution component must consume fresh evidence
   and enforce the operation-specific gates independently.
-- Installation and timer activation are separate operations. The current
-  retention-specific legacy binding is not an initial-install adapter for
-  this component. No installation or activation is implied by this source.
+- Installation and timer activation are separate operations. The new fixed
+  binding uses the shared Rail and NewTimerAdapter. Installation leaves the
+  timer disabled; explicit activate/deactivate operations control it. The
+  initial rollback removes only exact component unit files, retaining config
+  and snapshots. Deactivate and naturally drain before an executable switch.
+  The sealed first-install controller is separate from the already sealed
+  retention binding. No installation or activation is implied by this source.

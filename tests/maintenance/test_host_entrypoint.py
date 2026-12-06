@@ -161,3 +161,25 @@ def test_terminal_failed_controller_is_not_active_writer(tmp_path):
         with pytest.raises(ReleaseBlocked, match='LEGACY_CONTROLLER_ACTIVE'), global_interlock(
                 manager, lock):
             pytest.fail('live or queued writer admitted')
+
+def test_disk_binding_exact_units_and_payload():
+    from operations.maintenance.disk_housekeeping import binding
+    stage = Path(binding.__file__).parent
+    result = binding.policy(stage)
+    assert result.actor == 'cripta'
+    assert result.fence == binding.FENCE
+    assert set(dict(binding.SPEC.files).values()) == {
+        'audit.py', 'monitor.py', 'settings.json', 'execution_guard.py',
+        binding.SERVICE, binding.TIMER,
+    }
+
+
+def test_disk_binding_refuses_changed_exec(tmp_path):
+    from operations.maintenance.disk_housekeeping import binding
+    stage = Path(binding.__file__).parent
+    for name in (binding.SERVICE, binding.TIMER):
+        (tmp_path / name).write_bytes((stage / name).read_bytes())
+    unit = tmp_path / binding.SERVICE
+    unit.write_bytes(unit.read_bytes().replace(b'/monitor.py', b'/other.py'))
+    with pytest.raises(ReleaseBlocked, match='DISK_MONITOR_COMMAND_MISMATCH'):
+        binding.policy(tmp_path)
