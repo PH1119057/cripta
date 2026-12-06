@@ -15,5 +15,10 @@ automatic candidates. Even a candidate with adequate screening headroom
 has authorized=false. A current tested recovery path, exact signed account
 safety and consumer/lock proof, verified peak scratch/WAL budget and a separate
 approved execution job remain mandatory. No blanket VACUUM FULL or inherited
-one-time authorization. Actual execution and persistent privileged scheduling
-are not provided by this increment.
+one-time authorization. A single-index execution primitive is included and exercised on isolated
+PostgreSQL 16. It checks catalog/physical identity, bounded session settings,
+exact SQL identifiers, all neighboring indexes and constraints before/after,
+and requires a trusted gate provider and durable intent. On an attempted DDL
+failure or post-check failure, it returns OUTCOME_UNKNOWN for reconciliation,
+never automatically retries or drops an index. No production gate provider,
+CLI or persistent privileged scheduling is supplied by this increment.
