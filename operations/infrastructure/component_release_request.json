@@ -1,9 +1,9 @@
 {
   "schema_version": 6,
   "operation": "BIND_SEALED_DEPENDENCY",
-  "component": "ACCOUNT_POSITION_SUB",
+  "component": "OPPORTUNITY_TRACKER",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "92010074bba9fd1e850c31fbe7aca5f2e78f9fbd",
-  "source_sha256": "b8a443163facabccd581a94c9ac0ae7fe406cc770f37f1bfb886e6c9257f77df",
+  "source_commit": "6b7919571881c385032b169df38d3c3e22e8f845",
+  "source_sha256": "8cb0c944400446e30c84a3bffbedbc15b446e0fabab8e40e9b4c8482c140435f",
   "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 }

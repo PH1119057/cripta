@@ -290,6 +290,17 @@ _OWNERS = {
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
     ),
+    "OPPORTUNITY_TRACKER": BindingOwner(
+        "OPPORTUNITY_TRACKER", "cripta-opportunity-tracker.service", "opportunity_tracker",
+        "research/server/monitoring/opportunity_tracker.py",
+        "operations/infrastructure/component_dependency_opportunity_prior.service",
+        None, local_sources=(
+            "src/bybit_workbench/__init__.py",
+            "src/bybit_workbench/market_data/__init__.py",
+            "src/bybit_workbench/market_data/r13_analytics_source.py",
+            "src/bybit_workbench/market_identity.py",
+        ),
+    ),
     "ACCOUNT_POSITION_SUB": BindingOwner(
         "ACCOUNT_POSITION_SUB",
         "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
@@ -621,6 +632,18 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
             "print('BIND_IMPORT_PASS')"
         )
+    elif owner.component == "OPPORTUNITY_TRACKER":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "from bybit_workbench.market_data import r13_analytics_source as source;"
+            "assert Path(source.__file__).resolve()=="
+            "Path(sys.argv[2])/'bybit_workbench/market_data/r13_analytics_source.py';"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['consume_available']) and callable(m['load_active']);"
+            "assert callable(m['finalize_expired']);"
+            "print('BIND_IMPORT_PASS')"
+        )
     elif owner.component == "ACCOUNT_POSITION_SUB":
         code = (
             "import runpy,sys,psycopg;"
@@ -938,6 +961,84 @@ def _m3_sample(row: dict[str, Any], *, started: float, previous: int,
     return stamp
 
 
+def _opportunity_db(dependency: Path, pid: int) -> dict[str, Any]:
+    """Read actual worker SQL cycles and the existing upstream epoch, without inputs."""
+    sockets = subprocess.run(
+        ["/usr/bin/ss", "-xnpH"], capture_output=True, text=True, timeout=10,
+        check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    backend = _m3_backend_from_ss(sockets.stdout, pid)
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    row=conn.execute(
+        "SELECT pid,extract(epoch from backend_start),extract(epoch from xact_start),"
+        "extract(epoch from state_change),state,query "
+        "FROM pg_stat_activity WHERE pid=%s AND usename=current_user "
+        "AND application_name='cripta-opportunity-tracker'",(int(sys.argv[1]),)).fetchone()
+    assert row is not None
+    expected=("SELECT source_session_id,producer_release_commit, subscribed_at,last_accepted_at "
+        "FROM analytics.native_public_trade_source_sessions "
+        "WHERE market_source_id=$1 AND state='ACTIVE' ORDER BY subscribed_at DESC LIMIT 2")
+    epochs=conn.execute(
+        "SELECT source_session_id,producer_release_commit,extract(epoch from last_accepted_at) "
+        "FROM analytics.native_public_trade_source_sessions "
+        "WHERE market_source_id='ms-bybit-mainnet-public-v1' AND state='ACTIVE'").fetchall()
+    assert len(epochs)==1 and epochs[0][2] is not None
+    total,tracking=conn.execute(
+        "SELECT count(*),count(*) FILTER(WHERE state='tracking') FROM monitoring.opportunities"
+    ).fetchone()
+    checkpoints=conn.execute("SELECT count(*) FROM monitoring.opportunity_source_checkpoints").fetchone()[0]
+    events=conn.execute("SELECT count(*) FROM monitoring.opportunity_events").fetchone()[0]
+    print(json.dumps(dict(backend_pid=row[0],backend_start_ms=int(row[1]*1000),
+        xact_ms=None if row[2] is None else int(row[2]*1000),
+        completed_ms=int(row[3]*1000),
+        completed_read=row[4]=='idle in transaction' and ' '.join(row[5].split())==expected,
+        source_session=epochs[0][0],producer_commit=epochs[0][1],
+        last_accepted_ms=int(epochs[0][2]*1000),opportunities=total,tracking=tracking,
+        checkpoints=checkpoints,events=events)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code, str(backend),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_OPPORTUNITY_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("backend_pid") == backend
+          and all(type(value.get(key)) is int and value[key] >= 0 for key in (
+              "backend_start_ms", "completed_ms", "last_accepted_ms",
+              "opportunities", "tracking", "checkpoints", "events")),
+          "BIND_OPPORTUNITY_DB")
+    return value
+
+
+def _opportunity_sample(row: dict[str, Any], *, started: float, previous: int,
+                        baseline: dict[str, Any]) -> int:
+    """An advancing transaction epoch proves the refresh loop, not an idle PID."""
+    stamp = row.get("xact_ms")
+    _need(type(stamp) is int and row["completed_read"] is True
+          and stamp >= int(started * 1000) - 1000 and stamp >= previous
+          and stamp <= row["completed_ms"]
+          and 0 <= time.time() - row["completed_ms"] / 1000 <= 10
+          and 0 <= time.time() - row["last_accepted_ms"] / 1000 <= 15,
+          "BIND_OPPORTUNITY_PROGRESS")
+    _need(row["source_session"] == baseline["source_session"]
+          and row["producer_commit"] == baseline["producer_commit"],
+          "BIND_OPPORTUNITY_SOURCE_DRIFT")
+    # Current empty-input scenario; no fabricated events or silent full E2E claim.
+    _need(row["tracking"] == baseline["tracking"] == 0
+          and all(row[k] == baseline[k] for k in ("opportunities", "checkpoints", "events")),
+          "BIND_OPPORTUNITY_INPUT_CHANGED")
+    return int(stamp)
+
+
 def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
                      *, prior_template: bytes | None = None) -> None:
     from component_release_host import _protected, _syncdir, _write
@@ -1014,6 +1115,15 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
             "cripta-position-supervisor.service", "cripta-lifecycle-supervisor.service",
             "cripta-universal-exit-shadow.service",
+            "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
+        )
+    if owner.component == "OPPORTUNITY_TRACKER":
+        neighbors_to_preserve += (
+            "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
+            "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
+            "cripta-position-supervisor.service",
+            "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
+            "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
             "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
         )
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
@@ -1130,6 +1240,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         dispatcher_before: dict[str, Any] | None = None
         position_before: dict[str, Any] | None = None
         account_position_before: dict[str, Any] | None = None
+        opportunity_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -1154,6 +1265,17 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         elif owner.component == "POSITION_SUPERVISOR":
             _position_sample(prior_status, started=time.time() - 10, previous=0)
             position_before = _position_db(dependency, script, root / "src", prior_status, 0)
+        elif owner.component == "OPPORTUNITY_TRACKER":
+            for _ in range(3):
+                row = _opportunity_db(dependency, prior_pid)
+                if row["completed_read"] is True:
+                    opportunity_before = row
+                    break
+                time.sleep(1)
+            _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
+            assert opportunity_before is not None
+            _opportunity_sample(opportunity_before, started=time.time() - 10,
+                                previous=0, baseline=opportunity_before)
         elif owner.component == "M3_TRADE_ANALYST":
             m3_before = _m3_db(dependency, prior_pid)
             _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
@@ -1178,6 +1300,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         if account_position_before is not None:
             _write(backup / "account_position_baseline.json",
                    dep.canonical(account_position_before), 0, 0o600)
+        if opportunity_before is not None:
+            _write(backup / "opportunity_baseline.json",
+                   dep.canonical(opportunity_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -1199,6 +1324,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             expected = candidate if new else prior
             count, samples, pid = -1, 0, 0
             m3_backend: tuple[int, int] | None = None
+            opportunity_backend: tuple[int, int] | None = None
             window: float | None = None
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -1234,6 +1360,17 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         if row["committed"] is not True:
                             continue
                         value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                    elif owner.component == "OPPORTUNITY_TRACKER":
+                        assert opportunity_before is not None
+                        row = _opportunity_db(dependency, pid)
+                        identity = (row["backend_pid"], row["backend_start_ms"])
+                        _need(opportunity_backend is None or opportunity_backend == identity,
+                              "BIND_OPPORTUNITY_BACKEND_DRIFT")
+                        opportunity_backend = identity
+                        if row["completed_read"] is not True:
+                            continue
+                        value = _opportunity_sample(row, started=started, previous=count,
+                                                    baseline=opportunity_before)
                     else:
                         row = _binding_status(owner)
                     if owner.component == "BYBIT_LATENCY":
@@ -1248,7 +1385,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         value = _account_position_sample(row, started=started, previous=count)
                     elif owner.component == "POSITION_SUPERVISOR":
                         value = _position_sample(row, started=started, previous=count)
-                    elif owner.component != "M3_TRADE_ANALYST":
+                    elif owner.component not in ("M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER"):
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
                     window = None
@@ -1276,6 +1413,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                                 "db": db, "cycle": row["cycle"]}
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
+                                "new_input_processing": "NOT_EXERCISED"}
+                    if owner.component == "OPPORTUNITY_TRACKER":
+                        return {**evidence, "xact_ms": count, "db": row,
                                 "new_input_processing": "NOT_EXERCISED"}
                     if owner.component == "ACCOUNT_POSITION_SUB":
                         assert account_position_before is not None
