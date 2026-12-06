@@ -1,7 +1,9 @@
 {
-  "schema_version": 3,
-  "component": "ENTRY_OBSERVER",
-  "request_sha256": "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770",
-  "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
-  "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
+  "schema_version": 5,
+  "operation": "PREPARE_DEPENDENCY_BUNDLE",
+  "manifest_sha256": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "recipe_sha256": "a794c39111b044841b5fface719323386f0a1257046a2ca30395307b02d6746d",
+  "candidate_work": "common-dependency-candidate-0r7dbtk9",
+  "candidate_receipt_sha256": "15bc4b1e72ebb67fe4481de3c98d7b1c7189fe77088d785d4ff77bc14b99b144",
+  "candidate_source_commit": "b422c2121de4f243f76ee564682f0a229216cb72"
 }

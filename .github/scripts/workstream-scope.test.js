@@ -214,3 +214,62 @@ test("legacy launcher is archive scope",()=>assert.equal(classifyPath("START_WOR
 test("active build spec is core scope",()=>assert.equal(classifyPath("bybit_workbench.spec"),"core"));
 test("retired production root is unknown",()=>assert.equal(classifyPath("production/src/x.py"),"unknown"));
 test("unknown path fail closed",()=>assert.equal(classifyPath("outside/new.py"),"unknown"));
+
+const maintenancePaths = [
+  "operations/maintenance/storage_retention/retention.py",
+  "tests/maintenance/storage_retention/test_retention.py",
+  "scripts/maintenance/check.py",
+  ".github/scripts/maintenance/check.js",
+  ".github/workflows/maintenance-storage-retention.yml",
+];
+test("maintenance owns exactly the five canonical path classes",()=>{
+  assert.equal(validateScope("maintenance/storage-capacity-642",maintenancePaths).ok,true);
+  for(const path of maintenancePaths) assert.equal(classifyPath(path),"maintenance");
+});
+for(const path of ["src/bybit_workbench/x.py","docs/SECURITY.md","research/job.py","operations/infrastructure/component_release_host.py","operations/monitoring/a.py","operations/systemd/a.service","operations/sql/a.sql","operations/dashboard/index.html","tests/test_a.py","scripts/a.py",".github/workflows/quality.yml",".github/scripts/workstream-scope.js",".github/workflows/maintenance-a.yaml",".github/workflows/maintenance-a/x.yml","operations/maintenance2/x.py","operations/maintenance/../monitoring/a.py","uv.lock"]){
+  test(`maintenance rejects ${path}`,()=>assert.equal(validateScope("maintenance/storage",[path]).ok,false));
+}
+for(const stream of ["core","docs","research"]){
+  test(`${stream} cannot own isolated maintenance files`,()=>assert.equal(validateScope(`${stream}/x`,maintenancePaths).ok,false));
+}
+test("maintenance rejects rename from protected path",()=>assert.equal(validateScope("maintenance/rename",[maintenancePaths[0],"operations/monitoring/a.py"]).ok,false));
+test("maintenance rejects invalid branch spelling",()=>{
+  for(const ref of ["maintenance","maintenance/","maintenance/../core","maintenance/a//b","Maintenance/a","maintenanceX/a"]) assert.equal(validateScope(ref,maintenancePaths).ok,false);
+});
+
+const {checkPullRequest}=require("./workstream-scope.js");
+async function maintenancePR({files,tree,truncated=false,headRef="maintenance/storage",moveHead=false}){
+  const head="a".repeat(40), treeSHA="b".repeat(40);
+  let reads=0;
+  const pr={base:{ref:"main"},head:{ref:headRef,sha:head,repo:{full_name:"owner/repo"}},changed_files:files.length,labels:[]};
+  const errors=[],outputs=[];
+  const github={rest:{pulls:{get:async()=>({data:{...pr,head:{...pr.head,sha:moveHead&&++reads>1?"c".repeat(40):head}}}),listFiles:()=>{}},git:{getCommit:async({commit_sha})=>{assert.equal(commit_sha,head);return {data:{tree:{sha:treeSHA}}}},getTree:async({tree_sha,recursive})=>{assert.equal(tree_sha,treeSHA);assert.equal(recursive,"1");return {data:{tree,truncated}}}}},paginate:async()=>files};
+  await checkPullRequest({github,context:{payload:{pull_request:{number:1,head:{sha:head}}},repo:{owner:"owner",repo:"repo"}},core:{setFailed:x=>errors.push(x),info:()=>{},setOutput:(...args)=>outputs.push(args)}});
+  return {errors,outputs};
+}
+const own=maintenancePaths[0];
+const regular={path:own,mode:"100644",type:"blob"};
+const added=[{filename:own,status:"added"}];
+test("trusted PR check accepts regular maintenance blob",async()=>{
+  const r=await maintenancePR({files:added,tree:[regular]});assert.deepEqual(r.errors,[]);assert.deepEqual(r.outputs,[["workstream","maintenance"]]);
+});
+for(const [name,tree,truncated] of [
+  ["symlink",[{...regular,mode:"120000"}],false],
+  ["gitlink",[{...regular,mode:"160000",type:"commit"}],false],
+  ["missing changed blob",[],false],
+  ["truncated tree",[regular],true],
+  ["inherited maintenance symlink",[regular,{path:"operations/maintenance/link",mode:"120000",type:"blob"}],false],
+]){
+  test(`trusted PR check rejects ${name}`,async()=>{
+    const r=await maintenancePR({files:added,tree,truncated});assert.ok(r.errors.length);assert.equal(r.outputs.length,0);
+  });
+}
+test("trusted PR check denies rename from core",async()=>{
+  const r=await maintenancePR({files:[{filename:own,previous_filename:"operations/monitoring/old.py",status:"renamed"}],tree:[regular]});assert.ok(r.errors.length);
+});
+test("trusted PR check accepts deletion of regular maintenance file",async()=>{
+  const r=await maintenancePR({files:[{filename:own,status:"removed"}],tree:[]});assert.deepEqual(r.errors,[]);
+});
+test("trusted PR check rejects moved PR head during validation",async()=>{
+  const r=await maintenancePR({files:added,tree:[regular],moveHead:true});assert.ok(r.errors.length);
+});

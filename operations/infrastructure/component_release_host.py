@@ -1652,11 +1652,39 @@ def _run_selected_observer(
         os.close(fd)
 
 
+def _load_dependency_prepare(
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+) -> Any:
+    """Load only fixed reviewed modules in the controller's protected closure."""
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "DEPENDENCY_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    names = ("component_dependency_closure", "component_dependency_prepare")
+    for name in names:
+        _need(name not in sys.modules, "DEPENDENCY_MODULE_PREEXISTING")
+        data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+        _need(0 < len(data) <= 1024 * 1024, "DEPENDENCY_MODULE_BOUNDS")
+        compile(data, name, "exec")
+        _write(closure / (name + ".py"), data, 0, 0o400)
+    for name in names:
+        module = importlib.import_module(name)
+        _need(Path(module.__file__).resolve() == closure / (name + ".py"),
+              "DEPENDENCY_MODULE_IDENTITY")
+    return sys.modules[names[-1]]
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    value = json.loads(raw)
+    if isinstance(value, dict) and value.get("schema_version") == 5:
+        return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, lock_path=lock_path,
+        ))
     selection = _component_selector(raw)
     if selection is not None and selection["component"] == "PRIVATE_RUNTIME":
         # The reviewed selector chooses only this immutable payload. Keep

@@ -190,7 +190,7 @@ def _validate_point_pins(connection: Any) -> None:
             WHERE e.source_session_id IS NULL
               AND NOT (
                 s.state='GAP'
-                AND %s IS NOT NULL
+                AND %s::timestamptz IS NOT NULL
                 AND c.accepted_at < %s
               )""",
         (first_source, first_source),
@@ -359,11 +359,16 @@ def _eligible_gap_sessions(
     connection: Any, *, cutoff: datetime,
 ) -> tuple[str, ...]:
     rows = connection.execute(
-        """SELECT source_session_id
-             FROM analytics.native_public_trade_source_sessions
-            WHERE state='GAP'
-              AND ended_at IS NOT NULL
-              AND ended_at < %s
+        """SELECT s.source_session_id,
+                  EXISTS (
+                    SELECT 1
+                      FROM analytics.native_public_trade_source_events e
+                     WHERE e.source_session_id=s.source_session_id
+                  )
+             FROM analytics.native_public_trade_source_sessions s
+            WHERE s.state='GAP'
+              AND s.ended_at IS NOT NULL
+              AND s.ended_at < %s
             ORDER BY ended_at,source_session_id""",
         (cutoff,),
     ).fetchall()
@@ -371,12 +376,16 @@ def _eligible_gap_sessions(
     for row in rows:
         _need(
             isinstance(row, (tuple, list))
-            and len(row) == 1
+            and len(row) == 2
             and isinstance(row[0], str)
-            and len(row[0]) == 32,
+            and len(row[0]) == 32
+            and type(row[1]) is bool,
             "GAP_SESSION_IDENTITY_INVALID",
         )
-        result.append(str(row[0]))
+        # Empty GAP sessions still pass identity validation, but need no
+        # per-session DELETE/anti-join. Later arrivals are reconsidered next run.
+        if row[1]:
+            result.append(str(row[0]))
     return tuple(result)
 
 
@@ -586,6 +595,10 @@ def run_apply(connection: Any, cutoff: datetime, limit: int) -> Result:
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='3000ms'")
         connection.execute("SET LOCAL statement_timeout='90000ms'")
+        # Repeated parameterized per-session statements can use generic plans
+        # with high estimated cost even when they return no rows.
+        # JIT compilation is overhead here; keep this setting transaction-local.
+        connection.execute("SET LOCAL jit=off")
         identity = connection.execute(
             "SELECT session_user,current_user,current_database()"
         ).fetchone()

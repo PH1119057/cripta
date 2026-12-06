@@ -5,8 +5,8 @@ import importlib.util
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "operations/monitoring/native_public_trade_hot_retention.py"
+ROOT = Path(__file__).resolve().parents[3]
+SOURCE = ROOT / "operations/maintenance/storage_retention/native_public_trade_hot_retention.py"
 SPEC = importlib.util.spec_from_file_location(
     "native_public_trade_hot_retention", SOURCE
 )
@@ -62,22 +62,22 @@ def test_parent_delete_requires_no_source_event_and_no_cursor_owner():
     assert "deleted_native_keys" in text
 
 
-def test_systemd_and_installer_wire_exact_helper():
+def test_systemd_and_maintenance_binding_wire_exact_helper():
     service = (
-        ROOT / "operations/systemd/cripta-market-hot-retention.service"
+        ROOT / "operations/maintenance/storage_retention/cripta-market-hot-retention.service"
     ).read_text()
-    installer = (
-        ROOT / "operations/infrastructure/install_verified_release.sh"
+    binding = (
+        ROOT / "operations/maintenance/storage_retention/binding.py"
     ).read_text()
-    helper = "cripta-native-public-trade-hot-retention.py"
+    helper = "native_public_trade_hot_retention.py"
     assert (
-        f"/usr/local/libexec/{helper} --apply --batch-limit 15000"
-        in service
+        f"/usr/local/libexec/cripta-maintenance/storage_retention/current/{helper} "
+        "--apply --batch-limit 15000" in service
     )
     assert "User=postgres" in service
-    assert f"/usr/local/libexec/{helper}" in installer
-    assert "native_public_trade_hot_retention.py" in installer
-    assert "native publicTrade retention actor path bytes differ" in installer
+    assert helper in binding
+    assert "ExecCondition=" in service
+
 
 def test_gap_cleanup_uses_session_pk_not_global_gap_sort():
     text = SOURCE.read_text()

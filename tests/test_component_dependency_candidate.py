@@ -52,3 +52,20 @@ def test_secure_candidate_input_checks_hash_before_permission_repair(tmp_path):
     candidate._secure_input(path, hashlib.sha256(b"verified").hexdigest(), 8)
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.read_bytes() == b"verified"
+
+
+def test_candidate_receipt_mode_is_explicit_and_bytes_immutable(tmp_path):
+    import json
+    import os
+
+    target = tmp_path / "receipt.json"
+    old = os.umask(0)
+    try:
+        candidate._write_receipt(target, {"state": "PASS"})
+    finally:
+        os.umask(old)
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert json.loads(target.read_bytes()) == {"state": "PASS"}
+    with pytest.raises(FileExistsError):
+        candidate._write_receipt(target, {"state": "OTHER"})
+    assert json.loads(target.read_bytes()) == {"state": "PASS"}

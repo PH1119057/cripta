@@ -14,6 +14,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrast
 host = importlib.import_module("component_release_host")
 
 
+def _retained_observer_selector():
+    """Exact previously accepted Observer selector, independent of next operation."""
+    return b'''{
+  "schema_version": 3,
+  "component": "ENTRY_OBSERVER",
+  "request_sha256": "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770",
+  "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
+  "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
+}
+'''
+
+
 def plan():
     return {
         "schema_version": 1, "component": "PRIVATE_RUNTIME", "baseline": "a" * 40,
@@ -93,7 +105,7 @@ def test_controller_routes_component_before_legacy_installer():
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")
-    value = host._selected_observer_request(path.read_bytes())
+    value = host._selected_observer_request(_retained_observer_selector())
     assert value is not None and value["component"] == "ENTRY_OBSERVER"
     assert value["request_sha256"] == host._hash(
         path.with_name("component_release_observer_request.json").read_bytes(),
@@ -628,7 +640,7 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
 def test_repository_selected_request_matches_exact_observer_request_bytes():
     root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
     selection = host._selected_observer_request(
-        (root / "component_release_request.json").read_bytes(),
+        _retained_observer_selector(),
     )
     assert selection is not None
     assert selection["request_sha256"] == host._hash(
@@ -686,7 +698,7 @@ def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, m
 
     adapter = importlib.import_module("component_release_observer")
     root = Path(host.__file__).parent
-    raw = (root / "component_release_request.json").read_bytes()
+    raw = _retained_observer_selector()
     selected = (root / "component_release_observer_request.json").read_bytes()
     main = "a" * 40
     lock = tmp_path / "lock"
@@ -695,7 +707,8 @@ def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, m
 
     def git(*args):
         assert args[0] == "show" and args[1].startswith(main + ":")
-        return (root / Path(args[1].split(":", 1)[1]).name).read_bytes()
+        name = Path(args[1].split(":", 1)[1]).name
+        return raw if name == "component_release_request.json" else (root / name).read_bytes()
 
     def stop_at_parser(request):
         assert request == selected

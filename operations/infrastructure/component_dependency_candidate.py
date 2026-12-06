@@ -277,6 +277,16 @@ sys.stdin.readline()
                 process.wait()
 
 
+def _write_receipt(path: Path, result: dict[str, Any]) -> None:
+    """Persist exact candidate evidence with restrictive mode despite default ACL."""
+    raw = dep.canonical(result)
+    with path.open("xb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(raw)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-commit", required=True)
@@ -328,7 +338,7 @@ def main() -> None:
               "dependency_digest": digest, "recipe_digest": dep.digest(recipe),
               "candidate_root": str(root), "files": len(json.loads(raw)["files"]),
               "smoke": smoke, "production_effect": "NONE"}
-    (work / "receipt.json").write_bytes(dep.canonical(result))
+    _write_receipt(work / "receipt.json", result)
     print(json.dumps(result), flush=True)
 
 
