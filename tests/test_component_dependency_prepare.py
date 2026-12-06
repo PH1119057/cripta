@@ -93,7 +93,12 @@ def test_dependency_binding_request_and_exact_unit():
     root = Path(__file__).resolve().parents[1]
     plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
     assert plan["component"] == "BYBIT_LATENCY"
+    assert plan["source_commit"] != plan["baseline_commit"]
     prior = (root / stage._LATENCY_PRIOR).read_bytes()
+    assert len(prior) == 671 and not prior.endswith(b"\n")
+    assert stage.dep.digest(prior) == (
+        "dae6d7814486943e3eaf29fea0e69dc9d195624292068fcdafa0e941a282b9a9"
+    )
     candidate_root = Path("/srv/cripta/components/bybit_latency/releases") / plan["source_commit"]
     bundle = Path("/srv/cripta/components/dependencies") / plan["dependency_digest"]
     new = stage.latency_binding(prior, candidate_root, bundle)
@@ -103,6 +108,7 @@ def test_dependency_binding_request_and_exact_unit():
     assert b"User=cripta\nGroup=cripta\n" in new
     assert b"runtime/current" not in new
     for change in ({"component": "EXIT"}, {"source_commit": "../x"},
+                   {"baseline_commit": "../x"},
                    {"command": "arbitrary"}, {"schema_version": True}):
         with pytest.raises(RuntimeError, match="BIND_REQUEST"):
             stage.parse_binding_request(json.dumps({**plan, **change}).encode())

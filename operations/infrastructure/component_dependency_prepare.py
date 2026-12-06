@@ -243,10 +243,13 @@ class _BindJournalUnavailable(RuntimeError):
 
 def parse_binding_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
-    _need(len(raw) <= 4096 and isinstance(row, dict) and set(row) == {
+    required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
-    } and type(row["schema_version"]) is int and row["schema_version"] == 6
+    }
+    _need(len(raw) <= 4096 and isinstance(row, dict)
+          and set(row) in (required, required | {"baseline_commit"})
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "BIND_SEALED_DEPENDENCY"
           and row["component"] == "BYBIT_LATENCY", "BIND_REQUEST")
     for key, length in (("dependency_digest", 64), ("source_sha256", 64),
@@ -254,7 +257,10 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
         _need(isinstance(row[key], str) and
               re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
               "BIND_REQUEST_IDENTITY")
-    return row
+    baseline = row.get("baseline_commit", row["source_commit"])
+    _need(isinstance(baseline, str) and re.fullmatch("[a-f0-9]{40}", baseline) is not None,
+          "BIND_REQUEST_IDENTITY")
+    return {**row, "baseline_commit": baseline}
 
 
 def latency_binding(old: bytes, root: Path, dependency: Path) -> bytes:
@@ -385,20 +391,37 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
         entry = git_bytes("show", commit + ":" + _LATENCY_ENTRY)
         _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
-        legacy = _LEGACY_RUNTIME / "releases" / commit
+        baseline = plan["baseline_commit"]
+        git_bytes("merge-base", "--is-ancestor", baseline, commit)
+        legacy = _LEGACY_RUNTIME / "releases" / baseline
         _need((_LEGACY_RUNTIME / "current").resolve() == legacy
-              and (legacy / _LATENCY_ENTRY).read_bytes() == entry, "BIND_LEGACY_SOURCE")
+              and (legacy / _LATENCY_ENTRY).read_bytes() == entry
+              and git_bytes("show", baseline + ":" + _LATENCY_ENTRY) == entry,
+              "BIND_LEGACY_SOURCE")
         _need(dep._file_digest(legacy / ".venv/bin/python") ==
               dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
         prior = git_bytes("show", reviewed_main + ":" + _LATENCY_PRIOR)
         root = _COMPONENTS / "bybit_latency" / "releases" / commit
         candidate = latency_binding(prior, root, dependency)
+        key = dep.digest(raw)
+        journal = state_root / ("dependency-bind-" + key + ".jsonl")
+        backup = backup_root / ("dependency-bind-" + key)
+        # Verify exact predecessor before creating any immutable candidate bytes.
+        if not journal.exists():
+            info = _protected(_LATENCY_UNIT)
+            initial = _latency_unit()
+            _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
+                  and _LATENCY_UNIT.read_bytes() == prior
+                  and initial["ActiveState"] == "active" and initial["SubState"] == "running"
+                  and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
+                  and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
         gid = grp.getgrnam("cripta").gr_gid
         for directory in (root.parent.parent, root.parent, root):
             _dir(directory, gid)
         script = root / "latency_probe.py"
         manifest = dep.canonical({
             "schema": 1, "component": "BYBIT_LATENCY", "source_commit": commit,
+            **({"baseline_commit": baseline} if baseline != commit else {}),
             "source_sha256": dep.digest(entry), "dependency_digest": digest,
             "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
             "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
@@ -412,9 +435,6 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         _need({p.name for p in root.iterdir()} == {"latency_probe.py", "COMPONENT_MANIFEST.json"},
               "BIND_ARTIFACT_SET")
         _syncdir(root)
-        key = dep.digest(raw)
-        journal = state_root / ("dependency-bind-" + key + ".jsonl")
-        backup = backup_root / ("dependency-bind-" + key)
         if journal.exists():
             _protected(journal)
             events = [json.loads(line) for line in journal.read_bytes().splitlines()]
