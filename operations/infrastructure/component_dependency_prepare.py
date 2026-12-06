@@ -290,6 +290,12 @@ _OWNERS = {
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
     ),
+    "SHADOW_COMMAND_WORKER": BindingOwner(
+        "SHADOW_COMMAND_WORKER", "cripta-shadow-command-worker.service", "shadow_command_worker",
+        "research/server/control/shadow_command_worker.py",
+        "operations/infrastructure/component_dependency_shadow_command_prior.service",
+        None,
+    ),
     "OPPORTUNITY_TRACKER": BindingOwner(
         "OPPORTUNITY_TRACKER", "cripta-opportunity-tracker.service", "opportunity_tracker",
         "research/server/monitoring/opportunity_tracker.py",
@@ -630,6 +636,13 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for x in (d,builders,contracts,serialization));"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "SHADOW_COMMAND_WORKER":
+        code = (
+            "import runpy,sys,psycopg;"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['main']);"
             "print('BIND_IMPORT_PASS')"
         )
     elif owner.component == "OPPORTUNITY_TRACKER":
@@ -1039,6 +1052,87 @@ def _opportunity_sample(row: dict[str, Any], *, started: float, previous: int,
     return int(stamp)
 
 
+def _shadow_command_db(dependency: Path, pid: int) -> dict[str, Any]:
+    """Observe the exact worker peer, without making or replaying any commands."""
+    sockets = subprocess.run(
+        ["/usr/bin/ss", "-xnpH"], capture_output=True, text=True, timeout=10,
+        check=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    backend = _m3_backend_from_ss(sockets.stdout, pid)
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    row=conn.execute(
+        "SELECT pid,extract(epoch from backend_start),extract(epoch from state_change),"
+        "state='idle' AND query='COMMIT' FROM pg_stat_activity WHERE pid=%s AND usename=current_user",
+        (int(sys.argv[1]),)).fetchone()
+    assert row is not None and row[1] is not None and row[2] is not None
+    commands=conn.execute(
+        "SELECT id,mode,state,claimed_at_epoch_ms,completed_at_epoch_ms "
+        "FROM control.command_requests ORDER BY id LIMIT 10001").fetchall()
+    assert len(commands)<=10000
+    # Only metadata, never payloads, results, or credentials.
+    terminal={str(r[0]):list(r[1:]) for r in commands if r[2] in ('completed','rejected','failed')}
+    running={str(r[0]):r[3] for r in commands if r[2]=='running'}
+    timings=conn.execute(
+        "SELECT command_id,claimed_at_epoch_ns FROM control.command_timings "
+        "ORDER BY command_id LIMIT 10001").fetchall()
+    assert len(timings)<=10000
+    print(json.dumps(dict(backend_pid=row[0],backend_start_ms=int(row[1]*1000),
+        completed_ms=int(row[2]*1000),committed=row[3],terminal=terminal,running=running,
+        total=len(commands),queued=sum(r[2]=='queued' for r in commands),
+        timings={str(r[0]):r[1] for r in timings if str(r[0]) in terminal})))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code, str(backend),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_SHADOW_COMMAND_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("backend_pid") == backend
+          and all(type(value.get(key)) is int and value[key] >= 0 for key in (
+              "backend_start_ms", "completed_ms", "total", "queued"))
+          and all(isinstance(value.get(key), dict) for key in ("terminal", "running", "timings")),
+          "BIND_SHADOW_COMMAND_DB")
+    return value
+
+
+def _shadow_command_sample(row: dict[str, Any], *, started: float, previous: int,
+                           baseline: dict[str, Any]) -> int:
+    stamp = row["completed_ms"]
+    _need(row["committed"] is True and stamp >= int(started * 1000) - 1000
+          and stamp >= previous and 0 <= time.time() - stamp / 1000 <= 10,
+          "BIND_SHADOW_COMMAND_PROGRESS")
+    _need(row["total"] >= baseline["total"]
+          and all(row["terminal"].get(k) == v for k, v in baseline["terminal"].items())
+          and all(row["timings"].get(k) == v for k, v in baseline["timings"].items()),
+          "BIND_SHADOW_COMMAND_HISTORY")
+    return int(stamp)
+
+
+def _shadow_command_accept(row: dict[str, Any], *, started: float,
+                           baseline: dict[str, Any]) -> dict[str, Any]:
+    # Existing queued/running work never gates technical admission.
+    # Detect a claim stranded across this particular restart, not historical backlog.
+    _need(not any(k not in baseline["running"] and
+                  (claimed is None or claimed <= int(started * 1000))
+                  for k, claimed in row["running"].items()),
+          "BIND_SHADOW_COMMAND_INTERRUPTED_CLAIM")
+    new_terminal = {k: v for k, v in row["terminal"].items() if k not in baseline["terminal"]}
+    _need(all(v[1] != "completed" or v[0] == "shadow" for v in new_terminal.values()),
+          "BIND_SHADOW_COMMAND_NONSHADOW_COMPLETED")
+    return {"terminal_total": len(row["terminal"]), "queued": row["queued"],
+            "running": len(row["running"]), "new_terminal": len(new_terminal),
+            "new_input_processing": "OBSERVED" if new_terminal else "NOT_EXERCISED"}
+
+
 def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
                      *, prior_template: bytes | None = None) -> None:
     from component_release_host import _protected, _syncdir, _write
@@ -1122,6 +1216,15 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
             "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
             "cripta-position-supervisor.service",
+            "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
+            "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
+            "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
+        )
+    if owner.component == "SHADOW_COMMAND_WORKER":
+        neighbors_to_preserve += (
+            "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
+            "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
+            "cripta-position-supervisor.service", "cripta-opportunity-tracker.service",
             "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
             "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
             "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
@@ -1241,6 +1344,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         position_before: dict[str, Any] | None = None
         account_position_before: dict[str, Any] | None = None
         opportunity_before: dict[str, Any] | None = None
+        shadow_command_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -1265,6 +1369,17 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         elif owner.component == "POSITION_SUPERVISOR":
             _position_sample(prior_status, started=time.time() - 10, previous=0)
             position_before = _position_db(dependency, script, root / "src", prior_status, 0)
+        elif owner.component == "SHADOW_COMMAND_WORKER":
+            for _ in range(3):
+                row = _shadow_command_db(dependency, prior_pid)
+                if row["committed"] is True:
+                    shadow_command_before = row
+                    break
+                time.sleep(1)
+            _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
+            assert shadow_command_before is not None
+            _shadow_command_sample(shadow_command_before, started=time.time() - 10,
+                                   previous=0, baseline=shadow_command_before)
         elif owner.component == "OPPORTUNITY_TRACKER":
             for _ in range(3):
                 row = _opportunity_db(dependency, prior_pid)
@@ -1303,6 +1418,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         if opportunity_before is not None:
             _write(backup / "opportunity_baseline.json",
                    dep.canonical(opportunity_before), 0, 0o600)
+        if shadow_command_before is not None:
+            _write(backup / "shadow_command_baseline.json",
+                   dep.canonical(shadow_command_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -1325,6 +1443,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             count, samples, pid = -1, 0, 0
             m3_backend: tuple[int, int] | None = None
             opportunity_backend: tuple[int, int] | None = None
+            shadow_command_backend: tuple[int, int] | None = None
             window: float | None = None
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
@@ -1360,6 +1479,17 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         if row["committed"] is not True:
                             continue
                         value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                    elif owner.component == "SHADOW_COMMAND_WORKER":
+                        assert shadow_command_before is not None
+                        row = _shadow_command_db(dependency, pid)
+                        identity = (row["backend_pid"], row["backend_start_ms"])
+                        _need(shadow_command_backend is None or shadow_command_backend == identity,
+                              "BIND_SHADOW_COMMAND_BACKEND_DRIFT")
+                        shadow_command_backend = identity
+                        if row["committed"] is not True:
+                            continue
+                        value = _shadow_command_sample(row, started=started, previous=count,
+                                                       baseline=shadow_command_before)
                     elif owner.component == "OPPORTUNITY_TRACKER":
                         assert opportunity_before is not None
                         row = _opportunity_db(dependency, pid)
@@ -1385,7 +1515,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         value = _account_position_sample(row, started=started, previous=count)
                     elif owner.component == "POSITION_SUPERVISOR":
                         value = _position_sample(row, started=started, previous=count)
-                    elif owner.component not in ("M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER"):
+                    elif owner.component not in (
+                        "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
+                    ):
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
                     window = None
@@ -1414,6 +1546,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
                                 "new_input_processing": "NOT_EXERCISED"}
+                    if owner.component == "SHADOW_COMMAND_WORKER":
+                        assert shadow_command_before is not None
+                        observed = _shadow_command_accept(row, started=started,
+                                                          baseline=shadow_command_before)
+                        return {**evidence, "completed_ms": count,
+                                "backend_pid": row["backend_pid"], **observed}
                     if owner.component == "OPPORTUNITY_TRACKER":
                         return {**evidence, "xact_ms": count, "db": row,
                                 "new_input_processing": "NOT_EXERCISED"}

@@ -465,3 +465,46 @@ def test_opportunity_idle_cycles_require_advancing_transaction_and_source(monkey
                    {"source_session": "other"}, {"tracking": 1}, {"events": 1}):
         with pytest.raises(RuntimeError, match="BIND_OPPORTUNITY"):
             stage._opportunity_sample({**row, **change}, started=97, previous=97000, baseline=row)
+
+
+def test_shadow_command_binding_exact_prior():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["SHADOW_COMMAND_WORKER"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "e8b9b5436d2a870061a3893df123e9d49941cbdb66f0ab2ddf63a9f6b649f1b3"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"/candidate/shadow_command_worker.py\n" in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert b"ProtectSystem=strict\n" in new
+    assert b"RestartSec=3\n" in new
+
+
+def test_shadow_command_preservation_without_flat_or_empty_queue_gate(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    baseline = {
+        "committed": True, "completed_ms": 99000, "total": 3, "queued": 1,
+        "terminal": {"1": ["shadow", "completed", 10, 20]},
+        "running": {"2": 50}, "timings": {"1": 100},
+    }
+    assert stage._shadow_command_sample(
+        baseline, started=98, previous=98000, baseline=baseline,
+    ) == 99000
+    assert stage._shadow_command_accept(
+        baseline, started=98, baseline=baseline,
+    )["new_input_processing"] == "NOT_EXERCISED"
+    for change in ({"committed": False}, {"terminal": {}}, {"timings": {}}, {"total": 2}):
+        with pytest.raises(RuntimeError, match="BIND_SHADOW_COMMAND"):
+            stage._shadow_command_sample(
+                {**baseline, **change}, started=98, previous=98000, baseline=baseline,
+            )
+    with pytest.raises(RuntimeError, match="BIND_SHADOW_COMMAND_INTERRUPTED_CLAIM"):
+        stage._shadow_command_accept(
+            {**baseline, "running": {"3": 97000}}, started=98, baseline=baseline,
+        )
+    with pytest.raises(RuntimeError, match="BIND_SHADOW_COMMAND_NONSHADOW_COMPLETED"):
+        stage._shadow_command_accept(
+            {**baseline, "terminal": {**baseline["terminal"], "3": ["real", "completed", 1, 2]}},
+            started=98, baseline=baseline,
+        )
