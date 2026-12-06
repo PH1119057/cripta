@@ -1,9 +1,8 @@
 {
   "schema_version": 6,
-  "operation": "BIND_SEALED_DEPENDENCY",
-  "component": "SAFETY_OBSERVER",
-  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "f9f5d8997f75afe45b01c910a41fc8035439c463",
-  "source_sha256": "d64768f926bee8d6225cf886547c5986d6a69f26552927a796743f770a09f6aa",
-  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+  "operation": "BIND_SEALED_DEPENDENCY_BATCH",
+  "members": [
+    "{\n  \"schema_version\": 6,\n  \"operation\": \"BIND_SEALED_DEPENDENCY\",\n  \"component\": \"BYBIT_LATENCY\",\n  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n  \"source_commit\": \"b1b6d02cdbf5949a6bc1c1c2e6fb619d2198dcfc\",\n  \"source_sha256\": \"9f83f44491431c34ad78fbf90b7d6d7689a4c25dc0137c43b63c939fe46d05df\",\n  \"baseline_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\"\n}\n",
+    "{\n  \"schema_version\": 6,\n  \"operation\": \"BIND_SEALED_DEPENDENCY\",\n  \"component\": \"HEALTH_MONITOR\",\n  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n  \"source_commit\": \"975a77c4cec754caed68f42c98ee9ff1f012d3c2\",\n  \"source_sha256\": \"ea4909fa77b1f82fe4bb39184de1e5ebdeb82697fdbd82879efee604a91730d0\",\n  \"baseline_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\"\n}\n"
+  ]
 }

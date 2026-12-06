@@ -1336,9 +1336,109 @@ def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
     _need(owner.unit_path.read_bytes() == desired, "BIND_UNIT_READBACK")
 
 
+def _binding_members(raw: bytes) -> tuple[bytes, ...]:
+    """Preserve every child request byte, including existing journal identity."""
+    row = json.loads(raw)
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_BATCH":
+        _need(len(raw) <= 32768 and set(row) == {"schema_version", "operation", "members"}
+              and type(row["schema_version"]) is int and row["schema_version"] == 6
+              and isinstance(row["members"], list) and 2 <= len(row["members"]) <= 6
+              and all(isinstance(x, str) and x.isascii() for x in row["members"]),
+              "BIND_BATCH_REQUEST")
+        members = tuple(x.encode("ascii") for x in row["members"])
+    else:
+        members = (raw,)
+    plans = [parse_binding_request(member) for member in members]
+    _need(len({plan["component"] for plan in plans}) == len(plans)
+          and len({plan["dependency_digest"] for plan in plans}) == 1,
+          "BIND_BATCH_SCOPE")
+    return members
+
+
+def _verify_binding_dependency(state_root: Path, digest: str) -> Path:
+    from component_release_host import _protected
+
+    dependency = dep.verify_bundle(_COMPONENTS / "dependencies", digest, owner_uid=0)
+    installed = state_root / ("dependency-" + digest + ".json")
+    _protected(installed)
+    receipt = json.loads(installed.read_bytes())
+    _need(receipt["state"] == "DEPENDENCY_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+          and receipt["dependency_digest"] == digest
+          and receipt["installed_root"] == str(dependency), "BIND_PACKAGE_RECEIPT")
+    return dependency
+
+
+def _binding_batch_receipt(state_root: Path, raw: bytes, results: list[dict[str, str]]) -> None:
+    from component_release_host import _protected, _syncdir, _write
+
+    path = state_root / ("dependency-batch-" + dep.digest(raw) + ".json")
+    # The aggregate receipt is deterministic; child journals are the authority.
+    # A replay after all children were accepted must not rewrite the receipt.
+    data = dep.canonical({
+        "schema_version": 1, "request_sha256": dep.digest(raw),
+        "members": [{"component": x["component"], "request_sha256": x["request_sha256"]}
+                    for x in results],
+        "state": "COMPONENT_RUNTIME_ACCEPTED",
+    })
+    if not path.exists():
+        _write(path, data, 0, 0o600)
+        _syncdir(state_root)
+    _protected(path)
+    _need(path.read_bytes() == data, "BIND_BATCH_RECEIPT_DRIFT")
+
+
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path) -> str:
+    """One reviewed group, one lock and immutable dependency proof.
+
+    Child scopes remain separate transactions. On interruption, the existing
+    child journal decides whether a child is already accepted or needs
+    reconciliation. No restart/retry of an uncertain or rolled-back child.
+    """
+    from component_release_host import _protected
+
+    members = _binding_members(raw)
+    _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
+    _protected(state_root, directory=True)
+    _protected(backup_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def reviewed_check() -> None:
+            source_check()
+            _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+                  "BIND_REQUEST_DRIFT")
+
+        reviewed_check()
+        digest = parse_binding_request(members[0])["dependency_digest"]
+        dependency = _verify_binding_dependency(state_root, digest)
+        results: list[dict[str, str]] = []
+        for member in members:
+            status = _bind_dependency_locked(
+                member, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root,
+                backup_root=backup_root, dependency=dependency,
+            )
+            _need(status in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"),
+                  "BIND_BATCH_CHILD_NOT_ACCEPTED")
+            results.append({"component": parse_binding_request(member)["component"],
+                            "request_sha256": dep.digest(member), "status": status})
+        if len(members) > 1:
+            reviewed_check()
+            _binding_batch_receipt(state_root, raw, results)
+        if any(x["status"] == "COMPONENT_RUNTIME_ACCEPTED" for x in results):
+            return "COMPONENT_RUNTIME_ACCEPTED"
+        return "COMPONENT_ALREADY_ACCEPTED"
+    finally:
+        os.close(fd)
+
+
+def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+                            source_check: Callable[[], None], state_root: Path,
+                            backup_root: Path, dependency: Path) -> str:
     """Scoped non-financial owner activation on the existing root controller.
 
     Original executable source and original service bytes are retained. The
@@ -1404,440 +1504,430 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
-    _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
-    _protected(state_root, directory=True)
-    _protected(backup_root, directory=True)
-    _protected(lock_path)
-    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        source_check()
-        _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw, "BIND_REQUEST_DRIFT")
-        digest = plan["dependency_digest"]
-        dependency = dep.verify_bundle(_COMPONENTS / "dependencies", digest, owner_uid=0)
-        installed = state_root / ("dependency-" + digest + ".json")
-        _protected(installed)
-        receipt = json.loads(installed.read_bytes())
-        _need(receipt["state"] == "DEPENDENCY_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
-              and receipt["dependency_digest"] == digest
-              and receipt["installed_root"] == str(dependency), "BIND_PACKAGE_RECEIPT")
-        commit = plan["source_commit"]
-        git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
-        entry = git_bytes("show", commit + ":" + owner.entry)
-        _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
-        baseline = plan["baseline_commit"]
-        git_bytes("merge-base", "--is-ancestor", baseline, commit)
-        legacy = _LEGACY_RUNTIME / "releases" / baseline
-        _need((_LEGACY_RUNTIME / "current").resolve() == legacy
-              and (legacy / owner.entry).read_bytes() == entry
-              and git_bytes("show", baseline + ":" + owner.entry) == entry,
-              "BIND_LEGACY_SOURCE")
-        _need(dep._file_digest(legacy / ".venv/bin/python") ==
-              dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
-        prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
-        root = _COMPONENTS / owner.root_name / "releases" / commit
-        local_files = {name: git_bytes("show", commit + ":" + name)
-                       for name in owner.local_sources}
-        for name, data in local_files.items():
-            _need((legacy / name).read_bytes() == data
-                  and git_bytes("show", baseline + ":" + name) == data,
-                  "BIND_LEGACY_LOCAL_SOURCE")
-        candidate = owner_binding(owner, prior, root, dependency)
-        key = dep.digest(raw)
-        journal = state_root / ("dependency-bind-" + key + ".jsonl")
-        backup = backup_root / ("dependency-bind-" + key)
-        # Verify exact predecessor before creating any immutable candidate bytes.
-        if not journal.exists():
-            initial = _binding_unit(owner)
-            _need(_unit_bytes(owner, prior) == prior
-                  and initial["FragmentPath"] == str(owner.prior_unit_path)
-                  and initial["ActiveState"] == "active" and initial["SubState"] == "running"
-                  and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
-                  and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
-        gid = grp.getgrnam("cripta").gr_gid
-        for directory in (root.parent.parent, root.parent, root):
-            _dir(directory, gid)
-        script = root / owner.script_name
-        manifest = dep.canonical({
-            "schema": 1, "component": owner.component, "source_commit": commit,
-            **({"baseline_commit": baseline} if baseline != commit else {}),
-            "source_sha256": dep.digest(entry), "dependency_digest": digest,
-            "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
-            "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
-            **({"preserved_dropin_sha256": _SAFETY_DROPIN_SHA256}
-               if owner.component == "SAFETY_OBSERVER" else {}),
-            **({"prior_template": str(owner.prior_unit_path), "instance_prior_absent": True}
-               if owner.prior_fragment else {}),
-            **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
-               if local_files else {}),
-        })
-        files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
-                 **{root / name: data for name, data in local_files.items()}}
-        directories = {parent for path in files for parent in path.parents
-                       if parent != root and parent.is_relative_to(root)}
-        for directory in sorted(directories, key=lambda path: len(path.parts)):
-            _dir(directory, gid)
-        for path, data in files.items():
-            if not path.exists():
-                _write(path, data, gid, 0o440)
-            _protected(path)
-            _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
-                  "BIND_ARTIFACT_DRIFT")
-        _need(set(root.rglob("*")) == set(files) | directories, "BIND_ARTIFACT_SET")
-        for directory in sorted(directories, key=lambda path: -len(path.parts)):
-            _syncdir(directory)
-        _syncdir(root)
-        if journal.exists():
-            _protected(journal)
-            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-            _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
-                  and _unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
-            current = _binding_unit(owner)
-            _need(current["ActiveState"] == "active" and current["NRestarts"] == "0"
-                  and current["FragmentPath"] == str(owner.unit_path),
-                  "BIND_ACCEPTED_RUNTIME_DRIFT")
-            dep.verify_loaded(dependency, int(current["MainPID"]))
-            return "COMPONENT_ALREADY_ACCEPTED"
+    source_check()
+    digest = plan["dependency_digest"]
+    _need(dependency == _COMPONENTS / "dependencies" / digest, "BIND_PACKAGE_SCOPE")
+    commit = plan["source_commit"]
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    entry = git_bytes("show", commit + ":" + owner.entry)
+    _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
+    baseline = plan["baseline_commit"]
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    legacy = _LEGACY_RUNTIME / "releases" / baseline
+    _need((_LEGACY_RUNTIME / "current").resolve() == legacy
+          and (legacy / owner.entry).read_bytes() == entry
+          and git_bytes("show", baseline + ":" + owner.entry) == entry,
+          "BIND_LEGACY_SOURCE")
+    _need(dep._file_digest(legacy / ".venv/bin/python") ==
+          dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
+    prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
+    root = _COMPONENTS / owner.root_name / "releases" / commit
+    local_files = {name: git_bytes("show", commit + ":" + name)
+                   for name in owner.local_sources}
+    for name, data in local_files.items():
+        _need((legacy / name).read_bytes() == data
+              and git_bytes("show", baseline + ":" + name) == data,
+              "BIND_LEGACY_LOCAL_SOURCE")
+    candidate = owner_binding(owner, prior, root, dependency)
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    # Verify exact predecessor before creating any immutable candidate bytes.
+    if not journal.exists():
         initial = _binding_unit(owner)
         _need(_unit_bytes(owner, prior) == prior
               and initial["FragmentPath"] == str(owner.prior_unit_path)
               and initial["ActiveState"] == "active" and initial["SubState"] == "running"
               and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
               and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
-        prior_pid = int(initial["MainPID"])
-        prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
-        _need(prior_args == [
-            b"/srv/cripta/runtime/current/.venv/bin/python",
-            ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"),
-            *(arg.encode("ascii") for arg in owner.argv), b"",
-        ], "BIND_PRIOR_ARGV")
-        _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
-        _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
-        prior_status = _binding_status(owner) if owner.status is not None else {}
-        health_before: dict[str, Any] | None = None
-        correlator_before: dict[str, Any] | None = None
-        m3_before: dict[str, Any] | None = None
-        dispatcher_before: dict[str, Any] | None = None
-        position_before: dict[str, Any] | None = None
-        account_position_before: dict[str, Any] | None = None
-        opportunity_before: dict[str, Any] | None = None
-        shadow_command_before: dict[str, Any] | None = None
-        safety_before: dict[str, Any] | None = None
-        provenance = ""
-        if owner.component == "BYBIT_LATENCY":
-            _need(prior_status.get("state") == "connected" and
-                  0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
-        elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-            provenance = prior_status.get("source_commit", "")
-            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-                  "BIND_CORRELATOR_PROVENANCE")
-            _correlator_sample(prior_status, started=time.time() - 22, previous=0,
-                               provenance=provenance)
-            correlator_before = _correlator_db(dependency)
-        elif owner.component == "DISPATCHER_V2":
-            provenance = prior_status.get("source_commit", "")
-            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-                  "BIND_DISPATCHER_PROVENANCE")
-            _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
-                               provenance=provenance)
-            dispatcher_before = _dispatcher_db(dependency, prior_status)
-        elif owner.component == "ACCOUNT_POSITION_SUB":
-            _account_position_sample(prior_status, started=time.time() - 40, previous=0)
-            account_position_before = _account_position_db(dependency, prior_status, 0)
-        elif owner.component == "POSITION_SUPERVISOR":
-            _position_sample(prior_status, started=time.time() - 10, previous=0)
-            position_before = _position_db(dependency, script, root / "src", prior_status, 0)
-        elif owner.component == "SAFETY_OBSERVER":
-            for _ in range(3):
-                row = _safety_db(dependency, prior_pid, 0)
-                try:
-                    _safety_sample(_binding_status(owner), row, started=time.time() - 45,
-                                   previous=0, baseline=None)
-                except RuntimeError:
-                    time.sleep(1)
-                    continue
-                safety_before = row
-                break
-            _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
-        elif owner.component == "SHADOW_COMMAND_WORKER":
-            for _ in range(3):
-                row = _shadow_command_db(dependency, prior_pid)
-                if row["committed"] is True:
-                    shadow_command_before = row
-                    break
-                time.sleep(1)
-            _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
-            assert shadow_command_before is not None
-            _shadow_command_sample(shadow_command_before, started=time.time() - 10,
-                                   previous=0, baseline=shadow_command_before)
-        elif owner.component == "OPPORTUNITY_TRACKER":
-            for _ in range(3):
-                row = _opportunity_db(dependency, prior_pid)
-                if row["completed_read"] is True:
-                    opportunity_before = row
-                    break
-                time.sleep(1)
-            _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
-            assert opportunity_before is not None
-            _opportunity_sample(opportunity_before, started=time.time() - 10,
-                                previous=0, baseline=opportunity_before)
-        elif owner.component == "M3_TRADE_ANALYST":
-            m3_before = _m3_db(dependency, prior_pid)
-            _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
-        else:
-            _health_sample(prior_status, started=time.time() - 22, previous=0)
-            health_before = _health_db(dependency)
-        neighbors = {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve}
-        backup.mkdir(mode=0o700)
-        _syncdir(backup_root)
-        for name, data in (("prior.service", prior), ("candidate.service", candidate),
-                           ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors)),
-                           ("health_baseline.json", dep.canonical(health_before))):
-            _write(backup / name, data, 0, 0o600)
-        if correlator_before is not None:
-            _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
-        if m3_before is not None:
-            _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
-        if dispatcher_before is not None:
-            _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
-        if position_before is not None:
-            _write(backup / "position_baseline.json", dep.canonical(position_before), 0, 0o600)
-        if account_position_before is not None:
-            _write(backup / "account_position_baseline.json",
-                   dep.canonical(account_position_before), 0, 0o600)
-        if opportunity_before is not None:
-            _write(backup / "opportunity_baseline.json",
-                   dep.canonical(opportunity_before), 0, 0o600)
-        if shadow_command_before is not None:
-            _write(backup / "shadow_command_baseline.json",
-                   dep.canonical(shadow_command_before), 0, 0o600)
-        if safety_before is not None:
-            _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
-            _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
-        _syncdir(backup)
-        _write(journal, dep.canonical({
-            "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
-            "backup": str(backup), "prior_pid": prior_pid, "manifest_sha256": dep.digest(manifest),
-        }) + b"\n", 0, 0o600)
-        _syncdir(state_root)
-
-        def record(phase: str, **details: object) -> None:
+    gid = grp.getgrnam("cripta").gr_gid
+    for directory in (root.parent.parent, root.parent, root):
+        _dir(directory, gid)
+    script = root / owner.script_name
+    manifest = dep.canonical({
+        "schema": 1, "component": owner.component, "source_commit": commit,
+        **({"baseline_commit": baseline} if baseline != commit else {}),
+        "source_sha256": dep.digest(entry), "dependency_digest": digest,
+        "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
+        "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+        **({"preserved_dropin_sha256": _SAFETY_DROPIN_SHA256}
+           if owner.component == "SAFETY_OBSERVER" else {}),
+        **({"prior_template": str(owner.prior_unit_path), "instance_prior_absent": True}
+           if owner.prior_fragment else {}),
+        **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
+           if local_files else {}),
+    })
+    files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
+             **{root / name: data for name, data in local_files.items()}}
+    directories = {parent for path in files for parent in path.parents
+                   if parent != root and parent.is_relative_to(root)}
+    for directory in sorted(directories, key=lambda path: len(path.parts)):
+        _dir(directory, gid)
+    for path, data in files.items():
+        if not path.exists():
+            _write(path, data, gid, 0o440)
+        _protected(path)
+        _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
+              "BIND_ARTIFACT_DRIFT")
+    _need(set(root.rglob("*")) == set(files) | directories, "BIND_ARTIFACT_SET")
+    for directory in sorted(directories, key=lambda path: -len(path.parts)):
+        _syncdir(directory)
+    _syncdir(root)
+    if journal.exists():
+        _protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+              and _unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
+        current = _binding_unit(owner)
+        _need(current["ActiveState"] == "active" and current["SubState"] == "running"
+              and current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+              and current["FragmentPath"] == str(owner.unit_path),
+              "BIND_ACCEPTED_RUNTIME_DRIFT")
+        pid = int(current["MainPID"])
+        _need(pid > 0, "BIND_ACCEPTED_PID")
+        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\\0")
+        expected_tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
+        _need(args[-len(expected_tail):] == expected_tail, "BIND_ACCEPTED_ENTRY_DRIFT")
+        dep.verify_loaded(dependency, pid)
+        return "COMPONENT_ALREADY_ACCEPTED"
+    initial = _binding_unit(owner)
+    _need(_unit_bytes(owner, prior) == prior
+          and initial["FragmentPath"] == str(owner.prior_unit_path)
+          and initial["ActiveState"] == "active" and initial["SubState"] == "running"
+          and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
+          and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
+    prior_pid = int(initial["MainPID"])
+    prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
+    _need(prior_args == [
+        b"/srv/cripta/runtime/current/.venv/bin/python",
+        ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"),
+        *(arg.encode("ascii") for arg in owner.argv), b"",
+    ], "BIND_PRIOR_ARGV")
+    _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
+    _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
+    prior_status = _binding_status(owner) if owner.status is not None else {}
+    health_before: dict[str, Any] | None = None
+    correlator_before: dict[str, Any] | None = None
+    m3_before: dict[str, Any] | None = None
+    dispatcher_before: dict[str, Any] | None = None
+    position_before: dict[str, Any] | None = None
+    account_position_before: dict[str, Any] | None = None
+    opportunity_before: dict[str, Any] | None = None
+    shadow_command_before: dict[str, Any] | None = None
+    safety_before: dict[str, Any] | None = None
+    provenance = ""
+    if owner.component == "BYBIT_LATENCY":
+        _need(prior_status.get("state") == "connected" and
+              0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
+    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+        provenance = prior_status.get("source_commit", "")
+        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+              "BIND_CORRELATOR_PROVENANCE")
+        _correlator_sample(prior_status, started=time.time() - 22, previous=0,
+                           provenance=provenance)
+        correlator_before = _correlator_db(dependency)
+    elif owner.component == "DISPATCHER_V2":
+        provenance = prior_status.get("source_commit", "")
+        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+              "BIND_DISPATCHER_PROVENANCE")
+        _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
+                           provenance=provenance)
+        dispatcher_before = _dispatcher_db(dependency, prior_status)
+    elif owner.component == "ACCOUNT_POSITION_SUB":
+        _account_position_sample(prior_status, started=time.time() - 40, previous=0)
+        account_position_before = _account_position_db(dependency, prior_status, 0)
+    elif owner.component == "POSITION_SUPERVISOR":
+        _position_sample(prior_status, started=time.time() - 10, previous=0)
+        position_before = _position_db(dependency, script, root / "src", prior_status, 0)
+    elif owner.component == "SAFETY_OBSERVER":
+        for _ in range(3):
+            row = _safety_db(dependency, prior_pid, 0)
             try:
-                _record(journal, phase, **details)
-            except Exception as exc:
-                raise _BindJournalUnavailable("BIND_JOURNAL_UNAVAILABLE") from exc
+                _safety_sample(_binding_status(owner), row, started=time.time() - 45,
+                               previous=0, baseline=None)
+            except RuntimeError:
+                time.sleep(1)
+                continue
+            safety_before = row
+            break
+        _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
+    elif owner.component == "SHADOW_COMMAND_WORKER":
+        for _ in range(3):
+            row = _shadow_command_db(dependency, prior_pid)
+            if row["committed"] is True:
+                shadow_command_before = row
+                break
+            time.sleep(1)
+        _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
+        assert shadow_command_before is not None
+        _shadow_command_sample(shadow_command_before, started=time.time() - 10,
+                               previous=0, baseline=shadow_command_before)
+    elif owner.component == "OPPORTUNITY_TRACKER":
+        for _ in range(3):
+            row = _opportunity_db(dependency, prior_pid)
+            if row["completed_read"] is True:
+                opportunity_before = row
+                break
+            time.sleep(1)
+        _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
+        assert opportunity_before is not None
+        _opportunity_sample(opportunity_before, started=time.time() - 10,
+                            previous=0, baseline=opportunity_before)
+    elif owner.component == "M3_TRADE_ANALYST":
+        m3_before = _m3_db(dependency, prior_pid)
+        _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
+    else:
+        _health_sample(prior_status, started=time.time() - 22, previous=0)
+        health_before = _health_db(dependency)
+    neighbors = {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve}
+    backup.mkdir(mode=0o700)
+    _syncdir(backup_root)
+    for name, data in (("prior.service", prior), ("candidate.service", candidate),
+                       ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors)),
+                       ("health_baseline.json", dep.canonical(health_before))):
+        _write(backup / name, data, 0, 0o600)
+    if correlator_before is not None:
+        _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
+    if m3_before is not None:
+        _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
+    if dispatcher_before is not None:
+        _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
+    if position_before is not None:
+        _write(backup / "position_baseline.json", dep.canonical(position_before), 0, 0o600)
+    if account_position_before is not None:
+        _write(backup / "account_position_baseline.json",
+               dep.canonical(account_position_before), 0, 0o600)
+    if opportunity_before is not None:
+        _write(backup / "opportunity_baseline.json",
+               dep.canonical(opportunity_before), 0, 0o600)
+    if shadow_command_before is not None:
+        _write(backup / "shadow_command_baseline.json",
+               dep.canonical(shadow_command_before), 0, 0o600)
+    if safety_before is not None:
+        _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
+        _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
+    _syncdir(backup)
+    _write(journal, dep.canonical({
+        "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
+        "backup": str(backup), "prior_pid": prior_pid, "manifest_sha256": dep.digest(manifest),
+    }) + b"\n", 0, 0o600)
+    _syncdir(state_root)
 
-        def check_neighbors() -> None:
-            _need({u: _neighbor_unit(u) for u in neighbors_to_preserve} == neighbors,
-                  "BIND_NEIGHBOR_DRIFT")
-
-        def accept(*, new: bool, started: float) -> dict[str, Any]:
-            expected = candidate if new else prior
-            count, samples, pid = -1, 0, 0
-            signed_success_samples = 0
-            m3_backend: tuple[int, int] | None = None
-            opportunity_backend: tuple[int, int] | None = None
-            shadow_command_backend: tuple[int, int] | None = None
-            window: float | None = None
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
-                time.sleep(2)
-                current = _binding_unit(owner)
-                _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
-                      and _unit_bytes(owner, prior) == expected
-                      and current["FragmentPath"] == str(
-                          owner.unit_path if new else owner.prior_unit_path),
-                      "BIND_RUNTIME_DRIFT")
-                if current["ActiveState"] != "active" or current["SubState"] != "running":
-                    continue
-                observed = int(current["MainPID"])
-                _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
-                proc = Path("/proc") / str(observed)
-                args = (proc / "cmdline").read_bytes().split(b"\0")
-                if new:
-                    tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
-                    _need(args[-len(tail):] == tail, "BIND_LOADED_ENTRY")
-                    dep.verify_loaded(dependency, observed)
-                else:
-                    _need(args == prior_args and dep._file_digest(proc / "exe") ==
-                          dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
-                pid = observed
-                check_neighbors()
-                try:
-                    if owner.component == "M3_TRADE_ANALYST":
-                        assert m3_before is not None
-                        row = _m3_db(dependency, pid)
-                        identity = (row["backend_pid"], row["backend_start_ms"])
-                        _need(m3_backend is None or m3_backend == identity, "BIND_M3_BACKEND_DRIFT")
-                        m3_backend = identity
-                        if row["committed"] is not True:
-                            continue
-                        value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
-                    elif owner.component == "SAFETY_OBSERVER":
-                        assert safety_before is not None
-                        row = _safety_db(dependency, pid, safety_before["id"])
-                        value = _safety_sample(_binding_status(owner), row, started=started,
-                                               previous=count, baseline=safety_before)
-                    elif owner.component == "SHADOW_COMMAND_WORKER":
-                        assert shadow_command_before is not None
-                        row = _shadow_command_db(dependency, pid)
-                        identity = (row["backend_pid"], row["backend_start_ms"])
-                        _need(shadow_command_backend is None or shadow_command_backend == identity,
-                              "BIND_SHADOW_COMMAND_BACKEND_DRIFT")
-                        shadow_command_backend = identity
-                        if row["committed"] is not True:
-                            continue
-                        value = _shadow_command_sample(row, started=started, previous=count,
-                                                       baseline=shadow_command_before)
-                    elif owner.component == "OPPORTUNITY_TRACKER":
-                        assert opportunity_before is not None
-                        row = _opportunity_db(dependency, pid)
-                        identity = (row["backend_pid"], row["backend_start_ms"])
-                        _need(opportunity_backend is None or opportunity_backend == identity,
-                              "BIND_OPPORTUNITY_BACKEND_DRIFT")
-                        opportunity_backend = identity
-                        if row["completed_read"] is not True:
-                            continue
-                        value = _opportunity_sample(row, started=started, previous=count,
-                                                    baseline=opportunity_before)
-                    else:
-                        row = _binding_status(owner)
-                    if owner.component == "BYBIT_LATENCY":
-                        value = _public_sample(row, started=started, previous=count)
-                    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-                        value = _correlator_sample(row, started=started, previous=count,
-                                                   provenance=provenance)
-                    elif owner.component == "DISPATCHER_V2":
-                        value = _dispatcher_sample(row, started=started, previous=count,
-                                                   provenance=provenance)
-                    elif owner.component == "ACCOUNT_POSITION_SUB":
-                        value = _account_position_sample(row, started=started, previous=count)
-                    elif owner.component == "POSITION_SUPERVISOR":
-                        value = _position_sample(row, started=started, previous=count)
-                    elif owner.component not in (
-                        "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
-                        "SAFETY_OBSERVER",
-                    ):
-                        value = _health_sample(row, started=started, previous=count)
-                except RuntimeError:
-                    window = None
-                    samples = 0
-                    continue
-                if value > count:
-                    samples += 1
-                    if owner.component == "SAFETY_OBSERVER" and row["ok"] == 1:
-                        signed_success_samples += 1
-                count = value
-                now = time.monotonic()
-                if window is None:
-                    window = now
-                if now - window >= 30 and samples >= 3:
-                    evidence = {"pid": pid, "samples": samples, "seconds": now - window}
-                    if owner.component == "BYBIT_LATENCY":
-                        return {**evidence, "messages": count}
-                    if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-                        db = _correlator_db(dependency)
-                        _need(db["linked_total"] == row["linked_total"], "BIND_CORRELATOR_DB_COUNT")
-                        return {**evidence, "updated_at_epoch_ms": count,
-                                "source_commit": provenance, "db": db,
-                                "cycle_inserted": row["cycle_inserted"]}
-                    if owner.component == "DISPATCHER_V2":
-                        db = _dispatcher_db(dependency, row)
-                        return {**evidence, "updated_at_epoch_ms": count, "source_commit": provenance,
-                                "db": db, "cycle": row["cycle"]}
-                    if owner.component == "M3_TRADE_ANALYST":
-                        return {**evidence, "db": row, "completed_ms": count,
-                                "new_input_processing": "NOT_EXERCISED"}
-                    if owner.component == "SAFETY_OBSERVER":
-                        return {**evidence, "snapshot_id": count, "snapshot": row,
-                                "signed_read_success_samples": signed_success_samples,
-                                "exchange_read_state": "HEALTHY" if row["ok"] else "DEGRADED",
-                                "financial_readiness": "NOT_CHECKED_HERE"}
-                    if owner.component == "SHADOW_COMMAND_WORKER":
-                        assert shadow_command_before is not None
-                        observed = _shadow_command_accept(row, started=started,
-                                                          baseline=shadow_command_before)
-                        return {**evidence, "completed_ms": count,
-                                "backend_pid": row["backend_pid"], **observed}
-                    if owner.component == "OPPORTUNITY_TRACKER":
-                        return {**evidence, "xact_ms": count, "db": row,
-                                "new_input_processing": "NOT_EXERCISED"}
-                    if owner.component == "ACCOUNT_POSITION_SUB":
-                        assert account_position_before is not None
-                        db = _account_position_db(dependency, row, started)
-                        observed = _account_position_accept(db, account_position_before)
-                        return {**evidence, "observed_at_epoch_ms": count, "db": db,
-                                "open_position_processing": observed}
-                    if owner.component == "POSITION_SUPERVISOR":
-                        assert position_before is not None
-                        db = _position_db(dependency, script, root / "src", row, started)
-                        observed = _position_accept(db, position_before)
-                        return {**evidence, "observed_at_epoch_ms": count, "db": db,
-                                "open_position_processing": observed}
-                    assert health_before is not None
-                    db = _health_db(dependency)
-                    _need(db["id"] > health_before["id"]
-                          and db["at_epoch_ms"] >= int(started * 1000) - 1000,
-                          "BIND_HEALTH_DB_PROGRESS")
-                    return {**evidence, "checked_at_epoch": count,
-                            "health_event": db, "reported_state": row["state"]}
-            raise RuntimeError("COMPONENT_DEPENDENCY_BIND_PUBLIC_TIMEOUT")
-
-        def no_pending_job() -> bool:
-            return not any(owner.unit in line.split()
-                           for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
-
-        source_check()
-        _need(_binding_unit(owner) == initial and no_pending_job()
-              and _unit_bytes(owner, prior) == prior
-              and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
-        check_neighbors()
+    def record(phase: str, **details: object) -> None:
         try:
-            record("DEPLOY_STOP_INTENT")
-            _ctl("stop", owner.unit)
-            stopped = _binding_unit(owner)
-            _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
-                  "BIND_STOP_UNVERIFIED")
-            record("DEPLOY_BINDING_INTENT")
-            _binding_replace(owner, prior, candidate,
-                             prior_template=prior if owner.prior_fragment else None)
-            record("DEPLOY_RELOAD_INTENT")
-            _ctl("daemon-reload")
-            started = time.time()
-            record("DEPLOY_START_INTENT")
-            _ctl("start", owner.unit)
-            evidence = accept(new=True, started=started)
-            check_neighbors()
-            record("COMPONENT_RUNTIME_ACCEPTED", dependency_digest=digest,
-                   source_commit=commit, evidence=evidence, neighbors_unchanged=True)
-            return "COMPONENT_RUNTIME_ACCEPTED"
-        except _BindJournalUnavailable:
-            raise
+            _record(journal, phase, **details)
         except Exception as exc:
-            record("DEPLOY_FAILED", reason=type(exc).__name__)
-            # Unknown process/manager state is not permission to replay a stop.
-            actual = _unit_bytes(owner, prior)
-            _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
+            raise _BindJournalUnavailable("BIND_JOURNAL_UNAVAILABLE") from exc
+
+    def check_neighbors() -> None:
+        _need({u: _neighbor_unit(u) for u in neighbors_to_preserve} == neighbors,
+              "BIND_NEIGHBOR_DRIFT")
+
+    def accept(*, new: bool, started: float) -> dict[str, Any]:
+        expected = candidate if new else prior
+        count, samples, pid = -1, 0, 0
+        signed_success_samples = 0
+        m3_backend: tuple[int, int] | None = None
+        opportunity_backend: tuple[int, int] | None = None
+        shadow_command_backend: tuple[int, int] | None = None
+        window: float | None = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            time.sleep(2)
             current = _binding_unit(owner)
-            _need(current["ActiveState"] in ("active", "inactive", "failed"),
-                  "BIND_OUTCOME_UNKNOWN")
-            record("ROLLBACK_STOP_INTENT")
-            _ctl("stop", owner.unit)
-            stopped = _binding_unit(owner)
-            _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
-                  "BIND_ROLLBACK_STOP")
-            if actual == candidate:
-                record("ROLLBACK_BINDING_INTENT")
-                _binding_replace(owner, candidate, prior,
-                                 prior_template=prior if owner.prior_fragment else None)
-            record("ROLLBACK_RELOAD_INTENT")
-            _ctl("daemon-reload")
-            started = time.time()
-            record("ROLLBACK_START_INTENT")
-            _ctl("start", owner.unit)
-            evidence = accept(new=False, started=started)
-            record("COMPONENT_ROLLBACK_VERIFIED", evidence=evidence,
-                   rollback_scope="CURRENT_SYSTEM_RESTART")
-            raise RuntimeError("COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED") from exc
-    finally:
-        os.close(fd)
+            _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+                  and _unit_bytes(owner, prior) == expected
+                  and current["FragmentPath"] == str(
+                      owner.unit_path if new else owner.prior_unit_path),
+                  "BIND_RUNTIME_DRIFT")
+            if current["ActiveState"] != "active" or current["SubState"] != "running":
+                continue
+            observed = int(current["MainPID"])
+            _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
+            proc = Path("/proc") / str(observed)
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if new:
+                tail = [str(script).encode(), *(arg.encode("ascii") for arg in owner.argv), b""]
+                _need(args[-len(tail):] == tail, "BIND_LOADED_ENTRY")
+                dep.verify_loaded(dependency, observed)
+            else:
+                _need(args == prior_args and dep._file_digest(proc / "exe") ==
+                      dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
+            pid = observed
+            check_neighbors()
+            try:
+                if owner.component == "M3_TRADE_ANALYST":
+                    assert m3_before is not None
+                    row = _m3_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(m3_backend is None or m3_backend == identity, "BIND_M3_BACKEND_DRIFT")
+                    m3_backend = identity
+                    if row["committed"] is not True:
+                        continue
+                    value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                elif owner.component == "SAFETY_OBSERVER":
+                    assert safety_before is not None
+                    row = _safety_db(dependency, pid, safety_before["id"])
+                    value = _safety_sample(_binding_status(owner), row, started=started,
+                                           previous=count, baseline=safety_before)
+                elif owner.component == "SHADOW_COMMAND_WORKER":
+                    assert shadow_command_before is not None
+                    row = _shadow_command_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(shadow_command_backend is None or shadow_command_backend == identity,
+                          "BIND_SHADOW_COMMAND_BACKEND_DRIFT")
+                    shadow_command_backend = identity
+                    if row["committed"] is not True:
+                        continue
+                    value = _shadow_command_sample(row, started=started, previous=count,
+                                                   baseline=shadow_command_before)
+                elif owner.component == "OPPORTUNITY_TRACKER":
+                    assert opportunity_before is not None
+                    row = _opportunity_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(opportunity_backend is None or opportunity_backend == identity,
+                          "BIND_OPPORTUNITY_BACKEND_DRIFT")
+                    opportunity_backend = identity
+                    if row["completed_read"] is not True:
+                        continue
+                    value = _opportunity_sample(row, started=started, previous=count,
+                                                baseline=opportunity_before)
+                else:
+                    row = _binding_status(owner)
+                if owner.component == "BYBIT_LATENCY":
+                    value = _public_sample(row, started=started, previous=count)
+                elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                    value = _correlator_sample(row, started=started, previous=count,
+                                               provenance=provenance)
+                elif owner.component == "DISPATCHER_V2":
+                    value = _dispatcher_sample(row, started=started, previous=count,
+                                               provenance=provenance)
+                elif owner.component == "ACCOUNT_POSITION_SUB":
+                    value = _account_position_sample(row, started=started, previous=count)
+                elif owner.component == "POSITION_SUPERVISOR":
+                    value = _position_sample(row, started=started, previous=count)
+                elif owner.component not in (
+                    "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
+                    "SAFETY_OBSERVER",
+                ):
+                    value = _health_sample(row, started=started, previous=count)
+            except RuntimeError:
+                window = None
+                samples = 0
+                continue
+            if value > count:
+                samples += 1
+                if owner.component == "SAFETY_OBSERVER" and row["ok"] == 1:
+                    signed_success_samples += 1
+            count = value
+            now = time.monotonic()
+            if window is None:
+                window = now
+            if now - window >= 30 and samples >= 3:
+                evidence = {"pid": pid, "samples": samples, "seconds": now - window}
+                if owner.component == "BYBIT_LATENCY":
+                    return {**evidence, "messages": count}
+                if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                    db = _correlator_db(dependency)
+                    _need(db["linked_total"] == row["linked_total"], "BIND_CORRELATOR_DB_COUNT")
+                    return {**evidence, "updated_at_epoch_ms": count,
+                            "source_commit": provenance, "db": db,
+                            "cycle_inserted": row["cycle_inserted"]}
+                if owner.component == "DISPATCHER_V2":
+                    db = _dispatcher_db(dependency, row)
+                    return {**evidence, "updated_at_epoch_ms": count, "source_commit": provenance,
+                            "db": db, "cycle": row["cycle"]}
+                if owner.component == "M3_TRADE_ANALYST":
+                    return {**evidence, "db": row, "completed_ms": count,
+                            "new_input_processing": "NOT_EXERCISED"}
+                if owner.component == "SAFETY_OBSERVER":
+                    return {**evidence, "snapshot_id": count, "snapshot": row,
+                            "signed_read_success_samples": signed_success_samples,
+                            "exchange_read_state": "HEALTHY" if row["ok"] else "DEGRADED",
+                            "financial_readiness": "NOT_CHECKED_HERE"}
+                if owner.component == "SHADOW_COMMAND_WORKER":
+                    assert shadow_command_before is not None
+                    observed = _shadow_command_accept(row, started=started,
+                                                      baseline=shadow_command_before)
+                    return {**evidence, "completed_ms": count,
+                            "backend_pid": row["backend_pid"], **observed}
+                if owner.component == "OPPORTUNITY_TRACKER":
+                    return {**evidence, "xact_ms": count, "db": row,
+                            "new_input_processing": "NOT_EXERCISED"}
+                if owner.component == "ACCOUNT_POSITION_SUB":
+                    assert account_position_before is not None
+                    db = _account_position_db(dependency, row, started)
+                    observed = _account_position_accept(db, account_position_before)
+                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                            "open_position_processing": observed}
+                if owner.component == "POSITION_SUPERVISOR":
+                    assert position_before is not None
+                    db = _position_db(dependency, script, root / "src", row, started)
+                    observed = _position_accept(db, position_before)
+                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                            "open_position_processing": observed}
+                assert health_before is not None
+                db = _health_db(dependency)
+                _need(db["id"] > health_before["id"]
+                      and db["at_epoch_ms"] >= int(started * 1000) - 1000,
+                      "BIND_HEALTH_DB_PROGRESS")
+                return {**evidence, "checked_at_epoch": count,
+                        "health_event": db, "reported_state": row["state"]}
+        raise RuntimeError("COMPONENT_DEPENDENCY_BIND_PUBLIC_TIMEOUT")
+
+    def no_pending_job() -> bool:
+        return not any(owner.unit in line.split()
+                       for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
+
+    source_check()
+    _need(_binding_unit(owner) == initial and no_pending_job()
+          and _unit_bytes(owner, prior) == prior
+          and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
+    check_neighbors()
+    try:
+        record("DEPLOY_STOP_INTENT")
+        _ctl("stop", owner.unit)
+        stopped = _binding_unit(owner)
+        _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
+              "BIND_STOP_UNVERIFIED")
+        record("DEPLOY_BINDING_INTENT")
+        _binding_replace(owner, prior, candidate,
+                         prior_template=prior if owner.prior_fragment else None)
+        record("DEPLOY_RELOAD_INTENT")
+        _ctl("daemon-reload")
+        started = time.time()
+        record("DEPLOY_START_INTENT")
+        _ctl("start", owner.unit)
+        evidence = accept(new=True, started=started)
+        check_neighbors()
+        record("COMPONENT_RUNTIME_ACCEPTED", dependency_digest=digest,
+               source_commit=commit, evidence=evidence, neighbors_unchanged=True)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+    except _BindJournalUnavailable:
+        raise
+    except Exception as exc:
+        record("DEPLOY_FAILED", reason=type(exc).__name__)
+        # Unknown process/manager state is not permission to replay a stop.
+        actual = _unit_bytes(owner, prior)
+        _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
+        current = _binding_unit(owner)
+        _need(current["ActiveState"] in ("active", "inactive", "failed"),
+              "BIND_OUTCOME_UNKNOWN")
+        record("ROLLBACK_STOP_INTENT")
+        _ctl("stop", owner.unit)
+        stopped = _binding_unit(owner)
+        _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
+              "BIND_ROLLBACK_STOP")
+        if actual == candidate:
+            record("ROLLBACK_BINDING_INTENT")
+            _binding_replace(owner, candidate, prior,
+                             prior_template=prior if owner.prior_fragment else None)
+        record("ROLLBACK_RELOAD_INTENT")
+        _ctl("daemon-reload")
+        started = time.time()
+        record("ROLLBACK_START_INTENT")
+        _ctl("start", owner.unit)
+        evidence = accept(new=False, started=started)
+        record("COMPONENT_ROLLBACK_VERIFIED", evidence=evidence,
+               rollback_scope="CURRENT_SYSTEM_RESTART")
+        raise RuntimeError("COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED") from exc

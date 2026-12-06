@@ -554,3 +554,100 @@ def test_safety_observer_accepts_durable_error_without_faking_financial_readines
             stage._safety_sample(
                 status, {**row, **change}, started=97, previous=10, baseline=baseline,
             )
+
+
+def _batch_test_member(component):
+    return json.dumps({
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+        "component": component, "dependency_digest": "a" * 64,
+        "source_commit": "b" * 40, "source_sha256": "c" * 64,
+        "baseline_commit": "d" * 40,
+    }, indent=2) + "\n"
+
+
+def _batch_test_raw(*members):
+    return json.dumps({
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY_BATCH",
+        "members": list(members),
+    }).encode()
+
+
+def test_batch_preserves_exact_child_bytes_and_rejects_ambiguous_scope():
+    one = _batch_test_member("BYBIT_LATENCY")
+    two = _batch_test_member("HEALTH_MONITOR")
+    assert stage._binding_members(_batch_test_raw(one, two)) == (one.encode(), two.encode())
+    assert stage._binding_members(one.encode()) == (one.encode(),)
+    for bad in (
+        _batch_test_raw(one, one),
+        _batch_test_raw(one, two.replace("a" * 64, "e" * 64)),
+        _batch_test_raw(one, _batch_test_raw(one, two).decode()),
+        _batch_test_raw(one),
+        _batch_test_raw(*([one] * 7)),
+        _batch_test_raw(one, two.replace("HEALTH_MONITOR", "UNKNOWN")),
+    ):
+        with pytest.raises(RuntimeError, match="BIND_"):
+            stage._binding_members(bad)
+
+
+def test_batch_one_lock_shared_proof_and_resume_without_duplicate_child(tmp_path, monkeypatch):
+    one = _batch_test_member("BYBIT_LATENCY")
+    two = _batch_test_member("HEALTH_MONITOR")
+    raw = _batch_test_raw(one, two)
+    lock = tmp_path / "lock"
+    lock.touch()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", Mock())
+    verify = Mock(return_value=Path("/sealed"))
+    monkeypatch.setattr(stage, "_verify_binding_dependency", verify)
+    receipt = Mock()
+    monkeypatch.setattr(stage, "_binding_batch_receipt", receipt)
+    applied = set()
+    fail = True
+
+    def child(member, **kwargs):
+        nonlocal fail
+        kwargs["source_check"]()
+        with lock.open("rb") as fd, pytest.raises(BlockingIOError):
+            stage.fcntl.flock(fd, stage.fcntl.LOCK_EX | stage.fcntl.LOCK_NB)
+        assert kwargs["dependency"] == Path("/sealed")
+        if member == two.encode() and fail:
+            fail = False
+            raise RuntimeError("unknown child outcome")
+        if member in applied:
+            return "COMPONENT_ALREADY_ACCEPTED"
+        applied.add(member)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    runner = Mock(side_effect=child)
+    monkeypatch.setattr(stage, "_bind_dependency_locked", runner)
+    kwargs = dict(reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+                  source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+                  lock_path=lock)
+    with pytest.raises(RuntimeError, match="unknown child outcome"):
+        stage.bind_dependency(raw, **kwargs)
+    assert applied == {one.encode()}
+    assert verify.call_count == 1
+    receipt.assert_not_called()
+    assert stage.bind_dependency(raw, **kwargs) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert applied == {one.encode(), two.encode()}
+    assert verify.call_count == 2
+    receipt.assert_called_once()
+    assert stage.bind_dependency(raw, **kwargs) == "COMPONENT_ALREADY_ACCEPTED"
+    assert runner.call_count == 6
+
+
+def test_batch_source_drift_prevents_any_child(tmp_path, monkeypatch):
+    raw = _batch_test_raw(_batch_test_member("BYBIT_LATENCY"),
+                          _batch_test_member("HEALTH_MONITOR"))
+    lock = tmp_path / "lock"
+    lock.touch()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", Mock())
+    child = Mock()
+    monkeypatch.setattr(stage, "_bind_dependency_locked", child)
+    with pytest.raises(RuntimeError, match="BIND_REQUEST_DRIFT"):
+        stage.bind_dependency(
+            raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=b"foreign"),
+            source_check=Mock(), state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+        )
+    child.assert_not_called()
