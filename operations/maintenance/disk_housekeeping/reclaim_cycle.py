@@ -1,0 +1,85 @@
+"""Monitor-to-reclaim coordination. An advisory request is not permission."""
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any
+
+if __package__:
+    from . import audit, reclaim_plan
+else:
+    import audit  # type: ignore[no-redef]
+    import reclaim_plan  # type: ignore[no-redef]
+
+GIB = 1024**3
+MIB = 1024**2
+
+
+def request(sample: dict[str, Any], cfg: dict[str, Any],
+            root: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Recalculate capacity independently; never trust sample authorization."""
+    current = audit.system_policy(root, cfg)
+    result = {'requested': current['maintenance_requested'], 'monitor_status': 'UNVERIFIED',
+              'independent_policy': current, 'authorized': False}
+    try:
+        at = datetime.fromisoformat(sample['utc'])
+        prior = next(x for x in sample['filesystems'] if x['path'] == '/')
+        if (sample['schema_version'] != 1 or sample['mode'] != 'READ_ONLY_MONITOR'
+                or sample['system_ssd_settings'] != cfg
+                or not 0 <= (now-at).total_seconds() <= 2*cfg['monitoring_interval_seconds']+60
+                or prior['device'] != root['device'] or prior['total_bytes'] != root['total_bytes']
+                or prior['system_policy']['authorized'] is not False):
+            return result
+        result['monitor_status'] = 'FRESH_ADVISORY'
+        # Only an advisory signal. A forged latch cannot grant a write, and
+        # cannot suppress an independently observed high-water condition.
+        if (prior['system_policy']['maintenance_requested'] is True
+                and current['bytes_to_target'] > 0):
+            result['requested'] = True
+    except (KeyError, TypeError, ValueError, StopIteration, AttributeError):
+        pass
+    return result
+
+
+def select(reports: list[dict[str, Any]], cfg: dict[str, Any], policy: dict[str, Any],
+           signal: dict[str, Any], *, now: datetime) -> dict[str, Any]:
+    plans = [reclaim_plan.plan(
+        report, cfg, now=now, maintenance_requested=signal['requested'],
+        min_unused_bytes=policy['min_unused_mib']*MIB,
+        min_unused_pct=policy['min_unused_pct'],
+        growth_margin_bytes=policy['growth_margin_mib']*MIB,
+    ) for report in reports]
+    result: dict[str, Any] = {'status': 'DIAGNOSTICS_INCOMPLETE', 'candidate': None,
+                              'plans': plans, 'authorized': False}
+    if not signal['requested']:
+        result['status'] = 'WATCH_ONLY'
+        return result
+    if signal['monitor_status'] != 'FRESH_ADVISORY':
+        result['status'] = 'MONITOR_SIGNAL_UNVERIFIED'
+        return result
+    if (len(reports) != 2 or {x.get('group') for x in reports} != {'market', 'native_private'}
+            or any(x['status'] != 'REVIEW_REQUIRED' for x in plans)):
+        return result
+    candidates = [item for plan in plans for item in plan['candidates']
+                  if item['screen'] == 'ADDITIONAL_GATES_REQUIRED']
+    if not candidates:
+        result['status'] = 'NO_ELIGIBLE_INDEX'
+        return result
+    result['candidate'] = max(candidates, key=lambda x: x['internal_unused_page_bytes'])
+    result['status'] = 'GATE_PROVIDER_REQUIRED'
+    return result
+
+
+def execute_selected(conn: Any, selection: dict[str, Any], limits: Any, gate: Any,
+                     *, expected_role: str = 'postgres') -> dict[str, Any]:
+    """Trusted binding must supply independent gates and durable journal.
+
+    Never called by the read-only production readiness service. No booleans
+    from a monitor, planner, or report can substitute for Gate.before().
+    """
+    from .reclaim_executor import Target, reindex_one, ReclaimBlocked
+    if selection.get('status') != 'GATE_PROVIDER_REQUIRED' or not selection.get('candidate'):
+        raise ReclaimBlocked('NO_ELIGIBLE_FRESH_REQUEST')
+    item = selection['candidate']
+    target = Target(item['relation'], item['table_oid'], item['oid'], item['relfilenode'],
+                    item['index_schema'], item['index_name'], item['definition'])
+    return reindex_one(conn, target, limits, gate, expected_role=expected_role)

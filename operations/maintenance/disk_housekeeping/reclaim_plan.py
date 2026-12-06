@@ -71,7 +71,8 @@ def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,
             required = reserve + 2 * size + wal + growth_margin_bytes
             result['candidates'].append({
                 'relation': table['relation'], 'index': idx['schema'] + '.' + idx['name'],
-                'oid': idx['oid'], 'relfilenode': idx['relfilenode'],
+                'oid': idx['oid'], 'table_oid': table['oid'], 'relfilenode': idx['relfilenode'],
+                'index_schema': idx['schema'], 'index_name': idx['name'],
                 'definition': idx['definition'], 'current_bytes': size,
                 'internal_unused_page_bytes': unused,
                 'physical_reclaim_bytes': None, 'method': 'REINDEX_CONCURRENTLY_REVIEW',

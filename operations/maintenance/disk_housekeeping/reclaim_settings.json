@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "min_unused_mib": 128,
+  "min_unused_pct": 20,
+  "growth_margin_mib": 256,
+  "diagnostics_interval_seconds": 900
+}
