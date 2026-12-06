@@ -32,7 +32,8 @@ class FakeService:
             raise ValueError('acceptance')
         assert self.state['active'] == snapshot['active']
         assert self.state['enabled'] == snapshot['enabled']
-        return {'installed': release.name, 'loaded': 'wrong' if self.fault == 'loaded' else None}
+        return {'installed': release.name, 'loaded': 'wrong' if self.fault == 'loaded' else None,
+                'fence_enforced': self.fault != 'fence'}
 
     def restore(self, snapshot):
         if self.fault == 'rollback':
@@ -77,7 +78,7 @@ def test_install_and_explicit_rollback(setup):
     assert len(list(rail.history.glob('*.json'))) == 6
 
 
-@pytest.mark.parametrize('fault', ['reload', 'acceptance', 'loaded'])
+@pytest.mark.parametrize('fault', ['reload', 'acceptance', 'loaded', 'fence'])
 def test_rollback_on_service_failure(setup, fault):
     rail, service, _, second = setup
     before = service.snapshot()
@@ -223,3 +224,43 @@ def test_real_process_exit_after_switch(setup):
     assert rail._state()['phase'] == 'PENDING'
     assert rail._selected() == 'b' * 40
     assert rail.recover()['installed'] == 'a' * 40
+
+
+def test_fence_exists_before_any_service_change(setup, monkeypatch):
+    rail, service, _, second = setup
+    quiesce, select = service.quiesce, service.select
+    def guarded_quiesce(snapshot):
+        assert rail.fence.is_file()
+        assert rail._state()['phase'] == 'PENDING'
+        quiesce(snapshot)
+    def guarded_select(release, snapshot):
+        assert rail.fence.is_file()
+        assert rail._state()['phase'] == 'PENDING'
+        select(release, snapshot)
+    monkeypatch.setattr(service, 'quiesce', guarded_quiesce)
+    monkeypatch.setattr(service, 'select', guarded_select)
+    rail.install(*second)
+    assert not rail.fence.exists()
+
+
+def test_crash_after_commit_keeps_fence_until_readback(setup, monkeypatch):
+    rail, service, _, second = setup
+    clear = rail._clear_fence
+    def crash(_):
+        raise SystemExit(99)
+    monkeypatch.setattr(rail, '_clear_fence', crash)
+    with pytest.raises(SystemExit):
+        rail.install(*second)
+    assert rail._state()['phase'] == 'COMMITTED'
+    assert rail._selected() == 'b' * 40
+    assert rail.fence.is_file()
+    with pytest.raises(ReleaseBlocked, match='RECOVERY_REQUIRED'):
+        rail.install(*second)
+    monkeypatch.setattr(rail, '_clear_fence', clear)
+    service.fault = 'loaded'
+    with pytest.raises(ReleaseBlocked, match='LOADED_IDENTITY_MISMATCH'):
+        rail.recover()
+    assert rail.fence.is_file()
+    service.fault = None
+    assert rail.recover()['installed'] == 'b' * 40
+    assert not rail.fence.exists()
