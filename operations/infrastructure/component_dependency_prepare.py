@@ -285,6 +285,18 @@ _OWNERS = {
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
     ),
+    "DISPATCHER_V2": BindingOwner(
+        "DISPATCHER_V2", "cripta-dispatcher-v2.service", "dispatcher_v2",
+        "operations/monitoring/dispatcher_v2.py",
+        "operations/infrastructure/component_dependency_dispatcher_prior.service",
+        Path("/var/lib/cripta/dispatcher_v2/status.json"),
+        ("--poll-seconds", "2"),
+        ("src/bybit_workbench/__init__.py",
+         "src/bybit_workbench/dispatcher_v2/__init__.py",
+         "src/bybit_workbench/dispatcher_v2/builders.py",
+         "src/bybit_workbench/dispatcher_v2/contracts.py",
+         "src/bybit_workbench/dispatcher_v2/serialization.py"),
+    ),
 }
 
 
@@ -417,6 +429,37 @@ def _correlator_sample(row: dict[str, Any], *, started: float, previous: int,
     return value
 
 
+def _dispatcher_sample(row: dict[str, Any], *, started: float, previous: int,
+                       provenance: str) -> int:
+    """A passive Dispatcher must finish a real cycle, even with MAYAK paused."""
+    try:
+        stamp = datetime.fromisoformat(row["updated_at"])
+        _need(stamp.tzinfo is not None, "BIND_DISPATCHER_TIME")
+        epoch = stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("BIND_DISPATCHER_TIME") from exc
+    value = int(epoch * 1000)
+    cycle = row.get("cycle")
+    _need(epoch >= started - 1 and 0 <= time.time() - epoch <= 22 and value >= previous
+          and row.get("status") == "RUNNING"
+          and row.get("source_commit") == provenance
+          and row.get("dispatcher_version") == "dispatcher-v2.2"
+          and row.get("trading_effect") == "NONE"
+          and row.get("coin_market_rating") == "NOT_IMPLEMENTED"
+          and row.get("legacy_profile_runtime") == "DISABLED"
+          and type(row.get("stored_coin_contexts")) is int and row["stored_coin_contexts"] >= 0
+          and isinstance(cycle, dict)
+          and set(cycle) == {"global_contexts_published", "coin_contexts_published",
+                             "capacity_snapshots_published"}
+          and all(type(n) is int and n >= 0 for n in cycle.values())
+          and isinstance(row.get("latest_global_context_id"), str)
+          and row["latest_global_context_id"].startswith("DGC-")
+          and isinstance(row.get("latest_capacity_snapshot_id"), str)
+          and row["latest_capacity_snapshot_id"].startswith("DTC-"),
+          "BIND_DISPATCHER_PROGRESS")
+    return value
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -453,6 +496,20 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             "assert Path(mi.__file__).resolve()==Path(sys.argv[2])/'bybit_workbench/market_identity.py';"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['correlate']) and callable(m['status_snapshot']);"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "DISPATCHER_V2":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "import bybit_workbench as pkg;"
+            "from bybit_workbench import dispatcher_v2 as d;"
+            "from bybit_workbench.dispatcher_v2 import builders,contracts,serialization;"
+            "assert Path(pkg.__file__).resolve()==Path(sys.argv[2])/'bybit_workbench/__init__.py';"
+            "assert all(Path(x.__file__).resolve().parent==Path(sys.argv[2])/'bybit_workbench/dispatcher_v2'"
+            " for x in (d,builders,contracts,serialization));"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
             "print('BIND_IMPORT_PASS')"
         )
     elif owner.component == "M3_TRADE_ANALYST":
@@ -529,6 +586,45 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
     _need(isinstance(value, dict) and type(value.get("linked_total")) is int
           and value["linked_total"] >= 0 and value.get("non_none_trading_effect") == 0,
           "BIND_CORRELATOR_DB")
+    return value
+
+
+def _dispatcher_db(dependency: Path, row: dict[str, Any]) -> dict[str, Any]:
+    """Read actual selected observation records, not trade commands or synthetic input."""
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    count,unsafe=conn.execute(
+        "SELECT count(*),count(*) FILTER (WHERE trading_effect IS DISTINCT FROM 'NONE') "
+        "FROM dispatcher_v2.coin_market_contexts").fetchone()
+    global_rows=conn.execute(
+        "SELECT count(*) FROM dispatcher_v2.global_market_contexts "
+        "WHERE global_context_id=%s AND trading_effect='NONE'",(sys.argv[1],)).fetchone()[0]
+    capacity_rows=conn.execute(
+        "SELECT count(*) FROM dispatcher_v2.trading_capacity_snapshots "
+        "WHERE capacity_snapshot_id=%s AND trading_effect='NONE' AND identity_status='PROVEN'",
+        (sys.argv[2],)).fetchone()[0]
+    print(json.dumps(dict(stored_coin_contexts=count,non_none_trading_effect=unsafe,
+                          global_rows=global_rows,capacity_rows=capacity_rows)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        row["latest_global_context_id"], row["latest_capacity_snapshot_id"],
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_DISPATCHER_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("non_none_trading_effect") == 0
+          and value.get("global_rows") == value.get("capacity_rows") == 1
+          and value.get("stored_coin_contexts") == row["stored_coin_contexts"],
+          "BIND_DISPATCHER_DB")
     return value
 
 
@@ -649,6 +745,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         neighbors_to_preserve += ("cripta-health-monitor.service", "cripta-dispatcher-v2.service")
     if owner.component == "M3_TRADE_ANALYST":
         neighbors_to_preserve += ("cripta-dispatcher-v2-context-correlator.service",)
+    if owner.component == "DISPATCHER_V2":
+        neighbors_to_preserve += ("cripta-health-monitor.service",
+                                  "cripta-dispatcher-v2-context-correlator.service",
+                                  "cripta-m3-trade-analyst.service")
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
     _protected(backup_root, directory=True)
@@ -759,6 +859,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         health_before: dict[str, Any] | None = None
         correlator_before: dict[str, Any] | None = None
         m3_before: dict[str, Any] | None = None
+        dispatcher_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -770,6 +871,13 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _correlator_sample(prior_status, started=time.time() - 22, previous=0,
                                provenance=provenance)
             correlator_before = _correlator_db(dependency)
+        elif owner.component == "DISPATCHER_V2":
+            provenance = prior_status.get("source_commit", "")
+            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+                  "BIND_DISPATCHER_PROVENANCE")
+            _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
+                               provenance=provenance)
+            dispatcher_before = _dispatcher_db(dependency, prior_status)
         elif owner.component == "M3_TRADE_ANALYST":
             m3_before = _m3_db(dependency, prior_pid)
             _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
@@ -787,6 +895,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
         if m3_before is not None:
             _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
+        if dispatcher_before is not None:
+            _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -847,6 +957,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
                         value = _correlator_sample(row, started=started, previous=count,
                                                    provenance=provenance)
+                    elif owner.component == "DISPATCHER_V2":
+                        value = _dispatcher_sample(row, started=started, previous=count,
+                                                   provenance=provenance)
                     elif owner.component != "M3_TRADE_ANALYST":
                         value = _health_sample(row, started=started, previous=count)
                 except RuntimeError:
@@ -869,6 +982,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                         return {**evidence, "updated_at_epoch_ms": count,
                                 "source_commit": provenance, "db": db,
                                 "cycle_inserted": row["cycle_inserted"]}
+                    if owner.component == "DISPATCHER_V2":
+                        db = _dispatcher_db(dependency, row)
+                        return {**evidence, "updated_at_epoch_ms": count, "source_commit": provenance,
+                                "db": db, "cycle": row["cycle"]}
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
                                 "new_input_processing": "NOT_EXERCISED"}

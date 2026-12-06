@@ -294,3 +294,43 @@ def test_m3_requires_completed_refresh_and_preserves_historical_rows(monkeypatch
                    {"eligible": 1}, {"lifecycles": 71}, {"events": 1}):
         with pytest.raises(RuntimeError, match="BIND_M3"):
             stage._m3_sample({**row, **change}, started=98, previous=98000, baseline=row)
+
+
+def test_dispatcher_exact_binding_keeps_mayak_optional_and_closure():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["DISPATCHER_V2"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "b19c2298de8d5af3b536c2cebc271002959b3d0e265925e2a29223f3efc5efc3"
+    )
+    assert len(owner.local_sources) == 5
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"runtime/current" not in new
+    assert b"Environment=PYTHONPATH=/candidate/src:/bundle/usr/lib/python3.12/site-packages\n" in new
+    assert b"/candidate/dispatcher_v2.py --poll-seconds 2\n" in new
+    assert b"Wants=postgresql.service\n" in new
+    assert b"Wants=cripta-mayak-v2.service" not in new
+    assert b"EnvironmentFile=/var/lib/cripta/dispatcher_v2/runtime.env\n" in new
+    assert b"ReadWritePaths=/var/lib/cripta/dispatcher_v2\n" in new
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_COMMAND"):
+        stage.owner_binding(owner, old.replace(b"--poll-seconds 2", b"--poll-seconds 1"),
+                            Path("/candidate"), Path("/bundle"))
+
+
+def test_dispatcher_completed_passive_cycle_not_stale_or_trading(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"status": "RUNNING", "source_commit": "a" * 40,
+           "dispatcher_version": "dispatcher-v2.2",
+           "updated_at": "1970-01-01T00:01:39+00:00", "trading_effect": "NONE",
+           "coin_market_rating": "NOT_IMPLEMENTED", "legacy_profile_runtime": "DISABLED",
+           "stored_coin_contexts": 453, "latest_global_context_id": "DGC-historical",
+           "latest_capacity_snapshot_id": "DTC-current",
+           "cycle": {"global_contexts_published": 0, "coin_contexts_published": 0,
+                     "capacity_snapshots_published": 1}}
+    assert stage._dispatcher_sample(row, started=98, previous=98000, provenance="a" * 40) == 99000
+    for change in ({"status": "WAITING"}, {"trading_effect": "ENTRY"}, {"cycle": {}},
+                   {"legacy_profile_runtime": "ENABLED"}, {"latest_capacity_snapshot_id": None},
+                   {"updated_at": "1970-01-01T00:01:00+00:00"}):
+        with pytest.raises(RuntimeError, match="BIND_DISPATCHER"):
+            stage._dispatcher_sample({**row, **change}, started=98, previous=98000,
+                                     provenance="a" * 40)

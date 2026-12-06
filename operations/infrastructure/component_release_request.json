@@ -1,9 +1,9 @@
 {
   "schema_version": 6,
   "operation": "BIND_SEALED_DEPENDENCY",
-  "component": "M3_TRADE_ANALYST",
+  "component": "DISPATCHER_V2",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "117c0105eaeafd1eca41fd85413408ed0f989563",
-  "source_sha256": "7e05250700581cf3434c50f0839e28565fe8c1806d19227639b5ba9721caff7b",
+  "source_commit": "1a8dfb7f75c401bbe17eb0c026d1812b7dfd94b0",
+  "source_sha256": "6ec4091897216bbf6493995aa898a54f0f0da2c21b6fdebd36fd454c89656e79",
   "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
 }
