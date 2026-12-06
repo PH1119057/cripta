@@ -30,23 +30,32 @@ function isLegacyArchivePath(path) {
     LEGACY_ARCHIVE_PREFIXES.some(prefix=>root.startsWith(prefix));
 }
 
+const MAINTENANCE_ROOTS = ["operations/maintenance","tests/maintenance","scripts/maintenance",".github/scripts/maintenance"];
+
+function isMaintenancePath(path) {
+  return MAINTENANCE_ROOTS.some(root=>path.startsWith(root+"/")) ||
+    /^\.github\/workflows\/maintenance-[^/]+\.yml$/.test(path);
+}
+
 function classifyPath(path) {
   if (typeof path !== "string" || !path || path.startsWith("/") || path.includes("\\") || path.includes("\0") || path.split("/").some(p=>p===""||p==="."||p==="..")) return "unknown";
   if (path === "operations/dashboard/instrument_research_catalog.json") return "ledger";
   if (path.startsWith("archive/") || isLegacyArchivePath(path)) return "archive";
   if (path.startsWith("docs/") || path==="README.md" || path==="AGENTS.md" || path==="operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt") return "docs";
   if (path.startsWith("research/") || path.startsWith("tests/research/") || path.startsWith("scripts/research/")) return "research";
+  if (MAINTENANCE_ROOTS.includes(path)) return "unknown";
+  if (isMaintenancePath(path)) return "maintenance";
   if (path.startsWith("src/") || path.startsWith("operations/") || path.startsWith("tests/") || path.startsWith("scripts/") || path.startsWith(".github/workflows/") || path.startsWith(".github/scripts/") || ["pyproject.toml","uv.lock",".python-version",".gitignore",".gitattributes","bybit_workbench.spec"].includes(path)) return "core";
   return "unknown";
 }
 
 function validateScope(headRef, paths, labels=[]) {
   const errors=[];
-  const match=typeof headRef==="string" ? /^(research|docs|core|cross)\/[a-z0-9][a-z0-9._/-]*$/.exec(headRef) : null;
+  const match=typeof headRef==="string" ? /^(research|docs|core|maintenance|cross)\/[a-z0-9][a-z0-9._/-]*$/.exec(headRef) : null;
   const stream=match ? match[1] : null;
   const ownerLabels=new Set(Array.isArray(labels)?labels:[]);
   if (!stream || headRef.split("/").some((x,i)=>i>0&&(x===""||x==="."||x===".."))) {
-    errors.push("SCOPE_BRANCH_INVALID: use research/*, docs/*, core/*, or approved cross/*");
+    errors.push("SCOPE_BRANCH_INVALID: use research/*, docs/*, core/*, maintenance/*, or approved cross/*");
   }
   if (!Array.isArray(paths) || paths.length===0 || paths.length>6000) errors.push("SCOPE_CHANGED_PATHS_INCOMPLETE");
   if (stream==="cross" && !ownerLabels.has("owner-approved-cross-contour")) {
@@ -67,10 +76,44 @@ function validateScope(headRef, paths, labels=[]) {
     const allowed=stream==="cross" ||
        (stream==="research" && (kind==="research"||kind==="ledger")) ||
        (stream==="docs" && kind==="docs") ||
-       (stream==="core" && kind==="core");
+       (stream==="core" && kind==="core") ||
+       (stream==="maintenance" && kind==="maintenance");
     if(!allowed) errors.push(`CROSS_STREAM_CHANGE_DENIED: ${String(path)} is ${kind}, branch is ${stream||"invalid"}`);
   }
   return {ok:errors.length===0,stream,kinds:[...kinds].sort(),errors};
+}
+
+// Inspect Git object metadata from the immutable PR head; never checkout or
+// execute untrusted PR bytes in pull_request_target. Directories may only be
+// real trees, and maintenance files must be regular Git blobs (no symlinks,
+// submodules, or other object modes). The full tree also catches inherited links.
+async function validateMaintenanceTree({github,owner,repo,head,files}) {
+  const commit=(await github.rest.git.getCommit({owner,repo,commit_sha:head})).data;
+  if (!commit?.tree?.sha) return ["MAINTENANCE_HEAD_TREE_MISSING"];
+  const tree=(await github.rest.git.getTree({owner,repo,tree_sha:commit.tree.sha,recursive:"1"})).data;
+  if (tree?.truncated!==false || !Array.isArray(tree.tree)) return ["MAINTENANCE_HEAD_TREE_INCOMPLETE"];
+  const entries=new Map();
+  const errors=[];
+  for (const entry of tree.tree) {
+    if (typeof entry.path!=="string") return ["MAINTENANCE_TREE_PATH_INVALID"];
+    if (!isMaintenancePath(entry.path) && !MAINTENANCE_ROOTS.includes(entry.path)) continue;
+    if (entries.has(entry.path)) return [`MAINTENANCE_TREE_DUPLICATE: ${entry.path}`];
+    entries.set(entry.path,entry);
+    const directory=entry.type==="tree" && entry.mode==="040000";
+    const regular=entry.type==="blob" && ["100644","100755"].includes(entry.mode);
+    if ((!directory && !regular) || (MAINTENANCE_ROOTS.includes(entry.path) && !directory)) {
+      errors.push(`MAINTENANCE_TREE_MODE_DENIED: ${entry.path}`);
+    }
+  }
+  for (const file of files) {
+    const entry=entries.get(file.filename);
+    if (file.status==="removed") {
+      if (entry) errors.push(`MAINTENANCE_REMOVAL_MISMATCH: ${file.filename}`);
+    } else if (!entry || entry.type!=="blob" || !["100644","100755"].includes(entry.mode)) {
+      errors.push(`MAINTENANCE_REGULAR_BLOB_REQUIRED: ${file.filename}`);
+    }
+  }
+  return errors;
 }
 
 async function checkPullRequest({github,context,core}) {
@@ -93,6 +136,17 @@ async function checkPullRequest({github,context,core}) {
     }
   }
   const result=validateScope(pr.head.ref,paths,(pr.labels||[]).map(x=>x.name));
+  if (result.ok && result.stream==="maintenance") {
+    const errors=await validateMaintenanceTree({github,owner,repo,head:pr.head.sha,files});
+    result.errors.push(...errors);
+    // The changed-file API is addressed by PR number rather than immutable
+    // head. Re-read refs after the tree check to reject a concurrent update.
+    const current=(await github.rest.pulls.get({owner,repo,pull_number})).data;
+    if (current.head.sha!==pr.head.sha || current.head.ref!==pr.head.ref || current.base.sha!==pr.base.sha || current.changed_files!==pr.changed_files) {
+      result.errors.push("SCOPE_PR_MOVED: rerun on current PR refs");
+    }
+    result.ok=result.errors.length===0;
+  }
   core.info(JSON.stringify({head:pr.head.sha,branch:pr.head.ref,changed_files:files.length,scope:result.stream,kinds:result.kinds,ok:result.ok}));
   if(!result.ok) core.setFailed(result.errors.join("\n"));
   else core.setOutput("workstream",result.stream);

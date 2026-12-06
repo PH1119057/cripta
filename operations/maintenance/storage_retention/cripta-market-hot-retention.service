@@ -1,0 +1,27 @@
+[Unit]
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/storage_retention/deployment.pending
+Description=CRIPTA bounded recomputable market telemetry retention (non-trading)
+After=postgresql@16-main.service
+Requires=postgresql@16-main.service
+
+[Service]
+ExecCondition=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/storage_retention/current/execution_guard.py /usr/local/libexec/cripta-maintenance/storage_retention/deployment.pending
+Type=oneshot
+User=postgres
+Group=postgres
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/cripta-maintenance/storage_retention/current/market_source_hot_retention.py --apply --batch-limit 15000
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/cripta-maintenance/storage_retention/current/native_public_trade_hot_retention.py --apply --batch-limit 15000
+ExecStart=/usr/bin/python3 -B /usr/local/libexec/cripta-maintenance/storage_retention/current/market_hot_retention.py --apply --batch-limit 5000
+TimeoutStartSec=240
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
