@@ -205,7 +205,10 @@ def test_correlator_binding_exact_source_closure_and_args():
     assert stage.dep.digest(old) == (
         "153477e0762f84b725e81703ad6ee9d501b809c6350c3372ff21f3166a6bd703"
     )
-    candidate = Path("/srv/cripta/components/dispatcher_v2_context_correlator/releases") / plan["source_commit"]
+    candidate = (
+        Path("/srv/cripta/components/dispatcher_v2_context_correlator/releases")
+        / plan["source_commit"]
+    )
     dependency = Path("/srv/cripta/components/dependencies") / plan["dependency_digest"]
     new = stage.owner_binding(owner, old, candidate, dependency)
     assert b"runtime/current" not in new
