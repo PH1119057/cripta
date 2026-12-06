@@ -342,7 +342,8 @@ def test_dispatcher_completed_passive_cycle_not_stale_or_trading(monkeypatch):
 
 def test_position_supervisor_binding_preserves_runtime_directory_and_authority():
     owner = stage._OWNERS["POSITION_SUPERVISOR"]
-    old = (ROOT / owner.prior_fixture).read_bytes()
+    root = Path(__file__).resolve().parents[1]
+    old = (root / owner.prior_fixture).read_bytes()
     assert stage.dep.digest(old) == (
         "4ce21af897d032f3e55981f1862a65d407b9ec224c9c22035cbe27a58c31c526"
     )
