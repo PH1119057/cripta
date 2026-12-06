@@ -306,7 +306,9 @@ def test_dispatcher_exact_binding_keeps_mayak_optional_and_closure():
     assert len(owner.local_sources) == 5
     new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
     assert b"runtime/current" not in new
-    assert b"Environment=PYTHONPATH=/candidate/src:/bundle/usr/lib/python3.12/site-packages\n" in new
+    assert (
+        b"Environment=PYTHONPATH=/candidate/src:/bundle/usr/lib/python3.12/site-packages\n" in new
+    )
     assert b"/candidate/dispatcher_v2.py --poll-seconds 2\n" in new
     assert b"Wants=postgresql.service\n" in new
     assert b"Wants=cripta-mayak-v2.service" not in new
@@ -327,7 +329,9 @@ def test_dispatcher_completed_passive_cycle_not_stale_or_trading(monkeypatch):
            "latest_capacity_snapshot_id": "DTC-current",
            "cycle": {"global_contexts_published": 0, "coin_contexts_published": 0,
                      "capacity_snapshots_published": 1}}
-    assert stage._dispatcher_sample(row, started=98, previous=98000, provenance="a" * 40) == 99000
+    assert stage._dispatcher_sample(
+        row, started=98, previous=98000, provenance="a" * 40,
+    ) == 99000
     for change in ({"status": "WAITING"}, {"trading_effect": "ENTRY"}, {"cycle": {}},
                    {"legacy_profile_runtime": "ENABLED"}, {"latest_capacity_snapshot_id": None},
                    {"updated_at": "1970-01-01T00:01:00+00:00"}):
