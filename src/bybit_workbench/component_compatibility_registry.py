@@ -252,6 +252,8 @@ def resolve_receipt_input(
     provenance. A caller cannot use a missing declaration as compatibility.
     """
     generation = receipt.get("generation_id")
+    if not isinstance(generation, str):
+        raise RegistryIdentityError("COMPONENT_REGISTRY_CONSUMER_IDENTITY")
     _need(_identifier(generation) and receipt.get("schema") == 1
           and receipt.get("release") == asdict(consumer)
           and requirement.component_id == consumer.component_id
