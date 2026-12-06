@@ -43,6 +43,10 @@ class FakeService:
     def verify_restored(self, snapshot):
         assert self.state == snapshot
 
+    def initial_rollback_snapshot(self, initial, current):
+        assert initial['release'] is None
+        return {**current, 'release': None}
+
 
 def candidate(root, letter):
     source = root / letter
@@ -263,4 +267,71 @@ def test_crash_after_commit_keeps_fence_until_readback(setup, monkeypatch):
     assert rail.fence.is_file()
     service.fault = None
     assert rail.recover()['installed'] == 'b' * 40
+    assert not rail.fence.exists()
+
+
+@pytest.fixture
+def first_migration(tmp_path):
+    root = tmp_path / 'installed'
+    root.mkdir()
+    service = FakeService()
+    rail = Rail(root, 'retention', service)
+    archive = candidate(tmp_path, 'c')
+    first = candidate(tmp_path, 'a')
+    rail.install(*first, initial_archive=archive)
+    return rail, service
+
+
+def test_first_success_can_return_to_sealed_legacy(first_migration):
+    rail, service = first_migration
+    assert (rail.releases / ('c' * 40) / 'worker.py').read_bytes() == b'c'
+    service.state['active'] = False
+    result = rail.rollback()
+    assert result['last_outcome'] == 'INITIAL_BASELINE_RESTORED'
+    assert result['installed'] is None and result['previous'] == 'a' * 40
+    assert rail._selected() is None and not rail.fence.exists()
+    assert service.state == {'release': None, 'enabled': False, 'active': False}
+    assert rail.rollback()['installed'] == 'a' * 40
+    assert not service.state['active']
+
+
+def test_corrupt_initial_archive_blocks_rollback(first_migration):
+    rail, service = first_migration
+    old = rail.releases / ('c' * 40) / 'worker.py'
+    old.chmod(0o644)
+    old.write_bytes(b'wrong')
+    calls = list(service.calls)
+    with pytest.raises(ReleaseBlocked, match='DIGEST_MISMATCH'):
+        rail.rollback()
+    assert rail._selected() == 'a' * 40 and service.calls == calls
+
+
+def test_initial_rollback_interruption_restores_installed_candidate(first_migration, monkeypatch):
+    rail, service = first_migration
+    restore = service.restore
+    def crash(snapshot):
+        if snapshot['release'] is None:
+            raise SystemExit(77)
+        restore(snapshot)
+    monkeypatch.setattr(service, 'restore', crash)
+    with pytest.raises(SystemExit):
+        rail.rollback()
+    assert rail._selected() is None and rail.fence.is_file()
+    assert rail._state()['phase'] == 'PENDING'
+    assert rail.recover()['installed'] == 'a' * 40
+    assert service.state['release'] == 'a' * 40 and not rail.fence.exists()
+
+
+def test_initial_rollback_commit_before_fence_clear(first_migration, monkeypatch):
+    rail, _ = first_migration
+    clear = rail._clear_fence
+    def crash(_):
+        raise SystemExit(77)
+    monkeypatch.setattr(rail, '_clear_fence', crash)
+    with pytest.raises(SystemExit):
+        rail.rollback()
+    assert rail._state()['last_outcome'] == 'INITIAL_BASELINE_RESTORED'
+    assert rail.fence.is_file()
+    monkeypatch.setattr(rail, '_clear_fence', clear)
+    assert rail.recover()['installed'] is None
     assert not rail.fence.exists()

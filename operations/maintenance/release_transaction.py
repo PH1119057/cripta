@@ -33,6 +33,8 @@ class Adapter(Protocol):
     def verify(self, release: Path, snapshot: dict[str, Any]) -> dict[str, Any]: ...
     def restore(self, snapshot: dict[str, Any]) -> None: ...
     def verify_restored(self, snapshot: dict[str, Any]) -> None: ...
+    def initial_rollback_snapshot(self, initial: dict[str, Any],
+                                  current: dict[str, Any]) -> dict[str, Any]: ...
 
 
 def need(ok: bool, reason: str) -> None:
@@ -253,13 +255,16 @@ class Rail:
             if old['installed'] is not None:
                 need(old['manifest']['commit'] == old['installed'], 'BASELINE_MANIFEST_MISMATCH')
                 validate(self.releases / identity(old['installed']), old['manifest'], installed=True)
+            elif old.get('initial_archive') is not None:
+                self._verify_initial_archive(old)
             self._switch(old['installed'])
             self.adapter.restore(pending['service'])
             self.adapter.verify_restored(pending['service'])
             need(self._selected() == old['installed'], 'ROLLBACK_POINTER_MISMATCH')
             restored = {**old, 'last_outcome': 'ROLLED_BACK',
                         'fence_transaction': pending['transaction'],
-                        'recovery_service': pending['service']}
+                        'recovery_service': pending['service'],
+                        'recovery_commit': pending['target'] or old['installed']}
             self._record(pending['transaction'], 'rolled_back', restored)
             durable_json(self.journal, restored)
             self._clear_fence(pending['transaction'])
@@ -285,7 +290,9 @@ class Rail:
                 if self._fence_exists():
                     transaction = state.get('fence_transaction', state.get('transaction'))
                     self._ensure_fence(transaction)
-                    if state.get('last_outcome') == 'ROLLED_BACK':
+                    if state.get('last_outcome') in ('ROLLED_BACK', 'INITIAL_BASELINE_RESTORED'):
+                        if state['installed'] is None and state.get('initial_archive') is not None:
+                            self._verify_initial_archive(state)
                         self.adapter.verify_restored(state['recovery_service'])
                     else:
                         dest = self.releases / identity(state['installed'])
@@ -328,6 +335,8 @@ class Rail:
                       'manifest': manifest, 'previous_manifest': old.get('manifest'),
                       'loaded': evidence['loaded'], 'evidence': evidence,
                       'transaction': transaction, 'service': snapshot}
+            if old.get('initial_archive') is not None:
+                result['initial_archive'] = old['initial_archive']
             self._record(transaction, 'accepted', result)
             durable_json(self.journal, result)
         except Exception:
@@ -344,16 +353,67 @@ class Rail:
         need(self._selected() == old['installed'], 'CURRENT_JOURNAL_MISMATCH')
         return old
 
-    def install(self, source: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    def _verify_initial_archive(self, state: dict[str, Any]) -> None:
+        manifest = state.get('initial_archive')
+        need(isinstance(manifest, dict), 'INITIAL_ARCHIVE_REQUIRED')
+        validate(self.releases / identity(manifest['commit']), manifest, installed=True)
+
+    def install(self, source: Path, manifest: dict[str, Any], *,
+                initial_archive: tuple[Path, dict[str, Any]] | None = None) -> dict[str, Any]:
         with self.locked():
             old = self._baseline()
+            if initial_archive is not None:
+                archive_source, archive_manifest = initial_archive
+                need(archive_manifest['commit'] != manifest['commit'], 'INITIAL_ARCHIVE_IS_TARGET')
+                if old.get('initial_archive') is None:
+                    need(old['installed'] is None and old['previous'] is None,
+                         'INITIAL_ARCHIVE_CANNOT_BE_REPLACED')
+                    self._materialize(archive_source, archive_manifest)
+                    old = {**old, 'initial_archive': archive_manifest}
+                else:
+                    need(old['initial_archive'] == archive_manifest, 'INITIAL_ARCHIVE_DRIFT')
+                    self._verify_initial_archive(old)
             dest = self._materialize(source, manifest)
             return self._transition(old, dest, manifest)
+
+    def _rollback_initial(self, old: dict[str, Any]) -> dict[str, Any]:
+        """Restore the sealed predecessor after the first successful migration."""
+        need(old['installed'] is not None and old['previous'] is None, 'NO_PREVIOUS_RELEASE')
+        self._verify_initial_archive(old)
+        need(old['manifest']['commit'] == old['installed'], 'BASELINE_MANIFEST_MISMATCH')
+        validate(self.releases / identity(old['installed']), old['manifest'], installed=True)
+        snapshot = self.adapter.snapshot()
+        target = self.adapter.initial_rollback_snapshot(old['service'], snapshot)
+        transaction = uuid.uuid4().hex
+        pending = {'phase': 'PENDING', 'transaction': transaction, 'target': None,
+                   'baseline': old, 'service': snapshot, 'target_manifest': None}
+        self._record(transaction, 'prepared', pending)
+        durable_json(self.journal, pending)
+        try:
+            self._ensure_fence(transaction)
+            self.adapter.quiesce(snapshot)
+            self._switch(None)
+            self.adapter.restore(target)
+            self.adapter.verify_restored(target)
+            need(self._selected() is None, 'ROLLBACK_POINTER_MISMATCH')
+            result = {'phase': 'COMMITTED', 'installed': None, 'previous': old['installed'],
+                      'manifest': None, 'previous_manifest': old['manifest'], 'loaded': None,
+                      'initial_archive': old['initial_archive'], 'transaction': transaction,
+                      'last_outcome': 'INITIAL_BASELINE_RESTORED', 'recovery_service': target,
+                      'service': target}
+            self._record(transaction, 'accepted', result)
+            durable_json(self.journal, result)
+        except Exception:
+            self._recover(pending)
+            raise
+        self._clear_fence(transaction)
+        return result
 
     def rollback(self) -> dict[str, Any]:
         with self.locked():
             old = self._baseline()
-            need(old['previous'] is not None, 'NO_PREVIOUS_RELEASE')
+            if old['previous'] is None:
+                return self._rollback_initial(old)
             dest = self.releases / identity(old['previous'])
             manifest = old['previous_manifest']
             need(manifest['commit'] == dest.name, 'ROLLBACK_MANIFEST_MISMATCH')

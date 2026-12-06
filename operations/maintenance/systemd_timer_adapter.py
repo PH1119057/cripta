@@ -254,4 +254,15 @@ class SystemdTimerAdapter:
         self._resume(snapshot, selected=selected)
 
     def verify_restored(self, snapshot: dict[str, Any]) -> None:
-        self._verify_state(snapshot, selected=snapshot['selected'])
+        service = self._verify_state(snapshot, selected=snapshot['selected'])
+        if self.policy.fence.exists():
+            need(service['ActiveState'] == 'inactive' and service['MainPID'] == '0'
+                 and service['ControlPID'] == '0', 'RESTORED_JOB_NOT_DRAINED')
+
+    def initial_rollback_snapshot(self, initial: dict[str, Any],
+                                  current: dict[str, Any]) -> dict[str, Any]:
+        need(initial['selected'] is False and current['selected'] is True,
+             'INITIAL_UNIT_SNAPSHOT_MISMATCH')
+        # Preserve the owner's current timer state, not stale activation state
+        # captured at the initial cutover.
+        return {**current, 'selected': False}

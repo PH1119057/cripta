@@ -128,3 +128,18 @@ def test_install_is_bound_to_verified_controller_before_actuation(tmp_path, monk
 def test_unsealed_package_is_not_admitted(tmp_path):
     with pytest.raises(RuntimeError, match='CONTROLLER_DIRECTORY_NOT_PROTECTED'):
         entry.check_sealed_package(tmp_path)
+
+
+def test_stage_legacy_seals_exact_file_manifest(tmp_path):
+    files = {entry.SERVICE: entry.LEGACY_SERVICE, entry.TIMER: entry.LEGACY_TIMER}
+    files.update({name: name.encode() for name in entry.LEGACY_FILES})
+    stage = tmp_path / 'legacy'
+    manifest = entry.stage_legacy(stage, files)
+    assert manifest['commit'] == entry.LEGACY_COMMIT
+    assert set(manifest['files']) == set(files)
+    for name, data in files.items():
+        assert (stage / name).read_bytes() == data
+        assert manifest['files'][name] == {
+            'sha256': hashlib.sha256(data).hexdigest(), 'mode': 0o444, 'uid': 0, 'gid': 0}
+    with pytest.raises(ReleaseBlocked, match='LEGACY_ARCHIVE_FILE_SET'):
+        entry.stage_legacy(tmp_path / 'invalid', {})

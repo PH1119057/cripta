@@ -213,3 +213,21 @@ def test_legacy_service_fence_survives_reboot_and_rollback_until_commit(host, mo
     assert adapter.service_file.read_bytes() == adapter.policy.legacy_unit
     # Permanent guard is inert once the transaction fence has been removed.
     assert adapter.snapshot()['selected'] is False
+
+
+def test_first_migration_rollback_restores_legacy_without_starting_stopped_timer(host, tmp_path):
+    rail, adapter, manager, source, manifest = host
+    archive = tmp_path / 'legacy-archive'
+    archive.mkdir()
+    (archive / 'legacy.service').write_bytes(adapter.policy.legacy_unit)
+    legacy_manifest = {'commit': 'c' * 40, 'files': {'legacy.service': {
+        'sha256': hashlib.sha256(adapter.policy.legacy_unit).hexdigest(),
+        'mode': 0o444, 'uid': os.geteuid(), 'gid': os.getegid()}}}
+    rail.install(source, manifest, initial_archive=(archive, legacy_manifest))
+    manager.active = False
+    manager.calls.clear()
+    result = rail.rollback()
+    assert result['last_outcome'] == 'INITIAL_BASELINE_RESTORED'
+    assert adapter.service_file.read_bytes() == adapter.policy.legacy_unit
+    assert not manager.active and ('start', adapter.policy.timer) not in manager.calls
+    assert not rail.current.exists() and not rail.fence.exists()

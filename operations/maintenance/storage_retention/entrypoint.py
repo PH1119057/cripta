@@ -69,7 +69,9 @@ from .binding import (  # noqa: E402
     COMPONENT,
     LEGACY_FILES,
     ROOT,
+    SERVICE,
     SPEC,
+    TIMER,
     policy,
 )
 
@@ -115,6 +117,7 @@ Unit=cripta-market-hot-retention.service
 [Install]
 WantedBy=timers.target
 '''
+LEGACY_COMMIT = '8bd45e9874d6ce811d7261ee152fc2c43729e1b9'
 LEGACY_HASHES = (
     '9c86480e221c9c692a941d8d17be2abb7dcf45ae1691d5cbdabe42a48153ff30',
     'd8e71e8fc4cf76651f432c2fefe9b84b153394cfcc235a4942dd52e87b450078',
@@ -122,11 +125,28 @@ LEGACY_HASHES = (
 )
 
 
-def legacy_preflight(libexec: Path = LIBEXEC) -> None:
+def legacy_preflight(libexec: Path = LIBEXEC) -> dict[str, bytes]:
     protected_directory(libexec)
+    files = {SERVICE: LEGACY_SERVICE, TIMER: LEGACY_TIMER}
     for name, expected in zip(LEGACY_FILES, LEGACY_HASHES, strict=True):
-        need(hashlib.sha256(protected_bytes(libexec / name)).hexdigest() == expected,
-             'LEGACY_HELPER_DRIFT')
+        data = protected_bytes(libexec / name)
+        need(hashlib.sha256(data).hexdigest() == expected, 'LEGACY_HELPER_DRIFT')
+        files[name] = data
+    return files
+
+
+def stage_legacy(stage: Path, files: dict[str, bytes]) -> dict:
+    need(set(files) == {SERVICE, TIMER, *LEGACY_FILES}, 'LEGACY_ARCHIVE_FILE_SET')
+    stage.mkdir(mode=0o700)
+    manifest = {'commit': LEGACY_COMMIT, 'files': {}}
+    for name, data in files.items():
+        with (stage / name).open('xb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        manifest['files'][name] = {'sha256': hashlib.sha256(data).hexdigest(),
+                                  'mode': 0o444, 'uid': 0, 'gid': 0}
+    return manifest
 
 
 def checked_main(api: GitHub, expected: str) -> None:
@@ -143,7 +163,7 @@ def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
     manager = Systemctl()
     # No controller, component or source-mirror mutation outside this rail.
     with global_interlock(manager):
-        legacy_preflight()
+        legacy = legacy_preflight()
         # The stage is private, and never used as a Python import path.
         with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:
             stage = Path(directory) / 'payload'
@@ -154,8 +174,10 @@ def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
             adapter = SystemdTimerAdapter(binding, UNIT_DIR, RUN_UNIT_DIR, manager)
             checked_main(api, prepared.reviewed_main)
             # Source proof is sealed in the immutable payload by Rail.
-            result = Rail(ROOT, COMPONENT, adapter).install(stage, prepared.manifest)
-            return result
+            archive = Path(directory) / 'legacy'
+            archive_manifest = stage_legacy(archive, legacy)
+            return Rail(ROOT, COMPONENT, adapter).install(
+                stage, prepared.manifest, initial_archive=(archive, archive_manifest))
 
 
 def existing_rail(commit: str) -> Rail:
@@ -179,7 +201,10 @@ def recover_or_rollback(action: str, commit: str) -> dict:
     with global_interlock(rail.adapter.transport):
         # Bind the supplied generation to the durable transaction, not arbitrary path input.
         state = rail._state()
-        selected = state.get('target') if state['phase'] != 'COMMITTED' else state['installed']
+        if state['phase'] != 'COMMITTED':
+            selected = state.get('target') or state['baseline']['installed']
+        else:
+            selected = state['installed'] or state.get('previous') or state.get('recovery_commit')
         need(selected == commit, 'RECOVERY_GENERATION_MISMATCH')
         return rail.recover() if action == 'recover' else rail.rollback()
 
