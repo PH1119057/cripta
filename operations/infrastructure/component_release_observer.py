@@ -823,7 +823,7 @@ def _reconcile_adopted_rollback(
                   "OBSERVER_ADOPTED_RECEIPT_DRIFT")
             _validate_successor_adoption(saved["initial"], adopted,
                                          plan["baseline"], plan["payload"],
-                                         technical_retained=plan["schema_version"] == 4)
+                                         technical_retained=plan.get("schema_version") == 4)
         else:
             _need(not adopted_path.exists() and not adopted_path.is_symlink(),
                   "OBSERVER_ADOPTED_DUPLICATE_RECEIPT")
