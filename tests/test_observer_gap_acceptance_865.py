@@ -324,3 +324,91 @@ def test_contained_rows_preserved_without_active_owner():
             startup=True,
             contained=True,
         )
+
+
+@pytest.fixture
+def stopped_predecessor():
+    initial = baseline()
+    initial.update(observer_locks=0, owner_pids=[], bridge_rows=[])
+    accepted = new_rows(initial)
+    accepted_at = T + timedelta(minutes=36)
+    receipt = {
+        "state": "OBSERVER_FRESH_GENERATION_PASS",
+        "selected_commit": NEW, "loaded_commit": NEW,
+        "source_session": SESSION, "producer": PROD,
+        "neighbors_unchanged": True, "financial_mutation": False,
+        "identity": {"commit": NEW, "pid": 42, "start_ticks": 100},
+        "stability_seconds": 1800, "cutover": T.isoformat(),
+        "history": copy.deepcopy(initial["history"]),
+        "last_checkpoints": copy.deepcopy(accepted["rows"]),
+        "transitions": copy.deepcopy(accepted["transitions"]),
+    }
+    snapshot = copy.deepcopy(accepted)
+    snapshot["owner_count"] = 0
+    status = {
+        "state": "BLOCKED", "observer_ready": False, "source_commit": NEW,
+        "observer_epoch_id": SESSION, "trading_effect": "NONE",
+        "updated_at": (accepted_at + timedelta(seconds=1)).isoformat(),
+    }
+    return snapshot, initial, receipt, status, accepted_at
+
+
+def check_stopped_predecessor(evidence):
+    snapshot, initial, receipt, status, accepted_at = evidence
+    gap.validate_stopped_predecessor(
+        snapshot, initial, receipt, status, session=SESSION, producer=PROD,
+        payload=NEW, accepted_at=accepted_at,
+    )
+
+
+def test_stopped_accepted_predecessor_preserves_state(stopped_predecessor):
+    before = copy.deepcopy(stopped_predecessor)
+    check_stopped_predecessor(stopped_predecessor)
+    assert stopped_predecessor == before
+    snapshot = stopped_predecessor[0]
+    snapshot["rows"][0]["last_publication_id"] += 1
+    check_stopped_predecessor(stopped_predecessor)
+
+
+@pytest.mark.parametrize("fault", [
+    "receipt_commit", "receipt_pid", "short_stability", "clock", "stale_status",
+    "status_ready", "source", "owner", "lock", "socket", "bridge",
+    "history", "cursor", "same_pub_hash", "transition", "missing_scope",
+])
+def test_stopped_predecessor_refuses_identity_or_lineage_drift(stopped_predecessor, fault):
+    snapshot, initial, receipt, status, _ = stopped_predecessor
+    if fault == "receipt_commit":
+        receipt["loaded_commit"] = "unrelated"
+    elif fault == "receipt_pid":
+        receipt["identity"]["pid"] = 0
+    elif fault == "short_stability":
+        receipt["stability_seconds"] = 1799
+    elif fault == "clock":
+        receipt["cutover"] = (T + timedelta(hours=1)).isoformat()
+    elif fault == "stale_status":
+        status["updated_at"] = T.isoformat()
+    elif fault == "status_ready":
+        status["observer_ready"] = True
+    elif fault == "source":
+        snapshot["source"][0] = "foreign"
+    elif fault == "owner":
+        snapshot["owner_count"] = 1
+    elif fault == "lock":
+        snapshot["observer_locks"] = 1
+    elif fault == "socket":
+        snapshot["owner_pids"] = [42]
+    elif fault == "bridge":
+        snapshot["bridge_rows"] = ["unexpected"]
+    elif fault == "history":
+        snapshot["history"]["bridges"] = "changed"
+    elif fault == "cursor":
+        snapshot["rows"][0]["last_publication_id"] -= 1
+    elif fault == "same_pub_hash":
+        snapshot["rows"][0]["causal_state_sha256"] = "tampered"
+    elif fault == "transition":
+        snapshot["transitions"][0]["recorded_at"] = T.isoformat()
+    elif fault == "missing_scope":
+        snapshot["rows"].pop()
+    assert initial["owner_count"] == 0
+    with pytest.raises(gap.GapEvidenceBlocked):
+        check_stopped_predecessor(stopped_predecessor)
