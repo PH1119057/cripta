@@ -250,10 +250,15 @@ class BindingOwner:
     argv: tuple[str, ...] = ()
     local_sources: tuple[str, ...] = ()
     prior_pythonpath: bool = False
+    prior_fragment: str | None = None
 
     @property
     def unit_path(self) -> Path:
         return Path("/etc/systemd/system") / self.unit
+
+    @property
+    def prior_unit_path(self) -> Path:
+        return self.unit_path.parent / self.prior_fragment if self.prior_fragment else self.unit_path
 
     @property
     def script_name(self) -> str:
@@ -284,6 +289,16 @@ _OWNERS = {
         "operations/monitoring/m3_trade_analyst.py",
         "operations/infrastructure/component_dependency_m3_prior.service",
         None, prior_pythonpath=True,
+    ),
+    "ACCOUNT_POSITION_SUB": BindingOwner(
+        "ACCOUNT_POSITION_SUB",
+        "cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service",
+        "account_position_sub", "operations/monitoring/account_position_runtime.py",
+        "operations/infrastructure/component_dependency_account_position_prior.service",
+        Path("/var/lib/cripta/account_position/account-ta-853ac5fcd58185697396d33cd57459fa/status.json"),
+        local_sources=("src/bybit_workbench/__init__.py",
+                       "src/bybit_workbench/account_position_observer.py"),
+        prior_fragment="cripta-account-position@.service",
     ),
     "POSITION_SUPERVISOR": BindingOwner(
         "POSITION_SUPERVISOR", "cripta-position-supervisor.service", "position_supervisor",
@@ -358,6 +373,13 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
         prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
         _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
         old = old.replace(prior_path, b"", 1)
+    if owner.prior_fragment:
+        old_cwd = b"WorkingDirectory=/srv/cripta/runtime/current\n"
+        old_read = b"ReadOnlyPaths=/srv/cripta/runtime/current\n"
+        _need(old.count(old_cwd) == old.count(old_read) == 1, "BIND_PRIOR_TEMPLATE_PATHS")
+        old = old.replace(old_cwd, b"", 1).replace(
+            old_read, ("ReadOnlyPaths=" + str(root) + "\n").encode("ascii"), 1,
+        )
     _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
           and b"WorkingDirectory=" not in old and b"PYTHONPATH=" not in old,
           "BIND_PRIOR_COMMAND")
@@ -389,10 +411,30 @@ def _binding_unit(owner: BindingOwner) -> dict[str, str]:
     fields = dict(line.split("=", 1) for line in _ctl(*args).splitlines() if "=" in line)
     _need(set(fields) == set(keys) and fields["Id"] == owner.unit
           and fields["User"] == fields["Group"] == "cripta"
-          and fields["FragmentPath"] == str(owner.unit_path)
+          and fields["FragmentPath"] in (str(owner.unit_path), str(owner.prior_unit_path))
           and not fields["DropInPaths"] and all(not fields[key] for key in _STOP_EDGES)
           and fields["MainPID"].isdigit() and fields["NRestarts"].isdigit(), "BIND_UNIT_SCOPE")
     return fields
+
+
+def _unit_file(path: Path) -> bytes:
+    from component_release_host import _protected
+
+    info = _protected(path)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644, "BIND_UNIT_MODE")
+    return path.read_bytes()
+
+
+def _unit_bytes(owner: BindingOwner, prior: bytes) -> bytes:
+    """An instance specialization must leave the shared template byte-identical."""
+    if owner.prior_fragment:
+        _need(_unit_file(owner.prior_unit_path) == prior, "BIND_TEMPLATE_DRIFT")
+        if not os.path.lexists(owner.unit_path):
+            return prior
+        actual = _unit_file(owner.unit_path)
+        _need(actual != prior, "BIND_INSTANCE_AMBIGUOUS")
+        return actual
+    return _unit_file(owner.unit_path)
 
 
 def _binding_status(owner: BindingOwner) -> dict[str, Any]:
@@ -508,6 +550,25 @@ def _position_sample(row: dict[str, Any], *, started: float, previous: int) -> i
     return value
 
 
+_ACCOUNT_POSITION_SUB = "ta-853ac5fcd58185697396d33cd57459fa"
+
+
+def _account_position_sample(row: dict[str, Any], *, started: float, previous: int) -> int:
+    try:
+        stamp = datetime.fromisoformat(row["observed_at"])
+        _need(stamp.tzinfo is not None, "BIND_ACCOUNT_POSITION_TIME")
+        epoch = stamp.timestamp()
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise RuntimeError("BIND_ACCOUNT_POSITION_TIME") from exc
+    value = int(epoch * 1000)
+    _need(epoch >= started - 1 and 0 <= time.time() - epoch <= 40 and value >= previous
+          and row.get("state") == "SAMPLED_PARTIAL"
+          and row.get("trading_rights") == "NONE"
+          and type(row.get("sampled")) is int and row["sampled"] >= 0,
+          "BIND_ACCOUNT_POSITION_PROGRESS")
+    return value
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -558,6 +619,17 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for x in (d,builders,contracts,serialization));"
             "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
             "assert callable(m['run_once']) and d.DISPATCHER_VERSION=='dispatcher-v2.2';"
+            "print('BIND_IMPORT_PASS')"
+        )
+    elif owner.component == "ACCOUNT_POSITION_SUB":
+        code = (
+            "import runpy,sys,psycopg;"
+            "from pathlib import Path;"
+            "from bybit_workbench import account_position_observer as observer;"
+            "assert Path(observer.__file__).resolve()=="
+            "Path(sys.argv[2])/'bybit_workbench/account_position_observer.py';"
+            "m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe');"
+            "assert callable(m['collect_once']) and callable(m['main']);"
             "print('BIND_IMPORT_PASS')"
         )
     elif owner.component == "POSITION_SUPERVISOR":
@@ -740,6 +812,50 @@ def _position_accept(db: dict[str, Any], baseline: dict[str, Any]) -> str:
     return "OBSERVED" if db["open_positions"] else "NOT_EXERCISED"
 
 
+def _account_position_db(dependency: Path, row: dict[str, Any],
+                         started: float) -> dict[str, Any]:
+    """Account-scoped readback; never insert observations or repeat a full generation scan."""
+    code = """
+import json,sys,psycopg
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')").fetchone()==("cripta","on")
+    ids=[r[0] for r in conn.execute(
+        "SELECT position_id FROM runtime.position_ownership WHERE trading_account_id=%s "
+        "AND identity_status='PROVEN' AND state='OPEN'",(sys.argv[1],)).fetchall()]
+    count=conn.execute("SELECT count(*) FROM supervisor.account_position_snapshots "
+        "WHERE trading_account_id=%s",(sys.argv[1],)).fetchone()[0]
+    recent=conn.execute(
+        "SELECT count(DISTINCT position_id) FROM supervisor.account_position_snapshots "
+        "WHERE trading_account_id=%s AND position_id=ANY(%s) AND observed_at>=to_timestamp(%s)",
+        (sys.argv[1],ids,float(sys.argv[2]))).fetchone()[0]
+    print(json.dumps(dict(open_positions=len(ids),recent_positions=recent,snapshots=count)))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        _ACCOUNT_POSITION_SUB, str(started - 1),
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_ACCOUNT_POSITION_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict) and value.get("open_positions") == row["sampled"]
+          and all(type(value.get(key)) is int and value[key] >= 0
+                  for key in ("open_positions", "recent_positions", "snapshots")),
+          "BIND_ACCOUNT_POSITION_DB")
+    return value
+
+
+def _account_position_accept(db: dict[str, Any], baseline: dict[str, Any]) -> str:
+    _need(db["snapshots"] >= baseline["snapshots"], "BIND_ACCOUNT_POSITION_HISTORY")
+    _need(db["recent_positions"] == db["open_positions"], "BIND_ACCOUNT_POSITION_OBSERVATION")
+    return "OBSERVED" if db["open_positions"] else "NOT_EXERCISED"
+
+
 def _m3_backend_from_ss(output: str, pid: int) -> int:
     """Identify the actual PostgreSQL peer of this systemd MainPID."""
     rows = [line.split(maxsplit=8) for line in output.splitlines()]
@@ -822,9 +938,34 @@ def _m3_sample(row: dict[str, Any], *, started: float, previous: int,
     return stamp
 
 
-def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes) -> None:
+def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
+                     *, prior_template: bytes | None = None) -> None:
     from component_release_host import _protected, _syncdir, _write
 
+    if owner.prior_fragment:
+        _need(prior_template is not None and expected != desired, "BIND_TEMPLATE_SCOPE")
+        assert prior_template is not None
+        _need(_unit_bytes(owner, prior_template) == expected, "BIND_UNIT_DRIFT")
+        if expected == prior_template:
+            _need(not os.path.lexists(owner.unit_path), "BIND_INSTANCE_EXISTS")
+            with tempfile.TemporaryDirectory(
+                prefix=".cripta-instance-", dir=owner.unit_path.parent,
+            ) as tmp:
+                target = Path(tmp) / owner.unit
+                _write(target, desired, 0, 0o644)
+                # Atomic no-overwrite publish; rollback removes only this exact instance.
+                _need(_unit_bytes(owner, prior_template) == expected, "BIND_TEMPLATE_DRIFT")
+                os.link(target, owner.unit_path, follow_symlinks=False)
+                target.unlink()
+                _syncdir(owner.unit_path.parent)
+        else:
+            _need(desired == prior_template and _unit_bytes(owner, prior_template) == expected,
+                  "BIND_INSTANCE_ROLLBACK_SCOPE")
+            owner.unit_path.unlink()
+            _syncdir(owner.unit_path.parent)
+        _need(_unit_bytes(owner, prior_template) == desired, "BIND_UNIT_READBACK")
+        return
+    _need(prior_template is None, "BIND_TEMPLATE_SCOPE")
     info = _protected(owner.unit_path)
     _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
           and owner.unit_path.read_bytes() == expected, "BIND_UNIT_DRIFT")
@@ -866,6 +1007,14 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
             "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
             "cripta-lifecycle-supervisor.service", "cripta-universal-exit-shadow.service",
+        )
+    if owner.component == "ACCOUNT_POSITION_SUB":
+        neighbors_to_preserve += (
+            "cripta-health-monitor.service", "cripta-dispatcher-v2-context-correlator.service",
+            "cripta-m3-trade-analyst.service", "cripta-dispatcher-v2.service",
+            "cripta-position-supervisor.service", "cripta-lifecycle-supervisor.service",
+            "cripta-universal-exit-shadow.service",
+            "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
         )
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
@@ -911,10 +1060,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         backup = backup_root / ("dependency-bind-" + key)
         # Verify exact predecessor before creating any immutable candidate bytes.
         if not journal.exists():
-            info = _protected(owner.unit_path)
             initial = _binding_unit(owner)
-            _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
-                  and owner.unit_path.read_bytes() == prior
+            _need(_unit_bytes(owner, prior) == prior
+                  and initial["FragmentPath"] == str(owner.prior_unit_path)
                   and initial["ActiveState"] == "active" and initial["SubState"] == "running"
                   and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
                   and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
@@ -928,6 +1076,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             "source_sha256": dep.digest(entry), "dependency_digest": digest,
             "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
             "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+            **({"prior_template": str(owner.prior_unit_path), "instance_prior_absent": True}
+               if owner.prior_fragment else {}),
             **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
                if local_files else {}),
         })
@@ -951,16 +1101,16 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _protected(journal)
             events = [json.loads(line) for line in journal.read_bytes().splitlines()]
             _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
-                  and owner.unit_path.read_bytes() == candidate, "BIND_RECONCILIATION_REQUIRED")
+                  and _unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
             current = _binding_unit(owner)
-            _need(current["ActiveState"] == "active" and current["NRestarts"] == "0",
+            _need(current["ActiveState"] == "active" and current["NRestarts"] == "0"
+                  and current["FragmentPath"] == str(owner.unit_path),
                   "BIND_ACCEPTED_RUNTIME_DRIFT")
             dep.verify_loaded(dependency, int(current["MainPID"]))
             return "COMPONENT_ALREADY_ACCEPTED"
-        info = _protected(owner.unit_path)
         initial = _binding_unit(owner)
-        _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o644
-              and owner.unit_path.read_bytes() == prior
+        _need(_unit_bytes(owner, prior) == prior
+              and initial["FragmentPath"] == str(owner.prior_unit_path)
               and initial["ActiveState"] == "active" and initial["SubState"] == "running"
               and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
               and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
@@ -979,6 +1129,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         m3_before: dict[str, Any] | None = None
         dispatcher_before: dict[str, Any] | None = None
         position_before: dict[str, Any] | None = None
+        account_position_before: dict[str, Any] | None = None
         provenance = ""
         if owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -997,6 +1148,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
                                provenance=provenance)
             dispatcher_before = _dispatcher_db(dependency, prior_status)
+        elif owner.component == "ACCOUNT_POSITION_SUB":
+            _account_position_sample(prior_status, started=time.time() - 40, previous=0)
+            account_position_before = _account_position_db(dependency, prior_status, 0)
         elif owner.component == "POSITION_SUPERVISOR":
             _position_sample(prior_status, started=time.time() - 10, previous=0)
             position_before = _position_db(dependency, script, root / "src", prior_status, 0)
@@ -1021,6 +1175,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
         if position_before is not None:
             _write(backup / "position_baseline.json", dep.canonical(position_before), 0, 0o600)
+        if account_position_before is not None:
+            _write(backup / "account_position_baseline.json",
+                   dep.canonical(account_position_before), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -1048,7 +1205,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                 time.sleep(2)
                 current = _binding_unit(owner)
                 _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
-                      and owner.unit_path.read_bytes() == expected, "BIND_RUNTIME_DRIFT")
+                      and _unit_bytes(owner, prior) == expected
+                      and current["FragmentPath"] == str(
+                          owner.unit_path if new else owner.prior_unit_path),
+                      "BIND_RUNTIME_DRIFT")
                 if current["ActiveState"] != "active" or current["SubState"] != "running":
                     continue
                 observed = int(current["MainPID"])
@@ -1084,6 +1244,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     elif owner.component == "DISPATCHER_V2":
                         value = _dispatcher_sample(row, started=started, previous=count,
                                                    provenance=provenance)
+                    elif owner.component == "ACCOUNT_POSITION_SUB":
+                        value = _account_position_sample(row, started=started, previous=count)
                     elif owner.component == "POSITION_SUPERVISOR":
                         value = _position_sample(row, started=started, previous=count)
                     elif owner.component != "M3_TRADE_ANALYST":
@@ -1115,6 +1277,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     if owner.component == "M3_TRADE_ANALYST":
                         return {**evidence, "db": row, "completed_ms": count,
                                 "new_input_processing": "NOT_EXERCISED"}
+                    if owner.component == "ACCOUNT_POSITION_SUB":
+                        assert account_position_before is not None
+                        db = _account_position_db(dependency, row, started)
+                        observed = _account_position_accept(db, account_position_before)
+                        return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                                "open_position_processing": observed}
                     if owner.component == "POSITION_SUPERVISOR":
                         assert position_before is not None
                         db = _position_db(dependency, script, root / "src", row, started)
@@ -1136,6 +1304,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
 
         source_check()
         _need(_binding_unit(owner) == initial and no_pending_job()
+              and _unit_bytes(owner, prior) == prior
               and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
         check_neighbors()
         try:
@@ -1145,7 +1314,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
                   "BIND_STOP_UNVERIFIED")
             record("DEPLOY_BINDING_INTENT")
-            _binding_replace(owner, prior, candidate)
+            _binding_replace(owner, prior, candidate,
+                             prior_template=prior if owner.prior_fragment else None)
             record("DEPLOY_RELOAD_INTENT")
             _ctl("daemon-reload")
             started = time.time()
@@ -1161,7 +1331,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         except Exception as exc:
             record("DEPLOY_FAILED", reason=type(exc).__name__)
             # Unknown process/manager state is not permission to replay a stop.
-            actual = owner.unit_path.read_bytes()
+            actual = _unit_bytes(owner, prior)
             _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
             current = _binding_unit(owner)
             _need(current["ActiveState"] in ("active", "inactive", "failed"),
@@ -1173,7 +1343,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                   "BIND_ROLLBACK_STOP")
             if actual == candidate:
                 record("ROLLBACK_BINDING_INTENT")
-                _binding_replace(owner, candidate, prior)
+                _binding_replace(owner, candidate, prior,
+                                 prior_template=prior if owner.prior_fragment else None)
             record("ROLLBACK_RELOAD_INTENT")
             _ctl("daemon-reload")
             started = time.time()
