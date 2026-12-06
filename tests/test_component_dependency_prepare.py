@@ -378,3 +378,62 @@ def test_position_supervisor_requires_fresh_information_only_cycles(monkeypatch)
     for change in ({"recent_positions": 0}, {"snapshots": 99}):
         with pytest.raises(RuntimeError, match="BIND_POSITION"):
             stage._position_accept({**active, **change}, baseline)
+
+
+def test_account_position_instance_binding_keeps_template_and_account_specifier():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["ACCOUNT_POSITION_SUB"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "2a2ebcc76ddaa09b5634f6c92d6649b46bff7631c3efede2c971ef3286f2a9de"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"Environment=CRIPTA_TRADING_ACCOUNT_ID=%i\n" in new
+    assert b"ReadWritePaths=/var/lib/cripta/account_position/account-%i\n" in new
+    assert b"ReadOnlyPaths=/candidate\n" in new
+    assert b"WorkingDirectory=/candidate\n" in new
+    assert b"[Install]" not in new.replace(b"# No [Install]", b"")
+    assert b"/srv/cripta/runtime/current" not in new
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_TEMPLATE_PATHS"):
+        stage.owner_binding(owner, old.replace(b"ReadOnlyPaths=", b"ReadWritePaths="),
+                            Path("/candidate"), Path("/bundle"))
+
+
+def test_instance_publish_and_rollback_to_absence_preserve_template(tmp_path, monkeypatch):
+    owner = stage._OWNERS["ACCOUNT_POSITION_SUB"]
+    template = tmp_path / "template"
+    instance = tmp_path / "instance"
+    template.write_bytes(b"prior")
+    monkeypatch.setattr(stage.BindingOwner, "prior_unit_path", property(lambda self: template))
+    monkeypatch.setattr(stage.BindingOwner, "unit_path", property(lambda self: instance))
+    monkeypatch.setattr(stage, "_unit_file", lambda path: path.read_bytes())
+    monkeypatch.setattr(host, "_write", lambda path, data, *_: path.write_bytes(data))
+    stage._binding_replace(owner, b"prior", b"new", prior_template=b"prior")
+    assert template.read_bytes() == b"prior" and instance.read_bytes() == b"new"
+    with pytest.raises(RuntimeError, match="BIND_UNIT_DRIFT"):
+        stage._binding_replace(owner, b"prior", b"other", prior_template=b"prior")
+    stage._binding_replace(owner, b"new", b"prior", prior_template=b"prior")
+    assert not instance.exists() and template.read_bytes() == b"prior"
+    instance.write_bytes(b"prior")
+    with pytest.raises(RuntimeError, match="BIND_INSTANCE_AMBIGUOUS"):
+        stage._unit_bytes(owner, b"prior")
+    template.write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="BIND_TEMPLATE_DRIFT"):
+        stage._unit_bytes(owner, b"prior")
+
+
+def test_account_position_sample_and_history_guard(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"observed_at": "1970-01-01T00:01:39+00:00",
+           "state": "SAMPLED_PARTIAL", "trading_rights": "NONE", "sampled": 0}
+    assert stage._account_position_sample(row, started=98, previous=98000) == 99000
+    for change in ({"state": "UNKNOWN"}, {"trading_rights": "LIVE"}, {"sampled": -1}):
+        with pytest.raises(RuntimeError, match="BIND_ACCOUNT_POSITION"):
+            stage._account_position_sample({**row, **change}, started=98, previous=98000)
+    idle = {"open_positions": 0, "recent_positions": 0, "snapshots": 100}
+    assert stage._account_position_accept(idle, idle) == "NOT_EXERCISED"
+    active = {**idle, "open_positions": 1, "recent_positions": 1, "snapshots": 101}
+    assert stage._account_position_accept(active, idle) == "OBSERVED"
+    for change in ({"recent_positions": 0}, {"snapshots": 99}):
+        with pytest.raises(RuntimeError, match="BIND_ACCOUNT_POSITION"):
+            stage._account_position_accept({**active, **change}, idle)
