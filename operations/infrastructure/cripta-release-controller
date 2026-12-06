@@ -34,6 +34,7 @@ from release_controller_github import (
     OperationDenied,
     OperationLedger,
     OperationSpec,
+    ReviewedGitHubReadRetry,
     ToolResult,
     configure_operation_ledger,
     configured_operation_ledger,
@@ -1050,6 +1051,49 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
             sys.path.remove(str(closure))
 
 
+def _reviewed_github_read_retry() -> ReviewedGitHubReadRetry | None:
+    """An installed reviewed Git tree, not mutable checkout files, anchors the approval."""
+    marker = RELEASE_STATE / "MANAGEMENT_CONTROLLER_DEPLOY.json"
+    if not marker.exists():
+        return None
+    info = marker.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o640:
+        raise ControllerError("GITHUB_OWNER_RETRY_MARKER_SCOPE")
+    proof = json.loads(marker.read_bytes())
+    seal = proof.pop("seal_sha256", None)
+    commit, tree = proof.get("management_controller_commit"), proof.get("source_tree")
+    encoded = json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    if (
+        proof.get("schema_version") != 2 or seal != hashlib.sha256(encoded).hexdigest()
+        or not isinstance(commit, str) or not SHA.fullmatch(commit)
+        or not isinstance(tree, str) or not SHA.fullmatch(tree)
+        or proof.get("sealing", {}).get("result") != "PASS"
+    ):
+        raise ControllerError("GITHUB_OWNER_RETRY_MARKER_IDENTITY")
+    path = "operations/infrastructure/release_controller_read_retry.json"
+    listing = _git("ls-tree", commit, "--", path)
+    if not listing:
+        return None
+    if (
+        _git("rev-parse", commit + "^{tree}") != tree
+        or re.fullmatch(r"100644 blob [a-f0-9]{40}\t" + re.escape(path), listing) is None
+    ):
+        raise ControllerError("GITHUB_OWNER_RETRY_SOURCE_IDENTITY")
+    for name in ("cripta-release-controller", "release_controller_github.py"):
+        installed = Path(__file__).with_name(name)
+        meta = proof["objects"]["operations/infrastructure/" + name]
+        info = installed.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022
+            or meta.get("installed_path") != str(installed)
+            or meta.get("source_commit") != commit
+            or meta.get("installed_sha256") != hashlib.sha256(installed.read_bytes()).hexdigest()
+        ):
+            raise ControllerError("GITHUB_OWNER_RETRY_INSTALLED_IDENTITY")
+    return ReviewedGitHubReadRetry.parse(_git("show", commit + ":" + path))
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         print("RELEASE_CONTROLLER=BLOCKED reason=NO_ARGUMENTS_ALLOWED", file=sys.stderr)
@@ -1062,9 +1106,11 @@ def main() -> int:
         return 20
 
     purpose = "UNKNOWN"
-    configure_operation_ledger(OperationLedger(CONTROLLER_STATE / "operations.sqlite3"))
+    ledger = OperationLedger(CONTROLLER_STATE / "operations.sqlite3")
+    configure_operation_ledger(ledger)
     try:
         source_head, source_clean = _source_state()
+        ledger.set_reviewed_github_retry(_reviewed_github_read_retry())
 
         remote_main, remote_tree = current_main()
         if _git_remote_main() != remote_main:
