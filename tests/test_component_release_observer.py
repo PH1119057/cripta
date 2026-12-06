@@ -144,9 +144,7 @@ def test_socket_peer_proof_requires_exact_backend_and_client(monkeypatch):
 
 
 def test_successor_request_and_exact_source_scope(tmp_path):
-    path = (Path(__file__).resolve().parents[1] /
-            "operations/infrastructure/component_release_observer_request.json")
-    plan = observer.parse_observer_request(path.read_bytes())
+    plan = observer.parse_observer_request(_legacy_guarded_request())
     assert plan["schema_version"] == 3
     assert len(plan["superseded_request_sha256"]) == 64
     for patch in (
@@ -485,8 +483,7 @@ def test_successor_retry_history_accepts_only_bounded_typed_serialization_record
 
 
 def test_guarded_request_rejects_missing_or_invalid_prior_identity():
-    root = Path(__file__).resolve().parents[1]
-    plan = json.loads((root / observer._REQUEST).read_bytes())
+    plan = json.loads(_legacy_guarded_request())
     for bad in ("../etc", "f" * 40, None):
         with pytest.raises(RuntimeError, match="SUPERSEDED_REQUEST_IDENTITY"):
             observer.parse_observer_request(
@@ -518,7 +515,7 @@ def test_superseded_adoption_requires_exact_prior_request_and_unchanged_db(
 ):
     args, original, backup, events, _ = _adoption_intent_fixture(tmp_path, monkeypatch)
     _, _, _, main, old, prior_unit, neighbors, initial, _, _ = args
-    prior = json.loads((Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes())
+    prior = json.loads(_legacy_guarded_request())
     prior.pop("superseded_request_sha256")
     prior["schema_version"] = 2
     prior["payload"] = "b" * 40
@@ -619,3 +616,283 @@ def test_historical_physical_rollback_is_not_unknown_cutover(tmp_path, monkeypat
     else:
         with pytest.raises(RuntimeError, match="OBSERVER_ADOPTED_ROLLBACK_HISTORY"):
             observer._adopted_rollback_history(journal, req, main, lambda *a: b"")
+
+
+@pytest.fixture
+def accepted_generation_evidence():
+    baseline, producer, session = "a" * 40, "b" * 40, "c" * 32
+    initial = {"source": [session, producer, "ACTIVE"]}
+    saved = {"component": "ENTRY_OBSERVER", "package_commit": baseline,
+             "initial": initial}
+    receipt = {"source_session": session, "producer": producer,
+               "selected_commit": baseline, "loaded_commit": baseline}
+    events = [{"phase": phase, "evidence": {}} for phase in (
+        "GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT",
+        "GENERATION_RELOAD_INTENT", "GENERATION_SELECTED",
+        "GENERATION_START_INTENT", "GENERATION_LOADED",
+    )]
+    events.append({"phase": "GENERATION_RUNTIME_ACCEPTED",
+                   "at": "2026-12-06T01:00:00+00:00",
+                   "evidence": {"receipt": receipt}})
+    ledger = SimpleNamespace(read=lambda: (saved, events))
+    return ledger, saved, events, receipt, baseline, producer
+
+
+def test_current_generation_evidence_uses_terminal_receipt(accepted_generation_evidence):
+    ledger, saved, events, receipt, baseline, producer = accepted_generation_evidence
+    result = observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+    assert result == (saved, saved["initial"], receipt, observer.gap.stamp(events[-1]["at"]))
+    # Recovery can re-anchor to a different source epoch before acceptance.
+    session = "d" * 32
+    recovered = {"source": [session, producer, "ACTIVE"], "recovery": {"prior": "old"}}
+    events.insert(-1, {"phase": "GENERATION_RECOVERY_VERIFIED",
+                       "evidence": {"snapshot": recovered}})
+    receipt["source_session"] = session
+    result = observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+    assert result[1] == {"source": [session, producer, "ACTIVE"]}
+    assert saved["initial"]["source"][0] != session
+
+
+@pytest.mark.parametrize("fault", ["unaccepted", "component", "artifact", "session", "producer"])
+def test_current_generation_evidence_refuses_wrong_prior(accepted_generation_evidence, fault):
+    ledger, saved, events, receipt, baseline, producer = accepted_generation_evidence
+    if fault == "unaccepted":
+        events.pop()
+    elif fault == "component":
+        saved["component"] = "EXIT"
+    elif fault == "artifact":
+        saved["package_commit"] = "d" * 40
+    elif fault == "session":
+        receipt["source_session"] = "e" * 32
+    elif fault == "producer":
+        receipt["producer"] = "f" * 40
+    with pytest.raises(RuntimeError, match="OBSERVER_PREDECESSOR_"):
+        observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+
+
+def test_stopped_predecessor_refuses_unreviewed_request_before_artifact(monkeypatch, tmp_path):
+    calls = []
+    raw = _legacy_guarded_request()
+    plan = observer.parse_observer_request(raw)
+
+    def git(*args):
+        calls.append(args)
+        return raw if args[0] == "show" else b""
+
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *args: pytest.fail("wrong predecessor reached journal"))
+    with pytest.raises(RuntimeError, match="OBSERVER_PREDECESSOR_REQUEST"):
+        observer.admit_stopped_generation_predecessor(
+            baseline="f" * 40, prior_request_main="a" * 40, reviewed_main="b" * 40,
+            git_bytes=git, source_check=lambda: None, state_root=tmp_path,
+        )
+    assert calls[-1] == ("show", "a" * 40 + ":" + observer._REQUEST)
+    assert plan["payload"] != "f" * 40
+
+@pytest.mark.parametrize("mode,anchor", [
+    ("OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL", None),
+    ("OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "b" * 40),
+])
+def test_rehearsal_reviewed_anchor_requires_ancestry(mode, anchor):
+    payload, main = "a" * 40, "c" * 40
+    receipt = {"mode": mode}
+    if anchor is not None:
+        receipt["reviewed_main"] = anchor
+    calls = []
+
+    def git_bytes(*args):
+        calls.append(args)
+        return b""
+
+    observer._rehearsal_reviewed_anchor(receipt, payload, main, git_bytes)
+    assert calls == [
+        ("merge-base", "--is-ancestor", anchor or payload, main),
+        ("merge-base", "--is-ancestor", payload, anchor or payload),
+    ]
+
+
+@pytest.mark.parametrize("receipt", [
+    {"mode": "UNREVIEWED"},
+    {"mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL", "reviewed_main": "b" * 40},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "reviewed_main": 42},
+    {"mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL", "reviewed_main": "bad"},
+])
+def test_rehearsal_reviewed_anchor_refuses_invalid_receipt(receipt):
+    def git_bytes(*args):
+        pytest.fail("invalid evidence must fail before Git ancestry")
+
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REHEARSAL_"):
+        observer._rehearsal_reviewed_anchor(receipt, "a" * 40, "c" * 40, git_bytes)
+
+
+@pytest.mark.parametrize("mode", [
+    "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+    "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+])
+def test_rehearsal_reviewed_anchor_refuses_unmerged_payload(mode):
+    receipt = {"mode": mode}
+    if mode.startswith("OFFLINE_EXACT"):
+        receipt["reviewed_main"] = "b" * 40
+
+    def git_bytes(*args):
+        if args[2] == "a" * 40:
+            raise RuntimeError("NOT_ANCESTOR")
+        return b""
+
+    with pytest.raises(RuntimeError, match="NOT_ANCESTOR"):
+        observer._rehearsal_reviewed_anchor(receipt, "a" * 40, "c" * 40, git_bytes)
+
+def _generation_successor_plan():
+    return {
+        "schema_version": 4, "component": "ENTRY_OBSERVER",
+        "payload": "a" * 40, "baseline": "b" * 40, "producer": "c" * 40,
+        "source_session": "d" * 32, "baseline_manifest_sha256": "e" * 64,
+        "prior_request_sha256": "f" * 64, "prior_request_main": "1" * 40,
+    }
+
+
+def test_accepted_generation_successor_request_is_not_historical_baseline():
+    plan = _generation_successor_plan()
+    assert observer.parse_observer_request(json.dumps(plan).encode()) == plan
+    for patch in (
+        {"payload": plan["baseline"]}, {"prior_request_main": "main"},
+        {"baseline_manifest_sha256": "bad"}, {"source_session": "../state"},
+        {"prior_request_sha256": None}, {"command": "arbitrary"},
+    ):
+        with pytest.raises(RuntimeError, match="OBSERVER_GENERATION_SUCCESSOR_REQUEST"):
+            observer.parse_observer_request(json.dumps({**plan, **patch}).encode())
+
+
+@pytest.mark.parametrize("fault", [None, "unrelated", "wrong_test", "changed_reviewed_bytes"])
+def test_generation_successor_exact_owned_delta(fault):
+    plan = _generation_successor_plan()
+    paths = {observer._WORKER, observer._RESUME, "tests/test_r06_scoped_resume_470.py"}
+    if fault == "unrelated":
+        paths.add("src/bybit_workbench/source_live_identity.py")
+    elif fault == "wrong_test":
+        paths.remove("tests/test_r06_scoped_resume_470.py")
+        paths.add("tests/test_r06_pg_only_entry_runtime_470.py")
+    main = "2" * 40
+
+    def git_bytes(*args):
+        if args[0] == "diff":
+            return "\n".join(sorted(paths)).encode()
+        if fault == "changed_reviewed_bytes" and args[1].startswith(main):
+            return b"different"
+        return b"same"
+
+    if fault is None:
+        assert observer._successor_source_scope(plan, main, git_bytes) == {
+            observer._WORKER, observer._RESUME,
+        }
+    else:
+        with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+            observer._successor_source_scope(plan, main, git_bytes)
+
+
+def test_generation_successor_calls_stopped_admission_before_stage(monkeypatch, tmp_path):
+    plan = _generation_successor_plan()
+    raw = json.dumps(plan).encode()
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(exists=lambda: False))
+    monkeypatch.setattr(observer, "component_release_root",
+                        lambda *_: tmp_path / "releases" / plan["payload"])
+    monkeypatch.setattr(
+        observer.retained, "journal_evidence",
+        lambda *_: pytest.fail("new successor used consumed historical gap journal"),
+    )
+
+    def admit(selected, **kwargs):
+        assert selected == plan and kwargs["raw"] == raw
+        raise RuntimeError("STOPPED_ADMISSION_TEST")
+
+    monkeypatch.setattr(observer, "_generation_predecessor_context", admit)
+    monkeypatch.setattr(observer, "_prepare_successor",
+                        lambda *_a, **_kw: pytest.fail("stage before predecessor admission"))
+    with pytest.raises(RuntimeError, match="STOPPED_ADMISSION_TEST"):
+        observer.run_observer_release(
+            raw, reviewed_main="2" * 40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            sub="test",
+        )
+
+
+@pytest.mark.parametrize("fault", ["manifest_sha256", "source_session", "prior_request_sha256",
+                                   "producer", "baseline"])
+def test_generation_successor_rejects_predecessor_drift(monkeypatch, tmp_path, fault):
+    plan = _generation_successor_plan()
+    proof = {"baseline": plan["baseline"], "prior_request_sha256": plan["prior_request_sha256"],
+             "manifest_sha256": plan["baseline_manifest_sha256"], "producer": plan["producer"],
+             "source_session": plan["source_session"]}
+    proof[fault] = "wrong"
+    monkeypatch.setattr(observer, "admit_stopped_generation_predecessor", lambda **_: proof)
+    with pytest.raises(RuntimeError, match="OBSERVER_GENERATION_SUCCESSOR_PREDECESSOR"):
+        observer._generation_predecessor_context(
+            plan, raw=json.dumps(plan).encode(), reviewed_main="2" * 40,
+            git_bytes=lambda *_: pytest.fail("invalid proof reached Git history"),
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            journal=tmp_path / "absent",
+        )
+
+def test_generation_successor_proof_binds_same_epoch_without_reset(monkeypatch, tmp_path):
+    plan = _generation_successor_plan()
+    prior_raw = b"prior-reviewed-request"
+    plan["prior_request_sha256"] = observer._hash(prior_raw)
+    ledger = tmp_path / "prior.generation.jsonl"
+    ledger.write_bytes(b"immutable accepted history")
+    snapshot = {
+        "history": {"bridges": "existing"}, "rows": [{"last_publication_id": 123}],
+        "transitions": [{"source_session_id": plan["source_session"]}],
+        "counts": {"requests": 0},
+    }
+    proof = {
+        "baseline": plan["baseline"], "prior_request_sha256": plan["prior_request_sha256"],
+        "manifest_sha256": plan["baseline_manifest_sha256"], "producer": plan["producer"],
+        "source_session": plan["source_session"], "snapshot": snapshot,
+        "prior_journal_sha256": observer._hash(ledger.read_bytes()),
+        "original_cutover": "2026-12-06T00:00:00+00:00",
+    }
+    monkeypatch.setattr(observer, "admit_stopped_generation_predecessor", lambda **_: proof)
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(path=ledger))
+    monkeypatch.setattr(observer, "_protected", lambda *_a, **_kw: None)
+    checks = []
+    monkeypatch.setattr(observer.retained, "validate_retained",
+                        lambda *args, **kwargs: checks.append((args, kwargs)))
+    evidence, consumed, accepted = observer._generation_predecessor_context(
+        plan, raw=json.dumps(plan).encode(), reviewed_main="2" * 40,
+        git_bytes=lambda *_: prior_raw, source_check=lambda: None,
+        state_root=tmp_path, backup_root=tmp_path, journal=tmp_path / "absent",
+    )
+    assert evidence.rows == snapshot["rows"]
+    assert evidence.session == plan["source_session"]
+    assert evidence.payload == evidence.bootstrap_payload == plan["baseline"]
+    assert consumed == ledger and accepted == proof
+    assert checks == [((snapshot, evidence), {"technical_retained": True})]
+
+
+def _legacy_guarded_request() -> bytes:
+    """Immutable prior request; independent of the current selector."""
+    return b'''{
+  "schema_version": 3,
+  "component": "ENTRY_OBSERVER",
+  "payload": "dcc8940b7dd2c2a365729951c74ae1ebe3176dae",
+  "baseline": "778cf8c58ffef71e1870f0b845f586cf0c5af37c",
+  "baseline_manifest_sha256": "fee4f4112b5dcba2abfda65b97b92ffdb0368f4007391f8c2e2216a6dba3cbca",
+  "prior_receipt_sha256": "a404a4fe9325fa7d2578f899009289701927829c76d3f6ae03e310b72d86f93b",
+  "prior_request_sha256": "c334e0f31725d2397b951d89f71d39e42bd64fd3cf05f0140c06ad8df5dae56d",
+  "retained_journal_sha256": "694e0fddd77621883aaede7c6ea8eb30d9c1f3ee01e8d7e82bd4e5ec4c978e7a",
+  "producer": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "source_session": "054434dc61584053b74feab94025e3e8",
+  "superseded_request_sha256": "50d49c1fe2e9efa85e4c142c63c558261a1f30b70fbdaa9ee7371ba9bdc9843f"
+}
+'''
+
+
+def test_current_selector_is_exact_generation_successor():
+    raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
+    plan = observer.parse_observer_request(raw)
+    assert plan["schema_version"] == 4
+    assert plan["payload"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
+    assert plan["prior_request_sha256"] == observer._hash(_legacy_guarded_request())
