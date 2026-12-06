@@ -13,6 +13,8 @@ SERVICE = 'cripta-disk-housekeeping.service'
 TIMER = 'cripta-disk-housekeeping.timer'
 FENCE = ROOT / COMPONENT / 'deployment.pending'
 PREFIX = 'operations/maintenance/disk_housekeeping/'
+CONFIG = Path('/etc/cripta/disk-housekeeping.json')
+SETTINGS_FILE = 'settings.json'
 SPEC = Component(
     COMPONENT,
     tuple((PREFIX + name, name) for name in (
@@ -44,3 +46,7 @@ def policy(stage: Path) -> NewTimerPolicy:
          'DISK_MONITOR_ACTOR_CONTRACT_MISMATCH')
     need(f'Unit={SERVICE}'.encode() in timer.splitlines(), 'DISK_TIMER_TARGET_MISMATCH')
     return NewTimerPolicy(SERVICE, TIMER, 'cripta', 'cripta', service, timer, FENCE)
+
+def preflight_command(dest: Path) -> list[str]:
+    return ['/usr/sbin/runuser', '-u', 'cripta', '--', '/usr/bin/python3',
+            '-B', str(dest / 'monitor.py'), '--check', '--config', str(CONFIG)]

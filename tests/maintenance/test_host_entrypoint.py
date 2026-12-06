@@ -183,3 +183,20 @@ def test_disk_binding_refuses_changed_exec(tmp_path):
     unit.write_bytes(unit.read_bytes().replace(b'/monitor.py', b'/other.py'))
     with pytest.raises(ReleaseBlocked, match='DISK_MONITOR_COMMAND_MISMATCH'):
         binding.policy(tmp_path)
+
+
+def test_reclaim_readiness_binding_excludes_write_executor():
+    from operations.maintenance.disk_housekeeping import readiness_binding as binding
+    stage = Path(binding.__file__).parent
+    result = binding.policy(stage)
+    assert result.actor == 'root' and result.group == 'root'
+    assert result.fence == binding.FENCE
+    assert 'reclaim_executor.py' not in dict(binding.SPEC.files).values()
+    assert binding.preflight_command(stage)[-1] == '--check'
+
+
+def test_reclaim_controller_binding_is_fixed():
+    from operations.maintenance.disk_housekeeping import entrypoint
+    assert set(entrypoint.BINDINGS) == {'disk_housekeeping', 'disk_reclaim_readiness'}
+    assert entrypoint.BINDINGS['disk_housekeeping'].CONFIG != (
+        entrypoint.BINDINGS['disk_reclaim_readiness'].CONFIG)

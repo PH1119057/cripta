@@ -78,6 +78,32 @@ class Reader:
         return self.conn.execute(query, args)
 
 
+def local_financial_state(reader: Reader) -> dict[str, Any]:
+    """Read the canonical SQL gate counts; never substitutes for signed Bybit."""
+    import psycopg
+    try:
+        rows = reader.execute(
+            "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'"
+        ).fetchall()
+        if len(rows) != 1 or type(rows[0][0]) is not bool:
+            return {'status': 'UNVERIFIED', 'signed': False}
+        counts = {'mainnet': int(rows[0][0])}
+        for name, query in (
+            ('permissions', 'SELECT count(*) FROM strategy_entry.execution_permissions '
+                            'WHERE enabled'),
+            ('arms', "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'"),
+            ('account_arms', "SELECT count(*) FROM control.account_live_arm_sessions "
+                             "WHERE state='ACTIVE'"),
+            ('queued', "SELECT count(*) FROM runtime.trade_commands WHERE state='queued'"),
+            ('running', "SELECT count(*) FROM runtime.trade_commands WHERE state='running'"),
+        ):
+            counts[name] = reader.execute(query).fetchone()[0]
+        return {'status': 'LOCAL_GATES_ZERO' if all(v == 0 for v in counts.values())
+                else 'LOCAL_GATES_NONZERO', 'counts': counts, 'signed': False}
+    except (psycopg.Error, BudgetExhausted):
+        return {'status': 'UNVERIFIED', 'signed': False}
+
+
 def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
             extension_schema: str = 'maintenance_diagnostics') -> dict[str, Any]:
     import psycopg
@@ -110,6 +136,7 @@ def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
         'active_vacuum_jobs': reader.execute(
             'SELECT count(*) FROM pg_stat_progress_vacuum').fetchone()[0],
         'tables': [], 'authorized': False, 'complete': True,
+        'local_financial': local_financial_state(reader),
     }
     if ext != (extension_schema,):
         result.update(complete=False, error='PGSTATTUPLE_SCHEMA_MISMATCH')
