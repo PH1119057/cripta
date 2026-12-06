@@ -412,3 +412,60 @@ def test_stopped_predecessor_refuses_identity_or_lineage_drift(stopped_predecess
     assert initial["owner_count"] == 0
     with pytest.raises(gap.GapEvidenceBlocked):
         check_stopped_predecessor(stopped_predecessor)
+
+def terminal_seed_status(status):
+    status.update({
+        "observer_epoch_id": None,
+        "reason": "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
+        "fact_source_id": "ms-bybit-mainnet-public-v1",
+        "active_strategies": 0,
+        "symbols": sorted(gap.SYMBOLS),
+        "native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+    })
+
+
+def test_stopped_predecessor_accepts_actual_terminal_seed_status(stopped_predecessor):
+    terminal_seed_status(stopped_predecessor[3])
+    before = copy.deepcopy(stopped_predecessor)
+    check_stopped_predecessor(stopped_predecessor)
+    assert stopped_predecessor == before
+    assert stopped_predecessor[3]["observer_epoch_id"] is None
+
+
+@pytest.mark.parametrize("field,value", [
+    ("observer_epoch_id", "different-session"),
+    ("reason", "unrelated"),
+    ("reason", None),
+    ("fact_source_id", "foreign"),
+    ("active_strategies", 1),
+    ("active_strategies", False),
+    ("symbols", ["LTCUSDT"]),
+    ("symbols", [["LTCUSDT"]]),
+    ("native_pg_delivery_scope", "unknown"),
+    ("observer_ready", True),
+    ("trading_effect", "ORDERS"),
+    ("source_commit", "wrong"),
+    ("updated_at", T.isoformat()),
+])
+def test_null_epoch_status_requires_exact_terminal_fault(stopped_predecessor, field, value):
+    status = stopped_predecessor[3]
+    terminal_seed_status(status)
+    status[field] = value
+    with pytest.raises(gap.GapEvidenceBlocked, match="SUCCESSOR_PREDECESSOR_STATUS"):
+        check_stopped_predecessor(stopped_predecessor)
+
+
+@pytest.mark.parametrize("fault", ["source", "owner", "cursor", "missing_epoch"])
+def test_null_epoch_never_replaces_durable_lineage(stopped_predecessor, fault):
+    snapshot, _, _, status, _ = stopped_predecessor
+    terminal_seed_status(status)
+    if fault == "source":
+        snapshot["source"][0] = "wrong"
+    elif fault == "owner":
+        snapshot["owner_count"] = 1
+    elif fault == "cursor":
+        snapshot["rows"][0]["last_publication_id"] -= 1
+    else:
+        del status["observer_epoch_id"]
+    with pytest.raises(gap.GapEvidenceBlocked):
+        check_stopped_predecessor(stopped_predecessor)

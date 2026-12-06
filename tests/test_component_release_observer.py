@@ -914,3 +914,27 @@ def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
         actor.verify_scope()
     with pytest.raises(RuntimeError, match="PREDECESSOR_READ_ONLY"):
         actor._preflight()
+
+def test_stopped_status_projection_keeps_exact_terminal_fault():
+    raw = {
+        "state": "BLOCKED", "observer_ready": False, "source_commit": "a" * 40,
+        "observer_epoch_id": None, "trading_effect": "NONE",
+        "updated_at": "2026-12-06T02:00:02+00:00",
+        "reason": "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
+        "fact_source_id": "ms-bybit-mainnet-public-v1", "active_strategies": 0,
+        "symbols": sorted(observer.gap.SYMBOLS),
+        "sensor_status": {"native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+                          "unrelated": "not included"},
+    }
+    projected = observer._stopped_predecessor_status(raw)
+    assert projected == {
+        **{k: v for k, v in raw.items() if k != "sensor_status"},
+        "native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+    }
+    assert projected["observer_epoch_id"] is None
+    assert "sensor_status" not in projected
+    raw["observer_epoch_id"] = "b" * 32
+    assert set(observer._stopped_predecessor_status(raw)) == {
+        "state", "observer_ready", "source_commit", "observer_epoch_id",
+        "trading_effect", "updated_at",
+    }
