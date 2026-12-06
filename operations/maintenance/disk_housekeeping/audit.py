@@ -18,7 +18,8 @@ CONFIG_PATH = Path(__file__).with_name('settings.json')
 PERCENT_KEYS = ('target_usage_pct', 'maintenance_trigger_pct',
                 'critical_usage_pct', 'emergency_usage_pct')
 SYSTEM_KEYS = frozenset((*PERCENT_KEYS, 'monitoring_interval_seconds',
-                         'emergency_reserve_mib', 'predictive_maintenance'))
+                         'emergency_reserve_mib', 'predictive_maintenance',
+                         'diagnostics_interval_seconds'))
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -48,8 +49,11 @@ def load_settings(path: Path = CONFIG_PATH) -> dict[str, Any]:
         raise ValueError('SYSTEM_SSD_THRESHOLDS_INVALID')
     interval = cfg['monitoring_interval_seconds']
     reserve = cfg['emergency_reserve_mib']
+    diagnostics = cfg['diagnostics_interval_seconds']
     if type(interval) is not int or not 60 <= interval <= 86400:
         raise ValueError('SYSTEM_SSD_INTERVAL_INVALID')
+    if type(diagnostics) is not int or not interval <= diagnostics <= 86400:
+        raise ValueError('SYSTEM_SSD_DIAGNOSTICS_INTERVAL_INVALID')
     if type(reserve) is not int or not MIN_EMERGENCY_RESERVE_MIB <= reserve <= 2**31:
         raise ValueError('SYSTEM_SSD_RESERVE_INVALID')
     if type(cfg['predictive_maintenance']) is not bool:
