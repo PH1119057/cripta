@@ -135,8 +135,14 @@ def global_interlock(manager, path: Path = GLOBAL_LOCK) -> Iterator[None]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ReleaseBlocked('LEGACY_RELEASE_LOCKED') from exc
-        state = manager.show('cripta-release-controller.service', ('ActiveState', 'MainPID'))
-        need(state == {'ActiveState': 'inactive', 'MainPID': '0'}, 'LEGACY_CONTROLLER_ACTIVE')
+        # A terminal failed unit is not an active writer. The exclusive
+        # installer lock above and exact PID/job checks remain mandatory;
+        # never reset the unrelated controller's recorded error to get here.
+        state = manager.show('cripta-release-controller.service',
+                             ('ActiveState', 'MainPID', 'ControlPID', 'Job'))
+        need(state['ActiveState'] in ('inactive', 'failed')
+             and state['MainPID'] == state['ControlPID'] == '0'
+             and state['Job'] == '', 'LEGACY_CONTROLLER_ACTIVE')
         yield
     finally:
         os.close(fd)
