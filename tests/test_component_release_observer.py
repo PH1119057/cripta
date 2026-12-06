@@ -745,3 +745,91 @@ def test_rehearsal_reviewed_anchor_refuses_unmerged_payload(mode):
 
     with pytest.raises(RuntimeError, match="NOT_ANCESTOR"):
         observer._rehearsal_reviewed_anchor(receipt, "a" * 40, "c" * 40, git_bytes)
+
+def _generation_successor_plan():
+    return {
+        "schema_version": 4, "component": "ENTRY_OBSERVER",
+        "payload": "a" * 40, "baseline": "b" * 40, "producer": "c" * 40,
+        "source_session": "d" * 32, "baseline_manifest_sha256": "e" * 64,
+        "prior_request_sha256": "f" * 64, "prior_request_main": "1" * 40,
+    }
+
+
+def test_accepted_generation_successor_request_is_not_historical_baseline():
+    plan = _generation_successor_plan()
+    assert observer.parse_observer_request(json.dumps(plan).encode()) == plan
+    for patch in (
+        {"payload": plan["baseline"]}, {"prior_request_main": "main"},
+        {"baseline_manifest_sha256": "bad"}, {"source_session": "../state"},
+        {"prior_request_sha256": None}, {"command": "arbitrary"},
+    ):
+        with pytest.raises(RuntimeError, match="OBSERVER_GENERATION_SUCCESSOR_REQUEST"):
+            observer.parse_observer_request(json.dumps({**plan, **patch}).encode())
+
+
+@pytest.mark.parametrize("fault", [None, "unrelated", "wrong_test", "changed_reviewed_bytes"])
+def test_generation_successor_exact_owned_delta(fault):
+    plan = _generation_successor_plan()
+    paths = {observer._WORKER, observer._RESUME, "tests/test_r06_scoped_resume_470.py"}
+    if fault == "unrelated":
+        paths.add("src/bybit_workbench/source_live_identity.py")
+    elif fault == "wrong_test":
+        paths.remove("tests/test_r06_scoped_resume_470.py")
+        paths.add("tests/test_r06_pg_only_entry_runtime_470.py")
+    main = "2" * 40
+
+    def git_bytes(*args):
+        if args[0] == "diff":
+            return "\n".join(sorted(paths)).encode()
+        return b"different" if fault == "changed_reviewed_bytes" and args[1].startswith(main) else b"same"
+
+    if fault is None:
+        assert observer._successor_source_scope(plan, main, git_bytes) == {
+            observer._WORKER, observer._RESUME,
+        }
+    else:
+        with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+            observer._successor_source_scope(plan, main, git_bytes)
+
+
+def test_generation_successor_calls_stopped_admission_before_stage(monkeypatch, tmp_path):
+    plan = _generation_successor_plan()
+    raw = json.dumps(plan).encode()
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(exists=lambda: False))
+    monkeypatch.setattr(observer, "component_release_root",
+                        lambda *_: tmp_path / "releases" / plan["payload"])
+    monkeypatch.setattr(observer.retained, "journal_evidence",
+                        lambda *_: pytest.fail("new successor used consumed historical gap journal"))
+
+    def admit(selected, **kwargs):
+        assert selected == plan and kwargs["raw"] == raw
+        raise RuntimeError("STOPPED_ADMISSION_TEST")
+
+    monkeypatch.setattr(observer, "_generation_predecessor_context", admit)
+    monkeypatch.setattr(observer, "_prepare_successor",
+                        lambda *_a, **_kw: pytest.fail("stage before predecessor admission"))
+    with pytest.raises(RuntimeError, match="STOPPED_ADMISSION_TEST"):
+        observer.run_observer_release(
+            raw, reviewed_main="2" * 40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            sub="test",
+        )
+
+
+@pytest.mark.parametrize("fault", ["manifest_sha256", "source_session", "prior_request_sha256",
+                                   "producer", "baseline"])
+def test_generation_successor_rejects_predecessor_drift(monkeypatch, tmp_path, fault):
+    plan = _generation_successor_plan()
+    proof = {"baseline": plan["baseline"], "prior_request_sha256": plan["prior_request_sha256"],
+             "manifest_sha256": plan["baseline_manifest_sha256"], "producer": plan["producer"],
+             "source_session": plan["source_session"]}
+    proof[fault] = "wrong"
+    monkeypatch.setattr(observer, "admit_stopped_generation_predecessor", lambda **_: proof)
+    with pytest.raises(RuntimeError, match="OBSERVER_GENERATION_SUCCESSOR_PREDECESSOR"):
+        observer._generation_predecessor_context(
+            plan, raw=json.dumps(plan).encode(), reviewed_main="2" * 40,
+            git_bytes=lambda *_: pytest.fail("invalid proof reached Git history"),
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            journal=tmp_path / "absent",
+        )
