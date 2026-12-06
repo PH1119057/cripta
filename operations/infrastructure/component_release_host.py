@@ -1194,6 +1194,19 @@ def _load_observer_adapter(
     return sys.modules[names[-1]]
 
 
+def _registry_delivery_root() -> tuple[Path, int]:
+    """Admit an existing non-secret projection; never create or chmod it."""
+    root = _COMPONENTS / "registry-receipts"
+    gid = grp.getgrnam("cripta").gr_gid
+    _need(gid != 0, "REGISTRY_DELIVERY_ROOT")
+    for parent in reversed(root.parents):
+        _protected(parent, directory=True)
+    info = _protected(root, directory=True)
+    _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750,
+          "REGISTRY_DELIVERY_ROOT")
+    return root, gid
+
+
 def _load_registry_writer(
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, lock_path: Path, lock_fd: int,
@@ -1222,6 +1235,7 @@ def _load_registry_writer(
     info = _protected(root, directory=True)
     _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
           "REGISTRY_RECEIPT_ROOT")
+    delivery_root, delivery_gid = _registry_delivery_root()
     paths = (
         ("bybit_workbench.component_compatibility_registry",
          "src/bybit_workbench/component_compatibility_registry.py"),
@@ -1252,7 +1266,11 @@ def _load_registry_writer(
         source_check()
         backend = writer.RegistryWriter(
             peer.RegistryPeer(peer.local_runner(sources)),
-            receipts.ReceiptDirectory(root, owner_uid=0),
+            receipts.ReceiptDirectory(
+                root, owner_uid=0, delivery=receipts.RuntimeReceiptDirectory(
+                    delivery_root, owner_uid=0, reader_gid=delivery_gid,
+                ),
+            ),
         )
         return sys.modules[host_source[0]].DependencyRegistryWriter(
             backend, _COMPONENTS / "dependencies", owner_uid=0,
