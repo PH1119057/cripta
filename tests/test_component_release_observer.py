@@ -781,7 +781,9 @@ def test_generation_successor_exact_owned_delta(fault):
     def git_bytes(*args):
         if args[0] == "diff":
             return "\n".join(sorted(paths)).encode()
-        return b"different" if fault == "changed_reviewed_bytes" and args[1].startswith(main) else b"same"
+        if fault == "changed_reviewed_bytes" and args[1].startswith(main):
+            return b"different"
+        return b"same"
 
     if fault is None:
         assert observer._successor_source_scope(plan, main, git_bytes) == {
@@ -799,8 +801,10 @@ def test_generation_successor_calls_stopped_admission_before_stage(monkeypatch, 
                         lambda *_: SimpleNamespace(exists=lambda: False))
     monkeypatch.setattr(observer, "component_release_root",
                         lambda *_: tmp_path / "releases" / plan["payload"])
-    monkeypatch.setattr(observer.retained, "journal_evidence",
-                        lambda *_: pytest.fail("new successor used consumed historical gap journal"))
+    monkeypatch.setattr(
+        observer.retained, "journal_evidence",
+        lambda *_: pytest.fail("new successor used consumed historical gap journal"),
+    )
 
     def admit(selected, **kwargs):
         assert selected == plan and kwargs["raw"] == raw
@@ -833,3 +837,39 @@ def test_generation_successor_rejects_predecessor_drift(monkeypatch, tmp_path, f
             source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
             journal=tmp_path / "absent",
         )
+
+def test_generation_successor_proof_binds_same_epoch_without_reset(monkeypatch, tmp_path):
+    plan = _generation_successor_plan()
+    prior_raw = b"prior-reviewed-request"
+    plan["prior_request_sha256"] = observer._hash(prior_raw)
+    ledger = tmp_path / "prior.generation.jsonl"
+    ledger.write_bytes(b"immutable accepted history")
+    snapshot = {
+        "history": {"bridges": "existing"}, "rows": [{"last_publication_id": 123}],
+        "transitions": [{"source_session_id": plan["source_session"]}],
+        "counts": {"requests": 0},
+    }
+    proof = {
+        "baseline": plan["baseline"], "prior_request_sha256": plan["prior_request_sha256"],
+        "manifest_sha256": plan["baseline_manifest_sha256"], "producer": plan["producer"],
+        "source_session": plan["source_session"], "snapshot": snapshot,
+        "prior_journal_sha256": observer._hash(ledger.read_bytes()),
+        "original_cutover": "2026-12-06T00:00:00+00:00",
+    }
+    monkeypatch.setattr(observer, "admit_stopped_generation_predecessor", lambda **_: proof)
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(path=ledger))
+    monkeypatch.setattr(observer, "_protected", lambda *_a, **_kw: None)
+    checks = []
+    monkeypatch.setattr(observer.retained, "validate_retained",
+                        lambda *args, **kwargs: checks.append((args, kwargs)))
+    evidence, consumed, accepted = observer._generation_predecessor_context(
+        plan, raw=json.dumps(plan).encode(), reviewed_main="2" * 40,
+        git_bytes=lambda *_: prior_raw, source_check=lambda: None,
+        state_root=tmp_path, backup_root=tmp_path, journal=tmp_path / "absent",
+    )
+    assert evidence.rows == snapshot["rows"]
+    assert evidence.session == plan["source_session"]
+    assert evidence.payload == evidence.bootstrap_payload == plan["baseline"]
+    assert consumed == ledger and accepted == proof
+    assert checks == [((snapshot, evidence), {"technical_retained": True})]

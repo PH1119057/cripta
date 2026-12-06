@@ -2188,7 +2188,7 @@ def _generation_predecessor_context(
         saved = manifest["predecessor"]
         _need(events[0].get("predecessor_sha256") == _hash(_json(saved))
               and manifest["main"] == events[0]["main"]
-              and manifest["initial"] == saved["snapshot"],
+              and gap.retained_db_matches(manifest["initial"], saved["snapshot"]),
               "OBSERVER_GENERATION_SUCCESSOR_BACKUP")
     proof = admit_stopped_generation_predecessor(
         baseline=plan["baseline"], prior_request_main=plan["prior_request_main"],
