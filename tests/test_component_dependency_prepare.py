@@ -194,7 +194,16 @@ def test_health_owner_exact_binding_preserves_sandbox_and_old_status_contract(mo
 
 def test_correlator_binding_exact_source_closure_and_args():
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_binding_request((root / stage._REQUEST).read_bytes())
+    plan = stage.parse_binding_request(b'''{
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY",
+  "component": "DISPATCHER_CONTEXT_CORRELATOR",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "3a95477b59656b6ad581c073d2b9a0e5c3bc4c22",
+  "source_sha256": "745781b5b99f433d6b1475bd5cbaffd34ab03747e326e31063e8805ea8661eb6",
+  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+}
+''')
     owner = stage._OWNERS[plan["component"]]
     assert owner.component == "DISPATCHER_CONTEXT_CORRELATOR"
     assert owner.local_sources == (
@@ -240,3 +249,48 @@ def test_correlator_accepts_idle_cycle_but_not_stale_or_trading(monkeypatch):
         with pytest.raises(RuntimeError, match="BIND_CORRELATOR"):
             stage._correlator_sample({**row, **change}, started=98, previous=98000,
                                      provenance="a" * 40)
+
+
+def test_m3_binding_preserves_existing_unit_and_removes_unused_legacy_pythonpath():
+    root = Path(__file__).resolve().parents[1]
+    owner = stage._OWNERS["M3_TRADE_ANALYST"]
+    old = (root / owner.prior_fixture).read_bytes()
+    assert stage.dep.digest(old) == (
+        "676b2c95a518571ff449b93d282e2078d374dee55ff9a6ca5bafef05ded94b14"
+    )
+    new = stage.owner_binding(owner, old, Path("/candidate"), Path("/bundle"))
+    assert b"runtime/current" not in new
+    assert b"Environment=PYTHONPATH=/bundle/usr/lib/python3.12/site-packages\n" in new
+    assert b"/candidate/m3_trade_analyst.py\n" in new
+    assert b"ReadWritePaths=/var/lib/cripta\n" in new
+    assert b"ProtectSystem=strict\n" in new
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_PYTHONPATH"):
+        stage.owner_binding(owner, old.replace(b"current/src", b"current/other"),
+                            Path("/candidate"), Path("/bundle"))
+
+
+def test_m3_backend_is_bound_to_exact_process_socket():
+    lines = (
+        'u_str ESTAB 0 0 * 5867 * 5872 users:(("python",pid=766,fd=3))\n'
+        'u_str ESTAB 0 0 /var/run/postgresql/.s.PGSQL.5432 5872 * 5867 '
+        'users:(("postgres",pid=838,fd=10))\n'
+        'u_str ESTAB 0 0 * 5711 * 5716 users:(("python",pid=766,fd=2))\n'
+        'u_str ESTAB 0 0 /run/systemd/journal/stdout 5716 * 5711 '
+        'users:(("systemd-journal",pid=244,fd=48))\n'
+    )
+    assert stage._m3_backend_from_ss(lines, 766) == 838
+    with pytest.raises(RuntimeError, match="BIND_M3_BACKEND_PEER"):
+        stage._m3_backend_from_ss(lines, 767)
+    with pytest.raises(RuntimeError, match="BIND_M3_BACKEND_PEER"):
+        stage._m3_backend_from_ss(lines.replace("5872 * 5867", "5872 * 9999"), 766)
+
+
+def test_m3_requires_completed_refresh_and_preserves_historical_rows(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {"committed": True, "completed_ms": 99000, "eligible": 0,
+           "lifecycles": 72, "events": 0, "last_update": "2026-10-18"}
+    assert stage._m3_sample(row, started=98, previous=98000, baseline=row) == 99000
+    for change in ({"committed": False}, {"completed_ms": 70000},
+                   {"eligible": 1}, {"lifecycles": 71}, {"events": 1}):
+        with pytest.raises(RuntimeError, match="BIND_M3"):
+            stage._m3_sample({**row, **change}, started=98, previous=98000, baseline=row)
