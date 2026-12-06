@@ -1463,6 +1463,144 @@ def _generation_recovery_db(root: Path, session: str, old_session: str) -> dict[
     ), 1))
 
 
+
+def _accepted_generation_evidence(
+    ledger: ComponentGenerationJournal, *, baseline: str, producer: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], datetime]:
+    """Use the last terminal acceptance, never the last observed PID as authority."""
+    saved, events = ledger.read()
+    progress = generation_progress([row["phase"] for row in events])
+    _need(progress.accepted and not progress.rollback_started
+          and events[-1]["phase"] == "GENERATION_RUNTIME_ACCEPTED"
+          and saved.get("component") == "ENTRY_OBSERVER"
+          and saved.get("package_commit") == baseline,
+          "OBSERVER_PREDECESSOR_NOT_ACCEPTED")
+    receipt = events[-1]["evidence"]["receipt"]
+    initial = saved["initial"]
+    for event in events[:-1]:
+        if event["phase"] == "GENERATION_EPOCH_REPINNED":
+            initial = event["evidence"]["initial"]
+        elif event["phase"] == "GENERATION_RECOVERY_VERIFIED":
+            snapshot = event["evidence"]["snapshot"]
+            if snapshot["source"][0] != initial["source"][0]:
+                initial = {k: v for k, v in snapshot.items() if k != "recovery"}
+    _need(receipt.get("source_session") == initial["source"][0]
+          and initial["source"][1] == producer
+          and receipt.get("producer") == producer
+          and receipt.get("selected_commit") == receipt.get("loaded_commit") == baseline,
+          "OBSERVER_PREDECESSOR_IDENTITY")
+    return saved, initial, receipt, gap.stamp(events[-1]["at"])
+
+
+def admit_stopped_generation_predecessor(
+    *, baseline: str, prior_request_main: str, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+) -> dict[str, Any]:
+    """Read-only successor admission, under the existing controller release lock.
+
+    Reuse protected history, exact installed bytes and actual manager state.
+    This is not activation, registration, or a permission to reset a cursor.
+    The historical request and acceptance journal are never rewritten.
+    """
+    _need(all(re.fullmatch(r"[0-9a-f]{40}", sha) is not None
+              for sha in (baseline, prior_request_main, reviewed_main)),
+          "OBSERVER_PREDECESSOR_SHA")
+    source_check()
+    git_bytes("merge-base", "--is-ancestor", prior_request_main, reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", baseline, reviewed_main)
+    raw = git_bytes("show", prior_request_main + ":" + _REQUEST)
+    plan = parse_observer_request(raw)
+    _need(plan["payload"] == baseline, "OBSERVER_PREDECESSOR_REQUEST")
+    ledger = ComponentGenerationJournal(state_root, raw)
+    saved, initial, receipt, accepted_at = _accepted_generation_evidence(
+        ledger, baseline=baseline, producer=plan["producer"],
+    )
+    accepted_main = saved["reviewed_main"]
+    git_bytes("merge-base", "--is-ancestor", accepted_main, reviewed_main)
+    _need(git_bytes("show", accepted_main + ":" + _REQUEST) == raw,
+          "OBSERVER_PREDECESSOR_REQUEST_DRIFT")
+    root = component_release_root("ENTRY_OBSERVER", baseline)
+    gid = grp.getgrnam("cripta").gr_gid
+    historical._directory(root, gid, 0o550)
+    historical._secure_tree(root, gid)
+    manifest = historical._regular(root / "COMPONENT_MANIFEST.json", 0, gid, 0o440)
+    meta = json.loads(manifest)
+    _need(_hash(manifest) == saved["artifact_sha256"]
+          and meta["component"] == "ENTRY_OBSERVER" and meta["source_commit"] == baseline
+          and meta["producer_commit"] == plan["producer"]
+          and meta["previous_component_commit"] == plan["baseline"]
+          and meta["migrations"] == "NONE", "OBSERVER_PREDECESSOR_ARTIFACT")
+    paths = meta["source_sha256"]
+    _need(isinstance(paths, dict) and _ENTRY in paths and _WORKER in paths
+          and _RESUME in paths and len(paths) <= 5000, "OBSERVER_PREDECESSOR_INVENTORY")
+    files = archive_files(git_bytes("archive", "--format=tar", baseline, "--", *sorted(paths)))
+    _need(set(files) == set(paths), "OBSERVER_PREDECESSOR_INVENTORY")
+    for name, data in files.items():
+        _need(_hash(data) == paths[name]
+              and historical._regular(root / name, 0, gid, 0o440) == data,
+              "OBSERVER_PREDECESSOR_SOURCE_BYTES")
+    expected = set(paths) | {"COMPONENT_MANIFEST.json", "pinned_observer.service",
+                             "INSTALLED_COMMIT", "COMPONENT_INSTALLED_COMMIT"}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob("*")
+              if not p.is_dir() and ".venv" not in p.relative_to(root).parts}
+    _need(actual == expected, "OBSERVER_PREDECESSOR_ARTIFACT_INVENTORY")
+    for name in ("INSTALLED_COMMIT", "COMPONENT_INSTALLED_COMMIT"):
+        _need(historical._regular(root / name, 0, gid, 0o440) == (baseline + "\n").encode(),
+              "OBSERVER_PREDECESSOR_MARKER")
+    _verify_venv(root / ".venv", meta["venv_fingerprint"])
+    _need(_hash((root / historical._LOCK).read_bytes()) == meta["dependency_lock_sha256"],
+          "OBSERVER_PREDECESSOR_DEPENDENCY_LOCK")
+    unit = historical._regular(root / "pinned_observer.service", 0, gid, 0o440)
+    old = historical._regular(
+        root.parent / plan["baseline"] / "pinned_observer.service", 0, gid, 0o440,
+    )
+    _need(_hash(unit) == meta["unit_sha256"] == saved["candidate_unit_sha256"]
+          and _hash(old) == meta["rollback_unit_sha256"] == saved["prior_unit_sha256"],
+          "OBSERVER_PREDECESSOR_UNIT")
+
+    def unexpected_running(_unit_name: str, _candidate: bool) -> None:
+        raise RuntimeError("COMPONENT_HOST_OBSERVER_PREDECESSOR_RUNNING")
+
+    binding = ObserverUnitBindings(
+        commit=baseline, old=old, new=unit, preflight=source_check,
+        loaded_check=unexpected_running, signed_check=None, neighbor_check=lambda _: None,
+        prior_commit=plan["baseline"],
+    )
+
+    def stopped() -> None:
+        actual_state = read_component_generation(binding, boot_state=saved["boot_state"])
+        _need(actual_state.disk == actual_state.manager == "CANDIDATE"
+              and not actual_state.reload_required and not actual_state.running,
+              "OBSERVER_PREDECESSOR_SELECTION")
+
+    stopped()
+    session = receipt["source_session"]
+    snapshot = _db(root, session, include_bridges=True)
+    status = json.loads(historical._STATUS.read_bytes())
+    gap.validate_stopped_predecessor(
+        snapshot, initial, receipt, status, session=session, producer=plan["producer"],
+        payload=baseline, accepted_at=accepted_at,
+    )
+    source_check()
+    stopped()
+    confirmed = _db(root, session, include_bridges=True)
+    gap.validate_stopped_predecessor(
+        confirmed, initial, receipt, status, session=session, producer=plan["producer"],
+        payload=baseline, accepted_at=accepted_at,
+    )
+    _need(all(confirmed[k] == snapshot[k] for k in (
+        "rows", "transitions", "history", "prior", "registrations", "bridge_rows",
+    )) and _accepted_generation_evidence(
+        ledger, baseline=baseline, producer=plan["producer"],
+    ) == (saved, initial, receipt, accepted_at), "OBSERVER_PREDECESSOR_READBACK_DRIFT")
+    stopped()
+    return {"baseline": baseline, "prior_request_sha256": _hash(raw),
+            "manifest_sha256": _hash(manifest), "unit_sha256": _hash(unit),
+            "accepted_receipt_sha256": _hash(_json(receipt)),
+            "source_session": session, "producer": plan["producer"], "snapshot": confirmed}
+
+
+
 def _run_fresh_observer_generation(
     ledger: ComponentGenerationJournal, *, raw: bytes, plan: dict[str, Any],
     root: Path, reviewed_main: str, git_bytes: Callable[..., bytes],

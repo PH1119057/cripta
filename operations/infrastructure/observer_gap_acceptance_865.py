@@ -313,3 +313,54 @@ def publication_age_wait(status: dict[str, Any], *, session: str, producer: str,
             "AGE_WAIT_TIMESTAMP_DRIFT")
     assert isinstance(pin, int)
     return pin
+
+
+def validate_stopped_predecessor(
+    snapshot: dict[str, Any], initial: dict[str, Any], receipt: dict[str, Any],
+    status: dict[str, Any], *, session: str, producer: str, payload: str,
+    accepted_at: datetime,
+) -> None:
+    """Historical acceptance plus current stopped-owner evidence, not READY.
+
+    The controller supplies the terminal receipt from its protected journal,
+    exact installed/selected identity, and current repeatable-read snapshot.
+    Only a successor within the same active source epoch is admitted here.
+    Do not re-bootstrap, reset a cursor or treat financial observations as an
+    authorization. A changed source epoch needs its own existing proof.
+    """
+    identity = receipt.get("identity")
+    seconds = receipt.get("stability_seconds")
+    require(receipt.get("state") == "OBSERVER_FRESH_GENERATION_PASS"
+            and receipt.get("selected_commit") == receipt.get("loaded_commit") == payload
+            and receipt.get("source_session") == session and receipt.get("producer") == producer
+            and receipt.get("neighbors_unchanged") is True
+            and receipt.get("financial_mutation") is False
+            and isinstance(identity, dict) and identity.get("commit") == payload
+            and type(identity.get("pid")) is int and identity["pid"] > 0
+            and type(identity.get("start_ticks")) is int and identity["start_ticks"] > 0
+            and type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 1800,
+            "SUCCESSOR_PREDECESSOR_RECEIPT")
+    cutover = stamp(receipt["cutover"])
+    require(accepted_at.utcoffset() == timedelta(0)
+            and accepted_at >= cutover + timedelta(seconds=seconds),
+            "SUCCESSOR_PREDECESSOR_CLOCK")
+    require(initial["source"] == [session, producer, "ACTIVE"]
+            and receipt["history"] == initial["history"]
+            and snapshot["bridge_rows"] == initial["bridge_rows"],
+            "SUCCESSOR_PREDECESSOR_HISTORY")
+    require(snapshot["owner_count"] == snapshot["observer_locks"] == 0
+            and not snapshot["owner_pids"], "SUCCESSOR_PREDECESSOR_OWNER")
+    require(status.get("state") == "BLOCKED" and status.get("observer_ready") is False
+            and status.get("source_commit") == payload
+            and status.get("observer_epoch_id") == session
+            and status.get("trading_effect") == "NONE"
+            and stamp(status["updated_at"]) >= accepted_at,
+            "SUCCESSOR_PREDECESSOR_STATUS")
+    previous = {**initial, "rows": receipt["last_checkpoints"],
+                "transitions": receipt["transitions"]}
+    rows_by_scope(previous["rows"])
+    rows_by_scope(previous["transitions"])
+    require(validate_sample(
+        snapshot, initial, previous, session=session, producer=producer, payload=payload,
+        cutover=cutover, startup=True, contained=True, technical_retained=True,
+    ), "SUCCESSOR_PREDECESSOR_PROGRESS")

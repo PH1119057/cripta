@@ -117,12 +117,28 @@ def slice_geometry_seed(
 def recovery_counts(
     connection: Any, *, session: str, symbol: str, closed_at: datetime,
     counts: dict[str, int],
+    closed_refs: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Extra closed history for the persisted state, bounded to one day.
 
     The causal point is unchanged. Older native events rebuild state only;
     the independent five-second no-late-signal gate remains in the worker.
+    The live caller supplies both independently pinned closed references;
+    closed_at remains the common-boundary input for existing callers.
     """
+    ends = {tf: _tf_boundary(closed_at, tf) for tf in counts}
+    if closed_refs is not None:
+        try:
+            if set(closed_refs) != set(counts):
+                raise ValueError("seed scope")
+            ends = {tf: datetime.fromisoformat(closed_refs[tf]) for tf in counts}
+            if (ends.get("5") != closed_at or any(
+                end.utcoffset() != timedelta(0) or end != _tf_boundary(end, tf)
+                for tf, end in ends.items()
+            )):
+                raise ValueError("seed boundary")
+        except (TypeError, ValueError, KeyError) as exc:
+            raise R06ResumeBlocked("R06_RESUME_GEOMETRY_TIME_INVALID") from exc
     rows = connection.execute(
         "SELECT bootstrap_source_at,causal_state FROM "
         "strategy_entry.p90_scoped_native_consumer_checkpoints "
@@ -146,7 +162,12 @@ def recovery_counts(
             raise R06ResumeBlocked("R06_RESUME_HISTORY_BOUND_EXCEEDED")
         seed = geometry_seed_counts(state, symbol, bootstrap)
         for tf in counts:
-            extra = int((_tf_boundary(closed_at, tf)-_tf_boundary(at, tf)).total_seconds())
+            span = ends[tf] - _tf_boundary(at, tf)
+            if span < timedelta(0):
+                raise R06ResumeBlocked("R06_RESUME_GEOMETRY_TIME_INVALID")
+            if span > timedelta(days=1):
+                raise R06ResumeBlocked("R06_RESUME_HISTORY_BOUND_EXCEEDED")
+            extra = int(span.total_seconds())
             required[tf] = max(required[tf], seed[tf] + extra//(int(tf)*60))
     return required
 

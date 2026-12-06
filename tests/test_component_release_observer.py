@@ -619,3 +619,75 @@ def test_historical_physical_rollback_is_not_unknown_cutover(tmp_path, monkeypat
     else:
         with pytest.raises(RuntimeError, match="OBSERVER_ADOPTED_ROLLBACK_HISTORY"):
             observer._adopted_rollback_history(journal, req, main, lambda *a: b"")
+
+
+@pytest.fixture
+def accepted_generation_evidence():
+    baseline, producer, session = "a" * 40, "b" * 40, "c" * 32
+    initial = {"source": [session, producer, "ACTIVE"]}
+    saved = {"component": "ENTRY_OBSERVER", "package_commit": baseline,
+             "initial": initial}
+    receipt = {"source_session": session, "producer": producer,
+               "selected_commit": baseline, "loaded_commit": baseline}
+    events = [{"phase": phase, "evidence": {}} for phase in (
+        "GENERATION_SELECTION_INTENT", "GENERATION_BINDING_INTENT",
+        "GENERATION_RELOAD_INTENT", "GENERATION_SELECTED",
+        "GENERATION_START_INTENT", "GENERATION_LOADED",
+    )]
+    events.append({"phase": "GENERATION_RUNTIME_ACCEPTED",
+                   "at": "2026-12-06T01:00:00+00:00",
+                   "evidence": {"receipt": receipt}})
+    ledger = SimpleNamespace(read=lambda: (saved, events))
+    return ledger, saved, events, receipt, baseline, producer
+
+
+def test_current_generation_evidence_uses_terminal_receipt(accepted_generation_evidence):
+    ledger, saved, events, receipt, baseline, producer = accepted_generation_evidence
+    result = observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+    assert result == (saved, saved["initial"], receipt, observer.gap.stamp(events[-1]["at"]))
+    # Recovery can re-anchor to a different source epoch before acceptance.
+    session = "d" * 32
+    recovered = {"source": [session, producer, "ACTIVE"], "recovery": {"prior": "old"}}
+    events.insert(-1, {"phase": "GENERATION_RECOVERY_VERIFIED",
+                       "evidence": {"snapshot": recovered}})
+    receipt["source_session"] = session
+    result = observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+    assert result[1] == {"source": [session, producer, "ACTIVE"]}
+    assert saved["initial"]["source"][0] != session
+
+
+@pytest.mark.parametrize("fault", ["unaccepted", "component", "artifact", "session", "producer"])
+def test_current_generation_evidence_refuses_wrong_prior(accepted_generation_evidence, fault):
+    ledger, saved, events, receipt, baseline, producer = accepted_generation_evidence
+    if fault == "unaccepted":
+        events.pop()
+    elif fault == "component":
+        saved["component"] = "EXIT"
+    elif fault == "artifact":
+        saved["package_commit"] = "d" * 40
+    elif fault == "session":
+        receipt["source_session"] = "e" * 32
+    elif fault == "producer":
+        receipt["producer"] = "f" * 40
+    with pytest.raises(RuntimeError, match="OBSERVER_PREDECESSOR_"):
+        observer._accepted_generation_evidence(ledger, baseline=baseline, producer=producer)
+
+
+def test_stopped_predecessor_refuses_unreviewed_request_before_artifact(monkeypatch, tmp_path):
+    calls = []
+    raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
+    plan = observer.parse_observer_request(raw)
+
+    def git(*args):
+        calls.append(args)
+        return raw if args[0] == "show" else b""
+
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *args: pytest.fail("wrong predecessor reached journal"))
+    with pytest.raises(RuntimeError, match="OBSERVER_PREDECESSOR_REQUEST"):
+        observer.admit_stopped_generation_predecessor(
+            baseline="f" * 40, prior_request_main="a" * 40, reviewed_main="b" * 40,
+            git_bytes=git, source_check=lambda: None, state_root=tmp_path,
+        )
+    assert calls[-1] == ("show", "a" * 40 + ":" + observer._REQUEST)
+    assert plan["payload"] != "f" * 40
