@@ -651,3 +651,20 @@ def test_batch_source_drift_prevents_any_child(tmp_path, monkeypatch):
             source_check=Mock(), state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
         )
     child.assert_not_called()
+
+
+def test_loaded_entry_match_uses_actual_linux_procfs_null_bytes():
+    script = Path("/srv/cripta/components/owner/releases/reviewed/worker.py")
+    prefix = [b"/sealed/ld-linux-x86-64.so.2", b"--inhibit-cache",
+              b"--library-path", b"/sealed/lib", b"--argv0", b"/sealed/python",
+              b"/sealed/python3.12", b"-B", b"-S", b"-P"]
+    args = ("--account", "SUB")
+    cmd = [*prefix, str(script).encode(), *(arg.encode() for arg in args), b""]
+    assert stage._loaded_entry_matches(b"\0".join(cmd), script, args)
+    assert not stage._loaded_entry_matches(b"\\0".join(cmd), script, args)
+    assert not stage._loaded_entry_matches(b"\0".join(cmd[:-1]), script, args)
+    assert not stage._loaded_entry_matches(b"\0".join(cmd), script, ("--account", "MAIN"))
+    assert not stage._loaded_entry_matches(b"\0".join(cmd), script.with_name("foreign.py"), args)
+    assert stage._loaded_entry_matches(
+        b"\0".join([*prefix, str(script).encode(), b""]), script, (),
+    )
