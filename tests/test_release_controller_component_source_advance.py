@@ -7,13 +7,13 @@ from unittest.mock import Mock
 
 import pytest
 
-
 TARGET, TREE, REMOTE, REMOTE_TREE = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
 
 
 @pytest.fixture
 def guard():
-    path = Path(__file__).resolve().parents[1] / "operations/infrastructure/cripta-release-controller"
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
     tree = ast.parse(path.read_text())
     nodes = [x for x in tree.body if isinstance(x, (ast.ClassDef, ast.FunctionDef))
              and x.name in {"ControllerError", "_check_pinned_component_source"}]

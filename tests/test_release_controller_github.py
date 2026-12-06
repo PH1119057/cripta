@@ -435,7 +435,7 @@ def test_pinned_component_compare_rejects_truncated_and_divergent(monkeypatch):
     for override in ({"files": [row] * 300}, {"total_commits": 101},
                      {"behind_by": 1}, {"commits": [{"sha": BASELINE}]}):
         value = {**_maintenance_comparison([row]), **override}
-        monkeypatch.setattr(github, "_get_json", lambda *_a: value)
+        monkeypatch.setattr(github, "_get_json", lambda *_a, value=value: value)
         with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_COMPARE_INCOMPLETE"):
             github.component_maintenance_advance(TARGET, HEAD)
 
@@ -446,7 +446,7 @@ def test_maintenance_workflow_name_and_control_char_boundary(monkeypatch):
     assert github.component_maintenance_advance(TARGET, HEAD) == (row["filename"],)
     for path in ("operations/maintenance/a\nb.py", "operations/maintenance/a\\b.py",
                  "operations/maintenance/a\x00b.py", ".github/workflows/quality.yml"):
-        monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison([
+        monkeypatch.setattr(github, "_get_json", lambda *_a, path=path: _maintenance_comparison([
             {"status": "modified", "filename": path},
         ]))
         with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
