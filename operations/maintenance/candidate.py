@@ -13,6 +13,7 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -47,7 +48,7 @@ def positive_integer(value: Any) -> bool:
 
 
 def read_run(api: ReadAPI, run_id: int, workflow: str, commit: str,
-             event: str, jobs: set[str], pr: int | None = None) -> None:
+             event: str, jobs: set[str], pr: dict[str, Any] | None = None) -> None:
     need(positive_integer(run_id), 'INVALID_CI_RUN_ID')
     run = api(f'{API}/actions/runs/{run_id}')
     need(run['id'] == run_id and run['path'] == workflow
@@ -59,9 +60,28 @@ def read_run(api: ReadAPI, run_id: int, workflow: str, commit: str,
     if pr is None:
         need(run['head_branch'] == 'main', 'CI_NOT_MAIN_PUSH')
     else:
-        need(any(row['number'] == pr and row['head']['sha'] == commit
-                 and row['base']['ref'] == 'main' for row in run['pull_requests']),
-             'CI_PR_BINDING_MISMATCH')
+        # GitHub's pull_request_target run metadata may omit PR associations.
+        # The trusted scope workflow itself verifies base main and same-repo
+        # PR identity, and checks the exact event head SHA and branch. Never
+        # accept a different branch, nonempty mismatching association, or a
+        # run outside the lifetime of this merged PR.
+        associations = run['pull_requests']
+        need(event == 'pull_request_target' and workflow == SCOPE
+             and run['head_branch'] == pr['head']['ref']
+             and isinstance(associations, list), 'CI_PR_BINDING_MISMATCH')
+        need(not associations or any(row['number'] == pr['number']
+                 and row['head']['sha'] == commit and row['base']['ref'] == 'main'
+                 for row in associations), 'CI_PR_BINDING_MISMATCH')
+        try:
+            created, started, completed, merged = (
+                datetime.fromisoformat(value) for value in
+                (pr['created_at'], run['created_at'], run['updated_at'], pr['merged_at']))
+            valid_window = (all(x.utcoffset() is not None for x in
+                                (created, started, completed, merged))
+                            and created <= started <= completed <= merged)
+        except (TypeError, ValueError, KeyError):
+            valid_window = False
+        need(valid_window, 'CI_PR_TIME_WINDOW_MISMATCH')
     results = api(f'{API}/actions/runs/{run_id}/jobs?per_page=100&filter=latest')
     rows = results['jobs']
     need(results['total_count'] == len(rows) and len(rows) == len(jobs)
@@ -83,7 +103,7 @@ def verify_commit(api: ReadAPI, component: Component, commit: str,
          and pr['head']['repo']['full_name'] == REPOSITORY,
          'CANDIDATE_NOT_REVIEWED_MERGE')
     need(set(runs) == {SCOPE, QUALITY, RAIL, component.workflow}, 'INCOMPLETE_CI_EVIDENCE')
-    read_run(api, runs[SCOPE], SCOPE, head, 'pull_request_target', {'scope'}, pr_number)
+    read_run(api, runs[SCOPE], SCOPE, head, 'pull_request_target', {'scope'}, pr)
     read_run(api, runs[QUALITY], QUALITY, commit, 'push', {'linux-full', 'unix-archive'})
     read_run(api, runs[RAIL], RAIL, commit, 'push', {'transaction'})
     read_run(api, runs[component.workflow], component.workflow, commit, 'push', {component.job})
