@@ -2800,6 +2800,52 @@ def _native_stability_sample(
     return current
 
 
+
+_NATIVE_RETENTION_TIMER = "cripta-market-hot-retention.timer"
+_NATIVE_RETENTION_SERVICE = "cripta-market-hot-retention.service"
+
+
+def _native_retention_scope(source: dict[str, str], timer: dict[str, str],
+                            job: dict[str, str]) -> None:
+    """Read-only admission of the existing physical stop/start relationship.
+
+    This is not authorization to stop the timer or the running maintenance
+    job. No timer is admitted as an ordinary process restart dependent.
+    The enclosing transition must coordinate and journal the exact timer
+    drain/restore separately before it can switch the producer binding.
+    """
+    _need(source.get("Id") == _NATIVE_UNIT
+          and source.get("ConsistsOf", "").split() == [_NATIVE_RETENTION_TIMER]
+          and _NATIVE_RETENTION_TIMER in source.get("Wants", "").split()
+          and timer.get("Id") == _NATIVE_RETENTION_TIMER
+          and timer.get("PartOf", "").split() == [_NATIVE_UNIT]
+          and timer.get("Triggers", "").split() == [_NATIVE_RETENTION_SERVICE]
+          and timer.get("UnitFileState") == "disabled"
+          and job.get("Id") == _NATIVE_RETENTION_SERVICE
+          and job.get("UnitFileState") == "disabled",
+          "BIND_NATIVE_RETENTION_SCOPE")
+    _need(timer.get("ActiveState") == "active"
+          and timer.get("SubState") in ("waiting", "running", "elapsed")
+          and timer.get("Job") in ("", "0"), "BIND_NATIVE_RETENTION_TIMER_STATE")
+    _need(job.get("ActiveState") == "inactive"
+          and job.get("SubState") == "dead"
+          and job.get("Job") in ("", "0"), "BIND_NATIVE_RETENTION_JOB_ACTIVE")
+
+
+def _native_retention_drained(timer: dict[str, str], job: dict[str, str]) -> None:
+    """Prove drain; absence of a running timer alone is not sufficient."""
+    _need(timer.get("Id") == _NATIVE_RETENTION_TIMER
+          and timer.get("ActiveState") == "inactive"
+          and timer.get("SubState") == "dead"
+          and timer.get("UnitFileState") == "disabled"
+          and timer.get("Job") in ("", "0")
+          and job.get("Id") == _NATIVE_RETENTION_SERVICE
+          and job.get("ActiveState") == "inactive"
+          and job.get("SubState") == "dead"
+          and job.get("UnitFileState") == "disabled"
+          and job.get("Job") in ("", "0"), "BIND_NATIVE_RETENTION_DRAIN_UNVERIFIED")
+
+
 def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:
     return ":".join(map(str, (
         root / "src", root / "operations/connectivity", root / "research/server/connectivity",

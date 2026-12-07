@@ -1455,3 +1455,46 @@ def test_native_stability_preserves_terminal_history_after_hot_retention():
     # The initial cutover gate remains strict even after the horizon.
     with pytest.raises(RuntimeError, match="BIND_NATIVE_HISTORY"):
         stage._native_successor(late, terminal, commit=commit, now=stage._native_time(at))
+
+
+def _native_retention_fields():
+    return (
+        {"Id": stage._NATIVE_UNIT, "ConsistsOf": stage._NATIVE_RETENTION_TIMER,
+         "Wants": "network-online.target " + stage._NATIVE_RETENTION_TIMER},
+        {"Id": stage._NATIVE_RETENTION_TIMER, "PartOf": stage._NATIVE_UNIT,
+         "Triggers": stage._NATIVE_RETENTION_SERVICE, "UnitFileState": "disabled",
+         "ActiveState": "active", "SubState": "waiting", "Job": ""},
+        {"Id": stage._NATIVE_RETENTION_SERVICE, "UnitFileState": "disabled",
+         "ActiveState": "inactive", "SubState": "dead", "Job": ""},
+    )
+
+
+def test_native_retention_actual_stop_graph_and_pending_job():
+    source, timer, job = _native_retention_fields()
+    stage._native_retention_scope(source, timer, job)
+    # An independent active maintenance transaction must not be stopped.
+    for patch in ({"ActiveState": "activating", "SubState": "start", "Job": "2103424"},
+                  {"Job": "2103424"}, {"ActiveState": "failed", "SubState": "failed"}):
+        with pytest.raises(RuntimeError, match="RETENTION_JOB_ACTIVE"):
+            stage._native_retention_scope(source, timer, {**job, **patch})
+    for patch in ({"PartOf": "other.service"}, {"UnitFileState": "enabled"},
+                  {"Triggers": "other.service"}):
+        with pytest.raises(RuntimeError, match="RETENTION_SCOPE"):
+            stage._native_retention_scope(source, {**timer, **patch}, job)
+    with pytest.raises(RuntimeError, match="RETENTION_SCOPE"):
+        stage._native_retention_scope(
+            {**source, "ConsistsOf": source["ConsistsOf"] + " other.timer"}, timer, job,
+        )
+
+
+def test_native_retention_drain_needs_both_timer_and_job_terminal():
+    _, timer, job = _native_retention_fields()
+    drained = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    stage._native_retention_drained(drained, job)
+    for changed_timer, changed_job in (
+        (timer, job), (drained, {**job, "Job": "2103424"}),
+        (drained, {**job, "ActiveState": "activating", "SubState": "start"}),
+        ({**drained, "UnitFileState": "enabled"}, job),
+    ):
+        with pytest.raises(RuntimeError, match="RETENTION_DRAIN_UNVERIFIED"):
+            stage._native_retention_drained(changed_timer, changed_job)
