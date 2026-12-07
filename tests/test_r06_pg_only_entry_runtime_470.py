@@ -642,3 +642,52 @@ def test_dispatch_source_row_is_locked_before_clock(
     else:
         with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
             mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
+
+
+def test_inner_dispatch_expiry_enters_existing_bounded_retry(history, controlled, monkeypatch):
+    from bybit_workbench.market_data.entry_publication_reader import EntryPublicationPin
+    from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
+        P90ScopedConsumerBlocked,
+        P90ScopedPublicationExpired,
+    )
+
+    old_pin, bundle = controlled
+    # Use the real pin type because retry validates identity and its DB clock.
+    pin = EntryPublicationPin(
+        publication_id=old_pin.publication_id,
+        source_session_id=old_pin.source_session_id,
+        producer_release_commit="a" * 40,
+        as_of_second=BOUNDARY,
+        native_watermarks={},
+        closed_refs=old_pin.closed_refs,
+    )
+    source = SimpleNamespace(session_id=pin.source_session_id,
+                             producer_release_commit=pin.producer_release_commit)
+    writer = FakeWriter()
+    expired = BOUNDARY + timedelta(seconds=6)
+
+    def invoke(error):
+        def dispatch(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", dispatch)
+        return mod._observe_one(
+            writer, pin=pin, history=scoped_history(history), source=source,
+            bundle=bundle, engine=SimpleNamespace(), loaded="d" * 40, at=BOUNDARY,
+        )
+
+    with pytest.raises(mod.DispatchPinExpired) as caught:
+        invoke(P90ScopedPublicationExpired(expired))
+    assert caught.value.evidence["observed_at"] == expired.isoformat()
+    assert caught.value.evidence["publication_id"] == pin.publication_id
+    assert caught.value.evidence["age_seconds"] == 6
+    assert writer.last_pub == 44
+    assert all(sql.startswith("SELECT") for sql, _ in writer.queries)
+
+    # Identical text is insufficient: structural/clock refusal stays terminal.
+    with pytest.raises(P90ScopedConsumerBlocked) as structural:
+        invoke(P90ScopedConsumerBlocked("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION"))
+    assert type(structural.value) is P90ScopedConsumerBlocked
+    # Malformed retry evidence must never turn a refusal into acceptance.
+    with pytest.raises(mod.R06PublishedEntryBlocked, match="EXPIRY_EVIDENCE_INVALID"):
+        invoke(P90ScopedPublicationExpired(BOUNDARY + timedelta(seconds=1)))
+    assert writer.last_pub == 44
