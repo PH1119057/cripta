@@ -1066,3 +1066,43 @@ def test_research_pause_reconciliation_selects_only_last_exact_intent(last):
     assert stage._research_pause_intent(events + [{"phase": "COMPONENT_RUNTIME_ACCEPTED"}]) is None
     if last != "RESEARCH_QUIESCE_INTENT":
         assert stage._research_pause_intent([{"phase": "ADMISSION"}, {"phase": last}]) is None
+
+
+@pytest.mark.parametrize("component,is_sub", [
+    ("PRIVATE_RUNTIME", False), ("PRIVATE_RUNTIME", True),
+    ("ENTRY", False), ("ENTRY", True),
+])
+def test_trading_dependency_renderer_preserves_account_scope(component, is_sub):
+    import component_release_runtime as runtime
+
+    sub = "ta-" + "a" * 32
+    commit = "b" * 40
+    digest = "c" * 64
+    repo = Path(__file__).resolve().parents[1]
+    if component == "PRIVATE_RUNTIME":
+        unit = "cripta-private-runtime" + ("@" + sub if is_sub else "") + ".service"
+        prior = runtime.pinned_binding(component, unit, commit)
+    else:
+        unit = "cripta-universal-entry-consumer" + ("@" + sub if is_sub else "") + ".service"
+        fixture = "cripta-universal-entry-consumer" + ("@" if is_sub else "") + ".service"
+        prior = (repo / "operations/systemd" / fixture).read_bytes()
+    kwargs = dict(component=component, unit=unit, sub=sub, prior=prior,
+                  source_commit=commit, dependency_digest=digest)
+    new = stage.trading_dependency_binding(**kwargs)
+    package = f"/srv/cripta/components/dependencies/{digest}/usr/bin/python".encode()
+    assert package + b" -B -S -P " in new
+    assert b"CRIPTA_RELEASE_COMMIT=" + commit.encode() in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert b".venv/bin/python" not in new
+    for key in (b"BindsTo=", b"EnvironmentFile=", b"User=", b"Group=",
+                b"Environment=CRIPTA_UNIVERSAL_ENTRY_MAINNET_CONSUMER=",
+                b"Environment=CRIPTA_TRADING_ACCOUNT_ID="):
+        assert [line for line in prior.splitlines() if line.startswith(key)] == [
+            line for line in new.splitlines() if line.startswith(key)
+        ]
+    assert new.count(b"--sub-account=") == int(is_sub)
+    for patch in ({"unit": "foreign.service"}, {"source_commit": "../other"},
+                  {"dependency_digest": "invalid"},
+                  {"prior": prior + b"ExecStart=/bin/false\n"}):
+        with pytest.raises(RuntimeError, match="BIND_TRADING_"):
+            stage.trading_dependency_binding(**{**kwargs, **patch})

@@ -839,6 +839,71 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     return old.replace(prior, new, 1)
 
 
+def trading_dependency_binding(
+    *, component: str, unit: str, sub: str, prior: bytes, source_commit: str,
+    dependency_digest: str,
+) -> bytes:
+    """Pure reviewed binding renderer; no activation or service authority.
+
+    Preserve account settings and the real SUB BindsTo edge. Explicit exec
+    environment overrides the legacy EnvironmentFile identity and Python path.
+    """
+    from component_release_runtime import pinned_binding
+
+    _need(re.fullmatch(r"ta-[a-f0-9]{32}", sub) is not None
+          and re.fullmatch(r"[a-f0-9]{40}", source_commit) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "BIND_TRADING_IDENTITY")
+    units = {
+        "PRIVATE_RUNTIME": ("cripta-private-runtime.service",
+                            f"cripta-private-runtime@{sub}.service"),
+        "ENTRY": ("cripta-universal-entry-consumer.service",
+                  f"cripta-universal-entry-consumer@{sub}.service"),
+    }
+    _need(component in units and unit in units[component], "BIND_TRADING_OWNER")
+    is_sub = unit == units[component][1]
+    private = component == "PRIVATE_RUNTIME"
+    root = _COMPONENTS / ("private_runtime" if private else "entry") / "releases" / source_commit
+    dependency = _COMPONENTS / "dependencies" / dependency_digest
+    entry = ("operations/connectivity/private_runtime.py" if private
+             else "operations/connectivity/universal_entry_consumer.py")
+    paths = [root / "src"]
+    if private:
+        paths.extend((root / "operations/connectivity", root / "research/server/connectivity"))
+    paths.append(dependency / "usr/lib/python3.12/site-packages")
+    pythonpath = ":".join(map(str, paths))
+    suffix = " --sub-account=" + sub if private and is_sub else (
+        " --sub-account=%i" if is_sub else "")
+    command = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={source_commit} "
+        f"PYTHONPATH={pythonpath} {dependency / dep._LAUNCHER} "
+        f"-B -S -P {root / entry}{suffix}\n"
+    ).encode("ascii")
+    if private:
+        _need(prior == pinned_binding(component, unit, source_commit),
+              "BIND_TRADING_PRIVATE_PRIOR")
+        old = f"ExecStart={root / '.venv/bin/python'} -B {root / entry}{suffix}\n"
+        _need(prior.count(old.encode()) == 1, "BIND_TRADING_PRIVATE_COMMAND")
+        return prior.replace(old.encode(), command, 1)
+    current = _LEGACY_RUNTIME / "current"
+    old = f"ExecStart={current / '.venv/bin/python'} {current / entry}{suffix}\n"
+    cwd = f"WorkingDirectory={current}\n".encode()
+    oldpath = (
+        f"Environment=PYTHONPATH={current / 'src'}:"
+        f"{current / '.venv/lib/python3.12/site-packages'}\n"
+    ).encode()
+    expected_edge = b"BindsTo=cripta-private-runtime@%i.service\n"
+    _need(len(prior) <= 16384 and prior.count(old.encode()) == prior.count(cwd)
+          == prior.count(oldpath) == prior.count(b"ExecStart=") == 1
+          and prior.count(b"BindsTo=") == int(is_sub)
+          and prior.count(expected_edge) == int(is_sub), "BIND_TRADING_ENTRY_PRIOR")
+    result = prior.replace(old.encode(), command, 1).replace(
+        cwd, f"WorkingDirectory={root}\n".encode(), 1,
+    ).replace(oldpath, f"Environment=PYTHONPATH={pythonpath}\n".encode(), 1)
+    _need(str(current).encode() not in result, "BIND_TRADING_LEGACY_PATH")
+    return result
+
+
 def latency_binding(old: bytes, root: Path, dependency: Path) -> bytes:
     return owner_binding(_OWNERS["BYBIT_LATENCY"], old, root, dependency)
 
