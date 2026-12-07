@@ -41,3 +41,9 @@ def test_child_wrong_page_denied_before_archive_read():
     modules = (state_retention, None, None, None, None, None)
     with pytest.raises(RuntimeError, match='CANARY_CHILD_SCOPE'):
         C.archive_check(modules, {'authorized': True}, 'generation')
+
+def test_audit_uses_pinned_digest_not_owner_change():
+    # The historical audit is under a service-owned ancestor. It is not a
+    # member of the immutable maintenance package.
+    assert C.AUDIT.parent == Path('/var/lib/cripta/release-controller')
+    assert len(C.AUDIT_SHA) == 64

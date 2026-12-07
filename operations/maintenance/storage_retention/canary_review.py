@@ -52,8 +52,9 @@ def protected_directory(path: Path) -> None:
              and not st.st_mode & 0o022, 'CANARY_DIRECTORY_OWNER')
 
 
-def sealed_file(path: Path, max_bytes: int, *, mode: int | None = None) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def sealed_file(path: Path, max_bytes: int, *, mode: int | None = None,
+                dir_fd: int | None = None) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, 'rb') as src:
         st = os.fstat(src.fileno())
         need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
@@ -62,6 +63,36 @@ def sealed_file(path: Path, max_bytes: int, *, mode: int | None = None) -> bytes
         raw = src.read(max_bytes + 1)
         need(len(raw) == st.st_size <= max_bytes, 'CANARY_FILE_SIZE')
     return raw
+
+
+def read_audit() -> bytes:
+    """Pin actual root-only audit below the cripta-owned /var/lib/cripta.
+
+    No pathname lookup follows a symlink. The non-root ancestor can rename
+    a subtree, but cannot substitute a different audit matching the pinned
+    SHA256. Do not change the existing directory owners to read evidence.
+    """
+    import pwd
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', flags)
+    try:
+        for index, part in enumerate(AUDIT.parent.parts[1:], start=1):
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            parent = Path(*AUDIT.parent.parts[:index+1])
+            expected_uid = (pwd.getpwnam('cripta').pw_uid
+                            if parent == Path('/var/lib/cripta') else 0)
+            need(st.st_uid == expected_uid and not st.st_mode & 0o022,
+                 'CANARY_AUDIT_PARENT')
+        need(stat.S_IMODE(os.fstat(fd).st_mode) == 0o700, 'CANARY_AUDIT_DIRECTORY')
+        raw = sealed_file(Path(AUDIT.name), 8*1024**2, dir_fd=fd)
+        need(hashlib.sha256(raw).hexdigest() == AUDIT_SHA, 'CANARY_AUDIT_HASH')
+        return raw
+    finally:
+        os.close(fd)
 
 
 def payload() -> Path:
@@ -199,9 +230,7 @@ def review(path: Path) -> dict[str, Any]:
     need(os.geteuid() == os.getegid() == 0, 'CANARY_ROOT_ACTOR')
     manifest_sha = check_installed(path)
     modules = load_modules(path)
-    protected_directory(AUDIT.parent)
-    audit = sealed_file(AUDIT, 8*1024**2)
-    need(hashlib.sha256(audit).hexdigest() == AUDIT_SHA, 'CANARY_AUDIT_HASH')
+    audit = read_audit()
     results = []
     for family in PAGES:
         # Fixed existing actor and read-only entrypoint. No shell, no DB write.
