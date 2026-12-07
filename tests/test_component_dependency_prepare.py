@@ -708,27 +708,14 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
         pythonpath = (
             str(current / "src") + ":" + str(current / ".venv/lib/python3.12/site-packages")
         )
-    owner = stage.BindingOwner(
-        component, unit, component.lower(),
-        ("research/server/jobs/" if research else "operations/monitoring/") + entry,
-        fixture, None,
-        local_sources=(
-            () if research else (
-                "src/bybit_workbench/__init__.py",
-                *(
-                    ("operations/monitoring/sub_ws_technical_recovery_adapter.py",)
-                    if layout == "nested" else ()
-                ),
-            )
-        ),
-        prior_fragment=unit if layout == "template" else None,
-        nested_entry=layout == "nested",
-        entry_imports=layout == "nested",
-        legacy_root=legacy,
-        legacy_python="/usr/bin/python3" if research else ".venv/bin/python",
-        prior_cwd=not research, prior_readonly=not research,
-        prior_pythonpath_exact=pythonpath,
-    )
+    owner = stage._NEXT_OWNERS[component]
+    assert owner.prior_fixture == fixture
+    assert Path(owner.entry).name == entry
+    assert owner.legacy_root == legacy
+    assert owner.prior_pythonpath_exact == pythonpath
+    assert owner.prior_fragment == (unit if layout == "template" else None)
+    assert owner.nested_entry == (layout == "nested")
+    assert owner.entry_imports == (layout == "nested")
     candidate = stage.owner_binding(owner, prior, Path("/candidate"), Path("/bundle"))
     assert candidate.count(b"ExecStart=") == 1
     assert candidate.count(b"WorkingDirectory=/candidate\n") == 1
@@ -771,3 +758,19 @@ def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
     )
     with pytest.raises(RuntimeError, match="BIND_ENTRY_IMPORT_SCOPE"):
         stage._candidate_pythonpath(owner, Path("/candidate"), Path("/bundle"))
+
+
+@pytest.mark.parametrize("component,count", [
+    ("JOB_INTAKE", 0), ("JOB_RUNNER", 0), ("UNIVERSAL_EXIT_SHADOW", 84),
+    ("LIFECYCLE_SUPERVISOR", 115), ("ACCOUNT_LIFECYCLE_SUB", 112),
+    ("RUNTIME_RECOVERY_SUPERVISOR", 128),
+])
+def test_staged_owner_closure_is_exact_unique_and_not_selectable(component, count):
+    owner = stage._NEXT_OWNERS[component]
+    assert len(owner.local_sources) == len(set(owner.local_sources)) == count
+    assert owner.entry not in owner.local_sources
+    assert component not in stage._OWNERS
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
+    assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
+               for p in owner.local_sources)
