@@ -737,7 +737,9 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
     assert b"/bundle/" in candidate
     assert (b"ReadOnlyPaths=/candidate\n" in candidate) == (not research)
     if layout == "nested":
-        assert b"Environment=PYTHONPATH=/candidate/operations/monitoring:/candidate/src:" in candidate
+        assert (
+            b"Environment=PYTHONPATH=/candidate/operations/monitoring:/candidate/src:" in candidate
+        )
 
     def invariant_lines(data):
         return [line for line in data.splitlines() if not (
