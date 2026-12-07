@@ -201,6 +201,7 @@ def archive_check(modules: tuple, report: dict[str, Any], family: str) -> dict[s
                             live_rows=live, expected_archive_sha=ARCHIVE_SHA,
                             expected_proof_sha=PROOF_SHA)
     db.match_live(table, plan.columns, live, proof.match)
+    report['archive_match'] = asdict(proof.match)
     report['archive_match_sha256'] = gate.digest(asdict(proof.match))
     report['archive_sha256'] = proof.archive_sha256
     report['restore_proof_sha256'] = proof.restore_proof_sha256
@@ -252,6 +253,16 @@ def review(path: Path) -> dict[str, Any]:
 def main() -> int:
     try:
         path = payload()
+        if len(sys.argv) == 3 and sys.argv[1] == '--approved-admission' and sys.argv[2] in PAGES:
+            load_modules(path)
+            admission = importlib.import_module(PACKAGE + '.canary_admission')
+            print(json.dumps(admission.run(path, sys.argv[2]), sort_keys=True))
+            return 0
+        if len(sys.argv) == 3 and sys.argv[1] == '--approved-worker' and sys.argv[2] in PAGES:
+            load_modules(path)
+            worker = importlib.import_module(PACKAGE + '.canary_worker')
+            print(json.dumps(worker.execute(path, sys.argv[2]), sort_keys=True))
+            return 0
         if len(sys.argv) == 3 and sys.argv[1] == '--db-review' and sys.argv[2] in PAGES:
             return database_child(path, sys.argv[2])
         need(sys.argv[1:] == ['--review'], 'CANARY_ARGUMENTS')
@@ -259,8 +270,10 @@ def main() -> int:
         return 0
     except Exception as exc:
         # Never emit raw COPY bytes, DB traceback or credentials to management output.
+        message = str(exc)
+        reason = message if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', message) else type(exc).__name__
         print(json.dumps({'status': 'BLOCKED', 'authorized': False,
-                          'error_type': type(exc).__name__}))
+                          'reason': reason}))
         return 1
 
 
