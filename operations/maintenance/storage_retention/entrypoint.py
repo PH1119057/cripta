@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 # Isolated script invocation avoids importing from the mutable source checkout.
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v2')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v3')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'storage_retention/binding.py', 'storage_retention/entrypoint.py',
@@ -231,7 +231,7 @@ def review_installed(commit: str) -> dict:
         return report
 
 
-def main() -> int:
+def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
     new = sub.add_parser('install', allow_abbrev=False)
@@ -239,10 +239,14 @@ def main() -> int:
     new.add_argument('pr', type=int)
     for name in ('scope', 'quality', 'transaction', 'retention'):
         new.add_argument(name, type=int)
-    for name in ('recover', 'rollback'):
+    for name in ('recover', 'rollback', 'review'):
         cmd = sub.add_parser(name, allow_abbrev=False)
         cmd.add_argument('commit')
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = cli_parser().parse_args()
     try:
         need(Path(__file__).resolve() == PACKAGE / CONTROLLER_FILES[-1]
              and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
