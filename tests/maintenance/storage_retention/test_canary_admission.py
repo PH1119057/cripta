@@ -59,7 +59,8 @@ def test_configured_consumer_pid_zero_not_a_gate(monkeypatch):
         'cripta-observer.service loaded failed failed\n',
         'WorkingDirectory=/srv/cripta/components/observer/releases/abc\nMainPID=0\n',
     ])
-    monkeypatch.setattr(A.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=next(responses)))
+    monkeypatch.setattr(
+        A.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=next(responses)))
     monkeypatch.setattr(A.review, 'protected_directory', lambda _: None)
     assert A.consumer_roots() == {
         'cripta-observer.service': '/srv/cripta/components/observer/releases/abc'}
