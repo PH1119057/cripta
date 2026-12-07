@@ -8,6 +8,7 @@ from operations.maintenance.storage_retention.historical_fence import (
     Interval,
     from_audit,
     verify_intervals,
+    verify_legacy_row,
 )
 
 
@@ -66,3 +67,26 @@ def test_signed_and_terminal_receipts_mandatory():
     rows[0]['sample']['signed']['SUB']['positions'] = 1
     with pytest.raises(RuntimeError):
         build(routes, rows)
+
+
+def test_preserve_exact_unbound_row_without_interpreting_identity_label():
+    routes, rows = fixture()
+    fence = build(routes, rows)
+    before = (fence.at-timedelta(days=1)).isoformat()
+    row = dict(state='CLOSED', identity_status='LEGACY_UNKNOWN',
+               close_link_status='UNRESOLVED_EXACT_LINK', closed_at=None,
+               fill_at=before, created_at=before)
+    row.update(dict.fromkeys(('trading_account_id', 'strategy_execution_binding_id',
+                             'execution_leg', 'position_mode_state_ref', 'entry_decision_id',
+                             'entry_execution_request_id', 'exchange_position_slot_claim_id')))
+    raw = json.dumps(row)
+    sha = hashlib.sha256(raw.encode()).hexdigest()
+    assert verify_legacy_row(raw, sha, fence) == row
+    for key, value in [('identity_status', 'PROVEN'), ('state', 'OPEN'),
+                       ('trading_account_id', 'a'), ('execution_leg', 'PRIMARY'),
+                       ('strategy_execution_binding_id', 'binding'), ('closed_at', before)]:
+        changed = json.dumps(dict(row, **{key: value}))
+        with pytest.raises(RuntimeError):
+            verify_legacy_row(changed, sha, fence)
+        with pytest.raises(RuntimeError):
+            verify_legacy_row(changed, hashlib.sha256(changed.encode()).hexdigest(), fence)

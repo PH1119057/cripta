@@ -123,6 +123,27 @@ def verify_intervals(fence: Fence, intervals: list[Interval]) -> tuple[int, int]
             int(max(r.finished for r in intervals).timestamp()*1000)+1)
 
 
+def verify_legacy_row(raw: str, expected_row_sha: str, fence: Fence) -> dict[str, Any]:
+    """Preserve exact unbound row bytes, not a legacy identity-status fallback.
+
+    The independently pinned full-row digest includes the original status.
+    No historical identity label is interpreted as an account assignment.
+    """
+    need(hashlib.sha256(raw.encode()).hexdigest() == expected_row_sha,
+         'HISTORICAL_LEGACY_ROW_DRIFT')
+    row = json.loads(raw)
+    need(row['state'] == 'CLOSED' and row['identity_status'] != 'PROVEN'
+         and row['close_link_status'] == 'UNRESOLVED_EXACT_LINK'
+         and row['closed_at'] is None
+         and parse_at(row['fill_at']) < fence.at and parse_at(row['created_at']) < fence.at
+         and all(row[k] is None for k in ('trading_account_id',
+                    'strategy_execution_binding_id', 'execution_leg', 'position_mode_state_ref',
+                    'entry_decision_id', 'entry_execution_request_id',
+                    'exchange_position_slot_claim_id')),
+         'HISTORICAL_LEGACY_STATE')
+    return row
+
+
 def legacy_proof(connection: Any, fence: Fence, position_id: str,
                  expected_row_sha: str) -> dict[str, Any]:
     """Re-read exact legacy row and all known direct-reference surfaces.
@@ -136,16 +157,8 @@ def legacy_proof(connection: Any, fence: Fence, position_id: str,
         'SELECT to_jsonb(x)::text FROM runtime.position_ownership x WHERE position_id=%s',
         (position_id,),
     ).fetchall()
-    need(len(result) == 1 and hashlib.sha256(result[0][0].encode()).hexdigest()
-         == expected_row_sha, 'HISTORICAL_LEGACY_ROW_DRIFT')
-    row = json.loads(result[0][0])
-    need(row['state'] == 'CLOSED' and row['identity_status'] == 'LEGACY_UNKNOWN'
-         and row['close_link_status'] == 'UNRESOLVED_EXACT_LINK'
-         and row['trading_account_id'] is None and row['closed_at'] is None
-         and parse_at(row['fill_at']) < fence.at and parse_at(row['created_at']) < fence.at
-         and all(row[k] is None for k in ('position_mode_state_ref', 'entry_decision_id',
-                    'entry_execution_request_id', 'exchange_position_slot_claim_id')),
-         'HISTORICAL_LEGACY_STATE')
+    need(len(result) == 1, 'HISTORICAL_LEGACY_ROW_MISSING')
+    row = verify_legacy_row(result[0][0], expected_row_sha, fence)
     inventory = connection.execute(
         """SELECT table_schema,table_name,column_name FROM information_schema.columns
             WHERE column_name IN ('position_id','strategy_position_id','position_ownership_id',
