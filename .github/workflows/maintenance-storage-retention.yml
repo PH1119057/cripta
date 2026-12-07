@@ -73,4 +73,6 @@ jobs:
             tests/maintenance/storage_retention/test_gate_receipt.py \
             tests/maintenance/storage_retention/test_archive_evidence.py \
             tests/maintenance/storage_retention/test_historical_fence.py \
-            tests/maintenance/storage_retention/test_db_evidence.py
+            tests/maintenance/storage_retention/test_db_evidence.py \
+            tests/maintenance/storage_retention/test_attempt_plan.py \
+            tests/maintenance/storage_retention/test_bound_gate.py
