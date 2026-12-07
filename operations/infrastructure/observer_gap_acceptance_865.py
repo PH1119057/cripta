@@ -347,7 +347,8 @@ def validate_stopped_predecessor(
             and type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 1800,
             "SUCCESSOR_PREDECESSOR_RECEIPT")
     cutover = stamp(receipt["original_cutover"] if repeated else receipt["cutover"])
-    start = stamp(start_intent_at) if repeated else cutover
+    require(not repeated or isinstance(start_intent_at, str), "SUCCESSOR_PREDECESSOR_CLOCK")
+    start = stamp(start_intent_at) if start_intent_at is not None else cutover
     require(accepted_at.utcoffset() == timedelta(0)
             and start >= cutover and accepted_at >= start + timedelta(seconds=seconds),
             "SUCCESSOR_PREDECESSOR_CLOCK")

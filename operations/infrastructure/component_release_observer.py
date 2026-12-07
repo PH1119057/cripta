@@ -1703,22 +1703,21 @@ def admit_stopped_generation_predecessor(
     plan = parse_observer_request(raw)
     _need(plan["payload"] == baseline, "OBSERVER_PREDECESSOR_REQUEST")
     repeated = plan["schema_version"] == 4
-    if repeated:
-        _need(backup_root is not None and isinstance(manifest_sha, str),
-              "OBSERVER_RETAINED_PREDECESSOR_REQUEST")
-        assert backup_root is not None and manifest_sha is not None
-
-        def read_evidence() -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], datetime]:
+    def read_evidence() -> tuple[
+        Path, dict[str, Any], dict[str, Any], dict[str, Any], datetime,
+    ]:
+        if repeated:
+            _need(backup_root is not None and isinstance(manifest_sha, str),
+                  "OBSERVER_RETAINED_PREDECESSOR_REQUEST")
+            assert backup_root is not None and manifest_sha is not None
             return _accepted_retained_predecessor(
                 raw, plan, main=reviewed_main, state_root=state_root,
                 backup_root=backup_root, git_bytes=git_bytes, manifest_sha=manifest_sha,
             )
-    else:
-        def read_evidence() -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], datetime]:
-            ledger = ComponentGenerationJournal(state_root, raw)
-            return (ledger.path, *_accepted_generation_evidence(
-                ledger, baseline=baseline, producer=plan["producer"],
-            ))
+        ledger = ComponentGenerationJournal(state_root, raw)
+        return (ledger.path, *_accepted_generation_evidence(
+            ledger, baseline=baseline, producer=plan["producer"],
+        ))
     journal_path, saved, initial, receipt, accepted_at = read_evidence()
     prior_journal_sha = _hash(journal_path.read_bytes())
     accepted_main = saved["reviewed_main"]
@@ -1736,6 +1735,10 @@ def admit_stopped_generation_predecessor(
           and meta["producer_commit"] == plan["producer"]
           and meta["previous_component_commit"] == plan["baseline"]
           and meta["migrations"] == "NONE", "OBSERVER_PREDECESSOR_ARTIFACT")
+    if repeated:
+        _need(meta["controller_commit"] == accepted_main
+              and meta["previous_manifest_sha256"] == plan["baseline_manifest_sha256"],
+              "OBSERVER_RETAINED_PREDECESSOR_MANIFEST")
     paths = meta["source_sha256"]
     _need(isinstance(paths, dict) and _ENTRY in paths and _WORKER in paths
           and _RESUME in paths and len(paths) <= 5000, "OBSERVER_PREDECESSOR_INVENTORY")
