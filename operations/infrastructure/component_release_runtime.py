@@ -268,6 +268,45 @@ def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) 
     return result
 
 
+def market_source_dependency_binding(old: bytes, commit: str, dependency_digest: str) -> bytes:
+    """Same-source full-unit dependency binding; never alter producer configuration.
+
+    The caller must attest the complete prior unit, mixed source inventory,
+    sealed dependency and rollback. The explicit ExecStart environment wins
+    over the shared EnvironmentFile without editing that file.
+    """
+    root = component_release_root("MARKET_SOURCE", commit)
+    _need(isinstance(dependency_digest, str)
+          and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "NATIVE_DEPENDENCY_DIGEST")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = root / "operations/monitoring/native_public_trade_source.py"
+    prior = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"{root / '.venv/bin/python'} {entry}"
+    ).encode("ascii")
+    pythonpath = f"{root}/src:{root}"
+    lines = old.splitlines()
+    _need(len(old) <= 16384 and old.endswith(b"\n")
+          and [line for line in lines if line.startswith(b"ExecStart=")] == [prior]
+          and [line for line in lines if line.startswith(b"WorkingDirectory=")]
+              == [f"WorkingDirectory={root}".encode("ascii")]
+          and [line for line in lines if line.startswith(b"Environment=PYTHONPATH=")]
+              == [f"Environment=PYTHONPATH={pythonpath}".encode("ascii")]
+          and old.count(prior + b"\n") == 1
+          and str(bundle).encode("ascii") not in old,
+          "NATIVE_DEPENDENCY_PRIOR_BYTES")
+    candidate = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"PYTHONPATH={pythonpath}:{bundle / 'usr/lib/python3.12/site-packages'} "
+        f"{bundle / 'usr/bin/python'} -B -S -P {entry}"
+    ).encode("ascii")
+    result = old.replace(prior + b"\n", candidate + b"\n", 1)
+    _need(result.replace(candidate + b"\n", prior + b"\n", 1) == old,
+          "NATIVE_DEPENDENCY_UNIT_BYTES")
+    return result
+
+
 def pinned_binding(component: str, unit: str, commit: str) -> bytes:
     # The native producer already uses a whole pinned unit, not a legacy
     # drop-in. Never permit two competing bindings for the same writer.
@@ -783,6 +822,8 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
         scope_check: Callable[[], None] | None = None,
         stopped_check: Callable[[], None] | None = None,
+        dependency_digest: str | None = None,
+        before_stop_check: Callable[[], None] | None = None,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
@@ -791,7 +832,15 @@ class FullUnitComponentBindings(SystemdComponentBindings):
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
         else:
             _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
-        if prior_commit is not None:
+        if dependency_digest is not None:
+            _need(component == "MARKET_SOURCE" and prior_commit == commit,
+                  "NATIVE_DEPENDENCY_SCOPE")
+            _need(new == market_source_dependency_binding(old, commit, dependency_digest),
+                  "NATIVE_DEPENDENCY_UNIT_DELTA")
+            _need(before_stop_check is not None, "NATIVE_DEPENDENCY_PRESTOP_PROOF")
+        else:
+            _need(before_stop_check is None, "NATIVE_DEPENDENCY_PRESTOP_SCOPE")
+        if dependency_digest is None and prior_commit is not None:
             _need(new == full_unit_successor(component, old, prior_commit, commit),
                   "FULL_UNIT_DELTA")
         # Legacy Observer first adoption still has its reviewed adapter's
@@ -799,6 +848,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         self._full_unit = _FULL_UNIT_OWNERS[component]
         self._full_candidate = new
         self._stopped_check = stopped_check
+        self._before_stop_check = before_stop_check
         super().__init__(
             component=component, units=(self._full_unit,), commit=commit,
             previous={self._full_unit: old}, previous_running={self._full_unit: previous_running},
@@ -814,6 +864,14 @@ class FullUnitComponentBindings(SystemdComponentBindings):
     def _path(self, unit: str) -> Path:
         _need(unit == self._full_unit, "FULL_UNIT_SCOPE")
         return _UNIT_ROOT / unit
+
+    def stop_owned(self) -> None:
+        # The same hook applies to forward cutover and rollback. The adapter
+        # must persist the exact active epoch before a stop may be issued.
+        if self._before_stop_check is not None:
+            self._verify_stop_scope()
+            self._before_stop_check()
+        super().stop_owned()
 
     def prove_stopped(self) -> None:
         super().prove_stopped()

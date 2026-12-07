@@ -1219,3 +1219,346 @@ def test_trading_group_controller_routes_private_after_both_entry_acceptances(
     else:
         assert stage.bind_dependency(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
         assert calls == ["ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME", "BATCH_RECEIPT"]
+
+
+def test_native_mixed_artifact_hash_is_not_nominal_source_hash(tmp_path):
+    import hashlib
+
+    root = tmp_path / "native"
+    root.mkdir()
+    entry = root / stage._NATIVE_ENTRY
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b"exact producer\n")
+    mixed = root / "src" / "legacy_audit.py"
+    mixed.parent.mkdir()
+    mixed.write_bytes(b"accepted mixed legacy source\n")
+    (root / "INSTALLED_COMMIT").write_text("a" * 40 + "\n")
+    prior = root / "pinned-market-source.service"
+    prior.write_bytes(b"reviewed exact unit\n")
+    for p in root.rglob("*"):
+        p.chmod(0o550 if p.is_dir() else 0o440)
+    root.chmod(0o550)
+    uid, gid = os.geteuid(), root.stat().st_gid
+    try:
+        tree, count = stage._native_tree(root, uid=uid, gid=gid)
+        manifest = {
+            "schema": "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2",
+            "source_commit": "a" * 40, "content_tree_sha256": tree,
+            "content_entry_count": count,
+            "candidate_unit_sha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+        }
+        raw = json.dumps(manifest).encode()
+        root.chmod(0o750)
+        meta = root / stage._NATIVE_MANIFEST
+        meta.write_bytes(raw)
+        meta.chmod(0o440)
+        root.chmod(0o550)
+        plan = {
+            "source_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "source_commit": "a" * 40, "source_tree_sha256": tree,
+            "source_entry_count": count,
+            "source_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+            "prior_unit_sha256": manifest["candidate_unit_sha256"],
+        }
+        assert stage._native_artifact(root, plan, uid=uid, gid=gid) == (
+            raw, prior.read_bytes(),
+        )
+        mixed.chmod(0o640)
+        mixed.write_bytes(b"new nominal source, not accepted mixed source\n")
+        mixed.chmod(0o440)
+        with pytest.raises(RuntimeError, match="BIND_NATIVE_TREE_DIGEST"):
+            stage._native_artifact(root, plan, uid=uid, gid=gid)
+    finally:
+        root.chmod(0o750)
+        for p in root.rglob("*"):
+            p.chmod(0o750 if p.is_dir() else 0o640)
+
+
+def _native_sample_row():
+    return {
+        "active_count": 1, "locks": 1,
+        "active": {"session": "1" * 32, "commit": "a" * 40, "state": "ACTIVE",
+                   "opened": "2026-12-07T14:00:00+00:00",
+                   "last": "2026-12-07T14:00:20+00:00", "ended": None},
+        "cursors": {symbol: [10, 1, 100, "exec", "2026-12-07T14:00:20+00:00"]
+                    for symbol in stage._NATIVE_SYMBOLS},
+        "publication": {"id": 123, "commit": "a" * 40,
+                        "at": "2026-12-07T14:00:20+00:00",
+                        "status": "WATERMARKS_ONLY"},
+    }
+
+
+def test_native_acceptance_requires_one_writer_five_fresh_real_cursors():
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    sample = stage._native_sample(row, commit="a" * 40, now=now)
+    assert sample["session"] == "1" * 32
+    for changes in ({"active_count": 2}, {"locks": 0}, {"cursors": {}},
+                    {"publication": None}):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_sample({**row, **changes}, commit="a" * 40, now=now)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_FRESHNESS"):
+        stage._native_sample(row, commit="a" * 40, now=now + 100)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_OWNER"):
+        stage._native_sample(row, commit="a" * 40, now=now, session="2" * 32)
+
+
+def test_native_progress_and_terminal_gap_preserve_history():
+    import copy
+
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    before = stage._native_sample(row, commit="a" * 40, now=now)
+    advanced = copy.deepcopy(row)
+    advanced["active"]["last"] = "2026-12-07T14:00:22+00:00"
+    for cursor in advanced["cursors"].values():
+        cursor[0] += 1
+        cursor[4] = advanced["active"]["last"]
+    advanced["publication"]["id"] += 1
+    advanced["publication"]["at"] = advanced["active"]["last"]
+    after = stage._native_sample(advanced, commit="a" * 40, now=now + 2)
+    stage._native_progress(before, after, require_progress=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_CURSOR_NO_PROGRESS"):
+        stage._native_progress(before, before, require_progress=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_SESSION_DRIFT"):
+        stage._native_progress(before, {**after, "session": "2" * 32})
+    terminal = {
+        "active_count": 0, "locks": 0, "active": None,
+        "previous": {**advanced["active"], "state": "GAP",
+                     "ended": "2026-12-07T14:00:23+00:00"},
+        "previous_cursors": advanced["cursors"],
+        "previous_publication": advanced["publication"],
+    }
+    assert stage._native_gap(
+        terminal, before, commit="a" * 40, require_stopped=True,
+    ) == after
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_WRITER_NOT_STOPPED"):
+        stage._native_gap({**terminal, "locks": 1}, before,
+                          commit="a" * 40, require_stopped=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_HISTORY"):
+        stage._native_gap({**terminal, "previous_cursors": {}}, before,
+                          commit="a" * 40, require_stopped=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_TERMINAL_GAP"):
+        stage._native_gap({**terminal, "previous": advanced["active"]}, before,
+                          commit="a" * 40, require_stopped=True)
+
+
+
+
+def test_native_dependency_request_has_exact_immutable_identity_only():
+    row = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
+               component="MARKET_SOURCE", source_commit="a" * 40,
+               dependency_digest="b" * 64, source_sha256="c" * 64,
+               source_manifest_sha256="d" * 64, source_tree_sha256="e" * 64,
+               source_entry_count=2926, prior_unit_sha256="f" * 64)
+    assert stage._parse_native_dependency_request(json.dumps(row).encode()) == row
+    for patch in ({"unit": "other.service"}, {"baseline_commit": "b" * 40},
+                  {"source_entry_count": True}, {"source_entry_count": 0},
+                  {"schema_version": 6.0}, {"component": "ENTRY_OBSERVER"},
+                  {"source_tree_sha256": "../escape"}, {"operation": "RUN"}):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE_REQUEST"):
+            stage._parse_native_dependency_request(json.dumps({**row, **patch}).encode())
+    missing = {k: v for k, v in row.items() if k != "prior_unit_sha256"}
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_REQUEST"):
+        stage._parse_native_dependency_request(json.dumps(missing).encode())
+
+
+def test_native_successor_requires_new_epoch_and_exact_stopped_history():
+    import copy
+
+    row = _native_sample_row()
+    commit = "a" * 40
+    now = stage._native_time("2026-12-07T14:00:30+00:00")
+    terminal = stage._native_sample(row, commit=commit, now=now)
+    new = copy.deepcopy(row)
+    new["previous"] = {**row["active"], "state": "GAP",
+                       "ended": "2026-12-07T14:00:21+00:00"}
+    new["previous_cursors"] = copy.deepcopy(row["cursors"])
+    new["previous_publication"] = copy.deepcopy(row["publication"])
+    new["active"] = {**row["active"], "session": "2" * 32,
+                     "opened": "2026-12-07T14:00:22+00:00",
+                     "last": "2026-12-07T14:00:29+00:00"}
+    new["publication"] = {**row["publication"], "id": 124,
+                          "at": "2026-12-07T14:00:29+00:00"}
+    for cursor in new["cursors"].values():
+        cursor[0] = 1
+        cursor[4] = new["active"]["last"]
+    result = stage._native_successor(new, terminal, commit=commit, now=now)
+    assert result["session"] == "2" * 32
+    assert result["publication"]["id"] == 124
+    for patch in (
+        {"active": {**new["active"], "session": terminal["session"]}},
+        {"active": {**new["active"], "opened": "2026-12-07T14:00:20+00:00"}},
+        {"publication": {**new["publication"], "id": 123}},
+        {"previous_publication": None},
+        {"previous_publication": {**new["previous_publication"], "id": 124}},
+        {"locks": 2},
+    ):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_successor({**new, **patch}, terminal, commit=commit, now=now)
+
+
+def test_native_stability_preserves_terminal_history_after_hot_retention():
+    import copy
+    from datetime import UTC, datetime, timedelta
+
+    row = _native_sample_row()
+    commit = "a" * 40
+    terminal = stage._native_sample(
+        row, commit=commit, now=stage._native_time("2026-12-07T14:00:21+00:00"),
+    )
+    ended = "2026-12-07T14:00:21+00:00"
+    new = copy.deepcopy(row)
+    new["previous"] = {**row["active"], "state": "GAP", "ended": ended}
+    new["previous_cursors"] = copy.deepcopy(row["cursors"])
+    new["previous_publication"] = copy.deepcopy(row["publication"])
+    new["active"] = {**row["active"], "session": "2" * 32,
+                     "opened": "2026-12-07T14:00:22+00:00",
+                     "last": "2026-12-07T14:00:29+00:00"}
+    new["publication"] = {**row["publication"], "id": 124,
+                          "at": "2026-12-07T14:00:29+00:00"}
+    for cursor in new["cursors"].values():
+        cursor[0] = 1
+        cursor[4] = new["active"]["last"]
+    first_time = stage._native_time("2026-12-07T14:00:30+00:00")
+    first = stage._native_successor(new, terminal, commit=commit, now=first_time)
+    with pytest.raises(RuntimeError, match="PUBLICATION_MISSING_EARLY"):
+        stage._native_stability_sample(
+            {**new, "previous_publication": None}, terminal, first,
+            terminal_ended=ended, commit=commit, now=first_time,
+        )
+    late = copy.deepcopy(new)
+    at = (datetime.fromtimestamp(first_time, UTC) + timedelta(seconds=1800)).isoformat()
+    late["active"]["last"] = at
+    late["publication"].update(id=1900, at=at)
+    for cursor in late["cursors"].values():
+        cursor[0] += 100
+        cursor[4] = at
+    late["previous_publication"] = None
+    result = stage._native_stability_sample(
+        late, terminal, first, terminal_ended=ended, commit=commit,
+        now=stage._native_time(at),
+    )
+    assert result["publication"]["id"] == 1900
+    for patch in (
+        {"previous_cursors": {}},
+        {"previous": {**late["previous"], "ended": at}},
+        {"previous_publication": {**row["publication"], "id": 999}},
+        {"active": {**late["active"], "session": "3" * 32}},
+        {"locks": 2},
+    ):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_stability_sample(
+                {**late, **patch}, terminal, first,
+                terminal_ended=ended, commit=commit, now=stage._native_time(at),
+            )
+    # The initial cutover gate remains strict even after the horizon.
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_HISTORY"):
+        stage._native_successor(late, terminal, commit=commit, now=stage._native_time(at))
+
+
+def _native_retention_fields():
+    return (
+        {"Id": stage._NATIVE_UNIT, "ConsistsOf": stage._NATIVE_RETENTION_TIMER,
+         "Wants": "network-online.target " + stage._NATIVE_RETENTION_TIMER},
+        {"Id": stage._NATIVE_RETENTION_TIMER, "PartOf": stage._NATIVE_UNIT,
+         "Triggers": stage._NATIVE_RETENTION_SERVICE, "UnitFileState": "disabled",
+         "ActiveState": "active", "SubState": "waiting", "Job": ""},
+        {"Id": stage._NATIVE_RETENTION_SERVICE, "UnitFileState": "disabled",
+         "ActiveState": "inactive", "SubState": "dead", "Job": ""},
+    )
+
+
+def test_native_retention_actual_stop_graph_and_pending_job():
+    source, timer, job = _native_retention_fields()
+    stage._native_retention_scope(source, timer, job)
+    # An independent active maintenance transaction must not be stopped.
+    for patch in ({"ActiveState": "activating", "SubState": "start", "Job": "2103424"},
+                  {"Job": "2103424"}, {"ActiveState": "failed", "SubState": "failed"}):
+        with pytest.raises(RuntimeError, match="RETENTION_JOB_ACTIVE"):
+            stage._native_retention_scope(source, timer, {**job, **patch})
+    for patch in ({"PartOf": "other.service"}, {"UnitFileState": "enabled"},
+                  {"Triggers": "other.service"}):
+        with pytest.raises(RuntimeError, match="RETENTION_SCOPE"):
+            stage._native_retention_scope(source, {**timer, **patch}, job)
+    with pytest.raises(RuntimeError, match="RETENTION_SCOPE"):
+        stage._native_retention_scope(
+            {**source, "ConsistsOf": source["ConsistsOf"] + " other.timer"}, timer, job,
+        )
+
+
+def test_native_retention_drain_needs_both_timer_and_job_terminal():
+    _, timer, job = _native_retention_fields()
+    drained = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    stage._native_retention_drained(drained, job)
+    for changed_timer, changed_job in (
+        (timer, job), (drained, {**job, "Job": "2103424"}),
+        (drained, {**job, "ActiveState": "activating", "SubState": "start"}),
+        ({**drained, "UnitFileState": "enabled"}, job),
+    ):
+        with pytest.raises(RuntimeError, match="RETENTION_DRAIN_UNVERIFIED"):
+            stage._native_retention_drained(changed_timer, changed_job)
+
+
+
+def test_native_retention_topology_allows_worker_to_finish_without_stopping_it():
+    source, timer, job = _native_retention_fields()
+    source["Job"] = ""
+    for fields in (source, timer, job):
+        for edge in stage._STOP_EDGES:
+            fields.setdefault(edge, "")
+    active = {**job, "ActiveState": "activating", "SubState": "start", "Job": "123"}
+    stage._native_retention_topology(source, timer, active)
+    with pytest.raises(RuntimeError, match="STOP_GRAPH"):
+        stage._native_retention_topology(source, {**timer, "ConsistsOf": job["Id"]}, active)
+    with pytest.raises(RuntimeError, match="STOP_GRAPH"):
+        stage._native_retention_topology(source, timer, {**active, "PartOf": timer["Id"]})
+
+
+def test_native_retention_drain_only_stops_timer(monkeypatch):
+    source, timer, job = _native_retention_fields()
+    active = {**job, "ActiveState": "activating", "SubState": "start", "Job": "123"}
+    stopped = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    monkeypatch.setattr(stage, "_native_retention_read", Mock(side_effect=[
+        (source, timer, active), (source, stopped, active), (source, stopped, job),
+    ]))
+    monkeypatch.setattr(stage.time, "sleep", Mock())
+    ctl = Mock()
+    monkeypatch.setattr(host, "_ctl", ctl)
+    record = Mock()
+    stage._native_retention_drain(record, deadline=stage.time.monotonic() + 100)
+    ctl.assert_called_once_with("stop", stage._NATIVE_RETENTION_TIMER)
+    assert [c.args[0] for c in record.call_args_list] == [
+        "NATIVE_RETENTION_TIMER_STOP_INTENT", "NATIVE_RETENTION_DRAINED",
+    ]
+
+
+def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
+    raw = (Path(__file__).resolve().parents[1] /
+           "operations/infrastructure/component_release_request.json").read_bytes()
+    plan = stage.parse_binding_request(raw)
+    assert plan["component"] == "MARKET_SOURCE"
+    assert plan["source_commit"] == "b41a00ebd84d1b9d46a8d35e8766c90600192992"
+    assert plan["source_entry_count"] == 2926
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", Mock())
+    lock = tmp_path / "lock"
+    lock.touch()
+    dependency = tmp_path / plan["dependency_digest"]
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=dependency))
+    bound = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(stage, "_bind_native_dependency_locked", bound)
+    assert stage.bind_dependency(
+        raw, reviewed_main="e" * 40, git_bytes=Mock(return_value=raw),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert bound.call_count == 1
+    assert bound.call_args.kwargs["dependency"] == dependency
+    other = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                 component="BYBIT_LATENCY", source_commit="a"*40,
+                 source_sha256="b"*64, dependency_digest=plan["dependency_digest"])
+    with pytest.raises(RuntimeError, match="NATIVE_INDEPENDENT_SCOPE"):
+        stage._binding_members(json.dumps({
+            "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY_BATCH",
+            "members": [raw.decode(), json.dumps(other)],
+        }).encode())

@@ -1,15 +1,12 @@
 {
   "schema_version": 6,
-  "operation": "BIND_SEALED_DEPENDENCY_EXIT",
-  "component": "EXIT",
+  "operation": "BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
+  "component": "MARKET_SOURCE",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869",
-  "source_compatibility_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
-  "source_sha256": "4db1cb64e126a8ace3f9e1568702c19159720225a0c71a6734ae39d796b18b5d",
-  "prior_unit_sha256": "47bbf471a33f7fcdfe86e36b104f573afce66173f16c8c0f6388cf3293a08b88",
-  "archive_sha256": "829d3309ad71e58d7968e8746e012503bdeba6cdc11674ca9df6278987109527",
-  "manifest_sha256": "8ed8daf1354ecf9ffd9680d1c79ba9ac4f25ecf254edf65ddf33b2c8247ef137",
-  "payload_sha256": "ed1f0fa1e8eb280cac6a9f29372f41bcf9f5cfaffcd9fecf6859b19e2ca9fea2",
-  "dependency_lock_sha256": "eb9a7aea12c9be5836b32c2c18570adf395f0512d3c3f1bff10a1853d3ef6c15",
-  "restart_python_sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
+  "source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "source_sha256": "9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2",
+  "source_manifest_sha256": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
+  "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
+  "source_entry_count": 2926,
+  "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939"
 }
