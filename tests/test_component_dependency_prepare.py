@@ -3,7 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import subprocess
 import sys
+import zipfile
+from datetime import UTC
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -668,3 +672,280 @@ def test_loaded_entry_match_uses_actual_linux_procfs_null_bytes():
     assert stage._loaded_entry_matches(
         b"\0".join([*prefix, str(script).encode(), b""]), script, (),
     )
+
+
+# The next six owners use distinct real predecessor layouts. They remain
+# selectable only when their component-specific behavior/rollback probes exist.
+_NEXT_LAYOUT_CASES = (
+    ("JOB_INTAKE", "research/server/jobs", "cripta-job-intake.service", "intake.py",
+     "f93c7d290ee21f1141f1ddf9b304e9497c81def463a1f0a60a6c68415187c1ae", "research"),
+    ("JOB_RUNNER", "research/server/jobs", "cripta-job-runner.service", "runner.py",
+     "9581279caf53b083ae188cefb006c03f95873fc45ffcacebb626d0cac6558a99", "research"),
+    ("UNIVERSAL_EXIT_SHADOW", "operations/systemd", "cripta-universal-exit-shadow.service",
+     "universal_exit_shadow_runtime.py",
+     "63d355d860f97c70bf97cd110f4d6eaeb83ae4deed577927571468bfd6ac088a", "dual"),
+    ("LIFECYCLE_SUPERVISOR", "operations/systemd", "cripta-lifecycle-supervisor.service",
+     "lifecycle_supervisor_runtime.py",
+     "464525365dfcec1723381cacdeabaf7dd3b4427db67a9aa9310f738acedbb93c", "dual"),
+    ("ACCOUNT_LIFECYCLE_SUB", "operations/systemd", "cripta-lifecycle-account@.service",
+     "account_lifecycle_worker.py",
+     "81b2b40b117d07717bac4c184f115c21d7c88e3bbef8e3bd55624563de214329", "template"),
+    ("RUNTIME_RECOVERY_SUPERVISOR", "operations/systemd",
+     "cripta-runtime-recovery-supervisor.service", "runtime_recovery_supervisor.py",
+     "808733a5ef3252cd6bb28af2abd2f2f1dd5fdaa5203def83a8f71d4cf1d78b62", "nested"),
+)
+
+
+@pytest.mark.parametrize("component,unit_dir,unit,entry,digest,layout", _NEXT_LAYOUT_CASES)
+def test_next_group_exact_predecessor_layout_preserves_unit_contract(
+    component, unit_dir, unit, entry, digest, layout,
+):
+    root = Path(__file__).resolve().parents[1]
+    fixture = unit_dir + "/" + unit
+    prior = (root / fixture).read_bytes()
+    assert stage.dep.digest(prior) == digest
+    research = layout == "research"
+    legacy = Path("/data/cripta/research/tooling" if research else "/srv/cripta/runtime")
+    current = legacy / "current"
+    pythonpath = None if research else str(current / "src")
+    if layout == "dual":
+        pythonpath = (
+            str(current / "src") + ":" + str(current / ".venv/lib/python3.12/site-packages")
+        )
+    owner = stage._NEXT_OWNERS[component]
+    assert owner.prior_fixture == fixture
+    assert Path(owner.entry).name == entry
+    assert owner.legacy_root == legacy
+    assert owner.prior_pythonpath_exact == pythonpath
+    assert owner.prior_fragment == (unit if layout == "template" else None)
+    assert owner.nested_entry == (layout == "nested")
+    assert owner.entry_imports == (layout == "nested")
+    candidate = stage.owner_binding(owner, prior, Path("/candidate"), Path("/bundle"))
+    assert candidate.count(b"ExecStart=") == 1
+    assert candidate.count(b"WorkingDirectory=/candidate\n") == 1
+    assert candidate.count(b"Environment=PYTHONPATH=") == 1
+    assert (b"/candidate/" + owner.script_name.encode() + b"\n") in candidate
+    assert b"/bundle/" in candidate
+    assert (b"ReadOnlyPaths=/candidate\n" in candidate) == (not research)
+    if layout == "nested":
+        assert (
+            b"Environment=PYTHONPATH=/candidate/operations/monitoring:/candidate/src:" in candidate
+        )
+
+    def invariant_lines(data):
+        return [line for line in data.splitlines() if not (
+            line.startswith((b"ExecStart=", b"WorkingDirectory=", b"Environment=PYTHONPATH="))
+            or line in (("ReadOnlyPaths=" + str(current)).encode(), b"ReadOnlyPaths=/candidate")
+        )]
+
+    # Preserve account/credential mounts, write scopes, sandboxing, restart
+    # policy and service edges byte for byte.
+    assert invariant_lines(candidate) == invariant_lines(prior)
+    prior_start = next(line for line in prior.splitlines() if line.startswith(b"ExecStart="))
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_COMMAND"):
+        stage.owner_binding(owner, prior.replace(prior_start, b"ExecStart=/bin/false"),
+                            Path("/candidate"), Path("/bundle"))
+    if pythonpath is not None:
+        with pytest.raises(RuntimeError, match="BIND_PRIOR_PYTHONPATH"):
+            stage.owner_binding(owner, prior.replace(
+                ("Environment=PYTHONPATH=" + pythonpath).encode(),
+                b"Environment=PYTHONPATH=/foreign"),
+                Path("/candidate"), Path("/bundle"))
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
+
+
+def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
+    owner = stage.BindingOwner(
+        "UNREGISTERED", "test.service", "test", "operations/monitoring/worker.py",
+        "unused", None, nested_entry=True, entry_imports=True,
+        local_sources=("src/bybit_workbench/__init__.py",),
+    )
+    with pytest.raises(RuntimeError, match="BIND_ENTRY_IMPORT_SCOPE"):
+        stage._candidate_pythonpath(owner, Path("/candidate"), Path("/bundle"))
+
+
+@pytest.mark.parametrize("component,count", [
+    ("JOB_INTAKE", 0), ("JOB_RUNNER", 0), ("UNIVERSAL_EXIT_SHADOW", 84),
+    ("LIFECYCLE_SUPERVISOR", 115), ("ACCOUNT_LIFECYCLE_SUB", 112),
+    ("RUNTIME_RECOVERY_SUPERVISOR", 128),
+])
+def test_next_owner_closure_is_exact_unique_and_admission_scoped(component, count):
+    owner = stage._NEXT_OWNERS[component]
+    assert len(owner.local_sources) == len(set(owner.local_sources)) == count
+    assert owner.entry not in owner.local_sources
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
+    assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
+               for p in owner.local_sources)
+
+
+def test_next_group_import_probe_rejects_side_effect(tmp_path):
+    owner = stage._NEXT_OWNERS["JOB_INTAKE"]
+    entry = tmp_path / "intake.py"
+    local = tmp_path / "src"
+    entry.write_text("def main(): pass\\ndef accept(): pass\\n".replace("\\n", "\n"))
+    args = [sys.executable, "-B", "-S", "-P", "-c",
+            stage._next_import_code(owner), str(entry), str(local)]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and result.stdout.strip() == "BIND_IMPORT_PASS"
+    entry.write_text("import socket\\nsocket.create_connection(('127.0.0.1', 1))\\n"
+                     "def main(): pass\\ndef accept(): pass\\n".replace("\\n", "\n"))
+    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and "BIND_IMPORT_SIDE_EFFECT" in result.stderr
+
+
+def test_next_group_research_job_isolated_roundtrip(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    jobs = tmp_path / "jobs"
+    incoming = tmp_path / "incoming"
+    reports = tmp_path / "reports"
+    monkeypatch.setenv("CRIPTA_JOB_ROOT", str(jobs))
+    monkeypatch.setenv("CRIPTA_JOB_INCOMING", str(incoming))
+    monkeypatch.setenv("CRIPTA_REPORT_ROOT", str(reports))
+    monkeypatch.setenv("CRIPTA_DATASET_ROOT", str(tmp_path / "datasets"))
+    intake = runpy.run_path(str(root / stage._NEXT_OWNERS["JOB_INTAKE"].entry))
+    runner = runpy.run_path(str(root / stage._NEXT_OWNERS["JOB_RUNNER"].entry))
+    assert intake["ROOT"] == runner["ROOT"] == jobs
+    for directory in (incoming, reports, *(jobs / p for p in (
+        "queued", "running", "completed", "failed",
+        "intake/accepted", "intake/rejected", "intake/staging",
+    ))):
+        directory.mkdir(parents=True, exist_ok=True)
+    job_id = "C2-R849-ISOLATED-SMOKE"
+    manifest = dict(
+        job_id=job_id, title="Isolated release smoke", line="current",
+        entrypoint="probe.py", dataset={"period": "20261101_20261102", "symbols": ["BTCUSDT"]},
+        parameters={}, dependencies=[], timeout_seconds=60,
+    )
+    good = incoming / "smoke.zip"
+    with zipfile.ZipFile(good, "w") as archive:
+        archive.writestr("job.json", json.dumps(manifest))
+        archive.writestr("probe.py", 'print("ISOLATED_OK")')
+    intake["accept"](good)
+    assert (jobs / "queued" / job_id).is_dir() and not good.exists()
+    claimed = runner["next_job"]()
+    assert claimed == jobs / "running" / job_id
+    runner["execute"](claimed)
+    receipt = json.loads((jobs / "completed" / job_id / "status.json").read_text())
+    assert receipt["status"] == "completed" and receipt["exit_code"] == 0
+    assert not claimed.exists()
+    assert (reports / job_id / "stdout.log").read_text().strip() == "ISOLATED_OK"
+    assert json.loads((reports / job_id / "result.json").read_text()) == receipt
+    bad = incoming / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as archive:
+        archive.writestr("../outside.txt", "must not escape")
+    intake["accept"](bad)
+    rejected = list((jobs / "intake/rejected").glob("*/receipt.json"))
+    assert len(rejected) == 1 and json.loads(rejected[0].read_text())["status"] == "rejected"
+    assert not (tmp_path / "outside.txt").exists()
+    assert runner["next_job"]() is None
+
+
+def _next_monitor_row(component, now):
+    common = {"file_mtime_ms": int(now * 1000)}
+    observed = stage.datetime.fromtimestamp(now, UTC).isoformat()
+    if component == "UNIVERSAL_EXIT_SHADOW":
+        return {**common, "observed_at": observed, "service": "universal_exit_shadow",
+                "state": "RUNNING", "engine": "UniversalExitEngine",
+                "execution_rights": "NONE", "consumer_instance_id": "shadow",
+                "claimed_count": 0, "blocked_count": 0, "evaluations_recorded": 0,
+                "claimed_positions": [], "blocked_positions": []}
+    if component == "LIFECYCLE_SUPERVISOR":
+        return {**common, "observed_at": observed, "service": "lifecycle_supervisor",
+                "state": "RUNNING", "trading_rights": "NONE", "projected_events": 0,
+                "opened_faults": 0, "resolved_faults": 0, "active_fault_codes": [],
+                "exchange_state_max_age_seconds": 15, "exit_owner_max_age_seconds": 10,
+                "critical_delivery": {}, "exposure_audit": {
+                    "state": "VERIFIED", "reasons": [], "unknown_open_count": 0},
+                "protection_audit": {"account_read_complete": True,
+                                     "account_identity_present": True,
+                                     "positions_checked": 0, "states": {}}}
+    if component == "ACCOUNT_LIFECYCLE_SUB":
+        return {**common, "observed_at": observed, "state": "VERIFIED_ACCOUNT_SCAN",
+                "trading_rights": "NONE", "positions_seen": 0, "exchange_positions_seen": 0,
+                "opened_faults": 0, "resolved_faults": 0, "protection_states": {}}
+    return {**common, "release": "a" * 40, "journal_sha256": "b" * 64, "evidence": {
+        "release": "a" * 40, "status": "OBSERVE_ONLY",
+        "units": {str(i): {"dispatch": False} for i in range(10)},
+        "sub_ws_technical": {"state": "BLOCKED", "reason": "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED",
+                             "exchange_mutation": False, "gate_change": False,
+                             "owner_arm_change": False}}}
+
+
+@pytest.mark.parametrize("component", sorted(stage._NEXT_MONITORS))
+def test_next_monitor_completed_cycle_and_stale_rejection(component, monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    row = _next_monitor_row(component, now)
+    assert stage._next_monitor_sample(component, row, started=now - 1, previous=0,
+                                      baseline=row) == int(now * 1000)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_FRESHNESS"):
+        stage._next_monitor_sample(component, row, started=now + 3, previous=0, baseline=row)
+
+
+def test_next_recovery_budget_cannot_reset_or_dispatch(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "RUNTIME_RECOVERY_SUPERVISOR"
+    row = _next_monitor_row(component, now)
+    changed = {**row, "journal_sha256": "c" * 64}
+    with pytest.raises(RuntimeError, match="BIND_RECOVERY_JOURNAL"):
+        stage._next_monitor_sample(component, changed, started=now - 1,
+                                   previous=0, baseline=row)
+    changed = json.loads(json.dumps(row))
+    changed["evidence"]["units"]["0"]["dispatch"] = True
+    with pytest.raises(RuntimeError, match="BIND_RECOVERY_DISPATCH"):
+        stage._next_monitor_sample(component, changed, started=now - 1,
+                                   previous=0, baseline=row)
+
+
+def test_next_sub_lifecycle_requires_new_committed_signed_snapshot(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "ACCOUNT_LIFECYCLE_SUB"
+    row = _next_monitor_row(component, now)
+    before = {"events": 10, "faults": 2, "signed": [1, int(now * 1000) - 20000, 0, 0, 0]}
+    db = {"events": 10, "faults": 2, "signed": [2, int(now * 1000), 0, 0, 0]}
+    assert stage._next_monitor_accept(component, row, db, before,
+                                      started=now - 1)["db"]["signed_snapshot_id"] == 2
+    with pytest.raises(RuntimeError, match="BIND_SUB_LIFECYCLE_SIGNED_READ"):
+        stage._next_monitor_accept(component, row, before, before, started=now - 1)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_HISTORY"):
+        stage._next_monitor_accept(component, row, {**db, "faults": 1}, before,
+                                   started=now - 1)
+
+
+@pytest.mark.parametrize("component", sorted(stage._NEXT_MONITORS))
+def test_next_monitor_preserves_all_other_owners(component):
+    owner = stage._OWNERS[component]
+    neighbors = stage._next_monitor_neighbors(owner)
+    assert len(neighbors) == len(set(neighbors)) == 24
+    assert owner.unit not in neighbors
+    assert "cripta-job-intake.service" in neighbors
+    assert "cripta-job-runner.service" in neighbors
+    assert "cripta-universal-exit-consumer.service" in neighbors
+    assert "cripta-real-service-broker.service" in neighbors
+
+
+def test_next_sub_lifecycle_degraded_scan_does_not_gate_technical_acceptance(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "ACCOUNT_LIFECYCLE_SUB"
+    row = {"file_mtime_ms": int(now * 1000), "state": "UNKNOWN", "positions_seen": 0,
+           "observed_at": stage.datetime.fromtimestamp(now, UTC).isoformat(),
+           "trading_rights": "NONE", "reasons": ["EXCHANGE_READ_UNAVAILABLE"]}
+    assert stage._next_monitor_sample(component, row, started=now - 1, previous=0,
+                                      baseline=row) == int(now * 1000)
+    db = {"events": 10, "faults": 2, "signed": None}
+    result = stage._next_monitor_accept(component, row, db, db, started=now - 1)
+    assert result["db"]["signed_read"] == "DEGRADED_NOT_VERIFIED"
+    assert result["financial_readiness"] == "NOT_CHECKED_HERE"
+    with pytest.raises(RuntimeError, match="BIND_SUB_LIFECYCLE_CYCLE"):
+        stage._next_monitor_sample(component, {**row, "reasons": []}, started=now - 1,
+                                   previous=0, baseline=row)
+
+
+def test_research_workers_stay_out_of_admission_until_quiescence_proof():
+    for key in ("JOB_INTAKE", "JOB_RUNNER"):
+        assert key not in stage._OWNERS

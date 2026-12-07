@@ -252,6 +252,15 @@ class BindingOwner:
     prior_pythonpath: bool = False
     prior_fragment: str | None = None
     nested_entry: bool = False
+    legacy_root: Path = _LEGACY_RUNTIME
+    legacy_python: str = ".venv/bin/python"
+    prior_cwd: bool = False
+    prior_readonly: bool = False
+    prior_pythonpath_exact: str | None = None
+    entry_imports: bool = False
+
+    def python_at(self, root: Path) -> Path:
+        return root / self.legacy_python
 
     @property
     def unit_path(self) -> Path:
@@ -438,6 +447,313 @@ _OWNERS = {
 }
 
 
+# Exact predecessor closure from 8bd45e9874d6ce811d7261ee152fc2c43729e1b9.
+# Deduplication here is only in source declarations, not shared mutable files.
+_NEXT_COMMON_LOCAL = (
+    "src/bybit_workbench/__init__.py",
+    "src/bybit_workbench/account_state_generation.py",
+    "src/bybit_workbench/app/__init__.py",
+    "src/bybit_workbench/app/config.py",
+    "src/bybit_workbench/app/live_readiness.py",
+    "src/bybit_workbench/app/state_machine.py",
+    "src/bybit_workbench/capital_reservation.py",
+    "src/bybit_workbench/domain/__init__.py",
+    "src/bybit_workbench/domain/intents.py",
+    "src/bybit_workbench/domain/models.py",
+    "src/bybit_workbench/domain/types.py",
+    "src/bybit_workbench/entry_admission.py",
+    "src/bybit_workbench/entry_bot/__init__.py",
+    "src/bybit_workbench/entry_bot/config.py",
+    "src/bybit_workbench/entry_bot/engine.py",
+    "src/bybit_workbench/entry_bot/models.py",
+    "src/bybit_workbench/exchange_position_identity.py",
+    "src/bybit_workbench/historical/__init__.py",
+    "src/bybit_workbench/historical/gate.py",
+    "src/bybit_workbench/historical/importers.py",
+    "src/bybit_workbench/historical/market_data.py",
+    "src/bybit_workbench/historical/quality.py",
+    "src/bybit_workbench/historical/reporting.py",
+    "src/bybit_workbench/historical/runner.py",
+    "src/bybit_workbench/historical/stress.py",
+    "src/bybit_workbench/historical/validation.py",
+    "src/bybit_workbench/replay/__init__.py",
+    "src/bybit_workbench/replay/engine.py",
+    "src/bybit_workbench/replay/models.py",
+    "src/bybit_workbench/risk/__init__.py",
+    "src/bybit_workbench/risk/engine.py",
+    "src/bybit_workbench/risk/models.py",
+    "src/bybit_workbench/risk/profiles.py",
+    "src/bybit_workbench/stops/__init__.py",
+    "src/bybit_workbench/stops/policies.py",
+    "src/bybit_workbench/strategies/__init__.py",
+    "src/bybit_workbench/strategies/arming.py",
+    "src/bybit_workbench/strategies/base.py",
+    "src/bybit_workbench/strategies/indicators.py",
+    "src/bybit_workbench/strategies/manual.py",
+    "src/bybit_workbench/strategies/power_channel.py",
+    "src/bybit_workbench/strategies/registry.py",
+    "src/bybit_workbench/strategies/runtime.py",
+    "src/bybit_workbench/strategies/state.py",
+    "src/bybit_workbench/strategies/trend_breakout.py",
+    "src/bybit_workbench/strategy_execution_binding_policy.py",
+    "src/bybit_workbench/universal_entry/__init__.py",
+    "src/bybit_workbench/universal_entry/context_features.py",
+    "src/bybit_workbench/universal_entry/contracts.py",
+    "src/bybit_workbench/universal_entry/dashboard_control.py",
+    "src/bybit_workbench/universal_entry/dsl.py",
+    "src/bybit_workbench/universal_entry/engine.py",
+    "src/bybit_workbench/universal_entry/fingerprint.py",
+    "src/bybit_workbench/universal_entry/lifecycle.py",
+    "src/bybit_workbench/universal_entry/market_watch.py",
+    "src/bybit_workbench/universal_entry/materializer.py",
+    "src/bybit_workbench/universal_entry/p90l90_causal.py",
+    "src/bybit_workbench/universal_entry/p90l90_crossing_fact.py",
+    "src/bybit_workbench/universal_entry/p90l90_legacy_strategy.py",
+    "src/bybit_workbench/universal_entry/p90l90_real_contract_v3.py",
+    "src/bybit_workbench/universal_entry/p90l90_strategy_embargo.py",
+    "src/bybit_workbench/universal_entry/p90l90_strategy_v2.py",
+    "src/bybit_workbench/universal_entry/parity.py",
+    "src/bybit_workbench/universal_entry/readiness.py",
+    "src/bybit_workbench/universal_entry/references.py",
+    "src/bybit_workbench/universal_entry/registry.py",
+    "src/bybit_workbench/universal_entry/shadow_runtime.py",
+    "src/bybit_workbench/universal_entry/storage.py",
+    "src/bybit_workbench/universal_entry/transport_continuity.py",
+    "src/bybit_workbench/universal_entry/v1_compat.py",
+)
+_NEXT_EXIT_LOCAL = _NEXT_COMMON_LOCAL + (
+    "src/bybit_workbench/entry_cycle_recovery.py",
+    "src/bybit_workbench/lifecycle_ack.py",
+    "src/bybit_workbench/market_data/__init__.py",
+    "src/bybit_workbench/market_data/exit_publication_reader.py",
+    "src/bybit_workbench/market_data/shared_closed_candles.py",
+    "src/bybit_workbench/market_identity.py",
+    "src/bybit_workbench/strategy_position.py",
+    "src/bybit_workbench/universal_entry/owner_full_contour_diagnostic.py",
+    "src/bybit_workbench/universal_exit/__init__.py",
+    "src/bybit_workbench/universal_exit/contracts.py",
+    "src/bybit_workbench/universal_exit/engine.py",
+    "src/bybit_workbench/universal_exit/loader.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_v3.py",
+    "src/bybit_workbench/universal_exit/storage.py",
+)
+
+_NEXT_LIFECYCLE_LOCAL = _NEXT_COMMON_LOCAL + (
+    "src/bybit_workbench/account_uid_registration_gate.py",
+    "src/bybit_workbench/app/credentials.py",
+    "src/bybit_workbench/entry_pre_dispatch_recovery.py",
+    "src/bybit_workbench/exchange/__init__.py",
+    "src/bybit_workbench/exchange/bybit/__init__.py",
+    "src/bybit_workbench/exchange/bybit/acceptance.py",
+    "src/bybit_workbench/exchange/bybit/access_diagnostics.py",
+    "src/bybit_workbench/exchange/bybit/account_position_inventory.py",
+    "src/bybit_workbench/exchange/bybit/connection.py",
+    "src/bybit_workbench/exchange/bybit/direct_ws.py",
+    "src/bybit_workbench/exchange/bybit/errors.py",
+    "src/bybit_workbench/exchange/bybit/exposure_audit.py",
+    "src/bybit_workbench/exchange/bybit/health.py",
+    "src/bybit_workbench/exchange/bybit/mainnet_connection_test.py",
+    "src/bybit_workbench/exchange/bybit/mappers.py",
+    "src/bybit_workbench/exchange/bybit/models.py",
+    "src/bybit_workbench/exchange/bybit/protection_evidence.py",
+    "src/bybit_workbench/exchange/bybit/protection_intent.py",
+    "src/bybit_workbench/exchange/bybit/protection_probe.py",
+    "src/bybit_workbench/exchange/bybit/protection_supervisor_bridge.py",
+    "src/bybit_workbench/exchange/bybit/pybit_ws.py",
+    "src/bybit_workbench/exchange/bybit/rate_limit.py",
+    "src/bybit_workbench/exchange/bybit/recovery.py",
+    "src/bybit_workbench/exchange/bybit/rest.py",
+    "src/bybit_workbench/exchange/bybit/streams.py",
+    "src/bybit_workbench/exchange/bybit/synchronizer.py",
+    "src/bybit_workbench/exchange/bybit/testnet_execution.py",
+    "src/bybit_workbench/exchange/bybit/transport.py",
+    "src/bybit_workbench/exchange/bybit/write_transport.py",
+    "src/bybit_workbench/execution/__init__.py",
+    "src/bybit_workbench/execution/commands.py",
+    "src/bybit_workbench/execution/execution_ledger.py",
+    "src/bybit_workbench/execution/mainnet_safety.py",
+    "src/bybit_workbench/execution/mainnet_state.py",
+    "src/bybit_workbench/execution/order_tracker.py",
+    "src/bybit_workbench/fault_delivery.py",
+    "src/bybit_workbench/lifecycle_exposure_bridge.py",
+    "src/bybit_workbench/lifecycle_supervisor.py",
+    "src/bybit_workbench/persistence/__init__.py",
+    "src/bybit_workbench/persistence/database.py",
+    "src/bybit_workbench/persistence/event_journal.py",
+    "src/bybit_workbench/persistence/reconciliation.py",
+    "src/bybit_workbench/persistence/trading_journal.py",
+    "src/bybit_workbench/release_arm_safety.py",
+    "src/bybit_workbench/stale_arm_retirement.py",
+)
+
+_NEXT_ACCOUNT_LOCAL = _NEXT_COMMON_LOCAL + (
+    "src/bybit_workbench/account_uid_registration_gate.py",
+    "src/bybit_workbench/app/credentials.py",
+    "src/bybit_workbench/exchange/__init__.py",
+    "src/bybit_workbench/exchange/bybit/__init__.py",
+    "src/bybit_workbench/exchange/bybit/acceptance.py",
+    "src/bybit_workbench/exchange/bybit/access_diagnostics.py",
+    "src/bybit_workbench/exchange/bybit/account_position_inventory.py",
+    "src/bybit_workbench/exchange/bybit/account_safety_reader.py",
+    "src/bybit_workbench/exchange/bybit/connection.py",
+    "src/bybit_workbench/exchange/bybit/direct_ws.py",
+    "src/bybit_workbench/exchange/bybit/errors.py",
+    "src/bybit_workbench/exchange/bybit/exposure_audit.py",
+    "src/bybit_workbench/exchange/bybit/health.py",
+    "src/bybit_workbench/exchange/bybit/mainnet_connection_test.py",
+    "src/bybit_workbench/exchange/bybit/mappers.py",
+    "src/bybit_workbench/exchange/bybit/models.py",
+    "src/bybit_workbench/exchange/bybit/protection_evidence.py",
+    "src/bybit_workbench/exchange/bybit/protection_intent.py",
+    "src/bybit_workbench/exchange/bybit/protection_probe.py",
+    "src/bybit_workbench/exchange/bybit/protection_supervisor_bridge.py",
+    "src/bybit_workbench/exchange/bybit/pybit_ws.py",
+    "src/bybit_workbench/exchange/bybit/rate_limit.py",
+    "src/bybit_workbench/exchange/bybit/recovery.py",
+    "src/bybit_workbench/exchange/bybit/rest.py",
+    "src/bybit_workbench/exchange/bybit/streams.py",
+    "src/bybit_workbench/exchange/bybit/synchronizer.py",
+    "src/bybit_workbench/exchange/bybit/testnet_execution.py",
+    "src/bybit_workbench/exchange/bybit/transport.py",
+    "src/bybit_workbench/exchange/bybit/write_transport.py",
+    "src/bybit_workbench/execution/__init__.py",
+    "src/bybit_workbench/execution/commands.py",
+    "src/bybit_workbench/execution/execution_ledger.py",
+    "src/bybit_workbench/execution/mainnet_safety.py",
+    "src/bybit_workbench/execution/mainnet_state.py",
+    "src/bybit_workbench/execution/order_tracker.py",
+    "src/bybit_workbench/lifecycle_exposure_bridge.py",
+    "src/bybit_workbench/lifecycle_supervisor.py",
+    "src/bybit_workbench/persistence/__init__.py",
+    "src/bybit_workbench/persistence/database.py",
+    "src/bybit_workbench/persistence/event_journal.py",
+    "src/bybit_workbench/persistence/reconciliation.py",
+    "src/bybit_workbench/persistence/trading_journal.py",
+)
+
+_NEXT_RECOVERY_LOCAL = _NEXT_COMMON_LOCAL + (
+    "operations/monitoring/sub_ws_technical_recovery_adapter.py",
+    "src/bybit_workbench/account_uid_registration_gate.py",
+    "src/bybit_workbench/account_ws_technical_recovery.py",
+    "src/bybit_workbench/app/credentials.py",
+    "src/bybit_workbench/exchange/__init__.py",
+    "src/bybit_workbench/exchange/bybit/__init__.py",
+    "src/bybit_workbench/exchange/bybit/acceptance.py",
+    "src/bybit_workbench/exchange/bybit/access_diagnostics.py",
+    "src/bybit_workbench/exchange/bybit/account_connector_attestation.py",
+    "src/bybit_workbench/exchange/bybit/account_identity_snapshot.py",
+    "src/bybit_workbench/exchange/bybit/connection.py",
+    "src/bybit_workbench/exchange/bybit/direct_ws.py",
+    "src/bybit_workbench/exchange/bybit/errors.py",
+    "src/bybit_workbench/exchange/bybit/health.py",
+    "src/bybit_workbench/exchange/bybit/mainnet_connection_test.py",
+    "src/bybit_workbench/exchange/bybit/mappers.py",
+    "src/bybit_workbench/exchange/bybit/models.py",
+    "src/bybit_workbench/exchange/bybit/pybit_ws.py",
+    "src/bybit_workbench/exchange/bybit/rate_limit.py",
+    "src/bybit_workbench/exchange/bybit/recovery.py",
+    "src/bybit_workbench/exchange/bybit/rest.py",
+    "src/bybit_workbench/exchange/bybit/streams.py",
+    "src/bybit_workbench/exchange/bybit/synchronizer.py",
+    "src/bybit_workbench/exchange/bybit/testnet_execution.py",
+    "src/bybit_workbench/exchange/bybit/transport.py",
+    "src/bybit_workbench/exchange/bybit/write_transport.py",
+    "src/bybit_workbench/execution/__init__.py",
+    "src/bybit_workbench/execution/commands.py",
+    "src/bybit_workbench/execution/execution_ledger.py",
+    "src/bybit_workbench/execution/mainnet_safety.py",
+    "src/bybit_workbench/execution/mainnet_state.py",
+    "src/bybit_workbench/execution/order_tracker.py",
+    "src/bybit_workbench/market_data/__init__.py",
+    "src/bybit_workbench/market_data/shared_closed_candles.py",
+    "src/bybit_workbench/persistence/__init__.py",
+    "src/bybit_workbench/persistence/database.py",
+    "src/bybit_workbench/persistence/event_journal.py",
+    "src/bybit_workbench/persistence/reconciliation.py",
+    "src/bybit_workbench/persistence/trading_journal.py",
+    "src/bybit_workbench/real_service_profiles.py",
+    "src/bybit_workbench/real_service_readiness.py",
+    "src/bybit_workbench/runtime_recovery_policy.py",
+    "src/bybit_workbench/runtime_recovery_supervisor.py",
+    "src/bybit_workbench/strategy_position.py",
+    "src/bybit_workbench/universal_entry/p90l90_atomic_real_epoch_checkpoint.py",
+    "src/bybit_workbench/universal_entry/p90l90_causal_fact_codec.py",
+    "src/bybit_workbench/universal_entry/p90l90_causal_transport_join.py",
+    "src/bybit_workbench/universal_entry/p90l90_entry_restart_checkpoint.py",
+    "src/bybit_workbench/universal_entry/p90l90_native_sequence_id_journal.py",
+    "src/bybit_workbench/universal_entry/p90l90_real_source_epoch_start.py",
+    "src/bybit_workbench/universal_exit/__init__.py",
+    "src/bybit_workbench/universal_exit/contracts.py",
+    "src/bybit_workbench/universal_exit/engine.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_mfe.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_observation.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_recovery_account.py",
+    "src/bybit_workbench/universal_exit/p90l90_real_v3.py",
+)
+
+# Reviewed next-group scope. Eligibility is registered below only for owners
+# with the corresponding behavior and rollback probes.
+_NEXT_OWNERS = {
+    "JOB_INTAKE": BindingOwner(
+        "JOB_INTAKE", "cripta-job-intake.service", "job_intake",
+        "research/server/jobs/intake.py",
+        "research/server/jobs/cripta-job-intake.service", None,
+        legacy_root=Path("/data/cripta/research/tooling"),
+        legacy_python="/usr/bin/python3",
+    ),
+    "JOB_RUNNER": BindingOwner(
+        "JOB_RUNNER", "cripta-job-runner.service", "job_runner",
+        "research/server/jobs/runner.py",
+        "research/server/jobs/cripta-job-runner.service", None,
+        legacy_root=Path("/data/cripta/research/tooling"),
+        legacy_python="/usr/bin/python3",
+    ),
+    "UNIVERSAL_EXIT_SHADOW": BindingOwner(
+        "UNIVERSAL_EXIT_SHADOW", "cripta-universal-exit-shadow.service", "universal_exit_shadow",
+        "operations/monitoring/universal_exit_shadow_runtime.py",
+        "operations/systemd/cripta-universal-exit-shadow.service",
+        Path("/var/lib/cripta/universal_exit_shadow/status.json"),
+        local_sources=_NEXT_EXIT_LOCAL, prior_cwd=True, prior_readonly=True,
+        prior_pythonpath_exact=(
+            "/srv/cripta/runtime/current/src:"
+            "/srv/cripta/runtime/current/.venv/lib/python3.12/site-packages"
+        ),
+    ),
+    "LIFECYCLE_SUPERVISOR": BindingOwner(
+        "LIFECYCLE_SUPERVISOR", "cripta-lifecycle-supervisor.service", "lifecycle_supervisor",
+        "operations/monitoring/lifecycle_supervisor_runtime.py",
+        "operations/systemd/cripta-lifecycle-supervisor.service",
+        Path("/var/lib/cripta/lifecycle_supervisor/status.json"),
+        local_sources=_NEXT_LIFECYCLE_LOCAL, prior_cwd=True, prior_readonly=True,
+        prior_pythonpath_exact=(
+            "/srv/cripta/runtime/current/src:"
+            "/srv/cripta/runtime/current/.venv/lib/python3.12/site-packages"
+        ),
+    ),
+    "ACCOUNT_LIFECYCLE_SUB": BindingOwner(
+        "ACCOUNT_LIFECYCLE_SUB",
+        "cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service",
+        "account_lifecycle_sub", "operations/monitoring/account_lifecycle_worker.py",
+        "operations/systemd/cripta-lifecycle-account@.service",
+        Path("/var/lib/cripta/lifecycle_account/"
+             "account-ta-853ac5fcd58185697396d33cd57459fa/status.json"),
+        local_sources=_NEXT_ACCOUNT_LOCAL, prior_fragment="cripta-lifecycle-account@.service",
+        prior_cwd=True, prior_readonly=True,
+        prior_pythonpath_exact="/srv/cripta/runtime/current/src",
+    ),
+    "RUNTIME_RECOVERY_SUPERVISOR": BindingOwner(
+        "RUNTIME_RECOVERY_SUPERVISOR", "cripta-runtime-recovery-supervisor.service",
+        "runtime_recovery_supervisor", "operations/monitoring/runtime_recovery_supervisor.py",
+        "operations/systemd/cripta-runtime-recovery-supervisor.service",
+        Path("/var/lib/cripta-runtime-recovery/observations.json"),
+        local_sources=_NEXT_RECOVERY_LOCAL, prior_cwd=True, prior_readonly=True,
+        prior_pythonpath_exact="/srv/cripta/runtime/current/src",
+        nested_entry=True, entry_imports=True,
+    ),
+}
+
+
 class _BindJournalUnavailable(RuntimeError):
     pass
 
@@ -465,28 +781,48 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     return {**row, "baseline_commit": baseline}
 
 
+def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> str:
+    paths = [str(dependency / "usr/lib/python3.12/site-packages")]
+    if owner.local_sources:
+        paths.insert(0, str(root / "src"))
+    if owner.entry_imports:
+        parent = Path(owner.entry).parent
+        _need(owner.nested_entry and any(Path(name).parent == parent
+                                        for name in owner.local_sources), "BIND_ENTRY_IMPORT_SCOPE")
+        paths.insert(0, str(root / parent))
+    return ":".join(paths)
+
+
 def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path) -> bytes:
     """Only the reviewed owner's exact previous command may be replaced."""
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
-    prior = ("ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
-             "/srv/cripta/runtime/current/" + owner.entry + suffix + "\n").encode("ascii")
-    if (owner.local_sources and not owner.nested_entry) or owner.prior_pythonpath:
-        prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
+    current = owner.legacy_root / "current"
+    prior = (f"ExecStart={owner.python_at(current)} {current / owner.entry}"
+             + suffix + "\n").encode("ascii")
+    prior_pythonpath = owner.prior_pythonpath_exact
+    if prior_pythonpath is None and (
+        (owner.local_sources and not owner.nested_entry) or owner.prior_pythonpath
+    ):
+        prior_pythonpath = str(current / "src")
+    if prior_pythonpath is not None:
+        prior_path = ("Environment=PYTHONPATH=" + prior_pythonpath + "\n").encode("ascii")
         _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
         old = old.replace(prior_path, b"", 1)
-    if owner.prior_fragment:
-        old_cwd = b"WorkingDirectory=/srv/cripta/runtime/current\n"
-        old_read = b"ReadOnlyPaths=/srv/cripta/runtime/current\n"
-        _need(old.count(old_cwd) == old.count(old_read) == 1, "BIND_PRIOR_TEMPLATE_PATHS")
-        old = old.replace(old_cwd, b"", 1).replace(
+    layout_error = "BIND_PRIOR_TEMPLATE_PATHS" if owner.prior_fragment else "BIND_PRIOR_LAYOUT"
+    if owner.prior_cwd or owner.prior_fragment:
+        old_cwd = ("WorkingDirectory=" + str(current) + "\n").encode("ascii")
+        _need(old.count(old_cwd) == 1, layout_error)
+        old = old.replace(old_cwd, b"", 1)
+    if owner.prior_readonly or owner.prior_fragment:
+        old_read = ("ReadOnlyPaths=" + str(current) + "\n").encode("ascii")
+        _need(old.count(old_read) == 1, layout_error)
+        old = old.replace(
             old_read, ("ReadOnlyPaths=" + str(root) + "\n").encode("ascii"), 1,
         )
     _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
           and b"WorkingDirectory=" not in old and b"PYTHONPATH=" not in old,
           "BIND_PRIOR_COMMAND")
-    pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
-    if owner.local_sources:
-        pythonpath = str(root / "src") + ":" + pythonpath
+    pythonpath = _candidate_pythonpath(owner, root, dependency)
     new = (
         "WorkingDirectory=" + str(root) + "\n"
         "Environment=PYTHONPATH=" + pythonpath + "\n"
@@ -681,6 +1017,259 @@ def _account_position_sample(row: dict[str, Any], *, started: float, previous: i
     return value
 
 
+def _next_import_code(owner: BindingOwner) -> str:
+    """Import only: guard project module origin and never invoke a worker loop."""
+    _need(_NEXT_OWNERS.get(owner.component) == owner, "BIND_NEXT_OWNER_SCOPE")
+    exports = {
+        "JOB_INTAKE": ("main", "accept"),
+        "JOB_RUNNER": ("main", "next_job", "execute"),
+    }.get(owner.component, ("main",))
+    return f"""
+import runpy,sys,socket
+from pathlib import Path
+def blocked(*args,**kwargs):
+    raise RuntimeError('BIND_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+root=Path(sys.argv[2]).parent.resolve()
+allowed=set({owner.local_sources!r})
+if allowed:
+    import psycopg
+    psycopg.connect=blocked
+    psycopg.Connection.connect=blocked
+m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe')
+assert all(callable(m[name]) for name in {exports!r})
+if {owner.entry_imports!r}:
+    import sub_ws_technical_recovery_adapter as adapter
+    assert callable(adapter.run_once)
+loaded=set()
+for name,module in tuple(sys.modules.items()):
+    if name.startswith('bybit_workbench') or name=='sub_ws_technical_recovery_adapter':
+        path=Path(module.__file__).resolve()
+        assert path.is_relative_to(root), name
+        loaded.add(str(path.relative_to(root)))
+assert loaded <= allowed
+assert bool(loaded)==bool(allowed)
+print('BIND_IMPORT_PASS')
+"""
+
+
+# These owners publish after an actual completed worker cycle, not on startup.
+_NEXT_MONITORS = frozenset({
+    "UNIVERSAL_EXIT_SHADOW", "LIFECYCLE_SUPERVISOR", "ACCOUNT_LIFECYCLE_SUB",
+    "RUNTIME_RECOVERY_SUPERVISOR",
+})
+_RECOVERY_JOURNAL = Path("/var/lib/cripta-runtime-recovery/ws_technical.json")
+_OWNERS.update({key: _NEXT_OWNERS[key] for key in _NEXT_MONITORS})
+
+
+def _next_monitor_neighbors(owner: BindingOwner) -> tuple[str, ...]:
+    # Preserve the complete observed cohort, including not-yet-migrated
+    # research services and the independent real-service broker.
+    units = set(_LATENCY_NEIGHBORS)
+    units.update(item.unit for item in _OWNERS.values())
+    units.update(item.unit for item in _NEXT_OWNERS.values())
+    units.add("cripta-real-service-broker.service")
+    units.discard(owner.unit)
+    _need(len(units) == 24, "BIND_NEXT_NEIGHBOR_SCOPE")
+    return tuple(sorted(units))
+
+
+def _next_monitor_status(owner: BindingOwner) -> dict[str, Any]:
+    assert owner.status is not None
+    try:
+        with owner.status.open("rb") as stream:
+            row = json.load(stream)
+            stamp = os.fstat(stream.fileno()).st_mtime_ns // 1_000_000
+        _need(isinstance(row, dict), "BIND_NEXT_STATUS")
+        if owner.component == "RUNTIME_RECOVERY_SUPERVISOR":
+            row = {**row, "journal_sha256": dep.digest(_RECOVERY_JOURNAL.read_bytes())}
+        return {**row, "file_mtime_ms": stamp}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("BIND_NEXT_STATUS_UNAVAILABLE") from exc
+
+
+def _next_monitor_sample(component: str, row: dict[str, Any], *, started: float,
+                         previous: int, baseline: dict[str, Any]) -> int:
+    _need(component in _NEXT_MONITORS, "BIND_NEXT_MONITOR_SCOPE")
+    stamp = row.get("file_mtime_ms")
+    ttl = 45 if component == "ACCOUNT_LIFECYCLE_SUB" else 25
+    _need(type(stamp) is int and stamp >= int(started * 1000) - 1000
+          and stamp >= previous and 0 <= time.time() - stamp / 1000 <= ttl,
+          "BIND_NEXT_FRESHNESS")
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        evidence = row.get("evidence")
+        old = baseline.get("evidence")
+        _need(isinstance(evidence, dict) and isinstance(old, dict)
+              and evidence.get("status") == "OBSERVE_ONLY"
+              and evidence.get("release") == row.get("release") == baseline.get("release")
+              and isinstance(row.get("release"), str)
+              and re.fullmatch(r"[a-f0-9]{40}", row["release"]) is not None,
+              "BIND_RECOVERY_IDENTITY")
+        units = evidence.get("units")
+        assert isinstance(old, dict)
+        _need(isinstance(units, dict) and len(units) == 10
+              and set(units) == set(old.get("units", {}))
+              and all(isinstance(u, dict) and u.get("dispatch") is False
+                      for u in units.values()), "BIND_RECOVERY_DISPATCH")
+        technical = evidence.get("sub_ws_technical")
+        _need(isinstance(technical, dict) and technical.get("state") == "BLOCKED"
+              and technical.get("reason") == "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"
+              and all(technical.get(k) is False for k in (
+                  "exchange_mutation", "gate_change", "owner_arm_change"))
+              and isinstance(row.get("journal_sha256"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", row["journal_sha256"]) is not None
+              and row["journal_sha256"] == baseline.get("journal_sha256"),
+              "BIND_RECOVERY_JOURNAL")
+        return int(stamp)
+    try:
+        observed = datetime.fromisoformat(row["observed_at"])
+        _need(observed.tzinfo is not None and observed.utcoffset() is not None,
+              "BIND_NEXT_TIMESTAMP")
+        observed_ms = int(observed.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("BIND_NEXT_TIMESTAMP") from exc
+    _need(observed_ms >= int(started * 1000) - 1000
+          and 0 <= stamp - observed_ms <= ttl * 1000, "BIND_NEXT_TIMESTAMP")
+
+    def counts(*keys: str) -> bool:
+        return all(type(row.get(key)) is int and row[key] >= 0 for key in keys)
+
+    if component == "UNIVERSAL_EXIT_SHADOW":
+        _need(row.get("service") == "universal_exit_shadow" and row.get("state") == "RUNNING"
+              and row.get("engine") == "UniversalExitEngine"
+              and row.get("execution_rights") == "NONE"
+              and row.get("consumer_instance_id") == baseline.get("consumer_instance_id")
+              and bool(row.get("consumer_instance_id"))
+              and counts("claimed_count", "blocked_count", "evaluations_recorded")
+              and isinstance(row.get("claimed_positions"), list)
+              and isinstance(row.get("blocked_positions"), list)
+              and len(row["claimed_positions"]) == row["claimed_count"]
+              and len(row["blocked_positions"]) == row["blocked_count"],
+              "BIND_EXIT_SHADOW_CYCLE")
+    elif component == "LIFECYCLE_SUPERVISOR":
+        _need(row.get("service") == "lifecycle_supervisor" and row.get("state") == "RUNNING"
+              and row.get("trading_rights") == "NONE"
+              and counts("projected_events", "opened_faults", "resolved_faults")
+              and isinstance(row.get("active_fault_codes"), list)
+              and isinstance(row.get("critical_delivery"), dict)
+              and isinstance(row.get("exposure_audit"), dict)
+              and isinstance(row.get("protection_audit"), dict)
+              and row.get("exchange_state_max_age_seconds") ==
+              baseline.get("exchange_state_max_age_seconds")
+              and row.get("exit_owner_max_age_seconds") ==
+              baseline.get("exit_owner_max_age_seconds"), "BIND_LIFECYCLE_CYCLE")
+        exposure, protection = row["exposure_audit"], row["protection_audit"]
+        _need(isinstance(exposure.get("state"), str)
+              and isinstance(exposure.get("reasons"), list)
+              and type(exposure.get("unknown_open_count")) is int
+              and type(protection.get("account_read_complete")) is bool
+              and type(protection.get("account_identity_present")) is bool
+              and type(protection.get("positions_checked")) is int
+              and isinstance(protection.get("states"), dict)
+              and len(protection["states"]) == protection["positions_checked"],
+              "BIND_LIFECYCLE_AUDIT")
+    else:
+        # A complete DB scan can legitimately report UNKNOWN exposure.
+        # Do not use missing signed financial evidence as a technical gate.
+        verified = (row.get("state") == "VERIFIED_ACCOUNT_SCAN"
+                    and counts("positions_seen", "exchange_positions_seen",
+                               "opened_faults", "resolved_faults")
+                    and isinstance(row.get("protection_states"), dict))
+        degraded = (row.get("state") == "UNKNOWN" and counts("positions_seen")
+                    and isinstance(row.get("reasons"), list) and bool(row["reasons"])
+                    and all(isinstance(reason, str) for reason in row["reasons"]))
+        _need(row.get("trading_rights") == "NONE" and (verified or degraded),
+              "BIND_SUB_LIFECYCLE_CYCLE")
+    return int(stamp)
+
+
+def _next_monitor_db(dependency: Path, component: str) -> dict[str, Any]:
+    """Read committed evidence as the existing runtime actor; no writer or grant."""
+    _need(component in _NEXT_MONITORS, "BIND_NEXT_MONITOR_SCOPE")
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        return {}
+    code = """
+import json,sys,psycopg
+component,account,connector=sys.argv[1:]
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')"
+        ).fetchone()==("cripta","on")
+    out={}
+    if component in ('LIFECYCLE_SUPERVISOR','ACCOUNT_LIFECYCLE_SUB'):
+        out['events']=conn.execute(
+            "SELECT count(*) FROM runtime.trade_lifecycle_events").fetchone()[0]
+        out['faults']=conn.execute("SELECT count(*) FROM runtime.lifecycle_faults").fetchone()[0]
+    if component=='UNIVERSAL_EXIT_SHADOW':
+        out['observations']=conn.execute(
+            "SELECT count(*) FROM strategy_exit.exit_observations").fetchone()[0]
+        out['decisions']=conn.execute(
+            "SELECT count(*) FROM strategy_exit.exit_decisions").fetchone()[0]
+    if component=='ACCOUNT_LIFECYCLE_SUB':
+        row=conn.execute(
+            "SELECT s.id,extract(epoch from s.observed_at),s.open_positions,"
+            "s.protection_checked_count,s.protection_verified_count "
+            "FROM safety.account_exchange_snapshots s "
+            "JOIN identity.trading_accounts a ON a.trading_account_id=s.trading_account_id "
+            "JOIN identity.account_connectors c ON c.account_connector_id=s.account_connector_id "
+            "AND c.trading_account_id=s.trading_account_id "
+            "WHERE s.trading_account_id=%s AND s.account_connector_id=%s "
+            "AND a.status='ACTIVE' AND c.status='ACTIVE' AND c.retired_at IS NULL "
+            "AND s.source='SIGNED_BYBIT_ACCOUNT_GET' AND s.evidence_status='VERIFIED' "
+            "ORDER BY s.observed_at DESC LIMIT 1",(account,connector)).fetchone()
+        out['signed']=None if row is None else [row[0],int(row[1]*1000),*row[2:]]
+    print(json.dumps(out))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        component, _ACCOUNT_POSITION_SUB, "ac-ec57819f875f1bfd929a382d6dc8a125",
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_NEXT_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict), "BIND_NEXT_DB")
+    return value
+
+
+def _next_monitor_accept(component: str, row: dict[str, Any], db: dict[str, Any],
+                         baseline: dict[str, Any], *, started: float) -> dict[str, Any]:
+    keys = {
+        "UNIVERSAL_EXIT_SHADOW": ("observations", "decisions"),
+        "LIFECYCLE_SUPERVISOR": ("events", "faults"),
+        "ACCOUNT_LIFECYCLE_SUB": ("events", "faults"),
+        "RUNTIME_RECOVERY_SUPERVISOR": (),
+    }[component]
+    _need(all(type(db.get(k)) is int and type(baseline.get(k)) is int
+              and db[k] >= baseline[k] >= 0 for k in keys), "BIND_NEXT_HISTORY")
+    evidence = {k: db[k] for k in keys}
+    if component == "ACCOUNT_LIFECYCLE_SUB":
+        signed, old = db.get("signed"), baseline.get("signed")
+        _need(old is None or (isinstance(old, list) and len(old) == 5
+                              and isinstance(signed, list) and len(signed) == 5
+                              and signed[0] >= old[0]), "BIND_SUB_LIFECYCLE_HISTORY")
+        if row["state"] == "VERIFIED_ACCOUNT_SCAN":
+            _need(isinstance(signed, list) and len(signed) == 5
+                  and all(type(v) is int and v >= 0 for v in signed)
+                  and signed[0] > (old[0] if old is not None else 0)
+                  and signed[1] >= int(started * 1000) - 1000
+                  and 0 <= time.time() - signed[1] / 1000 <= 45
+                  and signed[2] == row["exchange_positions_seen"]
+                  and signed[3] == len(row["protection_states"])
+                  and signed[4] <= signed[3], "BIND_SUB_LIFECYCLE_SIGNED_READ")
+            evidence["signed_snapshot_id"] = signed[0]
+        else:
+            evidence["signed_read"] = "DEGRADED_NOT_VERIFIED"
+    return {"db": evidence, "state": row.get("state", row.get("evidence", {}).get("status")),
+            "open_position_processing": "NOT_CLAIMED_HERE",
+            "financial_readiness": "NOT_CHECKED_HERE"}
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -689,16 +1278,18 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
                "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
                "--property=TimeoutStartSec=25", "/usr/bin/env"]
-    local = ((entry.parents[3] if owner.nested_entry else entry.parent) / "src"
-             if dependency is not None else _LEGACY_RUNTIME / "current" / "src").resolve()
+    root = entry.parents[len(Path(owner.entry).parts) - 1] if owner.nested_entry else entry.parent
+    local = (root / "src" if dependency is not None
+             else owner.legacy_root / "current" / "src").resolve()
     if dependency is not None:
-        pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
-        if owner.local_sources:
-            pythonpath = str(local) + ":" + pythonpath
+        pythonpath = _candidate_pythonpath(owner, root.resolve(), dependency)
         command.extend(["PYTHONPATH=" + pythonpath, str(python), "-B", "-S", "-P"])
     else:
         if owner.local_sources:
-            command.append("PYTHONPATH=" + str(local))
+            paths = [str(local)]
+            if owner.entry_imports:
+                paths.insert(0, str(entry.parent.resolve()))
+            command.append("PYTHONPATH=" + ":".join(paths))
         command.extend(["PYTHONNOUSERSITE=1", str(python), "-B"])
     if owner.component == "BYBIT_LATENCY":
         code = (
@@ -786,6 +1377,8 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for k,x in sys.modules.items() if k.startswith('bybit_workbench'));"
             "print('BIND_IMPORT_PASS')"
         )
+    elif owner.component in _NEXT_OWNERS:
+        code = _next_import_code(owner)
     elif owner.component == "M3_TRADE_ANALYST":
         code = (
             "import runpy,sys,psycopg;"
@@ -1511,6 +2104,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
+    if owner.component in _NEXT_MONITORS:
+        neighbors_to_preserve = _next_monitor_neighbors(owner)
     source_check()
     digest = plan["dependency_digest"]
     _need(dependency == _COMPONENTS / "dependencies" / digest, "BIND_PACKAGE_SCOPE")
@@ -1520,12 +2115,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
     baseline = plan["baseline_commit"]
     git_bytes("merge-base", "--is-ancestor", baseline, commit)
-    legacy = _LEGACY_RUNTIME / "releases" / baseline
-    _need((_LEGACY_RUNTIME / "current").resolve() == legacy
+    legacy = owner.legacy_root / "releases" / baseline
+    _need((owner.legacy_root / "current").resolve() == legacy
           and (legacy / owner.entry).read_bytes() == entry
           and git_bytes("show", baseline + ":" + owner.entry) == entry,
           "BIND_LEGACY_SOURCE")
-    _need(dep._file_digest(legacy / ".venv/bin/python") ==
+    _need(dep._file_digest(owner.python_at(legacy)) ==
           dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
     prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     root = _COMPONENTS / owner.root_name / "releases" / commit
@@ -1605,13 +2200,14 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     prior_pid = int(initial["MainPID"])
     prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
     _need(prior_args == [
-        b"/srv/cripta/runtime/current/.venv/bin/python",
-        ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"),
+        str(owner.python_at(owner.legacy_root / "current")).encode("ascii"),
+        str(owner.legacy_root / "current" / owner.entry).encode("ascii"),
         *(arg.encode("ascii") for arg in owner.argv), b"",
     ], "BIND_PRIOR_ARGV")
-    _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
+    _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
     _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
-    prior_status = _binding_status(owner) if owner.status is not None else {}
+    prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
+                    else _binding_status(owner) if owner.status is not None else {})
     health_before: dict[str, Any] | None = None
     correlator_before: dict[str, Any] | None = None
     m3_before: dict[str, Any] | None = None
@@ -1622,7 +2218,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     shadow_command_before: dict[str, Any] | None = None
     safety_before: dict[str, Any] | None = None
     provenance = ""
-    if owner.component == "BYBIT_LATENCY":
+    next_before: dict[str, Any] | None = None
+    if owner.component in _NEXT_MONITORS:
+        _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
+                             previous=0, baseline=prior_status)
+        next_before = _next_monitor_db(dependency, owner.component)
+    elif owner.component == "BYBIT_LATENCY":
         _need(prior_status.get("state") == "connected" and
               0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
     elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
@@ -1712,6 +2313,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     if safety_before is not None:
         _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
         _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
+    if next_before is not None:
+        _write(backup / "next_monitor_baseline.json", dep.canonical({
+            "status": prior_status, "db": next_before,
+        }), 0, 0o600)
     _syncdir(backup)
     _write(journal, dep.canonical({
         "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -1797,6 +2402,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                         continue
                     value = _opportunity_sample(row, started=started, previous=count,
                                                 baseline=opportunity_before)
+                elif owner.component in _NEXT_MONITORS:
+                    row = _next_monitor_status(owner)
+                    value = _next_monitor_sample(owner.component, row, started=started,
+                                                 previous=count, baseline=prior_status)
                 else:
                     row = _binding_status(owner)
                 if owner.component == "BYBIT_LATENCY":
@@ -1811,7 +2420,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     value = _account_position_sample(row, started=started, previous=count)
                 elif owner.component == "POSITION_SUPERVISOR":
                     value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in (
+                elif owner.component not in _NEXT_MONITORS and owner.component not in (
                     "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
                     "SAFETY_OBSERVER",
                 ):
@@ -1871,6 +2480,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     observed = _position_accept(db, position_before)
                     return {**evidence, "observed_at_epoch_ms": count, "db": db,
                             "open_position_processing": observed}
+                if owner.component in _NEXT_MONITORS:
+                    assert next_before is not None
+                    db = _next_monitor_db(dependency, owner.component)
+                    verified = _next_monitor_accept(owner.component, row, db, next_before,
+                                                    started=started)
+                    return {**evidence, **verified, "completed_ms": count}
                 assert health_before is not None
                 db = _health_db(dependency)
                 _need(db["id"] > health_before["id"]
@@ -1889,6 +2504,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and _unit_bytes(owner, prior) == prior
           and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
     check_neighbors()
+    if owner.component in _NEXT_MONITORS:
+        _next_monitor_sample(owner.component, _next_monitor_status(owner),
+                             started=time.time() - 45, previous=0, baseline=prior_status)
     try:
         record("DEPLOY_STOP_INTENT")
         _ctl("stop", owner.unit)
