@@ -42,6 +42,7 @@ from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import ALLOWED_SYMBOLS, VERSION
 from bybit_workbench.universal_entry.p90l90_scoped_native_codec import original_native_fact
 from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
+    P90ScopedConsumerBlocked,
     consume_pinned_entry_native_batch,
 )
 from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
@@ -615,15 +616,34 @@ def _observe_one(
     dispatch_at = _locked_dispatch_at(writer, pin=pin, source=source, at=at)
     fresh = dispatch_at
     _require_publication_wait_budget(publication_wait_deadline)
-    consumed = consume_pinned_entry_native_batch(
-        writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
-        strategy_id=name, strategy_version=VERSION,
-        entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
-        exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
-        consumer_release_commit=loaded, observed_at=dispatch_at,
-        max_evidence_age=timedelta(seconds=30),
-        on_publication_trade=evaluate,
-    )
+    try:
+        consumed = consume_pinned_entry_native_batch(
+            writer, publication_pin=pin, max_publication_age=_FRESH, source=source,
+            strategy_id=name, strategy_version=VERSION,
+            entry_plan_fingerprint=bundle.entry_plan.entry_plan_fingerprint,
+            exit_plan_fingerprint=bundle.exit_plan.exit_plan_fingerprint,
+            consumer_release_commit=loaded, observed_at=dispatch_at,
+            max_evidence_age=timedelta(seconds=30),
+            on_publication_trade=evaluate,
+        )
+    except P90ScopedConsumerBlocked as exc:
+        # The shared dispatcher refused BEFORE its first callback and rolled
+        # back its savepoint. Keep its bytes and cohort digest unchanged.
+        # Only the exact age/clock refusal can be reconsidered; independently
+        # prove the SAME pin is expired using a new valid database clock.
+        # No decision is accepted here. The outer transaction must roll back
+        # both scopes before the existing bounded retry obtains a newer pin.
+        if str(exc) != "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION":
+            raise
+        _require_publication_wait_budget(publication_wait_deadline)
+        clock = writer.execute("SELECT clock_timestamp()").fetchone()
+        if (clock is None or not isinstance(clock[0], _DATETIME_TYPE)
+                or clock[0].utcoffset() != timedelta(0)
+                or clock[0] < dispatch_at):
+            raise
+        _require_current_dispatch_pin(pin, source=source, at=clock[0])
+        # A fresh pin or unproved clock cannot be reclassified as expiry.
+        raise
     # A sibling projection preserves version=1 by_symbol recovery semantics.
     operator_geometry = _operator_geometry_projection(automata)
     serialized = {

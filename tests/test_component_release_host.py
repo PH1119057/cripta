@@ -19,7 +19,7 @@ def _retained_observer_selector():
     return b'''{
   "schema_version": 3,
   "component": "ENTRY_OBSERVER",
-  "request_sha256": "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770",
+  "request_sha256": "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57",
   "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
   "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
 }
