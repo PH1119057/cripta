@@ -959,3 +959,44 @@ def test_repeat_successor_only_admits_observer_worker_delta():
     paths.add("src/bybit_workbench/universal_entry/p90l90_scoped_native_dispatch.py")
     with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
         observer._successor_source_scope(plan, "2" * 40, git_bytes)
+
+
+def test_terminal_generation_request_and_owned_delta():
+    plan = {**_generation_successor_plan(), "schema_version": 5}
+    assert observer.parse_observer_request(json.dumps(plan).encode()) == plan
+    paths = {
+        observer._WORKER, "tests/test_r06_pg_only_entry_runtime_470.py",
+        "tests/test_r06_financial_promotion_642.py",
+        "tests/test_r06_observer_closed_ref_recovery_865.py",
+        "tests/test_r06_pg_mode_no_legacy_ws_470.py",
+    }
+
+    def git_bytes(*args):
+        return "\n".join(sorted(paths)).encode() if args[0] == "diff" else b"same"
+
+    assert observer._successor_source_scope(plan, "2"*40, git_bytes) == {observer._WORKER}
+    paths.add("operations/monitoring/native_public_trade_source.py")
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+        observer._successor_source_scope(plan, "2"*40, git_bytes)
+
+
+def test_terminal_generation_routes_admission_before_stage(monkeypatch, tmp_path):
+    plan = {**_generation_successor_plan(), "schema_version": 5}
+    raw = json.dumps(plan).encode()
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(exists=lambda: False))
+    monkeypatch.setattr(observer, "component_release_root",
+                        lambda *_: tmp_path / "releases" / plan["payload"])
+
+    def terminal_admit(selected, **kwargs):
+        assert selected == plan
+        raise RuntimeError("TERMINAL_ADMISSION_TEST")
+
+    monkeypatch.setattr(observer, "_terminal_generation_initial", terminal_admit)
+    monkeypatch.setattr(observer, "_prepare_successor",
+                        lambda *_a, **_kw: pytest.fail("stage before terminal admission"))
+    with pytest.raises(RuntimeError, match="TERMINAL_ADMISSION_TEST"):
+        observer.run_observer_release(
+            raw, reviewed_main="2"*40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path, sub="test",
+        )

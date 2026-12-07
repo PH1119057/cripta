@@ -379,7 +379,7 @@ def test_r07_rejects_publication_delay_beyond_signal_freshness():
 
 
 def test_r06_no_exposure_guard_is_bootstrap_only_not_process_restart_gate():
-    source = inspect.getsource(r06_pg_only_entry.run_pg_only)
+    source = inspect.getsource(r06_pg_only_entry._run_pg_only_cycle)
     assert "bootstrap_requires_safety = not _has_durable_decision_checkpoint(writer)" in source
     assert "if not first_cursor_accepted and bootstrap_requires_safety:" in source
     assert "if not bootstrap_requires_safety:" in source

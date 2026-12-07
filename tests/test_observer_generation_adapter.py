@@ -168,7 +168,7 @@ class Scenario:
 
     def stop(self):
         self.fake.calls.append("stop")
-        self.fake.running = False
+        self.fake.running = self.fake.failed = False
 
     def verify(self, *, candidate):
         if candidate:
@@ -207,7 +207,8 @@ class Scenario:
             result["transitions"].append({
                 "strategy_id": p["strategy_id"], "strategy_version": p["strategy_version"],
                 "previous_source_session_id": p["source_session_id"],
-                "source_session_id": session, "previous_consumer_release": "candidate",
+                "source_session_id": session,
+                "previous_consumer_release": p["consumer_release_commit"],
                 "consumer_release_commit": "candidate",
                 "previous_frame_number": p["frame_number"],
                 "previous_frame_index": p["frame_index"],
@@ -579,4 +580,157 @@ def test_epoch_change_after_load_and_durable_recovery_resume(tmp_path, monkeypat
     receipt = s.ledger.read()[1][-1]["evidence"]["receipt"]
     assert receipt["source_session"] == "next" and receipt["identity"] == s.identity
     assert s.fake.calls == ["switch", "reload", "start"]
+    s.assert_history()
+
+
+class TerminalSuccessorScenario(Scenario):
+    """Drive the existing generation rail from a failed, accepted predecessor."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        super().__init__(tmp_path, monkeypatch)
+        self.plan.update(schema_version=5, prior_request_sha256="2"*64,
+                         prior_request_main="3"*40)
+        self.fake.failed = True
+        for rows in (self.old_db["rows"], self.initial["prior"]):
+            for row in rows:
+                row["consumer_release_commit"] = self.plan["baseline"]
+        self.exit_identity = {"ExecMainStatus": "42", "InvocationID": "d"*32}
+        self.predecessor = {
+            "baseline": self.plan["baseline"],
+            "producer": self.plan["producer"],
+            "source_session": self.plan["source_session"],
+            "prior_request_sha256": self.plan["prior_request_sha256"],
+            "manifest_sha256": self.plan["baseline_manifest_sha256"],
+            "prior_journal_sha256": self.plan["retained_journal_sha256"],
+            "snapshot": copy.deepcopy(self.old_db),
+            "accepted_at": (T - timedelta(hours=1)).isoformat(),
+            "terminal_exit": {"code": "R06_UNCLASSIFIED_RUNTIME_EXCEPTION",
+                              "identity": self.exit_identity},
+        }
+        monkeypatch.setattr(observer, "_terminal_generation_prior_path",
+                            lambda *_a, **_kw: self.paths["consumed_journal"])
+        monkeypatch.setattr(observer, "_stopped_fault_identity", self.stopped_fault)
+        # Schema 5 does not have a superseded candidate or deferral receipt.
+        for key in ("historical_journal", "deferred_receipt"):
+            self.paths[key].unlink()
+        self.paths = {"consumed_journal": self.paths["consumed_journal"]}
+        self.original_history = {k: v.read_bytes() for k, v in self.paths.items()}
+
+    def stopped_fault(self, root, accepted_at):
+        assert root == self.prior and accepted_at < self.now
+        if not self.fake.failed:
+            return None
+        return "R06_UNCLASSIFIED_RUNTIME_EXCEPTION", self.exit_identity
+
+    def db(self, root, session, **kwargs):
+        if session == "old":
+            assert root == self.prior and kwargs["terminal_history"] is True
+            return copy.deepcopy(self.old_db)
+        return super().db(root, session, **kwargs)
+
+    def run(self, *, first=False):
+        admission = None
+        if first:
+            admission = {"retained": self.old_db, "initial": self.initial,
+                         "neighbors": self.neighbors, "predecessor": self.predecessor}
+        return observer._run_fresh_observer_generation(
+            self.ledger, raw=self.raw, plan=self.plan, root=self.root,
+            reviewed_main="reviewed-main", git_bytes=self.git,
+            source_check=lambda: None, state_root=self.state_root, sub="sub",
+            timing=observer.ReleaseTiming(startup_seconds=660, sample_seconds=30),
+            admission=admission,
+        )
+
+
+def test_terminal_successor_one_stop_then_fresh_epoch_no_adoption(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    assert s.run(first=True) == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    assert s.fake.calls == ["stop", "switch", "reload"]
+    assert s.phases().count("GENERATION_FAILED_PRIOR_STOP_INTENT") == 1
+    assert "SUCCESSOR_ADOPTED" not in s.phases()
+    s.ready = True
+    assert s.run() == "COMPONENT_RUNTIME_ACCEPTED"
+    assert s.fake.calls == ["stop", "switch", "reload", "start"]
+    receipt = s.ledger.read()[1][-1]["evidence"]["receipt"]
+    assert receipt["historical_session"] == "old" and receipt["source_session"] == "new"
+    assert receipt["stability_seconds"] >= 1800
+    assert {r["previous_consumer_release"] for r in receipt["transitions"]} == {"previous"}
+    assert {r["consumer_release_commit"] for r in receipt["last_checkpoints"]} == {"candidate"}
+    assert s.run() == "COMPONENT_ALREADY_ACCEPTED"
+    s.assert_history()
+
+
+def test_terminal_successor_rollback_does_not_restart_failed_predecessor(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    s.ready = s.fault = True
+    assert s.run(first=True) == "COMPONENT_GENERATION_ROLLED_BACK"
+    assert s.fake.calls == ["stop", "switch", "reload", "start", "stop", "rollback", "reload"]
+    assert s.fake.disk == s.fake.manager == s.fake.old and not s.fake.running
+    assert s.run() == "COMPONENT_GENERATION_ROLLED_BACK"
+    s.assert_history()
+
+
+def test_terminal_successor_refuses_changed_failed_invocation(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    s.exit_identity = {"ExecMainStatus": "42", "InvocationID": "e"*32}
+    with pytest.raises(RuntimeError, match="TERMINAL_PREDECESSOR_EXIT_DRIFT"):
+        s.run(first=True)
+    assert s.fake.calls == []
+    s.assert_history()
+
+
+def test_terminal_successor_reconciles_new_epoch_without_process_restart(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    s.ready = True
+    record = s.ledger.record
+
+    def interrupted(phase, **evidence):
+        record(phase, **evidence)
+        if phase == "GENERATION_STABILITY_SAMPLE":
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s.ledger, "record", interrupted)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    monkeypatch.setattr(s.ledger, "record", record)
+    _, events = s.ledger.read()
+    last = events[-1]["evidence"]["checkpoint"]
+    terminal = {
+        "source": ["new", "producer", "GAP"], "ended_at": s.now.isoformat(),
+        "history": copy.deepcopy(s.initial["history"]),
+        "rows": copy.deepcopy(last["rows"]), "transitions": copy.deepcopy(last["transitions"]),
+    }
+    identity = s.invocation_read(s.root)
+    s.session = "next"
+    s.initial["source"] = ["next", "producer", "ACTIVE"]
+    s.initial["prior"] = [
+        {**row, "source_state": "GAP", "ended_at": terminal["ended_at"]}
+        for row in terminal["rows"]
+    ]
+    s.initial["history"]["checkpoints"] = "includes-new-terminal"
+    s.initial["history"]["transitions"] = "includes-new-terminal"
+
+    def recovery_db(root, session, old_session):
+        assert session == "next" and old_session == "new"
+        return {**s.db(root, session), "recovery": copy.deepcopy(terminal)}
+
+    monkeypatch.setattr(observer, "_generation_recovery_db", recovery_db)
+    monkeypatch.setattr(observer, "_generation_restart_proof",
+                        lambda *_a: pytest.fail("same PID does not require a restart"))
+    s.bootstrapped = False
+    assert s.run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    assert s.invocation_read(s.root) == identity
+    assert "GENERATION_RECOVERY_VERIFIED" not in s.phases()
+    s.sleep(300)
+    s.fence = s.now
+    s.bootstrapped = True
+    start = s.elapsed
+    assert s.run() == "COMPONENT_RUNTIME_ACCEPTED"
+    assert s.elapsed - start >= 1800
+    assert s.invocation_read(s.root) == identity
+    recovered = next(event["evidence"] for event in s.ledger.read()[1]
+                     if event["phase"] == "GENERATION_RECOVERY_VERIFIED")
+    assert recovered["recovery_kind"] == "SAME_PROCESS_EPOCH"
+    assert recovered["restart"] is None
+    assert s.fake.calls == ["stop", "switch", "reload", "start"]
     s.assert_history()

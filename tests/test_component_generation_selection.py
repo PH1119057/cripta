@@ -226,3 +226,44 @@ class GenerationTests(unittest.TestCase):
         ):
             with self.subTest(phases=phases), self.assertRaises(runtime.ComponentTransitionBlocked):
                 runtime.generation_progress(phases)
+
+
+class FailedPriorSelectionTests(unittest.TestCase):
+    def test_failed_prior_needs_exact_proof_and_durable_stop_intent(self):
+        f = FakeGeneration()
+        f.failed = True
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "INTENT_REQUIRED"):
+            f.select()
+        self.assertEqual(f.calls, [])
+        self.assertEqual(f.events, [])
+
+        def stop():
+            self.assertEqual(f.events[-1], "GENERATION_FAILED_PRIOR_STOP_INTENT")
+            f.calls.append("stop")
+            f.failed = False
+
+        f.io.stop_owned = stop
+        f.io.prove_stopped = lambda: self.assertFalse(f.failed)
+        state = runtime.select_component_generation(
+            f.io, boot_state="enabled", record=f.events.append,
+            intent_exists=False, selected_committed=False,
+            verify_failed_prior=lambda: self.assertTrue(f.failed),
+        )
+        self.assertFalse(state.running)
+        self.assertEqual(f.calls, ["stop", "switch", "reload"])
+        self.assertTrue(runtime.generation_progress(f.events).selected_committed)
+
+    def test_failed_prior_denied_proof_prevents_all_physical_calls(self):
+        f = FakeGeneration()
+        f.failed = True
+
+        def refuse():
+            raise RuntimeError("FAILED_PRIOR_IDENTITY_DRIFT")
+
+        with self.assertRaisesRegex(RuntimeError, "FAILED_PRIOR_IDENTITY_DRIFT"):
+            runtime.select_component_generation(
+                f.io, boot_state="enabled", record=f.events.append,
+                intent_exists=False, selected_committed=False, verify_failed_prior=refuse,
+            )
+        self.assertEqual(f.calls, [])
+        self.assertEqual(f.events, ["GENERATION_SELECTION_INTENT"])

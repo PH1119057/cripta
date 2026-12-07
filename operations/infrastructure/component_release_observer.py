@@ -217,7 +217,9 @@ def parse_observer_request(raw: bytes) -> dict[str, Any]:
     plan = json.loads(raw)
     _need(isinstance(plan, dict) and type(plan.get("schema_version")) is int
           and plan.get("component") == "ENTRY_OBSERVER", "OBSERVER_REQUEST_FIELDS")
-    if plan["schema_version"] == 4:
+    # Schema 5 requests a new future-only generation from a terminal GAP;
+    # schema 4 remains the existing same-ACTIVE-epoch bridge.
+    if plan["schema_version"] in (4, 5):
         _need(set(plan) == _GENERATION_SUCCESSOR_FIELDS
               and all(isinstance(plan[k], str) and re.fullmatch(r"[a-f0-9]{40}", plan[k])
                       for k in ("payload", "baseline", "producer", "prior_request_main"))
@@ -974,6 +976,18 @@ def _successor_source_scope(
     """Exact reviewed Observer closure; never import unrelated main changes."""
     delta = set(git_bytes("diff", "--no-renames", "--name-only",
                          plan["baseline"], plan["payload"], "--").decode().splitlines())
+    if plan["schema_version"] == 5:
+        reviewed = {
+            _WORKER, "tests/test_r06_pg_only_entry_runtime_470.py",
+            "tests/test_r06_financial_promotion_642.py",
+            "tests/test_r06_observer_closed_ref_recovery_865.py",
+            "tests/test_r06_pg_mode_no_legacy_ws_470.py",
+        }
+        _need(delta == reviewed and all(
+            git_bytes("show", plan["payload"] + ":" + p)
+            == git_bytes("show", main + ":" + p) for p in reviewed
+        ), "OBSERVER_SUCCESSOR_SOURCE_SCOPE")
+        return {_WORKER}
     current = plan["schema_version"] == 4
     closure_delta = {_WORKER, _RESUME} if plan["schema_version"] in (3, 4) else {_WORKER}
     test = ("tests/test_r06_scoped_resume_470.py" if current
@@ -1375,10 +1389,10 @@ class _GenerationUpstreamDeferred(RuntimeError):
     """Known dependency/read failure, never a candidate regression."""
 
 
-def _generation_failure_deferral(
+def _stopped_fault_identity(
     root: Path, cutover: datetime,
 ) -> tuple[str, dict[str, str]] | None:
-    """Only a proved stopped worker's typed functional refusal is deferred."""
+    """Read actual stopped invocation; no claim about cause or readiness."""
     raw = ObserverUnitBindings._ctl(
         "show", _UNIT, "-p", "Id", "-p", "ActiveState", "-p", "SubState",
         "-p", "MainPID", "-p", "ExecMainCode", "-p", "ExecMainStatus", "-p", "ExecMainPID",
@@ -1405,7 +1419,20 @@ def _generation_failure_deferral(
             and cutover <= gap.stamp(status["updated_at"]) <= datetime.now(UTC)):
         return None
     code = str(status.get("reason", "")).rsplit(":", 1)[-1]
-    return (code, state) if code in {
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{2,139}", code) is None:
+        return None
+    return code, state
+
+
+def _generation_failure_deferral(
+    root: Path, cutover: datetime,
+) -> tuple[str, dict[str, str]] | None:
+    """Only a proved stopped worker's typed functional refusal is deferred."""
+    observed = _stopped_fault_identity(root, cutover)
+    if observed is None:
+        return None
+    code, _state = observed
+    return observed if code in {
         "R06_OPEN_OR_PENDING_OR_ARMED_CANNOT_CUTOVER",
         "R06_NEW_5M_BOOTSTRAP_TIMEOUT",
         "R06_NEW_PUBLICATION_UNVERIFIED",
@@ -1686,6 +1713,7 @@ def admit_stopped_generation_predecessor(
     git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
     retained_admission: dict[str, Any] | None = None,
     backup_root: Path | None = None, manifest_sha: str | None = None,
+    terminal_history: bool = False,
 ) -> dict[str, Any]:
     """Read-only successor admission, under the existing controller release lock.
 
@@ -1779,9 +1807,21 @@ def admit_stopped_generation_predecessor(
 
     stopped()
     session = receipt["session"] if repeated else receipt["source_session"]
-    observed = _db(root, session, include_bridges=True)
+    terminal_fault = None
+    if terminal_history:
+        terminal_fault = _stopped_fault_identity(root, accepted_at)
+        _need(terminal_fault is not None, "OBSERVER_TERMINAL_PREDECESSOR_EXIT")
+        source = _read_probe(root, _RETAINED_SOURCE_PROBE.replace(
+            "__PINNED_SOURCE_SESSION__", json.dumps(session),
+        ))
+        _need(_retained_source_terminal_gap(source, session, plan["producer"]),
+              "OBSERVER_TERMINAL_PREDECESSOR_GAP")
+    observed = _db(root, session, include_bridges=True,
+                   **({"terminal_history": True} if terminal_history else {}))
     extra = ({"bootstrap_payload": saved["bootstrap_payload"],
               "start_intent_at": saved["start_intent_at"]} if repeated else {})
+    if terminal_history:
+        extra["historical_terminal"] = True
     # An earlier admission may be reused only from the protected backup
     # bound to this successor's journal. Actual stopped ownership and exact
     # predecessor bytes still have to be proved. The caller separately
@@ -1798,9 +1838,14 @@ def admit_stopped_generation_predecessor(
     )
     source_check()
     stopped()
-    confirmed = _db(root, session, include_bridges=True)
+    confirmed = _db(root, session, include_bridges=True,
+                    **({"terminal_history": True} if terminal_history else {}))
+    if terminal_history:
+        _need(_stopped_fault_identity(root, accepted_at) == terminal_fault,
+              "OBSERVER_TERMINAL_PREDECESSOR_EXIT_DRIFT")
     for actual in (observed, confirmed):
-        _need(actual["source"] == [session, plan["producer"], "ACTIVE"]
+        _need(actual["source"] == [session, plan["producer"],
+                                   "GAP" if terminal_history else "ACTIVE"]
               and actual["owner_count"] == actual["observer_locks"] == 0
               and not actual["owner_pids"], "OBSERVER_PREDECESSOR_CURRENT_OWNER")
     if retained_admission is None:
@@ -1823,10 +1868,77 @@ def admit_stopped_generation_predecessor(
              "original_cutover": receipt["original_cutover"] if repeated else receipt["cutover"]}
     if repeated:
         proof.update(predecessor_kind="RETAINED", bootstrap_payload=saved["bootstrap_payload"])
+    if terminal_history:
+        assert terminal_fault is not None
+        proof.update(terminal_exit={"code": terminal_fault[0], "identity": terminal_fault[1]},
+                     accepted_at=accepted_at.isoformat())
     _need(retained_admission is None or proof == retained_admission,
           "OBSERVER_PREDECESSOR_SAVED_ADMISSION_DRIFT")
     return proof
 
+
+
+def _terminal_generation_prior_path(
+    plan: dict[str, Any], *, state_root: Path, git_bytes: Callable[..., bytes],
+) -> Path:
+    raw = git_bytes("show", plan["prior_request_main"] + ":" + _REQUEST)
+    prior = parse_observer_request(raw)
+    _need(_hash(raw) == plan["prior_request_sha256"] and prior["payload"] == plan["baseline"]
+          and prior["producer"] == plan["producer"], "OBSERVER_TERMINAL_PRIOR_REQUEST")
+    if prior["schema_version"] == 4:
+        return state_root / ("observer-component-" + _hash(raw) + ".jsonl")
+    return ComponentGenerationJournal(state_root, raw).path
+
+
+def _terminal_generation_initial(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, sub: str,
+) -> dict[str, Any]:
+    """Before staging: prove accepted old owner, terminal lineage and a fresh empty epoch."""
+    proof = admit_stopped_generation_predecessor(
+        baseline=plan["baseline"], prior_request_main=plan["prior_request_main"],
+        reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+        state_root=state_root, backup_root=backup_root,
+        manifest_sha=plan["baseline_manifest_sha256"], terminal_history=True,
+    )
+    _need(all(proof[key] == plan[key] for key in (
+        "baseline", "prior_request_sha256", "producer", "source_session",
+    )) and proof["manifest_sha256"] == plan["baseline_manifest_sha256"],
+          "OBSERVER_TERMINAL_PREDECESSOR_SCOPE")
+    prior_path = _terminal_generation_prior_path(plan, state_root=state_root, git_bytes=git_bytes)
+    _protected(prior_path)
+    _need(_hash(prior_path.read_bytes()) == proof["prior_journal_sha256"],
+          "OBSERVER_TERMINAL_PRIOR_JOURNAL")
+    prior = component_release_root("ENTRY_OBSERVER", plan["baseline"])
+    old = plan["source_session"]
+    source = _read_probe(prior, _RETAINED_SOURCE_PROBE.replace(
+        "__PINNED_SOURCE_SESSION__", json.dumps(old),
+    ))
+    _need(_retained_source_terminal_gap(source, old, plan["producer"]),
+          "OBSERVER_TERMINAL_PREDECESSOR_GAP")
+    target = next(row[0] for row in source["rows"] if row[2] == "ACTIVE")
+    _need(re.fullmatch(r"[a-f0-9]{32}", target) is not None,
+          "OBSERVER_TERMINAL_SUCCESSOR_SESSION")
+    # Both generations in ONE repeatable-read snapshot. Do not infer old
+    # history from a current publication or use its old causal state as seed.
+    fresh = _generation_recovery_db(prior, target, old)
+    historical_epoch = fresh.pop("recovery")
+    terminal = proof["snapshot"]
+    _need(all(historical_epoch[key] == terminal[key] for key in (
+        "source", "rows", "transitions", "history",
+    )) and all(gap.stamp(row["checked_at"]) <= gap.stamp(historical_epoch["ended_at"])
+               for row in terminal["rows"]), "OBSERVER_TERMINAL_CHECKPOINT_DRIFT")
+    gap.validate_fresh_generation_baseline(
+        fresh, terminal, session=target, previous_session=old,
+        producer=plan["producer"], payload=plan["baseline"],
+    )
+    _need(not fresh["owner_pids"] and not terminal["owner_pids"],
+          "OBSERVER_TERMINAL_OWNER_PRESENT")
+    _socket_preflight()
+    neighbors = _protected_neighbors(sub)
+    source_check()
+    return {"retained": terminal, "initial": fresh, "neighbors": neighbors,
+            "predecessor": proof}
 
 
 def _run_fresh_observer_generation(
@@ -1836,7 +1948,10 @@ def _run_fresh_observer_generation(
     timing: ReleaseTiming, admission: dict[str, Any] | None = None,
 ) -> str:
     """Same permanent rail, new epoch evidence; never replays historical adoption."""
-    paths = _generation_history_paths(root, state_root, _hash(raw))
+    terminal_successor = plan["schema_version"] == 5
+    paths = ({"consumed_journal": _terminal_generation_prior_path(
+        plan, state_root=state_root, git_bytes=git_bytes,
+    )} if terminal_successor else _generation_history_paths(root, state_root, _hash(raw)))
     prior_root = root.parent / plan["baseline"]
     old = (prior_root / "pinned_observer.service").read_bytes()
     staged_main = _existing_stage_main(root, raw, reviewed_main, git_bytes)
@@ -1846,8 +1961,9 @@ def _run_fresh_observer_generation(
         "ENTRY_OBSERVER", plan["baseline"], prior_manifest_sha256=plan["baseline_manifest_sha256"],
     )
     history = _generation_history_hashes(paths)
-    deferred = json.loads(paths["deferred_receipt"].read_bytes())
-    _need(deferred["schema"] == "COMPONENT_ACTIVATION_DEFERRED_V2"
+    deferred = {} if terminal_successor else json.loads(paths["deferred_receipt"].read_bytes())
+    if not terminal_successor:
+        _need(deferred["schema"] == "COMPONENT_ACTIVATION_DEFERRED_V2"
           and deferred["request_sha256"] == _hash(raw)
           and deferred["package_commit"] == root.name
           and deferred["selected_commit"] == plan["baseline"]
@@ -1864,15 +1980,26 @@ def _run_fresh_observer_generation(
     }
     if admission is not None:
         _need(not ledger.exists(), "OBSERVER_GENERATION_DUPLICATE_ADMISSION")
-        _need(deferred["retained_checkpoint_sha256"] ==
-              _generation_snapshot_hash(admission["retained"]), "OBSERVER_GENERATION_RETAINED_HASH")
+        if not terminal_successor:
+            _need(deferred["retained_checkpoint_sha256"] ==
+                  _generation_snapshot_hash(admission["retained"]), "OBSERVER_GENERATION_RETAINED_HASH")
         ledger.create({**immutable, **admission, "reviewed_main": reviewed_main,
                        "boot_state": _generation_boot_state(),
                        "cutover": datetime.now(UTC).isoformat()})
     saved, events = ledger.read()
-    _need(all(saved[k] == v for k, v in immutable.items())
-          and deferred["retained_checkpoint_sha256"] ==
-          _generation_snapshot_hash(saved["retained"]), "OBSERVER_GENERATION_ADMISSION_DRIFT")
+    _need(all(saved[k] == v for k, v in immutable.items()), "OBSERVER_GENERATION_ADMISSION_DRIFT")
+    if terminal_successor:
+        proof = saved["predecessor"]
+        _need(all(proof[key] == plan[key] for key in (
+            "baseline", "prior_request_sha256", "producer", "source_session",
+        )) and proof["manifest_sha256"] == plan["baseline_manifest_sha256"]
+              and proof["prior_journal_sha256"] == history["consumed_journal"]
+              and proof["snapshot"] == saved["retained"]
+              and isinstance(proof.get("terminal_exit"), dict),
+              "OBSERVER_TERMINAL_GENERATION_ADMISSION_DRIFT")
+    else:
+        _need(deferred["retained_checkpoint_sha256"] ==
+              _generation_snapshot_hash(saved["retained"]), "OBSERVER_GENERATION_ADMISSION_DRIFT")
     git_bytes("merge-base", "--is-ancestor", saved["reviewed_main"], reviewed_main)
     _need(git_bytes("show", saved["reviewed_main"] + ":" + _REQUEST) == raw,
           "OBSERVER_GENERATION_REQUEST_DRIFT")
@@ -1882,18 +2009,19 @@ def _run_fresh_observer_generation(
     neighbors = saved["neighbors"]
     boot_state = saved["boot_state"]
     progress = generation_progress([row["phase"] for row in events])
+    previous_release = plan["baseline"] if terminal_successor else root.name
 
     def validate_repin(candidate: dict[str, Any], prior: dict[str, Any]) -> None:
         gap.validate_fresh_generation_baseline(
             candidate, saved["retained"], session=candidate["source"][0],
-            previous_session=plan["source_session"], producer=producer, payload=root.name,
+            previous_session=plan["source_session"], producer=producer, payload=previous_release,
         )
         _need(candidate["history"] == prior["history"] and candidate["prior"] == prior["prior"],
               "OBSERVER_GENERATION_REPIN_HISTORY_DRIFT")
 
     gap.validate_fresh_generation_baseline(
         initial, saved["retained"], session=initial["source"][0],
-        previous_session=plan["source_session"], producer=producer, payload=root.name,
+        previous_session=plan["source_session"], producer=producer, payload=previous_release,
     )
     previous = initial
     invocation_cutover = cutover
@@ -2056,9 +2184,21 @@ def _run_fresh_observer_generation(
         _need(current["restarts"] == 0 and not progress.accepted,
               "OBSERVER_GENERATION_UNATTESTED_RESTART")
     expected_run = current
+    def verify_failed_prior() -> None:
+        # The manager's exact failed invocation must match the saved immutable
+        # admission. A different failure is not permission to stop it.
+        proof = saved["predecessor"]
+        fault = _stopped_fault_identity(prior_root, gap.stamp(proof["accepted_at"]))
+        _need(fault is not None and {"code": fault[0], "identity": fault[1]} == proof["terminal_exit"],
+              "OBSERVER_TERMINAL_PREDECESSOR_EXIT_DRIFT")
+        actual = _db(prior_root, plan["source_session"], include_bridges=True, terminal_history=True)
+        _need(gap.retained_db_matches(actual, saved["retained"]),
+              "OBSERVER_TERMINAL_PREDECESSOR_CHECKPOINT_DRIFT")
+
     selected = select_component_generation(
         binding, boot_state=boot_state, record=record,
         intent_exists=progress.intent_exists, selected_committed=progress.selected_committed,
+        **({"verify_failed_prior": verify_failed_prior} if terminal_successor else {}),
     )
     if progress.failed_start_reconciled and not selected.running:
         reconciled = next(row for row in reversed(events)
@@ -2068,10 +2208,20 @@ def _run_fresh_observer_generation(
               and reconciled["phase"] == "GENERATION_START_RECONCILED:" + observed[0]
               and reconciled["evidence"]["exit_identity"] == observed[1],
               "OBSERVER_GENERATION_RECONCILED_INVOCATION_DRIFT")
-    if restart is not None:
+    # The new worker can recover a decision epoch without a systemd restart.
+    # On a resumed release, prove the SAME invocation and the new terminal
+    # lineage, instead of requiring an artificial PID change.
+    in_process = False
+    current_source: dict[str, Any] | None = None
+    if (terminal_successor and restart is None and current is not None
+            and current == anchor and progress.loaded_observed):
+        current_source = _read_probe(root, _SOURCE_PROBE)
+        in_process = current_source.get("session") != session
+    if restart is not None or in_process:
         assert current is not None
-        restarted_at = datetime.fromtimestamp(restart["started_us"]/1_000_000, tz=UTC)
-        source = _read_probe(root, _SOURCE_PROBE)
+        restarted_at = (datetime.fromtimestamp(restart["started_us"]/1_000_000, tz=UTC)
+                        if restart is not None else invocation_cutover)
+        source = current_source if current_source is not None else _read_probe(root, _SOURCE_PROBE)
         target = source["session"]
         _need(source["source_commit"] == producer and source["state"] == "ACTIVE"
               and source["advisory_owner_count"] == 1, "OBSERVER_GENERATION_RECOVERY_SOURCE")
@@ -2115,6 +2265,7 @@ def _run_fresh_observer_generation(
         if not progress.accepted:
             ledger.record("GENERATION_RECOVERY_VERIFIED", snapshot=recovered,
                           invocation=current, restart=restart,
+                          recovery_kind="SAME_PROCESS_EPOCH" if in_process else "AUTOMATIC_RESTART",
                           restarted_at=restarted_at.isoformat())
         if target != session:
             initial = {k: v for k, v in recovered.items() if k != "recovery"}
@@ -2391,11 +2542,21 @@ def run_observer_release(
     root = component_release_root("ENTRY_OBSERVER", plan["payload"])
     generation = ComponentGenerationJournal(state_root, raw)
     if generation.exists():
-        _need(plan["schema_version"] in (2, 3), "OBSERVER_GENERATION_REQUEST_SCOPE")
+        _need(plan["schema_version"] in (2, 3, 5), "OBSERVER_GENERATION_REQUEST_SCOPE")
         return _run_fresh_observer_generation(
             generation, raw=raw, plan=plan, root=root, reviewed_main=reviewed_main,
             git_bytes=git_bytes, source_check=source_check, state_root=state_root,
             sub=sub, timing=timing,
+        )
+    if plan["schema_version"] == 5:
+        admission = _terminal_generation_initial(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+            state_root=state_root, backup_root=backup_root, sub=sub,
+        )
+        return _run_fresh_observer_generation(
+            generation, raw=raw, plan=plan, root=root, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            sub=sub, timing=timing, admission=admission,
         )
     owner = root.parent.parent
     journal = state_root / ("observer-component-" + _hash(raw) + ".jsonl")

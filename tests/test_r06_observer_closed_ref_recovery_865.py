@@ -223,6 +223,8 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
             return BASE + timedelta(seconds=second)
 
     class Connection:
+        info = SimpleNamespace(transaction_status=worker.psycopg.pq.TransactionStatus.IDLE)
+
         def __enter__(self) -> Any:
             return self
 
@@ -305,6 +307,14 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     )
     monkeypatch.setattr(worker, "_has_durable_decision_checkpoint", lambda *_a: True)
     monkeypatch.setattr(worker, "_one_pin", one_pin)
+    gap_checks = []
+
+    def no_terminal_gap(db, session, producer):
+        assert db is readonly
+        gap_checks.append((session, producer))
+        return False
+
+    monkeypatch.setattr(worker, "_confirmed_terminal_gap", no_terminal_gap)
     monkeypatch.setattr(worker, "_checkpoints", lambda *_a, **_kw: [
         (n, worker.VERSION, EPOCH, COMMIT) for n in worker._STRATEGIES
     ])
@@ -321,6 +331,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
             loaded_commit=COMMIT, dsn="fake", write_status=lambda **s: statuses.append(s),
         )
     assert owner_acquisitions == 1
+    assert gap_checks == ([(EPOCH, COMMIT)] if mode == "new_epoch" else [])
     assert all(s["fact_source_id"] == BYBIT_PUBLIC_MARKET_SOURCE_ID for s in statuses)
     degraded = [s for s in statuses if s["state"] == "DEGRADED_WAITING_CLOSED_REF"]
     assert degraded
