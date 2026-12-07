@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 # Isolated script invocation avoids importing from the mutable source checkout.
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v2')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'storage_retention/binding.py', 'storage_retention/entrypoint.py',
