@@ -793,6 +793,8 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
         return _parse_private_dependency_request(row, raw)
     if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_EXIT":
         return _parse_exit_dependency_request(row, raw)
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_MARKET_SOURCE":
+        return _parse_native_dependency_request(raw)
     required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
@@ -2424,6 +2426,8 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
           "BIND_BATCH_SCOPE")
     if any(plan["component"] == "EXIT" for plan in plans):
         _need(len(plans) == 1, "BIND_EXIT_INDEPENDENT_SCOPE")
+    if any(plan["component"] == "MARKET_SOURCE" for plan in plans):
+        _need(len(plans) == 1, "BIND_NATIVE_INDEPENDENT_SCOPE")
     if any(plan["component"] == "PRIVATE_RUNTIME" for plan in plans):
         _need(tuple(plan["component"] for plan in plans)
               == ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME")
@@ -2499,6 +2503,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                 status = _bind_private_dependency_locked(
                     member, entry_sub_raw=members[1], reviewed_main=reviewed_main,
                     git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
+            elif parse_binding_request(member)["component"] == "MARKET_SOURCE":
+                status = _bind_native_dependency_locked(
+                    member, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=reviewed_check, state_root=state_root,
                     backup_root=backup_root, dependency=dependency,
                 )
             else:
@@ -2913,6 +2923,415 @@ def _native_retention_drained(timer: dict[str, str], job: dict[str, str]) -> Non
           and job.get("SubState") == "dead"
           and job.get("UnitFileState") == "disabled"
           and job.get("Job") in ("", "0"), "BIND_NATIVE_RETENTION_DRAIN_UNVERIFIED")
+
+
+
+def _native_retention_topology(source: dict[str, str], timer: dict[str, str],
+                               job: dict[str, str]) -> None:
+    """Only the exact disabled timer may be drained; never stop its worker."""
+    for fields, unit, edges in (
+        (source, _NATIVE_UNIT, {"ConsistsOf": _NATIVE_RETENTION_TIMER}),
+        (timer, _NATIVE_RETENTION_TIMER, {"PartOf": _NATIVE_UNIT}),
+        (job, _NATIVE_RETENTION_SERVICE, {}),
+    ):
+        _need(fields.get("Id") == unit
+              and all(fields.get(key) == edges.get(key, "") for key in _STOP_EDGES),
+              "BIND_NATIVE_RETENTION_STOP_GRAPH")
+    _need(_NATIVE_RETENTION_TIMER in source.get("Wants", "").split()
+          and timer.get("Triggers", "").split() == [_NATIVE_RETENTION_SERVICE]
+          and timer.get("UnitFileState") == job.get("UnitFileState") == "disabled"
+          and job.get("ActiveState") in ("inactive", "activating", "active")
+          and timer.get("Job") in ("", "0")
+          and timer.get("ActiveState") in ("active", "inactive"),
+          "BIND_NATIVE_RETENTION_SCOPE")
+
+
+def _native_retention_read() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    from component_release_host import _ctl
+
+    def read(unit: str) -> dict[str, str]:
+        keys = ("Id", "Wants", "Triggers", "ActiveState", "SubState", "Job",
+                "UnitFileState", *_STOP_EDGES)
+        raw = _ctl("show", unit, *(part for key in keys for part in ("-p", key)))
+        fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        _need(set(fields) == set(keys), "BIND_NATIVE_RETENTION_READ")
+        return fields
+
+    source, timer, job = (read(unit) for unit in (
+        _NATIVE_UNIT, _NATIVE_RETENTION_TIMER, _NATIVE_RETENTION_SERVICE,
+    ))
+    _native_retention_topology(source, timer, job)
+    return source, timer, job
+
+
+def _native_retention_drain(record: Callable[..., None], *, deadline: float) -> None:
+    from component_release_host import _ctl
+
+    _, timer, _ = _native_retention_read()
+    if timer["ActiveState"] == "active":
+        record("NATIVE_RETENTION_TIMER_STOP_INTENT")
+        _ctl("stop", _NATIVE_RETENTION_TIMER)
+    while True:
+        _, timer, job = _native_retention_read()
+        _need(timer["ActiveState"] == "inactive" and timer["SubState"] == "dead",
+              "BIND_NATIVE_RETENTION_TIMER_NOT_STOPPED")
+        if job["ActiveState"] == "inactive" and job["Job"] in ("", "0"):
+            _native_retention_drained(timer, job)
+            record("NATIVE_RETENTION_DRAINED")
+            return
+        _need(time.monotonic() < deadline, "BIND_NATIVE_RETENTION_DRAIN_TIMEOUT")
+        time.sleep(2)
+
+
+def _native_retention_restored() -> None:
+    _, timer, _ = _native_retention_read()
+    _need(timer["ActiveState"] == "active"
+          and timer["SubState"] in ("waiting", "running", "elapsed"),
+          "BIND_NATIVE_RETENTION_RESTORE")
+
+
+_NATIVE_IMPORT = r"""
+import json,runpy,socket,sys
+from pathlib import Path
+import psycopg,websocket
+def blocked(*args,**kwargs):
+    raise RuntimeError('NATIVE_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+psycopg.connect=blocked
+psycopg.Connection.connect=blocked
+root,site=map(Path,sys.argv[1:3])
+for mod in (psycopg,websocket):
+    assert Path(mod.__file__).resolve().is_relative_to(site)
+m=runpy.run_path(str(root/'operations/monitoring/native_public_trade_source.py'),
+                 run_name='dependency_import_probe')
+assert callable(m['main']) and callable(m['_persist_frame'])
+for name,mod in tuple(sys.modules.items()):
+    if name.startswith('bybit_workbench') and getattr(mod,'__file__',None):
+        assert Path(mod.__file__).resolve().is_relative_to(root/'src')
+print(json.dumps({'python':list(sys.version_info[:3]),'pq':psycopg.pq.version(),
+                  'psycopg':psycopg.__version__,'websocket':websocket.__version__}))
+"""
+
+
+def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
+    _need(dep._file_digest(root / ".venv/bin/python") ==
+          dep._file_digest(dependency / dep._PYTHON), "BIND_NATIVE_RESTART_PYTHON")
+    results = []
+    for candidate in (False, True):
+        site = (dependency / "usr/lib/python3.12/site-packages" if candidate
+                else root / ".venv/lib/python3.12/site-packages")
+        python = dependency / dep._LAUNCHER if candidate else root / ".venv/bin/python"
+        paths = [str(root / "src"), str(root)]
+        if candidate:
+            paths.append(str(site))
+        result = subprocess.run([
+            "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+            "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+            "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+            "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+            "--property=PrivateNetwork=yes", "--property=TimeoutStartSec=25",
+            "--property=WorkingDirectory=" + str(root), "/usr/bin/env",
+            "PYTHONPATH=" + ":".join(paths), "PYTHONNOUSERSITE=1",
+            "CRIPTA_RELEASE_COMMIT=" + commit, str(python), "-B",
+            *(["-S", "-P"] if candidate else []), "-c", _NATIVE_IMPORT,
+            str(root), str(site),
+        ], capture_output=True, text=True, timeout=30,
+           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+        _need(result.returncode == 0 and len(result.stdout) <= 8192, "BIND_NATIVE_IMPORT")
+        row = json.loads(result.stdout)
+        _need(isinstance(row, dict) and set(row) == {"python", "pq", "psycopg", "websocket"}
+              and row["python"][:2] == [3, 12] and type(row["pq"]) is int
+              and row["pq"] > 0, "BIND_NATIVE_IMPORT_RESULT")
+        results.append(row)
+    _need(results[0] == results[1], "BIND_NATIVE_IMPORT_ABI_PARITY")
+
+
+def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool,
+                   predecessor_pid: int | None = None) -> dict[str, Any]:
+    from component_release_host import _loaded
+
+    identity = _loaded(_NATIVE_UNIT, root, _NATIVE_ENTRY, commit=commit)
+    proc = Path("/proc") / str(identity["pid"])
+    _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _NATIVE_ENTRY, ())
+          and identity["restarts"] == "0", "BIND_NATIVE_PROCESS")
+    env = (proc / "environ").read_bytes().split(b"\0")
+    paths = f"{root}/src:{root}"
+    if candidate:
+        paths += ":" + str(dependency / "usr/lib/python3.12/site-packages")
+        dep.verify_loaded(dependency, identity["pid"])
+    else:
+        _need((proc / "cmdline").read_bytes().split(b"\0") == [
+            os.fsencode(root / ".venv/bin/python"), os.fsencode(root / _NATIVE_ENTRY), b"",
+        ], "BIND_NATIVE_PRIOR_ENTRY")
+        exe = os.readlink(proc / "exe")
+        # A surviving deleted predecessor is not a rollback artifact. The
+        # on-disk restart interpreter was verified independently before stop.
+        if exe.endswith(" (deleted)"):
+            _need(identity["pid"] == predecessor_pid and exe == "/usr/bin/python3.12 (deleted)",
+                  "BIND_NATIVE_DELETED_PREDECESSOR")
+        else:
+            _need(dep._file_digest(proc / "exe") == dep._file_digest(root / ".venv/bin/python"),
+                  "BIND_NATIVE_ROLLBACK_PYTHON")
+    _need([v for v in env if v.startswith(b"PYTHONPATH=")] == [
+        b"PYTHONPATH=" + paths.encode(),
+    ], "BIND_NATIVE_IMPORT_PATH")
+    _need(_loaded(_NATIVE_UNIT, root, _NATIVE_ENTRY, commit=commit) == identity,
+          "BIND_NATIVE_PROCESS_CHANGED")
+    return identity
+
+
+def _bind_native_dependency_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    dependency: Path,
+) -> str:
+    """Same source, one locked permanent actuator, explicit terminal source epochs."""
+    import component_release_host as host
+    from component_release_runtime import (
+        FullUnitComponentBindings, _JournalUnavailable, market_source_dependency_binding,
+        transition_component,
+    )
+    from observer_signed_stability_865 import ReleaseTiming
+
+    plan = parse_binding_request(raw)
+    commit = plan["source_commit"]
+    source_check()
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    root = _COMPONENTS / "market_source" / "releases" / commit
+    for parent in (Path("/srv"), Path("/srv/cripta"), _COMPONENTS,
+                   root.parent.parent, root.parent, root):
+        host._protected(parent, directory=True)
+    artifact, prior = _native_artifact(root, plan)
+    _need(git_bytes("show", commit + ":" + _NATIVE_ENTRY) == (root / _NATIVE_ENTRY).read_bytes(),
+          "BIND_NATIVE_GIT_ENTRY")
+    candidate = market_source_dependency_binding(prior, commit, dependency.name)
+    owner = BindingOwner("MARKET_SOURCE", _NATIVE_UNIT, "market_source", _NATIVE_ENTRY, "", None)
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    timing = ReleaseTiming()
+    if journal.exists() or journal.is_symlink():
+        host._protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and events[0]["request_sha256"] == key
+              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+              "BIND_NATIVE_RECONCILIATION_REQUIRED")
+        _need(_unit_file(owner.unit_path) == candidate, "BIND_NATIVE_ACCEPTED_BINDING")
+        _native_loaded(root, dependency, commit, candidate=True)
+        _native_retention_restored()
+        _native_sample(_native_db(dependency), commit=commit, now=time.time())
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    _need(_unit_file(owner.unit_path) == prior, "BIND_NATIVE_PRIOR_BINDING")
+    _native_import_parity(root, dependency, commit)
+    _native_retention_restored()
+    pid = int(host._unit(_NATIVE_UNIT)["MainPID"])
+    identity = _native_loaded(root, dependency, commit, candidate=False, predecessor_pid=pid)
+    initial = _native_sample(_native_db(dependency), commit=commit, now=time.time())
+    neighbors = {unit: host._neighbor_unit(unit) for unit in _next_monitor_neighbors(owner)}
+    backup.mkdir(mode=0o700)
+    host._syncdir(backup_root)
+    bindings = {"prior.service": prior, "candidate.service": candidate}
+    proof = dep.canonical({
+        "request_sha256": key, "reviewed_main": reviewed_main, "source_commit": commit,
+        "artifact_sha256": dep.digest(artifact), "dependency_digest": dependency.name,
+        "prior_process": identity, "prior_epoch": initial, "neighbors": neighbors,
+        "timing": timing.receipt(), "migrations": "NONE",
+    })
+    for name, data in {**bindings, "manifest.json": proof}.items():
+        host._write(backup / name, data, 0, 0o600)
+    host._syncdir(backup)
+    host._verify_rollback_checkpoint(backup, proof, bindings)
+    host._write(journal, dep.canonical({
+        "phase": "ADMISSION", "request_sha256": key, "reviewed_main": reviewed_main,
+        "manifest_sha256": dep.digest(proof),
+    }) + b"\n", 0, 0o600)
+    host._syncdir(state_root)
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def neighbors_check(previous: object) -> None:
+        _need({unit: host._neighbor_unit(unit) for unit in neighbors} == previous,
+              "BIND_NATIVE_NEIGHBOR_DRIFT")
+
+    def preflight() -> object:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        _need(_native_artifact(root, plan) == (artifact, prior), "BIND_NATIVE_ARTIFACT_DRIFT")
+        _need(_native_loaded(root, dependency, commit, candidate=False,
+                            predecessor_pid=pid) == identity, "BIND_NATIVE_PRIOR_PROCESS_DRIFT")
+        neighbors_check(neighbors)
+        return neighbors
+
+    before: dict[str, Any] | None = None
+    terminal: dict[str, Any] | None = None
+    terminal_ended = ""
+    first: dict[str, Any] | None = None
+    current: dict[str, Any] | None = None
+    stop_attempted = False
+
+    def check_loaded(unit: str, new: bool) -> None:
+        _need(unit == _NATIVE_UNIT, "BIND_NATIVE_UNIT_SCOPE")
+        _native_loaded(root, dependency, commit, candidate=new, predecessor_pid=pid)
+
+    def before_stop() -> None:
+        nonlocal before, terminal, terminal_ended, first, current, stop_attempted
+        fields = host._unit(_NATIVE_UNIT)
+        _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds)
+        if fields["ActiveState"] in ("inactive", "failed"):
+            _need(fields["MainPID"] == "0" and terminal is not None and before is not None,
+                  "BIND_NATIVE_STOPPED_PREDECESSOR_UNKNOWN")
+            return
+        disk = _unit_file(owner.unit_path)
+        _need(disk in (prior, candidate), "BIND_NATIVE_STOP_BINDING")
+        check_loaded(_NATIVE_UNIT, disk == candidate)
+        before = _native_sample(_native_db(dependency), commit=commit, now=time.time())
+        if not stop_attempted:
+            _native_progress(initial, before)
+        terminal = first = current = None
+        terminal_ended = ""
+        record("NATIVE_EPOCH_STOP_INTENT", epoch=before, process=fields["MainPID"])
+        stop_attempted = True
+
+    def stopped() -> None:
+        nonlocal terminal, terminal_ended
+        _need(before is not None, "BIND_NATIVE_STOP_INTENT_MISSING")
+        assert before is not None
+        _, timer, job = _native_retention_read()
+        _native_retention_drained(timer, job)
+        row = _native_db(dependency, before["session"])
+        proof_epoch = _native_gap(row, before, commit=commit, require_stopped=True)
+        ended = row["previous"]["ended"]
+        if terminal is None:
+            record("NATIVE_TERMINAL_GAP_PROVEN", epoch=proof_epoch, ended=ended)
+            terminal, terminal_ended = proof_epoch, ended
+        else:
+            _need(terminal == proof_epoch and terminal_ended == ended,
+                  "BIND_NATIVE_STOPPED_EPOCH_DRIFT")
+
+    def scope_check() -> None:
+        nonlocal first, current
+        _native_retention_restored()
+        if terminal is None:
+            _need(not stop_attempted, "BIND_NATIVE_TERMINAL_MISSING")
+            _native_progress(initial, _native_sample(
+                _native_db(dependency), commit=commit, now=time.time(),
+            ))
+            return
+        if first is not None:
+            assert current is not None
+            current = _native_stability_sample(
+                _native_db(dependency, terminal["session"]), terminal, current,
+                terminal_ended=terminal_ended, commit=commit, now=time.time(),
+            )
+            return
+        deadline = time.monotonic() + timing.startup_seconds
+        while time.monotonic() < deadline:
+            try:
+                first = _native_successor(_native_db(dependency, terminal["session"]),
+                                          terminal, commit=commit, now=time.time())
+                current = first
+                record("NATIVE_SUCCESSOR_PROVEN", epoch=first)
+                return
+            except RuntimeError as exc:
+                if str(exc) not in {
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_OWNER",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_SET",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION_FRESHNESS",
+                }:
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+        raise RuntimeError("BIND_NATIVE_STARTUP_TIMEOUT")
+
+    class NativeDependencyBindings(FullUnitComponentBindings):
+        def _verify_stop_scope(self) -> None:
+            # Only the exact timer edge is coordinated. Its worker is never
+            # stopped, enabled, edited or started by this transition.
+            _native_retention_read()
+
+        def _await_started(self, unit, check):
+            def same_pid_check():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid_check)
+
+        def reconcile(self) -> bool:
+            # A failed drain before the source stop must not restart the
+            # unchanged producer just to exercise rollback.
+            if not stop_attempted:
+                try:
+                    _need(_unit_file(owner.unit_path) == prior
+                          and _native_loaded(root, dependency, commit, candidate=False,
+                                             predecessor_pid=pid) == identity,
+                          "BIND_NATIVE_PRESTOP_PROCESS_DRIFT")
+                    _, timer, _ = _native_retention_read()
+                    if timer["ActiveState"] == "inactive":
+                        record("NATIVE_RETENTION_TIMER_RESTORE_INTENT")
+                        host._ctl("start", _NATIVE_RETENTION_TIMER)
+                    _native_retention_restored()
+                    neighbors_check(neighbors)
+                    record("NATIVE_PRESTOP_ABORT_RESTORED")
+                except _JournalUnavailable:
+                    raise
+                except Exception:
+                    return False
+                return False
+            return super().reconcile()
+
+    actuator = NativeDependencyBindings(
+        component="MARKET_SOURCE", commit=commit, prior_commit=commit,
+        old=prior, new=candidate, previous_running=True, preflight=preflight,
+        loaded_check=check_loaded, signed_check=None, neighbor_check=neighbors_check,
+        scope_check=scope_check, stopped_check=stopped,
+        dependency_digest=dependency.name, before_stop_check=before_stop,
+    )
+
+    def accept() -> None:
+        scope_check()
+        assert first is not None and current is not None
+        loaded = _native_loaded(root, dependency, commit, candidate=True)
+        start = last = time.monotonic()
+        samples = 0
+        while time.monotonic() - start < timing.total_seconds:
+            time.sleep(timing.sample_seconds)
+            actuator.verify(candidate=True)
+            neighbors_check(neighbors)
+            _need(_native_loaded(root, dependency, commit, candidate=True) == loaded,
+                  "BIND_NATIVE_STABILITY_PROCESS")
+            scope_check()
+            now = time.monotonic()
+            _need(now - last <= timing.max_sample_gap_seconds, "BIND_NATIVE_SAMPLE_GAP")
+            last = now
+            samples += 1
+            if now - start >= timing.stability_seconds:
+                _native_progress(first, current, require_progress=True)
+                record("NATIVE_DEPENDENCY_STABILITY_PROVEN", seconds=now-start,
+                       samples=samples, process=loaded, epoch=current,
+                       retained_terminal=terminal, financial_readiness="NOT_CHECKED_HERE")
+                return
+        raise RuntimeError("BIND_NATIVE_STABILITY_TIMEOUT")
+
+    def phase_record(phase: str) -> None:
+        record(phase, **({
+            "dependency_digest": dependency.name, "source_commit": commit,
+            "neighbors_unchanged": True,
+        } if phase == "COMPONENT_RUNTIME_ACCEPTED" else {}))
+
+    return transition_component(actuator, record=phase_record, accept=accept,
+                                exercise_rollback=False, scope_only=True)
 
 
 def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:

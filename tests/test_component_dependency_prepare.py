@@ -1498,3 +1498,72 @@ def test_native_retention_drain_needs_both_timer_and_job_terminal():
     ):
         with pytest.raises(RuntimeError, match="RETENTION_DRAIN_UNVERIFIED"):
             stage._native_retention_drained(changed_timer, changed_job)
+
+
+
+def test_native_retention_topology_allows_worker_to_finish_without_stopping_it():
+    source, timer, job = _native_retention_fields()
+    for fields in (source, timer, job):
+        for edge in stage._STOP_EDGES:
+            fields.setdefault(edge, "")
+    active = {**job, "ActiveState": "activating", "SubState": "start", "Job": "123"}
+    stage._native_retention_topology(source, timer, active)
+    with pytest.raises(RuntimeError, match="STOP_GRAPH"):
+        stage._native_retention_topology(source, {**timer, "ConsistsOf": job["Id"]}, active)
+    with pytest.raises(RuntimeError, match="STOP_GRAPH"):
+        stage._native_retention_topology(source, timer, {**active, "PartOf": timer["Id"]})
+
+
+def test_native_retention_drain_only_stops_timer(monkeypatch):
+    from unittest.mock import Mock
+    import component_release_host as host
+
+    source, timer, job = _native_retention_fields()
+    active = {**job, "ActiveState": "activating", "SubState": "start", "Job": "123"}
+    stopped = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    monkeypatch.setattr(stage, "_native_retention_read", Mock(side_effect=[
+        (source, timer, active), (source, stopped, active), (source, stopped, job),
+    ]))
+    monkeypatch.setattr(stage.time, "sleep", Mock())
+    ctl = Mock()
+    monkeypatch.setattr(host, "_ctl", ctl)
+    record = Mock()
+    stage._native_retention_drain(record, deadline=stage.time.monotonic() + 100)
+    ctl.assert_called_once_with("stop", stage._NATIVE_RETENTION_TIMER)
+    assert [c.args[0] for c in record.call_args_list] == [
+        "NATIVE_RETENTION_TIMER_STOP_INTENT", "NATIVE_RETENTION_DRAINED",
+    ]
+
+
+def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    import component_release_host as host
+
+    raw = (Path(__file__).resolve().parents[1] /
+           "operations/infrastructure/component_release_request.json").read_bytes()
+    plan = stage.parse_binding_request(raw)
+    assert plan["component"] == "MARKET_SOURCE"
+    assert plan["source_commit"] == "b41a00ebd84d1b9d46a8d35e8766c90600192992"
+    assert plan["source_entry_count"] == 2926
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", Mock())
+    lock = tmp_path / "lock"
+    lock.touch()
+    dependency = tmp_path / plan["dependency_digest"]
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=dependency))
+    bound = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(stage, "_bind_native_dependency_locked", bound)
+    assert stage.bind_dependency(
+        raw, reviewed_main="e" * 40, git_bytes=Mock(return_value=raw),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert bound.call_count == 1
+    assert bound.call_args.kwargs["dependency"] == dependency
+    other = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                 component="BYBIT_LATENCY", source_commit="a"*40,
+                 source_sha256="b"*64, dependency_digest=plan["dependency_digest"])
+    with pytest.raises(RuntimeError, match="NATIVE_INDEPENDENT_SCOPE"):
+        stage._binding_members(json.dumps({
+            "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY_BATCH",
+            "members": [raw.decode(), json.dumps(other)],
+        }).encode())

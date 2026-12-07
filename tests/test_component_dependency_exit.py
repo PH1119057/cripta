@@ -125,7 +125,22 @@ def test_exit_candidate_selection_uses_existing_locked_binder(tmp_path, monkeypa
     assert bound.call_args.kwargs["dependency"] == dependency
 
 def test_reviewed_exit_request_selects_exact_immutable_identity():
-    raw = (ROOT / "operations/infrastructure/component_release_request.json").read_bytes()
+    raw = b'''{
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY_EXIT",
+  "component": "EXIT",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869",
+  "source_compatibility_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+  "source_sha256": "4db1cb64e126a8ace3f9e1568702c19159720225a0c71a6734ae39d796b18b5d",
+  "prior_unit_sha256": "47bbf471a33f7fcdfe86e36b104f573afce66173f16c8c0f6388cf3293a08b88",
+  "archive_sha256": "829d3309ad71e58d7968e8746e012503bdeba6cdc11674ca9df6278987109527",
+  "manifest_sha256": "8ed8daf1354ecf9ffd9680d1c79ba9ac4f25ecf254edf65ddf33b2c8247ef137",
+  "payload_sha256": "ed1f0fa1e8eb280cac6a9f29372f41bcf9f5cfaffcd9fecf6859b19e2ca9fea2",
+  "dependency_lock_sha256": "eb9a7aea12c9be5836b32c2c18570adf395f0512d3c3f1bff10a1853d3ef6c15",
+  "restart_python_sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
+}
+'''
     plan = stage.parse_binding_request(raw)
     assert plan["component"] == "EXIT"
     assert plan["source_commit"] == "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869"
