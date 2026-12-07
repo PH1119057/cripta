@@ -328,6 +328,43 @@ def _readback_prepared_candidate(
     }
 
 
+
+def verify_exit_dependency_artifact(
+    *, candidate_root: Path, owner_uid: int, service_gid: int,
+    expected_commit: str, expected_archive_sha256: str,
+    expected_manifest_sha256: str, expected_payload_sha256: str,
+    expected_entry_sha256: str,
+) -> dict[str, object]:
+    """Reuse the immutable predecessor check with independent reviewed pins.
+
+    The historical PREPARED marker is never rewritten. Its self-described
+    hashes alone do not authorize a dependency change. The release adapter
+    must supply reviewed pins and independently verify the current unit,
+    loaded process, dependency closure and behavior.
+    """
+    if any(not isinstance(value, str) or not _SHA256.fullmatch(value)
+           for value in (expected_archive_sha256, expected_manifest_sha256,
+                         expected_payload_sha256, expected_entry_sha256)):
+        _deny("DEPENDENCY_PIN_INVALID")
+    if not isinstance(expected_commit, str) or not _SHA40.fullmatch(expected_commit):
+        _deny("DEPENDENCY_COMMIT_INVALID")
+    if candidate_root.resolve() != candidate_root or candidate_root.name != expected_commit:
+        _deny("DEPENDENCY_ROOT_IDENTITY")
+    marker = candidate_root / _MANIFEST
+    if _hash_file(marker, 1024 * 1024) != expected_manifest_sha256:
+        _deny("DEPENDENCY_MANIFEST_DRIFT")
+    result = _readback_prepared_candidate(
+        candidate_root=candidate_root, owner_uid=owner_uid, service_gid=service_gid,
+        expected_commit=expected_commit, expected_archive_sha256=expected_archive_sha256,
+    )
+    if result["payload_sha256"] != expected_payload_sha256:
+        _deny("DEPENDENCY_PAYLOAD_DRIFT")
+    if _hash_file(candidate_root / _ENTRY, _MAX_FILE) != expected_entry_sha256:
+        _deny("DEPENDENCY_ENTRY_DRIFT")
+    if _hash_file(marker, 1024 * 1024) != expected_manifest_sha256:
+        _deny("DEPENDENCY_MANIFEST_DRIFT")
+    return result
+
 def _stage_prepared_candidate(
     *, component_parent: Path, commit: str,
     contents: dict[str, bytes], manifest_sha256: str,

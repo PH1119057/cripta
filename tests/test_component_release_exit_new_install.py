@@ -21,6 +21,7 @@ from component_release_exit_new_install import (  # noqa: E402
     _stage_prepared_candidate,
     _verify_candidate_zip,
     prepare_exit_new_component_once,
+    verify_exit_dependency_artifact,
 )
 
 COMMIT = "a" * 40
@@ -234,6 +235,49 @@ class ExitCandidateRootStageTests(unittest.TestCase):
                 expected_commit=COMMIT,
                 expected_archive_sha256=hashlib.sha256(self.blob).hexdigest(),
             )
+
+
+    def dependency_readback(self, stage, **patch):
+        manifest = self.candidate / "EXIT_COMPONENT_PREPARED.json"
+        pins = dict(
+            candidate_root=self.candidate, owner_uid=os.geteuid(), service_gid=os.getegid(),
+            expected_commit=COMMIT, expected_archive_sha256=hashlib.sha256(self.blob).hexdigest(),
+            expected_manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+            expected_payload_sha256=stage["payload_sha256"],
+            expected_entry_sha256=hashlib.sha256((self.candidate / ENTRY).read_bytes()).hexdigest(),
+        )
+        return verify_exit_dependency_artifact(**{**pins, **patch})
+
+    def test_dependency_artifact_independent_pins_and_no_mutation(self):
+        staged = self.stage()
+        marker = self.candidate / "EXIT_COMPONENT_PREPARED.json"
+        original = marker.read_bytes()
+        result = self.dependency_readback(staged)
+        self.assertEqual(result["payload_sha256"], staged["payload_sha256"])
+        self.assertTrue(result["physical_file_hashes_verified"])
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertFalse(result["cutover_authorized"])
+        self.assertFalse(result["runtime_behavior_verified"])
+        for key in ("expected_archive_sha256", "expected_manifest_sha256",
+                    "expected_payload_sha256", "expected_entry_sha256"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.dependency_readback(staged, **{key: "f" * 64})
+
+    def test_dependency_artifact_rejects_self_consistent_manifest_rewrite(self):
+        staged = self.stage()
+        marker = self.candidate / "EXIT_COMPONENT_PREPARED.json"
+        expected = hashlib.sha256(marker.read_bytes()).hexdigest()
+        row = json.loads(marker.read_bytes())
+        row["arbitrary_metadata"] = "not reviewed"
+        marker.write_text(json.dumps(row), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "DEPENDENCY_MANIFEST_DRIFT"):
+            self.dependency_readback(staged, expected_manifest_sha256=expected)
+
+    def test_dependency_artifact_retained_venv_is_still_rollback_evidence(self):
+        staged = self.stage()
+        (self.candidate / ".venv/bin/pip").write_bytes(b"changed old interpreter closure")
+        with self.assertRaisesRegex(ValueError, "READBACK_TREE_HASH"):
+            self.dependency_readback(staged)
 
     def test_no_arguments_production_gate_non_root(self) -> None:
         self.assertEqual(prepare_exit_new_component_once.__code__.co_argcount, 0)

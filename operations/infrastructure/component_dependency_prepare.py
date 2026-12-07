@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import fcntl
 import grp
+import importlib
 import json
 import os
 import pwd
@@ -14,6 +15,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable
@@ -774,6 +776,12 @@ _TRADING_ENTRY_OWNERS = {
 }
 _OWNERS.update(_TRADING_ENTRY_OWNERS)
 
+_EXIT_OWNER = BindingOwner(
+    "EXIT", "cripta-universal-exit-consumer.service", "exit",
+    "operations/connectivity/universal_exit_consumer.py", "",
+    Path("/var/lib/cripta-p90-r06-exit/status.json"), nested_entry=True,
+)
+
 
 class _BindJournalUnavailable(RuntimeError):
     pass
@@ -783,6 +791,8 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
     if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_PRIVATE":
         return _parse_private_dependency_request(row, raw)
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_EXIT":
+        return _parse_exit_dependency_request(row, raw)
     required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
@@ -826,6 +836,60 @@ def _parse_private_dependency_request(row: dict[str, Any], raw: bytes) -> dict[s
               and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
               "BIND_PRIVATE_REQUEST_IDENTITY")
     return row
+
+
+def _parse_exit_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str, Any]:
+    identities = {
+        "source_commit": 40, "source_compatibility_commit": 40,
+        "source_sha256": 64, "dependency_digest": 64, "prior_unit_sha256": 64,
+        "archive_sha256": 64, "manifest_sha256": 64, "payload_sha256": 64,
+        "dependency_lock_sha256": 64, "restart_python_sha256": 64,
+    }
+    _need(len(raw) <= 4096 and set(row) == {
+        "schema_version", "operation", "component", *identities,
+    } and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["component"] == "EXIT"
+          and row["operation"] == "BIND_SEALED_DEPENDENCY_EXIT", "BIND_EXIT_REQUEST")
+    for name, length in identities.items():
+        _need(isinstance(row[name], str)
+              and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[name]) is not None,
+              "BIND_EXIT_REQUEST_IDENTITY")
+    return row
+
+
+def _load_exit_binding(reviewed_main: str, git_bytes: Callable[..., bytes],
+                       state_root: Path) -> Any:
+    """Only this owner loads the additional fixed reviewed readback modules."""
+    from component_release_host import _protected, _write
+
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "BIND_EXIT_MANAGEMENT_CLOSURE")
+    _protected(closure, directory=True)
+    names = (
+        "component_release_exit_rollback_attestation",
+        "component_release_exit_owner_preflight",
+        "component_release_exit_unit_spec",
+        "component_release_exit_new_install",
+        "component_release_exit_process_readback",
+        "component_dependency_exit",
+    )
+    for name in names:
+        path = closure / (name + ".py")
+        data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+        _need(0 < len(data) <= 1024 * 1024, "BIND_EXIT_MODULE_BOUNDS")
+        compile(data, name, "exec")
+        if path.exists():
+            _protected(path)
+            _need(path.read_bytes() == data, "BIND_EXIT_MODULE_DRIFT")
+        else:
+            _need(name not in sys.modules, "BIND_EXIT_MODULE_PREEXISTING")
+            _write(path, data, 0, 0o400)
+    for name in names:
+        module = importlib.import_module(name)
+        _need(Path(module.__file__).resolve() == closure / (name + ".py"),
+              "BIND_EXIT_MODULE_IDENTITY")
+    return sys.modules[names[-1]]
 
 
 def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> str:
@@ -2358,6 +2422,8 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
     _need(len({plan["component"] for plan in plans}) == len(plans)
           and len({plan["dependency_digest"] for plan in plans}) == 1,
           "BIND_BATCH_SCOPE")
+    if any(plan["component"] == "EXIT" for plan in plans):
+        _need(len(plans) == 1, "BIND_EXIT_INDEPENDENT_SCOPE")
     if any(plan["component"] == "PRIVATE_RUNTIME" for plan in plans):
         _need(tuple(plan["component"] for plan in plans)
               == ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME")
@@ -2441,6 +2507,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     source_check=reviewed_check, state_root=state_root,
                     backup_root=backup_root, dependency=dependency,
                 )
+            if (status == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+                    and len(members) == 1 and parse_binding_request(member)["component"] == "EXIT"):
+                return status
             _need(status in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"),
                   "BIND_BATCH_CHILD_NOT_ACCEPTED")
             results.append({"component": parse_binding_request(member)["component"],
@@ -2810,7 +2879,11 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     from component_release_host import _syncdir, _write
 
     plan = parse_binding_request(raw)
-    owner = _OWNERS[plan["component"]]
+    is_exit = plan["component"] == "EXIT"
+    owner = _EXIT_OWNER if is_exit else _OWNERS[plan["component"]]
+    exit_binding: Any = None
+    if is_exit:
+        exit_binding = _load_exit_binding(reviewed_main, git_bytes, state_root)
     neighbors_to_preserve = _LATENCY_NEIGHBORS + ((_LATENCY,) if owner.component != "BYBIT_LATENCY" else ())
     if owner.component in ("DISPATCHER_CONTEXT_CORRELATOR", "M3_TRADE_ANALYST"):
         neighbors_to_preserve += ("cripta-health-monitor.service", "cripta-dispatcher-v2.service")
@@ -2864,7 +2937,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
-    if owner.component in _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys():
+    if owner.component in _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys() or is_exit:
         neighbors_to_preserve = _next_monitor_neighbors(owner)
     source_check()
     digest = plan["dependency_digest"]
@@ -2873,17 +2946,35 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
     entry = git_bytes("show", commit + ":" + owner.entry)
     _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
-    baseline = plan["baseline_commit"]
-    git_bytes("merge-base", "--is-ancestor", baseline, commit)
-    legacy = owner.legacy_root / "releases" / baseline
-    _need((owner.legacy_root / "current").resolve() == legacy
-          and (legacy / owner.entry).read_bytes() == entry
-          and git_bytes("show", baseline + ":" + owner.entry) == entry,
-          "BIND_LEGACY_SOURCE")
-    _need(dep._file_digest(owner.python_at(legacy)) ==
-          dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
-    prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     root = _COMPONENTS / owner.root_name / "releases" / commit
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    if is_exit:
+        assert exit_binding is not None
+        baseline = commit
+        legacy = root
+        exit_binding.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
+        _protected(owner.unit_path.parent, directory=True)
+        if journal.exists():
+            _protected(backup, directory=True)
+            _protected(backup / "prior.service")
+            prior = (backup / "prior.service").read_bytes()
+        else:
+            prior = _unit_file(owner.unit_path)
+        candidate = exit_binding.binding(plan, prior)
+        local_files: dict[str, bytes] = {}
+    else:
+        baseline = plan["baseline_commit"]
+        git_bytes("merge-base", "--is-ancestor", baseline, commit)
+        legacy = owner.legacy_root / "releases" / baseline
+        _need((owner.legacy_root / "current").resolve() == legacy
+              and (legacy / owner.entry).read_bytes() == entry
+              and git_bytes("show", baseline + ":" + owner.entry) == entry,
+              "BIND_LEGACY_SOURCE")
+        _need(dep._file_digest(owner.python_at(legacy)) ==
+              dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
+        prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     if owner.component in _TRADING_ENTRY_OWNERS:
         from component_release_host import archive_files
 
@@ -2894,17 +2985,15 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         owner = replace(owner, local_sources=tuple(sorted(local_files)))
         for name, data in local_files.items():
             _need((legacy / name).read_bytes() == data, "BIND_LEGACY_LOCAL_SOURCE")
-    else:
+    elif not is_exit:
         local_files = {name: git_bytes("show", commit + ":" + name)
                        for name in owner.local_sources}
         for name, data in local_files.items():
             _need((legacy / name).read_bytes() == data
                   and git_bytes("show", baseline + ":" + name) == data,
                   "BIND_LEGACY_LOCAL_SOURCE")
-    candidate = owner_binding(owner, prior, root, dependency)
-    key = dep.digest(raw)
-    journal = state_root / ("dependency-bind-" + key + ".jsonl")
-    backup = backup_root / ("dependency-bind-" + key)
+    if not is_exit:
+        candidate = owner_binding(owner, prior, root, dependency)
     # Verify exact predecessor before creating any immutable candidate bytes.
     if not journal.exists():
         initial = _binding_unit(owner)
@@ -2914,8 +3003,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
               and initial["NeedDaemonReload"] == "no" and initial["NRestarts"] == "0"
               and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
     gid = grp.getgrnam("cripta").gr_gid
-    for directory in (root.parent.parent, root.parent, root):
-        _dir(directory, gid)
+    if not is_exit:
+        for directory in (root.parent.parent, root.parent, root):
+            _dir(directory, gid)
     script = root / owner.script_name
     manifest = dep.canonical({
         "schema": 1, "component": owner.component, "source_commit": commit,
@@ -2923,6 +3013,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         "source_sha256": dep.digest(entry), "dependency_digest": digest,
         "unit_sha256": dep.digest(candidate), "entrypoint": str(script),
         "prior_unit_sha256": dep.digest(prior), "rollback": "CURRENT_SYSTEM_RESTART",
+        **({"source_compatibility_commit": plan["source_compatibility_commit"],
+            "retained_artifact_sha256": plan["payload_sha256"],
+            "retained_manifest_sha256": plan["manifest_sha256"]} if is_exit else {}),
         **({"preserved_dropin_sha256": _SAFETY_DROPIN_SHA256}
            if owner.component == "SAFETY_OBSERVER" else {}),
         **({"prior_template": str(owner.prior_unit_path), "instance_prior_absent": True}
@@ -2930,24 +3023,25 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         **({"local_sources": {name: dep.digest(data) for name, data in local_files.items()}}
            if local_files else {}),
     })
-    files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
-             **{root / name: data for name, data in local_files.items()}}
-    if owner.component in _TRADING_ENTRY_OWNERS:
-        files[root / "INSTALLED_COMMIT"] = (commit + "\n").encode("ascii")
-    directories = {parent for path in files for parent in path.parents
-                   if parent != root and parent.is_relative_to(root)}
-    for directory in sorted(directories, key=lambda path: len(path.parts)):
-        _dir(directory, gid)
-    for path, data in files.items():
-        if not path.exists():
-            _write(path, data, gid, 0o440)
-        _protected(path)
-        _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
-              "BIND_ARTIFACT_DRIFT")
-    _need(set(root.rglob("*")) == set(files) | directories, "BIND_ARTIFACT_SET")
-    for directory in sorted(directories, key=lambda path: -len(path.parts)):
-        _syncdir(directory)
-    _syncdir(root)
+    if not is_exit:
+        files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
+                 **{root / name: data for name, data in local_files.items()}}
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            files[root / "INSTALLED_COMMIT"] = (commit + "\n").encode("ascii")
+        directories = {parent for path in files for parent in path.parents
+                       if parent != root and parent.is_relative_to(root)}
+        for directory in sorted(directories, key=lambda path: len(path.parts)):
+            _dir(directory, gid)
+        for path, data in files.items():
+            if not path.exists():
+                _write(path, data, gid, 0o440)
+            _protected(path)
+            _need(path.read_bytes() == data and stat.S_IMODE(path.stat().st_mode) == 0o440,
+                  "BIND_ARTIFACT_DRIFT")
+        _need(set(root.rglob("*")) == set(files) | directories, "BIND_ARTIFACT_SET")
+        for directory in sorted(directories, key=lambda path: -len(path.parts)):
+            _syncdir(directory)
+        _syncdir(root)
     if journal.exists():
         _protected(journal)
         events = [json.loads(line) for line in journal.read_bytes().splitlines()]
@@ -2960,8 +3054,11 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                 _record(journal, "RESEARCH_PAUSE_RECONCILED", pid=resumed,
                         restart_performed=False)
                 raise RuntimeError("BIND_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED")
-        _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
-              and _unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
+        terminal = events[-1]["phase"] if events else ""
+        _need(terminal == "COMPONENT_RUNTIME_ACCEPTED"
+              or (is_exit and terminal == "COMPONENT_RUNTIME_BEHAVIOR_PENDING"),
+              "BIND_RECONCILIATION_REQUIRED")
+        _need(_unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
         current = _binding_unit(owner)
         _need(current["ActiveState"] == "active" and current["SubState"] == "running"
               and current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
@@ -2972,6 +3069,33 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _need(_loaded_entry_matches((Path("/proc") / str(pid) / "cmdline").read_bytes(),
                                     script, owner.argv), "BIND_ACCEPTED_ENTRY_DRIFT")
         dep.verify_loaded(dependency, pid)
+        if is_exit:
+            assert exit_binding is not None
+            exit_binding.loaded(plan, dependency, new=True)
+            _protected(backup / "manifest.json")
+            _need((backup / "manifest.json").read_bytes() == manifest,
+                  "BIND_EXIT_RECEIPT_DRIFT")
+            if terminal == "COMPONENT_RUNTIME_BEHAVIOR_PENDING":
+                # Re-evaluate behavior on the already selected generation.
+                # Do not issue another stop/start for an external read delay.
+                source_check()
+                from component_release_host import _neighbors
+                fresh_neighbors = _neighbors(_TRADING_SUB, (owner.unit,))
+
+                def check_resumed_neighbors() -> None:
+                    _need(_neighbors(_TRADING_SUB, (owner.unit,)) == fresh_neighbors,
+                          "BIND_EXIT_RESUME_NEIGHBOR_DRIFT")
+
+                evidence = exit_binding.accept(
+                    plan, dependency, new=True, started=time.time(),
+                    check_unit=lambda: _unit_bytes(owner, prior) == candidate,
+                    check_neighbors=check_resumed_neighbors,
+                )
+                if not evidence["runtime_behavior_verified"]:
+                    return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+                _record(journal, "COMPONENT_RUNTIME_ACCEPTED", dependency_digest=digest,
+                        source_commit=commit, evidence=evidence, resumed_without_restart=True)
+                return "COMPONENT_RUNTIME_ACCEPTED"
         if owner.component in _TRADING_ENTRY_OWNERS:
             prior_health_path = backup / "entry_health_baseline.json"
             _protected(prior_health_path)
@@ -2991,13 +3115,18 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and int(initial["MainPID"]) > 0, "BIND_PRIOR_RUNTIME")
     prior_pid = int(initial["MainPID"])
     prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
-    _need(prior_args == [
-        str(owner.python_at(owner.legacy_root / "current")).encode("ascii"),
-        str(owner.legacy_root / "current" / owner.entry).encode("ascii"),
-        *(arg.encode("ascii") for arg in owner.argv), b"",
-    ], "BIND_PRIOR_ARGV")
-    _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
-    _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
+    if is_exit:
+        assert exit_binding is not None
+        exit_binding.loaded(plan, dependency, new=False, allow_deleted=True)
+        exit_binding.import_parity(plan, root, dependency)
+    else:
+        _need(prior_args == [
+            str(owner.python_at(owner.legacy_root / "current")).encode("ascii"),
+            str(owner.legacy_root / "current" / owner.entry).encode("ascii"),
+            *(arg.encode("ascii") for arg in owner.argv), b"",
+        ], "BIND_PRIOR_ARGV")
+        _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
+        _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
     prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
                     else _binding_status(owner) if owner.status is not None else {})
     health_before: dict[str, Any] | None = None
@@ -3015,7 +3144,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     entry_connector = ""
     entry_account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
     research_idle = plan.get("research_idle_digest")
-    if owner.component in _TRADING_ENTRY_OWNERS:
+    if is_exit:
+        assert exit_binding is not None
+        exit_binding.sample(plan, exit_binding.read_status(), started=time.time() - 30, previous=0)
+    elif owner.component in _TRADING_ENTRY_OWNERS:
         entry_before = _entry_db(dependency, entry_account)
         entry_connector = entry_before.get("account_connector_id", "")
         _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
@@ -3091,6 +3223,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _health_sample(prior_status, started=time.time() - 22, previous=0)
         health_before = _health_db(dependency)
     neighbors = {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve}
+    if is_exit:
+        from component_release_host import _neighbors
+        neighbors["exit_protected_scope"] = _neighbors(_TRADING_SUB, (owner.unit,))
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
     for name, data in (("prior.service", prior), ("candidate.service", candidate),
@@ -3142,11 +3277,20 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             raise _BindJournalUnavailable("BIND_JOURNAL_UNAVAILABLE") from exc
 
     def check_neighbors() -> None:
-        _need({u: _neighbor_unit(u) for u in neighbors_to_preserve} == neighbors,
-              "BIND_NEIGHBOR_DRIFT")
+        current_neighbors = {u: _neighbor_unit(u) for u in neighbors_to_preserve}
+        if is_exit:
+            from component_release_host import _neighbors
+            current_neighbors["exit_protected_scope"] = _neighbors(_TRADING_SUB, (owner.unit,))
+        _need(current_neighbors == neighbors, "BIND_NEIGHBOR_DRIFT")
 
     def check_entry_rollback_source() -> None:
-        if owner.component in _TRADING_ENTRY_OWNERS:
+        if is_exit:
+            assert exit_binding is not None
+            exit_binding.verify_artifact(
+                plan, root, dependency, git_bytes, reviewed_main, rollback_only=True,
+            )
+            exit_binding.import_parity(plan, root, dependency, rollback_only=True)
+        elif owner.component in _TRADING_ENTRY_OWNERS:
             _need((owner.legacy_root / "current").resolve() == legacy
                   and (legacy / owner.entry).read_bytes() == entry
                   and all((legacy / name).read_bytes() == data
@@ -3157,6 +3301,13 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
 
     def accept(*, new: bool, started: float) -> dict[str, Any]:
         expected = candidate if new else prior
+        if is_exit:
+            assert exit_binding is not None
+            return exit_binding.accept(
+                plan, dependency, new=new, started=started,
+                check_unit=lambda: _unit_bytes(owner, prior) == expected,
+                check_neighbors=check_neighbors,
+            )
         count, samples, pid = -1, 0, 0
         signed_success_samples = 0
         m3_backend: tuple[int, int] | None = None
@@ -3351,6 +3502,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and _unit_bytes(owner, prior) == prior
           and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
     check_neighbors()
+    if is_exit:
+        assert exit_binding is not None
+        exit_binding.loaded(plan, dependency, new=False, allow_deleted=True)
+        exit_binding.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
     if owner.component in _TRADING_ENTRY_OWNERS:
         check_entry_rollback_source()
         _entry_health_sample(_entry_db(dependency, entry_account), account=entry_account,
@@ -3387,6 +3542,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _ctl("start", owner.unit)
         evidence = accept(new=True, started=started)
         check_neighbors()
+        if is_exit and not evidence["runtime_behavior_verified"]:
+            record("COMPONENT_RUNTIME_BEHAVIOR_PENDING", dependency_digest=digest,
+                   source_commit=commit, evidence=evidence, neighbors_unchanged=True)
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
         record("COMPONENT_RUNTIME_ACCEPTED", dependency_digest=digest,
                source_commit=commit, evidence=evidence, neighbors_unchanged=True)
         return "COMPONENT_RUNTIME_ACCEPTED"
@@ -3396,13 +3555,23 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         if not stop_attempted:
             record("DEPLOY_ADMISSION_REJECTED", reason=type(exc).__name__)
             raise
-        record("DEPLOY_FAILED", reason=type(exc).__name__)
+        reason = type(exc).__name__
+        if is_exit and re.fullmatch(r"(?:COMPONENT_DEPENDENCY_|EXIT_PROCESS_)[A-Z0-9_]{1,140}",
+                                    str(exc)):
+            reason = str(exc)
+        record("DEPLOY_FAILED", reason=reason)
         # Unknown process/manager state is not permission to replay a stop.
         actual = _unit_bytes(owner, prior)
         _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
         current = _binding_unit(owner)
         _need(current["ActiveState"] in ("active", "inactive", "failed"),
               "BIND_OUTCOME_UNKNOWN")
+        if is_exit and actual == prior and current == initial:
+            assert exit_binding is not None
+            exit_binding.loaded(plan, dependency, new=False, allow_deleted=True)
+            check_neighbors()
+            record("DEPLOY_ABORTED_PRIOR_UNCHANGED", reason=reason, prior_pid=prior_pid)
+            raise RuntimeError("COMPONENT_DEPENDENCY_EXIT_PRIOR_UNCHANGED") from exc
         def stop_for_rollback() -> None:
             record("ROLLBACK_STOP_INTENT")
             _ctl("stop", owner.unit)
@@ -3426,6 +3595,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         record("ROLLBACK_START_INTENT")
         _ctl("start", owner.unit)
         evidence = accept(new=False, started=started)
+        if is_exit and not evidence["runtime_behavior_verified"]:
+            record("COMPONENT_ROLLBACK_BEHAVIOR_PENDING", evidence=evidence,
+                   rollback_scope="CURRENT_SYSTEM_RESTART")
+            raise RuntimeError("COMPONENT_DEPENDENCY_BIND_ROLLBACK_BEHAVIOR_PENDING") from exc
         record("COMPONENT_ROLLBACK_VERIFIED", evidence=evidence,
                rollback_scope="CURRENT_SYSTEM_RESTART")
         raise RuntimeError("COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED") from exc
