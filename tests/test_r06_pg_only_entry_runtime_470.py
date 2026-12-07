@@ -644,15 +644,19 @@ def test_dispatch_source_row_is_locked_before_clock(
             mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
 
 
-def test_inner_dispatch_expiry_enters_existing_bounded_retry(history, controlled, monkeypatch):
+@pytest.mark.parametrize("reason,age,expected", [
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", 6, mod.DispatchPinExpired),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", 1, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", -1, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", None, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_EPOCH_CHANGED", 6, mod.P90ScopedConsumerBlocked),
+])
+def test_inner_dispatch_refusal_requires_proved_expired_pin(
+    history, controlled, monkeypatch, reason, age, expected,
+):
     from bybit_workbench.market_data.entry_publication_reader import EntryPublicationPin
-    from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
-        P90ScopedConsumerBlocked,
-        P90ScopedPublicationExpired,
-    )
 
     old_pin, bundle = controlled
-    # Use the real pin type because retry validates identity and its DB clock.
     pin = EntryPublicationPin(
         publication_id=old_pin.publication_id,
         source_session_id=old_pin.source_session_id,
@@ -663,31 +667,32 @@ def test_inner_dispatch_expiry_enters_existing_bounded_retry(history, controlled
     )
     source = SimpleNamespace(session_id=pin.source_session_id,
                              producer_release_commit=pin.producer_release_commit)
-    writer = FakeWriter()
-    expired = BOUNDARY + timedelta(seconds=6)
 
-    def invoke(error):
-        def dispatch(*args, **kwargs):
-            raise error
-        monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", dispatch)
-        return mod._observe_one(
+    class ClockWriter(FakeWriter):
+        def execute(self, sql, params=()):
+            if sql == "SELECT clock_timestamp()":
+                self.queries.append((sql, params))
+                return Row(None if age is None else (BOUNDARY + timedelta(seconds=age),))
+            return super().execute(sql, params)
+
+    writer = ClockWriter()
+
+    def dispatch(*args, **kwargs):
+        raise mod.P90ScopedConsumerBlocked(reason)
+
+    monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", dispatch)
+    with pytest.raises(expected) as caught:
+        mod._observe_one(
             writer, pin=pin, history=scoped_history(history), source=source,
             bundle=bundle, engine=SimpleNamespace(), loaded="d" * 40, at=BOUNDARY,
         )
-
-    with pytest.raises(mod.DispatchPinExpired) as caught:
-        invoke(P90ScopedPublicationExpired(expired))
-    assert caught.value.evidence["observed_at"] == expired.isoformat()
-    assert caught.value.evidence["publication_id"] == pin.publication_id
-    assert caught.value.evidence["age_seconds"] == 6
+    assert type(caught.value) is expected
+    if expected is mod.DispatchPinExpired:
+        assert caught.value.evidence["observed_at"] == (
+            BOUNDARY + timedelta(seconds=6)
+        ).isoformat()
+        assert caught.value.evidence["publication_id"] == pin.publication_id
     assert writer.last_pub == 44
     assert all(sql.startswith("SELECT") for sql, _ in writer.queries)
-
-    # Identical text is insufficient: structural/clock refusal stays terminal.
-    with pytest.raises(P90ScopedConsumerBlocked) as structural:
-        invoke(P90ScopedConsumerBlocked("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION"))
-    assert type(structural.value) is P90ScopedConsumerBlocked
-    # Malformed retry evidence must never turn a refusal into acceptance.
-    with pytest.raises(mod.R06PublishedEntryBlocked, match="EXPIRY_EVIDENCE_INVALID"):
-        invoke(P90ScopedPublicationExpired(BOUNDARY + timedelta(seconds=1)))
-    assert writer.last_pub == 44
+    if reason != "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION":
+        assert not any(sql == "SELECT clock_timestamp()" for sql, _ in writer.queries)

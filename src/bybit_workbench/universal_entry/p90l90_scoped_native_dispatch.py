@@ -27,14 +27,6 @@ class P90ScopedConsumerBlocked(RuntimeError):
     """Source/plan/checkpoint/transaction boundary is not independently proven."""
 
 
-class P90ScopedPublicationExpired(P90ScopedConsumerBlocked):
-    """A valid, identity-checked publication aged out inside the transaction."""
-
-    def __init__(self, observed_at: datetime) -> None:
-        super().__init__("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION")
-        self.observed_at = observed_at
-
-
 def _sha(value: object, size: int) -> bool:
     return (
         isinstance(value, str)
@@ -306,14 +298,13 @@ def consume_scoped_native_batch(
                 current is None
                 or not isinstance(current[0], datetime)
                 or current[0].utcoffset() != timedelta(0)
-                or current[0] < observed_at.astimezone(UTC)
-                or current[0] < publication_pin.as_of_second
+                or not timedelta(0)
+                    <= current[0].astimezone(UTC) - publication_pin.as_of_second
+                    <= max_publication_age
             ):
                 raise P90ScopedConsumerBlocked(
                     "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION"
                 )
-            if current[0] - publication_pin.as_of_second > max_publication_age:
-                raise P90ScopedPublicationExpired(current[0])
         for event in batch:
             if event.symbol not in ALLOWED_SYMBOLS[strategy_id]:
                 raise P90ScopedConsumerBlocked(

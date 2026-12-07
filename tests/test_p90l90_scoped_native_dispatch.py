@@ -19,7 +19,6 @@ from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
 from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
     P90ScopedConsumerBlocked,
-    P90ScopedPublicationExpired,
     consume_pinned_entry_native_batch,
     consume_scoped_native_batch,
 )
@@ -342,21 +341,9 @@ def test_publication_expired_while_waiting_for_checkpoint_lock_blocks_entry():
     db = DB(datetime.now(UTC))
     db.clock_override = db.now + timedelta(seconds=12)
     with pytest.raises(
-        P90ScopedPublicationExpired, match="STALE_BEFORE_DECISION",
-    ) as error:
+        P90ScopedConsumerBlocked, match="STALE_BEFORE_DECISION",
+    ):
         pinned_call(db, lambda *_: db.events.append("ENGINE"))
-    assert error.value.observed_at == db.clock_override
-    assert db.events == ["BEGIN", "ROLLBACK"]
-
-
-@pytest.mark.parametrize("clock_kind", ["backwards", "naive"])
-def test_invalid_dispatch_clock_never_becomes_retryable(clock_kind):
-    db = DB(datetime.now(UTC))
-    db.clock_override = (db.now - timedelta(seconds=1) if clock_kind == "backwards"
-                         else db.now.replace(tzinfo=None))
-    with pytest.raises(P90ScopedConsumerBlocked, match="STALE_BEFORE_DECISION") as error:
-        pinned_call(db, lambda *_: db.events.append("ENGINE"))
-    assert type(error.value) is P90ScopedConsumerBlocked
     assert db.events == ["BEGIN", "ROLLBACK"]
 
 
