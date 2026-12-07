@@ -893,12 +893,17 @@ def _legacy_guarded_request() -> bytes:
 def test_current_selector_is_exact_generation_successor():
     raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
     plan = observer.parse_observer_request(raw)
-    assert plan["schema_version"] == 4
-    assert plan["payload"] == "55383be3de5a9a5747f3acd280f5393d1f67dd4d"
-    assert plan["baseline"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
+    assert plan["schema_version"] == 5
+    assert plan["payload"] == "579ed0a3e102902eb202473097c9cfaf16df5243"
+    assert plan["baseline"] == "55383be3de5a9a5747f3acd280f5393d1f67dd4d"
     assert plan["prior_request_sha256"] == (
-        "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770"
+        "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57"
     )
+    assert plan["baseline_manifest_sha256"] == (
+        "5cdcc6f252d4c280ef0d66e9687238cc46d4e7b39366fa336e61307ef9f7864c"
+    )
+    assert plan["source_session"] == "f7007f07f0074471ab3a951ca91d142a"
+    assert plan["prior_request_main"] == "8189c362b4dec250e66c8d15eab445c5bd7d2579"
 
 
 def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
