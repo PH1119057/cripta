@@ -393,3 +393,62 @@ def test_approval_candidates_can_filter_dashboard_purpose(monkeypatch):
     )
     assert [item.comment_id for item in approvals] == [9]
     assert approvals[0].request["purpose"] == "DASHBOARD_PRESENTATION_RELEASE"
+
+def _maintenance_comparison(files):
+    return {
+        "status": "ahead", "base_commit": {"sha": TARGET},
+        "merge_base_commit": {"sha": TARGET}, "behind_by": 0,
+        "total_commits": 1, "commits": [{"sha": HEAD}], "files": files,
+    }
+
+
+def test_pinned_component_admits_independent_maintenance_compare(monkeypatch):
+    value = _maintenance_comparison([
+        {"status": "modified", "filename": "operations/maintenance/host.py"},
+        {"status": "renamed", "filename": "tests/maintenance/test_new.py",
+         "previous_filename": "tests/maintenance/test_old.py"},
+    ])
+    monkeypatch.setattr(github, "_get_json", lambda *_a: value)
+    assert github.component_maintenance_advance(TARGET, HEAD) == (
+        "operations/maintenance/host.py", "tests/maintenance/test_new.py",
+        "tests/maintenance/test_old.py",
+    )
+
+
+@pytest.mark.parametrize("files", [
+    [{"status": "modified", "filename": "operations/infrastructure/install_verified_release.sh"}],
+    [{"status": "modified", "filename": "docs/DEVELOPMENT_RELEASE_RULES_RU.md"}],
+    [{"status": "modified", "filename": "research/server/connectivity/safety_observer.py"}],
+    [{"status": "renamed", "filename": "operations/maintenance/host.py",
+      "previous_filename": "src/bybit_workbench/execution.py"}],
+    [{"status": "modified", "filename": "operations/maintenance/../unsafe.py"}],
+    [{"status": "modified", "filename": "operations/maintenance/"}],
+])
+def test_pinned_component_rejects_shared_contract_or_cross_owner_rename(monkeypatch, files):
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(files))
+    with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+        github.component_maintenance_advance(TARGET, HEAD)
+
+
+def test_pinned_component_compare_rejects_truncated_and_divergent(monkeypatch):
+    row = {"status": "modified", "filename": "operations/maintenance/host.py"}
+    for override in ({"files": [row] * 300}, {"total_commits": 101},
+                     {"behind_by": 1}, {"commits": [{"sha": BASELINE}]}):
+        value = {**_maintenance_comparison([row]), **override}
+        monkeypatch.setattr(github, "_get_json", lambda *_a, value=value: value)
+        with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_COMPARE_INCOMPLETE"):
+            github.component_maintenance_advance(TARGET, HEAD)
+
+
+def test_maintenance_workflow_name_and_control_char_boundary(monkeypatch):
+    row = {"status": "added", "filename": ".github/workflows/maintenance-test.yml"}
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison([row]))
+    assert github.component_maintenance_advance(TARGET, HEAD) == (row["filename"],)
+    for path in ("operations/maintenance/a\nb.py", "operations/maintenance/a\\b.py",
+                 "operations/maintenance/a\x00b.py", ".github/workflows/quality.yml"):
+        monkeypatch.setattr(github, "_get_json", lambda *_a, path=path: _maintenance_comparison([
+            {"status": "modified", "filename": path},
+        ]))
+        with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+            github.component_maintenance_advance(TARGET, HEAD)
+

@@ -382,6 +382,67 @@ def source_can_fast_forward(source_head: str, target: str) -> bool:
     )
 
 
+def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
+    """Prove a bounded independent source advance, not a new release admission.
+
+    Only the explicitly isolated MAINTENANCE roots are eligible. A shared
+    installer, canonical document, runtime import, unknown path, rename across
+    owners or incomplete comparison remains a real reconciliation gate.
+    """
+    if not all(isinstance(value, str) and SHA.fullmatch(value) for value in (base, head)):
+        raise GitHubEvidenceError("COMPONENT_COMPARE_SHA")
+    if base == head:
+        return ()
+    payload = _get_json(f"/compare/{base}...{head}", {"per_page": 100, "page": 1})
+    total = payload.get("total_commits")
+    commits = payload.get("commits")
+    files = payload.get("files")
+    if (
+        payload.get("status") != "ahead"
+        or (payload.get("base_commit") or {}).get("sha") != base
+        or (payload.get("merge_base_commit") or {}).get("sha") != base
+        or payload.get("behind_by") != 0
+        or type(total) is not int or not 0 < total <= 100
+        or not isinstance(commits, list) or len(commits) != total
+        or not isinstance(commits[-1], dict) or commits[-1].get("sha") != head
+        or not isinstance(files, list) or not 0 < len(files) < 300
+    ):
+        raise GitHubEvidenceError("COMPONENT_COMPARE_INCOMPLETE")
+    allowed_prefixes = (
+        "operations/maintenance/", "tests/maintenance/",
+        "scripts/maintenance/", ".github/scripts/maintenance/",
+    )
+
+    def independent(path: object) -> bool:
+        return (
+            isinstance(path, str)
+            and not path.startswith("/")
+            and all(part not in ("", ".", "..") for part in path.split("/"))
+            and not any(c in path for c in ("\\", "\x00", "\n", "\r"))
+            and (
+                path.startswith(allowed_prefixes)
+                or re.fullmatch(r"\.github/workflows/maintenance-[^/]+\.yml", path)
+                is not None
+            )
+        )
+
+    paths: set[str] = set()
+    for row in files:
+        if not isinstance(row, dict) or row.get("status") not in (
+            "added", "removed", "modified", "renamed",
+        ) or not independent(row.get("filename")):
+            raise GitHubEvidenceError("COMPONENT_SOURCE_OVERLAP")
+        paths.add(row["filename"])
+        if row.get("status") == "renamed":
+            previous = row.get("previous_filename")
+            if not independent(previous):
+                raise GitHubEvidenceError("COMPONENT_SOURCE_OVERLAP")
+            paths.add(previous)
+        elif row.get("previous_filename") is not None:
+            raise GitHubEvidenceError("COMPONENT_COMPARE_INCOMPLETE")
+    return tuple(sorted(paths))
+
+
 def release_evidence(target: str) -> ReleaseEvidence:
     if not isinstance(target, str) or not SHA.fullmatch(target):
         raise GitHubEvidenceError("TARGET_SHA_INVALID")
