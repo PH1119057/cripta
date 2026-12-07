@@ -1139,3 +1139,28 @@ def test_entry_health_evidence_separates_runtime_progress_from_finance(monkeypat
                   {"state": "READY"}, {"updated": 97.0}):
         with pytest.raises(RuntimeError, match="BIND_ENTRY_HEALTH"):
             stage._entry_health_sample({**row, **patch}, **args)
+
+
+def test_trading_batch_requires_exact_entry_sub_dependency_request():
+    common = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                  dependency_digest="d"*64, source_commit="b"*40, source_sha256="c"*64)
+    main = json.dumps({**common, "component": "ENTRY_MAIN"})
+    sub = json.dumps({**common, "component": "ENTRY_SUB"})
+    private = {**common, "operation": "BIND_SEALED_DEPENDENCY_PRIVATE",
+               "component": "PRIVATE_RUNTIME", "source_commit": "a"*40,
+               "prior_request_main": "e"*40, "prior_request_sha256": "f"*64,
+               "entry_sub_request_sha256": stage.dep.digest(sub.encode())}
+    raw = json.dumps(private)
+    batch = lambda rows: json.dumps(dict(schema_version=6,
+        operation="BIND_SEALED_DEPENDENCY_BATCH", members=rows)).encode()
+    assert stage._binding_members(batch([main, sub, raw])) == (
+        main.encode(), sub.encode(), raw.encode(),
+    )
+    for rows in ([sub, main, raw], [sub, raw],
+                 [main, sub, json.dumps({**private, "entry_sub_request_sha256": "0"*64})]):
+        with pytest.raises(RuntimeError, match="BIND_TRADING_GROUP_SCOPE"):
+            stage._binding_members(batch(rows))
+    with pytest.raises(RuntimeError, match="BIND_TRADING_GROUP_SCOPE"):
+        stage._binding_members(raw.encode())
+    with pytest.raises(RuntimeError, match="BIND_PRIVATE_REQUEST"):
+        stage.parse_binding_request(json.dumps({**private, "unit": "other.service"}).encode())

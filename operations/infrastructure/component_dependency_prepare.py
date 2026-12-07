@@ -781,6 +781,8 @@ class _BindJournalUnavailable(RuntimeError):
 
 def parse_binding_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_PRIVATE":
+        return _parse_private_dependency_request(row, raw)
     required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
@@ -808,6 +810,22 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     else:
         _need("research_idle_digest" not in row, "BIND_REQUEST")
     return {**row, "baseline_commit": baseline}
+
+
+def _parse_private_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str, Any]:
+    required = {"schema_version", "operation", "component", "dependency_digest",
+                "source_commit", "source_sha256", "prior_request_main",
+                "prior_request_sha256", "entry_sub_request_sha256"}
+    _need(len(raw) <= 4096 and set(row) == required
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["component"] == "PRIVATE_RUNTIME", "BIND_PRIVATE_REQUEST")
+    for key, length in (("dependency_digest", 64), ("source_commit", 40),
+                        ("source_sha256", 64), ("prior_request_main", 40),
+                        ("prior_request_sha256", 64), ("entry_sub_request_sha256", 64)):
+        _need(isinstance(row[key], str)
+              and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "BIND_PRIVATE_REQUEST_IDENTITY")
+    return row
 
 
 def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> str:
@@ -1788,7 +1806,8 @@ def _entry_loaded(owner: BindingOwner, pid: int, root: Path, commit: str,
           == [b"CRIPTA_ACCOUNT_CONNECTOR_ID=" + connector.encode()],
           "BIND_ENTRY_PROCESS_ACCOUNT")
     if dependency is not None:
-        expected = _candidate_pythonpath(owner, root, dependency).encode()
+        expected = (str(root / "src") + ":" +
+                    str(dependency / "usr/lib/python3.12/site-packages")).encode()
         _need([v for v in env if v.startswith(b"PYTHONPATH=")]
               == [b"PYTHONPATH=" + expected], "BIND_ENTRY_PROCESS_IMPORT_PATH")
 
@@ -2339,6 +2358,12 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
     _need(len({plan["component"] for plan in plans}) == len(plans)
           and len({plan["dependency_digest"] for plan in plans}) == 1,
           "BIND_BATCH_SCOPE")
+    if any(plan["component"] == "PRIVATE_RUNTIME" for plan in plans):
+        _need(tuple(plan["component"] for plan in plans)
+              == ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME")
+              and plans[0]["source_commit"] == plans[1]["source_commit"]
+              and plans[2]["entry_sub_request_sha256"] == dep.digest(members[1]),
+              "BIND_TRADING_GROUP_SCOPE")
     return members
 
 
@@ -2404,11 +2429,18 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         dependency = _verify_binding_dependency(state_root, digest)
         results: list[dict[str, str]] = []
         for member in members:
-            status = _bind_dependency_locked(
-                member, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root,
-                backup_root=backup_root, dependency=dependency,
-            )
+            if parse_binding_request(member)["component"] == "PRIVATE_RUNTIME":
+                status = _bind_private_dependency_locked(
+                    member, entry_sub_raw=members[1], reviewed_main=reviewed_main,
+                    git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
+            else:
+                status = _bind_dependency_locked(
+                    member, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
             _need(status in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"),
                   "BIND_BATCH_CHILD_NOT_ACCEPTED")
             results.append({"component": parse_binding_request(member)["component"],
@@ -2428,6 +2460,303 @@ def _loaded_entry_matches(raw: bytes, script: Path, argv: tuple[str, ...]) -> bo
     args = raw.split(b"\0")
     tail = [str(script).encode(), *(arg.encode("ascii") for arg in argv), b""]
     return args[-len(tail):] == tail
+
+
+def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:
+    return ":".join(map(str, (
+        root / "src", root / "operations/connectivity", root / "research/server/connectivity",
+        dependency / "usr/lib/python3.12/site-packages",
+    )))
+
+
+def _private_dependency_import(root: Path, dependency: Path) -> None:
+    """Same source and schema contract; actual sealed Python, no Exchange call."""
+    code = """
+import json,sys,socket
+from pathlib import Path
+def blocked(*args,**kwargs):
+    raise RuntimeError('BIND_PRIVATE_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+import psycopg,websocket,private_runtime,runtime_schema
+root=Path(sys.argv[1])
+dep=Path(sys.argv[2])
+assert all(Path(m.__file__).resolve().is_relative_to(root)
+           for m in (private_runtime,runtime_schema))
+assert all(Path(m.__file__).resolve().is_relative_to(dep)
+           for m in (psycopg,websocket))
+assert callable(private_runtime.main)
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=7000") as db:
+    assert db.execute("SELECT current_user,current_database(),"
+                      "current_setting('transaction_read_only')").fetchone()==(
+                          "cripta","cripta","on")
+    runtime_schema.validate_runtime_schema_contract(db)
+print('BIND_PRIVATE_IMPORT_PASS')
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=25", "/usr/bin/env",
+        "PYTHONPATH=" + _private_dependency_pythonpath(root, dependency),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        str(root), str(dependency),
+    ], capture_output=True, text=True, timeout=30,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0 and result.stdout.strip() == "BIND_PRIVATE_IMPORT_PASS",
+          "BIND_PRIVATE_IMPORT_SCHEMA")
+
+
+def _private_dependency_loaded(unit: str, root: Path, commit: str,
+                               dependency: Path, *, candidate: bool) -> dict[str, Any]:
+    from component_release_host import _loaded
+
+    identity = _loaded(unit, root, _TRADING_PRIVATE, commit=commit)
+    proc = Path("/proc") / str(identity["pid"])
+    suffix = ("--sub-account=" + _TRADING_SUB,) if "@" in unit else ()
+    _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _TRADING_PRIVATE,
+                                suffix), "BIND_PRIVATE_ENTRY")
+    if candidate:
+        env = (proc / "environ").read_bytes().split(b"\0")
+        expected = _private_dependency_pythonpath(root, dependency).encode()
+        _need([v for v in env if v.startswith(b"PYTHONPATH=")]
+              == [b"PYTHONPATH=" + expected], "BIND_PRIVATE_IMPORT_PATH")
+        dep.verify_loaded(dependency, identity["pid"])
+    return identity
+
+
+def _bind_private_dependency_locked(
+    raw: bytes, *, entry_sub_raw: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Use the already accepted Private artifact and permanent component actuator.
+
+    Source/contract identity is unchanged. The exact existing SUB Entry reverse
+    stop edge is an explicit dependent restart, not a new software deployment.
+    Its dependency binding was accepted earlier in this same reviewed batch.
+    """
+    import component_release_host as host
+    from component_release_runtime import (
+        SystemdComponentBindings, UnitBinding, transition_component,
+    )
+
+    plan = parse_binding_request(raw)
+    source_check()
+    commit = plan["source_commit"]
+    prior_main = plan["prior_request_main"]
+    for ref in (commit, prior_main):
+        git_bytes("merge-base", "--is-ancestor", ref, reviewed_main)
+    prior_raw = host._private_request_at(prior_main, git_bytes)
+    prior_plan = host.parse_request(prior_raw)
+    _need(dep.digest(prior_raw) == plan["prior_request_sha256"]
+          and prior_plan["payload"] == commit and prior_plan["sub_account"] == _TRADING_SUB,
+          "BIND_PRIVATE_PREDECESSOR_REQUEST")
+    prior_journal = state_root / ("component-" + dep.digest(prior_raw) + ".jsonl")
+    host._protected(prior_journal)
+    old_events = [json.loads(line) for line in prior_journal.read_bytes().splitlines()]
+    _need(bool(old_events) and old_events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
+          and old_events[-1]["reviewed_main"] == prior_main
+          and old_events[-1]["installed"] == commit
+          and old_events[0]["request_sha256"] == dep.digest(prior_raw),
+          "BIND_PRIVATE_PREDECESSOR_RECEIPT")
+    root = _COMPONENTS / "private_runtime" / "releases" / commit
+    manifest = (root / "COMPONENT_MANIFEST.json").read_bytes()
+    _need(dep.digest(manifest) == old_events[-1]["artifact_sha256"],
+          "BIND_PRIVATE_PREDECESSOR_MANIFEST")
+    files = host._candidate_files(prior_plan, prior_plan.get("helper_commit", prior_main),
+                                  git_bytes, root)
+    host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+    marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+    host._protected(marker)
+    _need(marker.read_bytes() == (commit + "\n").encode("ascii")
+          and dep.digest(files[_TRADING_PRIVATE]) == plan["source_sha256"]
+          and dep._file_digest(root / ".venv/bin/python") ==
+              dep._file_digest(dependency / dep._PYTHON), "BIND_PRIVATE_SOURCE")
+    units = ("cripta-private-runtime.service",
+             "cripta-private-runtime@" + _TRADING_SUB + ".service")
+    entry_owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    dependent = entry_owner.unit
+    entry_plan = parse_binding_request(entry_sub_raw)
+    entry_commit = entry_plan["source_commit"]
+    entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
+    entry_journal = state_root / ("dependency-bind-" + dep.digest(entry_sub_raw) + ".jsonl")
+    host._protected(entry_journal)
+    entry_events = [json.loads(line) for line in entry_journal.read_bytes().splitlines()]
+    _need(dep.digest(entry_sub_raw) == plan["entry_sub_request_sha256"]
+          and entry_plan["component"] == "ENTRY_SUB" and bool(entry_events)
+          and entry_events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+          and entry_events[-1]["source_commit"] == entry_commit
+          and entry_events[-1]["dependency_digest"] == dependency.name,
+          "BIND_PRIVATE_DEPENDENT_ACCEPTANCE")
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    previous = {unit: host.pinned_binding("PRIVATE_RUNTIME", unit, commit) for unit in units}
+    candidate = {unit: trading_dependency_binding(
+        component="PRIVATE_RUNTIME", unit=unit, sub=_TRADING_SUB, prior=previous[unit],
+        source_commit=commit, dependency_digest=dependency.name,
+    ) for unit in units}
+    timing = host._release_timing(reviewed_main, git_bytes, "PRIVATE_RUNTIME")
+
+    def dependent_identity(unit: str) -> str:
+        identity = host._loaded(unit, entry_root, _TRADING_ENTRY, commit=entry_commit)
+        dep.verify_loaded(dependency, identity["pid"])
+        return host._dependent_identity(unit, entry_root, entry_commit)
+
+    def current_health(accounts: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+        identity = host._loaded(dependent, entry_root, _TRADING_ENTRY, commit=entry_commit)
+        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        started = boot + int(identity["ticks"]) / os.sysconf("SC_CLK_TCK")
+        health = _entry_db(dependency, _TRADING_SUB)
+        _entry_health_sample(health, account=_TRADING_SUB, connector=accounts[1][1],
+                             commit=entry_commit, started=started, previous=0)
+        _entry_loaded(entry_owner, identity["pid"], entry_root, entry_commit,
+                      accounts[1][1], dependency=dependency)
+        return health
+
+    if journal.exists() or journal.is_symlink():
+        host._protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and events[0]["request_sha256"] == key
+              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+              "BIND_PRIVATE_RECONCILIATION_REQUIRED")
+        for unit in units:
+            _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
+                  == candidate[unit], "BIND_PRIVATE_ACCEPTED_BINDING")
+            _private_dependency_loaded(unit, root, commit, dependency, candidate=True)
+        accounts = host._wait_private_technical(_TRADING_SUB, timing)
+        current_health(accounts)
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    host._accepted_private_root(prior_raw, prior_plan, old_events, reviewed_main, git_bytes, units)
+    host._candidate_import(root)
+    _private_dependency_import(root, dependency)
+    accounts = host._wait_private_technical(_TRADING_SUB, timing)
+    _need(accounts[0][0] == _TRADING_MAIN and accounts[1][0] == _TRADING_SUB,
+          "BIND_PRIVATE_ACCOUNT_SCOPE")
+    # Capture the existing direct dependent; BindsTo is preserved and never
+    # removed to make an apparently independent Private stop succeed.
+    before_dependent = dependent_identity(dependent)
+    current_health(accounts)
+    neighbors = {unit: host._neighbor_unit(unit)
+                 for unit in _next_monitor_neighbors(entry_owner) if unit not in units}
+    _need(len(neighbors) == 22, "BIND_PRIVATE_NEIGHBOR_SCOPE")
+    backup.mkdir(mode=0o700)
+    host._syncdir(backup_root)
+    bindings = {unit + ".prior": previous[unit] for unit in units}
+    bindings.update({unit + ".candidate": candidate[unit] for unit in units})
+    proof = dep.canonical({
+        "request_sha256": key, "reviewed_main": reviewed_main,
+        "source_commit": commit, "source_manifest_sha256": dep.digest(manifest),
+        "prior_journal_sha256": dep.digest(prior_journal.read_bytes()),
+        "dependency_digest": dependency.name, "neighbors": neighbors,
+        "dependent_identity": before_dependent, "accounts": accounts,
+        "migrations": "NONE", "timing": timing.receipt(),
+    })
+    for name, data in {**bindings, "manifest.json": proof}.items():
+        host._write(backup / name, data, 0, 0o600)
+    host._syncdir(backup)
+    host._verify_rollback_checkpoint(backup, proof, bindings)
+    host._write(journal, dep.canonical({
+        "phase": "ADMISSION", "request_sha256": key, "reviewed_main": reviewed_main,
+        "manifest_sha256": dep.digest(proof),
+    }) + b"\n", 0, 0o600)
+    host._syncdir(state_root)
+
+    def neighbors_check(prior: object) -> None:
+        _need({unit: host._neighbor_unit(unit) for unit in neighbors} == prior,
+              "BIND_PRIVATE_NEIGHBOR_DRIFT")
+
+    def preflight() -> object:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+        _need(dependent_identity(dependent) == before_dependent,
+              "BIND_PRIVATE_DEPENDENT_DRIFT")
+        neighbors_check(neighbors)
+        return neighbors
+
+    class PrivateDependencyBindings(SystemdComponentBindings):
+        def _build_bindings(self, component, selected, prior):
+            _need(component == "PRIVATE_RUNTIME" and selected == commit and prior == previous,
+                  "BIND_PRIVATE_ACTUATOR_SCOPE")
+            return tuple(UnitBinding(unit, previous[unit], candidate[unit]) for unit in units)
+
+        def _await_started(self, unit, check):
+            # The sealed launcher execs the loader on the same PID. Only
+            # not-yet-loaded mapping evidence may be refreshed during startup.
+            def same_pid_check():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid_check)
+
+    def scope_check() -> None:
+        host._wait_private_technical(_TRADING_SUB, timing, accounts)
+        current_health(accounts)
+
+    actuator = PrivateDependencyBindings(
+        component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
+        previous_running=dict.fromkeys(units, True), preflight=preflight,
+        loaded_check=lambda unit, new: _private_dependency_loaded(
+            unit, root, commit, dependency, candidate=new,
+        ),
+        signed_check=None, scope_check=scope_check, neighbor_check=neighbors_check,
+        restart_dependents=(dependent,), dependent_identity=dependent_identity,
+    )
+
+    def accept() -> None:
+        scope_check()
+        generation = host._private_generation(_TRADING_SUB)
+        identities = {unit: _private_dependency_loaded(
+            unit, root, commit, dependency, candidate=True,
+        ) for unit in units}
+        start = time.monotonic()
+        window: float | None = start
+        last = start
+        while time.monotonic() - start < timing.total_seconds:
+            time.sleep(timing.sample_seconds)
+            actuator.verify(candidate=True)
+            neighbors_check(neighbors)
+            _need(host._private_generation(_TRADING_SUB) == generation
+                  and all(_private_dependency_loaded(
+                      unit, root, commit, dependency, candidate=True,
+                  ) == identities[unit] for unit in units), "BIND_PRIVATE_PROCESS_DRIFT")
+            now = time.monotonic()
+            _need(now - last <= timing.max_sample_gap_seconds, "BIND_PRIVATE_SAMPLE_GAP")
+            last = now
+            sample = host._private_technical_sample(_TRADING_SUB, generation)
+            if sample is None:
+                window = None
+                continue
+            _need(sample == accounts, "BIND_PRIVATE_ACCOUNT_DRIFT")
+            health = current_health(accounts)
+            if window is None:
+                window = now
+            if now - window >= timing.stability_seconds:
+                host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
+                             seconds=now-window, processes=identities, dependent_health=health,
+                             recovery=host._private_recovery_observation(root, accounts, generation),
+                             financial_readiness="NOT_CHECKED_HERE")
+                return
+        raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
+
+    def record(phase: str) -> None:
+        host._record(journal, phase, **(
+            {"dependency_digest": dependency.name, "source_commit": commit,
+             "units": units, "neighbors_unchanged": True}
+            if phase == "COMPONENT_RUNTIME_ACCEPTED" else {}
+        ))
+
+    return transition_component(actuator, record=record, accept=accept,
+                                exercise_rollback=False, scope_only=True)
 
 
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
@@ -2606,6 +2935,16 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _need(_loaded_entry_matches((Path("/proc") / str(pid) / "cmdline").read_bytes(),
                                     script, owner.argv), "BIND_ACCEPTED_ENTRY_DRIFT")
         dep.verify_loaded(dependency, pid)
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            prior_health_path = backup / "entry_health_baseline.json"
+            _protected(prior_health_path)
+            saved_health = json.loads(prior_health_path.read_bytes())
+            account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
+            connector = saved_health["account_connector_id"]
+            _entry_health_sample(_entry_db(dependency, account), account=account,
+                                 connector=connector, commit=commit,
+                                 started=time.time() - 10, previous=0)
+            _entry_loaded(owner, pid, root, commit, connector, dependency=dependency)
         return "COMPONENT_ALREADY_ACCEPTED"
     initial = _binding_unit(owner)
     _need(_unit_bytes(owner, prior) == prior
