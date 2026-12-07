@@ -16,6 +16,7 @@ from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
 from .reconciliation_review import PAGE_SQL, Row, classify
+from .reconciliation_temporal import temporal_pins
 
 MAX_BATCH = 1000
 
@@ -135,6 +136,7 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         current = prepare(rows, before_id=batch.before_id,
                           page_limit=batch.page_limit, cutoff_ms=batch.cutoff_ms)
         need(current == batch, "EXACT_BATCH_DRIFT")
+        need(not temporal_pins(connection, rows), "TEMPORAL_EVIDENCE_PIN")
         # External pin/consumer evidence must still match the locked batch.
         gate.verify(batch, phase="locked")
         gate.record_attempt(batch)

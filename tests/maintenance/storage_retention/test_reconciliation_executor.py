@@ -23,6 +23,8 @@ def database(monkeypatch):
 
     import psycopg
 
+    # The separate temporal suite tests actual production predicates.
+    monkeypatch.setattr(M, "temporal_pins", lambda conn, rows: ())
     monkeypatch.setattr(M.os, "geteuid", lambda: 123456)
     monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=123456))
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -100,3 +102,12 @@ def test_row_drift_blocks_without_attempt(database):
         M.apply_verified(conn, batch, gate)
     assert gate.attempts == []
     assert len(ids(conn)) == 12
+
+
+def test_temporal_pin_blocks_before_attempt(database, monkeypatch):
+    conn, batch = database
+    monkeypatch.setattr(M, "temporal_pins", lambda conn, rows: ("position_ownership",))
+    gate = FixtureGate()
+    with pytest.raises(M.ReconciliationBlocked, match="TEMPORAL_EVIDENCE_PIN"):
+        M.apply_verified(conn, batch, gate)
+    assert gate.attempts == [] and len(ids(conn)) == 12
