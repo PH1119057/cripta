@@ -199,5 +199,75 @@ class ExitProcessReadbackTests(unittest.TestCase):
             self.read()
 
 
+    def sealed(self):
+        digest = "d" * 64
+        bundle = "/srv/cripta/components/dependencies/" + digest
+        lib = bundle + "/usr/bin/../lib/x86_64-linux-gnu"
+        cmd = [lib + "/ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
+               lib, "--argv0", bundle + "/usr/bin/python",
+               bundle + "/usr/bin/python3.12", "-B", "-S", "-P", ROOT_PATH + "/" + ENTRY]
+        (self.process / "cmdline").write_bytes(("\0".join(cmd) + "\0").encode())
+        exe = self.process / "exe"
+        exe.unlink()
+        exe.symlink_to(bundle + "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        env = self.process / "environ"
+        env.write_bytes(env.read_bytes().replace(
+            b"/operations/connectivity\0",
+            ("/operations/connectivity:" + bundle + "/usr/lib/python3.12/site-packages"
+             + "\0").encode(),
+        ))
+        return digest
+
+    def read_sealed(self, digest):
+        return collect_exit_process_readback(
+            systemd_show=show(), expected_commit=SHA,
+            expected_source_commit=SOURCE_COMPAT_COMMIT, proc_parent=self.proc,
+            expected_dependency_digest=digest,
+        )
+
+    def test_sealed_process_preserves_cohort_and_component_but_not_elf_attestation(self):
+        digest = self.sealed()
+        result = self.read_sealed(digest)
+        self.assertEqual(result["loaded_release_commit"], SOURCE_COMPAT_COMMIT)
+        self.assertEqual(result["loaded_exit_component_commit"], SHA)
+        self.assertEqual(result["expected_dependency_digest"], digest)
+        self.assertFalse(result["loaded_elf_mapping_verified"])
+        self.assertFalse(result["runtime_behavior_verified"])
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_sealed_wrong_digest_flags_or_extra_argv_block(self):
+        digest = self.sealed()
+        path = self.process / "cmdline"
+        original = path.read_bytes()
+        for changed in (original.replace(b"-S\0", b""),
+                        original.replace(b"--inhibit-cache\0", b""),
+                        original + b"--foreign\0",
+                        original.replace(b"-P\0", b"-P\0\0")):
+            path.write_bytes(changed)
+            with self.assertRaises(ValueError):
+                self.read_sealed(digest)
+        path.write_bytes(original)
+        for wrong in ("e" * 64, "../unsafe"):
+            with self.assertRaises(ValueError):
+                self.read_sealed(wrong)
+
+    def test_sealed_untrusted_loader_or_import_path_blocks(self):
+        digest = self.sealed()
+        exe = self.process / "exe"
+        original = os.readlink(exe)
+        exe.unlink()
+        exe.symlink_to("/usr/bin/python3.12")
+        with self.assertRaisesRegex(ValueError, "DEPENDENCY_LOADER_IDENTITY"):
+            self.read_sealed(digest)
+        exe.unlink()
+        exe.symlink_to(original)
+        env = self.process / "environ"
+        env.write_bytes(env.read_bytes().replace(b"/usr/lib/python3.12/site-packages",
+                                                 b"/unreviewed"))
+        with self.assertRaisesRegex(ValueError, "PROCESS_INSTALLED_RELEASE_NOT_MATCHED"):
+            self.read_sealed(digest)
+
+
 if __name__ == "__main__":
     unittest.main()

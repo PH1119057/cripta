@@ -13,6 +13,8 @@ import re
 from pathlib import Path
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_DEPENDENCY_PARENT = "/srv/cripta/components/dependencies/"
 _PYTHON = re.compile(r"/usr/bin/python3\.(?:12|13)\Z")
 _UNIT = "cripta-universal-exit-consumer.service"
 _PARENT = "/srv/cripta/components/exit/releases/"
@@ -102,11 +104,14 @@ def collect_exit_process_readback(
     expected_commit: str,
     expected_source_commit: str,
     proc_parent: Path = Path("/proc"),
+    expected_dependency_digest: str | None = None,
 ) -> dict[str, object]:
     """Validate consistent observation; never infer actual authorization.
 
     For `cmdline`, use the process's argv path (venv python), not the
     kernel /proc/PID/exe realpath, which legitimately resolves to OS Python.
+    With a sealed dependency, verify the exact fixed launcher argv and loader;
+    the enclosing controller still must independently attest actual ELF mappings.
     Synthetic proc roots are test fixtures, not evidence of live behavior.
     """
     if not isinstance(expected_commit, str) or not _SHA.fullmatch(
@@ -118,6 +123,11 @@ def collect_exit_process_readback(
         or not _SHA.fullmatch(expected_source_commit)
     ):
         _deny("SOURCE_COMPATIBILITY_COMMIT_INVALID")
+    if expected_dependency_digest is not None and (
+        not isinstance(expected_dependency_digest, str)
+        or not _DIGEST.fullmatch(expected_dependency_digest)
+    ):
+        _deny("DEPENDENCY_DIGEST_INVALID")
     if not isinstance(proc_parent, Path) or not proc_parent.is_absolute():
         _deny("PROC_PARENT_UNTRUSTED")
     values = _show_fields(systemd_show)
@@ -152,9 +162,23 @@ def collect_exit_process_readback(
         command = [
             bit.decode("utf-8") for bit in command_raw.split(b"\0") if bit
         ]
-        if len(command) != 2:
+        if not command_raw.endswith(b"\0") or b"\0\0" in command_raw:
             _deny("PROC_CMDLINE_NOT_EXACT")
-        argv_python, argv_script = command
+        if expected_dependency_digest is None:
+            if len(command) != 2:
+                _deny("PROC_CMDLINE_NOT_EXACT")
+            argv_python, argv_script = command
+        else:
+            bundle = _DEPENDENCY_PARENT + expected_dependency_digest
+            launcher = bundle + "/usr/bin/python"
+            lib = bundle + "/usr/bin/../lib/x86_64-linux-gnu"
+            expected = [lib + "/ld-linux-x86-64.so.2", "--inhibit-cache",
+                        "--library-path", lib, "--argv0", launcher,
+                        bundle + "/usr/bin/python3.12", "-B", "-S", "-P",
+                        release_root + "/" + _ENTRY]
+            if command != expected:
+                _deny("DEPENDENCY_PROC_CMDLINE_NOT_EXACT")
+            argv_python, argv_script = launcher, command[-1]
         cwd = os.readlink(process / "cwd")
         real_python = os.readlink(process / "exe")
         env = _extract_env((process / "environ").read_bytes())
@@ -166,16 +190,22 @@ def collect_exit_process_readback(
         _deny("LEGACY_SHARED_RUNTIME")
     if start_ticks != after_ticks:
         _deny("PROC_PID_REUSED_OR_CHANGED")
+    expected_path = release_root + "/src:" + release_root + "/operations/connectivity"
+    if expected_dependency_digest is None:
+        if argv_python != release_root + "/.venv/bin/python" or not _PYTHON.fullmatch(real_python):
+            _deny("PROCESS_INSTALLED_RELEASE_NOT_MATCHED")
+    else:
+        bundle = _DEPENDENCY_PARENT + expected_dependency_digest
+        if real_python != bundle + "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2":
+            _deny("DEPENDENCY_LOADER_IDENTITY")
+        expected_path += ":" + bundle + "/usr/lib/python3.12/site-packages"
     if (
-        argv_python != release_root + "/.venv/bin/python"
-        or argv_script != release_root + "/" + _ENTRY
+        argv_script != release_root + "/" + _ENTRY
         or cwd != release_root
-        or not _PYTHON.fullmatch(real_python)
         or env["CRIPTA_RELEASE_COMMIT"] != expected_source_commit
         or env["CRIPTA_EXIT_COMPONENT_COMMIT"] != expected_commit
         or env["CRIPTA_RUNTIME_ROOT"] != release_root
-        or env["PYTHONPATH"] != release_root + "/src:"
-        + release_root + "/operations/connectivity"
+        or env["PYTHONPATH"] != expected_path
     ):
         _deny("PROCESS_INSTALLED_RELEASE_NOT_MATCHED")
     return {
@@ -193,6 +223,9 @@ def collect_exit_process_readback(
         "loaded_release_commit": env["CRIPTA_RELEASE_COMMIT"],
         "loaded_exit_component_commit": env["CRIPTA_EXIT_COMPONENT_COMMIT"],
         "loaded_runtime_root": env["CRIPTA_RUNTIME_ROOT"],
+        **({"expected_dependency_digest": expected_dependency_digest,
+            "loaded_elf_mapping_verified": False}
+           if expected_dependency_digest is not None else {}),
         "caller_supplied_systemd_evidence": True,
         "actual_unit_attestation": False,
         "install_authorized": False,
