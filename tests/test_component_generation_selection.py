@@ -300,7 +300,9 @@ class FailedPriorSelectionTests(unittest.TestCase):
         f.events = ["GENERATION_SELECTION_INTENT", "GENERATION_FAILED_PRIOR_STOP_INTENT",
                     "GENERATION_FAILED_PRIOR_RESET_INTENT"]
         f.io.prove_stopped = lambda: self.assertFalse(f.running)
-        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "PRIOR_RESET_OUTCOME_UNKNOWN"):
+        with self.assertRaisesRegex(
+            runtime.ComponentTransitionBlocked, "PRIOR_RESET_OUTCOME_UNKNOWN",
+        ):
             runtime.select_component_generation(
                 f.io, boot_state="enabled", record=f.events.append,
                 intent_exists=True, selected_committed=False,
