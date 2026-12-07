@@ -39,10 +39,13 @@ def test_postgres_parent_and_direct_pin_selection():
         for schema in scopes:
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
         # Existing CI fixture tables are restored by rollback.
-        refs = dict(M.CAPACITY_REFERENCES + M.MODE_REFERENCES)
-        for name, column in refs.items():
+        refs: dict[str, set[str]] = {}
+        for name, column in M.CAPACITY_REFERENCES + M.MODE_REFERENCES:
+            refs.setdefault(name, set()).add(column)
+        for name, columns in refs.items():
             conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
-            conn.execute(f"CREATE TABLE {name} ({column} text)")
+            fields = ",".join(f"{column} text" for column in sorted(columns))
+            conn.execute(f"CREATE TABLE {name} ({fields})")
         for spec in M.SPECS.values():
             conn.execute(f"DROP TABLE IF EXISTS {spec.table} CASCADE")
         conn.execute("DROP TABLE IF EXISTS strategy_entry.p90l90_real_restart_bridges CASCADE")
@@ -79,7 +82,8 @@ def test_postgres_parent_and_direct_pin_selection():
                 "%s,%s,%s,'BYBIT:UNIFIED','LINEAR','LTCUSDT','i','ONE_WAY',0,"
                 "'a','c','PROVEN')", (f"m{i}", t, t))
         conn.execute("INSERT INTO runtime.capital_reservations VALUES('g3'),('c3')")
-        conn.execute("INSERT INTO strategy_entry.entry_decisions VALUES('m4')")
+        conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
+                     "VALUES('m4')")
         cutoff = datetime.fromtimestamp(700, UTC)
         for family, expected in (("generation", ("g2", "g4", "g5")),
                                  ("capacity", ("c2", "c4", "c5")),

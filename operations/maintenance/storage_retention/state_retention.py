@@ -59,7 +59,8 @@ SPECS = {
         "x.data_quality='HIGH' AND x.freshness_status='FRESH' "
         "AND x.trading_effect='NONE' AND x.open_positions_count=0 "
         "AND x.active_orders_count=0 AND x.created_at<%(cutoff)s",
-        "y.source_account_ref=x.source_account_ref",
+        "y.source_account_ref=x.source_account_ref AND y.data_quality='HIGH' "
+        "AND y.freshness_status='FRESH' AND y.trading_effect='NONE'",
         "TRUE", CAPACITY_REFERENCES,
     ),
     "mode": Spec(
@@ -67,7 +68,8 @@ SPECS = {
         "x.position_mode='ONE_WAY' AND x.position_idx=0 "
         "AND x.fresh_until<%(cutoff)s",
         "y.account_ref=x.account_ref AND y.product_category=x.product_category "
-        "AND y.instrument_id=x.instrument_id AND y.instrument=x.instrument",
+        "AND y.instrument_id=x.instrument_id AND y.instrument=x.instrument "
+        "AND y.position_mode='ONE_WAY' AND y.position_idx=0",
         "x.account_ref='BYBIT:UNIFIED' AND x.product_category='LINEAR' "
         "AND x.instrument=%(instrument)s",
         MODE_REFERENCES,
