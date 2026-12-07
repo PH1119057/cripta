@@ -677,3 +677,60 @@ def test_terminal_successor_refuses_changed_failed_invocation(tmp_path, monkeypa
         s.run(first=True)
     assert s.fake.calls == []
     s.assert_history()
+
+
+def test_terminal_successor_reconciles_new_epoch_without_process_restart(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    s.ready = True
+    record = s.ledger.record
+
+    def interrupted(phase, **evidence):
+        record(phase, **evidence)
+        if phase == "GENERATION_STABILITY_SAMPLE":
+            raise RollbackInterrupted
+
+    monkeypatch.setattr(s.ledger, "record", interrupted)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    monkeypatch.setattr(s.ledger, "record", record)
+    _, events = s.ledger.read()
+    last = events[-1]["evidence"]["checkpoint"]
+    terminal = {
+        "source": ["new", "producer", "GAP"], "ended_at": s.now.isoformat(),
+        "history": copy.deepcopy(s.initial["history"]),
+        "rows": copy.deepcopy(last["rows"]), "transitions": copy.deepcopy(last["transitions"]),
+    }
+    identity = s.invocation_read(s.root)
+    s.session = "next"
+    s.initial["source"] = ["next", "producer", "ACTIVE"]
+    s.initial["prior"] = [
+        {**row, "source_state": "GAP", "ended_at": terminal["ended_at"]}
+        for row in terminal["rows"]
+    ]
+    s.initial["history"]["checkpoints"] = "includes-new-terminal"
+    s.initial["history"]["transitions"] = "includes-new-terminal"
+
+    def recovery_db(root, session, old_session):
+        assert session == "next" and old_session == "new"
+        return {**s.db(root, session), "recovery": copy.deepcopy(terminal)}
+
+    monkeypatch.setattr(observer, "_generation_recovery_db", recovery_db)
+    monkeypatch.setattr(observer, "_generation_restart_proof",
+                        lambda *_a: pytest.fail("same PID does not require a restart"))
+    s.bootstrapped = False
+    assert s.run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    assert s.invocation_read(s.root) == identity
+    assert "GENERATION_RECOVERY_VERIFIED" not in s.phases()
+    s.sleep(300)
+    s.fence = s.now
+    s.bootstrapped = True
+    start = s.elapsed
+    assert s.run() == "COMPONENT_RUNTIME_ACCEPTED"
+    assert s.elapsed - start >= 1800
+    assert s.invocation_read(s.root) == identity
+    recovered = next(event["evidence"] for event in s.ledger.read()[1]
+                     if event["phase"] == "GENERATION_RECOVERY_VERIFIED")
+    assert recovered["recovery_kind"] == "SAME_PROCESS_EPOCH"
+    assert recovered["restart"] is None
+    assert s.fake.calls == ["stop", "switch", "reload", "start"]
+    s.assert_history()

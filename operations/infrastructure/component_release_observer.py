@@ -2208,10 +2208,20 @@ def _run_fresh_observer_generation(
               and reconciled["phase"] == "GENERATION_START_RECONCILED:" + observed[0]
               and reconciled["evidence"]["exit_identity"] == observed[1],
               "OBSERVER_GENERATION_RECONCILED_INVOCATION_DRIFT")
-    if restart is not None:
+    # The new worker can recover a decision epoch without a systemd restart.
+    # On a resumed release, prove the SAME invocation and the new terminal
+    # lineage, instead of requiring an artificial PID change.
+    in_process = False
+    current_source: dict[str, Any] | None = None
+    if (terminal_successor and restart is None and current is not None
+            and current == anchor and progress.loaded_observed):
+        current_source = _read_probe(root, _SOURCE_PROBE)
+        in_process = current_source.get("session") != session
+    if restart is not None or in_process:
         assert current is not None
-        restarted_at = datetime.fromtimestamp(restart["started_us"]/1_000_000, tz=UTC)
-        source = _read_probe(root, _SOURCE_PROBE)
+        restarted_at = (datetime.fromtimestamp(restart["started_us"]/1_000_000, tz=UTC)
+                        if restart is not None else invocation_cutover)
+        source = current_source if current_source is not None else _read_probe(root, _SOURCE_PROBE)
         target = source["session"]
         _need(source["source_commit"] == producer and source["state"] == "ACTIVE"
               and source["advisory_owner_count"] == 1, "OBSERVER_GENERATION_RECOVERY_SOURCE")
@@ -2255,6 +2265,7 @@ def _run_fresh_observer_generation(
         if not progress.accepted:
             ledger.record("GENERATION_RECOVERY_VERIFIED", snapshot=recovered,
                           invocation=current, restart=restart,
+                          recovery_kind="SAME_PROCESS_EPOCH" if in_process else "AUTOMATIC_RESTART",
                           restarted_at=restarted_at.isoformat())
         if target != session:
             initial = {k: v for k, v in recovered.items() if k != "recovery"}
