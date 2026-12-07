@@ -105,6 +105,7 @@ def collect_exit_process_readback(
     expected_source_commit: str,
     proc_parent: Path = Path("/proc"),
     expected_dependency_digest: str | None = None,
+    allow_deleted_predecessor: bool = False,
 ) -> dict[str, object]:
     """Validate consistent observation; never infer actual authorization.
 
@@ -112,6 +113,10 @@ def collect_exit_process_readback(
     kernel /proc/PID/exe realpath, which legitimately resolves to OS Python.
     With a sealed dependency, verify the exact fixed launcher argv and loader;
     the enclosing controller still must independently attest actual ELF mappings.
+    An explicitly observed legacy predecessor may have an unlinked OS Python
+    after an OS package update. This is observation only, never evidence that
+    those executable bytes can be restored or that a restart will succeed.
+    Sealed and ordinary post-restart readback remain strict.
     Synthetic proc roots are test fixtures, not evidence of live behavior.
     """
     if not isinstance(expected_commit, str) or not _SHA.fullmatch(
@@ -128,6 +133,10 @@ def collect_exit_process_readback(
         or not _DIGEST.fullmatch(expected_dependency_digest)
     ):
         _deny("DEPENDENCY_DIGEST_INVALID")
+    if type(allow_deleted_predecessor) is not bool or (
+        allow_deleted_predecessor and expected_dependency_digest is not None
+    ):
+        _deny("DELETED_PREDECESSOR_SCOPE_INVALID")
     if not isinstance(proc_parent, Path) or not proc_parent.is_absolute():
         _deny("PROC_PARENT_UNTRUSTED")
     values = _show_fields(systemd_show)
@@ -192,7 +201,11 @@ def collect_exit_process_readback(
         _deny("PROC_PID_REUSED_OR_CHANGED")
     expected_path = release_root + "/src:" + release_root + "/operations/connectivity"
     if expected_dependency_digest is None:
-        if argv_python != release_root + "/.venv/bin/python" or not _PYTHON.fullmatch(real_python):
+        observed_python = real_python
+        if allow_deleted_predecessor:
+            observed_python = real_python.removesuffix(" (deleted)")
+        if (argv_python != release_root + "/.venv/bin/python"
+                or not _PYTHON.fullmatch(observed_python)):
             _deny("PROCESS_INSTALLED_RELEASE_NOT_MATCHED")
     else:
         bundle = _DEPENDENCY_PARENT + expected_dependency_digest
@@ -219,6 +232,7 @@ def collect_exit_process_readback(
         "process_entrypoint": argv_script,
         "process_working_directory": cwd,
         "process_kernel_interpreter": real_python,
+        "predecessor_executable_deleted": real_python.endswith(" (deleted)"),
         "process_pythonpath": env["PYTHONPATH"],
         "loaded_release_commit": env["CRIPTA_RELEASE_COMMIT"],
         "loaded_exit_component_commit": env["CRIPTA_EXIT_COMPONENT_COMMIT"],

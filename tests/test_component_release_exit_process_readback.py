@@ -165,6 +165,38 @@ class ExitProcessReadbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read()
 
+    def test_deleted_legacy_python_is_observation_only(self) -> None:
+        exe = self.process / "exe"
+        exe.unlink()
+        exe.symlink_to("/usr/bin/python3.12 (deleted)")
+        with self.assertRaises(ValueError):
+            self.read()
+        result = collect_exit_process_readback(
+            systemd_show=show(), expected_commit=SHA,
+            expected_source_commit=SOURCE_COMPAT_COMMIT, proc_parent=self.proc,
+            allow_deleted_predecessor=True,
+        )
+        self.assertTrue(result["predecessor_executable_deleted"])
+        self.assertFalse(result["install_authorized"])
+        self.assertFalse(result["runtime_behavior_verified"])
+        exe.unlink()
+        exe.symlink_to("/untrusted/python3.12 (deleted)")
+        with self.assertRaises(ValueError):
+            collect_exit_process_readback(
+                systemd_show=show(), expected_commit=SHA,
+                expected_source_commit=SOURCE_COMPAT_COMMIT, proc_parent=self.proc,
+                allow_deleted_predecessor=True,
+            )
+
+    def test_deleted_predecessor_exception_cannot_apply_to_sealed_runtime(self) -> None:
+        digest = self.sealed()
+        with self.assertRaisesRegex(ValueError, "DELETED_PREDECESSOR_SCOPE_INVALID"):
+            collect_exit_process_readback(
+                systemd_show=show(), expected_commit=SHA,
+                expected_source_commit=SOURCE_COMPAT_COMMIT, proc_parent=self.proc,
+                expected_dependency_digest=digest, allow_deleted_predecessor=True,
+            )
+
     def test_unknown_expected_commit_and_duplicate_show_denied(self) -> None:
         with self.assertRaises(ValueError):
             collect_exit_process_readback(
