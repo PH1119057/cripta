@@ -2554,7 +2554,7 @@ def _native_artifact(root: Path, plan: dict[str, Any], *, uid: int = 0,
     return raw, prior
 
 
-_NATIVE_DB_PROBE = r"""
+_NATIVE_DB_PROBE = r'''
 import json,sys,psycopg
 previous=sys.argv[1] or None
 with psycopg.connect(
@@ -2600,7 +2600,7 @@ with psycopg.connect(
         "previous":old,"previous_cursors":cursors(previous) if old else {},
         "previous_publication":publication(previous) if old else None},
         default=lambda v:v.isoformat(),sort_keys=True))
-"""
+'''
 
 
 def _native_db(dependency: Path, previous: str | None = None) -> dict[str, Any]:
