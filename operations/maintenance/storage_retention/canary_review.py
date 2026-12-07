@@ -253,6 +253,11 @@ def review(path: Path) -> dict[str, Any]:
 def main() -> int:
     try:
         path = payload()
+        if len(sys.argv) == 3 and sys.argv[1] == '--approved-admission' and sys.argv[2] in PAGES:
+            load_modules(path)
+            admission = importlib.import_module(PACKAGE + '.canary_admission')
+            print(json.dumps(admission.run(path, sys.argv[2]), sort_keys=True))
+            return 0
         if len(sys.argv) == 3 and sys.argv[1] == '--approved-worker' and sys.argv[2] in PAGES:
             load_modules(path)
             worker = importlib.import_module(PACKAGE + '.canary_worker')
@@ -265,8 +270,10 @@ def main() -> int:
         return 0
     except Exception as exc:
         # Never emit raw COPY bytes, DB traceback or credentials to management output.
+        message = str(exc)
+        reason = message if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', message) else type(exc).__name__
         print(json.dumps({'status': 'BLOCKED', 'authorized': False,
-                          'error_type': type(exc).__name__}))
+                          'reason': reason}))
         return 1
 
 

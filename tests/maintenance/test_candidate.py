@@ -221,7 +221,7 @@ def test_empty_association_does_not_weaken_provenance(evidence, tmp_path, key, v
 def test_state_libraries_sealed_without_changing_market_schedule(evidence, tmp_path):
     stage = tmp_path / 'candidate'
     prepared = prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, stage)
-    assert len(STATE_MODULES) == 16
+    assert len(STATE_MODULES) == 17
     assert set(STATE_MODULES) <= set(prepared.manifest['files'])
     assert 'entrypoint.py' not in prepared.manifest['files']
     bound = policy(legacy_service(), b'[Timer]\nOnActiveSec=30s\n', stage)

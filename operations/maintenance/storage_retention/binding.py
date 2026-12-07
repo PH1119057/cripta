@@ -36,6 +36,7 @@ STATE_MODULES = (
     'admission_receipt.py',
     'canary_review.py',
     'canary_worker.py',
+    'canary_admission.py',
 )
 SPEC = Component(
     COMPONENT,

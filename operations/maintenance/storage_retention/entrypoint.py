@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 
 # Isolated script invocation avoids importing from the mutable source checkout.
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v3')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v4')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'storage_retention/binding.py', 'storage_retention/entrypoint.py',
@@ -231,6 +231,31 @@ def review_installed(commit: str) -> dict:
         return report
 
 
+def apply_canary(commit: str, family: str) -> dict:
+    need(family in ('generation', 'capacity'), 'CANARY_FAMILY')
+    rail = existing_rail(commit)
+    with global_interlock(rail.adapter.transport), rail.locked():
+        state = rail._baseline()
+        need(state['installed'] == commit, 'CANARY_GENERATION_MISMATCH')
+        from ..release_transaction import validate
+
+        dest = rail.releases / commit
+        validate(dest, state['manifest'], installed=True)
+        result = subprocess.run(
+            ['/usr/bin/python3', '-I', '-B', str(dest / 'canary_review.py'),
+             '--approved-admission', family],
+            capture_output=True, timeout=240,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+        )
+        report = json.loads(result.stdout)
+        if result.returncode != 0:
+            reason = report.get('reason', 'CANARY_ADMISSION_FAILED')
+            need(False, reason if isinstance(reason, str) and reason.isascii()
+                 and reason.replace('_', '').isalnum() else 'CANARY_ADMISSION_FAILED')
+        need(report.get('phase') == 'BATCH_COMMIT_OBSERVED', 'CANARY_OUTCOME_UNKNOWN')
+        return report
+
+
 def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -242,6 +267,9 @@ def cli_parser() -> argparse.ArgumentParser:
     for name in ('recover', 'rollback', 'review'):
         cmd = sub.add_parser(name, allow_abbrev=False)
         cmd.add_argument('commit')
+    canary = sub.add_parser('apply-canary', allow_abbrev=False)
+    canary.add_argument('commit')
+    canary.add_argument('family', choices=('generation', 'capacity'))
     return parser
 
 
@@ -254,6 +282,8 @@ def main() -> int:
         if args.action == 'install':
             result = install(args.commit, args.pr, {SCOPE: args.scope, QUALITY: args.quality,
                 RAIL: args.transaction, SPEC.workflow: args.retention})
+        elif args.action == 'apply-canary':
+            result = apply_canary(identity(args.commit), args.family)
         elif args.action == 'review':
             result = review_installed(identity(args.commit))
         else:
