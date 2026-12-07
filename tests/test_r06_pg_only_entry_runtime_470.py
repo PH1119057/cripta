@@ -642,3 +642,57 @@ def test_dispatch_source_row_is_locked_before_clock(
     else:
         with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
             mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
+
+
+@pytest.mark.parametrize("reason,age,expected", [
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", 6, mod.DispatchPinExpired),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", 1, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", -1, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION", None, mod.P90ScopedConsumerBlocked),
+    ("P90_SCOPED_PUBLICATION_EPOCH_CHANGED", 6, mod.P90ScopedConsumerBlocked),
+])
+def test_inner_dispatch_refusal_requires_proved_expired_pin(
+    history, controlled, monkeypatch, reason, age, expected,
+):
+    from bybit_workbench.market_data.entry_publication_reader import EntryPublicationPin
+
+    old_pin, bundle = controlled
+    pin = EntryPublicationPin(
+        publication_id=old_pin.publication_id,
+        source_session_id=old_pin.source_session_id,
+        producer_release_commit="a" * 40,
+        as_of_second=BOUNDARY,
+        native_watermarks={},
+        closed_refs=old_pin.closed_refs,
+    )
+    source = SimpleNamespace(session_id=pin.source_session_id,
+                             producer_release_commit=pin.producer_release_commit)
+
+    class ClockWriter(FakeWriter):
+        def execute(self, sql, params=()):
+            if sql == "SELECT clock_timestamp()":
+                self.queries.append((sql, params))
+                return Row(None if age is None else (BOUNDARY + timedelta(seconds=age),))
+            return super().execute(sql, params)
+
+    writer = ClockWriter()
+
+    def dispatch(*args, **kwargs):
+        raise mod.P90ScopedConsumerBlocked(reason)
+
+    monkeypatch.setattr(mod, "consume_pinned_entry_native_batch", dispatch)
+    with pytest.raises(expected) as caught:
+        mod._observe_one(
+            writer, pin=pin, history=scoped_history(history), source=source,
+            bundle=bundle, engine=SimpleNamespace(), loaded="d" * 40, at=BOUNDARY,
+        )
+    assert type(caught.value) is expected
+    if expected is mod.DispatchPinExpired:
+        assert caught.value.evidence["observed_at"] == (
+            BOUNDARY + timedelta(seconds=6)
+        ).isoformat()
+        assert caught.value.evidence["publication_id"] == pin.publication_id
+    assert writer.last_pub == 44
+    assert all(sql.startswith("SELECT") for sql, _ in writer.queries)
+    if reason != "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION":
+        assert not any(sql == "SELECT clock_timestamp()" for sql, _ in writer.queries)
