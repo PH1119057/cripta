@@ -1152,8 +1152,10 @@ def _research_stop(owner: BindingOwner, pid: int, expected: str,
         "show", "--all", owner.unit, "-p", "KillMode", "-p", "KillSignal",
         "-p", "ExecStop", "-p", "ExecStopPost", "-p", "SendSIGHUP",
     ).splitlines() if "=" in line)
-    _need(fields == {"KillMode": "control-group", "KillSignal": "15",
-                     "ExecStop": "", "ExecStopPost": "", "SendSIGHUP": "no"},
+    _need(fields.get("KillMode") == "control-group" and fields.get("KillSignal") == "15"
+          and fields.get("SendSIGHUP") == "no"
+          and not fields.get("ExecStop") and not fields.get("ExecStopPost")
+          and set(fields) <= {"KillMode", "KillSignal", "SendSIGHUP", "ExecStop", "ExecStopPost"},
           "BIND_RESEARCH_STOP_CONTRACT")
     _research_idle_inventory(expected)
     ticks, _ = _research_process(owner, pid, paused=False)
@@ -2564,9 +2566,11 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     value = _account_position_sample(row, started=started, previous=count)
                 elif owner.component == "POSITION_SUPERVISOR":
                     value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in (_NEXT_MONITORS | _RESEARCH_OWNERS) and owner.component not in (
+                elif owner.component not in (_NEXT_MONITORS | _RESEARCH_OWNERS) and (
+                    owner.component not in (
                     "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
                     "SAFETY_OBSERVER",
+                    )
                 ):
                     value = _health_sample(row, started=started, previous=count)
             except RuntimeError:

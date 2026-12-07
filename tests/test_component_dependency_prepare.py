@@ -751,7 +751,9 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
                 ("Environment=PYTHONPATH=" + pythonpath).encode(),
                 b"Environment=PYTHONPATH=/foreign"),
                 Path("/candidate"), Path("/bundle"))
-    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS)
+    assert (component in stage._OWNERS) == (
+        component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS
+    )
 
 
 def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
@@ -773,7 +775,9 @@ def test_next_owner_closure_is_exact_unique_and_admission_scoped(component, coun
     owner = stage._NEXT_OWNERS[component]
     assert len(owner.local_sources) == len(set(owner.local_sources)) == count
     assert owner.entry not in owner.local_sources
-    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS)
+    assert (component in stage._OWNERS) == (
+        component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS
+    )
     if component == "RUNTIME_RECOVERY_SUPERVISOR":
         assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
     assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
@@ -1013,7 +1017,7 @@ def test_research_stop_pauses_exact_child_and_resumes_on_admission_race(monkeypa
         monkeypatch.setattr(stage, "_research_process", process)
         monkeypatch.setattr(stage, "_research_idle_inventory", inventory)
         monkeypatch.setattr(host, "_ctl", lambda *args: (
-            "KillMode=control-group\\nKillSignal=15\\nExecStop=\\nExecStopPost=\\nSendSIGHUP=no"
+            "KillMode=control-group\\nKillSignal=15\\nSendSIGHUP=no"
         ).replace("\\n", "\n"))
         if race:
             with pytest.raises(RuntimeError, match="BIND_RESEARCH_QUEUE_BUSY"):
