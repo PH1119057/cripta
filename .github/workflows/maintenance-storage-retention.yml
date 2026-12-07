@@ -67,4 +67,5 @@ jobs:
             tests/maintenance/storage_retention/test_native_public_trade_hot_retention_postgres.py \
             tests/maintenance/storage_retention/test_reconciliation_review.py \
             tests/maintenance/storage_retention/test_reconciliation_executor.py \
-            tests/maintenance/storage_retention/test_reconciliation_temporal.py
+            tests/maintenance/storage_retention/test_reconciliation_temporal.py \
+            tests/maintenance/storage_retention/test_state_retention.py

@@ -1,0 +1,92 @@
+"""Shared state retention: fixed SQL and actual disposable PG16 tests."""
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime
+
+import pytest
+
+from operations.maintenance.storage_retention import state_retention as M
+
+
+def test_fixed_families_and_bounds():
+    t = datetime.now(UTC)
+    for family in M.SPECS:
+        params = M.parameters(family, t, t, 100, "LTCUSDT" if family == "mode" else None)
+        assert params["limit"] == 100
+        sql = M.page_sql(family)
+        assert "WITH page AS MATERIALIZED" in sql
+        assert "DELETE" not in sql
+        assert "identity_status='PROVEN'" in sql
+    with pytest.raises(RuntimeError, match="BOUNDS"):
+        M.parameters("not_a_table", t, t, 100, None)
+
+
+def test_postgres_parent_and_direct_pin_selection():
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_FIXTURE"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
+        scopes = {"runtime", "strategy_entry", "research_context", "dispatcher_v2", "analytics"}
+        for schema in scopes:
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        # Existing CI fixture tables are restored by rollback.
+        refs = dict(M.CAPACITY_REFERENCES + M.MODE_REFERENCES)
+        for name, column in refs.items():
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
+            conn.execute(f"CREATE TABLE {name} ({column} text)")
+        for spec in M.SPECS.values():
+            conn.execute(f"DROP TABLE IF EXISTS {spec.table} CASCADE")
+        conn.execute("DROP TABLE IF EXISTS strategy_entry.p90l90_real_restart_bridges CASCADE")
+        conn.execute("CREATE TABLE strategy_entry.p90l90_real_restart_bridges "
+                     "(account_generations jsonb)")
+        common = ("trading_account_id text,account_connector_id text,identity_status text")
+        conn.execute("CREATE TABLE runtime.account_state_generations("
+                     "generation_id text PRIMARY KEY,started_at timestamptz,"
+                     "completed_at timestamptz,account_ref text,state text,reason text,"
+                     "error text,positions_count int,active_orders_count int,"
+                     "position_mode_refs jsonb," + common + ")")
+        conn.execute("CREATE TABLE dispatcher_v2.trading_capacity_snapshots("
+                     "capacity_snapshot_id text PRIMARY KEY,observed_at timestamptz,"
+                     "created_at timestamptz,source_account_ref text,data_quality text,"
+                     "freshness_status text,trading_effect text,open_positions_count int,"
+                     "active_orders_count int," + common + ")")
+        conn.execute("CREATE TABLE runtime.position_mode_states("
+                     "position_mode_state_ref text PRIMARY KEY,observed_at timestamptz,"
+                     "fresh_until timestamptz,account_ref text,product_category text,"
+                     "instrument text,instrument_id text,position_mode text,position_idx int,"
+                     + common + ")")
+        for i in range(1, 7):
+            t = datetime.fromtimestamp(i * 100, UTC)
+            conn.execute(
+                "INSERT INTO runtime.account_state_generations VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','COMPLETE','periodic','',0,0,%s::jsonb,"
+                "'a','c','PROVEN')", (f"g{i}", t, t, '{"LTCUSDT":"m3"}'))
+            conn.execute(
+                "INSERT INTO dispatcher_v2.trading_capacity_snapshots VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','HIGH','FRESH','NONE',0,0,'a','c','PROVEN')",
+                (f"c{i}", t, t))
+            conn.execute(
+                "INSERT INTO runtime.position_mode_states VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','LINEAR','LTCUSDT','i','ONE_WAY',0,"
+                "'a','c','PROVEN')", (f"m{i}", t, t))
+        conn.execute("INSERT INTO runtime.capital_reservations VALUES('g3'),('c3')")
+        conn.execute("INSERT INTO strategy_entry.entry_decisions VALUES('m4')")
+        cutoff = datetime.fromtimestamp(700, UTC)
+        for family, expected in (("generation", ("g2", "g4", "g5")),
+                                 ("capacity", ("c2", "c4", "c5")),
+                                 ("mode", ("m2", "m5"))):
+            batch, rows = M.make_batch(
+                conn, family, cutoff=cutoff, before=cutoff, limit=100,
+                instrument="LTCUSDT" if family == "mode" else None)
+            assert len(rows) == 6
+            assert batch.candidate_ids == expected
+        raise RuntimeError("ROLLBACK_FIXTURE")
