@@ -77,4 +77,5 @@ jobs:
             tests/maintenance/storage_retention/test_attempt_plan.py \
             tests/maintenance/storage_retention/test_bound_gate.py \
             tests/maintenance/storage_retention/test_attempt_journal.py \
-            tests/maintenance/storage_retention/test_admission_receipt.py
+            tests/maintenance/storage_retention/test_admission_receipt.py \
+            tests/maintenance/storage_retention/test_canary_review.py
