@@ -932,6 +932,7 @@ def select_component_generation(
     io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
     intent_exists: bool, selected_committed: bool,
     verify_failed_prior: Callable[[], None] | None = None,
+    prior_stop_intent_exists: bool = False, prior_reset_intent_exists: bool = False,
 ) -> GenerationReadback:
     """Select immutable software without attempting functional activation.
 
@@ -941,6 +942,9 @@ def select_component_generation(
     unit before any further side effect. No readiness or signed call here.
     """
     _need(not selected_committed or intent_exists, "GENERATION_INTENT_MISSING")
+    _need(not prior_stop_intent_exists or intent_exists, "GENERATION_PRIOR_STOP_INTENT_MISSING")
+    _need(not prior_reset_intent_exists or prior_stop_intent_exists,
+          "GENERATION_PRIOR_RESET_INTENT_MISSING")
     prior = io._preflight()
     io.verify_neighbors(prior)
     state = read_component_generation(io, boot_state=boot_state)
@@ -958,10 +962,27 @@ def select_component_generation(
         verify_failed_prior()
         _need(read_component_generation(io, boot_state=boot_state) == state,
               "GENERATION_FAILED_PRIOR_DRIFT")
-        _generation_record(record, "GENERATION_FAILED_PRIOR_STOP_INTENT")
-        io.stop_owned()
+        # systemctl stop on an already failed service can return success
+        # while leaving ActiveState=failed. Never replay a recorded stop.
+        if not prior_stop_intent_exists:
+            _generation_record(record, "GENERATION_FAILED_PRIOR_STOP_INTENT")
+            io.stop_owned()
         io.prove_stopped()
         state = read_component_generation(io, boot_state=boot_state)
+        if state == GenerationReadback("PRIOR", "PRIOR", False, False, True):
+            _need(not prior_reset_intent_exists, "GENERATION_PRIOR_RESET_OUTCOME_UNKNOWN")
+            verify_failed_prior()
+            _need(read_component_generation(io, boot_state=boot_state) == state,
+                  "GENERATION_FAILED_PRIOR_DRIFT")
+            io.verify_neighbors(prior)
+            _generation_record(record, "GENERATION_FAILED_PRIOR_RESET_INTENT")
+            # Single proven stopped unit only; preserve its exit evidence in
+            # the immutable admission, and do not restart the failed binary.
+            io._ctl("reset-failed", io.bindings[0].unit)
+            io.prove_stopped()
+            state = read_component_generation(io, boot_state=boot_state)
+            _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+                  "GENERATION_PRIOR_RESET_OUTCOME_UNKNOWN")
     if state.disk == "PRIOR":
         _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
               "GENERATION_PRIOR_OUTCOME_UNKNOWN")
@@ -1031,6 +1052,8 @@ class GenerationProgress:
     rollback_started: bool = False
     rolled_back: bool = False
     failed_start_reconciled: bool = False
+    prior_stop_intent_exists: bool = False
+    prior_reset_intent_exists: bool = False
 
 
 _GENERATION_ROLLBACK_PHASES = (
@@ -1053,6 +1076,7 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
     _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
     selected = started = loaded = accepted = binding_intent = False
     rollback_started = rolled_back = failed_start_reconciled = False
+    prior_stop_intent = prior_reset_intent = False
     rollback_phases = _GENERATION_ROLLBACK_PHASES
     rollback_offset = 0
     for phase in phases[1:]:
@@ -1067,7 +1091,13 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
             rollback_started = True
             continue
         if phase == "GENERATION_FAILED_PRIOR_STOP_INTENT":
-            _need(not selected and not binding_intent, "GENERATION_JOURNAL_PRIOR_STOP_ORDER")
+            _need(not selected and not binding_intent and not prior_stop_intent,
+                  "GENERATION_JOURNAL_PRIOR_STOP_ORDER")
+            prior_stop_intent = True
+        elif phase == "GENERATION_FAILED_PRIOR_RESET_INTENT":
+            _need(prior_stop_intent and not prior_reset_intent
+                  and not selected and not binding_intent, "GENERATION_JOURNAL_PRIOR_RESET_ORDER")
+            prior_reset_intent = True
         elif phase == "GENERATION_BINDING_INTENT":
             _need(not selected, "GENERATION_JOURNAL_BINDING_ORDER")
             binding_intent = True
@@ -1106,7 +1136,8 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         else:
             raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_PHASE")
     return GenerationProgress(True, selected, started, loaded, accepted,
-                              rollback_started, rolled_back, failed_start_reconciled)
+                              rollback_started, rolled_back, failed_start_reconciled,
+                              prior_stop_intent, prior_reset_intent)
 
 
 def _continue_generation_rollback(
