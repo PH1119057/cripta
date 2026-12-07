@@ -1066,3 +1066,156 @@ def test_research_pause_reconciliation_selects_only_last_exact_intent(last):
     assert stage._research_pause_intent(events + [{"phase": "COMPONENT_RUNTIME_ACCEPTED"}]) is None
     if last != "RESEARCH_QUIESCE_INTENT":
         assert stage._research_pause_intent([{"phase": "ADMISSION"}, {"phase": last}]) is None
+
+
+@pytest.mark.parametrize("component,is_sub", [
+    ("PRIVATE_RUNTIME", False), ("PRIVATE_RUNTIME", True),
+    ("ENTRY", False), ("ENTRY", True),
+])
+def test_trading_dependency_renderer_preserves_account_scope(component, is_sub):
+    import component_release_runtime as runtime
+
+    sub = "ta-" + "a" * 32
+    commit = "b" * 40
+    digest = "c" * 64
+    repo = Path(__file__).resolve().parents[1]
+    if component == "PRIVATE_RUNTIME":
+        unit = "cripta-private-runtime" + ("@" + sub if is_sub else "") + ".service"
+        prior = runtime.pinned_binding(component, unit, commit)
+    else:
+        unit = "cripta-universal-entry-consumer" + ("@" + sub if is_sub else "") + ".service"
+        fixture = "cripta-universal-entry-consumer" + ("@" if is_sub else "") + ".service"
+        prior = (repo / "operations/systemd" / fixture).read_bytes()
+    kwargs = dict(component=component, unit=unit, sub=sub, prior=prior,
+                  source_commit=commit, dependency_digest=digest)
+    new = stage.trading_dependency_binding(**kwargs)
+    package = f"/srv/cripta/components/dependencies/{digest}/usr/bin/python".encode()
+    assert package + b" -B -S -P " in new
+    assert b"CRIPTA_RELEASE_COMMIT=" + commit.encode() in new
+    assert b"/srv/cripta/runtime/current" not in new
+    assert b".venv/bin/python" not in new
+    for key in (b"BindsTo=", b"EnvironmentFile=", b"User=", b"Group=",
+                b"Environment=CRIPTA_UNIVERSAL_ENTRY_MAINNET_CONSUMER=",
+                b"Environment=CRIPTA_TRADING_ACCOUNT_ID="):
+        assert [line for line in prior.splitlines() if line.startswith(key)] == [
+            line for line in new.splitlines() if line.startswith(key)
+        ]
+    assert new.count(b"--sub-account=") == int(is_sub)
+    for patch in ({"unit": "foreign.service"}, {"source_commit": "../other"},
+                  {"dependency_digest": "invalid"},
+                  {"prior": prior + b"ExecStart=/bin/false\n"}):
+        with pytest.raises(RuntimeError, match="BIND_TRADING_"):
+            stage.trading_dependency_binding(**{**kwargs, **patch})
+
+
+def test_trading_entry_owners_retain_sub_stop_edge_and_source_identity():
+    main = stage._TRADING_ENTRY_OWNERS["ENTRY_MAIN"]
+    sub = stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    fields = dict.fromkeys((*stage._STOP_EDGES, "DropInPaths"), "")
+    assert stage._binding_stop_scope(main, fields)
+    assert not stage._binding_stop_scope(sub, fields)
+    fields["BindsTo"] = "cripta-private-runtime@" + stage._TRADING_SUB + ".service"
+    assert stage._binding_stop_scope(sub, fields)
+    fields["BoundBy"] = "unrelated.service"
+    assert not stage._binding_stop_scope(sub, fields)
+    plan = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                component="ENTRY_SUB", dependency_digest="d" * 64,
+                source_commit="a" * 40, source_sha256="e" * 64)
+    assert stage.parse_binding_request(json.dumps(plan).encode())["baseline_commit"] == "a"*40
+    with pytest.raises(RuntimeError, match="BIND_ENTRY_UNCHANGED_SOURCE"):
+        stage.parse_binding_request(json.dumps({**plan, "baseline_commit": "b"*40}).encode())
+
+
+def test_entry_health_evidence_separates_runtime_progress_from_finance(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = dict(trading_account_id=stage._TRADING_MAIN, account_connector_id="ac-"+"a"*32,
+               release_commit="b"*40, state="BLOCKED", detail="ACCOUNT_ENTRY_SAFETY_BLOCKED",
+               observed=98.0, updated=98.1)
+    args = dict(account=stage._TRADING_MAIN, connector=row["account_connector_id"],
+                commit=row["release_commit"], started=97.0, previous=98000)
+    assert stage._entry_health_sample(row, **args) == 98100
+    for patch in ({"trading_account_id": stage._TRADING_SUB},
+                  {"release_commit": "c"*40}, {"observed": 80.0},
+                  {"state": "READY"}, {"updated": 97.0}):
+        with pytest.raises(RuntimeError, match="BIND_ENTRY_HEALTH"):
+            stage._entry_health_sample({**row, **patch}, **args)
+
+
+def test_trading_batch_requires_exact_entry_sub_dependency_request():
+    common = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                  dependency_digest="d"*64, source_commit="b"*40, source_sha256="c"*64)
+    main = json.dumps({**common, "component": "ENTRY_MAIN"})
+    sub = json.dumps({**common, "component": "ENTRY_SUB"})
+    private = {**common, "operation": "BIND_SEALED_DEPENDENCY_PRIVATE",
+               "component": "PRIVATE_RUNTIME", "source_commit": "a"*40,
+               "prior_request_main": "e"*40, "prior_request_sha256": "f"*64,
+               "entry_sub_request_sha256": stage.dep.digest(sub.encode())}
+    raw = json.dumps(private)
+    def batch(rows):
+        return json.dumps(dict(schema_version=6,
+            operation="BIND_SEALED_DEPENDENCY_BATCH", members=rows)).encode()
+    assert stage._binding_members(batch([main, sub, raw])) == (
+        main.encode(), sub.encode(), raw.encode(),
+    )
+    for rows in ([sub, main, raw], [sub, raw],
+                 [main, sub, json.dumps({**private, "entry_sub_request_sha256": "0"*64})]):
+        with pytest.raises(RuntimeError, match="BIND_TRADING_GROUP_SCOPE"):
+            stage._binding_members(batch(rows))
+    with pytest.raises(RuntimeError, match="BIND_TRADING_GROUP_SCOPE"):
+        stage._binding_members(raw.encode())
+    with pytest.raises(RuntimeError, match="BIND_PRIVATE_REQUEST"):
+        stage.parse_binding_request(json.dumps({**private, "unit": "other.service"}).encode())
+
+
+@pytest.mark.parametrize("fail_sub", [False, True])
+def test_trading_group_controller_routes_private_after_both_entry_acceptances(
+    monkeypatch, tmp_path, fail_sub,
+):
+    common = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                  dependency_digest="d"*64, source_commit="b"*40, source_sha256="c"*64)
+    main = json.dumps({**common, "component": "ENTRY_MAIN"})
+    sub = json.dumps({**common, "component": "ENTRY_SUB"})
+    private = json.dumps({**common, "operation": "BIND_SEALED_DEPENDENCY_PRIVATE",
+        "component": "PRIVATE_RUNTIME", "source_commit": "a"*40,
+        "prior_request_main": "e"*40, "prior_request_sha256": "f"*64,
+        "entry_sub_request_sha256": stage.dep.digest(sub.encode())})
+    raw = json.dumps(dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY_BATCH",
+                          members=[main, sub, private])).encode()
+    lock = tmp_path / "lock"
+    lock.touch()
+    calls = []
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda *a, **kw: None)
+    dependency = tmp_path / ("d"*64)
+    monkeypatch.setattr(stage, "_verify_binding_dependency", lambda *a: dependency)
+
+    def entry(member, **kw):
+        assert kw["dependency"] == dependency
+        component = stage.parse_binding_request(member)["component"]
+        calls.append(component)
+        kw["source_check"]()
+        if component == "ENTRY_SUB" and fail_sub:
+            raise RuntimeError("SUB_ROLLBACK_VERIFIED")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    def private_bind(member, **kw):
+        assert member == private.encode() and kw["entry_sub_raw"] == sub.encode()
+        assert kw["dependency"] == dependency
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB"]
+        kw["source_check"]()
+        calls.append("PRIVATE_RUNTIME")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(stage, "_bind_dependency_locked", entry)
+    monkeypatch.setattr(stage, "_bind_private_dependency_locked", private_bind)
+    monkeypatch.setattr(stage, "_binding_batch_receipt",
+                        lambda *_: calls.append("BATCH_RECEIPT"))
+    args = dict(reviewed_main="e"*40, git_bytes=lambda *a: raw, source_check=lambda: None,
+                state_root=tmp_path, backup_root=tmp_path, lock_path=lock)
+    if fail_sub:
+        with pytest.raises(RuntimeError, match="SUB_ROLLBACK_VERIFIED"):
+            stage.bind_dependency(raw, **args)
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB"]
+    else:
+        assert stage.bind_dependency(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME", "BATCH_RECEIPT"]

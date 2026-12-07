@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -755,12 +755,34 @@ _NEXT_OWNERS = {
 }
 
 
+_TRADING_SUB = "ta-853ac5fcd58185697396d33cd57459fa"
+_TRADING_MAIN = "ta-2122c81ecff14f3b85b102db605212f7"
+_TRADING_ENTRY = "operations/connectivity/universal_entry_consumer.py"
+_TRADING_PRIVATE = "operations/connectivity/private_runtime.py"
+_TRADING_ENTRY_OWNERS = {
+    "ENTRY_MAIN": BindingOwner(
+        "ENTRY_MAIN", "cripta-universal-entry-consumer.service", "entry_main",
+        _TRADING_ENTRY, "operations/systemd/cripta-universal-entry-consumer.service",
+        None, nested_entry=True, prior_cwd=True,
+    ),
+    "ENTRY_SUB": BindingOwner(
+        "ENTRY_SUB", "cripta-universal-entry-consumer@" + _TRADING_SUB + ".service",
+        "entry_sub", _TRADING_ENTRY, "operations/systemd/cripta-universal-entry-consumer@.service",
+        None, argv=("--sub-account=" + _TRADING_SUB,), nested_entry=True,
+        prior_cwd=True, prior_fragment="cripta-universal-entry-consumer@.service",
+    ),
+}
+_OWNERS.update(_TRADING_ENTRY_OWNERS)
+
+
 class _BindJournalUnavailable(RuntimeError):
     pass
 
 
 def parse_binding_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_PRIVATE":
+        return _parse_private_dependency_request(row, raw)
     required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
@@ -779,6 +801,8 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     baseline = row.get("baseline_commit", row["source_commit"])
     _need(isinstance(baseline, str) and re.fullmatch("[a-f0-9]{40}", baseline) is not None,
           "BIND_REQUEST_IDENTITY")
+    if row["component"] in _TRADING_ENTRY_OWNERS:
+        _need(baseline == row["source_commit"], "BIND_ENTRY_UNCHANGED_SOURCE")
     if row["component"] in _RESEARCH_OWNERS:
         _need(isinstance(row.get("research_idle_digest"), str)
               and re.fullmatch(r"[a-f0-9]{64}", row["research_idle_digest"]) is not None,
@@ -786,6 +810,22 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     else:
         _need("research_idle_digest" not in row, "BIND_REQUEST")
     return {**row, "baseline_commit": baseline}
+
+
+def _parse_private_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str, Any]:
+    required = {"schema_version", "operation", "component", "dependency_digest",
+                "source_commit", "source_sha256", "prior_request_main",
+                "prior_request_sha256", "entry_sub_request_sha256"}
+    _need(len(raw) <= 4096 and set(row) == required
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["component"] == "PRIVATE_RUNTIME", "BIND_PRIVATE_REQUEST")
+    for key, length in (("dependency_digest", 64), ("source_commit", 40),
+                        ("source_sha256", 64), ("prior_request_main", 40),
+                        ("prior_request_sha256", 64), ("entry_sub_request_sha256", 64)):
+        _need(isinstance(row[key], str)
+              and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "BIND_PRIVATE_REQUEST_IDENTITY")
+    return row
 
 
 def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> str:
@@ -802,6 +842,13 @@ def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> 
 
 def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path) -> bytes:
     """Only the reviewed owner's exact previous command may be replaced."""
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        _need(root == _COMPONENTS / owner.root_name / "releases" / root.name,
+              "BIND_ENTRY_ROOT")
+        return trading_dependency_binding(
+            component="ENTRY", unit=owner.unit, sub=_TRADING_SUB, prior=old,
+            source_commit=root.name, dependency_digest=dependency.name,
+        )
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     current = owner.legacy_root / "current"
     prior = (f"ExecStart={owner.python_at(current)} {current / owner.entry}"
@@ -839,11 +886,81 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     return old.replace(prior, new, 1)
 
 
+def trading_dependency_binding(
+    *, component: str, unit: str, sub: str, prior: bytes, source_commit: str,
+    dependency_digest: str,
+) -> bytes:
+    """Pure reviewed binding renderer; no activation or service authority.
+
+    Preserve account settings and the real SUB BindsTo edge. Explicit exec
+    environment overrides the legacy EnvironmentFile identity and Python path.
+    """
+    from component_release_runtime import pinned_binding
+
+    _need(re.fullmatch(r"ta-[a-f0-9]{32}", sub) is not None
+          and re.fullmatch(r"[a-f0-9]{40}", source_commit) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "BIND_TRADING_IDENTITY")
+    units = {
+        "PRIVATE_RUNTIME": ("cripta-private-runtime.service",
+                            f"cripta-private-runtime@{sub}.service"),
+        "ENTRY": ("cripta-universal-entry-consumer.service",
+                  f"cripta-universal-entry-consumer@{sub}.service"),
+    }
+    _need(component in units and unit in units[component], "BIND_TRADING_OWNER")
+    is_sub = unit == units[component][1]
+    private = component == "PRIVATE_RUNTIME"
+    root_name = "private_runtime" if private else ("entry_sub" if is_sub else "entry_main")
+    root = _COMPONENTS / root_name / "releases" / source_commit
+    dependency = _COMPONENTS / "dependencies" / dependency_digest
+    entry = ("operations/connectivity/private_runtime.py" if private
+             else "operations/connectivity/universal_entry_consumer.py")
+    paths = [root / "src"]
+    if private:
+        paths.extend((root / "operations/connectivity", root / "research/server/connectivity"))
+    paths.append(dependency / "usr/lib/python3.12/site-packages")
+    pythonpath = ":".join(map(str, paths))
+    suffix = " --sub-account=" + sub if private and is_sub else (
+        " --sub-account=%i" if is_sub else "")
+    command = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={source_commit} "
+        f"PYTHONPATH={pythonpath} {dependency / dep._LAUNCHER} "
+        f"-B -S -P {root / entry}{suffix}\n"
+    ).encode("ascii")
+    if private:
+        _need(prior == pinned_binding(component, unit, source_commit),
+              "BIND_TRADING_PRIVATE_PRIOR")
+        old = f"ExecStart={root / '.venv/bin/python'} -B {root / entry}{suffix}\n"
+        _need(prior.count(old.encode()) == 1, "BIND_TRADING_PRIVATE_COMMAND")
+        return prior.replace(old.encode(), command, 1)
+    current = _LEGACY_RUNTIME / "current"
+    old = f"ExecStart={current / '.venv/bin/python'} {current / entry}{suffix}\n"
+    cwd = f"WorkingDirectory={current}\n".encode()
+    oldpath = (
+        f"Environment=PYTHONPATH={current / 'src'}:"
+        f"{current / '.venv/lib/python3.12/site-packages'}\n"
+    ).encode()
+    expected_edge = b"BindsTo=cripta-private-runtime@%i.service\n"
+    _need(len(prior) <= 16384 and prior.count(old.encode()) == prior.count(cwd)
+          == prior.count(oldpath) == prior.count(b"ExecStart=") == 1
+          and prior.count(b"BindsTo=") == int(is_sub)
+          and prior.count(expected_edge) == int(is_sub), "BIND_TRADING_ENTRY_PRIOR")
+    result = prior.replace(old.encode(), command, 1).replace(
+        cwd, f"WorkingDirectory={root}\n".encode(), 1,
+    ).replace(oldpath, f"Environment=PYTHONPATH={pythonpath}\n".encode(), 1)
+    _need(str(current).encode() not in result, "BIND_TRADING_LEGACY_PATH")
+    return result
+
+
 def latency_binding(old: bytes, root: Path, dependency: Path) -> bytes:
     return owner_binding(_OWNERS["BYBIT_LATENCY"], old, root, dependency)
 
 
 def _binding_stop_scope(owner: BindingOwner, fields: dict[str, str]) -> bool:
+    if owner.component == "ENTRY_SUB":
+        return (not fields["DropInPaths"]
+                and fields["BindsTo"] == "cripta-private-runtime@" + _TRADING_SUB + ".service"
+                and all(not fields[k] for k in _STOP_EDGES if k != "BindsTo"))
     if owner.component == "SAFETY_OBSERVER":
         return (fields["DropInPaths"] == str(_SAFETY_DROPIN)
                 and fields["PartOf"] == "cripta-dns-override.service"
@@ -1580,6 +1697,23 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for k,x in sys.modules.items() if k.startswith('bybit_workbench'));"
             "print('BIND_IMPORT_PASS')"
         )
+    elif owner.component in _TRADING_ENTRY_OWNERS:
+        code = """
+import runpy,sys,socket,psycopg
+from pathlib import Path
+def blocked(*args,**kwargs):
+    raise RuntimeError('BIND_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+psycopg.connect=blocked
+psycopg.Connection.connect=blocked
+m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe')
+assert callable(m['main']) and callable(m['run_once'])
+local=Path(sys.argv[2])
+assert all(Path(x.__file__).resolve().is_relative_to(local)
+           for k,x in sys.modules.items() if k.startswith('bybit_workbench'))
+print('BIND_IMPORT_PASS')
+"""
     elif owner.component in _NEXT_OWNERS:
         code = _next_import_code(owner)
     elif owner.component == "M3_TRADE_ANALYST":
@@ -1600,6 +1734,82 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                             text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
     _need(result.returncode == 0 and result.stdout.strip() == "BIND_IMPORT_PASS",
           "BIND_RESTART_IMPORT")
+
+
+def _entry_db(dependency: Path, account: str) -> dict[str, Any]:
+    """Read the account-owned durable health cycle without enabling Entry."""
+    _need(account in (_TRADING_MAIN, _TRADING_SUB), "BIND_ENTRY_ACCOUNT")
+    code = """
+import json,sys,psycopg
+from psycopg.rows import dict_row
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000",
+    row_factory=dict_row) as db:
+    actor=db.execute("SELECT current_user,current_setting('transaction_read_only') AS ro")
+    assert actor.fetchone()=={'current_user':'cripta','ro':'on'}
+    row=db.execute(
+        "SELECT trading_account_id,account_connector_id,release_commit,state,detail,"
+        "extract(epoch FROM observed_at)::double precision AS observed,"
+        "extract(epoch FROM updated_at)::double precision AS updated "
+        "FROM runtime.entry_consumer_health WHERE trading_account_id=%s",
+        (sys.argv[1],)).fetchone()
+    assert row is not None
+    print(json.dumps(row))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code, account,
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0 and len(result.stdout) <= 8192, "BIND_ENTRY_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict), "BIND_ENTRY_DB")
+    return value
+
+
+def _entry_health_sample(row: dict[str, Any], *, account: str, connector: str,
+                         commit: str, started: float, previous: int) -> int:
+    """Fresh durable health cycles prove processing, not financial readiness."""
+    _need(row.get("trading_account_id") == account
+          and row.get("account_connector_id") == connector
+          and re.fullmatch(r"ac-[a-f0-9]{32}", connector) is not None
+          and row.get("release_commit") == commit, "BIND_ENTRY_HEALTH_IDENTITY")
+    observed, updated = row.get("observed"), row.get("updated")
+    now = time.time()
+    _need(type(observed) in (float, int) and type(updated) in (float, int)
+          and started - 1 <= observed <= updated <= now
+          and 0 <= now - observed <= 10, "BIND_ENTRY_HEALTH_FRESHNESS")
+    _need(row.get("state") in ("READY", "BLOCKED")
+          and isinstance(row.get("detail"), str) and bool(row["detail"])
+          and (row["state"] == "READY") == (row["detail"] == "READY"),
+          "BIND_ENTRY_HEALTH_STATE")
+    value = int(updated * 1000)
+    _need(value >= previous, "BIND_ENTRY_HEALTH_REGRESSION")
+    return value
+
+
+def _entry_loaded(owner: BindingOwner, pid: int, root: Path, commit: str,
+                  connector: str, *, dependency: Path | None) -> None:
+    from component_release_host import _loaded
+
+    loaded = _loaded(owner.unit, root, owner.entry, commit=commit)
+    _need(loaded["pid"] == pid, "BIND_ENTRY_PROCESS_DRIFT")
+    env = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+    account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
+    _need([v for v in env if v.startswith(b"CRIPTA_TRADING_ACCOUNT_ID=")]
+          == [b"CRIPTA_TRADING_ACCOUNT_ID=" + account.encode()]
+          and [v for v in env if v.startswith(b"CRIPTA_ACCOUNT_CONNECTOR_ID=")]
+          == [b"CRIPTA_ACCOUNT_CONNECTOR_ID=" + connector.encode()],
+          "BIND_ENTRY_PROCESS_ACCOUNT")
+    if dependency is not None:
+        expected = (str(root / "src") + ":" +
+                    str(dependency / "usr/lib/python3.12/site-packages")).encode()
+        _need([v for v in env if v.startswith(b"PYTHONPATH=")]
+              == [b"PYTHONPATH=" + expected], "BIND_ENTRY_PROCESS_IMPORT_PATH")
 
 
 def _health_db(dependency: Path) -> dict[str, Any]:
@@ -2148,6 +2358,12 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
     _need(len({plan["component"] for plan in plans}) == len(plans)
           and len({plan["dependency_digest"] for plan in plans}) == 1,
           "BIND_BATCH_SCOPE")
+    if any(plan["component"] == "PRIVATE_RUNTIME" for plan in plans):
+        _need(tuple(plan["component"] for plan in plans)
+              == ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME")
+              and plans[0]["source_commit"] == plans[1]["source_commit"]
+              and plans[2]["entry_sub_request_sha256"] == dep.digest(members[1]),
+              "BIND_TRADING_GROUP_SCOPE")
     return members
 
 
@@ -2213,11 +2429,18 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         dependency = _verify_binding_dependency(state_root, digest)
         results: list[dict[str, str]] = []
         for member in members:
-            status = _bind_dependency_locked(
-                member, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root,
-                backup_root=backup_root, dependency=dependency,
-            )
+            if parse_binding_request(member)["component"] == "PRIVATE_RUNTIME":
+                status = _bind_private_dependency_locked(
+                    member, entry_sub_raw=members[1], reviewed_main=reviewed_main,
+                    git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
+            else:
+                status = _bind_dependency_locked(
+                    member, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
             _need(status in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"),
                   "BIND_BATCH_CHILD_NOT_ACCEPTED")
             results.append({"component": parse_binding_request(member)["component"],
@@ -2237,6 +2460,340 @@ def _loaded_entry_matches(raw: bytes, script: Path, argv: tuple[str, ...]) -> bo
     args = raw.split(b"\0")
     tail = [str(script).encode(), *(arg.encode("ascii") for arg in argv), b""]
     return args[-len(tail):] == tail
+
+
+def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:
+    return ":".join(map(str, (
+        root / "src", root / "operations/connectivity", root / "research/server/connectivity",
+        dependency / "usr/lib/python3.12/site-packages",
+    )))
+
+
+def _private_dependency_import(root: Path, dependency: Path) -> None:
+    """Same source and schema contract; actual sealed Python, no Exchange call."""
+    code = """
+import json,sys,socket
+from pathlib import Path
+def blocked(*args,**kwargs):
+    raise RuntimeError('BIND_PRIVATE_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+import psycopg,websocket,private_runtime,runtime_schema
+root=Path(sys.argv[1])
+dep=Path(sys.argv[2])
+assert all(Path(m.__file__).resolve().is_relative_to(root)
+           for m in (private_runtime,runtime_schema))
+assert all(Path(m.__file__).resolve().is_relative_to(dep)
+           for m in (psycopg,websocket))
+assert callable(private_runtime.main)
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=7000") as db:
+    assert db.execute("SELECT current_user,current_database(),"
+                      "current_setting('transaction_read_only')").fetchone()==(
+                          "cripta","cripta","on")
+    runtime_schema.validate_runtime_schema_contract(db)
+print('BIND_PRIVATE_IMPORT_PASS')
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=25", "/usr/bin/env",
+        "PYTHONPATH=" + _private_dependency_pythonpath(root, dependency),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        str(root), str(dependency),
+    ], capture_output=True, text=True, timeout=30,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0 and result.stdout.strip() == "BIND_PRIVATE_IMPORT_PASS",
+          "BIND_PRIVATE_IMPORT_SCHEMA")
+
+
+def _private_dependency_loaded(unit: str, root: Path, commit: str,
+                               dependency: Path, *, candidate: bool) -> dict[str, Any]:
+    from component_release_host import _loaded
+
+    identity = _loaded(unit, root, _TRADING_PRIVATE, commit=commit)
+    proc = Path("/proc") / str(identity["pid"])
+    suffix = ("--sub-account=" + _TRADING_SUB,) if "@" in unit else ()
+    _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _TRADING_PRIVATE,
+                                suffix), "BIND_PRIVATE_ENTRY")
+    if candidate:
+        dep.verify_loaded(dependency, identity["pid"])
+        env = (proc / "environ").read_bytes().split(b"\0")
+        expected = _private_dependency_pythonpath(root, dependency).encode()
+        _need([v for v in env if v.startswith(b"PYTHONPATH=")]
+              == [b"PYTHONPATH=" + expected], "BIND_PRIVATE_IMPORT_PATH")
+    else:
+        expected_args = [str(root / ".venv/bin/python").encode(), b"-B",
+                         str(root / _TRADING_PRIVATE).encode(),
+                         *(arg.encode() for arg in suffix), b""]
+        _need((proc / "cmdline").read_bytes().split(b"\0") == expected_args
+              and dep._file_digest(proc / "exe") == dep._file_digest(dependency / dep._PYTHON),
+              "BIND_PRIVATE_PRIOR_EXECUTABLE")
+    return identity
+
+
+def _bind_private_dependency_locked(
+    raw: bytes, *, entry_sub_raw: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Use the already accepted Private artifact and permanent component actuator.
+
+    Source/contract identity is unchanged. The exact existing SUB Entry reverse
+    stop edge is an explicit dependent restart, not a new software deployment.
+    Its dependency binding was accepted earlier in this same reviewed batch.
+    """
+    import component_release_host as host
+    from component_release_runtime import (
+        SystemdComponentBindings, UnitBinding, transition_component,
+    )
+
+    plan = parse_binding_request(raw)
+    source_check()
+    commit = plan["source_commit"]
+    prior_main = plan["prior_request_main"]
+    for ref in (commit, prior_main):
+        git_bytes("merge-base", "--is-ancestor", ref, reviewed_main)
+    prior_raw = host._private_request_at(prior_main, git_bytes)
+    prior_plan = host.parse_request(prior_raw)
+    _need(dep.digest(prior_raw) == plan["prior_request_sha256"]
+          and prior_plan["payload"] == commit and prior_plan["sub_account"] == _TRADING_SUB,
+          "BIND_PRIVATE_PREDECESSOR_REQUEST")
+    prior_journal = state_root / ("component-" + dep.digest(prior_raw) + ".jsonl")
+    host._protected(prior_journal)
+    old_events = [json.loads(line) for line in prior_journal.read_bytes().splitlines()]
+    _need(bool(old_events) and old_events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
+          and old_events[-1]["reviewed_main"] == prior_main
+          and old_events[-1]["installed"] == commit
+          and old_events[0]["request_sha256"] == dep.digest(prior_raw),
+          "BIND_PRIVATE_PREDECESSOR_RECEIPT")
+    root = _COMPONENTS / "private_runtime" / "releases" / commit
+    manifest = (root / "COMPONENT_MANIFEST.json").read_bytes()
+    _need(dep.digest(manifest) == old_events[-1]["artifact_sha256"],
+          "BIND_PRIVATE_PREDECESSOR_MANIFEST")
+    files = host._candidate_files(prior_plan, prior_plan.get("helper_commit", prior_main),
+                                  git_bytes, root)
+    host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+    marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+    host._protected(marker)
+    _need(marker.read_bytes() == (commit + "\n").encode("ascii")
+          and dep.digest(files[_TRADING_PRIVATE]) == plan["source_sha256"]
+          and dep._file_digest(root / ".venv/bin/python") ==
+              dep._file_digest(dependency / dep._PYTHON), "BIND_PRIVATE_SOURCE")
+    units = ("cripta-private-runtime.service",
+             "cripta-private-runtime@" + _TRADING_SUB + ".service")
+    entry_owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    dependent = entry_owner.unit
+    entry_plan = parse_binding_request(entry_sub_raw)
+    entry_commit = entry_plan["source_commit"]
+    entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
+    entry_journal = state_root / ("dependency-bind-" + dep.digest(entry_sub_raw) + ".jsonl")
+    host._protected(entry_journal)
+    entry_events = [json.loads(line) for line in entry_journal.read_bytes().splitlines()]
+    _need(dep.digest(entry_sub_raw) == plan["entry_sub_request_sha256"]
+          and entry_plan["component"] == "ENTRY_SUB" and bool(entry_events)
+          and entry_events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+          and entry_events[-1]["source_commit"] == entry_commit
+          and entry_events[-1]["dependency_digest"] == dependency.name,
+          "BIND_PRIVATE_DEPENDENT_ACCEPTANCE")
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    previous = {unit: host.pinned_binding("PRIVATE_RUNTIME", unit, commit) for unit in units}
+    candidate = {unit: trading_dependency_binding(
+        component="PRIVATE_RUNTIME", unit=unit, sub=_TRADING_SUB, prior=previous[unit],
+        source_commit=commit, dependency_digest=dependency.name,
+    ) for unit in units}
+    timing = host._release_timing(reviewed_main, git_bytes, "PRIVATE_RUNTIME")
+
+    def dependent_identity(unit: str) -> str:
+        identity = host._loaded(unit, entry_root, _TRADING_ENTRY, commit=entry_commit)
+        dep.verify_loaded(dependency, identity["pid"])
+        return host._dependent_identity(unit, entry_root, entry_commit)
+
+    def current_health(accounts: tuple[tuple[str, str], ...]) -> dict[str, Any]:
+        boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
+                    if line.startswith("btime "))
+        observed = {}
+        for component, (account, connector) in zip(
+            ("ENTRY_MAIN", "ENTRY_SUB"), accounts, strict=True,
+        ):
+            owner = _TRADING_ENTRY_OWNERS[component]
+            entry_path = _COMPONENTS / owner.root_name / "releases" / entry_commit
+            identity = host._loaded(owner.unit, entry_path, _TRADING_ENTRY, commit=entry_commit)
+            started = boot + int(identity["ticks"]) / os.sysconf("SC_CLK_TCK")
+            health = _entry_db(dependency, account)
+            _entry_health_sample(health, account=account, connector=connector,
+                                 commit=entry_commit, started=started, previous=0)
+            _entry_loaded(owner, identity["pid"], entry_path, entry_commit,
+                          connector, dependency=dependency)
+            dep.verify_loaded(dependency, identity["pid"])
+            observed[component] = health
+        return observed
+
+    if journal.exists() or journal.is_symlink():
+        host._protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and events[0]["request_sha256"] == key
+              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+              "BIND_PRIVATE_RECONCILIATION_REQUIRED")
+        for unit in units:
+            _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
+                  == candidate[unit], "BIND_PRIVATE_ACCEPTED_BINDING")
+            _private_dependency_loaded(unit, root, commit, dependency, candidate=True)
+        accounts = host._wait_private_technical(_TRADING_SUB, timing)
+        current_health(accounts)
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    host._accepted_private_root(prior_raw, prior_plan, old_events, reviewed_main, git_bytes, units)
+    host._candidate_import(root)
+    _private_dependency_import(root, dependency)
+    accounts = host._wait_private_technical(_TRADING_SUB, timing)
+    _need(accounts[0][0] == _TRADING_MAIN and accounts[1][0] == _TRADING_SUB,
+          "BIND_PRIVATE_ACCOUNT_SCOPE")
+    # Capture the existing direct dependent; BindsTo is preserved and never
+    # removed to make an apparently independent Private stop succeed.
+    before_dependent = dependent_identity(dependent)
+    current_health(accounts)
+    neighbors = {unit: host._neighbor_unit(unit)
+                 for unit in _next_monitor_neighbors(entry_owner) if unit not in units}
+    _need(len(neighbors) == 22, "BIND_PRIVATE_NEIGHBOR_SCOPE")
+    backup.mkdir(mode=0o700)
+    host._syncdir(backup_root)
+    bindings = {unit + ".prior": previous[unit] for unit in units}
+    bindings.update({unit + ".candidate": candidate[unit] for unit in units})
+    proof = dep.canonical({
+        "request_sha256": key, "reviewed_main": reviewed_main,
+        "source_commit": commit, "source_manifest_sha256": dep.digest(manifest),
+        "prior_journal_sha256": dep.digest(prior_journal.read_bytes()),
+        "dependency_digest": dependency.name, "neighbors": neighbors,
+        "dependent_identity": before_dependent, "accounts": accounts,
+        "migrations": "NONE", "timing": timing.receipt(),
+    })
+    for name, data in {**bindings, "manifest.json": proof}.items():
+        host._write(backup / name, data, 0, 0o600)
+    host._syncdir(backup)
+    host._verify_rollback_checkpoint(backup, proof, bindings)
+    host._write(journal, dep.canonical({
+        "phase": "ADMISSION", "request_sha256": key, "reviewed_main": reviewed_main,
+        "manifest_sha256": dep.digest(proof),
+    }) + b"\n", 0, 0o600)
+    host._syncdir(state_root)
+
+    def neighbors_check(prior: object) -> None:
+        _need({unit: host._neighbor_unit(unit) for unit in neighbors} == prior,
+              "BIND_PRIVATE_NEIGHBOR_DRIFT")
+
+    def preflight() -> object:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+        _need(dependent_identity(dependent) == before_dependent,
+              "BIND_PRIVATE_DEPENDENT_DRIFT")
+        neighbors_check(neighbors)
+        return neighbors
+
+    class PrivateDependencyBindings(SystemdComponentBindings):
+        def _build_bindings(self, component, selected, prior):
+            _need(component == "PRIVATE_RUNTIME" and selected == commit and prior == previous,
+                  "BIND_PRIVATE_ACTUATOR_SCOPE")
+            return tuple(UnitBinding(unit, previous[unit], candidate[unit]) for unit in units)
+
+        def _await_started(self, unit, check):
+            # The sealed launcher execs the loader on the same PID. Only
+            # not-yet-loaded mapping evidence may be refreshed during startup.
+            def same_pid_check():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid_check)
+
+    def scope_check() -> None:
+        host._wait_private_technical(_TRADING_SUB, timing, accounts)
+        deadline = time.monotonic() + timing.startup_seconds
+        while time.monotonic() < deadline:
+            try:
+                current_health(accounts)
+                return
+            except RuntimeError as exc:
+                if str(exc) not in (
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+                ):
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+        raise RuntimeError("BIND_PRIVATE_DEPENDENT_HEALTH_TIMEOUT")
+
+    def check_loaded(unit: str, new: bool) -> None:
+        _private_dependency_loaded(unit, root, commit, dependency, candidate=new)
+
+    actuator = PrivateDependencyBindings(
+        component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
+        previous_running=dict.fromkeys(units, True), preflight=preflight,
+        loaded_check=check_loaded,
+        signed_check=None, scope_check=scope_check, neighbor_check=neighbors_check,
+        restart_dependents=(dependent,), dependent_identity=dependent_identity,
+    )
+
+    def accept() -> None:
+        scope_check()
+        generation = host._private_generation(_TRADING_SUB)
+        identities = {unit: _private_dependency_loaded(
+            unit, root, commit, dependency, candidate=True,
+        ) for unit in units}
+        start = time.monotonic()
+        window: float | None = start
+        last = start
+        while time.monotonic() - start < timing.total_seconds:
+            time.sleep(timing.sample_seconds)
+            actuator.verify(candidate=True)
+            neighbors_check(neighbors)
+            _need(host._private_generation(_TRADING_SUB) == generation
+                  and all(_private_dependency_loaded(
+                      unit, root, commit, dependency, candidate=True,
+                  ) == identities[unit] for unit in units), "BIND_PRIVATE_PROCESS_DRIFT")
+            now = time.monotonic()
+            _need(now - last <= timing.max_sample_gap_seconds, "BIND_PRIVATE_SAMPLE_GAP")
+            last = now
+            sample = host._private_technical_sample(_TRADING_SUB, generation)
+            if sample is None:
+                window = None
+                continue
+            _need(sample == accounts, "BIND_PRIVATE_ACCOUNT_DRIFT")
+            try:
+                health = current_health(accounts)
+            except RuntimeError as exc:
+                if str(exc) not in (
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+                ):
+                    raise
+                window = None
+                continue
+            if window is None:
+                window = now
+            if now - window >= timing.stability_seconds:
+                host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
+                             seconds=now-window, processes=identities, dependent_health=health,
+                             recovery=host._private_recovery_observation(root, accounts, generation),
+                             financial_readiness="NOT_CHECKED_HERE")
+                return
+        raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
+
+    def record(phase: str) -> None:
+        host._record(journal, phase, **(
+            {"dependency_digest": dependency.name, "source_commit": commit,
+             "units": units, "neighbors_unchanged": True}
+            if phase == "COMPONENT_RUNTIME_ACCEPTED" else {}
+        ))
+
+    return transition_component(actuator, record=record, accept=accept,
+                                exercise_rollback=False, scope_only=True)
 
 
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
@@ -2307,7 +2864,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
-    if owner.component in _NEXT_MONITORS | _RESEARCH_OWNERS:
+    if owner.component in _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys():
         neighbors_to_preserve = _next_monitor_neighbors(owner)
     source_check()
     digest = plan["dependency_digest"]
@@ -2327,12 +2884,23 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
     prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     root = _COMPONENTS / owner.root_name / "releases" / commit
-    local_files = {name: git_bytes("show", commit + ":" + name)
-                   for name in owner.local_sources}
-    for name, data in local_files.items():
-        _need((legacy / name).read_bytes() == data
-              and git_bytes("show", baseline + ":" + name) == data,
-              "BIND_LEGACY_LOCAL_SOURCE")
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        from component_release_host import archive_files
+
+        _need(baseline == commit, "BIND_ENTRY_UNCHANGED_SOURCE")
+        local_files = archive_files(git_bytes("archive", "--format=tar", commit, "--", "src"))
+        _need(bool(local_files) and all(name.startswith("src/") for name in local_files)
+              and "src/bybit_workbench/__init__.py" in local_files, "BIND_ENTRY_SOURCE_CLOSURE")
+        owner = replace(owner, local_sources=tuple(sorted(local_files)))
+        for name, data in local_files.items():
+            _need((legacy / name).read_bytes() == data, "BIND_LEGACY_LOCAL_SOURCE")
+    else:
+        local_files = {name: git_bytes("show", commit + ":" + name)
+                       for name in owner.local_sources}
+        for name, data in local_files.items():
+            _need((legacy / name).read_bytes() == data
+                  and git_bytes("show", baseline + ":" + name) == data,
+                  "BIND_LEGACY_LOCAL_SOURCE")
     candidate = owner_binding(owner, prior, root, dependency)
     key = dep.digest(raw)
     journal = state_root / ("dependency-bind-" + key + ".jsonl")
@@ -2364,6 +2932,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     })
     files = {script: entry, root / "COMPONENT_MANIFEST.json": manifest,
              **{root / name: data for name, data in local_files.items()}}
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        files[root / "INSTALLED_COMMIT"] = (commit + "\n").encode("ascii")
     directories = {parent for path in files for parent in path.parents
                    if parent != root and parent.is_relative_to(root)}
     for directory in sorted(directories, key=lambda path: len(path.parts)):
@@ -2402,6 +2972,16 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _need(_loaded_entry_matches((Path("/proc") / str(pid) / "cmdline").read_bytes(),
                                     script, owner.argv), "BIND_ACCEPTED_ENTRY_DRIFT")
         dep.verify_loaded(dependency, pid)
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            prior_health_path = backup / "entry_health_baseline.json"
+            _protected(prior_health_path)
+            saved_health = json.loads(prior_health_path.read_bytes())
+            account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
+            connector = saved_health["account_connector_id"]
+            _entry_health_sample(_entry_db(dependency, account), account=account,
+                                 connector=connector, commit=commit,
+                                 started=time.time() - 10, previous=0)
+            _entry_loaded(owner, pid, root, commit, connector, dependency=dependency)
         return "COMPONENT_ALREADY_ACCEPTED"
     initial = _binding_unit(owner)
     _need(_unit_bytes(owner, prior) == prior
@@ -2431,8 +3011,17 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     safety_before: dict[str, Any] | None = None
     provenance = ""
     next_before: dict[str, Any] | None = None
+    entry_before: dict[str, Any] | None = None
+    entry_connector = ""
+    entry_account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
     research_idle = plan.get("research_idle_digest")
-    if owner.component in _RESEARCH_OWNERS:
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        entry_before = _entry_db(dependency, entry_account)
+        entry_connector = entry_before.get("account_connector_id", "")
+        _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
+                             commit=commit, started=time.time() - 10, previous=0)
+        _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
+    elif owner.component in _RESEARCH_OWNERS:
         _research_idle_sample(owner, prior_pid, research_idle)
     elif owner.component in _NEXT_MONITORS:
         _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
@@ -2537,6 +3126,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _write(backup / "next_monitor_baseline.json", dep.canonical({
             "status": prior_status, "db": next_before,
         }), 0, 0o600)
+    if entry_before is not None:
+        _write(backup / "entry_health_baseline.json", dep.canonical(entry_before), 0, 0o600)
     _syncdir(backup)
     _write(journal, dep.canonical({
         "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -2553,6 +3144,16 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     def check_neighbors() -> None:
         _need({u: _neighbor_unit(u) for u in neighbors_to_preserve} == neighbors,
               "BIND_NEIGHBOR_DRIFT")
+
+    def check_entry_rollback_source() -> None:
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            _need((owner.legacy_root / "current").resolve() == legacy
+                  and (legacy / owner.entry).read_bytes() == entry
+                  and all((legacy / name).read_bytes() == data
+                          for name, data in local_files.items())
+                  and dep._file_digest(owner.python_at(legacy)) ==
+                      dep._file_digest(dependency / dep._PYTHON),
+                  "BIND_ENTRY_ROLLBACK_SOURCE_DRIFT")
 
     def accept(*, new: bool, started: float) -> dict[str, Any]:
         expected = candidate if new else prior
@@ -2584,6 +3185,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                 _need(cmdline.split(b"\0") == prior_args and dep._file_digest(proc / "exe") ==
                       dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
             pid = observed
+            if owner.component in _TRADING_ENTRY_OWNERS:
+                _entry_loaded(owner, pid, root if new else legacy, commit, entry_connector,
+                              dependency=dependency if new else None)
             check_neighbors()
             try:
                 if owner.component == "M3_TRADE_ANALYST":
@@ -2622,6 +3226,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                         continue
                     value = _opportunity_sample(row, started=started, previous=count,
                                                 baseline=opportunity_before)
+                elif owner.component in _TRADING_ENTRY_OWNERS:
+                    row = _entry_db(dependency, entry_account)
+                    value = _entry_health_sample(
+                        row, account=entry_account, connector=entry_connector,
+                        commit=commit, started=started, previous=count,
+                    )
                 elif owner.component in _RESEARCH_OWNERS:
                     row = {}
                     value = _research_idle_sample(owner, pid, research_idle)
@@ -2643,7 +3253,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     value = _account_position_sample(row, started=started, previous=count)
                 elif owner.component == "POSITION_SUPERVISOR":
                     value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in (_NEXT_MONITORS | _RESEARCH_OWNERS) and (
+                elif owner.component not in (
+                    _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys()
+                ) and (
                     owner.component not in (
                     "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
                     "SAFETY_OBSERVER",
@@ -2705,6 +3317,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     observed = _position_accept(db, position_before)
                     return {**evidence, "observed_at_epoch_ms": count, "db": db,
                             "open_position_processing": observed}
+                if owner.component in _TRADING_ENTRY_OWNERS:
+                    return {**evidence, "health": row, "health_updated_ms": count,
+                            "financial_readiness": "NOT_CHECKED_HERE",
+                            "real_entry_dispatch": "NOT_EXERCISED"}
                 if owner.component in _RESEARCH_OWNERS:
                     _research_idle_inventory(research_idle)
                     return {**evidence, "idle_cycle_counter": count,
@@ -2735,6 +3351,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and _unit_bytes(owner, prior) == prior
           and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
     check_neighbors()
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        check_entry_rollback_source()
+        _entry_health_sample(_entry_db(dependency, entry_account), account=entry_account,
+                             connector=entry_connector, commit=commit,
+                             started=time.time() - 10, previous=0)
+        _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
     if owner.component in _NEXT_MONITORS:
         _next_monitor_sample(owner.component, _next_monitor_status(owner),
                              started=time.time() - 45, previous=0, baseline=prior_status)
@@ -2797,6 +3419,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             record("ROLLBACK_BINDING_INTENT")
             _binding_replace(owner, candidate, prior,
                              prior_template=prior if owner.prior_fragment else None)
+        check_entry_rollback_source()
         record("ROLLBACK_RELOAD_INTENT")
         _ctl("daemon-reload")
         started = time.time()
