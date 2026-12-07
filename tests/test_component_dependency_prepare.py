@@ -145,8 +145,16 @@ def test_controller_dispatches_fixed_dependency_binding(monkeypatch, tmp_path):
     adapter = Mock()
     adapter.bind_dependency.return_value = "COMPONENT_RUNTIME_ACCEPTED"
     monkeypatch.setattr(host, "_load_dependency_prepare", Mock(return_value=adapter))
-    root = Path(__file__).resolve().parents[1]
-    raw = (root / stage._REQUEST).read_bytes()
+    raw = b'''{
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY",
+  "component": "BYBIT_LATENCY",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "source_commit": "b1b6d02cdbf5949a6bc1c1c2e6fb619d2198dcfc",
+  "source_sha256": "9f83f44491431c34ad78fbf90b7d6d7689a4c25dc0137c43b63c939fe46d05df",
+  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+}
+'''
     git, check = Mock(), Mock()
     assert host.run_component_release(
         raw, reviewed_main="e" * 40, git_bytes=git, source_check=check,
