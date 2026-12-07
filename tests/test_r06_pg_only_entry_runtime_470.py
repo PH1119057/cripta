@@ -834,7 +834,15 @@ def test_source_gap_reboots_only_decision_epoch_not_worker_or_pg_owner(monkeypat
 
 
 def test_epoch_failure_origin_does_not_serialize_exception_message():
+    # A fixed source coordinate is useful without the raw exception text.
+    origin = str(Path(mod.__file__).resolve())
+    code = compile("raise RuntimeError('SECRET_VALUE_DO_NOT_LOG')", origin, "exec")
     try:
-        raise RuntimeError("SECRET_VALUE_DO_NOT_LOG")
+        exec(code, {})
     except RuntimeError as exc:
-        assert "SECRET_VALUE_DO_NOT_LOG" not in repr(mod._failure_origin(exc))
+        frames = mod._failure_origin(exc)
+        assert frames[-1] == {
+            "file": "operations/monitoring/r06_pg_only_entry.py",
+            "function": "<module>", "line": 1,
+        }
+        assert "SECRET_VALUE_DO_NOT_LOG" not in repr(frames)

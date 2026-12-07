@@ -863,7 +863,7 @@ def _failure_origin(exc: BaseException) -> list[dict[str, object]]:
         if path.is_absolute() and path.is_relative_to(root):
             relative = path.relative_to(root).as_posix()
             if (
-                re.fullmatch(r"(?:operations|src/bybit_workbench)/[A-Za-z0-9_./]+\\.py", relative)
+                re.fullmatch(r"(?:operations|src/bybit_workbench)/[A-Za-z0-9_./]+\.py", relative)
                 and re.fullmatch(r"[A-Za-z0-9_<>]+", code.co_name)
             ):
                 frames.append({"file":relative, "function":code.co_name, "line":tb.tb_lineno})
