@@ -186,3 +186,60 @@ def build_exit_unit_candidate(
         "shared_abi_attested": False,
         "source_unit_sha256": _REVIEWED_LEGACY_UNIT_SHA256,
     }
+
+
+def build_exit_dependency_binding(
+    *, prior: bytes, prior_unit_sha256: str, component_commit: str,
+    source_compatibility_commit: str, dependency_digest: str,
+) -> bytes:
+    """Same-source sealed dependency unit, not a deployment authorization.
+
+    The caller must independently attest the protected prior unit, complete
+    component artifact, dependency closure, loaded identity and rollback.
+    Preserve both Exit source identities, the runtime root, all sandbox and
+    environment-file settings. Only the interpreter and import path change.
+    """
+    if not (
+        isinstance(component_commit, str) and _SHA40.fullmatch(component_commit)
+        and isinstance(source_compatibility_commit, str)
+        and _SHA40.fullmatch(source_compatibility_commit)
+        and isinstance(dependency_digest, str) and _DIGEST.fullmatch(dependency_digest)
+        and isinstance(prior_unit_sha256, str) and _DIGEST.fullmatch(prior_unit_sha256)
+        and isinstance(prior, bytes) and 0 < len(prior) <= 16384
+        and hashlib.sha256(prior).hexdigest() == prior_unit_sha256
+        and prior.endswith(b"\n")
+    ):
+        raise ValueError("EXIT_DEPENDENCY_IDENTITY")
+    root = _COMPONENT_PARENT + "/" + component_commit
+    bundle = "/srv/cripta/components/dependencies/" + dependency_digest
+    entry = root + "/operations/connectivity/universal_exit_consumer.py"
+    pythonpath = root + "/src:" + root + "/operations/connectivity"
+    old_path = ("Environment=PYTHONPATH=" + pythonpath).encode("ascii")
+    old_exec = ("ExecStart=" + root + "/.venv/bin/python " + entry).encode("ascii")
+    required = (
+        (b"WorkingDirectory=", ("WorkingDirectory=" + root).encode("ascii")),
+        (b"Environment=CRIPTA_RELEASE_COMMIT=",
+         ("Environment=CRIPTA_RELEASE_COMMIT=" + source_compatibility_commit).encode("ascii")),
+        (b"Environment=CRIPTA_EXIT_COMPONENT_COMMIT=",
+         ("Environment=CRIPTA_EXIT_COMPONENT_COMMIT=" + component_commit).encode("ascii")),
+        (b"Environment=CRIPTA_RUNTIME_ROOT=",
+         ("Environment=CRIPTA_RUNTIME_ROOT=" + root).encode("ascii")),
+        (b"Environment=PYTHONPATH=", old_path),
+        (b"ExecStart=", old_exec),
+    )
+    lines = prior.splitlines()
+    if any([line for line in lines if line.startswith(prefix)] != [exact]
+           or prior.count(exact + b"\n") != 1 for prefix, exact in required):
+        raise ValueError("EXIT_DEPENDENCY_PRIOR_UNIT")
+    if bundle.encode("ascii") in prior or b"/srv/cripta/runtime/current" in prior:
+        raise ValueError("EXIT_DEPENDENCY_PRIOR_UNIT")
+    new_path = (old_path + (":" + bundle + "/usr/lib/python3.12/site-packages").encode("ascii"))
+    new_exec = ("ExecStart=" + bundle + "/usr/bin/python -B -S -P " + entry).encode("ascii")
+    candidate = prior.replace(old_path + b"\n", new_path + b"\n", 1).replace(
+        old_exec + b"\n", new_exec + b"\n", 1,
+    )
+    if candidate.replace(new_path + b"\n", old_path + b"\n", 1).replace(
+        new_exec + b"\n", old_exec + b"\n", 1,
+    ) != prior:
+        raise ValueError("EXIT_DEPENDENCY_DELTA")
+    return candidate
