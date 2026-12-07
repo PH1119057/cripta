@@ -2462,6 +2462,258 @@ def _loaded_entry_matches(raw: bytes, script: Path, argv: tuple[str, ...]) -> bo
     return args[-len(tail):] == tail
 
 
+# Native MarketSource: keep the accepted mixed source/venv artifact intact.
+# These verifiers are read-only; no session creation, repair, or release admission.
+_NATIVE_UNIT = "cripta-native-public-trade-source.service"
+_NATIVE_ENTRY = "operations/monitoring/native_public_trade_source.py"
+_NATIVE_SYMBOLS = frozenset({"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"})
+_NATIVE_MANIFEST = "COMPONENT_SOURCE_MANIFEST.json"
+_NATIVE_ID = "ms-bybit-mainnet-public-v1"
+
+
+def _native_tree(root: Path, *, uid: int, gid: int) -> tuple[str, int]:
+    """Reproduce the recovery-v2 physical digest, including old venv bytes."""
+    import hashlib
+
+    def sealed(path: Path, info: os.stat_result) -> None:
+        mode = stat.S_IMODE(info.st_mode)
+        _need(info.st_uid == uid and info.st_gid == gid
+              and (stat.S_ISLNK(info.st_mode) or (
+                  stat.S_ISDIR(info.st_mode) and mode == 0o550
+              ) or (stat.S_ISREG(info.st_mode) and mode in (0o440, 0o550)
+                    and info.st_nlink == 1)), "BIND_NATIVE_TREE_OWNER:" + path.name)
+
+    _need(root.resolve() == root, "BIND_NATIVE_ROOT_PATH")
+    root_info = root.lstat()
+    _need(stat.S_ISDIR(root_info.st_mode), "BIND_NATIVE_ROOT_TYPE")
+    sealed(root, root_info)
+    h = hashlib.sha256()
+    total = 0
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        for name in dirs + files:
+            p = Path(directory) / name
+            rel = p.relative_to(root).as_posix()
+            info = p.lstat()
+            sealed(p, info)
+            if rel == _NATIVE_MANIFEST:
+                _need(stat.S_ISREG(info.st_mode), "BIND_NATIVE_MANIFEST_TYPE")
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                kind, detail = "D", ""
+            elif stat.S_ISREG(info.st_mode):
+                kind, detail = "F", dep._file_digest(p)
+            elif stat.S_ISLNK(info.st_mode):
+                kind, detail = "L", os.readlink(p)
+                _need(rel.startswith(".venv/") and (
+                    detail == "/usr/bin/python3" or (
+                        not Path(detail).is_absolute()
+                        and (p.parent / detail).absolute().is_relative_to(root)
+                        and ".." not in Path(detail).parts
+                    )), "BIND_NATIVE_TREE_LINK")
+            else:
+                raise RuntimeError("BIND_NATIVE_TREE_SPECIAL")
+            h.update(json.dumps(
+                [rel, kind, stat.S_IMODE(info.st_mode),
+                 info.st_size if kind == "F" else 0, detail],
+                separators=(",", ":"), ensure_ascii=True,
+            ).encode("utf-8") + b"\n")
+            total += 1
+    return h.hexdigest(), total
+
+
+def _native_artifact(root: Path, plan: dict[str, Any], *, uid: int = 0,
+                     gid: int | None = None) -> tuple[bytes, bytes]:
+    """Bind the full historical mixed artifact, never reconstruct from HEAD."""
+    if gid is None:
+        gid = grp.getgrnam("cripta").gr_gid
+    info = (root / _NATIVE_MANIFEST).lstat()
+    _need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+          and info.st_uid == uid and info.st_gid == gid
+          and stat.S_IMODE(info.st_mode) == 0o440
+          and 0 < info.st_size <= 16384, "BIND_NATIVE_MANIFEST_IDENTITY")
+    raw = (root / _NATIVE_MANIFEST).read_bytes()
+    _need(dep.digest(raw) == plan["source_manifest_sha256"], "BIND_NATIVE_MANIFEST_DIGEST")
+    manifest = json.loads(raw)
+    _need(manifest["schema"] == "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2"
+          and manifest["source_commit"] == plan["source_commit"]
+          and manifest["content_tree_sha256"] == plan["source_tree_sha256"]
+          and type(manifest["content_entry_count"]) is int
+          and manifest["content_entry_count"] == plan["source_entry_count"],
+          "BIND_NATIVE_MANIFEST_SCOPE")
+    _need(_native_tree(root, uid=uid, gid=gid) == (
+        plan["source_tree_sha256"], plan["source_entry_count"],
+    ), "BIND_NATIVE_TREE_DIGEST")
+    _need((root / "INSTALLED_COMMIT").read_text().strip() == plan["source_commit"]
+          and dep._file_digest(root / _NATIVE_ENTRY) == plan["source_sha256"],
+          "BIND_NATIVE_SOURCE_IDENTITY")
+    prior = (root / "pinned-market-source.service").read_bytes()
+    _need(dep.digest(prior) == manifest["candidate_unit_sha256"]
+          == plan["prior_unit_sha256"], "BIND_NATIVE_UNIT_DIGEST")
+    return raw, prior
+
+
+_NATIVE_DB_PROBE = r"""
+import json,sys,psycopg
+previous=sys.argv[1] or None
+with psycopg.connect(
+    "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    options="-c default_transaction_read_only=on -c statement_timeout=7000",
+) as db:
+    db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+    assert db.execute("SELECT current_user,current_database(),"
+        "current_setting('transaction_read_only')").fetchone()==("cripta","cripta","on")
+    source="ms-bybit-mainnet-public-v1"
+    key="cripta:market-source:native-public-trade:one-producer:v1"
+    sessions=db.execute("""SELECT source_session_id,producer_release_commit,state,
+        subscribed_at,last_accepted_at,ended_at FROM analytics.native_public_trade_source_sessions
+        WHERE market_source_id=%s AND state='ACTIVE' LIMIT 2""",(source,)).fetchall()
+    locks=db.execute("""SELECT count(*) FROM pg_locks WHERE locktype='advisory'
+        AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+        AND classid=((hashtextextended(%s,0)>>32)&4294967295)::oid
+        AND objid=(hashtextextended(%s,0)&4294967295)::oid AND objsubid=1
+        AND mode='ExclusiveLock' AND granted""",(key,key)).fetchone()[0]
+    def session(row):
+        if row is None:
+            return None
+        return dict(zip(("session","commit","state","opened","last","ended"),row))
+    def cursors(epoch):
+        return {r[0]:list(r[1:]) for r in db.execute("""SELECT external_symbol,
+            frame_number,frame_index,exchange_sequence,exec_id,accepted_at
+            FROM analytics.native_public_trade_source_cursors
+            WHERE source_session_id=%s AND market_source_id=%s""",(epoch,source)).fetchall()}
+    def publication(epoch):
+        row=db.execute("""SELECT publication_id,producer_release_commit,as_of_second,
+            publication_status FROM analytics.market_publications
+            WHERE market_source_id=%s AND source_session_id=%s
+            ORDER BY as_of_second DESC LIMIT 1""",(source,epoch)).fetchone()
+        return dict(zip(("id","commit","at","status"),row)) if row else None
+    active=session(sessions[0]) if len(sessions)==1 else None
+    old=session(db.execute("""SELECT source_session_id,producer_release_commit,state,
+        subscribed_at,last_accepted_at,ended_at FROM analytics.native_public_trade_source_sessions
+        WHERE market_source_id=%s AND source_session_id=%s""",(source,previous)).fetchone()
+        ) if previous else None
+    print(json.dumps({"active_count":len(sessions),"locks":locks,"active":active,
+        "cursors":cursors(active["session"]) if active else {},
+        "publication":publication(active["session"]) if active else None,
+        "previous":old,"previous_cursors":cursors(previous) if old else {},
+        "previous_publication":publication(previous) if old else None},
+        default=lambda v:v.isoformat(),sort_keys=True))
+"""
+
+
+def _native_db(dependency: Path, previous: str | None = None) -> dict[str, Any]:
+    _need(previous is None or re.fullmatch(r"[0-9a-f]{32}", previous) is not None,
+          "BIND_NATIVE_SESSION_ID")
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", _NATIVE_DB_PROBE,
+        previous or "",
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_NATIVE_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict), "BIND_NATIVE_DB")
+    return value
+
+
+def _native_time(value: Any) -> float:
+    from datetime import timedelta
+
+    _need(isinstance(value, str), "BIND_NATIVE_TIME")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        raise RuntimeError("BIND_NATIVE_TIME") from None
+    _need(parsed.utcoffset() == timedelta(0), "BIND_NATIVE_TIME")
+    return parsed.timestamp()
+
+
+def _native_sample(row: dict[str, Any], *, commit: str, now: float,
+                   session: str | None = None) -> dict[str, Any]:
+    """Proof of one current producer and its own five-symbol publication.
+
+    WATERMARKS_ONLY is a source fact, not a consumer or financial READY claim.
+    """
+    active = row.get("active")
+    _need(row.get("active_count") == row.get("locks") == 1
+          and isinstance(active, dict) and active.get("state") == "ACTIVE"
+          and active.get("commit") == commit and active.get("ended") is None
+          and isinstance(active.get("session"), str)
+          and re.fullmatch(r"[0-9a-f]{32}", active["session"]) is not None
+          and (session is None or active["session"] == session), "BIND_NATIVE_OWNER")
+    opened, latest = _native_time(active["opened"]), _native_time(active["last"])
+    _need(opened <= latest and -2 <= now - latest < 90, "BIND_NATIVE_FRESHNESS")
+    cursors = row.get("cursors")
+    _need(isinstance(cursors, dict) and set(cursors) == _NATIVE_SYMBOLS,
+          "BIND_NATIVE_CURSOR_SET")
+    for cursor in cursors.values():
+        _need(isinstance(cursor, list) and len(cursor) == 5
+              and all(type(x) is int for x in cursor[:3])
+              and cursor[0] > 0 and cursor[1] >= 0 and cursor[2] >= 0
+              and isinstance(cursor[3], str) and bool(cursor[3]), "BIND_NATIVE_CURSOR")
+        accepted = _native_time(cursor[4])
+        _need(opened <= accepted <= latest and -2 <= now - accepted < 90,
+              "BIND_NATIVE_CURSOR_FRESHNESS")
+    pub = row.get("publication")
+    _need(isinstance(pub, dict) and type(pub.get("id")) is int and pub["id"] > 0
+          and pub.get("commit") == commit and pub.get("status") == "WATERMARKS_ONLY",
+          "BIND_NATIVE_PUBLICATION")
+    published = _native_time(pub["at"])
+    _need(opened <= published <= now + 2 and now - published < 90,
+          "BIND_NATIVE_PUBLICATION_FRESHNESS")
+    return {"session": active["session"], "opened": opened,
+            "last": latest, "cursors": cursors, "publication": pub}
+
+
+def _native_progress(before: dict[str, Any], after: dict[str, Any],
+                     *, require_progress: bool = False) -> None:
+    _need(before["session"] == after["session"]
+          and before["opened"] == after["opened"]
+          and after["last"] >= before["last"], "BIND_NATIVE_SESSION_DRIFT")
+    for symbol in _NATIVE_SYMBOLS:
+        old, new = before["cursors"][symbol], after["cursors"][symbol]
+        _need(tuple(new[:2]) >= tuple(old[:2])
+              and _native_time(new[4]) >= _native_time(old[4])
+              and (tuple(new[:2]) != tuple(old[:2]) or new == old),
+              "BIND_NATIVE_CURSOR_REGRESSION")
+        if require_progress:
+            _need(tuple(new[:2]) > tuple(old[:2]), "BIND_NATIVE_CURSOR_NO_PROGRESS")
+    old, new = before["publication"], after["publication"]
+    _need(new["id"] >= old["id"]
+          and _native_time(new["at"]) >= _native_time(old["at"])
+          and (new["id"] != old["id"] or new == old), "BIND_NATIVE_PUBLICATION_REGRESSION")
+    if require_progress:
+        _need(new["id"] > old["id"], "BIND_NATIVE_PUBLICATION_NO_PROGRESS")
+
+
+def _native_gap(row: dict[str, Any], before: dict[str, Any], *, commit: str,
+                require_stopped: bool) -> dict[str, Any]:
+    """Terminal prior epoch with retained evidence, never an inferred GAP."""
+    old = row.get("previous")
+    _need(isinstance(old, dict) and old.get("session") == before["session"]
+          and old.get("commit") == commit and old.get("state") == "GAP"
+          and _native_time(old["opened"]) == before["opened"]
+          and _native_time(old["ended"]) >= _native_time(old["last"]) >= before["last"],
+          "BIND_NATIVE_TERMINAL_GAP")
+    terminal = {"session": old["session"], "opened": before["opened"],
+                "last": _native_time(old["last"]), "cursors": row["previous_cursors"],
+                "publication": row["previous_publication"]}
+    _need(set(terminal["cursors"]) == _NATIVE_SYMBOLS
+          and isinstance(terminal["publication"], dict)
+          and terminal["publication"]["commit"] == commit, "BIND_NATIVE_HISTORY")
+    _native_progress(before, terminal)
+    if require_stopped:
+        _need(row.get("active_count") == row.get("locks") == 0
+              and row.get("active") is None, "BIND_NATIVE_WRITER_NOT_STOPPED")
+    return terminal
+
+
 def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:
     return ":".join(map(str, (
         root / "src", root / "operations/connectivity", root / "research/server/connectivity",

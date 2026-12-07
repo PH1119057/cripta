@@ -1219,3 +1219,126 @@ def test_trading_group_controller_routes_private_after_both_entry_acceptances(
     else:
         assert stage.bind_dependency(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
         assert calls == ["ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME", "BATCH_RECEIPT"]
+
+
+def test_native_mixed_artifact_hash_is_not_nominal_source_hash(tmp_path):
+    import hashlib
+
+    root = tmp_path / "native"
+    root.mkdir()
+    entry = root / stage._NATIVE_ENTRY
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b"exact producer\n")
+    mixed = root / "src" / "legacy_audit.py"
+    mixed.parent.mkdir()
+    mixed.write_bytes(b"accepted mixed legacy source\n")
+    (root / "INSTALLED_COMMIT").write_text("a" * 40 + "\n")
+    prior = root / "pinned-market-source.service"
+    prior.write_bytes(b"reviewed exact unit\n")
+    for p in root.rglob("*"):
+        p.chmod(0o550 if p.is_dir() else 0o440)
+    root.chmod(0o550)
+    uid, gid = os.geteuid(), root.stat().st_gid
+    try:
+        tree, count = stage._native_tree(root, uid=uid, gid=gid)
+        manifest = {
+            "schema": "MARKET_SOURCE_COMPONENT_865_RECOVERY_V2",
+            "source_commit": "a" * 40, "content_tree_sha256": tree,
+            "content_entry_count": count,
+            "candidate_unit_sha256": hashlib.sha256(prior.read_bytes()).hexdigest(),
+        }
+        raw = json.dumps(manifest).encode()
+        root.chmod(0o750)
+        meta = root / stage._NATIVE_MANIFEST
+        meta.write_bytes(raw)
+        meta.chmod(0o440)
+        root.chmod(0o550)
+        plan = {
+            "source_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "source_commit": "a" * 40, "source_tree_sha256": tree,
+            "source_entry_count": count,
+            "source_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+            "prior_unit_sha256": manifest["candidate_unit_sha256"],
+        }
+        assert stage._native_artifact(root, plan, uid=uid, gid=gid) == (
+            raw, prior.read_bytes(),
+        )
+        mixed.chmod(0o640)
+        mixed.write_bytes(b"new nominal source, not accepted mixed source\n")
+        mixed.chmod(0o440)
+        with pytest.raises(RuntimeError, match="BIND_NATIVE_TREE_DIGEST"):
+            stage._native_artifact(root, plan, uid=uid, gid=gid)
+    finally:
+        root.chmod(0o750)
+        for p in root.rglob("*"):
+            p.chmod(0o750 if p.is_dir() else 0o640)
+
+
+def _native_sample_row():
+    return {
+        "active_count": 1, "locks": 1,
+        "active": {"session": "1" * 32, "commit": "a" * 40, "state": "ACTIVE",
+                   "opened": "2026-12-07T14:00:00+00:00",
+                   "last": "2026-12-07T14:00:20+00:00", "ended": None},
+        "cursors": {symbol: [10, 1, 100, "exec", "2026-12-07T14:00:20+00:00"]
+                    for symbol in stage._NATIVE_SYMBOLS},
+        "publication": {"id": 123, "commit": "a" * 40,
+                        "at": "2026-12-07T14:00:20+00:00",
+                        "status": "WATERMARKS_ONLY"},
+    }
+
+
+def test_native_acceptance_requires_one_writer_five_fresh_real_cursors():
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    sample = stage._native_sample(row, commit="a" * 40, now=now)
+    assert sample["session"] == "1" * 32
+    for changes in ({"active_count": 2}, {"locks": 0}, {"cursors": {}},
+                    {"publication": None}):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_sample({**row, **changes}, commit="a" * 40, now=now)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_FRESHNESS"):
+        stage._native_sample(row, commit="a" * 40, now=now + 100)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_OWNER"):
+        stage._native_sample(row, commit="a" * 40, now=now, session="2" * 32)
+
+
+def test_native_progress_and_terminal_gap_preserve_history():
+    import copy
+
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    before = stage._native_sample(row, commit="a" * 40, now=now)
+    advanced = copy.deepcopy(row)
+    advanced["active"]["last"] = "2026-12-07T14:00:22+00:00"
+    for cursor in advanced["cursors"].values():
+        cursor[0] += 1
+        cursor[4] = advanced["active"]["last"]
+    advanced["publication"]["id"] += 1
+    advanced["publication"]["at"] = advanced["active"]["last"]
+    after = stage._native_sample(advanced, commit="a" * 40, now=now + 2)
+    stage._native_progress(before, after, require_progress=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_CURSOR_NO_PROGRESS"):
+        stage._native_progress(before, before, require_progress=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_SESSION_DRIFT"):
+        stage._native_progress(before, {**after, "session": "2" * 32})
+    terminal = {
+        "active_count": 0, "locks": 0, "active": None,
+        "previous": {**advanced["active"], "state": "GAP",
+                     "ended": "2026-12-07T14:00:23+00:00"},
+        "previous_cursors": advanced["cursors"],
+        "previous_publication": advanced["publication"],
+    }
+    assert stage._native_gap(
+        terminal, before, commit="a" * 40, require_stopped=True,
+    ) == after
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_WRITER_NOT_STOPPED"):
+        stage._native_gap({**terminal, "locks": 1}, before,
+                          commit="a" * 40, require_stopped=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_HISTORY"):
+        stage._native_gap({**terminal, "previous_cursors": {}}, before,
+                          commit="a" * 40, require_stopped=True)
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_TERMINAL_GAP"):
+        stage._native_gap({**terminal, "previous": advanced["active"]}, before,
+                          commit="a" * 40, require_stopped=True)
+
