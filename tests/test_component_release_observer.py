@@ -896,7 +896,9 @@ def test_current_selector_is_exact_generation_successor():
     assert plan["schema_version"] == 4
     assert plan["payload"] == "55383be3de5a9a5747f3acd280f5393d1f67dd4d"
     assert plan["baseline"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
-    assert plan["prior_request_sha256"] == "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770"
+    assert plan["prior_request_sha256"] == (
+        "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770"
+    )
 
 
 def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
