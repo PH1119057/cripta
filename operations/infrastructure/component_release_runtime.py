@@ -931,6 +931,7 @@ def _selected_generation(state: GenerationReadback) -> bool:
 def select_component_generation(
     io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
     intent_exists: bool, selected_committed: bool,
+    verify_failed_prior: Callable[[], None] | None = None,
 ) -> GenerationReadback:
     """Select immutable software without attempting functional activation.
 
@@ -946,10 +947,21 @@ def select_component_generation(
     if selected_committed:
         _need(_selected_generation(state), "GENERATION_COMMITTED_DRIFT")
         return state
+    failed_prior = state == GenerationReadback("PRIOR", "PRIOR", False, False, True)
     if not intent_exists:
-        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
-              "GENERATION_INTENT_REQUIRED")
+        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False)
+              or (failed_prior and verify_failed_prior is not None), "GENERATION_INTENT_REQUIRED")
         _generation_record(record, "GENERATION_SELECTION_INTENT")
+    if failed_prior:
+        _need(verify_failed_prior is not None, "GENERATION_FAILED_PRIOR_UNVERIFIED")
+        assert verify_failed_prior is not None
+        verify_failed_prior()
+        _need(read_component_generation(io, boot_state=boot_state) == state,
+              "GENERATION_FAILED_PRIOR_DRIFT")
+        _generation_record(record, "GENERATION_FAILED_PRIOR_STOP_INTENT")
+        io.stop_owned()
+        io.prove_stopped()
+        state = read_component_generation(io, boot_state=boot_state)
     if state.disk == "PRIOR":
         _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
               "GENERATION_PRIOR_OUTCOME_UNKNOWN")
@@ -1054,7 +1066,9 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
             _need(selected, "GENERATION_JOURNAL_ROLLBACK_ORDER")
             rollback_started = True
             continue
-        if phase == "GENERATION_BINDING_INTENT":
+        if phase == "GENERATION_FAILED_PRIOR_STOP_INTENT":
+            _need(not selected and not binding_intent, "GENERATION_JOURNAL_PRIOR_STOP_ORDER")
+        elif phase == "GENERATION_BINDING_INTENT":
             _need(not selected, "GENERATION_JOURNAL_BINDING_ORDER")
             binding_intent = True
         elif phase == "GENERATION_RELOAD_INTENT":

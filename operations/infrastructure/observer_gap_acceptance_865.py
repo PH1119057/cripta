@@ -319,7 +319,7 @@ def validate_stopped_predecessor(
     snapshot: dict[str, Any], initial: dict[str, Any], receipt: dict[str, Any],
     status: dict[str, Any], *, session: str, producer: str, payload: str,
     accepted_at: datetime, bootstrap_payload: str | None = None,
-    start_intent_at: str | None = None,
+    start_intent_at: str | None = None, historical_terminal: bool = False,
 ) -> None:
     """Historical acceptance plus current stopped-owner evidence, not READY.
 
@@ -358,6 +358,10 @@ def validate_stopped_predecessor(
             "SUCCESSOR_PREDECESSOR_HISTORY")
     require(snapshot["owner_count"] == snapshot["observer_locks"] == 0
             and not snapshot["owner_pids"], "SUCCESSOR_PREDECESSOR_OWNER")
+    # An exact historical GAP is NOT an accepted current source. Only the
+    # separate fresh-generation route may use it to validate a stopped owner.
+    require(snapshot["source"] == [session, producer, "GAP" if historical_terminal else "ACTIVE"],
+            "SUCCESSOR_PREDECESSOR_SOURCE")
     # The terminal R06 exact-seed failure deliberately publishes epoch_id=None,
     # zero active strategies and the explicit no-order fault scope. It does
     # not establish session identity; the protected receipt and current
@@ -365,10 +369,14 @@ def validate_stopped_predecessor(
     symbols = status.get("symbols")
     terminal_seed_fault = (
         "observer_epoch_id" in status and status["observer_epoch_id"] is None
-        and status.get("reason") in (
-            "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
-            "R06_PG_ONLY_BLOCKED:P90ScopedConsumerBlocked:"
-            "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION",
+        and (
+            status.get("reason") in (
+                "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
+                "R06_PG_ONLY_BLOCKED:P90ScopedConsumerBlocked:"
+                "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION",
+            )
+            or historical_terminal and status.get("reason") ==
+            "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
         )
         and status.get("fact_source_id") == "ms-bybit-mainnet-public-v1"
         and type(status.get("active_strategies")) is int and status["active_strategies"] == 0
@@ -389,5 +397,5 @@ def validate_stopped_predecessor(
     require(validate_sample(
         snapshot, initial, previous, session=session, producer=producer, payload=payload,
         cutover=cutover, startup=True, contained=True, technical_retained=True,
-        bootstrap_payload=bootstrap_payload,
+        bootstrap_payload=bootstrap_payload, historical_terminal=historical_terminal,
     ), "SUCCESSOR_PREDECESSOR_PROGRESS")
