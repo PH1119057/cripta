@@ -22,6 +22,21 @@ def test_fixed_families_and_bounds():
         M.parameters("not_a_table", t, t, 100, None)
 
 
+class FixtureGate:
+    def __init__(self, fail_after=False):
+        self.fail_after = fail_after
+        self.attempts = []
+        self.phases = []
+
+    def verify(self, batch, *, phase):
+        self.phases.append(phase)
+        if self.fail_after and phase == "after":
+            raise RuntimeError("FIXTURE_DENIED_AFTER")
+
+    def record_attempt(self, batch):
+        self.attempts.append(batch)
+
+
 def test_postgres_parent_and_direct_pin_selection():
     dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
     if not dsn:
@@ -110,4 +125,22 @@ def test_postgres_parent_and_direct_pin_selection():
                 instrument="LTCUSDT" if family == "mode" else None)
             assert len(rows) == 6
             assert batch.candidate_ids == expected
+            spec = M.SPECS[family]
+            get_ids = f"SELECT {spec.key} FROM {spec.table} ORDER BY {spec.key}"
+            original = conn.execute(get_ids).fetchall()
+            # A post-write denial rolls back the exact DELETE and trigger change.
+            gate = FixtureGate(fail_after=True)
+            with pytest.raises(RuntimeError, match="FIXTURE_DENIED_AFTER"), conn.transaction():
+                M._apply_locked(conn, batch, gate)
+            assert conn.execute(get_ids).fetchall() == original
+            M.schema_guard(conn, family)
+            assert gate.attempts == [batch]
+            gate = FixtureGate()
+            with conn.transaction():
+                assert M._apply_locked(conn, batch, gate) == len(expected)
+            assert conn.execute(get_ids).fetchall() == [
+                r for r in original if r[0] not in expected
+            ]
+            assert gate.phases == ["locked", "after"] and gate.attempts == [batch]
+            M.schema_guard(conn, family)
         raise RuntimeError("ROLLBACK_FIXTURE")

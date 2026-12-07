@@ -249,7 +249,6 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
     parameters(batch.family, batch.cutoff, batch.before, batch.limit, batch.instrument)
     require(0 < len(batch.candidate_ids) <= batch.limit, "STATE_RETENTION_EMPTY_BATCH")
     gate.verify(batch, phase="before")
-    spec = SPECS[batch.family]
     with connection.transaction():
         connection.execute("SET LOCAL lock_timeout='500ms'")
         connection.execute("SET LOCAL statement_timeout='10000ms'")
@@ -264,39 +263,53 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
                 "STATE_RETENTION_DB_ACTOR")
         now = connection.execute("SELECT clock_timestamp()").fetchone()[0]
         require(batch.cutoff < now, "STATE_RETENTION_FUTURE_CUTOFF")
+        return _apply_locked(connection, batch, gate)
+
+def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
+    """Exact SQL transaction body, called only after actor and before-phase checks."""
+    spec = SPECS[batch.family]
+    connection.execute(
+        f"LOCK TABLE {spec.table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+    # Prevent a concurrent insertion of known direct/non-FK references.
+    # Additional external pin owners are part of the independent Gate.
+    owners = {table for table, _ in spec.references}
+    if batch.family == "generation":
+        owners.add("strategy_entry.p90l90_real_restart_bridges")
+    elif batch.family == "mode":
+        owners.add("runtime.account_state_generations")
+    for table in sorted(owners):
+        connection.execute(f"LOCK TABLE {table} IN SHARE MODE NOWAIT")
+    schema_guard(connection, batch.family)
+    actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
+                              before=batch.before, limit=batch.limit,
+                              instrument=batch.instrument)
+    require(actual == batch, "STATE_RETENTION_BATCH_CHANGED")
+    gate.verify(batch, phase="locked")
+    gate.record_attempt(batch)
+    # Same named-trigger pattern as existing hot-context retention.
+    # No FK trigger is touched; rollback restores the original trigger.
+    if batch.family == "capacity":
         connection.execute(
-            f"LOCK TABLE {spec.table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-        schema_guard(connection, batch.family)
-        actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
-                                  before=batch.before, limit=batch.limit,
-                                  instrument=batch.instrument)
-        require(actual == batch, "STATE_RETENTION_BATCH_CHANGED")
-        gate.verify(batch, phase="locked")
-        gate.record_attempt(batch)
-        # Same named-trigger pattern as existing hot-context retention.
-        # No FK trigger is touched; rollback restores the original trigger.
-        if batch.family == "capacity":
-            connection.execute(
-                "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
-                "DISABLE TRIGGER trading_capacity_snapshots_immutable")
-        deleted = connection.execute(
-            f"DELETE FROM {spec.table} WHERE {spec.key}=ANY(%s::text[]) "
-            f"RETURNING {spec.key}", (list(batch.candidate_ids),)
-        ).fetchall()
-        require(tuple(sorted(r[0] for r in deleted)) == batch.candidate_ids,
-                "STATE_RETENTION_DELETE_DRIFT")
-        if batch.family == "capacity":
-            connection.execute(
-                "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
-                "ENABLE TRIGGER trading_capacity_snapshots_immutable")
-        expected = {r[0]: r[2] for r in rows if r[0] not in batch.candidate_ids}
-        retained = dict(connection.execute(
-            f"SELECT {spec.key},to_jsonb(x)::text FROM {spec.table} x "
-            f"WHERE {spec.key}=ANY(%s::text[])", (list(expected),)
-        ).fetchall())
-        require(retained == expected, "STATE_RETENTION_SURVIVOR_DRIFT")
-        schema_guard(connection, batch.family)
-        gate.verify(batch, phase="after")
+            "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+            "DISABLE TRIGGER trading_capacity_snapshots_immutable")
+    deleted = connection.execute(
+        f"DELETE FROM {spec.table} WHERE {spec.key}=ANY(%s::text[]) "
+        f"RETURNING {spec.key}", (list(batch.candidate_ids),)
+    ).fetchall()
+    require(tuple(sorted(r[0] for r in deleted)) == batch.candidate_ids,
+            "STATE_RETENTION_DELETE_DRIFT")
+    if batch.family == "capacity":
+        connection.execute(
+            "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+            "ENABLE TRIGGER trading_capacity_snapshots_immutable")
+    expected = {r[0]: r[2] for r in rows if r[0] not in batch.candidate_ids}
+    retained = dict(connection.execute(
+        f"SELECT {spec.key},to_jsonb(x)::text FROM {spec.table} x "
+        f"WHERE {spec.key}=ANY(%s::text[])", (list(expected),)
+    ).fetchall())
+    require(retained == expected, "STATE_RETENTION_SURVIVOR_DRIFT")
+    schema_guard(connection, batch.family)
+    gate.verify(batch, phase="after")
     return len(batch.candidate_ids)
 
 
