@@ -1053,6 +1053,199 @@ print('BIND_IMPORT_PASS')
 """
 
 
+# These owners publish after an actual completed worker cycle, not on startup.
+_NEXT_MONITORS = frozenset({
+    "UNIVERSAL_EXIT_SHADOW", "LIFECYCLE_SUPERVISOR", "ACCOUNT_LIFECYCLE_SUB",
+    "RUNTIME_RECOVERY_SUPERVISOR",
+})
+_RECOVERY_JOURNAL = Path("/var/lib/cripta-runtime-recovery/ws_technical.json")
+
+
+def _next_monitor_status(owner: BindingOwner) -> dict[str, Any]:
+    assert owner.status is not None
+    try:
+        with owner.status.open("rb") as stream:
+            row = json.load(stream)
+            stamp = os.fstat(stream.fileno()).st_mtime_ns // 1_000_000
+        _need(isinstance(row, dict), "BIND_NEXT_STATUS")
+        if owner.component == "RUNTIME_RECOVERY_SUPERVISOR":
+            row = {**row, "journal_sha256": dep.digest(_RECOVERY_JOURNAL.read_bytes())}
+        return {**row, "file_mtime_ms": stamp}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("BIND_NEXT_STATUS_UNAVAILABLE") from exc
+
+
+def _next_monitor_sample(component: str, row: dict[str, Any], *, started: float,
+                         previous: int, baseline: dict[str, Any]) -> int:
+    _need(component in _NEXT_MONITORS, "BIND_NEXT_MONITOR_SCOPE")
+    stamp = row.get("file_mtime_ms")
+    ttl = 45 if component == "ACCOUNT_LIFECYCLE_SUB" else 25
+    _need(type(stamp) is int and stamp >= int(started * 1000) - 1000
+          and stamp >= previous and 0 <= time.time() - stamp / 1000 <= ttl,
+          "BIND_NEXT_FRESHNESS")
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        evidence = row.get("evidence")
+        old = baseline.get("evidence")
+        _need(isinstance(evidence, dict) and isinstance(old, dict)
+              and evidence.get("status") == "OBSERVE_ONLY"
+              and evidence.get("release") == row.get("release") == baseline.get("release")
+              and isinstance(row.get("release"), str)
+              and re.fullmatch(r"[a-f0-9]{40}", row["release"]) is not None,
+              "BIND_RECOVERY_IDENTITY")
+        units = evidence.get("units")
+        assert isinstance(old, dict)
+        _need(isinstance(units, dict) and len(units) == 10
+              and set(units) == set(old.get("units", {}))
+              and all(isinstance(u, dict) and u.get("dispatch") is False
+                      for u in units.values()), "BIND_RECOVERY_DISPATCH")
+        technical = evidence.get("sub_ws_technical")
+        _need(isinstance(technical, dict) and technical.get("state") == "BLOCKED"
+              and technical.get("reason") == "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"
+              and all(technical.get(k) is False for k in (
+                  "exchange_mutation", "gate_change", "owner_arm_change"))
+              and isinstance(row.get("journal_sha256"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", row["journal_sha256"]) is not None
+              and row["journal_sha256"] == baseline.get("journal_sha256"),
+              "BIND_RECOVERY_JOURNAL")
+        return int(stamp)
+    try:
+        observed = datetime.fromisoformat(row["observed_at"])
+        _need(observed.tzinfo is not None and observed.utcoffset() is not None,
+              "BIND_NEXT_TIMESTAMP")
+        observed_ms = int(observed.timestamp() * 1000)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError("BIND_NEXT_TIMESTAMP") from exc
+    _need(observed_ms >= int(started * 1000) - 1000
+          and 0 <= stamp - observed_ms <= ttl * 1000, "BIND_NEXT_TIMESTAMP")
+
+    def counts(*keys: str) -> bool:
+        return all(type(row.get(key)) is int and row[key] >= 0 for key in keys)
+
+    if component == "UNIVERSAL_EXIT_SHADOW":
+        _need(row.get("service") == "universal_exit_shadow" and row.get("state") == "RUNNING"
+              and row.get("engine") == "UniversalExitEngine"
+              and row.get("execution_rights") == "NONE"
+              and row.get("consumer_instance_id") == baseline.get("consumer_instance_id")
+              and bool(row.get("consumer_instance_id"))
+              and counts("claimed_count", "blocked_count", "evaluations_recorded")
+              and isinstance(row.get("claimed_positions"), list)
+              and isinstance(row.get("blocked_positions"), list)
+              and len(row["claimed_positions"]) == row["claimed_count"]
+              and len(row["blocked_positions"]) == row["blocked_count"],
+              "BIND_EXIT_SHADOW_CYCLE")
+    elif component == "LIFECYCLE_SUPERVISOR":
+        _need(row.get("service") == "lifecycle_supervisor" and row.get("state") == "RUNNING"
+              and row.get("trading_rights") == "NONE"
+              and counts("projected_events", "opened_faults", "resolved_faults")
+              and isinstance(row.get("active_fault_codes"), list)
+              and isinstance(row.get("critical_delivery"), dict)
+              and isinstance(row.get("exposure_audit"), dict)
+              and isinstance(row.get("protection_audit"), dict)
+              and row.get("exchange_state_max_age_seconds") ==
+              baseline.get("exchange_state_max_age_seconds")
+              and row.get("exit_owner_max_age_seconds") ==
+              baseline.get("exit_owner_max_age_seconds"), "BIND_LIFECYCLE_CYCLE")
+        exposure, protection = row["exposure_audit"], row["protection_audit"]
+        _need(isinstance(exposure.get("state"), str)
+              and isinstance(exposure.get("reasons"), list)
+              and type(exposure.get("unknown_open_count")) is int
+              and type(protection.get("account_read_complete")) is bool
+              and type(protection.get("account_identity_present")) is bool
+              and type(protection.get("positions_checked")) is int
+              and isinstance(protection.get("states"), dict)
+              and len(protection["states"]) == protection["positions_checked"],
+              "BIND_LIFECYCLE_AUDIT")
+    else:
+        _need(row.get("state") == "VERIFIED_ACCOUNT_SCAN"
+              and row.get("trading_rights") == "NONE"
+              and counts("positions_seen", "exchange_positions_seen",
+                         "opened_faults", "resolved_faults")
+              and isinstance(row.get("protection_states"), dict),
+              "BIND_SUB_LIFECYCLE_CYCLE")
+    return int(stamp)
+
+
+def _next_monitor_db(dependency: Path, component: str) -> dict[str, Any]:
+    """Read committed evidence as the existing runtime actor; no writer or grant."""
+    _need(component in _NEXT_MONITORS, "BIND_NEXT_MONITOR_SCOPE")
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        return {}
+    code = """
+import json,sys,psycopg
+component,account,connector=sys.argv[1:]
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
+    options="-c default_transaction_read_only=on -c statement_timeout=5000") as conn:
+    assert conn.execute("SELECT current_user,current_setting('transaction_read_only')"
+        ).fetchone()==("cripta","on")
+    out={}
+    if component in ('LIFECYCLE_SUPERVISOR','ACCOUNT_LIFECYCLE_SUB'):
+        out['events']=conn.execute(
+            "SELECT count(*) FROM runtime.trade_lifecycle_events").fetchone()[0]
+        out['faults']=conn.execute("SELECT count(*) FROM runtime.lifecycle_faults").fetchone()[0]
+    if component=='UNIVERSAL_EXIT_SHADOW':
+        out['observations']=conn.execute(
+            "SELECT count(*) FROM strategy_exit.exit_observations").fetchone()[0]
+        out['decisions']=conn.execute(
+            "SELECT count(*) FROM strategy_exit.exit_decisions").fetchone()[0]
+    if component=='ACCOUNT_LIFECYCLE_SUB':
+        row=conn.execute(
+            "SELECT s.id,extract(epoch from s.observed_at),s.open_positions,"
+            "s.protection_checked_count,s.protection_verified_count "
+            "FROM safety.account_exchange_snapshots s "
+            "JOIN identity.trading_accounts a ON a.trading_account_id=s.trading_account_id "
+            "JOIN identity.account_connectors c ON c.account_connector_id=s.account_connector_id "
+            "AND c.trading_account_id=s.trading_account_id "
+            "WHERE s.trading_account_id=%s AND s.account_connector_id=%s "
+            "AND a.status='ACTIVE' AND c.status='ACTIVE' AND c.retired_at IS NULL "
+            "AND s.source='SIGNED_BYBIT_ACCOUNT_GET' AND s.evidence_status='VERIFIED' "
+            "ORDER BY s.observed_at DESC LIMIT 1",(account,connector)).fetchone()
+        assert row is not None
+        out['signed']=[row[0],int(row[1]*1000),*row[2:]]
+    print(json.dumps(out))
+"""
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
+        "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", code,
+        component, _ACCOUNT_POSITION_SUB, "ac-ec57819f875f1bfd929a382d6dc8a125",
+    ], capture_output=True, text=True, timeout=25,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    _need(result.returncode == 0, "BIND_NEXT_DB")
+    value = json.loads(result.stdout)
+    _need(isinstance(value, dict), "BIND_NEXT_DB")
+    return value
+
+
+def _next_monitor_accept(component: str, row: dict[str, Any], db: dict[str, Any],
+                         baseline: dict[str, Any], *, started: float) -> dict[str, Any]:
+    keys = {
+        "UNIVERSAL_EXIT_SHADOW": ("observations", "decisions"),
+        "LIFECYCLE_SUPERVISOR": ("events", "faults"),
+        "ACCOUNT_LIFECYCLE_SUB": ("events", "faults"),
+        "RUNTIME_RECOVERY_SUPERVISOR": (),
+    }[component]
+    _need(all(type(db.get(k)) is int and type(baseline.get(k)) is int
+              and db[k] >= baseline[k] >= 0 for k in keys), "BIND_NEXT_HISTORY")
+    evidence = {k: db[k] for k in keys}
+    if component == "ACCOUNT_LIFECYCLE_SUB":
+        signed, old = db.get("signed"), baseline.get("signed")
+        _need(isinstance(signed, list) and len(signed) == 5
+              and all(type(v) is int and v >= 0 for v in signed)
+              and isinstance(old, list) and len(old) == 5
+              and signed[0] > old[0] and signed[1] >= int(started * 1000) - 1000
+              and 0 <= time.time() - signed[1] / 1000 <= 45
+              and signed[2] == row["exchange_positions_seen"]
+              and signed[3] == len(row["protection_states"])
+              and signed[4] <= signed[3], "BIND_SUB_LIFECYCLE_SIGNED_READ")
+        evidence["signed_snapshot_id"] = signed[0]
+    return {"db": evidence, "state": row.get("state", row.get("evidence", {}).get("status")),
+            "open_position_processing": "NOT_CLAIMED_HERE",
+            "financial_readiness": "NOT_CHECKED_HERE"}
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -1987,7 +2180,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     ], "BIND_PRIOR_ARGV")
     _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
     _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
-    prior_status = _binding_status(owner) if owner.status is not None else {}
+    prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
+                    else _binding_status(owner) if owner.status is not None else {})
     health_before: dict[str, Any] | None = None
     correlator_before: dict[str, Any] | None = None
     m3_before: dict[str, Any] | None = None
@@ -1998,7 +2192,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     shadow_command_before: dict[str, Any] | None = None
     safety_before: dict[str, Any] | None = None
     provenance = ""
-    if owner.component == "BYBIT_LATENCY":
+    next_before: dict[str, Any] | None = None
+    if owner.component in _NEXT_MONITORS:
+        _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
+                             previous=0, baseline=prior_status)
+        next_before = _next_monitor_db(dependency, owner.component)
+    elif owner.component == "BYBIT_LATENCY":
         _need(prior_status.get("state") == "connected" and
               0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
     elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
@@ -2088,6 +2287,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     if safety_before is not None:
         _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
         _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
+    if next_before is not None:
+        _write(backup / "next_monitor_baseline.json", dep.canonical({
+            "status": prior_status, "db": next_before,
+        }), 0, 0o600)
     _syncdir(backup)
     _write(journal, dep.canonical({
         "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -2173,6 +2376,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                         continue
                     value = _opportunity_sample(row, started=started, previous=count,
                                                 baseline=opportunity_before)
+                elif owner.component in _NEXT_MONITORS:
+                    row = _next_monitor_status(owner)
+                    value = _next_monitor_sample(owner.component, row, started=started,
+                                                 previous=count, baseline=prior_status)
                 else:
                     row = _binding_status(owner)
                 if owner.component == "BYBIT_LATENCY":
@@ -2187,7 +2394,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     value = _account_position_sample(row, started=started, previous=count)
                 elif owner.component == "POSITION_SUPERVISOR":
                     value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in (
+                elif owner.component not in _NEXT_MONITORS and owner.component not in (
                     "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
                     "SAFETY_OBSERVER",
                 ):
@@ -2247,6 +2454,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     observed = _position_accept(db, position_before)
                     return {**evidence, "observed_at_epoch_ms": count, "db": db,
                             "open_position_processing": observed}
+                if owner.component in _NEXT_MONITORS:
+                    assert next_before is not None
+                    db = _next_monitor_db(dependency, owner.component)
+                    verified = _next_monitor_accept(owner.component, row, db, next_before,
+                                                    started=started)
+                    return {**evidence, **verified, "completed_ms": count}
                 assert health_before is not None
                 db = _health_db(dependency)
                 _need(db["id"] > health_before["id"]

@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import sys
 import zipfile
+from datetime import UTC
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -839,3 +840,77 @@ def test_next_group_research_job_isolated_roundtrip(tmp_path, monkeypatch):
     assert len(rejected) == 1 and json.loads(rejected[0].read_text())["status"] == "rejected"
     assert not (tmp_path / "outside.txt").exists()
     assert runner["next_job"]() is None
+
+
+def _next_monitor_row(component, now):
+    common = {"file_mtime_ms": int(now * 1000)}
+    observed = stage.datetime.fromtimestamp(now, UTC).isoformat()
+    if component == "UNIVERSAL_EXIT_SHADOW":
+        return {**common, "observed_at": observed, "service": "universal_exit_shadow",
+                "state": "RUNNING", "engine": "UniversalExitEngine",
+                "execution_rights": "NONE", "consumer_instance_id": "shadow",
+                "claimed_count": 0, "blocked_count": 0, "evaluations_recorded": 0,
+                "claimed_positions": [], "blocked_positions": []}
+    if component == "LIFECYCLE_SUPERVISOR":
+        return {**common, "observed_at": observed, "service": "lifecycle_supervisor",
+                "state": "RUNNING", "trading_rights": "NONE", "projected_events": 0,
+                "opened_faults": 0, "resolved_faults": 0, "active_fault_codes": [],
+                "exchange_state_max_age_seconds": 15, "exit_owner_max_age_seconds": 10,
+                "critical_delivery": {}, "exposure_audit": {
+                    "state": "VERIFIED", "reasons": [], "unknown_open_count": 0},
+                "protection_audit": {"account_read_complete": True,
+                                     "account_identity_present": True,
+                                     "positions_checked": 0, "states": {}}}
+    if component == "ACCOUNT_LIFECYCLE_SUB":
+        return {**common, "observed_at": observed, "state": "VERIFIED_ACCOUNT_SCAN",
+                "trading_rights": "NONE", "positions_seen": 0, "exchange_positions_seen": 0,
+                "opened_faults": 0, "resolved_faults": 0, "protection_states": {}}
+    return {**common, "release": "a" * 40, "journal_sha256": "b" * 64, "evidence": {
+        "release": "a" * 40, "status": "OBSERVE_ONLY",
+        "units": {str(i): {"dispatch": False} for i in range(10)},
+        "sub_ws_technical": {"state": "BLOCKED", "reason": "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED",
+                             "exchange_mutation": False, "gate_change": False,
+                             "owner_arm_change": False}}}
+
+
+@pytest.mark.parametrize("component", sorted(stage._NEXT_MONITORS))
+def test_next_monitor_completed_cycle_and_stale_rejection(component, monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    row = _next_monitor_row(component, now)
+    assert stage._next_monitor_sample(component, row, started=now - 1, previous=0,
+                                      baseline=row) == int(now * 1000)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_FRESHNESS"):
+        stage._next_monitor_sample(component, row, started=now + 3, previous=0, baseline=row)
+
+
+def test_next_recovery_budget_cannot_reset_or_dispatch(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "RUNTIME_RECOVERY_SUPERVISOR"
+    row = _next_monitor_row(component, now)
+    changed = {**row, "journal_sha256": "c" * 64}
+    with pytest.raises(RuntimeError, match="BIND_RECOVERY_JOURNAL"):
+        stage._next_monitor_sample(component, changed, started=now - 1,
+                                   previous=0, baseline=row)
+    changed = json.loads(json.dumps(row))
+    changed["evidence"]["units"]["0"]["dispatch"] = True
+    with pytest.raises(RuntimeError, match="BIND_RECOVERY_DISPATCH"):
+        stage._next_monitor_sample(component, changed, started=now - 1,
+                                   previous=0, baseline=row)
+
+
+def test_next_sub_lifecycle_requires_new_committed_signed_snapshot(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "ACCOUNT_LIFECYCLE_SUB"
+    row = _next_monitor_row(component, now)
+    before = {"events": 10, "faults": 2, "signed": [1, int(now * 1000) - 20000, 0, 0, 0]}
+    db = {"events": 10, "faults": 2, "signed": [2, int(now * 1000), 0, 0, 0]}
+    assert stage._next_monitor_accept(component, row, db, before,
+                                      started=now - 1)["db"]["signed_snapshot_id"] == 2
+    with pytest.raises(RuntimeError, match="BIND_SUB_LIFECYCLE_SIGNED_READ"):
+        stage._next_monitor_accept(component, row, before, before, started=now - 1)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_HISTORY"):
+        stage._next_monitor_accept(component, row, {**db, "faults": 1}, before,
+                                   started=now - 1)
