@@ -40,6 +40,7 @@ class Spec:
     newer: str
     scope_filter: str
     references: tuple[tuple[str, str], ...]
+    scope_columns: tuple[str, ...]
 
 
 CAPACITY_REFERENCES = (
@@ -64,7 +65,7 @@ SPECS = {
         "AND x.completed_at>=x.started_at AND x.completed_at<%(cutoff)s "
         "AND x.positions_count=0 AND x.active_orders_count=0",
         "y.account_ref=x.account_ref AND y.state='COMPLETE'",
-        "x.account_ref='BYBIT:UNIFIED'", CAPACITY_REFERENCES,
+        "x.account_ref='BYBIT:UNIFIED'", CAPACITY_REFERENCES, ("account_ref",),
     ),
     "capacity": Spec(
         "dispatcher_v2.trading_capacity_snapshots", "capacity_snapshot_id", "observed_at",
@@ -73,7 +74,7 @@ SPECS = {
         "AND x.active_orders_count=0 AND x.created_at<%(cutoff)s",
         "y.source_account_ref=x.source_account_ref AND y.data_quality='HIGH' "
         "AND y.freshness_status='FRESH' AND y.trading_effect='NONE'",
-        "TRUE", CAPACITY_REFERENCES,
+        "TRUE", CAPACITY_REFERENCES, ("source_account_ref",),
     ),
     "mode": Spec(
         "runtime.position_mode_states", "position_mode_state_ref", "observed_at",
@@ -84,7 +85,7 @@ SPECS = {
         "AND y.position_mode='ONE_WAY' AND y.position_idx=0",
         "x.account_ref='BYBIT:UNIFIED' AND x.product_category='LINEAR' "
         "AND x.instrument=%(instrument)s",
-        MODE_REFERENCES,
+        MODE_REFERENCES, ("account_ref", "product_category", "instrument_id", "instrument"),
     ),
 }
 
@@ -148,27 +149,39 @@ def page_sql(family: str) -> str:
             CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
             JOIN page p ON p.position_mode_state_ref=v.value
         """
+    columns = ("trading_account_id", "account_connector_id", *spec.scope_columns)
+    scope_columns = ",".join(columns)
+    scope_join = " AND ".join(f"l.{col} IS NOT DISTINCT FROM x.{col}" for col in columns)
+    newer = spec.newer.replace("x.", "s.")
     return f"""
       WITH page AS MATERIALIZED (
         SELECT x.* FROM {spec.table} x
          WHERE x.{spec.time}<%(before)s AND {spec.scope_filter}
          ORDER BY x.{spec.time} DESC,x.{spec.key} DESC LIMIT %(limit)s
-      ), pins AS MATERIALIZED ({pins})
+      ), pins AS MATERIALIZED ({pins}),
+      scopes AS MATERIALIZED (
+        SELECT DISTINCT {scope_columns} FROM page
+         WHERE identity_status='PROVEN'
+      ), latest AS MATERIALIZED (
+        SELECT s.*,v.latest_at FROM scopes s
+        CROSS JOIN LATERAL (
+          SELECT y.{spec.time} AS latest_at FROM {spec.table} y
+           WHERE y.identity_status='PROVEN'
+             AND y.trading_account_id=s.trading_account_id
+             AND y.account_connector_id=s.account_connector_id
+             AND ({newer})
+           ORDER BY y.{spec.time} DESC LIMIT 1
+        ) v
+      )
       SELECT x.{spec.key},x.{spec.time},to_jsonb(x)::text,
              (x.identity_status='PROVEN'
               AND nullif(x.trading_account_id,'') IS NOT NULL
               AND nullif(x.account_connector_id,'') IS NOT NULL
               AND ({spec.predicate})
               AND p.id IS NULL
-              AND EXISTS (
-                 SELECT 1 FROM {spec.table} y
-                  WHERE y.identity_status='PROVEN'
-                    AND y.trading_account_id=x.trading_account_id
-                    AND y.account_connector_id=x.account_connector_id
-                    AND y.{spec.time}>x.{spec.time}
-                    AND ({spec.newer})
-              )) IS TRUE AS review_candidate
+              AND l.latest_at>x.{spec.time}) IS TRUE AS review_candidate
         FROM page x LEFT JOIN pins p ON p.id=x.{spec.key}
+                    LEFT JOIN latest l ON {scope_join}
         ORDER BY x.{spec.time} DESC,x.{spec.key} DESC
     """
 
