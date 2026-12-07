@@ -6,6 +6,7 @@ import pytest
 
 from operations.maintenance.storage_retention.archive_match import compare
 from operations.maintenance.storage_retention.db_evidence import (
+    capacity_windows,
     financial,
     intervals,
     match_live,
@@ -117,3 +118,71 @@ def test_financial_gate_actual_pg16_smallint_and_boolean():
         conn.execute("DELETE FROM strategy_entry.execution_permissions")
         assert set(financial(conn).values()) == {0}
         raise RuntimeError("ROLLBACK_FINANCIAL_FIXTURE")
+
+
+def test_capacity_correlator_windows_actual_pg16():
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_CAPACITY_FIXTURE"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
+        for schema in ("runtime", "dispatcher_v2", "supervisor"):
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        for name, fields in (
+            ("dispatcher_v2.trading_capacity_snapshots",
+             "capacity_snapshot_id text, trading_account_id text, identity_status text,"
+             " observed_at timestamptz"),
+            ("runtime.trade_commands",
+             "identity_status text, trading_account_id text, requested_at_epoch_ms bigint"),
+            ("runtime.executions",
+             "identity_status text, trading_account_id text, exec_time_ms bigint,"
+             " received_at_epoch_ms bigint"),
+            ("runtime.position_ownership",
+             "position_id text, identity_status text, trading_account_id text"),
+            ("runtime.position_lifecycle_events", "position_id text, occurred_at timestamptz"),
+            ("supervisor.transitions", "position_id text, observed_at_epoch_ms bigint"),
+            ("supervisor.exit_decisions", "position_id text, decided_at timestamptz"),
+        ):
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
+            conn.execute(f"CREATE TABLE {name} ({fields})")
+        page = []
+        for i in range(1, 5):
+            at = datetime.fromtimestamp(i*100, UTC)
+            key = f"c{i}"
+            conn.execute(
+                "INSERT INTO dispatcher_v2.trading_capacity_snapshots VALUES (%s,'a','PROVEN',%s)",
+                (key, at),
+            )
+            data = dict(capacity_snapshot_id=key, trading_account_id="a",
+                        identity_status="PROVEN", observed_at=at.isoformat())
+            page.append((key, at, json.dumps(data), True))
+        ids = ("c2", "c3")
+        proof = capacity_windows(conn, page, ids)
+        # Event lies after one candidate and before the next surviving snapshot.
+        conn.execute("INSERT INTO runtime.trade_commands VALUES ('PROVEN','a',350000)")
+        with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
+            capacity_windows(conn, page, ids)
+        conn.execute("DELETE FROM runtime.trade_commands")
+        conn.execute("INSERT INTO runtime.position_ownership VALUES ('p','PROVEN','a')")
+        conn.execute("INSERT INTO supervisor.transitions VALUES ('p',350000)")
+        with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
+            capacity_windows(conn, page, ids)
+        conn.execute("DELETE FROM supervisor.transitions")
+        # At the surviving boundary, the old snapshots cannot be selected.
+        conn.execute("INSERT INTO runtime.executions VALUES ('PROVEN','a',400000,400000)")
+        assert capacity_windows(conn, page, ids) == proof
+        conn.execute("DELETE FROM dispatcher_v2.trading_capacity_snapshots "
+                     "WHERE capacity_snapshot_id=ANY(%s)", (list(ids),))
+        assert capacity_windows(conn, page, ids) == proof
+        conn.execute("DELETE FROM dispatcher_v2.trading_capacity_snapshots "
+                     "WHERE capacity_snapshot_id='c4'")
+        with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
+            capacity_windows(conn, page, ids)
+        raise RuntimeError("ROLLBACK_CAPACITY_FIXTURE")

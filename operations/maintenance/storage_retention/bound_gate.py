@@ -67,7 +67,8 @@ class BoundVerifier:
             db_evidence.match_live(self.table, columns, rows, self.archive.match)
         live = db_evidence.check(self.connection, table=self.table, rows=self.page,
                                  fence=self.fence, legacy_id=self.legacy_id,
-                                 legacy_sha=self.legacy_sha, now=datetime.now(UTC))
+                                 legacy_sha=self.legacy_sha, now=datetime.now(UTC),
+                                 delete_ids=self.plan.delete_ids)
         # All KEEP/DELETE bytes belong to the admission digest. In the after
         # phase the deleted rows must be absent, so compare the original match
         # only with the independently attested immutable archive result.

@@ -164,6 +164,95 @@ def match_live(table: str, columns: tuple[str, ...], rows: list[bytes],
          'PG_ARCHIVE_MATCH_DRIFT')
 
 
+# The loaded correlator selects the latest PROVEN capacity at or before an
+# event, by account (not connector). Direct links alone miss pending events.
+# Compare against the next *surviving* snapshot, not the next deleted row.
+CAPACITY_WINDOW_SQL = """WITH selected AS (
+    SELECT * FROM unnest(%(ids)s::text[],%(accounts)s::text[],%(times)s::timestamptz[])
+      AS x(id,account,at)
+), windows AS (
+    SELECT x.*,n.at AS next_at FROM selected x
+    LEFT JOIN LATERAL (
+        SELECT observed_at AS at FROM dispatcher_v2.trading_capacity_snapshots c
+        WHERE c.identity_status='PROVEN' AND c.trading_account_id=x.account
+          AND c.observed_at>x.at AND NOT (c.capacity_snapshot_id=ANY(%(ids)s))
+        ORDER BY observed_at LIMIT 1
+    ) n ON true
+)
+SELECT w.id, w.next_at,
+    EXISTS (
+      SELECT 1 FROM runtime.trade_commands c
+      WHERE c.identity_status='PROVEN' AND c.trading_account_id=w.account
+        AND (c.requested_at_epoch_ms IS NULL OR
+             (to_timestamp(c.requested_at_epoch_ms/1000.0)>=w.at
+              AND to_timestamp(c.requested_at_epoch_ms/1000.0)<w.next_at))
+    ) OR EXISTS (
+      SELECT 1 FROM runtime.executions e
+      WHERE e.identity_status='PROVEN' AND e.trading_account_id=w.account
+        AND (coalesce(e.exec_time_ms,e.received_at_epoch_ms) IS NULL OR
+             (to_timestamp(coalesce(e.exec_time_ms,e.received_at_epoch_ms)/1000.0)>=w.at
+              AND to_timestamp(coalesce(e.exec_time_ms,e.received_at_epoch_ms)/1000.0)<w.next_at))
+    ) OR EXISTS (
+      SELECT 1 FROM runtime.position_lifecycle_events e
+      JOIN runtime.position_ownership p ON p.position_id=e.position_id
+      WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account
+        AND (e.occurred_at IS NULL OR (e.occurred_at>=w.at AND e.occurred_at<w.next_at))
+    ) OR EXISTS (
+      SELECT 1 FROM supervisor.transitions e
+      JOIN runtime.position_ownership p ON p.position_id=e.position_id
+      WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account
+        AND (e.observed_at_epoch_ms IS NULL OR
+             (to_timestamp(e.observed_at_epoch_ms/1000.0)>=w.at
+              AND to_timestamp(e.observed_at_epoch_ms/1000.0)<w.next_at))
+    ) OR EXISTS (
+      SELECT 1 FROM supervisor.exit_decisions e
+      JOIN runtime.position_ownership p ON p.position_id=e.position_id
+      WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account
+        AND (e.decided_at IS NULL OR (e.decided_at>=w.at AND e.decided_at<w.next_at))
+    ) AS pinned
+FROM windows w ORDER BY w.id"""
+
+
+def capacity_windows(connection: Any, rows: list[Any],
+                     delete_ids: tuple[str, ...]) -> str:
+    """Preserve all five correlator event sources, linked or not.
+
+    Original page bytes are used in the after phase as well. The same
+    surviving boundary must exist before and after DELETE. Unknown times,
+    absent successors, malformed output and query errors deny the batch.
+    """
+    wanted = set(delete_ids)
+    need(0 < len(wanted) == len(delete_ids) <= MAX_BATCH, 'CAPACITY_WINDOW_IDS')
+    selected = []
+    for row in rows:
+        if str(row[0]) not in wanted:
+            continue
+        data = json.loads(row[2])
+        account = data['trading_account_id']
+        at = parse_at(data['observed_at'])
+        need(data['identity_status'] == 'PROVEN'
+             and isinstance(account, str) and bool(account)
+             and str(data['capacity_snapshot_id']) == str(row[0])
+             and row[1] == at, 'CAPACITY_WINDOW_SCOPE')
+        selected.append((str(row[0]), account, at))
+    need(len(selected) == len(wanted) and {r[0] for r in selected} == wanted,
+         'CAPACITY_WINDOW_PAGE')
+    selected.sort()
+    found = connection.execute(CAPACITY_WINDOW_SQL, {
+        'ids': [r[0] for r in selected],
+        'accounts': [r[1] for r in selected],
+        'times': [r[2] for r in selected],
+    }).fetchall()
+    need(len(found) == len(selected), 'CAPACITY_WINDOW_RESULT')
+    proof = []
+    for (key, account, at), (actual, next_at, pinned) in zip(selected, found, strict=True):
+        need(actual == key and isinstance(next_at, datetime)
+             and next_at.utcoffset() is not None and next_at > at
+             and pinned is False, 'CAPACITY_CORRELATOR_PIN')
+        proof.append((key, account, at.isoformat(), next_at.astimezone(UTC).isoformat()))
+    return digest(proof)
+
+
 @dataclass(frozen=True)
 class DatabaseEvidence:
     local_financial: dict[str, int]
@@ -172,11 +261,14 @@ class DatabaseEvidence:
 
 
 def check(connection: Any, *, table: str, rows: list[Any], fence: Fence,
-          legacy_id: str, legacy_sha: str, now: datetime) -> DatabaseEvidence:
+          legacy_id: str, legacy_sha: str, now: datetime,
+          delete_ids: tuple[str, ...]) -> DatabaseEvidence:
     """Same check before and inside write transaction, on original page intervals."""
     pair = routes(connection, now)
     need(frozenset((a, c) for a, c, _ in pair.values()) == fence.scopes, 'PG_FENCE_ROUTE_DRIFT')
     proof = review(connection, fence, intervals(table, rows), position_id=legacy_id,
                    expected_row_sha=legacy_sha)
     need(proof['remaining_pins'] == [], 'PG_TEMPORAL_PIN')
+    if table == 'dispatcher_v2.trading_capacity_snapshots':
+        proof['capacity_window_sha256'] = capacity_windows(connection, rows, delete_ids)
     return DatabaseEvidence(financial(connection), identity_digests(pair), digest(proof))
