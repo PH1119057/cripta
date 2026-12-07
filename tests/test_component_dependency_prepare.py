@@ -1396,3 +1396,62 @@ def test_native_successor_requires_new_epoch_and_exact_stopped_history():
     ):
         with pytest.raises(RuntimeError, match="BIND_NATIVE"):
             stage._native_successor({**new, **patch}, terminal, commit=commit, now=now)
+
+
+def test_native_stability_preserves_terminal_history_after_hot_retention():
+    import copy
+    from datetime import UTC, datetime, timedelta
+
+    row = _native_sample_row()
+    commit = "a" * 40
+    terminal = stage._native_sample(
+        row, commit=commit, now=stage._native_time("2026-12-07T14:00:21+00:00"),
+    )
+    ended = "2026-12-07T14:00:21+00:00"
+    new = copy.deepcopy(row)
+    new["previous"] = {**row["active"], "state": "GAP", "ended": ended}
+    new["previous_cursors"] = copy.deepcopy(row["cursors"])
+    new["previous_publication"] = copy.deepcopy(row["publication"])
+    new["active"] = {**row["active"], "session": "2" * 32,
+                     "opened": "2026-12-07T14:00:22+00:00",
+                     "last": "2026-12-07T14:00:29+00:00"}
+    new["publication"] = {**row["publication"], "id": 124,
+                          "at": "2026-12-07T14:00:29+00:00"}
+    for cursor in new["cursors"].values():
+        cursor[0] = 1
+        cursor[4] = new["active"]["last"]
+    first_time = stage._native_time("2026-12-07T14:00:30+00:00")
+    first = stage._native_successor(new, terminal, commit=commit, now=first_time)
+    with pytest.raises(RuntimeError, match="PUBLICATION_MISSING_EARLY"):
+        stage._native_stability_sample(
+            {**new, "previous_publication": None}, terminal, first,
+            terminal_ended=ended, commit=commit, now=first_time,
+        )
+    late = copy.deepcopy(new)
+    at = (datetime.fromtimestamp(first_time, UTC) + timedelta(seconds=1800)).isoformat()
+    late["active"]["last"] = at
+    late["publication"].update(id=1900, at=at)
+    for cursor in late["cursors"].values():
+        cursor[0] += 100
+        cursor[4] = at
+    late["previous_publication"] = None
+    result = stage._native_stability_sample(
+        late, terminal, first, terminal_ended=ended, commit=commit,
+        now=stage._native_time(at),
+    )
+    assert result["publication"]["id"] == 1900
+    for patch in (
+        {"previous_cursors": {}},
+        {"previous": {**late["previous"], "ended": at}},
+        {"previous_publication": {**row["publication"], "id": 999}},
+        {"active": {**late["active"], "session": "3" * 32}},
+        {"locks": 2},
+    ):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_stability_sample(
+                {**late, **patch}, terminal, first,
+                terminal_ended=ended, commit=commit, now=stage._native_time(at),
+            )
+    # The initial cutover gate remains strict even after the horizon.
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_HISTORY"):
+        stage._native_successor(late, terminal, commit=commit, now=stage._native_time(at))

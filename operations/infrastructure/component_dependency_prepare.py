@@ -2761,6 +2761,45 @@ def _native_successor(
     return current
 
 
+
+def _native_stability_sample(
+    row: dict[str, Any], terminal: dict[str, Any], previous: dict[str, Any], *,
+    terminal_ended: str, commit: str, now: float,
+) -> dict[str, Any]:
+    """After strict successor admission, retain the durable old publication proof.
+
+    The existing hot retention deletes unpinned publications after 15 minutes.
+    A 30-minute acceptance must not require the old publication to stay hot.
+    This does not relax initial successor admission or terminal cursor identity,
+    and does not authorize deletion or infer that retention actually ran.
+    """
+    old = row.get("previous")
+    _need(isinstance(old, dict) and old.get("session") == terminal["session"]
+          and old.get("commit") == commit and old.get("state") == "GAP"
+          and _native_time(old["opened"]) == terminal["opened"]
+          and _native_time(old["last"]) == terminal["last"]
+          and old.get("ended") == terminal_ended
+          and _native_time(terminal_ended) >= terminal["last"]
+          and row.get("previous_cursors") == terminal["cursors"],
+          "BIND_NATIVE_TERMINAL_HISTORY_DRIFT")
+    old_pub = row.get("previous_publication")
+    if old_pub is None:
+        # The sealed stopped snapshot and strict successor receipt already
+        # proved this row. Absence before its existing retention horizon is
+        # unexpected. Never manufacture a live publication from this receipt.
+        _need(now - _native_time(terminal["publication"]["at"]) > 15 * 60,
+              "BIND_NATIVE_TERMINAL_PUBLICATION_MISSING_EARLY")
+    else:
+        _need(old_pub == terminal["publication"], "BIND_NATIVE_TERMINAL_HISTORY_DRIFT")
+    current = _native_sample(row, commit=commit, now=now, session=previous["session"])
+    _need(current["session"] != terminal["session"]
+          and current["opened"] >= _native_time(terminal_ended)
+          and current["publication"]["id"] > terminal["publication"]["id"],
+          "BIND_NATIVE_SUCCESSOR_EPOCH")
+    _native_progress(previous, current)
+    return current
+
+
 def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:
     return ":".join(map(str, (
         root / "src", root / "operations/connectivity", root / "research/server/connectivity",
