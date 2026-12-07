@@ -2471,6 +2471,31 @@ _NATIVE_MANIFEST = "COMPONENT_SOURCE_MANIFEST.json"
 _NATIVE_ID = "ms-bybit-mainnet-public-v1"
 
 
+def _parse_native_dependency_request(raw: bytes) -> dict[str, Any]:
+    """Fixed same-source native request; no caller-selected paths or units."""
+    row = json.loads(raw)
+    required = {
+        "schema_version", "operation", "component", "dependency_digest",
+        "source_commit", "source_sha256", "source_manifest_sha256",
+        "source_tree_sha256", "source_entry_count", "prior_unit_sha256",
+    }
+    _need(len(raw) <= 4096 and isinstance(row, dict) and set(row) == required
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "BIND_SEALED_DEPENDENCY_MARKET_SOURCE"
+          and row["component"] == "MARKET_SOURCE"
+          and type(row["source_entry_count"]) is int
+          and row["source_entry_count"] > 0, "BIND_NATIVE_REQUEST")
+    for key, length in (
+        ("source_commit", 40), ("source_sha256", 64), ("dependency_digest", 64),
+        ("source_manifest_sha256", 64), ("source_tree_sha256", 64),
+        ("prior_unit_sha256", 64),
+    ):
+        _need(isinstance(row[key], str)
+              and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "BIND_NATIVE_REQUEST_IDENTITY")
+    return row
+
+
 def _native_tree(root: Path, *, uid: int, gid: int) -> tuple[str, int]:
     """Reproduce the recovery-v2 physical digest, including old venv bytes."""
     import hashlib
@@ -2712,6 +2737,28 @@ def _native_gap(row: dict[str, Any], before: dict[str, Any], *, commit: str,
         _need(row.get("active_count") == row.get("locks") == 0
               and row.get("active") is None, "BIND_NATIVE_WRITER_NOT_STOPPED")
     return terminal
+
+
+def _native_successor(
+    row: dict[str, Any], terminal: dict[str, Any], *, commit: str, now: float,
+) -> dict[str, Any]:
+    """A same-source restart creates a new epoch, not synthetic continuity.
+
+    Compare against the durable stopped snapshot, not a pre-stop cursor that
+    could have advanced while systemd was shutting down. Use the same check
+    when restarting the old binding after a failed candidate.
+    """
+    preserved = _native_gap(row, terminal, commit=commit, require_stopped=False)
+    _need(preserved == terminal, "BIND_NATIVE_TERMINAL_HISTORY_DRIFT")
+    current = _native_sample(row, commit=commit, now=now)
+    ended = _native_time(row["previous"]["ended"])
+    _need(current["session"] != terminal["session"]
+          and current["opened"] >= ended, "BIND_NATIVE_SUCCESSOR_EPOCH")
+    _need(current["publication"]["id"] > terminal["publication"]["id"]
+          and _native_time(current["publication"]["at"]) >=
+              _native_time(terminal["publication"]["at"]),
+          "BIND_NATIVE_SUCCESSOR_PUBLICATION")
+    return current
 
 
 def _private_dependency_pythonpath(root: Path, dependency: Path) -> str:

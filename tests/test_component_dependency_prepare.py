@@ -1342,3 +1342,57 @@ def test_native_progress_and_terminal_gap_preserve_history():
         stage._native_gap({**terminal, "previous": advanced["active"]}, before,
                           commit="a" * 40, require_stopped=True)
 
+
+
+
+def test_native_dependency_request_has_exact_immutable_identity_only():
+    row = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
+               component="MARKET_SOURCE", source_commit="a" * 40,
+               dependency_digest="b" * 64, source_sha256="c" * 64,
+               source_manifest_sha256="d" * 64, source_tree_sha256="e" * 64,
+               source_entry_count=2926, prior_unit_sha256="f" * 64)
+    assert stage._parse_native_dependency_request(json.dumps(row).encode()) == row
+    for patch in ({"unit": "other.service"}, {"baseline_commit": "b" * 40},
+                  {"source_entry_count": True}, {"source_entry_count": 0},
+                  {"schema_version": 6.0}, {"component": "ENTRY_OBSERVER"},
+                  {"source_tree_sha256": "../escape"}, {"operation": "RUN"}):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE_REQUEST"):
+            stage._parse_native_dependency_request(json.dumps({**row, **patch}).encode())
+    missing = {k: v for k, v in row.items() if k != "prior_unit_sha256"}
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_REQUEST"):
+        stage._parse_native_dependency_request(json.dumps(missing).encode())
+
+
+def test_native_successor_requires_new_epoch_and_exact_stopped_history():
+    import copy
+
+    row = _native_sample_row()
+    commit = "a" * 40
+    now = stage._native_time("2026-12-07T14:00:30+00:00")
+    terminal = stage._native_sample(row, commit=commit, now=now)
+    new = copy.deepcopy(row)
+    new["previous"] = {**row["active"], "state": "GAP",
+                       "ended": "2026-12-07T14:00:21+00:00"}
+    new["previous_cursors"] = copy.deepcopy(row["cursors"])
+    new["previous_publication"] = copy.deepcopy(row["publication"])
+    new["active"] = {**row["active"], "session": "2" * 32,
+                     "opened": "2026-12-07T14:00:22+00:00",
+                     "last": "2026-12-07T14:00:29+00:00"}
+    new["publication"] = {**row["publication"], "id": 124,
+                          "at": "2026-12-07T14:00:29+00:00"}
+    for cursor in new["cursors"].values():
+        cursor[0] = 1
+        cursor[4] = new["active"]["last"]
+    result = stage._native_successor(new, terminal, commit=commit, now=now)
+    assert result["session"] == "2" * 32
+    assert result["publication"]["id"] == 124
+    for patch in (
+        {"active": {**new["active"], "session": terminal["session"]}},
+        {"active": {**new["active"], "opened": "2026-12-07T14:00:20+00:00"}},
+        {"publication": {**new["publication"], "id": 123}},
+        {"previous_publication": None},
+        {"previous_publication": {**new["previous_publication"], "id": 124}},
+        {"locks": 2},
+    ):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE"):
+            stage._native_successor({**new, **patch}, terminal, commit=commit, now=now)

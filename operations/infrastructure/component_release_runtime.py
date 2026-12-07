@@ -823,6 +823,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         scope_check: Callable[[], None] | None = None,
         stopped_check: Callable[[], None] | None = None,
         dependency_digest: str | None = None,
+        before_stop_check: Callable[[], None] | None = None,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
@@ -836,7 +837,10 @@ class FullUnitComponentBindings(SystemdComponentBindings):
                   "NATIVE_DEPENDENCY_SCOPE")
             _need(new == market_source_dependency_binding(old, commit, dependency_digest),
                   "NATIVE_DEPENDENCY_UNIT_DELTA")
-        elif prior_commit is not None:
+            _need(before_stop_check is not None, "NATIVE_DEPENDENCY_PRESTOP_PROOF")
+        else:
+            _need(before_stop_check is None, "NATIVE_DEPENDENCY_PRESTOP_SCOPE")
+        if dependency_digest is None and prior_commit is not None:
             _need(new == full_unit_successor(component, old, prior_commit, commit),
                   "FULL_UNIT_DELTA")
         # Legacy Observer first adoption still has its reviewed adapter's
@@ -844,6 +848,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         self._full_unit = _FULL_UNIT_OWNERS[component]
         self._full_candidate = new
         self._stopped_check = stopped_check
+        self._before_stop_check = before_stop_check
         super().__init__(
             component=component, units=(self._full_unit,), commit=commit,
             previous={self._full_unit: old}, previous_running={self._full_unit: previous_running},
@@ -859,6 +864,14 @@ class FullUnitComponentBindings(SystemdComponentBindings):
     def _path(self, unit: str) -> Path:
         _need(unit == self._full_unit, "FULL_UNIT_SCOPE")
         return _UNIT_ROOT / unit
+
+    def stop_owned(self) -> None:
+        # The same hook applies to forward cutover and rollback. The adapter
+        # must persist the exact active epoch before a stop may be issued.
+        if self._before_stop_check is not None:
+            self._verify_stop_scope()
+            self._before_stop_check()
+        super().stop_owned()
 
     def prove_stopped(self) -> None:
         super().prove_stopped()
