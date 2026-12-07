@@ -696,3 +696,145 @@ def test_inner_dispatch_refusal_requires_proved_expired_pin(
     assert all(sql.startswith("SELECT") for sql, _ in writer.queries)
     if reason != "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION":
         assert not any(sql == "SELECT clock_timestamp()" for sql, _ in writer.queries)
+
+
+@pytest.mark.parametrize("old,active,expected", [
+    (("GAP", "b"*40, BASE), [("c"*32,)], True),
+    (("GAP", "b"*40, BASE), [], True),
+    (("ACTIVE", "b"*40, None), [], False),
+    (("GAP", "d"*40, BASE), [], False),
+    (("GAP", "b"*40, None), [], False),
+    (("GAP", "b"*40, BASE), [("a"*32,)], False),
+    (("GAP", "b"*40, BASE), [("c"*32,), ("d"*32,)], False),
+    (None, [], False),
+])
+def test_inprocess_epoch_recovery_requires_exact_terminal_gap(old, active, expected):
+    from contextlib import nullcontext
+
+    calls = []
+
+    class Reader:
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            if "ended_at" in sql:
+                return SimpleNamespace(fetchone=lambda: old)
+            if "state='ACTIVE'" in sql:
+                return SimpleNamespace(fetchall=lambda: active)
+            return None
+
+    assert mod._confirmed_terminal_gap(Reader(), "a"*32, "b"*40) is expected
+    assert calls[0][0] == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    assert calls[2][1] == (mod._SOURCE, "a"*32)
+
+
+def test_source_gap_reboots_only_decision_epoch_not_worker_or_pg_owner(monkeypatch):
+    """Real run_pg_only loop: two epochs, one owner lock, no stale replay."""
+    from contextlib import nullcontext
+
+    class Finished(BaseException):
+        pass
+
+    calls, statuses = [], []
+    loaded, producer = "d"*40, "b"*40
+    idle = SimpleNamespace(transaction_status=mod.psycopg.pq.TransactionStatus.IDLE)
+
+    class Connection:
+        info = idle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def transaction(self):
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            if "pg_try_advisory_lock" in sql:
+                calls.append("owner_lock")
+                return Row((True,))
+            if "ended_at" in sql:
+                return Row(("GAP", producer, BASE))
+            if "state='ACTIVE'" in sql:
+                return SimpleNamespace(fetchall=lambda: [("c"*32,)])
+            assert sql.startswith("SET ")
+            return Row()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _zone):
+            return BASE
+
+    writer, reader = Connection(), Connection()
+    connections = iter((writer, reader))
+    old = SimpleNamespace(publication_id=45, source_session_id="a"*32,
+                          producer_release_commit=producer)
+    new = SimpleNamespace(
+        publication_id=46, source_session_id="c"*32, producer_release_commit=producer,
+        closed_refs={symbol: {"5": (BASE+timedelta(minutes=5)).isoformat()}
+                     for symbol in mod.FIVE},
+    )
+    pins = iter((old, None, new))
+
+    def one_pin(*_args, **_kwargs):
+        try:
+            pin = next(pins)
+        except StopIteration:
+            raise Finished() from None
+        if pin is None:
+            raise mod.R06PublishedEntryBlocked("R06_SOURCE_EPOCH_UNAVAILABLE")
+        calls.append(("pin", pin.source_session_id))
+        return pin, {}, frozenset()
+
+    def checkpoints(db, *, pin, allow_new_epoch):
+        assert db is writer
+        if pin is old:
+            return ((None, None, None, loaded),)
+        assert allow_new_epoch
+        return ()
+
+    def process(db, *, pin, **_kwargs):
+        assert db is writer and pin is old
+        calls.append("old_decision")
+        return 0, {}
+
+    def bootstrap(db, **kwargs):
+        assert db is writer and kwargs["readonly_connection"] is reader
+        calls.append("new_bootstrap")
+        return ()
+
+    monkeypatch.setenv("CRIPTA_R06_PG_ONLY", "ENABLED")
+    monkeypatch.setattr(mod, "_require_exclusive_systemd_owner", lambda: None)
+    monkeypatch.setattr(mod.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(mod, "datetime", Clock)
+    monkeypatch.setattr(mod.psycopg, "connect", lambda *_args, **_kwargs: next(connections))
+    monkeypatch.setattr(mod, "_bundles", lambda *_args: ())
+    monkeypatch.setattr(mod, "_engines", lambda *_args: {})
+    monkeypatch.setattr(mod, "_has_durable_decision_checkpoint", lambda *_args: True)
+    monkeypatch.setattr(mod, "_require_no_exposure_or_requests", lambda *_args: calls.append("safety"))
+    monkeypatch.setattr(mod, "_one_pin", one_pin)
+    monkeypatch.setattr(mod, "_checkpoints", checkpoints)
+    monkeypatch.setattr(mod, "_process_publication", process)
+    monkeypatch.setattr(mod, "verify_r06_fresh_publication", lambda *_args, **_kw: calls.append("fresh_proof"))
+    monkeypatch.setattr(mod, "bootstrap_future_entry_checkpoints", bootstrap)
+    monkeypatch.setattr(mod.time, "sleep", lambda _delay: None)
+    with pytest.raises(Finished):
+        mod.run_pg_only(loaded_commit=loaded, dsn="fake",
+                        write_status=lambda **state: statuses.append(state))
+    assert calls.count("owner_lock") == 1
+    assert calls.count("old_decision") == 1
+    assert calls.index("safety") < calls.index("fresh_proof") < calls.index("new_bootstrap")
+    assert any(row["reason"] == "R06_SOURCE_EPOCH_RECOVERY_PENDING"
+               and row["sensor_status"]["financial_ready"] is False for row in statuses)
+    assert not any(row["state"] == "BLOCKED" for row in statuses)
+
+
+def test_epoch_failure_origin_does_not_serialize_exception_message():
+    try:
+        raise RuntimeError("SECRET_VALUE_DO_NOT_LOG")
+    except RuntimeError as exc:
+        assert "SECRET_VALUE_DO_NOT_LOG" not in repr(mod._failure_origin(exc))
