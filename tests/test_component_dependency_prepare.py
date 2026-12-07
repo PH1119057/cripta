@@ -685,7 +685,7 @@ _NEXT_LAYOUT_CASES = (
      "464525365dfcec1723381cacdeabaf7dd3b4427db67a9aa9310f738acedbb93c", "dual"),
     ("ACCOUNT_LIFECYCLE_SUB", "operations/systemd", "cripta-lifecycle-account@.service",
      "account_lifecycle_worker.py",
-     "81b2b40b117d07717bac4c184f115c21d7c88e3bd55624563de214329", "template"),
+     "81b2b40b117d07717bac4c184f115c21d7c88e3bbef8e3bd55624563de214329", "template"),
     ("RUNTIME_RECOVERY_SUPERVISOR", "operations/systemd",
      "cripta-runtime-recovery-supervisor.service", "runtime_recovery_supervisor.py",
      "808733a5ef3252cd6bb28af2abd2f2f1dd5fdaa5203def83a8f71d4cf1d78b62", "nested"),
