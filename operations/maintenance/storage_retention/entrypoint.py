@@ -10,12 +10,13 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 # Isolated script invocation avoids importing from the mutable source checkout.
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v2')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'storage_retention/binding.py', 'storage_retention/entrypoint.py',
@@ -209,6 +210,27 @@ def recover_or_rollback(action: str, commit: str) -> dict:
         return rail.recover() if action == 'recover' else rail.rollback()
 
 
+def review_installed(commit: str) -> dict:
+    """Read-only review from the verified installed payload, under the existing interlock."""
+    rail = existing_rail(commit)
+    with global_interlock(rail.adapter.transport), rail.locked():
+        state = rail._baseline()
+        need(state['installed'] == commit, 'CANARY_GENERATION_MISMATCH')
+        from ..release_transaction import validate
+
+        dest = rail.releases / commit
+        validate(dest, state['manifest'], installed=True)
+        result = subprocess.run(
+            ['/usr/bin/python3', '-I', '-B', str(dest / 'canary_review.py'), '--review'],
+            check=True, capture_output=True, timeout=240,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+        )
+        report = json.loads(result.stdout)
+        need(report.get('status') == 'CANARY_ARCHIVE_DB_REVIEW_PASS'
+             and report.get('authorized') is False, 'CANARY_REVIEW_FAILED')
+        return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -228,9 +250,11 @@ def main() -> int:
         if args.action == 'install':
             result = install(args.commit, args.pr, {SCOPE: args.scope, QUALITY: args.quality,
                 RAIL: args.transaction, SPEC.workflow: args.retention})
+        elif args.action == 'review':
+            result = review_installed(identity(args.commit))
         else:
             result = recover_or_rollback(args.action, args.commit)
-    except (ReleaseBlocked, OSError, ValueError, KeyError) as exc:
+    except (ReleaseBlocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f'MAINTENANCE_BLOCKED={type(exc).__name__}: {exc}', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))
