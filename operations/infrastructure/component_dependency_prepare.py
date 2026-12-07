@@ -1016,6 +1016,43 @@ def _account_position_sample(row: dict[str, Any], *, started: float, previous: i
     return value
 
 
+def _next_import_code(owner: BindingOwner) -> str:
+    """Import only: guard project module origin and never invoke a worker loop."""
+    _need(_NEXT_OWNERS.get(owner.component) == owner, "BIND_NEXT_OWNER_SCOPE")
+    exports = {
+        "JOB_INTAKE": ("main", "accept"),
+        "JOB_RUNNER": ("main", "next_job", "execute"),
+    }.get(owner.component, ("main",))
+    return f"""
+import runpy,sys,socket
+from pathlib import Path
+def blocked(*args,**kwargs):
+    raise RuntimeError('BIND_IMPORT_SIDE_EFFECT')
+socket.socket.connect=blocked
+socket.create_connection=blocked
+root=Path(sys.argv[2]).parent.resolve()
+allowed=set({owner.local_sources!r})
+if allowed:
+    import psycopg
+    psycopg.connect=blocked
+    psycopg.Connection.connect=blocked
+m=runpy.run_path(sys.argv[1],run_name='dependency_import_probe')
+assert all(callable(m[name]) for name in {exports!r})
+if {owner.entry_imports!r}:
+    import sub_ws_technical_recovery_adapter as adapter
+    assert callable(adapter.run_once)
+loaded=set()
+for name,module in tuple(sys.modules.items()):
+    if name.startswith('bybit_workbench') or name=='sub_ws_technical_recovery_adapter':
+        path=Path(module.__file__).resolve()
+        assert path.is_relative_to(root), name
+        loaded.add(str(path.relative_to(root)))
+assert loaded <= allowed
+assert bool(loaded)==bool(allowed)
+print('BIND_IMPORT_PASS')
+"""
+
+
 def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                     dependency: Path | None) -> None:
     # The exact reviewed entrypoints have __main__ guards; this imports only.
@@ -1123,6 +1160,8 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
             " for k,x in sys.modules.items() if k.startswith('bybit_workbench'));"
             "print('BIND_IMPORT_PASS')"
         )
+    elif owner.component in _NEXT_OWNERS:
+        code = _next_import_code(owner)
     elif owner.component == "M3_TRADE_ANALYST":
         code = (
             "import runpy,sys,psycopg;"

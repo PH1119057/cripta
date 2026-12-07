@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -774,3 +777,65 @@ def test_staged_owner_closure_is_exact_unique_and_not_selectable(component, coun
         assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
     assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
                for p in owner.local_sources)
+
+
+def test_next_group_import_probe_rejects_side_effect(tmp_path):
+    owner = stage._NEXT_OWNERS["JOB_INTAKE"]
+    entry = tmp_path / "intake.py"
+    local = tmp_path / "src"
+    entry.write_text("def main(): pass\\ndef accept(): pass\\n".replace("\\n", "\n"))
+    args = [sys.executable, "-B", "-S", "-P", "-c",
+            stage._next_import_code(owner), str(entry), str(local)]
+    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0 and result.stdout.strip() == "BIND_IMPORT_PASS"
+    entry.write_text("import socket\\nsocket.create_connection(('127.0.0.1', 1))\\n"
+                     "def main(): pass\\ndef accept(): pass\\n".replace("\\n", "\n"))
+    result = subprocess.run(args, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and "BIND_IMPORT_SIDE_EFFECT" in result.stderr
+
+
+def test_next_group_research_job_isolated_roundtrip(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    jobs = tmp_path / "jobs"
+    incoming = tmp_path / "incoming"
+    reports = tmp_path / "reports"
+    monkeypatch.setenv("CRIPTA_JOB_ROOT", str(jobs))
+    monkeypatch.setenv("CRIPTA_JOB_INCOMING", str(incoming))
+    monkeypatch.setenv("CRIPTA_REPORT_ROOT", str(reports))
+    monkeypatch.setenv("CRIPTA_DATASET_ROOT", str(tmp_path / "datasets"))
+    intake = runpy.run_path(str(root / stage._NEXT_OWNERS["JOB_INTAKE"].entry))
+    runner = runpy.run_path(str(root / stage._NEXT_OWNERS["JOB_RUNNER"].entry))
+    assert intake["ROOT"] == runner["ROOT"] == jobs
+    for directory in (incoming, reports, *(jobs / p for p in (
+        "queued", "running", "completed", "failed",
+        "intake/accepted", "intake/rejected", "intake/staging",
+    ))):
+        directory.mkdir(parents=True, exist_ok=True)
+    job_id = "C2-R849-ISOLATED-SMOKE"
+    manifest = dict(
+        job_id=job_id, title="Isolated release smoke", line="current",
+        entrypoint="probe.py", dataset={"period": "20261101_20261102", "symbols": ["BTCUSDT"]},
+        parameters={}, dependencies=[], timeout_seconds=60,
+    )
+    good = incoming / "smoke.zip"
+    with zipfile.ZipFile(good, "w") as archive:
+        archive.writestr("job.json", json.dumps(manifest))
+        archive.writestr("probe.py", 'print("ISOLATED_OK")')
+    intake["accept"](good)
+    assert (jobs / "queued" / job_id).is_dir() and not good.exists()
+    claimed = runner["next_job"]()
+    assert claimed == jobs / "running" / job_id
+    runner["execute"](claimed)
+    receipt = json.loads((jobs / "completed" / job_id / "status.json").read_text())
+    assert receipt["status"] == "completed" and receipt["exit_code"] == 0
+    assert not claimed.exists()
+    assert (reports / job_id / "stdout.log").read_text().strip() == "ISOLATED_OK"
+    assert json.loads((reports / job_id / "result.json").read_text()) == receipt
+    bad = incoming / "bad.zip"
+    with zipfile.ZipFile(bad, "w") as archive:
+        archive.writestr("../outside.txt", "must not escape")
+    intake["accept"](bad)
+    rejected = list((jobs / "intake/rejected").glob("*/receipt.json"))
+    assert len(rejected) == 1 and json.loads(rejected[0].read_text())["status"] == "rejected"
+    assert not (tmp_path / "outside.txt").exists()
+    assert runner["next_job"]() is None
