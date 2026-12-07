@@ -1198,6 +1198,74 @@ def _research_stop(owner: BindingOwner, pid: int, expected: str,
 
 
 
+def _research_pause_intent(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    # A controller interruption before a proved stop may leave its exact
+    # previous process suspended. Reconcile only that process, never replay stop.
+    if not events or events[-1].get("phase") not in {
+        "RESEARCH_QUIESCE_INTENT", "RESEARCH_QUIESCENT",
+        "DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT",
+    }:
+        return None
+    for event in reversed(events):
+        if event.get("phase") == "RESEARCH_QUIESCE_INTENT":
+            return event
+        if event.get("phase") not in {
+            "RESEARCH_QUIESCENT", "DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT",
+        }:
+            break
+    return None
+
+
+def _research_reconcile_pause(owner: BindingOwner, event: dict[str, Any],
+                              prior: bytes, candidate: bytes, expected: str) -> int:
+    from component_release_host import _ctl
+
+    _need(owner.component in _RESEARCH_OWNERS
+          and event.get("idle_inventory_sha256") == expected
+          and type(event.get("pid")) is int and event["pid"] > 0
+          and isinstance(event.get("start_ticks"), str)
+          and event["start_ticks"].isdigit(), "BIND_RESEARCH_RECONCILE_INTENT")
+    pid, ticks = event["pid"], event["start_ticks"]
+    current = _binding_unit(owner)
+    actual = _unit_bytes(owner, prior)
+    _need(actual in (prior, candidate) and current["ActiveState"] == "active"
+          and current["SubState"] == "running" and current["MainPID"] == str(pid)
+          and current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no",
+          "BIND_RESEARCH_RECONCILE_STATE")
+    _need(not any(owner.unit in line.split()
+                  for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+          "BIND_RESEARCH_RECONCILE_PENDING")
+    proc = Path("/proc") / str(pid)
+    _need((proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == ticks,
+          "BIND_RESEARCH_RECONCILE_PID")
+    fd = os.pidfd_open(pid)
+    try:
+        _need((proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == ticks,
+              "BIND_RESEARCH_RECONCILE_PID")
+        fields = dict(line.split(":", 1) for line in
+                      (proc / "status").read_text().splitlines() if ":" in line)
+        state = fields["State"].strip().split()[0]
+        _need(state in ("T", "S", "R", "D"), "BIND_RESEARCH_RECONCILE_STATE")
+        if state == "T":
+            _need(_research_process(owner, pid, paused=True)[0] == ticks,
+                  "BIND_RESEARCH_RECONCILE_PID")
+            signal.pidfd_send_signal(fd, signal.SIGCONT)
+        deadline = time.monotonic() + 2
+        while True:
+            fields = dict(line.split(":", 1) for line in
+                          (proc / "status").read_text().splitlines() if ":" in line)
+            if fields["State"].strip().split()[0] in ("S", "R", "D"):
+                break
+            _need(time.monotonic() < deadline, "BIND_RESEARCH_RECONCILE_RESUME")
+            time.sleep(0.02)
+        _need(_binding_unit(owner) == current and _unit_bytes(owner, prior) == actual
+              and (proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == ticks,
+              "BIND_RESEARCH_RECONCILE_DRIFT")
+        return pid
+    finally:
+        os.close(fd)
+
+
 def _next_monitor_neighbors(owner: BindingOwner) -> tuple[str, ...]:
     # Preserve the complete observed cohort, including not-yet-migrated
     # research services and the independent real-service broker.
@@ -2313,6 +2381,15 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     if journal.exists():
         _protected(journal)
         events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        if owner.component in _RESEARCH_OWNERS:
+            intent = _research_pause_intent(events)
+            if intent is not None:
+                resumed = _research_reconcile_pause(
+                    owner, intent, prior, candidate, plan["research_idle_digest"],
+                )
+                _record(journal, "RESEARCH_PAUSE_RECONCILED", pid=resumed,
+                        restart_performed=False)
+                raise RuntimeError("BIND_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED")
         _need(bool(events) and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
               and _unit_bytes(owner, prior) == candidate, "BIND_RECONCILIATION_REQUIRED")
         current = _binding_unit(owner)

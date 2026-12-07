@@ -1025,6 +1025,14 @@ def test_research_stop_pauses_exact_child_and_resumes_on_admission_race(monkeypa
                                      lambda *args, **kwargs: None)
             assert "stop" not in calls
             assert child.poll() is None
+            deadline = stage.time.monotonic() + 2
+            while True:
+                fields = Path(f"/proc/{child.pid}/status").read_text()
+                if not any(line.startswith("State:") and "T (stopped)" in line
+                           for line in fields.splitlines()):
+                    break
+                assert stage.time.monotonic() < deadline
+                stage.time.sleep(0.02)
         else:
             stage._research_stop(owner, child.pid, "a" * 64, stop, lambda: True,
                                  lambda *args, **kwargs: None)
@@ -1033,3 +1041,20 @@ def test_research_stop_pauses_exact_child_and_resumes_on_admission_race(monkeypa
         if child.poll() is None:
             child.kill()
             child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("last", [
+    "RESEARCH_QUIESCE_INTENT", "RESEARCH_QUIESCENT", "DEPLOY_STOP_INTENT",
+    "ROLLBACK_STOP_INTENT",
+])
+def test_research_pause_reconciliation_selects_only_last_exact_intent(last):
+    intent = {"phase": "RESEARCH_QUIESCE_INTENT", "pid": 123,
+              "start_ticks": "456", "idle_inventory_sha256": "a" * 64}
+    events = [{"phase": "ADMISSION"}, intent]
+    if last != intent["phase"]:
+        events.append({"phase": last})
+    assert stage._research_pause_intent(events) == intent
+    assert stage._research_pause_intent(events + [{"phase": "DEPLOY_BINDING_INTENT"}]) is None
+    assert stage._research_pause_intent(events + [{"phase": "COMPONENT_RUNTIME_ACCEPTED"}]) is None
+    if last != "RESEARCH_QUIESCE_INTENT":
+        assert stage._research_pause_intent([{"phase": "ADMISSION"}, {"phase": last}]) is None
