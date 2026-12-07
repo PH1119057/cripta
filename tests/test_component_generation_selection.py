@@ -50,6 +50,11 @@ class FakeGeneration:
                 f"ExecStart={root}/python -B {root}/worker.py\n").encode()
 
     def ctl(self, *args):
+        if args == ("reset-failed", self.unit):
+            assert not self.running and self.failed
+            self.calls.append("reset-failed")
+            self.failed = False
+            return ""
         assert args[:2] == ("show", self.unit)
         root = self.manager.decode().split("WorkingDirectory=")[1].splitlines()[0]
         cmd = self.manager.decode().split("ExecStart=")[1].strip()
@@ -226,3 +231,101 @@ class GenerationTests(unittest.TestCase):
         ):
             with self.subTest(phases=phases), self.assertRaises(runtime.ComponentTransitionBlocked):
                 runtime.generation_progress(phases)
+
+
+class FailedPriorSelectionTests(unittest.TestCase):
+    def test_failed_prior_needs_exact_proof_and_durable_stop_intent(self):
+        f = FakeGeneration()
+        f.failed = True
+        with self.assertRaisesRegex(runtime.ComponentTransitionBlocked, "INTENT_REQUIRED"):
+            f.select()
+        self.assertEqual(f.calls, [])
+        self.assertEqual(f.events, [])
+
+        def stop():
+            self.assertEqual(f.events[-1], "GENERATION_FAILED_PRIOR_STOP_INTENT")
+            f.calls.append("stop")
+            f.failed = False
+
+        f.io.stop_owned = stop
+        f.io.prove_stopped = lambda: self.assertFalse(f.failed)
+        state = runtime.select_component_generation(
+            f.io, boot_state="enabled", record=f.events.append,
+            intent_exists=False, selected_committed=False,
+            verify_failed_prior=lambda: self.assertTrue(f.failed),
+        )
+        self.assertFalse(state.running)
+        self.assertEqual(f.calls, ["stop", "switch", "reload"])
+        self.assertTrue(runtime.generation_progress(f.events).selected_committed)
+
+    def test_failed_prior_denied_proof_prevents_all_physical_calls(self):
+        f = FakeGeneration()
+        f.failed = True
+
+        def refuse():
+            raise RuntimeError("FAILED_PRIOR_IDENTITY_DRIFT")
+
+        with self.assertRaisesRegex(RuntimeError, "FAILED_PRIOR_IDENTITY_DRIFT"):
+            runtime.select_component_generation(
+                f.io, boot_state="enabled", record=f.events.append,
+                intent_exists=False, selected_committed=False, verify_failed_prior=refuse,
+            )
+        self.assertEqual(f.calls, [])
+        self.assertEqual(f.events, ["GENERATION_SELECTION_INTENT"])
+
+
+    def test_resume_failed_prior_stop_that_did_not_clear_systemd_failure(self):
+        f = FakeGeneration()
+        f.failed = True
+        f.events = ["GENERATION_SELECTION_INTENT", "GENERATION_FAILED_PRIOR_STOP_INTENT"]
+
+        def forbidden():
+            self.fail("recorded stop must not be replayed")
+
+        f.io.stop_owned = forbidden
+        f.io.prove_stopped = lambda: self.assertFalse(f.running)
+        state = runtime.select_component_generation(
+            f.io, boot_state="enabled", record=f.events.append,
+            intent_exists=True, selected_committed=False, prior_stop_intent_exists=True,
+            verify_failed_prior=lambda: self.assertTrue(f.failed),
+        )
+        self.assertEqual(state, runtime.GenerationReadback("CANDIDATE", "CANDIDATE", False, False))
+        self.assertEqual(f.calls, ["reset-failed", "switch", "reload"])
+        progress = runtime.generation_progress(f.events)
+        self.assertTrue(progress.prior_stop_intent_exists and progress.prior_reset_intent_exists)
+
+    def test_unknown_reset_is_not_repeated(self):
+        f = FakeGeneration()
+        f.failed = True
+        f.events = ["GENERATION_SELECTION_INTENT", "GENERATION_FAILED_PRIOR_STOP_INTENT",
+                    "GENERATION_FAILED_PRIOR_RESET_INTENT"]
+        f.io.prove_stopped = lambda: self.assertFalse(f.running)
+        with self.assertRaisesRegex(
+            runtime.ComponentTransitionBlocked, "PRIOR_RESET_OUTCOME_UNKNOWN",
+        ):
+            runtime.select_component_generation(
+                f.io, boot_state="enabled", record=f.events.append,
+                intent_exists=True, selected_committed=False,
+                prior_stop_intent_exists=True, prior_reset_intent_exists=True,
+                verify_failed_prior=lambda: self.assertTrue(f.failed),
+            )
+        self.assertEqual(f.calls, [])
+        # Successful reset before lost acknowledgement is independently
+        # proved by inactive/dead and unchanged prior disk/manager binding.
+        f.failed = False
+        runtime.select_component_generation(
+            f.io, boot_state="enabled", record=f.events.append,
+            intent_exists=True, selected_committed=False,
+            prior_stop_intent_exists=True, prior_reset_intent_exists=True,
+            verify_failed_prior=lambda: self.fail("no failed process"),
+        )
+        self.assertEqual(f.calls, ["switch", "reload"])
+
+    def test_reset_journal_must_be_unique_and_follow_stop(self):
+        start = ["GENERATION_SELECTION_INTENT"]
+        stop = "GENERATION_FAILED_PRIOR_STOP_INTENT"
+        reset = "GENERATION_FAILED_PRIOR_RESET_INTENT"
+        for phases in ([reset], [stop, stop], [stop, reset, reset],
+                       ["GENERATION_BINDING_INTENT", stop]):
+            with self.subTest(phases=phases), self.assertRaises(runtime.ComponentTransitionBlocked):
+                runtime.generation_progress(start + phases)

@@ -18,9 +18,27 @@ HELPERS = ('market_source_hot_retention.py', 'native_public_trade_hot_retention.
 LIMITS = (15000, 15000, 5000)
 LEGACY_FILES = tuple('cripta-' + name.replace('_', '-') for name in HELPERS)
 PREFIX = 'operations/maintenance/storage_retention/'
+# Sealed, inert state-retention library. Installing these modules grants no job authority.
+STATE_MODULES = (
+    'state_retention.py',
+    'reconciliation_review.py',
+    'reconciliation_temporal.py',
+    'reconciliation_executor.py',
+    'archive_match.py',
+    'archive_evidence.py',
+    'historical_fence.py',
+    'gate_receipt.py',
+    'db_evidence.py',
+    'attempt_plan.py',
+    'attempt_journal.py',
+    'bound_gate.py',
+    'run_batch.py',
+    'admission_receipt.py',
+    'canary_review.py',
+)
 SPEC = Component(
     COMPONENT,
-    tuple((PREFIX + n, n) for n in (*HELPERS, SERVICE, TIMER))
+    tuple((PREFIX + n, n) for n in (*HELPERS, *STATE_MODULES, SERVICE, TIMER))
     + (('operations/maintenance/execution_guard.py', 'execution_guard.py'),),
     '.github/workflows/maintenance-storage-retention.yml',
     'scoped-retention-postgres',

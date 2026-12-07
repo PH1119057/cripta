@@ -1,11 +1,11 @@
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "component": "ENTRY_OBSERVER",
-  "payload": "55383be3de5a9a5747f3acd280f5393d1f67dd4d",
-  "baseline": "3ca8a06eb1781a35d527e5d7763e84009ca3ead9",
+  "payload": "579ed0a3e102902eb202473097c9cfaf16df5243",
+  "baseline": "55383be3de5a9a5747f3acd280f5393d1f67dd4d",
   "producer": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
   "source_session": "f7007f07f0074471ab3a951ca91d142a",
-  "baseline_manifest_sha256": "928ec7bc6fd9e99587a6e661da1bd3903eba6426b969b0ff892e07370a6e560e",
-  "prior_request_sha256": "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770",
-  "prior_request_main": "eade5a6d4a596bb52fd10157a48af5bfe66a3c60"
+  "baseline_manifest_sha256": "5cdcc6f252d4c280ef0d66e9687238cc46d4e7b39366fa336e61307ef9f7864c",
+  "prior_request_sha256": "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57",
+  "prior_request_main": "8189c362b4dec250e66c8d15eab445c5bd7d2579"
 }

@@ -215,3 +215,29 @@ def test_native_pg_binding_and_readiness_have_no_write_executor():
     assert 'reclaim_executor.py' not in dict(ready.SPEC.files).values()
     assert 'reclaim_diagnostics.py' not in dict(ready.SPEC.files).values()
     assert pg.preflight_command(stage)[-1] == '--check'
+
+
+def test_review_cli_accepts_exact_installed_generation():
+    parser = entry.cli_parser()
+    for action in ('recover', 'rollback', 'review'):
+        args = parser.parse_args([action, 'a'*40])
+        assert args.action == action and args.commit == 'a'*40
+    with pytest.raises(SystemExit):
+        parser.parse_args(['review'])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['review', 'a'*40, '--apply'])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['apply', 'a'*40])
+
+
+def test_review_cli_dispatches_without_installer_or_rollback(monkeypatch, capsys):
+    commit = 'a'*40
+    monkeypatch.setattr(entry, 'PACKAGE', Path(entry.__file__).resolve().parents[3])
+    monkeypatch.setattr(entry.sys, 'flags', SimpleNamespace(isolated=True, no_site=True))
+    monkeypatch.setattr(entry.sys, 'dont_write_bytecode', True)
+    monkeypatch.setattr(entry.sys, 'argv', ['entrypoint.py', 'review', commit])
+    monkeypatch.setattr(entry, 'install', lambda *a: pytest.fail('unexpected install'))
+    monkeypatch.setattr(entry, 'recover_or_rollback', lambda *a: pytest.fail('unexpected recovery'))
+    monkeypatch.setattr(entry, 'review_installed', lambda c: {'commit': c, 'authorized': False})
+    assert entry.main() == 0
+    assert json.loads(capsys.readouterr().out) == {'commit': commit, 'authorized': False}

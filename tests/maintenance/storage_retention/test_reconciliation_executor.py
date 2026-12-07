@@ -111,3 +111,114 @@ def test_temporal_pin_blocks_before_attempt(database, monkeypatch):
     with pytest.raises(M.ReconciliationBlocked, match="TEMPORAL_EVIDENCE_PIN"):
         M.apply_verified(conn, batch, gate)
     assert gate.attempts == [] and len(ids(conn)) == 12
+
+
+@pytest.mark.parametrize("fail_after", [False, True])
+def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, monkeypatch,
+                                                           fail_after):
+    """Real PostgreSQL transaction and full COPY/journal; synthetic external proofs only."""
+    from dataclasses import asdict
+    from datetime import UTC, datetime
+
+    import psycopg
+
+    from operations.maintenance.storage_retention import (
+        attempt_journal,
+        attempt_plan,
+        db_evidence,
+        gate_receipt,
+        run_batch,
+    )
+    from operations.maintenance.storage_retention.archive_evidence import ArchiveEvidence
+    from operations.maintenance.storage_retention.archive_match import compare
+    from operations.maintenance.storage_retention.bound_gate import BoundVerifier
+    from operations.maintenance.storage_retention.historical_fence import Fence
+
+    conn, batch = database
+    table = "runtime.reconciliation_runs"
+    page = M._page(conn, batch)
+    original = ids(conn)
+    selected = tuple(str(i) for i in batch.candidate_ids)
+    columns, all_rows = db_evidence.copy_rows(conn, table, tuple(map(str, original)))
+    _, selected_rows = db_evidence.copy_rows(conn, table, selected)
+    header = f"COPY {table} ({', '.join(columns)}) FROM stdin;\n".encode()
+    match = compare(table, columns, selected, selected_rows,
+                    [header, *all_rows, b"\\.\n"])
+    plan = attempt_plan.prepare(table, columns, all_rows, selected)
+    archive = ArchiveEvidence(match, "a"*64, "b"*64)
+    identity = {"MAIN": "c"*64, "SUB": "d"*64}
+    financial = dict.fromkeys(gate_receipt.FINANCIAL, 0)
+    at = datetime.now(UTC)
+    phase_calls = []
+
+    def check(connection, **kwargs):
+        assert connection is conn
+        phase_calls.append(conn.info.transaction_status)
+        local = dict(financial)
+        if fail_after and len(phase_calls) == 3:
+            local["running"] = 1
+        return db_evidence.DatabaseEvidence(local, identity, "e"*64)
+
+    # This fixture does not prove external signed exchange or pin-owner identity.
+    monkeypatch.setattr(db_evidence, "check", check)
+    monkeypatch.setattr(db_evidence, "lock_pin_owners", lambda *_: None)
+    verifier = BoundVerifier(
+        conn, table=table, batch=batch, page=page, archive=archive,
+        fence=Fence(at, frozenset(), "f"*64), legacy_id="fixture",
+        legacy_sha="f"*64, consumer_sha="1"*64, policy_sha="2"*64, plan=plan,
+    )
+    observed_at = at.isoformat()
+    receipt = {
+        "schema_version": 1, "operation": "RETENTION_DELETE", "authorization": "EXACT_BATCH",
+        "installed_sha": "a"*40, "installed_manifest_sha256": "3"*64,
+        "table": table, "batch_sha256": gate_receipt.batch_digest(table, batch),
+        "plan_sha256": plan.sha256, "archive_match_sha256": gate_receipt.digest(asdict(match)),
+        "archive_sha256": archive.archive_sha256,
+        "restore_proof_sha256": archive.restore_proof_sha256,
+        "consumer_proof_sha256": "1"*64, "temporal_proof_sha256": "e"*64,
+        "policy_sha256": "2"*64, "issued_at": observed_at, "account_identities": identity,
+        "signed_proof": {
+            "observed_at": observed_at, "financial": financial,
+            "signed": {label: dict(state="FLAT", positions=0, orders=0, commands=0,
+                                   observed_at=observed_at) for label in identity},
+            "recovery_snapshot": {
+                "state": "SIGNED_EXIT_POSITION_SNAPSHOT_READ_ONLY",
+                "immutable_exit_plan_lineage_checked": True,
+                "account_position_counts": {"MAIN": 0, "SUB": 0},
+                "account_position_identity_and_protection_sha256": identity,
+                "release_authorized": False, "rollback_ready": False,
+                "runtime_behavior_verified": False, "financial_mutation_authorized": False,
+                "observed_at": observed_at,
+            },
+        },
+    }
+    monkeypatch.setattr(gate_receipt, "read_protected", lambda _: receipt)
+    tmp_path.chmod(0o700)
+    # Fixture executor monkeypatches os.geteuid; journal needs the actual owner.
+    monkeypatch.setattr(M.os, "geteuid", lambda: tmp_path.stat().st_uid)
+    import pwd
+
+    monkeypatch.setattr(pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=tmp_path.stat().st_uid))
+    kwargs = dict(receipt_path=tmp_path / "receipt.json", journal=tmp_path,
+                  installed_sha="a"*40, installed_manifest_sha="3"*64)
+    with psycopg.connect(os.environ["CRIPTA_RETENTION_INTEGRATION_DSN"],
+                         autocommit=True) as reader:
+        if fail_after:
+            with pytest.raises(RuntimeError, match="GATE_LOCAL_FINANCIAL_DRIFT"):
+                run_batch.run(conn, reader, verifier, **kwargs)
+            assert ids(conn) == original
+            outcome = attempt_journal.reconcile(
+                reader, tmp_path, expected_receipt_sha=gate_receipt.digest(receipt),
+                expected_batch_sha=gate_receipt.batch_digest(table, batch),
+                expected_plan_sha=plan.sha256,
+            )
+            assert outcome["disposition"] == "ORIGINAL_PAGE_PRESENT"
+        else:
+            result = run_batch.run(conn, reader, verifier, **kwargs)
+            assert result["phase"] == "BATCH_COMMIT_OBSERVED"
+            assert result["deleted"] == len(selected)
+            assert ids(conn) == (1, 5, 6, 7, 11, 12)
+        assert len(phase_calls) == 3
+        assert (tmp_path / "pending.json").is_file()
+        with pytest.raises(RuntimeError, match="RUN_PENDING_RECONCILIATION"):
+            run_batch.run(conn, reader, verifier, **kwargs)

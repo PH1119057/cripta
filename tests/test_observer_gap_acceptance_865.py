@@ -499,3 +499,42 @@ def test_repeated_retained_successor_keeps_original_bootstrap(stopped_predecesso
     with pytest.raises(gap.GapEvidenceBlocked, match="FRESH_TRANSITION_LINEAGE_DRIFT"):
         gap.validate_stopped_predecessor(snapshot, initial, receipt, status,
                                         **{**args, "bootstrap_payload": newer})
+
+
+def test_terminal_gap_predecessor_is_history_only(stopped_predecessor):
+    snapshot, initial, receipt, status, accepted_at = stopped_predecessor
+    snapshot["source"][2] = "GAP"
+    terminal_seed_status(status)
+    status["reason"] = "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
+    args = dict(session=SESSION, producer=PROD, payload=NEW, accepted_at=accepted_at)
+    before = copy.deepcopy(stopped_predecessor)
+    gap.validate_stopped_predecessor(snapshot, initial, receipt, status,
+                                    **args, historical_terminal=True)
+    assert stopped_predecessor == before
+    with pytest.raises(gap.GapEvidenceBlocked):
+        gap.validate_stopped_predecessor(snapshot, initial, receipt, status, **args)
+
+
+@pytest.mark.parametrize("fault", ["active", "owner", "cursor", "history", "status", "scope"])
+def test_terminal_history_does_not_weaken_predecessor_proof(stopped_predecessor, fault):
+    snapshot, initial, receipt, status, accepted_at = stopped_predecessor
+    snapshot["source"][2] = "GAP"
+    terminal_seed_status(status)
+    status["reason"] = "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
+    if fault == "active":
+        snapshot["source"][2] = "ACTIVE"
+    elif fault == "owner":
+        snapshot["owner_count"] = 1
+    elif fault == "cursor":
+        snapshot["rows"][0]["last_publication_id"] -= 1
+    elif fault == "history":
+        snapshot["history"]["bridges"] = "changed"
+    elif fault == "status":
+        status["reason"] = "unrelated"
+    else:
+        status["symbols"] = []
+    with pytest.raises(gap.GapEvidenceBlocked):
+        gap.validate_stopped_predecessor(
+            snapshot, initial, receipt, status, session=SESSION, producer=PROD,
+            payload=NEW, accepted_at=accepted_at, historical_terminal=True,
+        )
