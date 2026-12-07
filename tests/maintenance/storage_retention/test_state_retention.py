@@ -84,6 +84,23 @@ def test_postgres_parent_and_direct_pin_selection():
         conn.execute("INSERT INTO runtime.capital_reservations VALUES('g3'),('c3')")
         conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
                      "VALUES('m4')")
+        conn.execute(M.CAPACITY_TRIGGER_FUNCTION)
+        conn.execute(M.CAPACITY_TRIGGER_DEF)
+        conn.execute(
+            "ALTER TABLE research_context.dispatcher_v2_event_links "
+            "ADD FOREIGN KEY(capacity_snapshot_id) "
+            "REFERENCES dispatcher_v2.trading_capacity_snapshots(capacity_snapshot_id)")
+        for name, column in (M.MODE_REFERENCES[i] for i in (0, 1, 3, 5)):
+            conn.execute(f"ALTER TABLE {name} ADD FOREIGN KEY({column}) "
+                         "REFERENCES runtime.position_mode_states(position_mode_state_ref)")
+        for family in M.SPECS:
+            M.schema_guard(conn, family)
+        # A changed trigger is not a candidate for blanket suppression.
+        with pytest.raises(RuntimeError, match="TRIGGER_CONTRACT"), conn.transaction():
+            conn.execute("ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+                         "DISABLE TRIGGER trading_capacity_snapshots_immutable")
+            M.schema_guard(conn, "capacity")
+        M.schema_guard(conn, "capacity")
         cutoff = datetime.fromtimestamp(700, UTC)
         for family, expected in (("generation", ("g2", "g4", "g5")),
                                  ("capacity", ("c2", "c4", "c5")),

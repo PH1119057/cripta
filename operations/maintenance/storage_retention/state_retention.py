@@ -17,6 +17,18 @@ from datetime import datetime
 from typing import Any, Protocol
 
 MAX_BATCH = 1000
+CAPACITY_TRIGGER = "trading_capacity_snapshots_immutable"
+CAPACITY_TRIGGER_DEF = (
+    "CREATE TRIGGER trading_capacity_snapshots_immutable BEFORE DELETE OR UPDATE ON "
+    "dispatcher_v2.trading_capacity_snapshots FOR EACH ROW EXECUTE FUNCTION "
+    "dispatcher_v2.reject_mutation()"
+)
+CAPACITY_TRIGGER_FUNCTION = (
+    "CREATE OR REPLACE FUNCTION dispatcher_v2.reject_mutation()\n"
+    " RETURNS trigger\n LANGUAGE plpgsql\nAS $function$\nBEGIN\n"
+    "    RAISE EXCEPTION 'dispatcher_v2 contexts are append-only';\n"
+    "END;\n$function$\n"
+)
 
 
 @dataclass(frozen=True)
@@ -129,6 +141,8 @@ def page_sql(family: str) -> str:
     if family == "mode":
         # Still-retained parent generations own their exact mode proof IDs.
         # Scan once per bounded page, not once for every candidate.
+        # Production may time out until superseded parents have been retired.
+        # Never replace this with a guessed time window or treat timeout as empty.
         pins += """
           UNION SELECT v.value FROM runtime.account_state_generations g
             CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
@@ -193,16 +207,22 @@ def schema_guard(connection: Any, family: str) -> None:
             "STATE_RETENTION_FK_CONTRACT_CHANGED")
     guard = connection.execute(
         """SELECT
-          (SELECT count(*) FROM pg_trigger WHERE tgrelid=%s::regclass
-                 AND NOT tgisinternal),
           (SELECT count(*) FROM pg_depend d JOIN pg_rewrite r
              ON d.classid='pg_rewrite'::regclass AND d.objid=r.oid
              WHERE d.refobjid=%s::regclass),
           (SELECT count(*) FROM pg_constraint WHERE conrelid=%s::regclass
              AND contype='p' AND pg_get_constraintdef(oid)=%s)""",
-        (spec.table, spec.table, spec.table, f"PRIMARY KEY ({spec.key})"),
+        (spec.table, spec.table, f"PRIMARY KEY ({spec.key})"),
     ).fetchone()
-    require(guard == (0, 0, 1), "STATE_RETENTION_SCHEMA_CONTRACT_CHANGED")
+    require(guard == (0, 1), "STATE_RETENTION_SCHEMA_CONTRACT_CHANGED")
+    triggers = connection.execute(
+        """SELECT tgname,tgenabled,pg_get_triggerdef(oid),pg_get_functiondef(tgfoid)
+             FROM pg_trigger WHERE tgrelid=%s::regclass AND NOT tgisinternal""",
+        (spec.table,),
+    ).fetchall()
+    expected_triggers = [(CAPACITY_TRIGGER, "O", CAPACITY_TRIGGER_DEF,
+                          CAPACITY_TRIGGER_FUNCTION)] if family == "capacity" else []
+    require(triggers == expected_triggers, "STATE_RETENTION_TRIGGER_CONTRACT_CHANGED")
 
 
 def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
@@ -221,6 +241,7 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         connection.execute("SET LOCAL lock_timeout='500ms'")
         connection.execute("SET LOCAL statement_timeout='10000ms'")
         connection.execute("SET LOCAL idle_in_transaction_session_timeout='10000ms'")
+        connection.execute("SET LOCAL jit=off")
         identity = connection.execute(
             "SELECT current_user,session_user,current_database(),"
             "current_setting('server_version_num'),current_setting('transaction_read_only')"
@@ -239,12 +260,22 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         require(actual == batch, "STATE_RETENTION_BATCH_CHANGED")
         gate.verify(batch, phase="locked")
         gate.record_attempt(batch)
+        # Same named-trigger pattern as existing hot-context retention.
+        # No FK trigger is touched; rollback restores the original trigger.
+        if batch.family == "capacity":
+            connection.execute(
+                "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+                "DISABLE TRIGGER trading_capacity_snapshots_immutable")
         deleted = connection.execute(
             f"DELETE FROM {spec.table} WHERE {spec.key}=ANY(%s::text[]) "
             f"RETURNING {spec.key}", (list(batch.candidate_ids),)
         ).fetchall()
         require(tuple(sorted(r[0] for r in deleted)) == batch.candidate_ids,
                 "STATE_RETENTION_DELETE_DRIFT")
+        if batch.family == "capacity":
+            connection.execute(
+                "ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+                "ENABLE TRIGGER trading_capacity_snapshots_immutable")
         expected = {r[0]: r[2] for r in rows if r[0] not in batch.candidate_ids}
         retained = dict(connection.execute(
             f"SELECT {spec.key},to_jsonb(x)::text FROM {spec.table} x "
