@@ -1,7 +1,9 @@
 {
-  "schema_version": 3,
-  "component": "ENTRY_OBSERVER",
-  "request_sha256": "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57",
-  "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
-  "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
+  "schema_version": 6,
+  "operation": "BIND_SEALED_DEPENDENCY_BATCH",
+  "members": [
+    "{\n  \"schema_version\": 6,\n  \"operation\": \"BIND_SEALED_DEPENDENCY\",\n  \"component\": \"ENTRY_MAIN\",\n  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n  \"source_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\",\n  \"source_sha256\": \"23eacf282f25941b0d69644e754c598bfc5276929b83c4c17b6e998680224e23\",\n  \"baseline_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\"\n}\n",
+    "{\n  \"schema_version\": 6,\n  \"operation\": \"BIND_SEALED_DEPENDENCY\",\n  \"component\": \"ENTRY_SUB\",\n  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n  \"source_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\",\n  \"source_sha256\": \"23eacf282f25941b0d69644e754c598bfc5276929b83c4c17b6e998680224e23\",\n  \"baseline_commit\": \"8bd45e9874d6ce811d7261ee152fc2c43729e1b9\"\n}\n",
+    "{\n  \"schema_version\": 6,\n  \"operation\": \"BIND_SEALED_DEPENDENCY_PRIVATE\",\n  \"component\": \"PRIVATE_RUNTIME\",\n  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n  \"source_commit\": \"16752a3e525fe7c9fd72cf075c94371787707bec\",\n  \"source_sha256\": \"b99c2efb9b52e4a37bfbb473e8bf4daf47de8d49822b30adcadb568f682f76dd\",\n  \"prior_request_main\": \"2c98ff90883dcffea69e2d3a050f70b5afc5c245\",\n  \"prior_request_sha256\": \"db0c20a881896ec8493d1f95646c2830f7f10ce43291117d4caa2fab855bb969\",\n  \"entry_sub_request_sha256\": \"3f0a386ba4c43a6b28ff520b1361337efbab225d0bdd0ecdff0f098fdcfa3a03\"\n}\n"
+  ]
 }
