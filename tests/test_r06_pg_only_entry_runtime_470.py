@@ -815,11 +815,15 @@ def test_source_gap_reboots_only_decision_epoch_not_worker_or_pg_owner(monkeypat
     monkeypatch.setattr(mod, "_bundles", lambda *_args: ())
     monkeypatch.setattr(mod, "_engines", lambda *_args: {})
     monkeypatch.setattr(mod, "_has_durable_decision_checkpoint", lambda *_args: True)
-    monkeypatch.setattr(mod, "_require_no_exposure_or_requests", lambda *_args: calls.append("safety"))
+    monkeypatch.setattr(
+        mod, "_require_no_exposure_or_requests", lambda *_args: calls.append("safety"),
+    )
     monkeypatch.setattr(mod, "_one_pin", one_pin)
     monkeypatch.setattr(mod, "_checkpoints", checkpoints)
     monkeypatch.setattr(mod, "_process_publication", process)
-    monkeypatch.setattr(mod, "verify_r06_fresh_publication", lambda *_args, **_kw: calls.append("fresh_proof"))
+    monkeypatch.setattr(
+        mod, "verify_r06_fresh_publication", lambda *_args, **_kw: calls.append("fresh_proof"),
+    )
     monkeypatch.setattr(mod, "bootstrap_future_entry_checkpoints", bootstrap)
     monkeypatch.setattr(mod.time, "sleep", lambda _delay: None)
     with pytest.raises(Finished):
