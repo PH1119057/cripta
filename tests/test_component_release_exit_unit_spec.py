@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "operations/infrastructure"))
 
 from component_release_exit_unit_spec import (  # noqa: E402
-    build_exit_unit_candidate,
     build_exit_dependency_binding,
+    build_exit_unit_candidate,
     check_protected_exit_parent_plan,
 )
 
