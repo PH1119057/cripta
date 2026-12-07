@@ -5,7 +5,7 @@
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
   "source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
   "source_sha256": "9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2",
-  "source_manifest_sha256": "01aab1b73d688928b9d2d6437857629e0e586178a7ee5b19f4750c8deddf47",
+  "source_manifest_sha256": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
   "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
   "source_entry_count": 2926,
   "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939"
