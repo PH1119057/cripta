@@ -15,9 +15,12 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .archive_match import KEYS, Match
+
+if TYPE_CHECKING:
+    from .attempt_plan import AttemptPlan
 
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 SHA = re.compile(r'[0-9a-f]{40}\Z')
@@ -88,7 +91,8 @@ def validate_signed(signed: dict[str, Any], now: datetime,
 
 def validate(receipt: dict[str, Any], *, table: str, batch: Any, match: Match,
              installed_sha: str, installed_manifest_sha: str, now: datetime,
-             evidence: dict[str, str], account_identities: dict[str, str]) -> str:
+             evidence: dict[str, str], account_identities: dict[str, str],
+             plan_sha256: str) -> str:
     """Validate exact scope of a trusted, independently produced receipt.
 
     A caller must establish producer identity and independently verify the
@@ -106,6 +110,8 @@ def validate(receipt: dict[str, Any], *, table: str, batch: Any, match: Match,
              'RECEIPT_INSTALLED_IDENTITY')
         need(receipt['table'] == table and receipt['batch_sha256'] == batch_digest(table, batch),
              'RECEIPT_BATCH_DRIFT')
+        need(HEX.fullmatch(plan_sha256) is not None
+             and receipt['plan_sha256'] == plan_sha256, 'RECEIPT_PLAN_DRIFT')
         ids = sorted(str(i).encode('ascii') for i in batch.candidate_ids)
         need(0 < len(ids) <= 1000 and len(set(ids)) == len(ids)
              and match.table == table and match.count == len(ids)
@@ -142,15 +148,18 @@ def read_protected(path: Path) -> dict[str, Any]:
     return result
 
 
-def record_attempt(directory: Path, receipt_sha: str, batch_sha: str) -> Path:
+def record_attempt(directory: Path, receipt_sha: str, batch_sha: str,
+                   plan: AttemptPlan) -> Path:
     """Create one durable pending record, never replay an existing attempt.
 
     The installed service owns its protected StateDirectory. A pending record
     survives transaction rollback, crash or unknown COMMIT outcome. Only an
     independent reconciliation may retire it; no auto-unlink or retry.
     """
-    need(HEX.fullmatch(receipt_sha) is not None and HEX.fullmatch(batch_sha) is not None,
-         'JOURNAL_IDENTITY')
+    from .attempt_journal import MAX_RECORD, make_record
+
+    payload = canonical(make_record(plan, receipt_sha, batch_sha)) + b'\n'
+    need(len(payload) <= MAX_RECORD, 'JOURNAL_RECORD_SIZE')
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         st = os.fstat(fd)
@@ -161,8 +170,7 @@ def record_attempt(directory: Path, receipt_sha: str, batch_sha: str) -> Path:
         out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                       0o600, dir_fd=fd)
         with os.fdopen(out, 'wb') as stream:
-            stream.write(canonical({'phase': 'DELETE_PENDING', 'receipt_sha256': receipt_sha,
-                                    'batch_sha256': batch_sha}) + b'\n')
+            stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         os.fsync(fd)
@@ -193,7 +201,9 @@ class ExactBatchGate:
 
     def __init__(self, *, table: str, receipt_path: Path, journal: Path,
                  installed_sha: str, installed_manifest_sha: str,
-                 verifier: Callable[[Any, str], Evidence]):
+                 verifier: Callable[[Any, str], Evidence], plan: AttemptPlan):
+        need(plan.table == table, 'GATE_PLAN_TABLE')
+        self.plan = plan
         self.table = table
         self.path = receipt_path
         self.journal = journal
@@ -207,6 +217,8 @@ class ExactBatchGate:
     def verify(self, batch: Any, *, phase: str) -> None:
         need((self.phase, phase) in {('new', 'before'), ('before', 'locked'),
                                      ('attempted', 'after')}, 'GATE_PHASE')
+        need(tuple(sorted(str(i) for i in batch.candidate_ids)) == self.plan.delete_ids,
+             'GATE_PLAN_SCOPE')
         receipt = read_protected(self.path)
         evidence = self.verifier(batch, phase)
         local = evidence.local_financial
@@ -216,7 +228,7 @@ class ExactBatchGate:
             receipt, table=self.table, batch=batch, match=evidence.match,
             installed_sha=self.installed_sha, installed_manifest_sha=self.manifest_sha,
             now=datetime.now(UTC), evidence=evidence.digests,
-            account_identities=evidence.account_identities,
+            account_identities=evidence.account_identities, plan_sha256=self.plan.sha256,
         )
         exact = batch_digest(self.table, batch)
         need(self.phase == 'new' or (identity == self.receipt_sha
@@ -228,5 +240,5 @@ class ExactBatchGate:
         need(self.phase == 'locked' and self.batch_sha == batch_digest(self.table, batch)
              and self.receipt_sha is not None, 'GATE_ATTEMPT_PHASE')
         assert self.receipt_sha is not None and self.batch_sha is not None
-        record_attempt(self.journal, self.receipt_sha, self.batch_sha)
+        record_attempt(self.journal, self.receipt_sha, self.batch_sha, self.plan)
         self.phase = 'attempted'

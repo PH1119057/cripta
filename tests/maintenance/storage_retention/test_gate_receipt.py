@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from operations.maintenance.storage_retention.archive_match import compare
+from operations.maintenance.storage_retention.attempt_plan import prepare
 from operations.maintenance.storage_retention.gate_receipt import (
     EVIDENCE_KEYS,
     Evidence,
@@ -17,6 +18,7 @@ from operations.maintenance.storage_retention.gate_receipt import (
 )
 
 TABLE = 'runtime.reconciliation_runs'
+PLAN = prepare(TABLE, ('id',), [b'1\n', b'2\n'], ('1',))
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,7 @@ def fixture():
     receipt = dict(schema_version=1, operation='RETENTION_DELETE', authorization='EXACT_BATCH',
                    installed_sha='a'*40, installed_manifest_sha256='c'*64, table=TABLE,
                    batch_sha256=batch_digest(TABLE, Batch()),
-                   archive_match_sha256=digest(asdict(match)),
+                   archive_match_sha256=digest(asdict(match)), plan_sha256=PLAN.sha256,
                    issued_at=at, account_identities=identities,
                    signed_proof=dict(signed=signed, recovery_snapshot=recovery, observed_at=at,
                                      financial=dict.fromkeys(('mainnet', 'permissions', 'arms',
@@ -52,7 +54,7 @@ def fixture():
     args = dict(table=TABLE, batch=Batch(), match=match, installed_sha='a'*40,
                 installed_manifest_sha='c'*64, now=now,
                 evidence={key: receipt[key] for key in EVIDENCE_KEYS},
-                account_identities=identities)
+                account_identities=identities, plan_sha256=PLAN.sha256)
     return receipt, args
 
 
@@ -60,7 +62,8 @@ def test_exact_scope_and_staleness():
     receipt, args = fixture()
     assert validate(receipt, **args) == digest(receipt)
     for key in ('archive_match_sha256', 'batch_sha256', 'installed_sha', 'authorization',
-                'temporal_proof_sha256', 'consumer_proof_sha256', 'restore_proof_sha256'):
+                'temporal_proof_sha256', 'consumer_proof_sha256', 'restore_proof_sha256',
+                'plan_sha256'):
         wrong = dict(receipt, **{key: 'wrong'})
         with pytest.raises(RuntimeError):
             validate(wrong, **args)
@@ -89,10 +92,10 @@ def test_signed_pair_mandatory():
 
 def test_pending_is_durable_and_prevents_other_batch(tmp_path: Path):
     tmp_path.chmod(0o700)
-    path = record_attempt(tmp_path, 'a'*64, 'b'*64)
+    path = record_attempt(tmp_path, 'a'*64, 'b'*64, PLAN)
     assert path.is_file() and path.stat().st_mode & 0o777 == 0o600
     with pytest.raises(FileExistsError):
-        record_attempt(tmp_path, 'c'*64, 'd'*64)
+        record_attempt(tmp_path, 'c'*64, 'd'*64, PLAN)
     assert b'DELETE_PENDING' in path.read_bytes()
 
 
@@ -114,7 +117,7 @@ def test_phase_checks_and_live_financial_drift(tmp_path, monkeypatch):
     gate = ExactBatchGate(table=TABLE, receipt_path=tmp_path / 'receipt.json',
                           journal=tmp_path, installed_sha=args['installed_sha'],
                           installed_manifest_sha=args['installed_manifest_sha'],
-                          verifier=verifier)
+                          verifier=verifier, plan=PLAN)
     with pytest.raises(RuntimeError, match='GATE_PHASE'):
         gate.verify(Batch(), phase='locked')
     gate.verify(Batch(), phase='before')
