@@ -42,3 +42,14 @@ def test_owner_scope_not_a_rolling_policy():
     assert W.OWNER_DECISION == 7493128290
     assert set(W.APPROVED) == {'generation', 'capacity'}
     assert sum(count for _, count in W.PAGES.values()) == 15
+
+
+def test_postgres_actor_uid_and_gid_are_independent(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(W.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_uid=106, pw_gid=108))
+    monkeypatch.setattr(W.os, 'geteuid', lambda: 106)
+    monkeypatch.setattr(W.os, 'getegid', lambda: 106)
+    # Actor mismatch is checked before any context or DB connection.
+    with pytest.raises(RuntimeError, match='CANARY_POSTGRES_ACTOR'):
+        W.execute(None, 'generation')

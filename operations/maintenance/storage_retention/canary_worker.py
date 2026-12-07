@@ -99,8 +99,9 @@ def verifier(connection: Any, family: str, context: dict, receipt: dict,
 def execute(path: Path, family: str) -> dict:
     import psycopg
 
-    need(os.geteuid() == os.getegid() == pwd.getpwnam('postgres').pw_uid,
-         'CANARY_POSTGRES_ACTOR')
+    actor = pwd.getpwnam('postgres')
+    need(os.geteuid() == actor.pw_uid and os.getegid() == actor.pw_gid
+         and actor.pw_uid != 0, 'CANARY_POSTGRES_ACTOR')
     need(family in APPROVED, 'CANARY_APPROVED_FAMILY')
     # All ancestors of the receipt/context are root controlled. The child
     # journal is the sole writable directory, prepared by management.
@@ -118,23 +119,3 @@ def execute(path: Path, family: str) -> dict:
             c, r, bound, receipt_path=receipt_path, journal=job / 'journal',
             installed_sha=path.name, installed_manifest_sha=context['installed_manifest_sha256'])
 
-
-def main() -> int:
-    # Not callable as an unsealed source-checkout script.
-    from .canary_review import payload
-    try:
-        path = payload()
-        need(len(sys.argv) == 2 and sys.argv[1] in APPROVED, 'CANARY_WORKER_ARGUMENTS')
-        result = execute(path, sys.argv[1])
-        print(json.dumps(result, sort_keys=True))
-        return 0
-    except (RuntimeError, ValueError, KeyError, OSError) as exc:
-        # Do not print raw database rows or caller-controlled exception text.
-        message = str(exc)
-        code = message if message.isascii() and message.replace('_', '').isalnum() else type(exc).__name__
-        print(json.dumps({'status': 'BLOCKED', 'reason': code, 'authorized': False}))
-        return 1
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())
