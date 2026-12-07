@@ -2700,14 +2700,27 @@ def _bind_private_dependency_locked(
 
     def scope_check() -> None:
         host._wait_private_technical(_TRADING_SUB, timing, accounts)
-        current_health(accounts)
+        deadline = time.monotonic() + timing.startup_seconds
+        while time.monotonic() < deadline:
+            try:
+                current_health(accounts)
+                return
+            except RuntimeError as exc:
+                if str(exc) not in (
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+                ):
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+        raise RuntimeError("BIND_PRIVATE_DEPENDENT_HEALTH_TIMEOUT")
+
+    def check_loaded(unit: str, new: bool) -> None:
+        _private_dependency_loaded(unit, root, commit, dependency, candidate=new)
 
     actuator = PrivateDependencyBindings(
         component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
         previous_running=dict.fromkeys(units, True), preflight=preflight,
-        loaded_check=lambda unit, new: _private_dependency_loaded(
-            unit, root, commit, dependency, candidate=new,
-        ),
+        loaded_check=check_loaded,
         signed_check=None, scope_check=scope_check, neighbor_check=neighbors_check,
         restart_dependents=(dependent,), dependent_identity=dependent_identity,
     )
@@ -2737,7 +2750,16 @@ def _bind_private_dependency_locked(
                 window = None
                 continue
             _need(sample == accounts, "BIND_PRIVATE_ACCOUNT_DRIFT")
-            health = current_health(accounts)
+            try:
+                health = current_health(accounts)
+            except RuntimeError as exc:
+                if str(exc) not in (
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+                ):
+                    raise
+                window = None
+                continue
             if window is None:
                 window = now
             if now - window >= timing.stability_seconds:
@@ -3108,6 +3130,16 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         _need({u: _neighbor_unit(u) for u in neighbors_to_preserve} == neighbors,
               "BIND_NEIGHBOR_DRIFT")
 
+    def check_entry_rollback_source() -> None:
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            _need((owner.legacy_root / "current").resolve() == legacy
+                  and (legacy / owner.entry).read_bytes() == entry
+                  and all((legacy / name).read_bytes() == data
+                          for name, data in local_files.items())
+                  and dep._file_digest(owner.python_at(legacy)) ==
+                      dep._file_digest(dependency / dep._PYTHON),
+                  "BIND_ENTRY_ROLLBACK_SOURCE_DRIFT")
+
     def accept(*, new: bool, started: float) -> dict[str, Any]:
         expected = candidate if new else prior
         count, samples, pid = -1, 0, 0
@@ -3305,6 +3337,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
     check_neighbors()
     if owner.component in _TRADING_ENTRY_OWNERS:
+        check_entry_rollback_source()
         _entry_health_sample(_entry_db(dependency, entry_account), account=entry_account,
                              connector=entry_connector, commit=commit,
                              started=time.time() - 10, previous=0)
@@ -3371,6 +3404,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             record("ROLLBACK_BINDING_INTENT")
             _binding_replace(owner, candidate, prior,
                              prior_template=prior if owner.prior_fragment else None)
+        check_entry_rollback_source()
         record("ROLLBACK_RELOAD_INTENT")
         _ctl("daemon-reload")
         started = time.time()
