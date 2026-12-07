@@ -68,4 +68,5 @@ jobs:
             tests/maintenance/storage_retention/test_reconciliation_review.py \
             tests/maintenance/storage_retention/test_reconciliation_executor.py \
             tests/maintenance/storage_retention/test_reconciliation_temporal.py \
-            tests/maintenance/storage_retention/test_state_retention.py
+            tests/maintenance/storage_retention/test_state_retention.py \
+            tests/maintenance/storage_retention/test_archive_match.py
