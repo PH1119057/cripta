@@ -257,6 +257,7 @@ class BindingOwner:
     prior_cwd: bool = False
     prior_readonly: bool = False
     prior_pythonpath_exact: str | None = None
+    entry_imports: bool = False
 
     def python_at(self, root: Path) -> Path:
         return root / self.legacy_python
@@ -473,6 +474,18 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     return {**row, "baseline_commit": baseline}
 
 
+def _candidate_pythonpath(owner: BindingOwner, root: Path, dependency: Path) -> str:
+    paths = [str(dependency / "usr/lib/python3.12/site-packages")]
+    if owner.local_sources:
+        paths.insert(0, str(root / "src"))
+    if owner.entry_imports:
+        parent = Path(owner.entry).parent
+        _need(owner.nested_entry and any(Path(name).parent == parent
+                                        for name in owner.local_sources), "BIND_ENTRY_IMPORT_SCOPE")
+        paths.insert(0, str(root / parent))
+    return ":".join(paths)
+
+
 def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path) -> bytes:
     """Only the reviewed owner's exact previous command may be replaced."""
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
@@ -502,9 +515,7 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
           and b"WorkingDirectory=" not in old and b"PYTHONPATH=" not in old,
           "BIND_PRIOR_COMMAND")
-    pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
-    if owner.local_sources:
-        pythonpath = str(root / "src") + ":" + pythonpath
+    pythonpath = _candidate_pythonpath(owner, root, dependency)
     new = (
         "WorkingDirectory=" + str(root) + "\n"
         "Environment=PYTHONPATH=" + pythonpath + "\n"
@@ -707,17 +718,18 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
                "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
                "--property=TimeoutStartSec=25", "/usr/bin/env"]
-    local = ((entry.parents[len(Path(owner.entry).parts) - 1]
-              if owner.nested_entry else entry.parent) / "src"
-             if dependency is not None else owner.legacy_root / "current" / "src").resolve()
+    root = entry.parents[len(Path(owner.entry).parts) - 1] if owner.nested_entry else entry.parent
+    local = (root / "src" if dependency is not None
+             else owner.legacy_root / "current" / "src").resolve()
     if dependency is not None:
-        pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
-        if owner.local_sources:
-            pythonpath = str(local) + ":" + pythonpath
+        pythonpath = _candidate_pythonpath(owner, root.resolve(), dependency)
         command.extend(["PYTHONPATH=" + pythonpath, str(python), "-B", "-S", "-P"])
     else:
         if owner.local_sources:
-            command.append("PYTHONPATH=" + str(local))
+            paths = [str(local)]
+            if owner.entry_imports:
+                paths.insert(0, str(entry.parent.resolve()))
+            command.append("PYTHONPATH=" + ":".join(paths))
         command.extend(["PYTHONNOUSERSITE=1", str(python), "-B"])
     if owner.component == "BYBIT_LATENCY":
         code = (

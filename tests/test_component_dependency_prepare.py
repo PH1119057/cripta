@@ -712,9 +712,18 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
         component, unit, component.lower(),
         ("research/server/jobs/" if research else "operations/monitoring/") + entry,
         fixture, None,
-        local_sources=() if research else ("src/bybit_workbench/__init__.py",),
+        local_sources=(
+            () if research else (
+                "src/bybit_workbench/__init__.py",
+                *(
+                    ("operations/monitoring/sub_ws_technical_recovery_adapter.py",)
+                    if layout == "nested" else ()
+                ),
+            )
+        ),
         prior_fragment=unit if layout == "template" else None,
         nested_entry=layout == "nested",
+        entry_imports=layout == "nested",
         legacy_root=legacy,
         legacy_python="/usr/bin/python3" if research else ".venv/bin/python",
         prior_cwd=not research, prior_readonly=not research,
@@ -727,6 +736,8 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
     assert (b"/candidate/" + owner.script_name.encode() + b"\n") in candidate
     assert b"/bundle/" in candidate
     assert (b"ReadOnlyPaths=/candidate\n" in candidate) == (not research)
+    if layout == "nested":
+        assert b"Environment=PYTHONPATH=/candidate/operations/monitoring:/candidate/src:" in candidate
 
     def invariant_lines(data):
         return [line for line in data.splitlines() if not (
@@ -748,3 +759,13 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
                 b"Environment=PYTHONPATH=/foreign"),
                 Path("/candidate"), Path("/bundle"))
     assert component not in stage._OWNERS
+
+
+def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
+    owner = stage.BindingOwner(
+        "UNREGISTERED", "test.service", "test", "operations/monitoring/worker.py",
+        "unused", None, nested_entry=True, entry_imports=True,
+        local_sources=("src/bybit_workbench/__init__.py",),
+    )
+    with pytest.raises(RuntimeError, match="BIND_ENTRY_IMPORT_SCOPE"):
+        stage._candidate_pythonpath(owner, Path("/candidate"), Path("/bundle"))
