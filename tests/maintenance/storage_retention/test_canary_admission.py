@@ -61,7 +61,7 @@ def test_configured_consumer_pid_zero_not_a_gate(monkeypatch):
     ])
     monkeypatch.setattr(
         A.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=next(responses)))
-    monkeypatch.setattr(A.review, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(A, 'component_directory', lambda _: None)
     assert A.consumer_roots() == {
         'cripta-observer.service': '/srv/cripta/components/observer/releases/abc'}
 
@@ -77,3 +77,56 @@ def test_consumer_inventory_drift_refused(monkeypatch):
         'cripta-example.service': '/srv/cripta/components/example/releases/new'})
     with pytest.raises(RuntimeError, match='ADMISSION_CONSUMER_INVENTORY_DRIFT'):
         A.consumer_contract('generation', 'c'*40)
+
+
+def test_component_directory_accepts_readonly_cripta_group(monkeypatch):
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    path = Path('/srv/cripta/components/example/releases/abc')
+    base = Path('/srv/cripta/components')
+    monkeypatch.setattr(A.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_gid=109))
+    monkeypatch.setattr(Path, 'resolve', lambda self, **kw: self)
+
+    def metadata(self):
+        group = 109 if self.is_relative_to(base) else 0
+        return SimpleNamespace(st_uid=0, st_gid=group, st_mode=stat.S_IFDIR | 0o750)
+
+    monkeypatch.setattr(Path, 'lstat', metadata)
+    A.component_directory(path)
+
+    def group_write(self):
+        data = metadata(self)
+        if self == base:
+            data.st_mode |= 0o020
+        return data
+
+    monkeypatch.setattr(Path, 'lstat', group_write)
+    with pytest.raises(RuntimeError, match='ADMISSION_COMPONENT_DIRECTORY'):
+        A.component_directory(path)
+    with pytest.raises(RuntimeError, match='ADMISSION_COMPONENT_PATH'):
+        A.component_directory(Path('/usr/local/libexec/cripta-maintenance'))
+
+
+def test_consumer_inventory_includes_flat_entrypoint(tmp_path, monkeypatch):
+    import hashlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    flat = tmp_path / 'dispatcher.py'
+    flat.write_bytes(b'account_state_generations')
+    # Exercise discovery independently of the production root/actor.
+    original_lstat = Path.lstat
+
+    def metadata(self):
+        st = original_lstat(self)
+        if self == flat:
+            return SimpleNamespace(st_uid=0, st_mode=st.st_mode, st_size=st.st_size)
+        return st
+
+    monkeypatch.setattr(Path, 'lstat', metadata)
+    monkeypatch.setattr(A, 'component_directory', lambda _: None)
+    monkeypatch.setattr(A, 'source_hash', lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
+    assert A.consumer_source_inventory({'unit': str(tmp_path)}) == {
+        str(flat): hashlib.sha256(flat.read_bytes()).hexdigest()}
