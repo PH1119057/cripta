@@ -44,8 +44,28 @@ def source_hash(path: Path, limit: int = 32*1024**2) -> str:
         return hashlib.sha256(raw).hexdigest()
 
 
+def component_directory(path: Path) -> None:
+    """Attest protected CORE directories without changing their group ownership.
+
+    The maintenance receipt/payload directories remain strictly root:root.
+    Component releases use root:cripta for read/traverse access. Neither a
+    group-writable ancestor nor a symlink is accepted.
+    """
+    base = Path('/srv/cripta/components')
+    need(path.is_absolute() and path.is_relative_to(base)
+         and path.resolve() == path, 'ADMISSION_COMPONENT_PATH')
+    cripta_gid = pwd.getpwnam('cripta').pw_gid
+    need(cripta_gid != 0, 'ADMISSION_COMPONENT_GROUP')
+    for parent in (path, *path.parents):
+        st = parent.lstat()
+        allowed_groups = (0, cripta_gid) if parent.is_relative_to(base) else (0,)
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid == 0
+             and st.st_gid in allowed_groups and not st.st_mode & 0o022,
+             'ADMISSION_COMPONENT_DIRECTORY')
+
+
 def dependency_fingerprint(root: Path) -> str:
-    review.protected_directory(root)
+    component_directory(root)
     records = []
     links = {}
     total = 0
@@ -77,7 +97,7 @@ def dependency_fingerprint(root: Path) -> str:
 
 def attest_signed_client() -> None:
     """Check installed helper bytes and dependency identity, not service status."""
-    review.protected_directory(PRIVATE)
+    component_directory(PRIVATE)
     raw = review.sealed_file(PRIVATE/'COMPONENT_MANIFEST.json', 1024*1024)
     need(hashlib.sha256(raw).hexdigest() == PRIVATE_MANIFEST, 'ADMISSION_PRIVATE_MANIFEST')
     m = json.loads(raw)
@@ -85,7 +105,7 @@ def attest_signed_client() -> None:
     actual = {}
     for p in (PRIVATE/'signed-client').rglob('*'):
         if p.is_dir():
-            review.protected_directory(p)
+            component_directory(p)
         else:
             actual[p.relative_to(PRIVATE).as_posix()] = source_hash(p)
     need(actual == expected and len(actual) == 439
@@ -132,7 +152,7 @@ def consumer_roots() -> dict[str, str]:
         if not wd.startswith('/srv/cripta/components/'):
             continue
         root = Path(wd)
-        review.protected_directory(root)
+        component_directory(root)
         pid = int(info['MainPID'])
         if pid:
             need(Path('/proc', str(pid), 'cwd').resolve(strict=True) == root,
@@ -148,17 +168,23 @@ def consumer_source_inventory(roots: dict[str, str]) -> dict[str, str]:
     tokens = (b'account_state_generations', b'trading_capacity_snapshots')
     result = {}
     for root in sorted(set(roots.values())):
+        release = Path(root)
+        # Some installed components have a flat entrypoint at release root.
+        # Do not mistake a copied operations/ file for the loaded source.
+        files = list(release.glob('*.py'))
         for sub in ('operations', 'src'):
-            for p in (Path(root)/sub).rglob('*.py'):
-                need(not p.is_symlink() and p.is_file(), 'ADMISSION_CONSUMER_SOURCE_TYPE')
-                st = p.lstat()
-                need(st.st_uid == 0 and not st.st_mode & 0o022
-                     and st.st_size <= 2*1024**2, 'ADMISSION_CONSUMER_SOURCE_SIZE')
-                raw = p.read_bytes()
-                if any(token in raw for token in tokens):
-                    review.protected_directory(p.parent)
-                    result[str(p)] = source_hash(p)
-                    need(len(result) <= 2000, 'ADMISSION_CONSUMER_SOURCE_BOUND')
+            files.extend((release/sub).rglob('*.py'))
+        need(len(files) <= 20000, 'ADMISSION_CONSUMER_SCAN_BOUND')
+        for p in files:
+            need(not p.is_symlink() and p.is_file(), 'ADMISSION_CONSUMER_SOURCE_TYPE')
+            st = p.lstat()
+            need(st.st_uid == 0 and not st.st_mode & 0o022
+                 and st.st_size <= 2*1024**2, 'ADMISSION_CONSUMER_SOURCE_SIZE')
+            raw = p.read_bytes()
+            if any(token in raw for token in tokens):
+                component_directory(p.parent)
+                result[str(p)] = source_hash(p)
+                need(len(result) <= 2000, 'ADMISSION_CONSUMER_SOURCE_BOUND')
     return result
 
 
