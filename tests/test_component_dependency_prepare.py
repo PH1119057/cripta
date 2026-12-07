@@ -1106,3 +1106,36 @@ def test_trading_dependency_renderer_preserves_account_scope(component, is_sub):
                   {"prior": prior + b"ExecStart=/bin/false\n"}):
         with pytest.raises(RuntimeError, match="BIND_TRADING_"):
             stage.trading_dependency_binding(**{**kwargs, **patch})
+
+
+def test_trading_entry_owners_retain_sub_stop_edge_and_source_identity():
+    main = stage._TRADING_ENTRY_OWNERS["ENTRY_MAIN"]
+    sub = stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    fields = dict.fromkeys((*stage._STOP_EDGES, "DropInPaths"), "")
+    assert stage._binding_stop_scope(main, fields)
+    assert not stage._binding_stop_scope(sub, fields)
+    fields["BindsTo"] = "cripta-private-runtime@" + stage._TRADING_SUB + ".service"
+    assert stage._binding_stop_scope(sub, fields)
+    fields["BoundBy"] = "unrelated.service"
+    assert not stage._binding_stop_scope(sub, fields)
+    plan = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                component="ENTRY_SUB", dependency_digest="d" * 64,
+                source_commit="a" * 40, source_sha256="e" * 64)
+    assert stage.parse_binding_request(json.dumps(plan).encode())["baseline_commit"] == "a"*40
+    with pytest.raises(RuntimeError, match="BIND_ENTRY_UNCHANGED_SOURCE"):
+        stage.parse_binding_request(json.dumps({**plan, "baseline_commit": "b"*40}).encode())
+
+
+def test_entry_health_evidence_separates_runtime_progress_from_finance(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = dict(trading_account_id=stage._TRADING_MAIN, account_connector_id="ac-"+"a"*32,
+               release_commit="b"*40, state="BLOCKED", detail="ACCOUNT_ENTRY_SAFETY_BLOCKED",
+               observed=98.0, updated=98.1)
+    args = dict(account=stage._TRADING_MAIN, connector=row["account_connector_id"],
+                commit=row["release_commit"], started=97.0, previous=98000)
+    assert stage._entry_health_sample(row, **args) == 98100
+    for patch in ({"trading_account_id": stage._TRADING_SUB},
+                  {"release_commit": "c"*40}, {"observed": 80.0},
+                  {"state": "READY"}, {"updated": 97.0}):
+        with pytest.raises(RuntimeError, match="BIND_ENTRY_HEALTH"):
+            stage._entry_health_sample({**row, **patch}, **args)
