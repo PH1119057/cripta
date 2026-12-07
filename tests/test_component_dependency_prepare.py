@@ -705,7 +705,9 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
     current = legacy / "current"
     pythonpath = None if research else str(current / "src")
     if layout == "dual":
-        pythonpath = str(current / "src") + ":" + str(current / ".venv/lib/python3.12/site-packages")
+        pythonpath = (
+            str(current / "src") + ":" + str(current / ".venv/lib/python3.12/site-packages")
+        )
     owner = stage.BindingOwner(
         component, unit, component.lower(),
         ("research/server/jobs/" if research else "operations/monitoring/") + entry,
