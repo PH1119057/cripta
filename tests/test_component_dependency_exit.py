@@ -61,7 +61,9 @@ def test_exit_status_accepts_open_processing_without_flat_gate():
     start = time.time() - 1
     flat = row()
     assert ex.sample(request(), flat, started=start, previous=0)[1] == "CYCLE_COMPLETED"
-    active = {**flat, "state": ex._RUNNING, "result": "P90_R06_EXIT_OWNER_ACTIVE"}
+    active = {**flat, "state": ex._RUNNING,
+              "result": "RECOVERY=P90_TRAIL_RECOVERY_ALREADY_ARMED|"
+                        "P90_R06_EXIT_OWNER_RUNNING|P90_R06_EXIT_CLOSED_NO_POSITION"}
     assert ex.sample(request(), active, started=start, previous=0)[1] == "CYCLE_COMPLETED"
 
 
@@ -69,10 +71,22 @@ def test_exit_status_separates_external_read_and_rejects_invalid_evidence():
     start = time.time() - 1
     blocked = {**row(), "state": ex._BLOCKED, "result": "BLOCKED",
                "error": "P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE"}
-    assert ex.sample(request(), blocked, started=start, previous=0)[1] == "DEPENDENT_READ_UNAVAILABLE"
+    assert ex.sample(request(), blocked, started=start, previous=0)[1] == (
+        "DEPENDENT_READ_UNAVAILABLE"
+    )
+    scoped = {**blocked, "error": "P90_R06_EXIT_PRIVATE_UID_MISMATCH"}
+    assert ex.sample(request(), scoped, started=start, previous=0)[1] == (
+        "SCOPED_BEHAVIOR_UNVERIFIED"
+    )
+    nested = {**row(), "state": ex._RUNNING, "result":
+              "RECOVERY=P90_TRAIL_RECOVERY_BLOCKED:P90_PRIVATE_IPC_TRANSPORT_UNAVAILABLE|"
+              "P90_R06_EXIT_OWNER_RUNNING|P90_R06_EXIT_CLOSED_NO_POSITION"}
+    assert ex.sample(request(), nested, started=start, previous=0)[1] == (
+        "SCOPED_BEHAVIOR_UNVERIFIED"
+    )
     for bad in ({**row(), "release_commit": "d" * 40},
                 {**row(), "observed_at": "2000-01-01T00:00:00+00:00"},
-                {**blocked, "error": "P90_R06_EXIT_PRIVATE_UID_MISMATCH"},
+                {**blocked, "error": "ModuleNotFoundError"},
                 {**row(), "generic_consumer": "ENABLED"}):
         with pytest.raises(RuntimeError):
             ex.sample(request(), bad, started=start, previous=0)

@@ -2955,6 +2955,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         baseline = commit
         legacy = root
         exit_binding.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
+        _protected(owner.unit_path.parent, directory=True)
         if journal.exists():
             _protected(backup, directory=True)
             _protected(backup / "prior.service")
@@ -3078,10 +3079,17 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                 # Re-evaluate behavior on the already selected generation.
                 # Do not issue another stop/start for an external read delay.
                 source_check()
+                from component_release_host import _neighbors
+                fresh_neighbors = _neighbors(_TRADING_SUB, (owner.unit,))
+
+                def check_resumed_neighbors() -> None:
+                    _need(_neighbors(_TRADING_SUB, (owner.unit,)) == fresh_neighbors,
+                          "BIND_EXIT_RESUME_NEIGHBOR_DRIFT")
+
                 evidence = exit_binding.accept(
                     plan, dependency, new=True, started=time.time(),
                     check_unit=lambda: _unit_bytes(owner, prior) == candidate,
-                    check_neighbors=lambda: None,
+                    check_neighbors=check_resumed_neighbors,
                 )
                 if not evidence["runtime_behavior_verified"]:
                     return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
@@ -3279,7 +3287,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         if is_exit:
             assert exit_binding is not None
             exit_binding.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
-            exit_binding.import_parity(plan, root, dependency)
+            exit_binding.import_parity(plan, root, dependency, rollback_only=True)
         elif owner.component in _TRADING_ENTRY_OWNERS:
             _need((owner.legacy_root / "current").resolve() == legacy
                   and (legacy / owner.entry).read_bytes() == entry

@@ -103,7 +103,7 @@ def locked_versions(raw: bytes) -> dict[str, str]:
 
 
 _IMPORT = """
-import json,runpy,socket,sys
+import importlib,json,runpy,socket,sys
 from pathlib import Path
 import importlib.metadata as md
 import psycopg
@@ -130,6 +130,10 @@ for mod in (psycopg,pydantic,pydantic_core,typing_extensions,typing_inspection,
 m=runpy.run_path(str(root/'operations/connectivity/universal_exit_consumer.py'),
                  run_name='dependency_import_probe')
 assert callable(m['main']) and callable(m['run_once'])
+for sibling in ('p90_real_independent_exit','p90_real_persistent_trail',
+                'p90_r06_exit_owner','p90l90_real_postfill_source_client'):
+    mod=importlib.import_module(sibling)
+    assert Path(mod.__file__).resolve().parent==root/'operations/connectivity'
 for name,mod in tuple(sys.modules.items()):
     if name.startswith('bybit_workbench') and getattr(mod,'__file__',None):
         assert Path(mod.__file__).resolve().is_relative_to(root/'src')
@@ -138,10 +142,11 @@ print(json.dumps({'python':list(sys.version_info[:3]),'pq':psycopg.pq.version(),
 """
 
 
-def import_parity(plan: dict[str, Any], root: Path, dependency: Path) -> None:
+def import_parity(plan: dict[str, Any], root: Path, dependency: Path, *,
+                  rollback_only: bool = False) -> None:
     versions = locked_versions((root / _LOCK).read_bytes())
     results = []
-    for new in (False, True):
+    for new in ((False,) if rollback_only else (False, True)):
         site = (dependency / "usr/lib/python3.12/site-packages" if new
                 else root / ".venv/lib/python3.12/site-packages")
         python = dependency / dep._LAUNCHER if new else root / ".venv/bin/python"
@@ -154,6 +159,7 @@ def import_parity(plan: dict[str, Any], root: Path, dependency: Path) -> None:
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
             "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
             "--property=PrivateNetwork=yes", "--property=TimeoutStartSec=25",
+            "--property=WorkingDirectory=" + str(root),
             "/usr/bin/env", "PYTHONPATH=" + ":".join(paths), "PYTHONNOUSERSITE=1",
             "CRIPTA_RELEASE_COMMIT=" + plan["source_compatibility_commit"],
             str(python), "-B", *(["-S", "-P"] if new else []),
@@ -170,7 +176,8 @@ def import_parity(plan: dict[str, Any], root: Path, dependency: Path) -> None:
               and row["versions"] == versions and row["python"][:2] == [3, 12]
               and type(row["pq"]) is int and row["pq"] > 0, "IMPORT_RESULT")
         results.append(row)
-    _need(results[0] == results[1], "IMPORT_ABI_PARITY")
+    if not rollback_only:
+        _need(results[0] == results[1], "IMPORT_ABI_PARITY")
 
 
 def loaded(plan: dict[str, Any], dependency: Path, *, new: bool,
@@ -239,13 +246,27 @@ def sample(plan: dict[str, Any], row: dict[str, Any], *, started: float,
     stamp = int(seconds * 1000)
     _need(0 <= time.time() - seconds <= 20 and seconds >= started
           and stamp >= previous, "STATUS_STALE")
-    if row["error"] is None and (
-        (row["state"] == _READY and row["result"] == _READY)
-        or (row["state"] == _RUNNING and row["result"] != "BLOCKED")
-    ):
+    result = row["result"]
+    error = row["error"]
+    if row["state"] == _BLOCKED and isinstance(error, str):
+        if error in _EXTERNAL_READ:
+            return stamp, "DEPENDENT_READ_UNAVAILABLE"
+        if re.fullmatch(r"(?:P90|R06|R09)_[A-Z0-9_]+(?::(?:P90|R06|R09)_[A-Z0-9_]+){0,2}",
+                        error):
+            # Existing scoped trading/safety refusal is not a technical
+            # install veto. Keep it explicitly unverified, never call it READY.
+            return stamp, "SCOPED_BEHAVIOR_UNVERIFIED"
+    if error is None and row["state"] == _READY and result == _READY:
         return stamp, "CYCLE_COMPLETED"
-    if row["state"] == _BLOCKED and row["error"] in _EXTERNAL_READ:
-        return stamp, "DEPENDENT_READ_UNAVAILABLE"
+    if error is None and row["state"] in (_READY, _RUNNING):
+        if "BLOCKED" in result or "UNVERIFIED" in result:
+            return stamp, "SCOPED_BEHAVIOR_UNVERIFIED"
+        if row["state"] == _RUNNING and (
+            result == "P90_TRAIL_RECOVERY_REQUEST_PUBLISHED"
+            or (result.startswith(("RECOVERY=", "P90_EXIT_TRAIL035_REQUEST_PUBLISHED|"))
+                and "P90_R06_EXIT_OWNER_RUNNING|" in result)
+        ):
+            return stamp, "CYCLE_COMPLETED"
     raise RuntimeError("COMPONENT_DEPENDENCY_EXIT_STATUS_BLOCKED")
 
 
@@ -257,7 +278,8 @@ def accept(plan: dict[str, Any], dependency: Path, *, new: bool, started: float,
     ticks = None
     window: float | None = None
     completed_window: float | None = None
-    external_only = False
+    pending_kind: str | None = None
+    completed_samples = 0
     while time.monotonic() < deadline:
         time.sleep(2)
         _need(check_unit(), "UNIT_DRIFT")
@@ -272,24 +294,30 @@ def accept(plan: dict[str, Any], dependency: Path, *, new: bool, started: float,
             if str(exc) != "COMPONENT_DEPENDENCY_EXIT_STATUS_STALE":
                 raise
             window = completed_window = None
-            samples = 0
+            samples = completed_samples = 0
+            pending_kind = None
             continue
         now = time.monotonic()
-        if stamp > previous:
+        fresh = stamp > previous
+        if fresh:
             samples += 1
         previous = stamp
         window = now if window is None else window
         if kind == "CYCLE_COMPLETED":
             completed_window = now if completed_window is None else completed_window
+            completed_samples += int(fresh)
+            pending_kind = None
         else:
             completed_window = None
-        external_only = kind == "DEPENDENT_READ_UNAVAILABLE"
-        if completed_window is not None and now - completed_window >= 30 and samples >= 3:
-            return {"pid": pid, "samples": samples, "seconds": now - completed_window,
+            completed_samples = 0
+            pending_kind = kind
+        if (completed_window is not None and now - completed_window >= 30
+                and completed_samples >= 3):
+            return {"pid": pid, "samples": completed_samples, "seconds": now - completed_window,
                     "runtime_behavior_verified": True, "financial_readiness": "NOT_CHECKED_HERE",
                     "real_position_exit": "NOT_EXERCISED"}
-    if external_only and window is not None and time.monotonic() - window >= 30 and samples >= 3:
+    if pending_kind and window is not None and time.monotonic() - window >= 30 and samples >= 3:
         return {"pid": pid, "samples": samples, "seconds": time.monotonic() - window,
                 "runtime_behavior_verified": False, "financial_readiness": "NOT_VERIFIED",
-                "reason": "DEPENDENT_READ_UNAVAILABLE"}
+                "reason": pending_kind}
     raise RuntimeError("COMPONENT_DEPENDENCY_EXIT_STABILITY_TIMEOUT")
