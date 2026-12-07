@@ -4,8 +4,8 @@ import os
 
 import pytest
 
-from operations.maintenance.storage_retention.reconciliation_review import Row
 from operations.maintenance.storage_retention import reconciliation_temporal as M
+from operations.maintenance.storage_retention.reconciliation_review import Row
 
 
 def row():
@@ -54,48 +54,63 @@ def test_postgres_protected_sources_and_missing_schema():
 
     # Fixture schemas are isolated by rollback. This test uses exact real
     # SQL predicates against PG16, not a string-matching SQL mock.
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="FIXTURE_ROLLBACK"),
+        conn.transaction(),
+    ):
         assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
-        with pytest.raises(RuntimeError, match="FIXTURE_ROLLBACK"):
-            with conn.transaction():
-                specs = {
-                    "runtime.position_ownership": "fill_at timestamptz,closed_at timestamptz",
-                    "runtime.trade_commands": "requested_at_epoch_ms bigint,finished_at_epoch_ms bigint",
-                    "runtime.executions": "exec_time_ms bigint,received_at_epoch_ms bigint",
-                    "runtime.exchange_order_history": "updated_at_epoch_ms bigint,refreshed_at_epoch_ms bigint",
-                    "runtime.exchange_position_slot_claims": "claimed_at timestamptz,released_at timestamptz",
-                    "runtime.capital_reservations": "created_at timestamptz,updated_at timestamptz",
-                    "runtime.connection_events": "at_epoch_ms bigint",
-                    "runtime.private_events": "received_at_epoch_ms bigint,creation_time_ms bigint",
-                    "safety.system_events": "at_epoch_ms bigint",
-                    "control.account_mutation_recovery_events": "blocked_at timestamptz,recovered_at timestamptz",
-                    "control.pre_send_account_recovery_events": "blocked_at timestamptz,recovered_at timestamptz",
-                    "strategy_entry.entry_decisions": "decided_at timestamptz",
-                    "strategy_entry.execution_requests": "requested_at timestamptz",
-                    "strategy_exit.exit_decisions": "decided_at timestamptz",
-                    "strategy_exit.execution_requests": "requested_at timestamptz,expires_at timestamptz",
-                    "runtime.position_lifecycle_events": "occurred_at timestamptz",
-                    "runtime.trade_lifecycle_events": "occurred_at timestamptz",
-                    "runtime.protection_events": "occurred_at timestamptz",
-                    "runtime.effective_protection_evidence": "observed_at timestamptz,recorded_at timestamptz",
-                }
-                for schema in {n.split(".")[0] for n in specs}:
-                    conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
-                # Other storage-retention tests may leave disposable tables.
-                # Replace in a rollback-only transaction.
-                for name, columns in specs.items():
-                    conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
-                    conn.execute(f"CREATE TABLE {name} ({columns})")
-                assert M.temporal_pins(conn, [row()]) == ()
-                conn.execute("INSERT INTO runtime.position_ownership VALUES"
-                             "(to_timestamp(0),NULL)")
-                conn.execute("INSERT INTO runtime.connection_events VALUES(2000)")
-                conn.execute("INSERT INTO runtime.executions VALUES(500,1500)")
-                conn.execute("INSERT INTO runtime.trade_commands VALUES(3000,4000)")
-                assert M.temporal_pins(conn, [row()]) == (
-                    "connection_events", "executions", "position_ownership")
-                with pytest.raises(psycopg.errors.UndefinedTable):
-                    with conn.transaction():
-                        conn.execute("DROP TABLE runtime.protection_events")
-                        M.temporal_pins(conn, [row()])
-                raise RuntimeError("FIXTURE_ROLLBACK")
+        specs = {
+            "runtime.position_ownership": "fill_at timestamptz,closed_at timestamptz",
+            "runtime.trade_commands": (
+                "requested_at_epoch_ms bigint,finished_at_epoch_ms bigint"
+            ),
+            "runtime.executions": "exec_time_ms bigint,received_at_epoch_ms bigint",
+            "runtime.exchange_order_history": (
+                "updated_at_epoch_ms bigint,refreshed_at_epoch_ms bigint"
+            ),
+            "runtime.exchange_position_slot_claims": (
+                "claimed_at timestamptz,released_at timestamptz"
+            ),
+            "runtime.capital_reservations": "created_at timestamptz,updated_at timestamptz",
+            "runtime.connection_events": "at_epoch_ms bigint",
+            "runtime.private_events": "received_at_epoch_ms bigint,creation_time_ms bigint",
+            "safety.system_events": "at_epoch_ms bigint",
+            "control.account_mutation_recovery_events": (
+                "blocked_at timestamptz,recovered_at timestamptz"
+            ),
+            "control.pre_send_account_recovery_events": (
+                "blocked_at timestamptz,recovered_at timestamptz"
+            ),
+            "strategy_entry.entry_decisions": "decided_at timestamptz",
+            "strategy_entry.execution_requests": "requested_at timestamptz",
+            "strategy_exit.exit_decisions": "decided_at timestamptz",
+            "strategy_exit.execution_requests": (
+                "requested_at timestamptz,expires_at timestamptz"
+            ),
+            "runtime.position_lifecycle_events": "occurred_at timestamptz",
+            "runtime.trade_lifecycle_events": "occurred_at timestamptz",
+            "runtime.protection_events": "occurred_at timestamptz",
+            "runtime.effective_protection_evidence": (
+                "observed_at timestamptz,recorded_at timestamptz"
+            ),
+        }
+        for schema in {n.split(".")[0] for n in specs}:
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        # Other storage-retention tests may leave disposable tables.
+        # Replace in a rollback-only transaction.
+        for name, columns in specs.items():
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
+            conn.execute(f"CREATE TABLE {name} ({columns})")
+        assert M.temporal_pins(conn, [row()]) == ()
+        conn.execute("INSERT INTO runtime.position_ownership VALUES"
+                     "(to_timestamp(0),NULL)")
+        conn.execute("INSERT INTO runtime.connection_events VALUES(2000)")
+        conn.execute("INSERT INTO runtime.executions VALUES(500,1500)")
+        conn.execute("INSERT INTO runtime.trade_commands VALUES(3000,4000)")
+        assert M.temporal_pins(conn, [row()]) == (
+            "connection_events", "executions", "position_ownership")
+        with pytest.raises(psycopg.errors.UndefinedTable), conn.transaction():
+            conn.execute("DROP TABLE runtime.protection_events")
+            M.temporal_pins(conn, [row()])
+        raise RuntimeError("FIXTURE_ROLLBACK")
