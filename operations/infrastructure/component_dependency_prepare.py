@@ -252,6 +252,14 @@ class BindingOwner:
     prior_pythonpath: bool = False
     prior_fragment: str | None = None
     nested_entry: bool = False
+    legacy_root: Path = _LEGACY_RUNTIME
+    legacy_python: str = ".venv/bin/python"
+    prior_cwd: bool = False
+    prior_readonly: bool = False
+    prior_pythonpath_exact: str | None = None
+
+    def python_at(self, root: Path) -> Path:
+        return root / self.legacy_python
 
     @property
     def unit_path(self) -> Path:
@@ -468,17 +476,27 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
 def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path) -> bytes:
     """Only the reviewed owner's exact previous command may be replaced."""
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
-    prior = ("ExecStart=/srv/cripta/runtime/current/.venv/bin/python "
-             "/srv/cripta/runtime/current/" + owner.entry + suffix + "\n").encode("ascii")
-    if (owner.local_sources and not owner.nested_entry) or owner.prior_pythonpath:
-        prior_path = b"Environment=PYTHONPATH=/srv/cripta/runtime/current/src\n"
+    current = owner.legacy_root / "current"
+    prior = (f"ExecStart={owner.python_at(current)} {current / owner.entry}"
+             + suffix + "\n").encode("ascii")
+    prior_pythonpath = owner.prior_pythonpath_exact
+    if prior_pythonpath is None and (
+        (owner.local_sources and not owner.nested_entry) or owner.prior_pythonpath
+    ):
+        prior_pythonpath = str(current / "src")
+    if prior_pythonpath is not None:
+        prior_path = ("Environment=PYTHONPATH=" + prior_pythonpath + "\n").encode("ascii")
         _need(old.count(prior_path) == 1, "BIND_PRIOR_PYTHONPATH")
         old = old.replace(prior_path, b"", 1)
-    if owner.prior_fragment:
-        old_cwd = b"WorkingDirectory=/srv/cripta/runtime/current\n"
-        old_read = b"ReadOnlyPaths=/srv/cripta/runtime/current\n"
-        _need(old.count(old_cwd) == old.count(old_read) == 1, "BIND_PRIOR_TEMPLATE_PATHS")
-        old = old.replace(old_cwd, b"", 1).replace(
+    layout_error = "BIND_PRIOR_TEMPLATE_PATHS" if owner.prior_fragment else "BIND_PRIOR_LAYOUT"
+    if owner.prior_cwd or owner.prior_fragment:
+        old_cwd = ("WorkingDirectory=" + str(current) + "\n").encode("ascii")
+        _need(old.count(old_cwd) == 1, layout_error)
+        old = old.replace(old_cwd, b"", 1)
+    if owner.prior_readonly or owner.prior_fragment:
+        old_read = ("ReadOnlyPaths=" + str(current) + "\n").encode("ascii")
+        _need(old.count(old_read) == 1, layout_error)
+        old = old.replace(
             old_read, ("ReadOnlyPaths=" + str(root) + "\n").encode("ascii"), 1,
         )
     _need(old.count(prior) == 1 and old.count(b"ExecStart=") == 1
@@ -689,8 +707,9 @@ def _binding_import(owner: BindingOwner, python: Path, entry: Path,
                "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
                "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
                "--property=TimeoutStartSec=25", "/usr/bin/env"]
-    local = ((entry.parents[3] if owner.nested_entry else entry.parent) / "src"
-             if dependency is not None else _LEGACY_RUNTIME / "current" / "src").resolve()
+    local = ((entry.parents[len(Path(owner.entry).parts) - 1]
+              if owner.nested_entry else entry.parent) / "src"
+             if dependency is not None else owner.legacy_root / "current" / "src").resolve()
     if dependency is not None:
         pythonpath = str(dependency / "usr/lib/python3.12/site-packages")
         if owner.local_sources:
@@ -1520,12 +1539,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     _need(dep.digest(entry) == plan["source_sha256"], "BIND_SOURCE_IDENTITY")
     baseline = plan["baseline_commit"]
     git_bytes("merge-base", "--is-ancestor", baseline, commit)
-    legacy = _LEGACY_RUNTIME / "releases" / baseline
-    _need((_LEGACY_RUNTIME / "current").resolve() == legacy
+    legacy = owner.legacy_root / "releases" / baseline
+    _need((owner.legacy_root / "current").resolve() == legacy
           and (legacy / owner.entry).read_bytes() == entry
           and git_bytes("show", baseline + ":" + owner.entry) == entry,
           "BIND_LEGACY_SOURCE")
-    _need(dep._file_digest(legacy / ".venv/bin/python") ==
+    _need(dep._file_digest(owner.python_at(legacy)) ==
           dep._file_digest(dependency / dep._PYTHON), "BIND_RESTART_PYTHON")
     prior = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     root = _COMPONENTS / owner.root_name / "releases" / commit
@@ -1605,11 +1624,11 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     prior_pid = int(initial["MainPID"])
     prior_args = (Path("/proc") / str(prior_pid) / "cmdline").read_bytes().split(b"\0")
     _need(prior_args == [
-        b"/srv/cripta/runtime/current/.venv/bin/python",
-        ("/srv/cripta/runtime/current/" + owner.entry).encode("ascii"),
+        str(owner.python_at(owner.legacy_root / "current")).encode("ascii"),
+        str(owner.legacy_root / "current" / owner.entry).encode("ascii"),
         *(arg.encode("ascii") for arg in owner.argv), b"",
     ], "BIND_PRIOR_ARGV")
-    _binding_import(owner, legacy / ".venv/bin/python", legacy / owner.entry, None)
+    _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
     _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
     prior_status = _binding_status(owner) if owner.status is not None else {}
     health_before: dict[str, Any] | None = None

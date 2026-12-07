@@ -668,3 +668,81 @@ def test_loaded_entry_match_uses_actual_linux_procfs_null_bytes():
     assert stage._loaded_entry_matches(
         b"\0".join([*prefix, str(script).encode(), b""]), script, (),
     )
+
+
+# The next six owners use distinct real predecessor layouts. They remain
+# unselectable until their component-specific behavior/rollback probes exist.
+_NEXT_LAYOUT_CASES = (
+    ("JOB_INTAKE", "research/server/jobs", "cripta-job-intake.service", "intake.py",
+     "f93c7d290ee21f1141f1ddf9b304e9497c81def463a1f0a60a6c68415187c1ae", "research"),
+    ("JOB_RUNNER", "research/server/jobs", "cripta-job-runner.service", "runner.py",
+     "9581279caf53b083ae188cefb006c03f95873fc45ffcacebb626d0cac6558a99", "research"),
+    ("UNIVERSAL_EXIT_SHADOW", "operations/systemd", "cripta-universal-exit-shadow.service",
+     "universal_exit_shadow_runtime.py",
+     "63d355d860f97c70bf97cd110f4d6eaeb83ae4deed577927571468bfd6ac088a", "dual"),
+    ("LIFECYCLE_SUPERVISOR", "operations/systemd", "cripta-lifecycle-supervisor.service",
+     "lifecycle_supervisor_runtime.py",
+     "464525365dfcec1723381cacdeabaf7dd3b4427db67a9aa9310f738acedbb93c", "dual"),
+    ("ACCOUNT_LIFECYCLE_SUB", "operations/systemd", "cripta-lifecycle-account@.service",
+     "account_lifecycle_worker.py",
+     "81b2b40b117d07717bac4c184f115c21d7c88e3bd55624563de214329", "template"),
+    ("RUNTIME_RECOVERY_SUPERVISOR", "operations/systemd",
+     "cripta-runtime-recovery-supervisor.service", "runtime_recovery_supervisor.py",
+     "808733a5ef3252cd6bb28af2abd2f2f1dd5fdaa5203def83a8f71d4cf1d78b62", "nested"),
+)
+
+
+@pytest.mark.parametrize("component,unit_dir,unit,entry,digest,layout", _NEXT_LAYOUT_CASES)
+def test_next_group_exact_predecessor_layout_preserves_unit_contract(
+    component, unit_dir, unit, entry, digest, layout,
+):
+    root = Path(__file__).resolve().parents[1]
+    fixture = unit_dir + "/" + unit
+    prior = (root / fixture).read_bytes()
+    assert stage.dep.digest(prior) == digest
+    research = layout == "research"
+    legacy = Path("/data/cripta/research/tooling" if research else "/srv/cripta/runtime")
+    current = legacy / "current"
+    pythonpath = None if research else str(current / "src")
+    if layout == "dual":
+        pythonpath = str(current / "src") + ":" + str(current / ".venv/lib/python3.12/site-packages")
+    owner = stage.BindingOwner(
+        component, unit, component.lower(),
+        ("research/server/jobs/" if research else "operations/monitoring/") + entry,
+        fixture, None,
+        local_sources=() if research else ("src/bybit_workbench/__init__.py",),
+        prior_fragment=unit if layout == "template" else None,
+        nested_entry=layout == "nested",
+        legacy_root=legacy,
+        legacy_python="/usr/bin/python3" if research else ".venv/bin/python",
+        prior_cwd=not research, prior_readonly=not research,
+        prior_pythonpath_exact=pythonpath,
+    )
+    candidate = stage.owner_binding(owner, prior, Path("/candidate"), Path("/bundle"))
+    assert candidate.count(b"ExecStart=") == 1
+    assert candidate.count(b"WorkingDirectory=/candidate\n") == 1
+    assert candidate.count(b"Environment=PYTHONPATH=") == 1
+    assert (b"/candidate/" + owner.script_name.encode() + b"\n") in candidate
+    assert b"/bundle/" in candidate
+    assert (b"ReadOnlyPaths=/candidate\n" in candidate) == (not research)
+
+    def invariant_lines(data):
+        return [line for line in data.splitlines() if not (
+            line.startswith((b"ExecStart=", b"WorkingDirectory=", b"Environment=PYTHONPATH="))
+            or line in (("ReadOnlyPaths=" + str(current)).encode(), b"ReadOnlyPaths=/candidate")
+        )]
+
+    # Preserve account/credential mounts, write scopes, sandboxing, restart
+    # policy and service edges byte for byte.
+    assert invariant_lines(candidate) == invariant_lines(prior)
+    prior_start = next(line for line in prior.splitlines() if line.startswith(b"ExecStart="))
+    with pytest.raises(RuntimeError, match="BIND_PRIOR_COMMAND"):
+        stage.owner_binding(owner, prior.replace(prior_start, b"ExecStart=/bin/false"),
+                            Path("/candidate"), Path("/bundle"))
+    if pythonpath is not None:
+        with pytest.raises(RuntimeError, match="BIND_PRIOR_PYTHONPATH"):
+            stage.owner_binding(owner, prior.replace(
+                ("Environment=PYTHONPATH=" + pythonpath).encode(),
+                b"Environment=PYTHONPATH=/foreign"),
+                Path("/candidate"), Path("/bundle"))
+    assert component not in stage._OWNERS
