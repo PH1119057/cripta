@@ -56,7 +56,7 @@ class Row:
                 and self.error == "")
 
 
-def review(rows: list[Row], cutoff_ms: int) -> dict[str, Any]:
+def classify(rows: list[Row], cutoff_ms: int) -> tuple[dict[str, int], list[int]]:
     """Classify a single descending-PK page, without an executable delete list.
 
     Keep page/scope edges and the nearest successful evidence adjacent to any
@@ -105,6 +105,11 @@ def review(rows: list[Row], cutoff_ms: int) -> dict[str, Any]:
                 key = "routine_flat_review"
                 selected.append(row.id)
             counts[key] += 1
+    return counts, selected
+
+
+def review(rows: list[Row], cutoff_ms: int) -> dict[str, Any]:
+    counts, selected = classify(rows, cutoff_ms)
     fingerprint = hashlib.sha256(
         "".join(f"{i}\n" for i in sorted(selected)).encode("ascii")
     ).hexdigest()
