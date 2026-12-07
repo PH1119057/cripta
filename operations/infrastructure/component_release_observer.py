@@ -2198,7 +2198,10 @@ def _run_fresh_observer_generation(
     selected = select_component_generation(
         binding, boot_state=boot_state, record=record,
         intent_exists=progress.intent_exists, selected_committed=progress.selected_committed,
-        **({"verify_failed_prior": verify_failed_prior} if terminal_successor else {}),
+        **({"verify_failed_prior": verify_failed_prior,
+            "prior_stop_intent_exists": progress.prior_stop_intent_exists,
+            "prior_reset_intent_exists": progress.prior_reset_intent_exists}
+           if terminal_successor else {}),
     )
     if progress.failed_start_reconciled and not selected.running:
         reconciled = next(row for row in reversed(events)

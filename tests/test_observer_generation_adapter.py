@@ -734,3 +734,53 @@ def test_terminal_successor_reconciles_new_epoch_without_process_restart(tmp_pat
     assert recovered["restart"] is None
     assert s.fake.calls == ["stop", "switch", "reload", "start"]
     s.assert_history()
+
+
+def test_terminal_successor_real_failed_stop_semantics_resume(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+    s.ready = True
+    original_stop = s.stop
+
+    def stop():
+        if not s.fake.running and s.fake.failed:
+            s.fake.calls.append("stop")
+            # Observed on robot: stop returned zero but failed/failed remained.
+            raise RollbackInterrupted
+        original_stop()
+
+    monkeypatch.setattr(s, "stop", stop)
+    with pytest.raises(RollbackInterrupted):
+        s.run(first=True)
+    assert s.fake.failed
+    assert s.phases() == ["GENERATION_SELECTION_INTENT", "GENERATION_FAILED_PRIOR_STOP_INTENT"]
+    assert s.run() == "COMPONENT_RUNTIME_ACCEPTED"
+    assert s.fake.calls == ["stop", "reset-failed", "switch", "reload", "start"]
+    assert s.phases().count("GENERATION_FAILED_PRIOR_STOP_INTENT") == 1
+    assert s.phases().count("GENERATION_FAILED_PRIOR_RESET_INTENT") == 1
+    s.assert_history()
+
+
+def test_terminal_successor_reset_intent_durable_before_side_effect(tmp_path, monkeypatch):
+    s = TerminalSuccessorScenario(tmp_path, monkeypatch)
+
+    def stop():
+        s.fake.calls.append("stop")
+        assert s.fake.failed
+
+    monkeypatch.setattr(s, "stop", stop)
+    record = s.ledger.record
+
+    def reject(phase, **evidence):
+        if phase == "GENERATION_FAILED_PRIOR_RESET_INTENT":
+            raise OSError("journal unavailable")
+        record(phase, **evidence)
+
+    monkeypatch.setattr(s.ledger, "record", reject)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="JOURNAL_UNVERIFIED"):
+        s.run(first=True)
+    assert s.fake.calls == ["stop"]
+    assert s.fake.failed
+    monkeypatch.setattr(s.ledger, "record", record)
+    assert s.run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    assert s.fake.calls == ["stop", "reset-failed", "switch", "reload"]
+    s.assert_history()
