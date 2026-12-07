@@ -2518,11 +2518,18 @@ def _private_dependency_loaded(unit: str, root: Path, commit: str,
     _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _TRADING_PRIVATE,
                                 suffix), "BIND_PRIVATE_ENTRY")
     if candidate:
+        dep.verify_loaded(dependency, identity["pid"])
         env = (proc / "environ").read_bytes().split(b"\0")
         expected = _private_dependency_pythonpath(root, dependency).encode()
         _need([v for v in env if v.startswith(b"PYTHONPATH=")]
               == [b"PYTHONPATH=" + expected], "BIND_PRIVATE_IMPORT_PATH")
-        dep.verify_loaded(dependency, identity["pid"])
+    else:
+        expected_args = [str(root / ".venv/bin/python").encode(), b"-B",
+                         str(root / _TRADING_PRIVATE).encode(),
+                         *(arg.encode() for arg in suffix), b""]
+        _need((proc / "cmdline").read_bytes().split(b"\0") == expected_args
+              and dep._file_digest(proc / "exe") == dep._file_digest(dependency / dep._PYTHON),
+              "BIND_PRIVATE_PRIOR_EXECUTABLE")
     return identity
 
 
@@ -2606,16 +2613,24 @@ def _bind_private_dependency_locked(
         return host._dependent_identity(unit, entry_root, entry_commit)
 
     def current_health(accounts: tuple[tuple[str, str], ...]) -> dict[str, Any]:
-        identity = host._loaded(dependent, entry_root, _TRADING_ENTRY, commit=entry_commit)
         boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
                     if line.startswith("btime "))
-        started = boot + int(identity["ticks"]) / os.sysconf("SC_CLK_TCK")
-        health = _entry_db(dependency, _TRADING_SUB)
-        _entry_health_sample(health, account=_TRADING_SUB, connector=accounts[1][1],
-                             commit=entry_commit, started=started, previous=0)
-        _entry_loaded(entry_owner, identity["pid"], entry_root, entry_commit,
-                      accounts[1][1], dependency=dependency)
-        return health
+        observed = {}
+        for component, (account, connector) in zip(
+            ("ENTRY_MAIN", "ENTRY_SUB"), accounts, strict=True,
+        ):
+            owner = _TRADING_ENTRY_OWNERS[component]
+            entry_path = _COMPONENTS / owner.root_name / "releases" / entry_commit
+            identity = host._loaded(owner.unit, entry_path, _TRADING_ENTRY, commit=entry_commit)
+            started = boot + int(identity["ticks"]) / os.sysconf("SC_CLK_TCK")
+            health = _entry_db(dependency, account)
+            _entry_health_sample(health, account=account, connector=connector,
+                                 commit=entry_commit, started=started, previous=0)
+            _entry_loaded(owner, identity["pid"], entry_path, entry_commit,
+                          connector, dependency=dependency)
+            dep.verify_loaded(dependency, identity["pid"])
+            observed[component] = health
+        return observed
 
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
