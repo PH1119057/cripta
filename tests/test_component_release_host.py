@@ -105,10 +105,15 @@ def test_controller_routes_component_before_legacy_installer():
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")
-    value = host._selected_observer_request(_retained_observer_selector())
+    value = host._component_selector(path.read_bytes())
     assert value is not None and value["component"] == "ENTRY_OBSERVER"
     assert value["request_sha256"] == host._hash(
         path.with_name("component_release_observer_request.json").read_bytes(),
+    )
+    historical = host._selected_observer_request(_retained_observer_selector())
+    assert historical is not None and historical["schema_version"] == 3
+    assert historical["request_sha256"] == (
+        "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57"
     )
 
 
@@ -639,10 +644,9 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
 
 def test_repository_selected_request_matches_exact_observer_request_bytes():
     root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
-    selection = host._selected_observer_request(
-        _retained_observer_selector(),
-    )
-    assert selection is not None
+    raw = (root / "component_release_request.json").read_bytes()
+    selection = host._component_selector(raw)
+    assert selection is not None and selection["component"] == "ENTRY_OBSERVER"
     assert selection["request_sha256"] == host._hash(
         (root / "component_release_observer_request.json").read_bytes(),
     )
@@ -698,7 +702,7 @@ def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, m
 
     adapter = importlib.import_module("component_release_observer")
     root = Path(host.__file__).parent
-    raw = _retained_observer_selector()
+    raw = (root / "component_release_request.json").read_bytes()
     selected = (root / "component_release_observer_request.json").read_bytes()
     main = "a" * 40
     lock = tmp_path / "lock"
