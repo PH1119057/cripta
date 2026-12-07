@@ -217,6 +217,58 @@ def test_policy_module_is_pure() -> None:
             assert node.module.split(".")[0] not in forbidden_roots
 
 
+def _has_unapproved_recovery_policy_reference(path: Path, source: str) -> bool:
+    # Only the exact immutable source-file declaration is inert. All other
+    # references (including dynamic imports) retain the original text guard.
+    if path == Path("operations/infrastructure/component_dependency_prepare.py"):
+        declarations = [
+            node.value.right
+            for node in ast.parse(source).body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "_NEXT_RECOVERY_LOCAL"
+            and isinstance(node.value, ast.BinOp)
+            and isinstance(node.value.op, ast.Add)
+            and isinstance(node.value.left, ast.Name)
+            and node.value.left.id == "_NEXT_COMMON_LOCAL"
+            and isinstance(node.value.right, ast.Tuple)
+        ]
+        if len(declarations) == 1:
+            literals = [
+                item for item in declarations[0].elts
+                if isinstance(item, ast.Constant)
+                and item.value == "src/bybit_workbench/runtime_recovery_policy.py"
+            ]
+            if len(literals) == 1:
+                node = literals[0]
+                lines = source.splitlines(keepends=True)
+                # Exact line, exact AST position: no exemption for a call,
+                # alias, executable import or duplicate reference elsewhere.
+                expected = '    "src/bybit_workbench/runtime_recovery_policy.py",'
+                if lines[node.lineno - 1].rstrip("\r\n") == expected:
+                    del lines[node.lineno - 1]
+                    source = "".join(lines)
+    return "runtime_recovery_policy" in source
+
+
+@pytest.mark.parametrize("extra", [
+    "from bybit_workbench.runtime_recovery_policy import decide_recovery",
+    'importlib.import_module("bybit_workbench.runtime_recovery_policy")',
+    'other = "src/bybit_workbench/runtime_recovery_policy.py"',
+])
+def test_release_manifest_reference_does_not_allow_policy_import(extra: str) -> None:
+    path = Path("operations/infrastructure/component_dependency_prepare.py")
+    manifest = (
+        "_NEXT_RECOVERY_LOCAL = _NEXT_COMMON_LOCAL + (\\n"
+        '    "src/bybit_workbench/runtime_recovery_policy.py",\\n'
+        ")\\n"
+    ).replace("\\n", "\n")
+    assert not _has_unapproved_recovery_policy_reference(path, manifest)
+    assert _has_unapproved_recovery_policy_reference(path, manifest + extra + "\n")
+    assert _has_unapproved_recovery_policy_reference(Path("operations/other.py"), manifest)
+
+
 def test_only_approved_recovery_supervisor_imports_policy() -> None:
     allowed = {
         Path("src/bybit_workbench/runtime_recovery_policy.py"),
@@ -228,6 +280,6 @@ def test_only_approved_recovery_supervisor_imports_policy() -> None:
         for path in root.rglob("*.py"):
             if path in allowed:
                 continue
-            if "runtime_recovery_policy" in path.read_text(encoding="utf-8"):
+            if _has_unapproved_recovery_policy_reference(path, path.read_text(encoding="utf-8")):
                 offenders.append(path.as_posix())
     assert offenders == []
