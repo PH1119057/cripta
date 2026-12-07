@@ -1151,8 +1151,9 @@ def test_trading_batch_requires_exact_entry_sub_dependency_request():
                "prior_request_main": "e"*40, "prior_request_sha256": "f"*64,
                "entry_sub_request_sha256": stage.dep.digest(sub.encode())}
     raw = json.dumps(private)
-    batch = lambda rows: json.dumps(dict(schema_version=6,
-        operation="BIND_SEALED_DEPENDENCY_BATCH", members=rows)).encode()
+    def batch(rows):
+        return json.dumps(dict(schema_version=6,
+            operation="BIND_SEALED_DEPENDENCY_BATCH", members=rows)).encode()
     assert stage._binding_members(batch([main, sub, raw])) == (
         main.encode(), sub.encode(), raw.encode(),
     )
@@ -1164,3 +1165,57 @@ def test_trading_batch_requires_exact_entry_sub_dependency_request():
         stage._binding_members(raw.encode())
     with pytest.raises(RuntimeError, match="BIND_PRIVATE_REQUEST"):
         stage.parse_binding_request(json.dumps({**private, "unit": "other.service"}).encode())
+
+
+@pytest.mark.parametrize("fail_sub", [False, True])
+def test_trading_group_controller_routes_private_after_both_entry_acceptances(
+    monkeypatch, tmp_path, fail_sub,
+):
+    common = dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY",
+                  dependency_digest="d"*64, source_commit="b"*40, source_sha256="c"*64)
+    main = json.dumps({**common, "component": "ENTRY_MAIN"})
+    sub = json.dumps({**common, "component": "ENTRY_SUB"})
+    private = json.dumps({**common, "operation": "BIND_SEALED_DEPENDENCY_PRIVATE",
+        "component": "PRIVATE_RUNTIME", "source_commit": "a"*40,
+        "prior_request_main": "e"*40, "prior_request_sha256": "f"*64,
+        "entry_sub_request_sha256": stage.dep.digest(sub.encode())})
+    raw = json.dumps(dict(schema_version=6, operation="BIND_SEALED_DEPENDENCY_BATCH",
+                          members=[main, sub, private])).encode()
+    lock = tmp_path / "lock"
+    lock.touch()
+    calls = []
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda *a, **kw: None)
+    dependency = tmp_path / ("d"*64)
+    monkeypatch.setattr(stage, "_verify_binding_dependency", lambda *a: dependency)
+
+    def entry(member, **kw):
+        assert kw["dependency"] == dependency
+        component = stage.parse_binding_request(member)["component"]
+        calls.append(component)
+        kw["source_check"]()
+        if component == "ENTRY_SUB" and fail_sub:
+            raise RuntimeError("SUB_ROLLBACK_VERIFIED")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    def private_bind(member, **kw):
+        assert member == private.encode() and kw["entry_sub_raw"] == sub.encode()
+        assert kw["dependency"] == dependency
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB"]
+        kw["source_check"]()
+        calls.append("PRIVATE_RUNTIME")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(stage, "_bind_dependency_locked", entry)
+    monkeypatch.setattr(stage, "_bind_private_dependency_locked", private_bind)
+    monkeypatch.setattr(stage, "_binding_batch_receipt",
+                        lambda *_: calls.append("BATCH_RECEIPT"))
+    args = dict(reviewed_main="e"*40, git_bytes=lambda *a: raw, source_check=lambda: None,
+                state_root=tmp_path, backup_root=tmp_path, lock_path=lock)
+    if fail_sub:
+        with pytest.raises(RuntimeError, match="SUB_ROLLBACK_VERIFIED"):
+            stage.bind_dependency(raw, **args)
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB"]
+    else:
+        assert stage.bind_dependency(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
+        assert calls == ["ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME", "BATCH_RECEIPT"]
