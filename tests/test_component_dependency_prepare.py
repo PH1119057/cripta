@@ -1503,6 +1503,7 @@ def test_native_retention_drain_needs_both_timer_and_job_terminal():
 
 def test_native_retention_topology_allows_worker_to_finish_without_stopping_it():
     source, timer, job = _native_retention_fields()
+    source["Job"] = ""
     for fields in (source, timer, job):
         for edge in stage._STOP_EDGES:
             fields.setdefault(edge, "")
@@ -1515,9 +1516,6 @@ def test_native_retention_topology_allows_worker_to_finish_without_stopping_it()
 
 
 def test_native_retention_drain_only_stops_timer(monkeypatch):
-    from unittest.mock import Mock
-    import component_release_host as host
-
     source, timer, job = _native_retention_fields()
     active = {**job, "ActiveState": "activating", "SubState": "start", "Job": "123"}
     stopped = {**timer, "ActiveState": "inactive", "SubState": "dead"}
@@ -1536,9 +1534,6 @@ def test_native_retention_drain_only_stops_timer(monkeypatch):
 
 
 def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-    import component_release_host as host
-
     raw = (Path(__file__).resolve().parents[1] /
            "operations/infrastructure/component_release_request.json").read_bytes()
     plan = stage.parse_binding_request(raw)

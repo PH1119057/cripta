@@ -2940,7 +2940,8 @@ def _native_retention_topology(source: dict[str, str], timer: dict[str, str],
     _need(_NATIVE_RETENTION_TIMER in source.get("Wants", "").split()
           and timer.get("Triggers", "").split() == [_NATIVE_RETENTION_SERVICE]
           and timer.get("UnitFileState") == job.get("UnitFileState") == "disabled"
-          and job.get("ActiveState") in ("inactive", "activating", "active")
+          and job.get("ActiveState") in ("inactive", "activating", "active", "deactivating")
+          and source.get("Job") in ("", "0")
           and timer.get("Job") in ("", "0")
           and timer.get("ActiveState") in ("active", "inactive"),
           "BIND_NATIVE_RETENTION_SCOPE")
@@ -3049,8 +3050,14 @@ def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
 
 def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool,
                    predecessor_pid: int | None = None) -> dict[str, Any]:
-    from component_release_host import _loaded
+    from component_release_host import _ctl, _loaded
 
+    raw = _ctl("show", _NATIVE_UNIT, "-p", "User", "-p", "Group", "-p", "FragmentPath",
+               "-p", "DropInPaths", "-p", "NeedDaemonReload")
+    fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+    _need(fields == {"User": "cripta", "Group": "cripta",
+                     "FragmentPath": "/etc/systemd/system/" + _NATIVE_UNIT,
+                     "DropInPaths": "", "NeedDaemonReload": "no"}, "BIND_NATIVE_UNIT_IDENTITY")
     identity = _loaded(_NATIVE_UNIT, root, _NATIVE_ENTRY, commit=commit)
     proc = Path("/proc") / str(identity["pid"])
     _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _NATIVE_ENTRY, ())
@@ -3075,6 +3082,8 @@ def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool
                   "BIND_NATIVE_ROLLBACK_PYTHON")
     _need([v for v in env if v.startswith(b"PYTHONPATH=")] == [
         b"PYTHONPATH=" + paths.encode(),
+    ] and [v for v in env if v.startswith(b"CRIPTA_SOURCE_PROFILE=")] == [
+        b"CRIPTA_SOURCE_PROFILE=P90_MINIMAL",
     ], "BIND_NATIVE_IMPORT_PATH")
     _need(_loaded(_NATIVE_UNIT, root, _NATIVE_ENTRY, commit=commit) == identity,
           "BIND_NATIVE_PROCESS_CHANGED")
@@ -3255,7 +3264,9 @@ def _bind_native_dependency_locked(
         def _verify_stop_scope(self) -> None:
             # Only the exact timer edge is coordinated. Its worker is never
             # stopped, enabled, edited or started by this transition.
-            _native_retention_read()
+            _, timer, job = _native_retention_read()
+            if timer["ActiveState"] == "inactive":
+                _native_retention_drained(timer, job)
 
         def _await_started(self, unit, check):
             def same_pid_check():
