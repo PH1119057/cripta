@@ -18,7 +18,7 @@ from .gate_receipt import digest, need
 from .historical_fence import REFS, STRATEGIES, VERSION, Fence, Interval, parse_at, review
 
 FINANCIAL_SQL = """SELECT
-    (SELECT count(*) FROM control.execution_gates WHERE mode='mainnet' AND enabled),
+    (SELECT count(*) FROM control.execution_gates WHERE mode='mainnet' AND enabled IS DISTINCT FROM 0),
     (SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
     (SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
     (SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'),

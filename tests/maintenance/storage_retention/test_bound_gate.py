@@ -23,8 +23,10 @@ class Row:
 
 
 PAGE = [Row(i) for i in (3, 2, 1)]
-PAGE_SHA = hashlib.sha256(json.dumps([asdict(row) for row in PAGE], sort_keys=True,
-                                    separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
+PAGE_SHA = hashlib.sha256(json.dumps(
+    [asdict(row) for row in PAGE], sort_keys=True,
+    separators=(',', ':'), ensure_ascii=True,
+).encode('ascii')).hexdigest()
 
 
 @dataclass(frozen=True)

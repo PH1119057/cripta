@@ -1,10 +1,16 @@
-from datetime import UTC, datetime, timedelta
 import json
+import os
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from operations.maintenance.storage_retention.archive_match import compare
-from operations.maintenance.storage_retention.db_evidence import financial, intervals, match_live, routes
+from operations.maintenance.storage_retention.db_evidence import (
+    financial,
+    intervals,
+    match_live,
+    routes,
+)
 from operations.maintenance.storage_retention.historical_fence import STRATEGIES
 
 
@@ -39,7 +45,9 @@ def test_actual_registered_pair_contract():
                 'venue-bybit', 'ACTIVE', 'CEX_PRIVATE_RUNTIME', 'BYBIT_V5_PRIVATE', 'ACTIVE', True)
     rows = [(STRATEGIES['MAIN'], 'MAIN', 'a', 'ca', '1', *contract),
             (STRATEGIES['SUB'], 'SUB', 'b', 'cb', '2', *contract)]
-    assert routes(DB(rows), datetime.now(UTC)) == {'MAIN': ('a', 'ca', '1'), 'SUB': ('b', 'cb', '2')}
+    assert routes(DB(rows), datetime.now(UTC)) == {
+        'MAIN': ('a', 'ca', '1'), 'SUB': ('b', 'cb', '2'),
+    }
     with pytest.raises(RuntimeError):
         routes(DB(rows+[rows[0]]), datetime.now(UTC))
     with pytest.raises(RuntimeError):
@@ -63,8 +71,49 @@ def test_live_full_copy_recheck_denies_row_drift():
     cols = ('id', 'error')
     live = [b'1\t\\N\n', b'2\t\n']
     proof = compare(table, cols, ('1','2'), live,
-                    [b'COPY runtime.reconciliation_runs (id, error) FROM stdin;\n', *live, b'\\.\n'])
+                    [b'COPY runtime.reconciliation_runs (id, error) FROM stdin;\n',
+                     *live, b'\\.\n'])
     match_live(table, cols, list(reversed(live)), proof)
     for rows in [[live[0]], [live[0], live[0]], [live[0], b'2\twrong\n']]:
         with pytest.raises(RuntimeError):
             match_live(table, cols, rows, proof)
+
+def test_financial_gate_actual_pg16_smallint_and_boolean():
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_FINANCIAL_FIXTURE"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
+        for schema in ("control", "strategy_entry", "runtime"):
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        for name, fields in (
+            ("control.execution_gates", "mode text, enabled smallint"),
+            ("strategy_entry.execution_permissions", "enabled boolean"),
+            ("control.live_arm_sessions", "state text"),
+            ("control.account_live_arm_sessions", "state text"),
+            ("runtime.trade_commands", "state text"),
+        ):
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
+            conn.execute(f"CREATE TABLE {name} ({fields})")
+        with pytest.raises(RuntimeError, match="PG_FINANCIAL_DRIFT"):
+            financial(conn)
+        conn.execute("INSERT INTO control.execution_gates VALUES ('mainnet',0)")
+        assert set(financial(conn).values()) == {0}
+        for value in (1, -1, None):
+            conn.execute("UPDATE control.execution_gates SET enabled=%s", (value,))
+            with pytest.raises(RuntimeError, match="PG_FINANCIAL_DRIFT"):
+                financial(conn)
+        conn.execute("UPDATE control.execution_gates SET enabled=0")
+        conn.execute("INSERT INTO strategy_entry.execution_permissions VALUES (true)")
+        with pytest.raises(RuntimeError, match="PG_FINANCIAL_DRIFT"):
+            financial(conn)
+        conn.execute("DELETE FROM strategy_entry.execution_permissions")
+        assert set(financial(conn).values()) == {0}
+        raise RuntimeError("ROLLBACK_FINANCIAL_FIXTURE")
