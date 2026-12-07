@@ -57,7 +57,8 @@ def binding(plan: dict[str, Any], prior: bytes) -> bytes:
 
 
 def verify_artifact(plan: dict[str, Any], root: Path, dependency: Path,
-                    git_bytes: Callable[..., bytes], reviewed_main: str) -> None:
+                    git_bytes: Callable[..., bytes], reviewed_main: str, *,
+                    rollback_only: bool = False) -> None:
     from component_release_host import _protected
 
     commit = plan["source_commit"]
@@ -81,8 +82,11 @@ def verify_artifact(plan: dict[str, Any], root: Path, dependency: Path,
           and git_bytes("show", commit + ":" + _LOCK) == lock
           and git_bytes("show", commit + ":" + _ENTRY) == (root / _ENTRY).read_bytes(),
           "SOURCE_OR_LOCK_DRIFT")
-    _need(dep._file_digest(root / ".venv/bin/python") ==
-          dep._file_digest(dependency / dep._PYTHON), "RESTART_PYTHON")
+    _need(dep._file_digest(root / ".venv/bin/python") == plan["restart_python_sha256"],
+          "RESTART_PYTHON")
+    if not rollback_only:
+        _need(dep._file_digest(dependency / dep._PYTHON) == plan["restart_python_sha256"],
+              "CANDIDATE_PYTHON")
 
 
 def locked_versions(raw: bytes) -> dict[str, str]:
@@ -200,7 +204,7 @@ def loaded(plan: dict[str, Any], dependency: Path, *, new: bool,
         dep.verify_loaded(dependency, pid)
     elif not allow_deleted:
         _need(dep._file_digest(Path("/proc") / str(pid) / "exe") ==
-              dep._file_digest(dependency / dep._PYTHON), "ROLLBACK_PYTHON")
+              plan["restart_python_sha256"], "ROLLBACK_PYTHON")
     _need(_ctl(*args) == raw, "PROCESS_DRIFT")
     return identity
 

@@ -24,6 +24,7 @@ def request():
         **{name: "c" * 64 for name in (
             "dependency_digest", "source_sha256", "prior_unit_sha256",
             "archive_sha256", "manifest_sha256", "payload_sha256", "dependency_lock_sha256",
+            "restart_python_sha256",
         )},
     }
 
@@ -122,3 +123,13 @@ def test_exit_candidate_selection_uses_existing_locked_binder(tmp_path, monkeypa
     verify.assert_called_once_with(tmp_path, request()["dependency_digest"])
     assert bound.call_count == 1
     assert bound.call_args.kwargs["dependency"] == dependency
+
+def test_reviewed_exit_request_selects_exact_immutable_identity():
+    raw = (ROOT / "operations/infrastructure/component_release_request.json").read_bytes()
+    plan = stage.parse_binding_request(raw)
+    assert plan["component"] == "EXIT"
+    assert plan["source_commit"] == "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869"
+    assert plan["source_compatibility_commit"] != plan["source_commit"]
+    assert plan["restart_python_sha256"] == (
+        "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
+    )

@@ -843,7 +843,7 @@ def _parse_exit_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str,
         "source_commit": 40, "source_compatibility_commit": 40,
         "source_sha256": 64, "dependency_digest": 64, "prior_unit_sha256": 64,
         "archive_sha256": 64, "manifest_sha256": 64, "payload_sha256": 64,
-        "dependency_lock_sha256": 64,
+        "dependency_lock_sha256": 64, "restart_python_sha256": 64,
     }
     _need(len(raw) <= 4096 and set(row) == {
         "schema_version", "operation", "component", *identities,
@@ -3286,7 +3286,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     def check_entry_rollback_source() -> None:
         if is_exit:
             assert exit_binding is not None
-            exit_binding.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
+            exit_binding.verify_artifact(
+                plan, root, dependency, git_bytes, reviewed_main, rollback_only=True,
+            )
             exit_binding.import_parity(plan, root, dependency, rollback_only=True)
         elif owner.component in _TRADING_ENTRY_OWNERS:
             _need((owner.legacy_root / "current").resolve() == legacy
@@ -3553,13 +3555,23 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         if not stop_attempted:
             record("DEPLOY_ADMISSION_REJECTED", reason=type(exc).__name__)
             raise
-        record("DEPLOY_FAILED", reason=type(exc).__name__)
+        reason = type(exc).__name__
+        if is_exit and re.fullmatch(r"(?:COMPONENT_DEPENDENCY_|EXIT_PROCESS_)[A-Z0-9_]{1,140}",
+                                    str(exc)):
+            reason = str(exc)
+        record("DEPLOY_FAILED", reason=reason)
         # Unknown process/manager state is not permission to replay a stop.
         actual = _unit_bytes(owner, prior)
         _need(actual in (prior, candidate) and no_pending_job(), "BIND_OUTCOME_UNKNOWN")
         current = _binding_unit(owner)
         _need(current["ActiveState"] in ("active", "inactive", "failed"),
               "BIND_OUTCOME_UNKNOWN")
+        if is_exit and actual == prior and current == initial:
+            assert exit_binding is not None
+            exit_binding.loaded(plan, dependency, new=False, allow_deleted=True)
+            check_neighbors()
+            record("DEPLOY_ABORTED_PRIOR_UNCHANGED", reason=reason, prior_pid=prior_pid)
+            raise RuntimeError("COMPONENT_DEPENDENCY_EXIT_PRIOR_UNCHANGED") from exc
         def stop_for_rollback() -> None:
             record("ROLLBACK_STOP_INTENT")
             _ctl("stop", owner.unit)
