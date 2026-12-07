@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import signal
 import stat
 import subprocess
 import tempfile
@@ -765,7 +766,7 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
         "source_commit", "source_sha256",
     }
     _need(len(raw) <= 4096 and isinstance(row, dict)
-          and set(row) in (required, required | {"baseline_commit"})
+          and set(row) - {"baseline_commit", "research_idle_digest"} == required
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "BIND_SEALED_DEPENDENCY"
           and isinstance(row["component"], str) and row["component"] in _OWNERS,
@@ -778,6 +779,12 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
     baseline = row.get("baseline_commit", row["source_commit"])
     _need(isinstance(baseline, str) and re.fullmatch("[a-f0-9]{40}", baseline) is not None,
           "BIND_REQUEST_IDENTITY")
+    if row["component"] in _RESEARCH_OWNERS:
+        _need(isinstance(row.get("research_idle_digest"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", row["research_idle_digest"]) is not None,
+              "BIND_RESEARCH_INVENTORY_REQUEST")
+    else:
+        _need("research_idle_digest" not in row, "BIND_REQUEST")
     return {**row, "baseline_commit": baseline}
 
 
@@ -1060,7 +1067,133 @@ _NEXT_MONITORS = frozenset({
     "RUNTIME_RECOVERY_SUPERVISOR",
 })
 _RECOVERY_JOURNAL = Path("/var/lib/cripta-runtime-recovery/ws_technical.json")
-_OWNERS.update({key: _NEXT_OWNERS[key] for key in _NEXT_MONITORS})
+_RESEARCH_OWNERS = frozenset({"JOB_INTAKE", "JOB_RUNNER"})
+_OWNERS.update({key: _NEXT_OWNERS[key] for key in _NEXT_MONITORS | _RESEARCH_OWNERS})
+_RESEARCH_JOB_ROOT = Path("/data/cripta/jobs")
+_RESEARCH_INCOMING = Path("/srv/cripta-share/incoming/jobs")
+
+
+def _research_inventory() -> dict[str, Any]:
+    """Never delete/reclassify old running or staging entries."""
+    result: dict[str, Any] = {}
+    for key, root in (("running", _RESEARCH_JOB_ROOT / "running"),
+                      ("staging", _RESEARCH_JOB_ROOT / "intake/staging")):
+        _need(root.is_dir() and not root.is_symlink(), "BIND_RESEARCH_QUEUE_SCOPE")
+        rows = []
+        for path in sorted(root.iterdir(), key=lambda item: item.name):
+            st = path.lstat()
+            _need(stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode),
+                  "BIND_RESEARCH_INVENTORY_TYPE")
+            rows.append([path.name, st.st_ino, st.st_ctime_ns, st.st_mode])
+        result[key] = rows
+    return result
+
+
+def _research_idle_inventory(expected: str) -> None:
+    queued = _RESEARCH_JOB_ROOT / "queued"
+    _need(queued.is_dir() and not queued.is_symlink()
+          and _RESEARCH_INCOMING.is_dir() and not _RESEARCH_INCOMING.is_symlink(),
+          "BIND_RESEARCH_QUEUE_SCOPE")
+    _need(not any(queued.iterdir()) and not any(_RESEARCH_INCOMING.glob("*.zip")),
+          "BIND_RESEARCH_QUEUE_BUSY")
+    _need(dep.digest(dep.canonical(_research_inventory())) == expected,
+          "BIND_RESEARCH_INVENTORY_DRIFT")
+
+
+def _research_process(owner: BindingOwner, pid: int, *, paused: bool) -> tuple[str, int]:
+    """Exact singleton cgroup; the predecessor has default SIGTERM semantics."""
+    _need(owner.component in _RESEARCH_OWNERS and pid > 0, "BIND_RESEARCH_PROCESS_SCOPE")
+    proc = Path("/proc") / str(pid)
+    group = "/system.slice/" + owner.unit
+    cg = Path("/sys/fs/cgroup") / group.lstrip("/")
+    try:
+        ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+        fields = dict(line.split(":", 1) for line in
+                      (proc / "status").read_text().splitlines() if ":" in line)
+        term_bit = 1 << (signal.SIGTERM - 1)
+        _need((proc / "cgroup").read_text().strip() == "0::" + group
+              and (cg / "cgroup.procs").read_text().split() == [str(pid)]
+              and not any(p.is_dir() for p in cg.iterdir())
+              and fields["Threads"].strip() == "1"
+              and not any(int(fields[k], 16) & term_bit for k in ("SigBlk", "SigCgt", "SigIgn"))
+              and not (proc / "task" / str(pid) / "children").read_text().strip(),
+              "BIND_RESEARCH_PROCESS_BUSY")
+        state = fields["State"].strip().split()[0]
+        if paused:
+            _need(state == "T", "BIND_RESEARCH_NOT_PAUSED")
+        else:
+            _need(state == "S" and (proc / "wchan").read_text().strip() == "hrtimer_nanosleep",
+                  "BIND_RESEARCH_NOT_IDLE")
+        _need((proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == ticks,
+              "BIND_RESEARCH_PID_DRIFT")
+        return ticks, int(fields["voluntary_ctxt_switches"])
+    except (OSError, KeyError, ValueError, IndexError) as exc:
+        raise RuntimeError("BIND_RESEARCH_PROCESS_UNVERIFIED") from exc
+
+
+def _research_idle_sample(owner: BindingOwner, pid: int, expected: str) -> int:
+    _research_idle_inventory(expected)
+    _, cycles = _research_process(owner, pid, paused=False)
+    return cycles
+
+
+def _research_stop(owner: BindingOwner, pid: int, expected: str,
+                   stop: Callable[[], None], no_pending_job: Callable[[], bool],
+                   record: Callable[..., None]) -> None:
+    """Pause the exact PID, prove no in-flight job, then use normal systemd stop.
+
+    systemd sends SIGCONT after KillSignal=SIGTERM. The unchanged worker
+    uses default SIGTERM handling. On admission refusal resume the same PID.
+    No signal is sent to a research child or a reused numeric PID.
+    """
+    from component_release_host import _ctl
+
+    fields = dict(line.split("=", 1) for line in _ctl(
+        "show", "--all", owner.unit, "-p", "KillMode", "-p", "KillSignal",
+        "-p", "ExecStop", "-p", "ExecStopPost", "-p", "SendSIGHUP",
+    ).splitlines() if "=" in line)
+    _need(fields == {"KillMode": "control-group", "KillSignal": "15",
+                     "ExecStop": "", "ExecStopPost": "", "SendSIGHUP": "no"},
+          "BIND_RESEARCH_STOP_CONTRACT")
+    _research_idle_inventory(expected)
+    ticks, _ = _research_process(owner, pid, paused=False)
+    fd = os.pidfd_open(pid)
+    paused = False
+    stop_started = False
+    try:
+        _need(_research_process(owner, pid, paused=False)[0] == ticks
+              and no_pending_job(), "BIND_RESEARCH_PID_DRIFT")
+        record("RESEARCH_QUIESCE_INTENT", pid=pid, start_ticks=ticks,
+               idle_inventory_sha256=expected)
+        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+        paused = True
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                observed, _ = _research_process(owner, pid, paused=True)
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+                continue
+            break
+        _need(observed == ticks and no_pending_job(), "BIND_RESEARCH_PID_DRIFT")
+        _research_idle_inventory(expected)
+        record("RESEARCH_QUIESCENT", pid=pid, start_ticks=ticks,
+               idle_inventory_sha256=expected)
+        stop_started = True
+        stop()
+    finally:
+        try:
+            # If systemd has a pending stop, it owns TERM/CONT ordering.
+            if paused and (not stop_started or no_pending_job()):
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+        finally:
+            os.close(fd)
+
 
 
 def _next_monitor_neighbors(owner: BindingOwner) -> tuple[str, ...]:
@@ -2104,7 +2237,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
-    if owner.component in _NEXT_MONITORS:
+    if owner.component in _NEXT_MONITORS | _RESEARCH_OWNERS:
         neighbors_to_preserve = _next_monitor_neighbors(owner)
     source_check()
     digest = plan["dependency_digest"]
@@ -2219,7 +2352,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     safety_before: dict[str, Any] | None = None
     provenance = ""
     next_before: dict[str, Any] | None = None
-    if owner.component in _NEXT_MONITORS:
+    research_idle = plan.get("research_idle_digest")
+    if owner.component in _RESEARCH_OWNERS:
+        _research_idle_sample(owner, prior_pid, research_idle)
+    elif owner.component in _NEXT_MONITORS:
         _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
                              previous=0, baseline=prior_status)
         next_before = _next_monitor_db(dependency, owner.component)
@@ -2313,6 +2449,11 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     if safety_before is not None:
         _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
         _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
+    if owner.component in _RESEARCH_OWNERS:
+        _write(backup / "research_idle_baseline.json", dep.canonical({
+            "inventory": _research_inventory(), "sha256": research_idle,
+            "child_interpreter": "/usr/bin/python3 -I",
+        }), 0, 0o600)
     if next_before is not None:
         _write(backup / "next_monitor_baseline.json", dep.canonical({
             "status": prior_status, "db": next_before,
@@ -2402,6 +2543,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                         continue
                     value = _opportunity_sample(row, started=started, previous=count,
                                                 baseline=opportunity_before)
+                elif owner.component in _RESEARCH_OWNERS:
+                    row = {}
+                    value = _research_idle_sample(owner, pid, research_idle)
                 elif owner.component in _NEXT_MONITORS:
                     row = _next_monitor_status(owner)
                     value = _next_monitor_sample(owner.component, row, started=started,
@@ -2420,7 +2564,7 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     value = _account_position_sample(row, started=started, previous=count)
                 elif owner.component == "POSITION_SUPERVISOR":
                     value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in _NEXT_MONITORS and owner.component not in (
+                elif owner.component not in (_NEXT_MONITORS | _RESEARCH_OWNERS) and owner.component not in (
                     "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
                     "SAFETY_OBSERVER",
                 ):
@@ -2480,6 +2624,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                     observed = _position_accept(db, position_before)
                     return {**evidence, "observed_at_epoch_ms": count, "db": db,
                             "open_position_processing": observed}
+                if owner.component in _RESEARCH_OWNERS:
+                    _research_idle_inventory(research_idle)
+                    return {**evidence, "idle_cycle_counter": count,
+                            "idle_inventory_sha256": research_idle,
+                            "new_production_job": "NOT_EXERCISED",
+                            "child_interpreter": "/usr/bin/python3 -I"}
                 if owner.component in _NEXT_MONITORS:
                     assert next_before is not None
                     db = _next_monitor_db(dependency, owner.component)
@@ -2507,9 +2657,20 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     if owner.component in _NEXT_MONITORS:
         _next_monitor_sample(owner.component, _next_monitor_status(owner),
                              started=time.time() - 45, previous=0, baseline=prior_status)
-    try:
+    stop_attempted = False
+
+    def stop_for_deploy() -> None:
+        nonlocal stop_attempted
         record("DEPLOY_STOP_INTENT")
+        stop_attempted = True
         _ctl("stop", owner.unit)
+
+    try:
+        if owner.component in _RESEARCH_OWNERS:
+            _research_stop(owner, prior_pid, research_idle, stop_for_deploy,
+                           no_pending_job, record)
+        else:
+            stop_for_deploy()
         stopped = _binding_unit(owner)
         _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
               "BIND_STOP_UNVERIFIED")
@@ -2529,6 +2690,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     except _BindJournalUnavailable:
         raise
     except Exception as exc:
+        if not stop_attempted:
+            record("DEPLOY_ADMISSION_REJECTED", reason=type(exc).__name__)
+            raise
         record("DEPLOY_FAILED", reason=type(exc).__name__)
         # Unknown process/manager state is not permission to replay a stop.
         actual = _unit_bytes(owner, prior)
@@ -2536,8 +2700,15 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         current = _binding_unit(owner)
         _need(current["ActiveState"] in ("active", "inactive", "failed"),
               "BIND_OUTCOME_UNKNOWN")
-        record("ROLLBACK_STOP_INTENT")
-        _ctl("stop", owner.unit)
+        def stop_for_rollback() -> None:
+            record("ROLLBACK_STOP_INTENT")
+            _ctl("stop", owner.unit)
+
+        if owner.component in _RESEARCH_OWNERS and int(current["MainPID"]) > 0:
+            _research_stop(owner, int(current["MainPID"]), research_idle, stop_for_rollback,
+                           no_pending_job, record)
+        else:
+            stop_for_rollback()
         stopped = _binding_unit(owner)
         _need(stopped["MainPID"] == "0" and stopped["ActiveState"] == "inactive",
               "BIND_ROLLBACK_STOP")

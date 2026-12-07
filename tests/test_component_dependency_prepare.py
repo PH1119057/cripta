@@ -751,7 +751,7 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
                 ("Environment=PYTHONPATH=" + pythonpath).encode(),
                 b"Environment=PYTHONPATH=/foreign"),
                 Path("/candidate"), Path("/bundle"))
-    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS)
 
 
 def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
@@ -773,7 +773,7 @@ def test_next_owner_closure_is_exact_unique_and_admission_scoped(component, coun
     owner = stage._NEXT_OWNERS[component]
     assert len(owner.local_sources) == len(set(owner.local_sources)) == count
     assert owner.entry not in owner.local_sources
-    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS | stage._RESEARCH_OWNERS)
     if component == "RUNTIME_RECOVERY_SUPERVISOR":
         assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
     assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
@@ -946,6 +946,86 @@ def test_next_sub_lifecycle_degraded_scan_does_not_gate_technical_acceptance(mon
                                    previous=0, baseline=row)
 
 
-def test_research_workers_stay_out_of_admission_until_quiescence_proof():
-    for key in ("JOB_INTAKE", "JOB_RUNNER"):
-        assert key not in stage._OWNERS
+@pytest.mark.parametrize("component", sorted(stage._RESEARCH_OWNERS))
+def test_research_binding_requires_reviewed_idle_inventory(component):
+    row = {"schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+           "component": component, "dependency_digest": "a" * 64,
+           "source_commit": "b" * 40, "source_sha256": "c" * 64}
+    with pytest.raises(RuntimeError, match="BIND_RESEARCH_INVENTORY_REQUEST"):
+        stage.parse_binding_request(json.dumps(row).encode())
+    row["research_idle_digest"] = "d" * 64
+    assert stage.parse_binding_request(json.dumps(row).encode())["research_idle_digest"] == "d" * 64
+    row["component"] = "BYBIT_LATENCY"
+    with pytest.raises(RuntimeError, match="BIND_REQUEST"):
+        stage.parse_binding_request(json.dumps(row).encode())
+
+
+def test_research_inventory_preserved_and_busy_queue_refused(tmp_path, monkeypatch):
+    root = tmp_path / "jobs"
+    incoming = tmp_path / "incoming"
+    for path in (root / "queued", root / "running", root / "intake/staging", incoming):
+        path.mkdir(parents=True)
+    orphan = root / "running" / "historical"
+    orphan.mkdir()
+    (orphan / "status.json").write_text("historical")
+    monkeypatch.setattr(stage, "_RESEARCH_JOB_ROOT", root)
+    monkeypatch.setattr(stage, "_RESEARCH_INCOMING", incoming)
+    digest = stage.dep.digest(stage.dep.canonical(stage._research_inventory()))
+    stage._research_idle_inventory(digest)
+    (incoming / "new.zip").touch()
+    with pytest.raises(RuntimeError, match="BIND_RESEARCH_QUEUE_BUSY"):
+        stage._research_idle_inventory(digest)
+    (incoming / "new.zip").unlink()
+    (root / "running" / "new-claim").mkdir()
+    with pytest.raises(RuntimeError, match="BIND_RESEARCH_INVENTORY_DRIFT"):
+        stage._research_idle_inventory(digest)
+    assert (orphan / "status.json").read_text() == "historical"
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd required")
+@pytest.mark.parametrize("race", [False, True])
+def test_research_stop_pauses_exact_child_and_resumes_on_admission_race(monkeypatch, race):
+    owner = stage._OWNERS["JOB_RUNNER"]
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    calls = []
+    try:
+        def process(_owner, pid, *, paused):
+            assert pid == child.pid
+            fields = Path(f"/proc/{pid}/status").read_text()
+            stopped = any(line.startswith("State:") and "T (stopped)" in line
+                          for line in fields.splitlines())
+            if paused and not stopped:
+                raise RuntimeError("BIND_RESEARCH_NOT_PAUSED")
+            return "123", 1
+
+        def inventory(_digest):
+            calls.append("inventory")
+            if race and calls.count("inventory") == 2:
+                raise RuntimeError("BIND_RESEARCH_QUEUE_BUSY")
+
+        def stop():
+            calls.append("stop")
+            process(owner, child.pid, paused=True)
+            child.terminate()
+            os.kill(child.pid, stage.signal.SIGCONT)
+            assert child.wait(timeout=5) == -stage.signal.SIGTERM
+
+        monkeypatch.setattr(stage, "_research_process", process)
+        monkeypatch.setattr(stage, "_research_idle_inventory", inventory)
+        monkeypatch.setattr(host, "_ctl", lambda *args: (
+            "KillMode=control-group\\nKillSignal=15\\nExecStop=\\nExecStopPost=\\nSendSIGHUP=no"
+        ).replace("\\n", "\n"))
+        if race:
+            with pytest.raises(RuntimeError, match="BIND_RESEARCH_QUEUE_BUSY"):
+                stage._research_stop(owner, child.pid, "a" * 64, stop, lambda: True,
+                                     lambda *args, **kwargs: None)
+            assert "stop" not in calls
+            assert child.poll() is None
+        else:
+            stage._research_stop(owner, child.pid, "a" * 64, stop, lambda: True,
+                                 lambda *args, **kwargs: None)
+            assert "stop" in calls
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
