@@ -111,6 +111,57 @@ def signed_read(identities: dict[str, str]) -> dict:
     return value
 
 
+def consumer_roots() -> dict[str, str]:
+    """Configured and loaded source identity only; service liveness is irrelevant."""
+    units = subprocess.run(
+        ['/usr/bin/systemctl', 'list-units', '--type=service', '--all',
+         '--no-legend', '--plain', '--no-pager'], env=ENV, capture_output=True,
+        text=True, timeout=10, check=True).stdout
+    result = {}
+    for line in units.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].startswith('cripta-'):
+            continue
+        unit = fields[0]
+        out = subprocess.run(
+            ['/usr/bin/systemctl', 'show', unit, '-p', 'WorkingDirectory',
+             '-p', 'MainPID', '--no-pager'], env=ENV, capture_output=True,
+            text=True, timeout=5, check=True).stdout
+        info = dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+        wd = info.get('WorkingDirectory', '')
+        if not wd.startswith('/srv/cripta/components/'):
+            continue
+        root = Path(wd)
+        review.protected_directory(root)
+        pid = int(info['MainPID'])
+        if pid:
+            need(Path('/proc', str(pid), 'cwd').resolve(strict=True) == root,
+                 'ADMISSION_CONSUMER_LOADED_ROOT')
+        # PID zero is an ordinary configured consumer, not a deletion blocker.
+        result[unit] = wd
+    need(0 < len(result) <= 100, 'ADMISSION_CONSUMER_ROOT_SET')
+    return result
+
+
+def consumer_source_inventory(roots: dict[str, str]) -> dict[str, str]:
+    """Detect source inventory drift; semantic classification is independently reviewed."""
+    tokens = (b'account_state_generations', b'trading_capacity_snapshots')
+    result = {}
+    for root in sorted(set(roots.values())):
+        for sub in ('operations', 'src'):
+            for p in (Path(root)/sub).rglob('*.py'):
+                need(not p.is_symlink() and p.is_file(), 'ADMISSION_CONSUMER_SOURCE_TYPE')
+                st = p.lstat()
+                need(st.st_uid == 0 and not st.st_mode & 0o022
+                     and st.st_size <= 2*1024**2, 'ADMISSION_CONSUMER_SOURCE_SIZE')
+                raw = p.read_bytes()
+                if any(token in raw for token in tokens):
+                    review.protected_directory(p.parent)
+                    result[str(p)] = source_hash(p)
+                    need(len(result) <= 2000, 'ADMISSION_CONSUMER_SOURCE_BOUND')
+    return result
+
+
 def consumer_contract(family: str, installed_sha: str) -> str:
     """Require independent reviewed dependency evidence for this exact plan.
 
@@ -121,7 +172,7 @@ def consumer_contract(family: str, installed_sha: str) -> str:
     """
     value = read_protected(CONSUMER_ROOT/(family+'.json'))
     need(set(value) == {'owner_decision', 'family', 'installed_sha', 'plan_sha256',
-                       'dependency_review_sha256', 'sources'}
+                       'dependency_review_sha256', 'roots', 'sources'}
          and value['owner_decision'] == OWNER_DECISION
          and value['family'] == family and value['installed_sha'] == installed_sha
          and value['plan_sha256'] == APPROVED[family][1],
@@ -130,6 +181,9 @@ def consumer_contract(family: str, installed_sha: str) -> str:
     need(HEX.fullmatch(value['dependency_review_sha256']) is not None
          and isinstance(value['sources'], dict) and 0 < len(value['sources']) <= 2000,
          'ADMISSION_CONSUMER_EVIDENCE')
+    roots = consumer_roots()
+    need(value['roots'] == roots and value['sources'] == consumer_source_inventory(roots),
+         'ADMISSION_CONSUMER_INVENTORY_DRIFT')
     for name, expected in sorted(value['sources'].items()):
         p = Path(name)
         need(p.is_absolute() and p.is_relative_to('/srv/cripta/components')
@@ -146,6 +200,7 @@ def write_once(path: Path, value: dict) -> None:
     need(len(raw) <= 128*1024, 'ADMISSION_CONTEXT_SIZE')
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o444)
     with os.fdopen(fd, 'wb') as f:
+        os.fchmod(f.fileno(), 0o444)
         f.write(raw)
         f.flush()
         os.fsync(f.fileno())
@@ -224,6 +279,7 @@ def run(path: Path, family: str) -> dict[str, Any]:
     review.protected_directory(JOB_ROOT)
     job = JOB_ROOT/family
     job.mkdir(mode=0o755)
+    os.chmod(job, 0o755)
     actor = pwd.getpwnam('postgres')
     journal = job/'journal'
     journal.mkdir(mode=0o700)

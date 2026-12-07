@@ -47,6 +47,32 @@ def test_review_does_not_supply_consumer_proof(monkeypatch):
 def test_consumer_proof_wrong_plan_fails_before_read(monkeypatch):
     monkeypatch.setattr(A, 'read_protected', lambda _: {
         'owner_decision': W.OWNER_DECISION, 'family': 'generation', 'installed_sha': 'c'*40,
-        'plan_sha256': '0'*64, 'dependency_review_sha256': 'e'*64, 'sources': {}})
+        'plan_sha256': '0'*64, 'dependency_review_sha256': 'e'*64, 'roots': {}, 'sources': {}})
     with pytest.raises(RuntimeError, match='ADMISSION_CONSUMER_SCOPE'):
+        A.consumer_contract('generation', 'c'*40)
+
+
+def test_configured_consumer_pid_zero_not_a_gate(monkeypatch):
+    from types import SimpleNamespace
+
+    responses = iter([
+        'cripta-observer.service loaded failed failed\n',
+        'WorkingDirectory=/srv/cripta/components/observer/releases/abc\nMainPID=0\n',
+    ])
+    monkeypatch.setattr(A.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=next(responses)))
+    monkeypatch.setattr(A.review, 'protected_directory', lambda _: None)
+    assert A.consumer_roots() == {
+        'cripta-observer.service': '/srv/cripta/components/observer/releases/abc'}
+
+
+def test_consumer_inventory_drift_refused(monkeypatch):
+    proof = {'owner_decision': W.OWNER_DECISION, 'family': 'generation',
+             'installed_sha': 'c'*40, 'plan_sha256': W.APPROVED['generation'][1],
+             'dependency_review_sha256': 'e'*64,
+             'roots': {'cripta-example.service': '/srv/cripta/components/example/releases/old'},
+             'sources': {'/srv/cripta/components/example/releases/old/worker.py': 'a'*64}}
+    monkeypatch.setattr(A, 'read_protected', lambda _: proof)
+    monkeypatch.setattr(A, 'consumer_roots', lambda: {
+        'cripta-example.service': '/srv/cripta/components/example/releases/new'})
+    with pytest.raises(RuntimeError, match='ADMISSION_CONSUMER_INVENTORY_DRIFT'):
         A.consumer_contract('generation', 'c'*40)
