@@ -58,12 +58,37 @@ MODE_REFERENCES = (
     ("strategy_entry.execution_dispatches", "position_mode_state_ref"),
     ("strategy_entry.execution_requests", "position_mode_state_ref"),
 )
+# Exact generation lineage in active private/recovery/entry/exit evidence.
+# Additional external evidence remains the responsibility of the independent Gate.
+GENERATION_JSON_REFERENCES = (
+    ("strategy_entry.p90l90_real_restart_bridges", "account_generations"),
+    ("runtime.position_lifecycle_events", "exact_ids"),
+    ("runtime.lifecycle_faults", "payload"),
+    ("runtime.recovered_closed_entry_cycles", "evidence"),
+    ("control.account_mutation_recovery_events", "evidence"),
+    ("control.pre_send_account_recovery_events", "evidence"),
+    ("control.live_arm_evidence", "evidence"),
+    ("control.live_arm_retirement_events", "evidence"),
+    ("control.real_readiness_operations", "progress_json"),
+    ("runtime.trade_lifecycle_events", "exact_ids"),
+    ("runtime.trade_lifecycle_events", "payload"),
+    ("runtime.effective_protection_evidence", "evidence"),
+    ("strategy_entry.entry_decisions", "payload"),
+    ("strategy_entry.execution_requests", "payload"),
+    ("strategy_entry.execution_dispatches", "payload"),
+    ("strategy_exit.exit_observations", "attributes"),
+    ("strategy_exit.exit_observations", "source_refs"),
+    ("strategy_exit.exit_decisions", "source_refs"),
+)
+GENERATION_ID_PATTERN = r"acctgen-[0-9a-f]{32}"
+
 SPECS = {
     "generation": Spec(
         "runtime.account_state_generations", "generation_id", "started_at",
         "x.state='COMPLETE' AND x.reason='periodic' AND x.error='' "
         "AND x.completed_at>=x.started_at AND x.completed_at<%(cutoff)s "
-        "AND x.positions_count=0 AND x.active_orders_count=0",
+        "AND x.positions_count=0 AND x.active_orders_count=0 "
+        "AND x.generation_id ~ '^acctgen-[0-9a-f]{32}$'",
         "y.account_ref=x.account_ref AND y.state='COMPLETE'",
         "x.account_ref='BYBIT:UNIFIED'", CAPACITY_REFERENCES, ("account_ref",),
     ),
@@ -132,13 +157,13 @@ def page_sql(family: str) -> str:
         for table, column in spec.references
     )
     if family == "generation":
-        # Restart bridge values may be nested; extract exact opaque ID tokens.
-        pins += """
-          UNION SELECT match[1]
-            FROM strategy_entry.p90l90_real_restart_bridges b
-            CROSS JOIN LATERAL regexp_matches(
-              b.account_generations::text,'(acctgen-[0-9a-f]{32})','g') AS match
-        """
+        # Extract tokens from known causal/recovery sources, including legacy rows.
+        pins += "".join(
+            f" UNION SELECT match[1] FROM {table} b "
+            f"CROSS JOIN LATERAL regexp_matches(b.{column}::text,"
+            f"'({GENERATION_ID_PATTERN})','g') AS match"
+            for table, column in GENERATION_JSON_REFERENCES
+        )
     if family == "mode":
         # Still-retained parent generations own their exact mode proof IDs.
         # Scan once per bounded page, not once for every candidate.
@@ -274,7 +299,7 @@ def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
     # Additional external pin owners are part of the independent Gate.
     owners = {table for table, _ in spec.references}
     if batch.family == "generation":
-        owners.add("strategy_entry.p90l90_real_restart_bridges")
+        owners.update(table for table, _ in GENERATION_JSON_REFERENCES)
     elif batch.family == "mode":
         owners.add("runtime.account_state_generations")
     for table in sorted(owners):
