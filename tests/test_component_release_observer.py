@@ -938,3 +938,21 @@ def test_stopped_status_projection_keeps_exact_terminal_fault():
         "state", "observer_ready", "source_commit", "observer_epoch_id",
         "trading_effect", "updated_at",
     }
+
+
+def test_repeat_successor_only_admits_observer_worker_delta():
+    plan = _generation_successor_plan()
+    prior = {**plan, "payload": plan["baseline"], "baseline": "8" * 40}
+    paths = {observer._WORKER, "tests/test_r06_pg_only_entry_runtime_470.py"}
+
+    def git_bytes(*args):
+        if args[0] == "diff":
+            return "\n".join(sorted(paths)).encode()
+        if args[1].endswith(":" + observer._REQUEST):
+            return json.dumps(prior).encode()
+        return b"same"
+
+    assert observer._successor_source_scope(plan, "2" * 40, git_bytes) == {observer._WORKER}
+    paths.add("src/bybit_workbench/universal_entry/p90l90_scoped_native_dispatch.py")
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+        observer._successor_source_scope(plan, "2" * 40, git_bytes)

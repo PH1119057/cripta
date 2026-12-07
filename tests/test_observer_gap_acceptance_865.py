@@ -469,3 +469,33 @@ def test_null_epoch_never_replaces_durable_lineage(stopped_predecessor, fault):
         del status["observer_epoch_id"]
     with pytest.raises(gap.GapEvidenceBlocked):
         check_stopped_predecessor(stopped_predecessor)
+
+
+def test_stopped_predecessor_accepts_actual_terminal_dispatch_expiry(stopped_predecessor):
+    status = stopped_predecessor[3]
+    terminal_seed_status(status)
+    status["reason"] = ("R06_PG_ONLY_BLOCKED:P90ScopedConsumerBlocked:"
+                        "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION")
+    check_stopped_predecessor(stopped_predecessor)
+
+
+def test_repeated_retained_successor_keeps_original_bootstrap(stopped_predecessor):
+    snapshot, initial, receipt, status, accepted_at = stopped_predecessor
+    newer = "f" * 40
+    for row in snapshot["rows"]:
+        row["consumer_release_commit"] = newer
+    receipt.update(
+        state="OBSERVER_RETAINED_RESUME_PASS", installed_commit=newer,
+        loaded_commit=newer, session=SESSION, original_cutover=T.isoformat(),
+        identity={"commit": newer, "pid": 43, "start_ticks": 200},
+        last_checkpoints=copy.deepcopy(snapshot["rows"]),
+    )
+    status["source_commit"] = newer
+    initial["rows"] = copy.deepcopy(snapshot["rows"])
+    initial["transitions"] = copy.deepcopy(snapshot["transitions"])
+    args = dict(session=SESSION, producer=PROD, payload=newer, accepted_at=accepted_at,
+                bootstrap_payload=NEW, start_intent_at=(T + timedelta(minutes=1)).isoformat())
+    gap.validate_stopped_predecessor(snapshot, initial, receipt, status, **args)
+    with pytest.raises(gap.GapEvidenceBlocked, match="FRESH_TRANSITION_LINEAGE_DRIFT"):
+        gap.validate_stopped_predecessor(snapshot, initial, receipt, status,
+                                        **{**args, "bootstrap_payload": newer})

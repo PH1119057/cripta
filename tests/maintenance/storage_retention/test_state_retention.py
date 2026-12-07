@@ -50,22 +50,24 @@ def test_postgres_parent_and_direct_pin_selection():
         conn.transaction(),
     ):
         assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
-        scopes = {"runtime", "strategy_entry", "research_context", "dispatcher_v2", "analytics"}
+        scopes = {
+            "runtime", "strategy_entry", "strategy_exit", "research_context",
+            "dispatcher_v2", "analytics", "control",
+        }
         for schema in scopes:
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
         # Existing CI fixture tables are restored by rollback.
-        refs: dict[str, set[str]] = {}
+        refs: dict[str, dict[str, str]] = {}
         for name, column in M.CAPACITY_REFERENCES + M.MODE_REFERENCES:
-            refs.setdefault(name, set()).add(column)
+            refs.setdefault(name, {})[column] = "text"
+        for name, column in M.GENERATION_JSON_REFERENCES:
+            refs.setdefault(name, {})[column] = "jsonb"
         for name, columns in refs.items():
             conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
-            fields = ",".join(f"{column} text" for column in sorted(columns))
+            fields = ",".join(f"{column} {kind}" for column, kind in sorted(columns.items()))
             conn.execute(f"CREATE TABLE {name} ({fields})")
         for spec in M.SPECS.values():
             conn.execute(f"DROP TABLE IF EXISTS {spec.table} CASCADE")
-        conn.execute("DROP TABLE IF EXISTS strategy_entry.p90l90_real_restart_bridges CASCADE")
-        conn.execute("CREATE TABLE strategy_entry.p90l90_real_restart_bridges "
-                     "(account_generations jsonb)")
         common = ("trading_account_id text,account_connector_id text,identity_status text")
         conn.execute("CREATE TABLE runtime.account_state_generations("
                      "generation_id text PRIMARY KEY,started_at timestamptz,"
@@ -82,12 +84,13 @@ def test_postgres_parent_and_direct_pin_selection():
                      "fresh_until timestamptz,account_ref text,product_category text,"
                      "instrument text,instrument_id text,position_mode text,position_idx int,"
                      + common + ")")
+        generations = {i: f"acctgen-{i:032x}" for i in range(1, 7)}
         for i in range(1, 7):
             t = datetime.fromtimestamp(i * 100, UTC)
             conn.execute(
                 "INSERT INTO runtime.account_state_generations VALUES("
                 "%s,%s,%s,'BYBIT:UNIFIED','COMPLETE','periodic','',0,0,%s::jsonb,"
-                "'a','c','PROVEN')", (f"g{i}", t, t, '{"LTCUSDT":"m3"}'))
+                "'a','c','PROVEN')", (generations[i], t, t, '{"LTCUSDT":"m3"}'))
             conn.execute(
                 "INSERT INTO dispatcher_v2.trading_capacity_snapshots VALUES("
                 "%s,%s,%s,'BYBIT:UNIFIED','HIGH','FRESH','NONE',0,0,'a','c','PROVEN')",
@@ -96,7 +99,15 @@ def test_postgres_parent_and_direct_pin_selection():
                 "INSERT INTO runtime.position_mode_states VALUES("
                 "%s,%s,%s,'BYBIT:UNIFIED','LINEAR','LTCUSDT','i','ONE_WAY',0,"
                 "'a','c','PROVEN')", (f"m{i}", t, t))
-        conn.execute("INSERT INTO runtime.capital_reservations VALUES('g3'),('c3')")
+        conn.execute("INSERT INTO runtime.capital_reservations VALUES(%s),('c3')",
+                     (generations[3],))
+        # Two different non-FK owners pin generation IDs, even without identity fields.
+        conn.execute("INSERT INTO runtime.position_lifecycle_events(exact_ids) "
+                     "VALUES(jsonb_build_object('account_generation_id',%s::text))",
+                     (generations[4],))
+        conn.execute("INSERT INTO runtime.lifecycle_faults(payload) "
+                     "VALUES(jsonb_build_object('recovery_generation_id',%s::text))",
+                     (generations[5],))
         conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
                      "VALUES('m4')")
         conn.execute(M.CAPACITY_TRIGGER_FUNCTION)
@@ -117,7 +128,7 @@ def test_postgres_parent_and_direct_pin_selection():
             M.schema_guard(conn, "capacity")
         M.schema_guard(conn, "capacity")
         cutoff = datetime.fromtimestamp(700, UTC)
-        for family, expected in (("generation", ("g2", "g4", "g5")),
+        for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):
             batch, rows = M.make_batch(
