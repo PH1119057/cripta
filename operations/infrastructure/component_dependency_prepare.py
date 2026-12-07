@@ -692,7 +692,8 @@ _NEXT_RECOVERY_LOCAL = _NEXT_COMMON_LOCAL + (
     "src/bybit_workbench/universal_exit/p90l90_real_v3.py",
 )
 
-# Staged only: no activation before owner-specific behavior and rollback gates.
+# Reviewed next-group scope. Eligibility is registered below only for owners
+# with the corresponding behavior and rollback probes.
 _NEXT_OWNERS = {
     "JOB_INTAKE": BindingOwner(
         "JOB_INTAKE", "cripta-job-intake.service", "job_intake",
@@ -1059,6 +1060,19 @@ _NEXT_MONITORS = frozenset({
     "RUNTIME_RECOVERY_SUPERVISOR",
 })
 _RECOVERY_JOURNAL = Path("/var/lib/cripta-runtime-recovery/ws_technical.json")
+_OWNERS.update({key: _NEXT_OWNERS[key] for key in _NEXT_MONITORS})
+
+
+def _next_monitor_neighbors(owner: BindingOwner) -> tuple[str, ...]:
+    # Preserve the complete observed cohort, including not-yet-migrated
+    # research services and the independent real-service broker.
+    units = set(_LATENCY_NEIGHBORS)
+    units.update(item.unit for item in _OWNERS.values())
+    units.update(item.unit for item in _NEXT_OWNERS.values())
+    units.add("cripta-real-service-broker.service")
+    units.discard(owner.unit)
+    _need(len(units) == 24, "BIND_NEXT_NEIGHBOR_SCOPE")
+    return tuple(sorted(units))
 
 
 def _next_monitor_status(owner: BindingOwner) -> dict[str, Any]:
@@ -1156,11 +1170,16 @@ def _next_monitor_sample(component: str, row: dict[str, Any], *, started: float,
               and len(protection["states"]) == protection["positions_checked"],
               "BIND_LIFECYCLE_AUDIT")
     else:
-        _need(row.get("state") == "VERIFIED_ACCOUNT_SCAN"
-              and row.get("trading_rights") == "NONE"
-              and counts("positions_seen", "exchange_positions_seen",
-                         "opened_faults", "resolved_faults")
-              and isinstance(row.get("protection_states"), dict),
+        # A complete DB scan can legitimately report UNKNOWN exposure.
+        # Do not use missing signed financial evidence as a technical gate.
+        verified = (row.get("state") == "VERIFIED_ACCOUNT_SCAN"
+                    and counts("positions_seen", "exchange_positions_seen",
+                               "opened_faults", "resolved_faults")
+                    and isinstance(row.get("protection_states"), dict))
+        degraded = (row.get("state") == "UNKNOWN" and counts("positions_seen")
+                    and isinstance(row.get("reasons"), list) and bool(row["reasons"])
+                    and all(isinstance(reason, str) for reason in row["reasons"]))
+        _need(row.get("trading_rights") == "NONE" and (verified or degraded),
               "BIND_SUB_LIFECYCLE_CYCLE")
     return int(stamp)
 
@@ -1199,8 +1218,7 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql",
             "AND a.status='ACTIVE' AND c.status='ACTIVE' AND c.retired_at IS NULL "
             "AND s.source='SIGNED_BYBIT_ACCOUNT_GET' AND s.evidence_status='VERIFIED' "
             "ORDER BY s.observed_at DESC LIMIT 1",(account,connector)).fetchone()
-        assert row is not None
-        out['signed']=[row[0],int(row[1]*1000),*row[2:]]
+        out['signed']=None if row is None else [row[0],int(row[1]*1000),*row[2:]]
     print(json.dumps(out))
 """
     result = subprocess.run([
@@ -1232,15 +1250,21 @@ def _next_monitor_accept(component: str, row: dict[str, Any], db: dict[str, Any]
     evidence = {k: db[k] for k in keys}
     if component == "ACCOUNT_LIFECYCLE_SUB":
         signed, old = db.get("signed"), baseline.get("signed")
-        _need(isinstance(signed, list) and len(signed) == 5
-              and all(type(v) is int and v >= 0 for v in signed)
-              and isinstance(old, list) and len(old) == 5
-              and signed[0] > old[0] and signed[1] >= int(started * 1000) - 1000
-              and 0 <= time.time() - signed[1] / 1000 <= 45
-              and signed[2] == row["exchange_positions_seen"]
-              and signed[3] == len(row["protection_states"])
-              and signed[4] <= signed[3], "BIND_SUB_LIFECYCLE_SIGNED_READ")
-        evidence["signed_snapshot_id"] = signed[0]
+        _need(old is None or (isinstance(old, list) and len(old) == 5
+                              and isinstance(signed, list) and len(signed) == 5
+                              and signed[0] >= old[0]), "BIND_SUB_LIFECYCLE_HISTORY")
+        if row["state"] == "VERIFIED_ACCOUNT_SCAN":
+            _need(isinstance(signed, list) and len(signed) == 5
+                  and all(type(v) is int and v >= 0 for v in signed)
+                  and signed[0] > (old[0] if old is not None else 0)
+                  and signed[1] >= int(started * 1000) - 1000
+                  and 0 <= time.time() - signed[1] / 1000 <= 45
+                  and signed[2] == row["exchange_positions_seen"]
+                  and signed[3] == len(row["protection_states"])
+                  and signed[4] <= signed[3], "BIND_SUB_LIFECYCLE_SIGNED_READ")
+            evidence["signed_snapshot_id"] = signed[0]
+        else:
+            evidence["signed_read"] = "DEGRADED_NOT_VERIFIED"
     return {"db": evidence, "state": row.get("state", row.get("evidence", {}).get("status")),
             "open_position_processing": "NOT_CLAIMED_HERE",
             "financial_readiness": "NOT_CHECKED_HERE"}
@@ -2080,6 +2104,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             "cripta-runtime-recovery-supervisor.service",
             "cripta-dns-override.service", "systemd-resolved.service",
         )
+    if owner.component in _NEXT_MONITORS:
+        neighbors_to_preserve = _next_monitor_neighbors(owner)
     source_check()
     digest = plan["dependency_digest"]
     _need(dependency == _COMPONENTS / "dependencies" / digest, "BIND_PACKAGE_SCOPE")
@@ -2478,6 +2504,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
           and _unit_bytes(owner, prior) == prior
           and (backup / "prior.service").read_bytes() == prior, "BIND_ADMISSION_DRIFT")
     check_neighbors()
+    if owner.component in _NEXT_MONITORS:
+        _next_monitor_sample(owner.component, _next_monitor_status(owner),
+                             started=time.time() - 45, previous=0, baseline=prior_status)
     try:
         record("DEPLOY_STOP_INTENT")
         _ctl("stop", owner.unit)

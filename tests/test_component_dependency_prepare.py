@@ -675,7 +675,7 @@ def test_loaded_entry_match_uses_actual_linux_procfs_null_bytes():
 
 
 # The next six owners use distinct real predecessor layouts. They remain
-# unselectable until their component-specific behavior/rollback probes exist.
+# selectable only when their component-specific behavior/rollback probes exist.
 _NEXT_LAYOUT_CASES = (
     ("JOB_INTAKE", "research/server/jobs", "cripta-job-intake.service", "intake.py",
      "f93c7d290ee21f1141f1ddf9b304e9497c81def463a1f0a60a6c68415187c1ae", "research"),
@@ -751,7 +751,7 @@ def test_next_group_exact_predecessor_layout_preserves_unit_contract(
                 ("Environment=PYTHONPATH=" + pythonpath).encode(),
                 b"Environment=PYTHONPATH=/foreign"),
                 Path("/candidate"), Path("/bundle"))
-    assert component not in stage._OWNERS
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
 
 
 def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
@@ -769,11 +769,11 @@ def test_nested_entry_sibling_import_scope_requires_sealed_sibling():
     ("LIFECYCLE_SUPERVISOR", 115), ("ACCOUNT_LIFECYCLE_SUB", 112),
     ("RUNTIME_RECOVERY_SUPERVISOR", 128),
 ])
-def test_staged_owner_closure_is_exact_unique_and_not_selectable(component, count):
+def test_next_owner_closure_is_exact_unique_and_admission_scoped(component, count):
     owner = stage._NEXT_OWNERS[component]
     assert len(owner.local_sources) == len(set(owner.local_sources)) == count
     assert owner.entry not in owner.local_sources
-    assert component not in stage._OWNERS
+    assert (component in stage._OWNERS) == (component in stage._NEXT_MONITORS)
     if component == "RUNTIME_RECOVERY_SUPERVISOR":
         assert "operations/monitoring/sub_ws_technical_recovery_adapter.py" in owner.local_sources
     assert all(not Path(p).is_absolute() and ".." not in Path(p).parts
@@ -914,3 +914,38 @@ def test_next_sub_lifecycle_requires_new_committed_signed_snapshot(monkeypatch):
     with pytest.raises(RuntimeError, match="BIND_NEXT_HISTORY"):
         stage._next_monitor_accept(component, row, {**db, "faults": 1}, before,
                                    started=now - 1)
+
+
+@pytest.mark.parametrize("component", sorted(stage._NEXT_MONITORS))
+def test_next_monitor_preserves_all_other_owners(component):
+    owner = stage._OWNERS[component]
+    neighbors = stage._next_monitor_neighbors(owner)
+    assert len(neighbors) == len(set(neighbors)) == 24
+    assert owner.unit not in neighbors
+    assert "cripta-job-intake.service" in neighbors
+    assert "cripta-job-runner.service" in neighbors
+    assert "cripta-universal-exit-consumer.service" in neighbors
+    assert "cripta-real-service-broker.service" in neighbors
+
+
+def test_next_sub_lifecycle_degraded_scan_does_not_gate_technical_acceptance(monkeypatch):
+    now = 1796604000.0
+    monkeypatch.setattr(stage.time, "time", lambda: now)
+    component = "ACCOUNT_LIFECYCLE_SUB"
+    row = {"file_mtime_ms": int(now * 1000), "state": "UNKNOWN", "positions_seen": 0,
+           "observed_at": stage.datetime.fromtimestamp(now, UTC).isoformat(),
+           "trading_rights": "NONE", "reasons": ["EXCHANGE_READ_UNAVAILABLE"]}
+    assert stage._next_monitor_sample(component, row, started=now - 1, previous=0,
+                                      baseline=row) == int(now * 1000)
+    db = {"events": 10, "faults": 2, "signed": None}
+    result = stage._next_monitor_accept(component, row, db, db, started=now - 1)
+    assert result["db"]["signed_read"] == "DEGRADED_NOT_VERIFIED"
+    assert result["financial_readiness"] == "NOT_CHECKED_HERE"
+    with pytest.raises(RuntimeError, match="BIND_SUB_LIFECYCLE_CYCLE"):
+        stage._next_monitor_sample(component, {**row, "reasons": []}, started=now - 1,
+                                   previous=0, baseline=row)
+
+
+def test_research_workers_stay_out_of_admission_until_quiescence_proof():
+    for key in ("JOB_INTAKE", "JOB_RUNNER"):
+        assert key not in stage._OWNERS
