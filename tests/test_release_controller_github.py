@@ -452,3 +452,62 @@ def test_maintenance_workflow_name_and_control_char_boundary(monkeypatch):
         with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
             github.component_maintenance_advance(TARGET, HEAD)
 
+
+
+def test_auth_get_uses_distinct_non_secret_ledger_identity(tmp_path, monkeypatch):
+    # An artificial credential, never a real GitHub token.
+    dummy = "github_pat_" + "A" * 40
+    monkeypatch.setattr(github, "_read_github_pat", lambda: dummy)
+    ledger = github.OperationLedger(tmp_path / "operations.sqlite3")
+    github.configure_operation_ledger(ledger)
+    seen = []
+    def read(path, params=None, *, observe=None, read_pat=None):
+        seen.append((path, read_pat))
+        observe(github.ToolResult(http_status=200, host_reached="YES",
+                                  request_id="abc", returncode=0))
+        return {"sha": TARGET}
+    monkeypatch.setattr(github, "_get_json_http", read)
+    try:
+        assert github._get_json("/commits/main") == {"sha": TARGET}
+        assert seen == [("/commits/main", dummy)]
+        payload = {"method": "GET", "path": "/commits/main", "params": {}}
+        operation = github.OperationSpec(
+            logical_id="github-auth-get:" + github.safe_payload_hash(payload),
+            tool="urllib.request.urlopen", surface="github-public-api",
+            actor="root:github-read-only", transport="https", encoding="json",
+            credential_ref="release-controller-pat", side_effect="READ_ONLY", payload=payload,
+        )
+        assert github._authenticated_github_get(operation)
+        assert not github._public_github_get(operation)
+        assert ledger.state(operation)["result"] == "COMPLETED"
+        assert dummy.encode() not in ledger.path.read_bytes()
+    finally:
+        github.configure_operation_ledger(None)
+
+
+def test_auth_get_does_not_fall_back_on_failure(monkeypatch):
+    dummy = "github_pat_" + "A" * 40
+    monkeypatch.setattr(github, "_read_github_pat", lambda: dummy)
+    calls = []
+    def read(path, params=None, *, read_pat=None):
+        calls.append(read_pat)
+        raise github.GitHubEvidenceError("GITHUB_HTTP_401")
+    monkeypatch.setattr(github, "_get_json_http", read)
+    with pytest.raises(github.GitHubEvidenceError, match="GITHUB_HTTP_401"):
+        github._get_json("/commits/main")
+    assert calls == [dummy]
+
+
+def test_credential_invalid_permissions_and_symlink(tmp_path, monkeypatch):
+    # No root-owned test file required: a group-readable secret is always rejected.
+    path = tmp_path / "read.pat"
+    monkeypatch.setattr(github, "_GITHUB_PAT", path)
+    assert github._read_github_pat() is None
+    path.write_text("github_pat_" + "A" * 40)
+    path.chmod(0o644)
+    with pytest.raises(github.GitHubEvidenceError, match="GITHUB_READ_CREDENTIAL_PERMISSIONS"):
+        github._read_github_pat()
+    path.unlink()
+    path.symlink_to(tmp_path / "absent")
+    with pytest.raises(github.GitHubEvidenceError, match="GITHUB_READ_CREDENTIAL_PERMISSIONS"):
+        github._read_github_pat()
