@@ -99,6 +99,13 @@ def dashboard_command(root: Path, dependency: Path | None = None) -> list[str]:
     return [str(dependency / LAUNCHER), "-B", "-S", "-P", entry]
 
 
+def operator_command(root: Path, dependency: Path | None, action: str) -> list[str]:
+    if dependency is None:
+        return ["/usr/local/libexec/cripta-gateway-prearm", action]
+    return [str(dependency / LAUNCHER), "-B", "-S", "-P",
+            str(root / "operations/infrastructure/gateway_prearm_operator.py"), action]
+
+
 def loader_argv(dependency: Path, command: list[str]) -> list[str]:
     launcher = str(dependency / LAUNCHER)
     require(len(command) >= 5 and command[:4] == [launcher, "-B", "-S", "-P"],
@@ -116,8 +123,19 @@ def unit_bytes(template: bytes, root: Path, dependency: Path | None, *,
     require(len(template) <= 16384 and b"@GATEWAY_ROOT@" in template,
             "GATEWAY_DEPENDENCY_UNIT_TEMPLATE")
     raw = template.replace(b"@GATEWAY_ROOT@", os.fsencode(root))
-    if not dashboard or dependency is None:
+    if dependency is None:
         return raw
+    if not dashboard:
+        prior = ("ExecStart=" + " ".join(operator_command(root, None, "%i")) + "\n").encode()
+        selected = (
+            "ExecStart=" + " ".join(operator_command(root, dependency, "%i")) + "\n"
+        ).encode()
+        require(raw.count(prior) == 1
+                and [x for x in raw.splitlines() if x.startswith(b"ExecStart=")] == [prior[:-1]],
+                "GATEWAY_DEPENDENCY_OPERATOR_SCOPE")
+        result = raw.replace(prior, selected)
+        require(result.replace(selected, prior) == raw, "GATEWAY_DEPENDENCY_OPERATOR_DELTA")
+        return result
     prior = ("ExecStart=" + " ".join(dashboard_command(root)) + "\n").encode()
     selected = ("ExecStart=" + " ".join(dashboard_command(root, dependency)) + "\n").encode()
     old_env = ("Environment=PYTHONPATH=" + pythonpath(root) + "\n").encode()

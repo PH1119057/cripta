@@ -20,7 +20,7 @@ from bybit_workbench.component_identity_planner import (
 from bybit_workbench.gateway_delta_865 import observe_delta
 from bybit_workbench.gateway_dependency_binding import (
     DEPLOY_SCHEMA, RETAINED_DEPLOY, PYTHON, bundle_path, dashboard_command,
-    dependency_records, loader_argv, pythonpath, unit_bytes, verify_interpreter,
+    dependency_records, loader_argv, operator_command, pythonpath, unit_bytes, verify_interpreter,
     verify_loaded,
 )
 from bybit_workbench.gateway_live_components import (
@@ -100,8 +100,8 @@ def effective_units(root: Path, dependency: Path | None = None) -> dict[str, dic
                      "CRIPTA_UNIVERSAL_ENTRY_SOURCE": str(root / "src")}
     for unit, args in (
         ("cripta-dashboard.service", dashboard_command(root, dependency)),
-        ("cripta-gateway-prearm@check.service", [str(OPERATOR), "check"]),
-        ("cripta-gateway-prearm@evidence.service", [str(OPERATOR), "evidence"]),
+        ("cripta-gateway-prearm@check.service", operator_command(root, dependency, "check")),
+        ("cripta-gateway-prearm@evidence.service", operator_command(root, dependency, "evidence")),
     ):
         dashboard = unit == "cripta-dashboard.service"
         props = _effective_properties(unit)
@@ -260,11 +260,11 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
     dependency = verify_interpreter(root, row)
     deploy = checked_seal(read_root_file(DEPLOY, gid=gid(), mode=0o640))
     validate_deploy(deploy, root, manifest_hash, row)
-    wrapper = read_root_file(OPERATOR, gid=0, mode=0o755)
+    local_wrapper = root / "operations/infrastructure/gateway_prearm_operator.py"
+    wrapper = (read_root_file(OPERATOR, gid=0, mode=0o755) if dependency is None
+               else read_root_file(local_wrapper, gid=gid(), mode=0o440))
     require(digest(wrapper) == deploy.get("operator_sha256")
-            and wrapper == (root / "operations/infrastructure/"
-                                  "gateway_prearm_operator.py").read_bytes(),
-            "GATEWAY_OPERATOR_DRIFT")
+            and wrapper == local_wrapper.read_bytes(), "GATEWAY_OPERATOR_DRIFT")
     command = dashboard_command(root, dependency)
     loaded = check_loaded(unit="cripta-dashboard.service", root=root,
                           script=DASHBOARD_REL, cohort=GLOBAL, component=None,
