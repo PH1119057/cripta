@@ -63,7 +63,9 @@ def _digest(raw: bytes) -> str:
 def _parse(raw: bytes) -> dict[str, Any]:
     try:
         value = json.loads(raw)
-        _need(isinstance(value, dict) and _canonical(value) == raw, "FORMAT")
+        if not isinstance(value, dict):
+            raise RuntimeRegistryBlocked("BLOCKED_INPUT_CONTRACT:REGISTRY_FORMAT")
+        _need(_canonical(value) == raw, "FORMAT")
     except (ValueError, TypeError, UnicodeError) as exc:
         raise RuntimeRegistryBlocked("BLOCKED_INPUT_CONTRACT:REGISTRY_FORMAT") from exc
     return value
@@ -127,6 +129,7 @@ def _projection(raw: bytes, release: ComponentRelease) -> tuple[
           "MEMBER_DIGEST")
     _need(len({m["generation_id"] for m in members}) == len(members)
           and exact in members, "MEMBER_DIGEST")
+    assert isinstance(state, str)
     return raw_receipt, tuple(members), state
 
 

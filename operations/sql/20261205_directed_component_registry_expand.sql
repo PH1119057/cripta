@@ -398,7 +398,7 @@ BEGIN
     END IF;
     -- Serialize provisioning under the same bounded database control lock
     -- namespace, independently of caller-supplied role names.
-    PERFORM pg_advisory_xact_lock(190122, 20261205);
+    PERFORM pg_advisory_xact_lock(1358431501, 865);
     role_name := ('cripta_registry_' || lower(p_component))::name;
     SELECT oid INTO role_oid FROM pg_roles WHERE rolname = role_name;
     SELECT oid INTO reader_oid FROM pg_roles
