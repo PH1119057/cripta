@@ -2765,7 +2765,14 @@ def _native_sample(row: dict[str, Any], *, commit: str, now: float,
           and isinstance(active.get("session"), str)
           and re.fullmatch(r"[0-9a-f]{32}", active["session"]) is not None
           and (session is None or active["session"] == session), "BIND_NATIVE_OWNER")
-    opened, latest = _native_time(active["opened"]), _native_time(active["last"])
+    opened = _native_time(active["opened"])
+    _need("last" in active, "BIND_NATIVE_TIME")
+    if active["last"] is None:
+        # _session_start commits ACTIVE before the first accepted native frame.
+        # This is pending only at startup, never a successful runtime sample.
+        _need(row.get("cursors") == {}, "BIND_NATIVE_FIRST_EVENT_INCONSISTENT")
+        raise RuntimeError("COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_FIRST_EVENT_PENDING")
+    latest = _native_time(active["last"])
     _need(opened <= latest and -2 <= now - latest < 90, "BIND_NATIVE_FRESHNESS")
     cursors = row.get("cursors")
     _need(isinstance(cursors, dict) and set(cursors) == _NATIVE_SYMBOLS,
@@ -3113,6 +3120,17 @@ def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool
     return identity
 
 
+_NATIVE_STARTUP_PENDING = frozenset({
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_OWNER",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_SET",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_FRESHNESS",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_FRESHNESS",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION_FRESHNESS",
+    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_FIRST_EVENT_PENDING",
+})
+
+
 def _native_retry_checkpoint(
     plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, prior: bytes, candidate: bytes,
@@ -3314,6 +3332,7 @@ def _bind_native_dependency_locked(
                 raise
             return
         deadline = time.monotonic() + timing.startup_seconds
+        pending_codes: set[str] = set()
         while time.monotonic() < deadline:
             try:
                 first = _native_successor(_native_db(dependency, terminal["session"]),
@@ -3322,16 +3341,18 @@ def _bind_native_dependency_locked(
                 record("NATIVE_SUCCESSOR_PROVEN", epoch=first)
                 return
             except RuntimeError as exc:
-                if str(exc) not in {
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_OWNER",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_SET",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_FRESHNESS",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_CURSOR_FRESHNESS",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_NATIVE_PUBLICATION_FRESHNESS",
-                }:
+                code = str(exc)
+                if code not in _NATIVE_STARTUP_PENDING:
+                    if re.fullmatch(
+                        r"(?:COMPONENT_DEPENDENCY_PREPARE_)?BIND_NATIVE_[A-Z0-9_]{1,80}", code,
+                    ):
+                        record("NATIVE_SUCCESSOR_FAILURE", code=code)
                     raise
+                if code not in pending_codes:
+                    record("NATIVE_SUCCESSOR_WAIT", code=code)
+                    pending_codes.add(code)
                 time.sleep(timing.startup_poll_seconds)
+        record("NATIVE_SUCCESSOR_TIMEOUT", pending_codes=sorted(pending_codes))
         raise RuntimeError("BIND_NATIVE_STARTUP_TIMEOUT")
 
     class NativeDependencyBindings(FullUnitComponentBindings):
