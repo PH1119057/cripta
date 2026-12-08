@@ -121,7 +121,8 @@ def test_postgres_parent_and_direct_pin_selection():
         for _, column in M.GENERATION_JSON_REFERENCES:
             original = original.replace(f" WHERE strpos(b.{column}::text,'acctgen-')>0", "")
         assert original != optimized
-        assert conn.execute(optimized, params).fetchall() == conn.execute(original, params).fetchall()
+        assert conn.execute(optimized, params).fetchall() == conn.execute(
+            original, params).fetchall()
         conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
                      "VALUES('m4')")
         conn.execute(M.CAPACITY_TRIGGER_FUNCTION)
