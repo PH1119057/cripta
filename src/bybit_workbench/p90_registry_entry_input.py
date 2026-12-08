@@ -21,7 +21,11 @@ from typing import Any
 
 from .component_compatibility_registry import ComponentRelease
 from .component_identity_planner import read_root_file
-from .component_registry_runtime import RuntimeReceiptReader, RuntimeRegistryBlocked, RuntimeSelection
+from .component_registry_runtime import (
+    RuntimeReceiptReader,
+    RuntimeRegistryBlocked,
+    RuntimeSelection,
+)
 from .gateway_dependency_binding import verify_loaded
 from .p90_r06_directed_input import (
     DirectedCheckpointBlocked,
@@ -136,7 +140,9 @@ class EntryCheckpointReader:
         self.reason = "BLOCKED_INPUT_CONTRACT:REGISTRY_NOT_READY"
 
     @classmethod
-    def production(cls, *, account_kind: str, account: str, entrypoint: Path) -> EntryCheckpointReader:
+    def production(
+        cls, *, account_kind: str, account: str, entrypoint: Path,
+    ) -> EntryCheckpointReader:
         _need(account_kind in ("MAIN", "SUB"), "ENTRY_SCOPE")
         component = "ENTRY_" + account_kind
         unit = ("cripta-universal-entry-consumer.service" if account_kind == "MAIN"

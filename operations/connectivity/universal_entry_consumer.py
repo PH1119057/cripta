@@ -1681,7 +1681,7 @@ def run_once(
                 trading_account_id=route.trading_account_id,
                 account_connector_id=route.account_connector_id,
                 loaded_release_commit=LOADED_RELEASE_COMMIT,
-                **({"checkpoint_reader": checkpoint_reader} if checkpoint_reader is not None else {}),
+                checkpoint_reader=checkpoint_reader,
                 now=current,
             )
         except R06FinancialPromotionBlocked as exc:
@@ -1737,7 +1737,7 @@ def run_once(
                 trading_account_id=route.trading_account_id,
                 account_connector_id=route.account_connector_id,
                 loaded_release_commit=LOADED_RELEASE_COMMIT,
-                **({"checkpoint_reader": checkpoint_reader} if checkpoint_reader is not None else {}),
+                checkpoint_reader=checkpoint_reader,
                 now=current,
             )
         except R06FinancialPromotionBlocked as exc:

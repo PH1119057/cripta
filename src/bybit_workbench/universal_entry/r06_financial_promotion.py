@@ -369,7 +369,8 @@ def sync_disarmed_baseline(
     if _gate_enabled(connection):
         return "GATE_ARMED_NO_BASELINE_CHANGE"
     bundle, binding = route
-    session, frame, index, publication = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
+    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint
+    session, frame, index, publication = checkpoint(
         connection,
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
@@ -425,7 +426,8 @@ def require_disarmed_baseline(
     if route is None:
         raise R06FinancialPromotionBlocked("R06_FINANCIAL_ACCOUNT_ROUTE_MISSING")
     bundle, binding = route
-    source = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
+    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint
+    source = checkpoint(
         connection,
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
@@ -522,7 +524,8 @@ def promote_next(
     if not _gate_enabled(connection):
         return "EXECUTION_GATE_DISARMED"
     bundle, binding = route
-    source = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
+    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint
+    source = checkpoint(
         connection, bundle=bundle,
         loaded_release_commit=loaded_release_commit, lock=True,
     )
