@@ -2558,7 +2558,8 @@ def _parse_native_dependency_request(raw: bytes) -> dict[str, Any]:
         "source_commit", "source_sha256", "source_manifest_sha256",
         "source_tree_sha256", "source_entry_count", "prior_unit_sha256",
     }
-    _need(len(raw) <= 4096 and isinstance(row, dict) and set(row) == required
+    _need(len(raw) <= 4096 and isinstance(row, dict)
+          and set(row) in (required, required | {"retry_of", "retry_reviewed_main"})
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "BIND_SEALED_DEPENDENCY_MARKET_SOURCE"
           and row["component"] == "MARKET_SOURCE"
@@ -2572,6 +2573,11 @@ def _parse_native_dependency_request(raw: bytes) -> dict[str, Any]:
         _need(isinstance(row[key], str)
               and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
               "BIND_NATIVE_REQUEST_IDENTITY")
+    if "retry_of" in row:
+        for key, length in (("retry_of", 64), ("retry_reviewed_main", 40)):
+            _need(isinstance(row[key], str)
+                  and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+                  "BIND_NATIVE_RETRY_IDENTITY")
     return row
 
 
@@ -2661,6 +2667,7 @@ def _native_artifact(root: Path, plan: dict[str, Any], *, uid: int = 0,
 _NATIVE_DB_PROBE = r'''
 import json,sys,psycopg
 previous=sys.argv[1] or None
+previous_publication_id=int(sys.argv[2]) if sys.argv[2] else None
 with psycopg.connect(
     "dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
     options="-c default_transaction_read_only=on -c statement_timeout=7000",
@@ -2687,11 +2694,14 @@ with psycopg.connect(
             frame_number,frame_index,exchange_sequence,exec_id,accepted_at
             FROM analytics.native_public_trade_source_cursors
             WHERE source_session_id=%s AND market_source_id=%s""",(epoch,source)).fetchall()}
-    def publication(epoch):
-        row=db.execute("""SELECT publication_id,producer_release_commit,as_of_second,
+    def publication(epoch, exact_id=None):
+        query="""SELECT publication_id,producer_release_commit,as_of_second,
             publication_status FROM analytics.market_publications
-            WHERE market_source_id=%s AND source_session_id=%s
-            ORDER BY as_of_second DESC LIMIT 1""",(source,epoch)).fetchone()
+            WHERE market_source_id=%s AND source_session_id=%s"""
+        if exact_id is None:
+            row=db.execute(query+" ORDER BY as_of_second DESC LIMIT 1",(source,epoch)).fetchone()
+        else:
+            row=db.execute(query+" AND publication_id=%s",(source,epoch,exact_id)).fetchone()
         return dict(zip(("id","commit","at","status"),row)) if row else None
     active=session(sessions[0]) if len(sessions)==1 else None
     old=session(db.execute("""SELECT source_session_id,producer_release_commit,state,
@@ -2702,14 +2712,18 @@ with psycopg.connect(
         "cursors":cursors(active["session"]) if active else {},
         "publication":publication(active["session"]) if active else None,
         "previous":old,"previous_cursors":cursors(previous) if old else {},
-        "previous_publication":publication(previous) if old else None},
+        "previous_publication":publication(previous,previous_publication_id) if old else None},
         default=lambda v:v.isoformat(),sort_keys=True))
 '''
 
 
-def _native_db(dependency: Path, previous: str | None = None) -> dict[str, Any]:
+def _native_db(dependency: Path, previous: str | None = None, *,
+               previous_publication_id: int | None = None) -> dict[str, Any]:
     _need(previous is None or re.fullmatch(r"[0-9a-f]{32}", previous) is not None,
           "BIND_NATIVE_SESSION_ID")
+    _need(previous_publication_id is None or (previous is not None
+          and type(previous_publication_id) is int and previous_publication_id > 0),
+          "BIND_NATIVE_PUBLICATION_ID")
     result = subprocess.run([
         "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
         "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
@@ -2717,7 +2731,7 @@ def _native_db(dependency: Path, previous: str | None = None) -> dict[str, Any]:
         "--property=ProtectHome=yes", "--property=TimeoutStartSec=20", "/usr/bin/env",
         "PYTHONPATH=" + str(dependency / "usr/lib/python3.12/site-packages"),
         str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", _NATIVE_DB_PROBE,
-        previous or "",
+        previous or "", str(previous_publication_id) if previous_publication_id is not None else "",
     ], capture_output=True, text=True, timeout=25,
        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
     _need(result.returncode == 0, "BIND_NATIVE_DB")
@@ -3099,6 +3113,44 @@ def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool
     return identity
 
 
+def _native_retry_checkpoint(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, prior: bytes, candidate: bytes,
+) -> str | None:
+    """A new reviewed request may follow only the exact durable verified rollback."""
+    import component_release_host as host
+
+    if "retry_of" not in plan:
+        return None
+    old_key = plan["retry_of"]
+    old_main = plan["retry_reviewed_main"]
+    git_bytes("merge-base", "--is-ancestor", old_main, reviewed_main)
+    old_raw = git_bytes("show", old_main + ":operations/infrastructure/component_release_request.json")
+    _need(dep.digest(old_raw) == old_key, "BIND_NATIVE_RETRY_REQUEST_DIGEST")
+    old_plan = _parse_native_dependency_request(old_raw)
+    _need({k: v for k, v in old_plan.items() if k not in ("retry_of", "retry_reviewed_main")}
+          == {k: v for k, v in plan.items() if k not in ("retry_of", "retry_reviewed_main")},
+          "BIND_NATIVE_RETRY_SCOPE")
+    old_journal = state_root / ("dependency-bind-" + old_key + ".jsonl")
+    host._protected(old_journal)
+    journal_raw = old_journal.read_bytes()
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    _need(bool(events) and events[0].get("phase") == "ADMISSION"
+          and events[0].get("request_sha256") == old_key
+          and events[0].get("reviewed_main") == old_main
+          and events[-1].get("phase") == "COMPONENT_ROLLBACK_VERIFIED",
+          "BIND_NATIVE_RETRY_ROLLBACK")
+    old_backup = backup_root / ("dependency-bind-" + old_key)
+    host._protected(old_backup, directory=True)
+    host._protected(old_backup / "manifest.json")
+    manifest = (old_backup / "manifest.json").read_bytes()
+    _need(dep.digest(manifest) == events[0].get("manifest_sha256"),
+          "BIND_NATIVE_RETRY_BACKUP")
+    host._verify_rollback_checkpoint(old_backup, manifest,
+                                     {"prior.service": prior, "candidate.service": candidate})
+    return dep.digest(journal_raw)
+
+
 def _bind_native_dependency_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -3142,6 +3194,10 @@ def _bind_native_dependency_locked(
         return "COMPONENT_ALREADY_ACCEPTED"
 
     _need(_unit_file(owner.unit_path) == prior, "BIND_NATIVE_PRIOR_BINDING")
+    retry_journal = _native_retry_checkpoint(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, prior=prior, candidate=candidate,
+    )
     _native_import_parity(root, dependency, commit)
     _native_retention_restored()
     pid = int(host._unit(_NATIVE_UNIT)["MainPID"])
@@ -3155,6 +3211,7 @@ def _bind_native_dependency_locked(
         "request_sha256": key, "reviewed_main": reviewed_main, "source_commit": commit,
         "artifact_sha256": dep.digest(artifact), "dependency_digest": dependency.name,
         "prior_process": identity, "prior_epoch": initial, "neighbors": neighbors,
+        "retry_journal_sha256": retry_journal,
         "timing": timing.receipt(), "migrations": "NONE",
     })
     for name, data in {**bindings, "manifest.json": proof}.items():
@@ -3243,10 +3300,18 @@ def _bind_native_dependency_locked(
             return
         if first is not None:
             assert current is not None
-            current = _native_stability_sample(
-                _native_db(dependency, terminal["session"]), terminal, current,
-                terminal_ended=terminal_ended, commit=commit, now=time.time(),
-            )
+            try:
+                current = _native_stability_sample(
+                    _native_db(dependency, terminal["session"],
+                               previous_publication_id=terminal["publication"]["id"]),
+                    terminal, current, terminal_ended=terminal_ended, commit=commit, now=time.time(),
+                )
+            except RuntimeError as exc:
+                code = str(exc)
+                if re.fullmatch(r"(?:COMPONENT_DEPENDENCY_PREPARE_)?BIND_NATIVE_[A-Z0-9_]{1,80}",
+                                code):
+                    record("NATIVE_STABILITY_FAILURE", code=code)
+                raise
             return
         deadline = time.monotonic() + timing.startup_seconds
         while time.monotonic() < deadline:
