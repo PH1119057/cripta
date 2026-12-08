@@ -253,3 +253,46 @@ def test_prepare_precedes_receipt_and_result(monkeypatch, tmp_path):
     assert result['phase'] == 'BATCH_COMMIT_OBSERVED'
     assert sha == 'b'*64
     assert events == ['start', 'prepare', 'signed_and_publish', 'result']
+
+
+def test_retire_lock_attempt_requires_exact_readback_and_empty_journal(tmp_path, monkeypatch):
+    import json
+    import os
+    from types import SimpleNamespace
+
+    job = tmp_path / 'generation'
+    job.mkdir()
+    journal = job / 'journal'
+    journal.mkdir(mode=0o700)
+    approval = {'plan_sha256': 'a'*64, 'batch_sha256': 'b'*64}
+    context = {'plan_sha256': 'a'*64}
+    receipt = {**approval, 'policy_sha256': digest(approval)}
+    for name, value in (('approval', approval), ('context', context), ('receipt', receipt)):
+        (job/(name+'.json')).write_text(json.dumps(value))
+    report = dict(family='generation', table='t', page_sha256='c'*64,
+                  batch_sha256='b'*64, plan={'rows': [1, 2]}, plan_sha256='a'*64,
+                  db_evidence={'financial': 0}, authorized=False)
+    monkeypatch.setattr(A.review, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(A.pwd, 'getpwnam',
+                        lambda _: SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid()))
+    monkeypatch.setattr(A, 'read_protected', lambda p: json.loads(p.read_text()))
+    (journal/'pending.json').write_text('pending')
+    with pytest.raises(RuntimeError, match='RETRY_JOURNAL'):
+        A.retire_lock_attempt(job, approval, context, report, report)
+    (journal/'pending.json').unlink()
+    with pytest.raises(RuntimeError, match='RETRY_PAGE_DRIFT'):
+        A.retire_lock_attempt(job, approval, context, report, dict(report, plan={}))
+    assert job.exists()
+    sha = A.retire_lock_attempt(job, approval, context, report, report)
+    archived = tmp_path / ('generation-reconciled-'+sha)
+    assert not job.exists() and archived.is_dir()
+    assert json.loads((archived/'receipt.json').read_text()) == receipt
+    assert json.loads((archived/'reconciled.json').read_text())['journal_pending'] is False
+
+
+def test_budget_never_extends_deadline(monkeypatch):
+    monkeypatch.setattr(A.time, 'monotonic', lambda: 10.0)
+    assert A.remaining(12.0, 60) == 2.0
+    assert A.remaining(None, 60) == 60
+    with pytest.raises(RuntimeError, match='BUDGET_EXHAUSTED'):
+        A.remaining(10.0, 60)

@@ -24,7 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import admission_receipt, attempt_journal, canary_review as review
+from . import admission_receipt, attempt_journal
+from . import canary_review as review
 from .archive_match import Match
 from .canary_worker import APPROVED, JOB_ROOT, OWNER_DECISION
 from .gate_receipt import Evidence, canonical, digest, need, read_protected, validate_signed
@@ -37,6 +38,9 @@ PRIVATE_DEPENDENCIES = 'a669bcdde8ec24410e4efe98d65b0405a221203ff46215503f805190
 LINKS = {'lib64': 'lib', 'bin/python': 'python3', 'bin/python3': '/usr/bin/python3',
          'bin/python3.12': 'python3'}
 CONSUMER_ROOT = Path('/usr/local/libexec/cripta-maintenance/storage_retention/consumer-proof-642')
+LOCK_CONFLICT = 'ADMISSION_WORKER_RECONCILE_PG_LOCK_NOT_AVAILABLE'
+MAX_ADMISSION_ATTEMPTS = 3
+ADMISSION_BUDGET_SECONDS = 190
 
 
 def source_hash(path: Path, limit: int = 32*1024**2) -> str:
@@ -323,7 +327,8 @@ def read_ready(stream: BinaryIO, timeout: float = 60) -> bytes:
 
 
 def prepared_worker(path: Path, family: str, audit: bytes, plan_sha: str,
-                    publish: Callable[[], str]) -> tuple[dict, str]:
+                    publish: Callable[[], str], *, deadline: float | None = None
+                    ) -> tuple[dict, str]:
     """Prepare postgres before requesting signed evidence, without DB locks.
 
     The inherited anonymous file carries only the exact pinned audit bytes.
@@ -339,7 +344,7 @@ def prepared_worker(path: Path, family: str, audit: bytes, plan_sha: str,
             env=ENV, start_new_session=True, bufsize=0)
         try:
             assert worker.stdout is not None
-            ready = read_ready(worker.stdout)
+            ready = read_ready(worker.stdout, remaining(deadline, 60))
             try:
                 message = json.loads(ready)
             except (ValueError, UnicodeDecodeError):
@@ -348,7 +353,7 @@ def prepared_worker(path: Path, family: str, audit: bytes, plan_sha: str,
                              'plan_sha256': plan_sha}, worker_failure_code(ready))
             need(worker.poll() is None, 'ADMISSION_WORKER_EXITED_RECONCILE')
             receipt_sha = publish()
-            output, _ = worker.communicate(timeout=60)
+            output, _ = worker.communicate(timeout=remaining(deadline, 60))
             need(worker.returncode == 0, worker_failure_code(output))
             need(0 < len(output) <= 128*1024, 'ADMISSION_WORKER_RESULT_SIZE_RECONCILE')
             result = json.loads(output)
@@ -365,25 +370,84 @@ def prepared_worker(path: Path, family: str, audit: bytes, plan_sha: str,
                 worker.stdout.close()
 
 
+def remaining(deadline: float | None, limit: float) -> float:
+    available = limit if deadline is None else min(limit, deadline-time.monotonic())
+    need(available > 0, 'ADMISSION_BUDGET_EXHAUSTED')
+    return available
+
+
+def read_db_report(path: Path, family: str, audit: bytes, deadline: float) -> dict:
+    proc = subprocess.run(
+        ['/usr/sbin/runuser', '-u', 'cripta', '--', '/usr/bin/python3', '-I', '-B',
+         str(path/'canary_review.py'), '--db-review', family],
+        input=audit, env=ENV, capture_output=True, timeout=remaining(deadline, 60), check=True)
+    need(0 < len(proc.stdout) <= review.MAX_WIRE, 'ADMISSION_REVIEW_WIRE')
+    return json.loads(proc.stdout)
+
+
+def retire_lock_attempt(job: Path, approval: dict, context: dict,
+                        original: dict, fresh: dict) -> str:
+    """Retire only a terminal pre-journal lock refusal with exact readback.
+
+    The caller has joined the worker and holds the existing host/job locks.
+    Unknown outcomes, pending journals and changed rows are never retried.
+    Preserve all original receipt bytes and a separate reconciliation record.
+    """
+    review.protected_directory(job)
+    need({p.name for p in job.iterdir()} ==
+         {'approval.json', 'context.json', 'receipt.json', 'journal'},
+         'ADMISSION_RETRY_ARTIFACTS')
+    actor = pwd.getpwnam('postgres')
+    st = (job/'journal').lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid == actor.pw_uid
+         and st.st_gid == actor.pw_gid and stat.S_IMODE(st.st_mode) == 0o700
+         and not any((job/'journal').iterdir()), 'ADMISSION_RETRY_JOURNAL')
+    need(canonical(read_protected(job/'approval.json')) == canonical(approval)
+         and canonical(read_protected(job/'context.json')) == canonical(context),
+         'ADMISSION_RETRY_CONTEXT')
+    receipt = read_protected(job/'receipt.json')
+    need(all(receipt.get(k) == v for k, v in approval.items())
+         and receipt.get('policy_sha256') == digest(approval), 'ADMISSION_RETRY_RECEIPT')
+    # The independent cripta read-only child reconstructed all 10 row hashes,
+    # the exact classification/page and temporal/financial/account evidence.
+    need(all(fresh.get(k) == original[k] for k in (
+        'family', 'table', 'page_sha256', 'batch_sha256', 'plan',
+        'plan_sha256', 'db_evidence', 'authorized'))
+         and fresh['authorized'] is False, 'ADMISSION_RETRY_PAGE_DRIFT')
+    receipt_sha = digest(receipt)
+    archive = job.with_name(job.name+'-reconciled-'+receipt_sha)
+    need(not os.path.lexists(archive), 'ADMISSION_RETRY_ARCHIVE_EXISTS')
+    write_once(job/'reconciled.json', {
+        'reason': LOCK_CONFLICT, 'disposition': 'ORIGINAL_PAGE_PRESENT',
+        'receipt_sha256': receipt_sha, 'plan_sha256': approval['plan_sha256'],
+        'journal_pending': False, 'observed_at': datetime.now(UTC).isoformat(),
+    })
+    os.rename(job, archive)
+    fd = os.open(job.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return receipt_sha
+
+
 def run(path: Path, family: str) -> dict[str, Any]:
-    """Single attempt. If interrupted, keep all durable evidence; no replay."""
+    """Bounded admission retries only after independently proven no mutation."""
     need(os.geteuid() == os.getegid() == 0 and family in APPROVED,
          'ADMISSION_ROOT_SCOPE')
+    deadline = time.monotonic() + ADMISSION_BUDGET_SECONDS
+    review.protected_directory(JOB_ROOT)
+    job = JOB_ROOT/family
+    need(not os.path.lexists(job), 'ADMISSION_EXISTING_ATTEMPT_RECONCILE')
     manifest = review.check_installed(path)
     consumer = consumer_contract(family, path.name)
     attest_signed_client()
     audit = review.read_audit()
-    # Read only one exact approved page; do not re-read the other family after
-    # it has already committed. Root never connects to PostgreSQL.
     modules = tuple(__import__(review.PACKAGE+'.'+name, fromlist=['__name__']) for name in (
         'state_retention', 'db_evidence', 'historical_fence', 'attempt_plan',
         'archive_evidence', 'gate_receipt'))
-    proc = subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'cripta', '--', '/usr/bin/python3', '-I', '-B',
-         str(path/'canary_review.py'), '--db-review', family],
-        input=audit, env=ENV, capture_output=True, timeout=60, check=True)
-    need(0 < len(proc.stdout) <= review.MAX_WIRE, 'ADMISSION_REVIEW_WIRE')
-    report = review.archive_check(modules, json.loads(proc.stdout), family)
+    report = review.archive_check(
+        modules, read_db_report(path, family, audit, deadline), family)
     approval, evidence = make_approval(report, family, path.name, manifest, consumer)
     plan = attempt_journal.decode_plan(report['plan'])
     from . import state_retention
@@ -391,44 +455,59 @@ def run(path: Path, family: str) -> dict[str, Any]:
                                   report['page_sha256'], plan.delete_ids)
     from .canary_worker import approved
     approved(family, batch, plan)
-    need(review.check_installed(path) == manifest
-         and consumer_contract(family, path.name) == consumer,
-         'ADMISSION_PREPARED_DRIFT')
-    # Existing ancestor is protected; job roots are fixed. Do not overwrite a
-    # previous attempt, even if the last management response was lost.
-    review.protected_directory(JOB_ROOT)
-    job = JOB_ROOT/family
-    job.mkdir(mode=0o755)
-    os.chmod(job, 0o755)
-    actor = pwd.getpwnam('postgres')
-    journal = job/'journal'
-    journal.mkdir(mode=0o700)
-    os.chown(journal, actor.pw_uid, actor.pw_gid)
-    os.chmod(journal, 0o700)
-    write_once(job/'approval.json', approval)
     context = {'owner_decision': OWNER_DECISION, 'family': family,
                'installed_sha': path.name, 'installed_manifest_sha256': manifest,
                'batch_sha256': approval['batch_sha256'], 'plan': asdict(plan),
                'plan_sha256': plan.sha256, 'match': asdict(evidence.match),
                **{k: v for k, v in evidence.digests.items() if k != 'temporal_proof_sha256'}}
-    write_once(job/'context.json', context)
-    # Expensive archive/hash work is completed BEFORE requesting fresh Bybit
-    # evidence. The 15-second signed/receipt gate is never extended here.
-    def publish() -> str:
-        signed = signed_read(evidence.account_identities)
-        return admission_receipt.publish(
-            job/'approval.json', job/'receipt.json',
-            expected_approval_sha=digest(approval), table=plan.table, batch=batch, plan=plan,
-            evidence=evidence, signed=signed, installed_sha=path.name,
-            installed_manifest_sha=manifest)
+    retries = []
+    for attempt in range(MAX_ADMISSION_ATTEMPTS):
+        need(remaining(deadline, 190) >= 45, 'ADMISSION_BUDGET_EXHAUSTED')
+        need(review.check_installed(path) == manifest
+             and consumer_contract(family, path.name) == consumer,
+             'ADMISSION_PREPARED_DRIFT')
+        job.mkdir(mode=0o755)
+        os.chmod(job, 0o755)
+        actor = pwd.getpwnam('postgres')
+        journal = job/'journal'
+        journal.mkdir(mode=0o700)
+        os.chown(journal, actor.pw_uid, actor.pw_gid)
+        os.chmod(journal, 0o700)
+        write_once(job/'approval.json', approval)
+        write_once(job/'context.json', context)
 
-    result, receipt_sha = prepared_worker(path, family, audit, plan.sha256, publish)
-    need(result['phase'] == 'BATCH_COMMIT_OBSERVED'
-         and result['receipt_sha256'] == receipt_sha
-         and result['plan_sha256'] == plan.sha256
-         and result['deleted'] == len(plan.delete_ids), 'ADMISSION_OUTCOME_UNKNOWN')
-    need(review.check_installed(path) == manifest
-         and consumer_contract(family, path.name) == consumer,
-         'ADMISSION_POST_COMMIT_IDENTITY_DRIFT')
-    write_once(job/'terminal.json', result)
-    return result
+        def publish() -> str:
+            need(remaining(deadline, 190) >= 40, 'ADMISSION_BUDGET_EXHAUSTED')
+            signed = signed_read(evidence.account_identities)
+            need(remaining(deadline, 190) >= 5, 'ADMISSION_BUDGET_EXHAUSTED')
+            return admission_receipt.publish(
+                job/'approval.json', job/'receipt.json',
+                expected_approval_sha=digest(approval), table=plan.table, batch=batch, plan=plan,
+                evidence=evidence, signed=signed, installed_sha=path.name,
+                installed_manifest_sha=manifest)
+
+        try:
+            result, receipt_sha = prepared_worker(
+                path, family, audit, plan.sha256, publish, deadline=deadline)
+        except RuntimeError as exc:
+            if (str(exc) != LOCK_CONFLICT or attempt+1 == MAX_ADMISSION_ATTEMPTS
+                    or remaining(deadline, 190) < 55):
+                raise
+            # Only a joined worker's explicit NOWAIT refusal is eligible.
+            # No DELETE pending record, no unexplained error, no stale receipt reuse.
+            need(not any(journal.iterdir()), 'ADMISSION_RETRY_JOURNAL')
+            fresh = read_db_report(path, family, audit, deadline)
+            retries.append(retire_lock_attempt(job, approval, context, report, fresh))
+            time.sleep(0.3)
+            continue
+        need(result['phase'] == 'BATCH_COMMIT_OBSERVED'
+             and result['receipt_sha256'] == receipt_sha
+             and result['plan_sha256'] == plan.sha256
+             and result['deleted'] == len(plan.delete_ids), 'ADMISSION_OUTCOME_UNKNOWN')
+        need(review.check_installed(path) == manifest
+             and consumer_contract(family, path.name) == consumer,
+             'ADMISSION_POST_COMMIT_IDENTITY_DRIFT')
+        result['reconciled_lock_attempts'] = retries
+        write_once(job/'terminal.json', result)
+        return result
+    raise RuntimeError('ADMISSION_BUDGET_EXHAUSTED')
