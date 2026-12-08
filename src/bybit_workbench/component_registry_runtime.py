@@ -235,6 +235,16 @@ class RuntimeReceiptReader:
             True,
         )
 
+    def assert_current(self, selection: RuntimeSelection) -> None:
+        """Cheap local fence readback before use of a recently verified selection."""
+        selection.require_online()
+        raw, _ = self._read(selection.release)
+        receipt, _, state = _projection(raw, selection.release)
+        expected = ("VERIFIED_DB_SELECTION" if state == "SELECTED"
+                    else "DEGRADED_TRANSITION_PENDING")
+        _need(receipt == selection.receipt_bytes and expected == selection.control_plane,
+              "SELECTED_DRIFT")
+
     def read_authenticated_local(
         self, release: ComponentRelease, *, approved_password: Callable[[str], str],
     ) -> RuntimeSelection:

@@ -9,7 +9,7 @@ durable baseline may enter ordinary Universal Entry admission.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -359,6 +359,7 @@ def sync_disarmed_baseline(
     account_connector_id: str,
     loaded_release_commit: str,
     now: datetime,
+    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,
 ) -> str:
     """Tail R06 while mainnet is closed; never create financial Entry facts."""
     del account_connector_id
@@ -368,7 +369,7 @@ def sync_disarmed_baseline(
     if _gate_enabled(connection):
         return "GATE_ARMED_NO_BASELINE_CHANGE"
     bundle, binding = route
-    session, frame, index, publication = _r06_checkpoint(
+    session, frame, index, publication = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
         connection,
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
@@ -418,12 +419,13 @@ def require_disarmed_baseline(
     trading_account_id: str,
     loaded_release_commit: str,
     now: datetime,
+    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,
 ) -> dict[str, object]:
     route = _route_bundle(connection, trading_account_id=trading_account_id, now=now)
     if route is None:
         raise R06FinancialPromotionBlocked("R06_FINANCIAL_ACCOUNT_ROUTE_MISSING")
     bundle, binding = route
-    source = _r06_checkpoint(
+    source = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
         connection,
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
@@ -511,6 +513,7 @@ def promote_next(
     account_connector_id: str,
     loaded_release_commit: str,
     now: datetime,
+    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,
 ) -> str:
     """Promote at most one future R06 observation into ordinary REAL admission."""
     route = _route_bundle(connection, trading_account_id=trading_account_id, now=now)
@@ -519,7 +522,7 @@ def promote_next(
     if not _gate_enabled(connection):
         return "EXECUTION_GATE_DISARMED"
     bundle, binding = route
-    source = _r06_checkpoint(
+    source = (checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint)(
         connection, bundle=bundle,
         loaded_release_commit=loaded_release_commit, lock=True,
     )

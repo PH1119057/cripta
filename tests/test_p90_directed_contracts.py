@@ -240,3 +240,97 @@ def test_initial_attestor_cannot_omit_declared_lane():
         require_declared_graph(releases[:-1], provided, required, lanes)
     with pytest.raises(ValueError, match="DECLARED_LANE_SCOPE"):
         require_declared_graph(releases, provided, required, frozenset())
+
+
+def test_actual_financial_baseline_uses_explicit_reader_without_legacy(monkeypatch):
+    b = bundle()
+    b.activation = SimpleNamespace(activation_id="activation")
+    binding = SimpleNamespace(strategy_execution_binding_id="binding")
+    monkeypatch.setattr(promotion, "_route_bundle", lambda *args, **kwargs: (b, binding))
+    monkeypatch.setattr(promotion, "_gate_enabled", lambda *args: False)
+    monkeypatch.setattr(promotion, "_r06_checkpoint", lambda *args, **kwargs: pytest.fail(
+        "legacy fallback reached"
+    ))
+    calls = []
+
+    class Connection:
+        def execute(self, sql, params=()):
+            calls.append((sql, params))
+            return Result([])
+
+    selected = selection("ENTRY_MAIN")
+    probe = DB()
+
+    def checkpoint_reader(_connection, *, bundle, loaded_release_commit, lock):
+        assert loaded_release_commit == ENTRY and lock
+        return read_directed_checkpoint(probe, bundle=bundle, directed=selected, lock=lock)
+
+    assert promotion.sync_disarmed_baseline(
+        Connection(), trading_account_id="account", account_connector_id="connector",
+        loaded_release_commit=ENTRY, now=datetime.now(UTC), checkpoint_reader=checkpoint_reader,
+    ) == "BASELINE_SYNCED"
+    assert len(calls) == 1 and "DISARMED_BASELINE" in calls[0][0]
+    assert calls[0][1][5:10] == (SESSION, 100, 2, 45, ENTRY)
+    assert "FOR SHARE OF cp" in probe.queries[0]
+
+    def blocked(*args, **kwargs):
+        raise promotion.R06FinancialPromotionBlocked("BLOCKED_INPUT_CONTRACT:test")
+
+    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="BLOCKED_INPUT_CONTRACT"):
+        promotion.sync_disarmed_baseline(
+            Connection(), trading_account_id="account", account_connector_id="connector",
+            loaded_release_commit=ENTRY, now=datetime.now(UTC), checkpoint_reader=blocked,
+        )
+    assert len(calls) == 1
+
+
+def test_directed_checkpoint_mapping_sequence_row():
+    class Row(dict):
+        def __getitem__(self, key):
+            if isinstance(key, int):
+                return tuple(self.values())[key]
+            return super().__getitem__(key)
+
+    db = DB()
+    db.row = Row(zip(("session", "frame", "index", "publication", "entry", "exit", "writer"),
+                     db.row, strict=True))
+    db.publication = Row(zip(("session", "pub", "active", "status"),
+                             db.publication, strict=True))
+    assert read_directed_checkpoint(
+        db, bundle=bundle(), lock=True, directed=selection(),
+    ) == (SESSION, 100, 2, 45)
+
+
+def test_entry_runtime_adapter_blocks_stale_and_changed_local_selection(monkeypatch):
+    from unittest.mock import Mock
+
+    from bybit_workbench import p90_registry_entry_input as entry
+    from bybit_workbench.component_registry_runtime import RuntimeRegistryBlocked, RuntimeSelection
+
+    direct = selection()
+    raw = json.dumps(direct.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
+    online = RuntimeSelection(direct.consumer, raw, "VERIFIED_DB_SELECTION", True)
+    reader = Mock()
+    reader.read_authenticated_local.return_value = online
+    clock = [100.0]
+    monkeypatch.setattr(entry.time, "monotonic", lambda: clock[0])
+    adapter = entry.EntryCheckpointReader(
+        component="ENTRY_MAIN", identity=lambda: direct.consumer,
+        reader=reader, password=lambda _role: pytest.fail("fixture must not read secret"),
+    )
+    assert adapter.refresh()
+    assert adapter(DB(), bundle=bundle(), loaded_release_commit=ENTRY, lock=True) == (
+        SESSION, 100, 2, 45,
+    )
+    assert reader.read_authenticated_local.call_count == 1
+    assert reader.assert_current.call_count == 1
+    clock[0] = 106.0
+    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="ENTRY_SELECTION_STALE"):
+        adapter(DB(), bundle=bundle(), loaded_release_commit=ENTRY, lock=True)
+    assert adapter.refresh()
+    reader.assert_current.side_effect = RuntimeRegistryBlocked(
+        "BLOCKED_INPUT_CONTRACT:REGISTRY_SELECTED_DRIFT"
+    )
+    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="SELECTED_DRIFT"):
+        adapter(DB(), bundle=bundle(), loaded_release_commit=ENTRY, lock=True)
+    assert adapter.reason.startswith("BLOCKED_INPUT_CONTRACT")

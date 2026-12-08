@@ -69,7 +69,9 @@ class DirectedCheckpointInput:
         provider = self.provider(strategy_id=bundle.card.strategy_id, gateway=gateway)
         _need(bundle.card.strategy_version == VERSION and len(row) == 7,
               "R06_CHECKPOINT_SCOPE")
-        session, frame, index, publication, entry, exit_plan, writer = row
+        session, frame, index, publication, entry, exit_plan, writer = (
+            row[i] for i in range(7)
+        )
         _need(isinstance(session, str) and _SESSION.fullmatch(session) is not None
               and type(frame) is int and frame >= 0 and type(index) is int and index >= 0
               and type(publication) is int and publication > 0
@@ -90,7 +92,7 @@ class DirectedCheckpointInput:
              BYBIT_PUBLIC_MARKET_SOURCE_ID),
         ).fetchall()
         _need(len(rows) == 1 and len(rows[0]) == 4, "R06_PUBLICATION_IDENTITY")
-        source_session, pub_producer, active_producer, status = rows[0]
+        source_session, pub_producer, active_producer, status = (rows[0][i] for i in range(4))
         _need(source_session == session and isinstance(pub_producer, str)
               and _SHA.fullmatch(pub_producer) is not None and pub_producer == active_producer
               and status == "WATERMARKS_ONLY", "R06_PUBLICATION_LINEAGE")
