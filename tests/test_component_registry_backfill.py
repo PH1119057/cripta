@@ -198,6 +198,7 @@ def test_protected_source_allows_empty_but_not_empty_receipt(tmp_path, monkeypat
 
 def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, monkeypatch):
     import os
+
     import component_dependency_prepare as stage
     import component_release_host as host
 
