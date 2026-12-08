@@ -103,13 +103,13 @@ class DB:
 
 def test_catalog_directed_scopes_and_semantic_digest():
     components = ("MARKET_SOURCE", "ENTRY_OBSERVER", "ENTRY_MAIN", "ENTRY_SUB",
-                  "PRIVATE_RUNTIME", "EXIT", "GATEWAY")
+                  "PRIVATE_RUNTIME", "EXIT", "GATEWAY", "LIFECYCLE_SUPERVISOR")
     releases = tuple(release(c) for c in components)
     provided = tuple(p for r in releases for p in declared_provisions(r))
     required = tuple(q for r in releases for q in declared_requirements(r))
     selected = tuple(ActiveSelection(G, r, G, r) for r in releases)
-    assert len(required) == 20
-    assert len(provided) == 12
+    assert len(required) == 28
+    assert len(provided) == 17
     for r in releases:
         decisions = resolve_required_inputs(generation_id=G, consumer=r,
                                            requirements=required, selected=selected,
@@ -215,3 +215,28 @@ def test_shadow_legacy_equality_refusal_is_not_activation():
             DB(read_only=False), bundle=bundle(), loaded_release_commit=ENTRY,
             directed=selection(), legacy_reader=legacy_reader, legacy_blocked=LegacyBlocked,
         )
+
+
+
+def test_initial_attestor_cannot_omit_declared_lane():
+    from bybit_workbench.p90_component_contracts import (
+        declared_lane_scope,
+        require_declared_graph,
+    )
+
+    components = ("MARKET_SOURCE", "ENTRY_OBSERVER", "ENTRY_MAIN", "ENTRY_SUB",
+                  "PRIVATE_RUNTIME", "EXIT", "GATEWAY", "LIFECYCLE_SUPERVISOR")
+    releases = tuple(release(c) for c in components)
+    provided = tuple(p for r in releases for p in declared_provisions(r))
+    required = tuple(q for r in releases for q in declared_requirements(r))
+    lanes = declared_lane_scope()
+    assert len(lanes) == 28
+    require_declared_graph(releases, provided, required, lanes)
+    with pytest.raises(ValueError, match="DECLARED_LANE_SCOPE"):
+        require_declared_graph(releases, provided, required[:-1], lanes)
+    with pytest.raises(ValueError, match="DECLARED_LANE_SCOPE"):
+        require_declared_graph(releases, provided[:-1], required, lanes)
+    with pytest.raises(ValueError, match="DECLARED_COMPONENT_SCOPE"):
+        require_declared_graph(releases[:-1], provided, required, lanes)
+    with pytest.raises(ValueError, match="DECLARED_LANE_SCOPE"):
+        require_declared_graph(releases, provided, required, frozenset())

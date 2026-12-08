@@ -1358,6 +1358,30 @@ def _activate_initial_registry(
     adapter = _load_registry_writer(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
+    # Load exact reviewed catalogue inside the same protected controller closure.
+    # A trusted attestor still has to prove each endpoint; it cannot omit lanes.
+    import types
+
+    name = "bybit_workbench.p90_component_contracts"
+    raw = git_bytes("show", reviewed_main + ":src/bybit_workbench/p90_component_contracts.py")
+    _need(name not in sys.modules and 0 < len(raw) <= 1024*1024, "REGISTRY_CATALOGUE")
+    module = types.ModuleType(name)
+    module.__file__ = "<verified-p90-contract-catalogue>"
+    sys.modules[name] = module
+    try:
+        exec(compile(raw, module.__file__, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+
+    def checked_attestation(inventory: Any) -> Any:
+        evidence = attest(inventory)
+        module.require_declared_graph(
+            tuple(member.release() for member in inventory),
+            evidence.provided, evidence.required, evidence.reviewed_lanes,
+        )
+        return evidence
+
     initial = [first]
 
     def collect() -> Any:
@@ -1369,7 +1393,8 @@ def _activate_initial_registry(
 
     return str(backfill.activate_initial_registry(
         adapter=adapter, generation_id=generation_id, collect=collect,
-        attest=attest, source_check=source_check, expected_components=scope, expected_processes=24,
+        attest=checked_attestation, source_check=source_check,
+        expected_components=scope, expected_processes=24,
     ))
 
 

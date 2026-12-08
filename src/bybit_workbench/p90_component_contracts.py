@@ -210,12 +210,72 @@ EXIT_STATUS = SemanticContract(
     ),
 )
 
+
+POSTFILL_SOURCE = SemanticContract(
+    "p90.market.postfill-window",
+    (
+        "AF_UNIX cripta-p90-real-postfill-source-v1, JSON newline, version=1",
+        "request:kind=POSTFILL_SOURCE_WINDOW,nonce,position_id,trading_account_id,"
+        "symbol,source_epoch_id",
+        "verified window:position_id,symbol,fill_at,covered_through,source_commit,"
+        "last_native_price,best_favorable_price,source_refs,complete_native_window,"
+        "no_new_native_trade_rest_verified",
+        "typed BLOCKED:version,nonce,position_id,trading_account_id,source_epoch_id,reason_code",
+    ),
+    (
+        "one active MarketSource R09 broker; peer UID, nonce, exact account and position",
+        "real original trade refs or independently proved zero-after-fill window",
+        "current epoch and source identity, complete fill-forward coverage, freshness<=5s",
+        "first-fill eligibility retains independent 15s protection window and private proof",
+        "R09 REQUIRE retains broker/publication parity; no fallback to consumer public REST",
+    ),
+)
+NATIVE_MFE = SemanticContract(
+    "p90.market.native-mfe-closed5m",
+    (
+        "analytics.native_public_trade_source_events:source_session_id,external_symbol,"
+        "frame_number,frame_index,exchange_sequence,exec_id,event_at",
+        "publication:native_watermarks,closed_instrument_refs,closed_instrument_coverage",
+        "immutable 5m closed seed and native cursor lineage",
+    ),
+    (
+        "same active epoch and committed publication, per-symbol native TTL",
+        "exact pre-fill anchor or previous MFE sequence/exec/time anchor",
+        "no open-position epoch substitution, no consumption beyond publication watermark",
+        "bounded causal catch-up and 15s closed settlement grace; preserve RAW36 policy",
+    ),
+)
+OBSERVER_STATUS = SemanticContract(
+    "p90.observer.source-only-health",
+    (
+        "/var/lib/cripta/universal_entry_observer/status.json:updated_at,state,reason,"
+        "observer_ready,source_commit,trading_effect,sensor_status.financial_ready",
+    ),
+    (
+        "SOURCE_ONLY heartbeat explicitly no trading effect and financial_ready false",
+        "source identity and timestamp verified, normal age<=15s",
+        "exact owner-arm reload reason has separate <=60s allowance, no silent ARM",
+    ),
+)
+ENTRY_HEALTH = SemanticContract(
+    "p90.entry.account-health",
+    (
+        "runtime.entry_consumer_health:trading_account_id,account_connector_id,"
+        "release_commit,state,detail,observed_at",
+    ),
+    (
+        "one account-specific owner, exact connector and release identity",
+        "READY and age<=8s where required; BLOCKED reason remains visible",
+        "health is not signed FLAT, permission or valid ARM",
+    ),
+)
+
 # Independent provider declarations: no dependency on the requirement map.
 _PROVIDES: dict[str, tuple[SemanticContract, ...]] = {
-    "MARKET_SOURCE": (MARKET_PUBLICATION, MARKET_QUOTE),
-    "ENTRY_OBSERVER": (R06_CHECKPOINT,),
-    "ENTRY_MAIN": (ENTRY_COMMAND, ENTRY_BASELINE),
-    "ENTRY_SUB": (ENTRY_COMMAND, ENTRY_BASELINE),
+    "MARKET_SOURCE": (MARKET_PUBLICATION, MARKET_QUOTE, POSTFILL_SOURCE, NATIVE_MFE),
+    "ENTRY_OBSERVER": (R06_CHECKPOINT, OBSERVER_STATUS),
+    "ENTRY_MAIN": (ENTRY_COMMAND, ENTRY_BASELINE, ENTRY_HEALTH),
+    "ENTRY_SUB": (ENTRY_COMMAND, ENTRY_BASELINE, ENTRY_HEALTH),
     "PRIVATE_RUNTIME": (PRIVATE_PROOF, PRIVATE_ACCOUNT, PRIVATE_POSITION),
     "EXIT": (EXIT_COMMAND, EXIT_STATUS),
 }
@@ -246,6 +306,8 @@ _REQUIRES: dict[str, tuple[tuple[str, str, SemanticContract], ...]] = {
         ("market-quote", "MARKET_SOURCE", MARKET_QUOTE),
         ("private-proof", "PRIVATE_RUNTIME", PRIVATE_PROOF),
         ("private-position", "PRIVATE_RUNTIME", PRIVATE_POSITION),
+        ("postfill-source", "MARKET_SOURCE", POSTFILL_SOURCE),
+        ("native-mfe-closed5m", "MARKET_SOURCE", NATIVE_MFE),
     ),
     "GATEWAY": (
         ("r06-checkpoint", "ENTRY_OBSERVER", R06_CHECKPOINT),
@@ -254,6 +316,14 @@ _REQUIRES: dict[str, tuple[tuple[str, str, SemanticContract], ...]] = {
         ("private-proof", "PRIVATE_RUNTIME", PRIVATE_PROOF),
         ("private-account", "PRIVATE_RUNTIME", PRIVATE_ACCOUNT),
         ("exit-status", "EXIT", EXIT_STATUS),
+        ("entry-main-health", "ENTRY_MAIN", ENTRY_HEALTH),
+        ("entry-sub-health", "ENTRY_SUB", ENTRY_HEALTH),
+    ),
+    "LIFECYCLE_SUPERVISOR": (
+        ("observer-status", "ENTRY_OBSERVER", OBSERVER_STATUS),
+        ("exit-status", "EXIT", EXIT_STATUS),
+        ("entry-main-health", "ENTRY_MAIN", ENTRY_HEALTH),
+        ("entry-sub-health", "ENTRY_SUB", ENTRY_HEALTH),
     ),
 }
 
@@ -271,3 +341,32 @@ def r06_checkpoint_requirement(release: ComponentRelease) -> RequiredContract:
     if release.component_id not in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"):
         raise ValueError("P90_R06_CONSUMER_SCOPE")
     return R06_CHECKPOINT.requires(release, "r06-checkpoint", "ENTRY_OBSERVER")
+
+
+
+def declared_lane_scope() -> frozenset[tuple[str, str]]:
+    """Fixed reviewed catalogue scope; no attestor-supplied lane omissions."""
+    return frozenset((component, lane) for component, rows in _REQUIRES.items()
+                     for lane, _provider, _contract in rows)
+
+
+def require_declared_graph(
+    releases: tuple[ComponentRelease, ...],
+    provided: tuple[ProvidedContract, ...],
+    required: tuple[RequiredContract, ...],
+    reviewed_lanes: frozenset[tuple[str, str]],
+) -> None:
+    """The controller must attest every declared interface, not a chosen subset.
+
+    This is a necessary scope check, not evidence that endpoint or runtime
+    attestation has passed. Further #865 interfaces may extend the catalogue.
+    """
+    components = {r.component_id for r in releases}
+    if not (set(_PROVIDES) | set(_REQUIRES)) <= components:
+        raise ValueError("P90_REGISTRY_DECLARED_COMPONENT_SCOPE")
+    expected_p = tuple(p for r in releases for p in declared_provisions(r))
+    expected_r = tuple(q for r in releases for q in declared_requirements(r))
+    if (len(provided) != len(expected_p) or set(provided) != set(expected_p)
+            or len(required) != len(expected_r) or set(required) != set(expected_r)
+            or reviewed_lanes != declared_lane_scope()):
+        raise ValueError("P90_REGISTRY_DECLARED_LANE_SCOPE")
