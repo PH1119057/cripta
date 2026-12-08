@@ -1338,6 +1338,41 @@ def _collect_registry_inventory(
     )
 
 
+def _activate_initial_registry(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    *, generation_id: str, attest: Callable[..., Any],
+) -> str:
+    """Internal initial registration in the verified controller closure.
+
+    Complete fixed endpoint attestation is required before a release selector
+    may invoke this helper. No request-supplied module or implicit activation.
+    """
+    first = _collect_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+    )
+    stage = sys.modules["component_dependency_prepare"]
+    backfill = sys.modules["component_registry_backfill"]
+    scope = frozenset(set(stage._OWNERS) | set(backfill._SPECIAL) | {"PRIVATE_RUNTIME"})
+    _need(len(scope) == 23, "REGISTRY_INITIAL_SCOPE")
+    adapter = _load_registry_writer(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    initial = [first]
+
+    def collect() -> Any:
+        if initial:
+            return initial.pop()
+        return _collect_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+        )
+
+    return str(backfill.activate_initial_registry(
+        adapter=adapter, generation_id=generation_id, collect=collect,
+        attest=attest, source_check=source_check, expected_components=scope, expected_processes=24,
+    ))
+
+
 def _verify_prior_successor(
     plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
     state_root: Path, units: tuple[str, ...],

@@ -480,6 +480,15 @@ class DependencyRegistryWriter:
         self._loaded(verified_physical_index, loaded_pids)
         return self._writer.reconcile(verified_physical_index=verified_physical_index)
 
+    def reconcile_initial(
+        self, *, verified_physical_index: bytes,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.reconcile_initial(
+            verified_physical_index=verified_physical_index,
+        )
+
     def transition_activation(
         self, plan: Any, readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
     ) -> RegistryActivation:

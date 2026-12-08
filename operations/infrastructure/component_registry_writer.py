@@ -475,3 +475,33 @@ class RegistryWriter:
                 "previous": generation[1], "rollback_of": generation[2],
             },), "ACTIVATION_EVENT_UNVERIFIED")
         return self.receipts.reconcile(db_active=observed.active, candidate_state=generation[0])
+
+    def reconcile_initial(self, *, verified_physical_index: bytes) -> str:
+        """Recover registration of the existing physical cohort, without replay.
+
+        No prior registry generation does not mean no prior running processes.
+        Both outcomes require independent physical readback of the candidate.
+        """
+        raw = self.receipts.pending()
+        _need(raw is not None, "NO_PENDING")
+        assert raw is not None
+        marker = parse(raw)
+        _need(marker.get("previous_generation") is None
+              and marker.get("previous_index_digest") is None, "INITIAL_FENCE_SCOPE")
+        candidate = self.receipts._pending_index(marker, "candidate")
+        _need(candidate == verified_physical_index, "INITIAL_PHYSICAL_IDENTITY")
+        self.receipts.verify_index(candidate)
+        observed = self.database.observe(marker["candidate_generation"])
+        _need(observed.candidate is not None, "CANDIDATE_OUTCOME_UNKNOWN")
+        assert observed.candidate is not None
+        state, previous, rollback_of = observed.candidate
+        _need(previous is None and rollback_of is None, "INITIAL_LINEAGE")
+        if state == "ACTIVE":
+            _need(observed.active == candidate and observed.activation_evidence == ({
+                "index_digest": digest(candidate), "previous": None, "rollback_of": None,
+            },), "ACTIVATION_EVENT_UNVERIFIED")
+        else:
+            _need(state == "PREPARED" and observed.active is None
+                  and not observed.activation_evidence and self.receipts.active() is None,
+                  "INITIAL_OUTCOME_UNKNOWN")
+        return self.receipts.reconcile(db_active=observed.active, candidate_state=state)

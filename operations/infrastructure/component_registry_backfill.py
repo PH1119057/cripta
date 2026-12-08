@@ -374,7 +374,7 @@ def _simple_artifact(
     candidate = stage.owner_binding(owner, prior, root, dependency)
     need(digest(candidate) == manifest["unit_sha256"]
          and _protected_read(backup / "candidate.service") == candidate
-         and stage._unit_file(owner.unit_path) == candidate, "SIMPLE_BINDING")
+         and stage._unit_bytes(owner, prior) == candidate, "SIMPLE_BINDING")
     stage._binding_unit(owner)
     account = None
     cohort = None
@@ -490,6 +490,7 @@ def _special_artifact(
              and events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
              and events[-1]["artifact_sha256"] == digest(raw)
              and events[-1]["installed"] == root.name
+             and events[-1]["reviewed_main"] == prior_main
              and proof["source_manifest_sha256"] == digest(raw)
              and proof["prior_journal_sha256"] == digest(history), "PRIVATE_PRIOR_RECEIPT")
         files = _candidate_files(prior, prior.get("helper_commit", prior_main), git_bytes, root)
@@ -599,3 +600,123 @@ def collect_inventory(
             need(ticks == process.start_ticks, "COHORT_PROCESS_CHANGED")
     source_check()
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class InitialContractEvidence:
+    """Trusted endpoint attestation, not a request flag or a catalogue alone."""
+
+    inventory_sha256: str
+    provided: tuple[Any, ...]
+    required: tuple[Any, ...]
+    reviewed_lanes: frozenset[tuple[str, str]]
+    legacy: Mapping[tuple[str, str], str]
+
+
+def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
+                     receipts: Any) -> tuple[bytes, dict[str, tuple[int, ...]]]:
+    """Reconstruct the staged index from sealed receipts and actual artifacts."""
+    from component_registry_receipts import index_bytes, parse
+
+    inventory_digest(inventory)
+    receipts.verify_index(index)
+    candidate = parse(index)
+    scope = {m.component: m for m in inventory}
+    need(set(scope) == set(candidate["members"]), "INITIAL_PHYSICAL_SCOPE")
+    rebuilt = {}
+    pids = {}
+    for component, member in sorted(scope.items()):
+        release = asdict(member.release())
+        expected = candidate["members"][component]
+        need(expected["release"] == release, "INITIAL_PHYSICAL_RELEASE")
+        body = receipts._pending_member(candidate, component, release)
+        rebuilt[component] = {"release": release, "receipt_digest": digest(_canonical(body))}
+        pids[component] = tuple(p.pid for p in member.processes)
+    result = index_bytes(candidate["generation_id"], rebuilt)
+    need(result == index, "INITIAL_PHYSICAL_INDEX")
+    return result, pids
+
+
+def activate_initial_registry(
+    *, adapter: Any, generation_id: str,
+    collect: Callable[[], tuple[PhysicalMember, ...]],
+    attest: Callable[[tuple[PhysicalMember, ...]], InitialContractEvidence],
+    source_check: Callable[[], None],
+    expected_components: frozenset[str], expected_processes: int,
+) -> str:
+    """Initial registration under the permanent controller's release lock.
+
+    No actuator or restart. Full endpoint attestation and strict independent
+    shadow coverage are prerequisites, not inferred from physical identity.
+    The host must independently admit actor, source, schema and reader rail.
+    """
+    from component_registry_receipts import parse
+
+    store = adapter._writer.receipts
+    database = adapter._writer.database
+
+    def inventory() -> tuple[PhysicalMember, ...]:
+        source_check()
+        result = collect()
+        inventory_digest(result)
+        need({m.component for m in result} == expected_components
+             and sum(len(m.processes) for m in result) == expected_processes,
+             "INITIAL_SCOPE")
+        source_check()
+        return result
+
+    def reconcile() -> str:
+        pending = store.pending()
+        need(pending is not None, "INITIAL_PENDING_MISSING")
+        marker = parse(pending)
+        need(marker.get("previous_generation") is None
+             and marker.get("candidate_generation") == generation_id, "INITIAL_FENCE_SCOPE")
+        index = store._pending_index(marker, "candidate")
+        exact, pids = initial_readback(index, inventory(), store)
+        source_check()
+        return str(adapter.reconcile_initial(verified_physical_index=exact, loaded_pids=pids))
+
+    # A fenced operation may only reconcile, never activate again.
+    if store.pending() is not None:
+        return reconcile()
+
+    observed = database.observe(generation_id)
+    if observed.active is not None:
+        need(store.active() == observed.active
+             and parse(observed.active)["generation_id"] == generation_id
+             and observed.candidate == ("ACTIVE", None, None)
+             and observed.activation_evidence == ({
+                 "index_digest": digest(observed.active), "previous": None, "rollback_of": None,
+             },), "INITIAL_ALREADY_SELECTED")
+        exact, pids = initial_readback(observed.active, inventory(), store)
+        adapter._loaded(exact, pids)
+        source_check()
+        return "ALREADY_ACTIVATED"
+    need(store.active() is None and observed.candidate in (
+        None, ("PREPARED", None, None),
+    ) and not observed.activation_evidence, "INITIAL_PREPARED_SCOPE")
+
+    before = inventory()
+    evidence = attest(before)
+    need(evidence.inventory_sha256 == inventory_digest(before), "INITIAL_ATTESTATION_DRIFT")
+    plan = build_initial_plan(
+        generation_id=generation_id, inventory=before, provided=evidence.provided,
+        required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
+        legacy=evidence.legacy,
+    )
+    need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
+    source_check()
+    if observed.candidate is None:
+        adapter.prepare(plan)
+    else:
+        # Exact PREPARED readback after a lost prepare response; no replay.
+        store.verify_index(plan.index)
+        database.verify_candidate(plan, None)
+    need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
+    adapter.begin_activation(plan)
+    current = inventory()
+    need(inventory_digest(current) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
+    exact, pids = initial_readback(plan.index, current, store)
+    source_check()
+    # Unknown response leaves the fence for explicit reconciliation above.
+    return str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
