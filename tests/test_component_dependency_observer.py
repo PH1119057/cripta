@@ -61,6 +61,8 @@ def test_observer_binding_changes_only_exact_python_and_path():
     assert b"-B -S -P " in new
     assert root.encode() in new
     assert b".venv/bin/python" not in new
+    # Actual retained Observer unit has no final newline.
+    assert observer_dependency_binding(old[:-1], commit, digest) == new[:-1]
     with pytest.raises(RuntimeError, match="OBSERVER_DEPENDENCY_PRIOR_BYTES"):
         observer_dependency_binding(old + b"ExecStart=/bin/false\n", commit, digest)
 
