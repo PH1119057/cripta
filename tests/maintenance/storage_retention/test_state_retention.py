@@ -152,6 +152,24 @@ def test_postgres_parent_and_direct_pin_selection():
             M.schema_guard(conn, "capacity")
         M.schema_guard(conn, "capacity")
         cutoff = datetime.fromtimestamp(700, UTC)
+        # Keyset must traverse all equal-time rows; legacy first page unchanged.
+        with pytest.raises(RuntimeError, match="ROLLBACK_TIE_FIXTURE"), conn.transaction():
+            for key in ("c7", "c8"):
+                at = datetime.fromtimestamp(400, UTC)
+                conn.execute(
+                    "INSERT INTO dispatcher_v2.trading_capacity_snapshots VALUES("
+                    "%s,%s,%s,'BYBIT:UNIFIED','HIGH','FRESH','NONE',0,0,'a','c','PROVEN')",
+                    (key, at, at))
+            before, before_id = cutoff, None
+            found = []
+            for _ in range(3):
+                batch, rows = M.make_batch(conn, "capacity", cutoff=cutoff, before=before,
+                                           limit=3, before_id=before_id)
+                assert batch.before_id == before_id
+                found.extend(row[0] for row in rows)
+                before, before_id = rows[-1][1], rows[-1][0]
+            assert found == ["c6", "c5", "c8", "c7", "c4", "c3", "c2", "c1"]
+            raise RuntimeError("ROLLBACK_TIE_FIXTURE")
         for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):

@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -129,6 +130,7 @@ class Batch:
     instrument: str | None
     page_sha256: str
     candidate_ids: tuple[str, ...]
+    before_id: str | None = None
 
 
 class Gate(Protocol):
@@ -143,7 +145,7 @@ def require(ok: bool, reason: str) -> None:
 
 
 def parameters(family: str, cutoff: datetime, before: datetime, limit: int,
-               instrument: str | None) -> dict[str, Any]:
+               instrument: str | None, before_id: str | None = None) -> dict[str, Any]:
     require(family in SPECS and type(limit) is int and 1 <= limit <= MAX_BATCH,
             "STATE_RETENTION_BOUNDS")
     require(isinstance(cutoff, datetime) and cutoff.utcoffset() is not None
@@ -153,10 +155,16 @@ def parameters(family: str, cutoff: datetime, before: datetime, limit: int,
              and instrument.isascii() and instrument.isalnum()
              and 1 <= len(instrument) <= 30)
             or (family != "mode" and instrument is None), "STATE_RETENTION_INSTRUMENT")
-    return {"cutoff": cutoff, "before": before, "limit": limit, "instrument": instrument}
+    require(before_id is None or (
+        isinstance(before_id, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,200}", before_id)
+        and before < cutoff), "STATE_RETENTION_KEYSET")
+    params = {"cutoff": cutoff, "before": before, "limit": limit, "instrument": instrument}
+    if before_id is not None:
+        params["before_id"] = before_id
+    return params
 
 
-def page_sql(family: str) -> str:
+def page_sql(family: str, *, keyset: bool = False) -> str:
     spec = SPECS[family]
     pins = " UNION ".join(
         f"SELECT {column} AS id FROM {table} WHERE {column} IS NOT NULL"
@@ -192,10 +200,14 @@ def page_sql(family: str) -> str:
     scope_columns = ",".join(columns)
     scope_join = " AND ".join(f"l.{col} IS NOT DISTINCT FROM x.{col}" for col in columns)
     newer = spec.newer.replace("x.", "s.")
+    boundary = f"x.{spec.time}<%(before)s"
+    if keyset:
+        boundary = (f"({boundary} OR (x.{spec.time}=%(before)s "
+                    f"AND x.{spec.key}<%(before_id)s))")
     return f"""
       WITH page AS MATERIALIZED (
         SELECT x.* FROM {spec.table} x
-         WHERE x.{spec.time}<%(before)s AND {spec.scope_filter}
+         WHERE {boundary} AND {spec.scope_filter}
          ORDER BY x.{spec.time} DESC,x.{spec.key} DESC LIMIT %(limit)s
       ), pins AS MATERIALIZED ({pins}),
       scopes AS MATERIALIZED (
@@ -226,9 +238,10 @@ def page_sql(family: str) -> str:
 
 
 def make_batch(connection: Any, family: str, *, cutoff: datetime, before: datetime,
-               limit: int, instrument: str | None = None) -> tuple[Batch, list[tuple]]:
-    params = parameters(family, cutoff, before, limit, instrument)
-    rows = connection.execute(page_sql(family), params).fetchall()
+               limit: int, instrument: str | None = None,
+               before_id: str | None = None) -> tuple[Batch, list[tuple]]:
+    params = parameters(family, cutoff, before, limit, instrument, before_id)
+    rows = connection.execute(page_sql(family, keyset=before_id is not None), params).fetchall()
     require(len(rows) <= limit and len({r[0] for r in rows}) == len(rows),
             "STATE_RETENTION_PAGE_DRIFT")
     # Preserve both page boundaries; do not delete the latest tied timestamp
@@ -236,7 +249,7 @@ def make_batch(connection: Any, family: str, *, cutoff: datetime, before: dateti
     ids = tuple(sorted(str(r[0]) for r in rows[1:-1] if r[3] is True))
     encoded = json.dumps(rows, default=str, separators=(",", ":"), ensure_ascii=True)
     return Batch(family, cutoff, before, limit, instrument,
-                 hashlib.sha256(encoded.encode("ascii")).hexdigest(), ids), rows
+                 hashlib.sha256(encoded.encode("ascii")).hexdigest(), ids, before_id), rows
 
 
 def schema_guard(connection: Any, family: str) -> None:
@@ -285,7 +298,8 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
             "STATE_RETENTION_POSTGRES_ACTOR")
     require(connection.autocommit is True and connection.info.transaction_status == 0,
             "STATE_RETENTION_FRESH_CONNECTION")
-    parameters(batch.family, batch.cutoff, batch.before, batch.limit, batch.instrument)
+    parameters(batch.family, batch.cutoff, batch.before, batch.limit, batch.instrument,
+               batch.before_id)
     require(0 < len(batch.candidate_ids) <= batch.limit, "STATE_RETENTION_EMPTY_BATCH")
     gate.verify(batch, phase="before")
     with connection.transaction():
@@ -347,7 +361,7 @@ def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
     schema_guard(connection, batch.family)
     actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
                               before=batch.before, limit=batch.limit,
-                              instrument=batch.instrument)
+                              instrument=batch.instrument, before_id=batch.before_id)
     require(actual == batch, "STATE_RETENTION_BATCH_CHANGED")
     gate.verify(batch, phase="locked")
     gate.record_attempt(batch)

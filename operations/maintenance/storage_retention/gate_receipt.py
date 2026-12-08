@@ -48,6 +48,10 @@ def digest(value: Any) -> str:
 def batch_digest(table: str, batch: Any) -> str:
     need(table in KEYS, 'RECEIPT_TABLE')
     data = asdict(batch)
+    # Preserve exact pre-keyset canary identities. A real keyset ID remains
+    # part of the digest and cannot be added or removed after admission.
+    if 'before_id' in data and data['before_id'] is None:
+        del data['before_id']
     for k, v in data.items():
         if isinstance(v, datetime):
             need(v.utcoffset() is not None, 'RECEIPT_BATCH_TIME')
