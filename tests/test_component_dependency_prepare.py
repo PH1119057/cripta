@@ -1562,3 +1562,75 @@ def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
             "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY_BATCH",
             "members": [raw.decode(), json.dumps(other)],
         }).encode())
+
+
+
+def test_native_predecessor_uses_exact_distro_packages_candidate_remains_sealed(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "old"
+    dependency = tmp_path / "dependency"
+    (root / ".venv").mkdir(parents=True)
+    cfg = root / ".venv/pyvenv.cfg"
+    cfg.write_text("home = /usr/bin\ninclude-system-site-packages = true\n")
+    monkeypatch.setattr(stage.dep, "_file_digest", lambda path: "a" * 64)
+    row = json.dumps({"python": [3, 12, 3], "pq": 160015,
+                      "psycopg": "3.1.17", "websocket": "1.7.0"})
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, row, ""))
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    stage._native_import_parity(root, dependency, "a" * 40)
+    old, new = [call.args[0] for call in run.call_args_list]
+    sealed = dependency / "usr/lib/python3.12/site-packages"
+    assert old[-1] == "/usr/lib/python3/dist-packages"
+    assert new[-1] == str(sealed)
+    assert str(root / ".venv/bin/python") in old
+    assert str(dependency / stage.dep._LAUNCHER) in new
+    assert "-S" not in old and "-P" not in old
+    assert "-S" in new and "-P" in new
+    assert "PYTHONPATH=" + str(root / "src") + ":" + str(root) in old
+    assert "PYTHONPATH=" + str(root / "src") + ":" + str(root) + ":" + str(sealed) in new
+    for argv in (old, new):
+        assert "--property=PrivateNetwork=yes" in argv
+        assert "--property=ProtectSystem=strict" in argv
+        assert "--property=User=cripta" in argv
+    cfg.write_text("include-system-site-packages = false\n")
+    run.reset_mock()
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_PRIOR_VENV_MODE"):
+        stage._native_import_parity(root, dependency, "a" * 40)
+    run.assert_not_called()
+    cfg.write_text("include-system-site-packages = true\n")
+    run.side_effect = [
+        subprocess.CompletedProcess([], 0, row, ""),
+        subprocess.CompletedProcess([], 1, "", "not an accepted candidate"),
+    ]
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_IMPORT_CANDIDATE"):
+        stage._native_import_parity(root, dependency, "a" * 40)
+    run.side_effect = None
+    run.return_value = subprocess.CompletedProcess([], 1, "", "prior import rejected")
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_IMPORT_PRIOR"):
+        stage._native_import_parity(root, dependency, "a" * 40)
+
+
+def test_native_import_origin_is_exact_not_any_system_path(tmp_path, monkeypatch):
+    import socket
+    from types import ModuleType
+
+    root = tmp_path / "root"
+    site = tmp_path / "site"
+    psycopg = ModuleType("psycopg")
+    psycopg.__file__ = str(site / "psycopg/__init__.py")
+    psycopg.Connection = type("FakeConnection", (), {})
+    websocket = ModuleType("websocket")
+    websocket.__file__ = str(site / "websocket/__init__.py")
+    monkeypatch.setitem(sys.modules, "psycopg", psycopg)
+    monkeypatch.setitem(sys.modules, "websocket", websocket)
+    # The child script normally runs in its own interpreter; restore patches
+    # after executing just its origin assertions in this test process.
+    monkeypatch.setattr(socket.socket, "connect", socket.socket.connect)
+    monkeypatch.setattr(socket, "create_connection", socket.create_connection)
+    monkeypatch.setattr(sys, "argv", ["probe", str(root), str(site)])
+    prefix = stage._NATIVE_IMPORT.split("m=runpy.run_path(", 1)[0]
+    exec(prefix, {})
+    psycopg.__file__ = str(site / "foreign/psycopg/__init__.py")
+    with pytest.raises(AssertionError):
+        exec(prefix, {})
