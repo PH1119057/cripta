@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -346,6 +346,30 @@ def reader(path: Path, action: str, data: dict | None = None) -> dict:
     return report
 
 
+def read_scope_page(path: Path, scope: rolling_policy.Scope,
+                    cursor: rolling_plan.Cursor, now: datetime,
+                    audit: bytes) -> rolling_prepare.ReadPage:
+    """Refine an explicitly pinned generation page before opening any attempt.
+
+    Always restart each read at the same exact keyset/cutoff. The chosen
+    page alone may enter the ledger; the executor rechecks that exact page
+    and its full temporal/KEEP evidence. No timeout or unknown result is
+    a reason to narrow or advance. Other families retain their exact limit.
+    """
+    need(scope.covers(cursor, now), 'ROLLING_CURSOR_POLICY_DRIFT')
+    limits = scope.page_limits()
+    for limit in limits:
+        requested = replace(cursor, limit=limit)
+        need(scope.covers(requested, now), 'ROLLING_CURSOR_POLICY_DRIFT')
+        value = reader(path, '--rolling-read', {
+            'cursor': rolling_plan.cursor_wire(requested),
+            'audit': base64.b64encode(audit).decode()})
+        read = rolling_wire.decode(value, requested)
+        if read.disposition != 'PINNED_KEEP' or limit == limits[-1]:
+            return read
+    raise RuntimeError('ROLLING_REFINEMENT_SCOPE')
+
+
 def make_approval(prepared: rolling_prepare.Prepared, policy: rolling_policy.Policy,
                   scope: rolling_policy.Scope, manifest: str) -> tuple[dict, Evidence]:
     page, evidence = prepared.read.page, prepared.read.evidence
@@ -573,9 +597,7 @@ def tick(path: Path) -> dict:
         cursor = ledger.progress(scope.key, policy.sha256) or scope.first(now)
         need(scope.covers(cursor, now), 'ROLLING_CURSOR_POLICY_DRIFT')
         audit = canary_review.read_audit()
-        value = reader(path, '--rolling-read', {
-            'cursor': rolling_plan.cursor_wire(cursor), 'audit': base64.b64encode(audit).decode()})
-        read = rolling_wire.decode(value, cursor)
+        read = read_scope_page(path, scope, cursor, now, audit)
         ledger.begin(read.page, policy.sha256)
         if read.disposition != 'REVIEW_CANDIDATE':
             result = reconcile(path, ledger, preferred=read.disposition)

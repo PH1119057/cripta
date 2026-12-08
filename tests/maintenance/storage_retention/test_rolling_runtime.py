@@ -94,3 +94,98 @@ def test_native_roles_keep_hardening_and_cannot_select_root(monkeypatch):
         R.actor_arguments(unit, 'reader', command[:-1]+['--rolling-worker'], R.ENV, 60)
     with pytest.raises(RuntimeError, match='NATIVE_JOURNAL_SCOPE'):
         R.actor_arguments(unit, 'reader', command, R.ENV, 60, (Path('/etc'),))
+
+
+def _refinement_scope():
+    from operations.maintenance.storage_retention.rolling_policy import Scope
+    from operations.maintenance.storage_retention.rolling_prepare import ArchivePin
+
+    return Scope('generation', None, 90, 1000,
+                 ArchivePin(Path('/unused'), 'a'*64, 'b'*64), AT)
+
+
+def _refinement_response(cursor, disposition):
+    from datetime import timedelta
+
+    from operations.maintenance.storage_retention.db_evidence import DatabaseEvidence
+
+    keys = tuple(f'row-{i:04}' for i in range(cursor.limit))
+    ids = keys[1:-1]
+    batch = S.Batch(cursor.family, cursor.cutoff, cursor.before, cursor.limit,
+                    cursor.instrument, 'a'*64, ids, cursor.before_id)
+    copies = [f'{key}\n'.encode() for key in keys]
+    plan = prepare(TABLE, ('generation_id',), copies, ids)
+    nxt = P._next(cursor, cursor.before-timedelta(seconds=1), len(keys), keys[-1])
+    page = P.Page(cursor, TABLE, batch, plan, nxt, len(keys), 'REVIEW_CANDIDATE')
+    candidate = disposition == 'REVIEW_CANDIDATE'
+    return R.rolling_wire.encode(R.rolling_prepare.ReadPage(
+        page, tuple(copies[1:-1]) if candidate else (),
+        DatabaseEvidence({}, {}, 'b'*64) if candidate else None, disposition))
+
+
+@pytest.mark.parametrize('dispositions,limits', [
+    (['REVIEW_CANDIDATE'], [1000]),
+    (['PINNED_KEEP', 'REVIEW_CANDIDATE'], [1000, 128]),
+    (['PINNED_KEEP', 'PINNED_KEEP', 'REVIEW_CANDIDATE'], [1000, 128, 32]),
+    (['PINNED_KEEP', 'PINNED_KEEP', 'PINNED_KEEP'], [1000, 128, 32]),
+])
+def test_generation_refines_only_pinned_page(monkeypatch, dispositions, limits):
+    from dataclasses import replace
+
+    scope = _refinement_scope()
+    now = AT.replace(day=8)
+    saved = replace(scope.first(now), before=AT.replace(day=5),
+                    before_id='saved-key', limit=32)
+    calls = []
+
+    def fake_reader(path, action, data):
+        assert action == '--rolling-read'
+        cursor = R.rolling_wire.cursor(data['cursor'])
+        calls.append(cursor)
+        assert cursor == replace(saved, limit=limits[len(calls)-1])
+        return _refinement_response(cursor, dispositions[len(calls)-1])
+
+    monkeypatch.setattr(R, 'reader', fake_reader)
+    read = R.read_scope_page(Path('/unused'), scope, saved, now, b'audit')
+    assert [cursor.limit for cursor in calls] == limits
+    assert read.disposition == dispositions[-1]
+    assert read.page.cursor == calls[-1]
+    assert read.page.next_cursor.limit == limits[-1]
+    assert read.page.next_cursor.before_id == f'row-{limits[-1]-1:04}'
+    assert len(read.page.batch.candidate_ids) == limits[-1]-2
+    assert 'row-0000' not in read.page.plan.delete_ids
+    assert read.page.next_cursor.before_id not in read.page.plan.delete_ids
+    assert scope.covers(read.page.cursor, now)
+    assert scope.covers(read.page.next_cursor, now)
+
+
+def test_generation_reader_failure_does_not_refine(monkeypatch):
+    scope = _refinement_scope()
+    now = AT.replace(day=8)
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        raise RuntimeError('ROLLING_NATIVE_READER_FAILED')
+
+    monkeypatch.setattr(R, 'reader', fail)
+    with pytest.raises(RuntimeError, match='ROLLING_NATIVE_READER_FAILED'):
+        R.read_scope_page(Path('/unused'), scope, scope.first(now), now, b'audit')
+    assert len(calls) == 1
+
+
+def test_generation_refinement_rejects_wrong_wire_cursor(monkeypatch):
+    scope = _refinement_scope()
+    now = AT.replace(day=8)
+    calls = []
+
+    def wrong(path, action, data):
+        calls.append(data)
+        return _refinement_response(scope.first(now) if len(calls) == 1 else
+                                    P.Cursor.first('generation', AT, 32),
+                                    'PINNED_KEEP')
+
+    monkeypatch.setattr(R, 'reader', wrong)
+    with pytest.raises(RuntimeError, match='ROLLING_WIRE_SCOPE'):
+        R.read_scope_page(Path('/unused'), scope, scope.first(now), now, b'audit')
+    assert len(calls) == 2
