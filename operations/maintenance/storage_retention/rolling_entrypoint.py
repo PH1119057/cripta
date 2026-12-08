@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 PACKAGE = Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v1')
@@ -64,6 +66,60 @@ from ..systemd_timer_adapter import Systemctl  # noqa: E402
 from .rolling_binding import COMPONENT, ROOT, SPEC, policy  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
+# Reuse the owner's existing root-only read credential; never provision,
+# copy, print, or change its mode. Same repository, same GET-only purpose.
+READ_CREDENTIAL = Path('/etc/cripta/release-controller-github.pat')
+
+
+class RepositoryReadAuthorization(urllib.request.BaseHandler):
+    """Add authorization only to the already validated fixed repository GET."""
+
+    def https_request(self, request):
+        need(request.get_method() == 'GET'
+             and request.full_url.startswith('https://api.github.com'+API+'/')
+             and request.host == 'api.github.com', 'ROLLING_GITHUB_AUTH_SCOPE')
+        need(not request.has_header('Authorization'), 'ROLLING_GITHUB_AUTH_DUPLICATE')
+        request.add_unredirected_header('Authorization', 'Bearer '+read_credential())
+        return request
+
+
+def read_credential() -> str:
+    """Read the existing credential in memory, never from CLI/environment.
+
+    Missing, insecure, changed or invalid credentials fail closed. HTTP errors
+    are handled by the existing GitHub transport; no anonymous retry.
+    """
+    need(os.geteuid() == os.getegid() == 0, 'ROLLING_GITHUB_AUTH_ACTOR')
+    protected_directory(READ_CREDENTIAL.parent)
+    try:
+        fd = os.open(READ_CREDENTIAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                 and 0 < info.st_size <= 512, 'ROLLING_GITHUB_AUTH_PERMISSIONS')
+            raw = stream.read(513)
+        current = READ_CREDENTIAL.lstat()
+        need((current.st_dev, current.st_ino, current.st_uid, current.st_gid,
+              current.st_mode, current.st_nlink, current.st_size) ==
+             (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+              info.st_mode, info.st_nlink, info.st_size), 'ROLLING_GITHUB_AUTH_DRIFT')
+        value = raw.decode('ascii').removesuffix('\n')
+    except (OSError, UnicodeError):
+        raise ReleaseBlocked('ROLLING_GITHUB_AUTH_UNAVAILABLE') from None
+    need(re.fullmatch(r'github_pat_[A-Za-z0-9_]{20,490}', value) is not None,
+         'ROLLING_GITHUB_AUTH_FORMAT')
+    return value
+
+
+def authenticated_api() -> GitHub:
+    # Base transport retains its endpoint allowlist, TLS, no redirect/proxy,
+    # response identity, bounds and immutable cache. No new network surface.
+    api = GitHub()
+    api.opener.add_handler(RepositoryReadAuthorization())
+    return api
+
+
 LEDGER = ROOT/COMPONENT/'rolling-642'
 SCRATCH_ROOT = Path('/data/cripta/rolling_retention_scratch')
 
@@ -97,7 +153,7 @@ def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
     check_package()
     protected_directory(ROOT)
     protected_directory(UNIT_DIR)
-    api = GitHub()
+    api = authenticated_api()
     manager = Systemctl()
     with global_interlock(manager):
         with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:

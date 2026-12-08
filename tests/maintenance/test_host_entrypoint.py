@@ -241,3 +241,63 @@ def test_review_cli_dispatches_without_installer_or_rollback(monkeypatch, capsys
     monkeypatch.setattr(entry, 'review_installed', lambda c: {'commit': c, 'authorized': False})
     assert entry.main() == 0
     assert json.loads(capsys.readouterr().out) == {'commit': commit, 'authorized': False}
+
+
+def test_rolling_auth_is_fixed_repository_get_only(monkeypatch):
+    import urllib.request
+
+    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+
+    # Synthetic token. No host credential or live network access in tests.
+    monkeypatch.setattr(rolling, 'read_credential', lambda: 'github_pat_'+'A'*40)
+    handler = rolling.RepositoryReadAuthorization()
+    request = urllib.request.Request('https://api.github.com'+API+'/git/ref/heads/main')
+    assert handler.https_request(request) is request
+    assert request.has_header('Authorization')
+    assert 'Authorization' in request.unredirected_hdrs
+    assert 'Authorization' not in request.headers
+    for url, method in [('https://example.com'+API+'/git/ref/heads/main', 'GET'),
+                        ('https://api.github.com'+API+'/git/ref/heads/main', 'POST'),
+                        ('https://api.github.com/repos/other/repo/git/ref/heads/main', 'GET')]:
+        bad = urllib.request.Request(url, method=method)
+        with pytest.raises(ReleaseBlocked, match='AUTH_SCOPE'):
+            handler.https_request(bad)
+        assert not bad.has_header('Authorization')
+
+
+def test_rolling_authenticated_api_retains_base_endpoint_guard(monkeypatch):
+    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+
+    monkeypatch.setattr(rolling, 'read_credential', lambda: pytest.fail('invalid endpoint'))
+    api = rolling.authenticated_api()
+    assert any(isinstance(h, rolling.RepositoryReadAuthorization)
+               for h in api.opener.handlers)
+    with pytest.raises(ReleaseBlocked, match='INVALID_GITHUB_PATH'):
+        api('/user')
+
+
+def test_rolling_credential_metadata_and_no_fallback(tmp_path, monkeypatch):
+    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+
+    # Synthetic root fixture; exercise protected file checks without secrets.
+    monkeypatch.setattr(rolling, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(rolling.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(rolling.os, 'getegid', lambda: 0)
+    path = tmp_path/'test.pat'
+    monkeypatch.setattr(rolling, 'READ_CREDENTIAL', path)
+    with pytest.raises(ReleaseBlocked, match='AUTH_UNAVAILABLE'):
+        rolling.read_credential()
+    path.write_text('github_pat_'+'A'*40)
+    path.chmod(0o644)
+    with pytest.raises(ReleaseBlocked, match='AUTH_PERMISSIONS'):
+        rolling.read_credential()
+    if path.stat().st_uid == path.stat().st_gid == 0:
+        path.chmod(0o600)
+        assert rolling.read_credential() == 'github_pat_'+'A'*40
+        path.write_text('not-a-fine-grained-credential')
+        with pytest.raises(ReleaseBlocked, match='AUTH_FORMAT'):
+            rolling.read_credential()
+    path.unlink()
+    path.symlink_to(tmp_path/'absent')
+    with pytest.raises(ReleaseBlocked, match='AUTH_UNAVAILABLE'):
+        rolling.read_credential()
