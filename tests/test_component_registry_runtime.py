@@ -6,7 +6,7 @@ import sys
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -205,7 +205,7 @@ def test_fixed_local_connection_requires_scram_and_exact_component_secret(monkey
     for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(psycopg.pq, "version", lambda: 160015)
-    connect = Mock()
+    connect = MagicMock()
     db = connect.return_value.__enter__.return_value
     db.info.host, db.info.port = "/var/run/postgresql", 5432
     db.pgconn.used_password = True
