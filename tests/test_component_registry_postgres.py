@@ -767,3 +767,165 @@ def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp
                 (role,),
             )
             admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+
+
+@pytest.mark.parametrize("fault", ["none", "prepare-response", "before-commit", "after-commit"])
+def test_initial_controller_transaction_real_pg(registry_writer, monkeypatch, fault):
+    """Initial graph selection never treats existing physical owners as absent."""
+    from datetime import UTC, datetime
+
+    from component_dependency_closure import DependencyRegistryWriter
+    from component_registry_backfill import (
+        BackfillBlocked,
+        InitialContractEvidence,
+        PhysicalMember,
+        ProcessIdentity,
+        activate_initial_registry,
+        inventory_digest,
+    )
+    from component_registry_writer import RegistryWriteBlocked
+
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    writer = registry_writer
+    adapter = DependencyRegistryWriter(writer, writer.receipts.root, owner_uid=os.geteuid())
+    at = datetime(2026, 12, 8, tzinfo=UTC)
+    p = PhysicalMember("provider", "a"*40, "b"*64, "c"*64, at, "d"*64,
+                       (ProcessIdentity("provider.service", 100, "1000"),))
+    c = PhysicalMember("consumer", "e"*40, "f"*64, "c"*64, at, "1"*64,
+                       (ProcessIdentity("consumer.service", 101, "1001"),))
+    members = (p, c)
+    v = ContractVersion.parse("1.0.0")
+    lane = ("consumer", "market")
+    calls = []
+    physical = []
+
+    def loaded(index, pids):
+        assert pids == {"consumer": (101,), "provider": (100,)}
+        physical.append(index)
+
+    monkeypatch.setattr(adapter, "_roots", lambda index: {})
+    monkeypatch.setattr(adapter, "_loaded", loaded)
+
+    def attest(inventory):
+        calls.append("attest")
+        return InitialContractEvidence(
+            inventory_digest(inventory),
+            (ProvidedContract("provider", p.release().release_id, "facts", v, "2"*64),),
+            (RequiredContract("consumer", c.release().release_id, "market", "provider", "facts",
+                              ContractRange(v, ContractVersion.parse("2.0.0")), "2"*64),),
+            frozenset({lane}), {lane: "COMPATIBLE"},
+        )
+
+    def run(collect=lambda: members, attestor=attest):
+        return activate_initial_registry(
+            adapter=adapter, generation_id="initial-controller",
+            collect=collect, attest=attestor, source_check=lambda: None,
+            expected_components=frozenset({"consumer", "provider"}), expected_processes=2,
+        )
+
+    prepare, activate = writer.database.prepare, writer.database.activate
+    if fault == "prepare-response":
+        def lost_prepare(plan, previous):
+            prepare(plan, previous)
+            raise RuntimeError("lost prepare response")
+
+        monkeypatch.setattr(writer.database, "prepare", lost_prepare)
+        with pytest.raises(RuntimeError, match="lost prepare"):
+            run()
+        assert writer.receipts.pending() is None
+        assert writer.database.observe("initial-controller").candidate == ("PREPARED", None, None)
+
+        def no_prepare(*args):
+            pytest.fail("observed PREPARED must not replay prepare")
+
+        monkeypatch.setattr(writer.database, "prepare", no_prepare)
+    elif fault in ("before-commit", "after-commit"):
+        def lost_activation(plan, previous):
+            if fault == "after-commit":
+                activate(plan, previous)
+            raise RuntimeError("lost activation response")
+
+        monkeypatch.setattr(writer.database, "activate", lost_activation)
+        with pytest.raises(RuntimeError, match="lost activation"):
+            run()
+        assert writer.receipts.pending() is not None
+        assert writer.receipts.active() is None
+        from dataclasses import replace
+
+        with pytest.raises(BackfillBlocked, match="INITIAL_PHYSICAL_RELEASE"):
+            run(collect=lambda: (p, replace(c, artifact_digest="0"*64)))
+        assert writer.receipts.pending() is not None
+        with pytest.raises(RegistryWriteBlocked, match="INITIAL_PHYSICAL_IDENTITY"):
+            writer.reconcile_initial(verified_physical_index=b"wrong")
+        assert writer.receipts.pending() is not None
+
+        def no_attest(_inventory):
+            pytest.fail("reconciliation must not rerun admission")
+
+        def no_activate(*args):
+            pytest.fail("reconciliation must not replay activation")
+
+        monkeypatch.setattr(writer.database, "activate", no_activate)
+        result = run(attestor=no_attest)
+        assert result == ("ACTIVATED" if fault == "after-commit" else "NOT_ACTIVATED")
+        assert writer.receipts.pending() is None
+        if fault == "before-commit":
+            assert writer.receipts.active() is None
+            assert writer.database.observe("initial-controller").active is None
+            monkeypatch.setattr(writer.database, "activate", activate)
+        else:
+            assert writer.receipts.active() is not None
+            assert run(attestor=no_attest) == "ALREADY_ACTIVATED"
+            assert calls == ["attest"]
+            return
+
+    assert run() == "ACTIVATED"
+    assert writer.receipts.pending() is None
+    assert writer.receipts.active() == physical[-1]
+    assert run() == "ALREADY_ACTIVATED"
+    with writer.database._transaction() as db:
+        assert active(db) == [("initial-controller",)]
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.compatibility_event"
+        ).fetchone() == (2,)
+
+
+def test_initial_controller_rejects_missing_shadow_before_any_write(registry_writer):
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    from component_registry_backfill import (
+        BackfillBlocked,
+        InitialContractEvidence,
+        PhysicalMember,
+        ProcessIdentity,
+        activate_initial_registry,
+        inventory_digest,
+    )
+
+    m = PhysicalMember("consumer", "a"*40, "b"*64, "c"*64,
+                       datetime(2026, 12, 8, tzinfo=UTC), "d"*64,
+                       (ProcessIdentity("consumer.service", 100, "1000"),))
+    adapter = Mock()
+    adapter._writer = registry_writer
+    with pytest.raises(BackfillBlocked, match="SHADOW_COVERAGE"):
+        activate_initial_registry(
+            adapter=adapter, generation_id="incomplete-initial",
+            collect=lambda: (m,),
+            attest=lambda rows: InitialContractEvidence(inventory_digest(rows), (), (),
+                                                         frozenset(), {}),
+            source_check=lambda: None, expected_components=frozenset({"consumer"}),
+            expected_processes=1,
+        )
+    adapter.prepare.assert_not_called()
+    adapter.begin_activation.assert_not_called()
+    adapter.activate.assert_not_called()
+    assert registry_writer.database.observe("incomplete-initial").candidate is None
+    assert registry_writer.receipts.pending() is None
+    assert registry_writer.receipts.active() is None
