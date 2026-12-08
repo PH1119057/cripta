@@ -66,3 +66,31 @@ def test_rolling_reconcile_exact_predelete_and_checkpoint(tmp_path, monkeypatch)
     assert not ledger.active.exists()
     assert ledger.progress('generation', 'b'*64) == nxt
     assert ledger.progress('generation', 'c'*64) is None
+
+
+def test_native_roles_keep_hardening_and_cannot_select_root(monkeypatch):
+    release = R.COMPONENT/'releases'/('a'*40)
+    original = Path.resolve
+
+    def resolved(path, *args, **kwargs):
+        if path == R.COMPONENT/'current':
+            return release
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'resolve', resolved)
+    command = ['/usr/bin/python3', '-I', '-B', str(release/'canary_review.py'),
+               '--rolling-read']
+    unit = R.actor_unit('reader')
+    argv = R.actor_arguments(unit, 'reader', command, R.ENV, 60)
+    assert '--property=User=cripta' in argv
+    assert '--property=Group=cripta' in argv
+    assert '--property=BindsTo='+R.PARENT_UNIT in argv
+    assert all('--property='+flag in argv for flag in R.HARDENING)
+    assert not any('ReadWritePaths=' in x for x in argv)
+    assert '/usr/sbin/runuser' not in argv
+    with pytest.raises(RuntimeError, match='NATIVE_SCOPE'):
+        R.actor_arguments(unit, 'root', command, R.ENV, 60)
+    with pytest.raises(RuntimeError, match='NATIVE_READER_COMMAND'):
+        R.actor_arguments(unit, 'reader', command[:-1]+['--rolling-worker'], R.ENV, 60)
+    with pytest.raises(RuntimeError, match='NATIVE_JOURNAL_SCOPE'):
+        R.actor_arguments(unit, 'reader', command, R.ENV, 60, (Path('/etc'),))

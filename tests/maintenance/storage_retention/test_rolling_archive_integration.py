@@ -28,7 +28,7 @@ def test_real_scoped_restore_and_restart(monkeypatch):
     assert os.geteuid() == os.getegid() == 0
     assert (R.PG/'initdb').is_file() and (R.PG/'pg_dump').is_file()
     actor = pwd.getpwnam('postgres')
-    base = Path(tempfile.mkdtemp(prefix='cripta-rolling-ci-'))
+    base = Path(tempfile.mkdtemp(prefix='cripta-rolling-ci-', dir='/mnt'))
     base.chmod(0o711)
     source = base/'source'
     source.mkdir(mode=0o700)
@@ -45,7 +45,8 @@ def test_real_scoped_restore_and_restart(monkeypatch):
     target = ('--host='+str(sock), '--port=5432', '--username=postgres')
 
     def cmd(binary, *args):
-        subprocess.run(R.commands(binary, *args, actor='postgres'),
+        subprocess.run(['/usr/sbin/runuser', '-u', 'postgres', '--',
+                        str(R.PG/binary), *args],
                        check=True, capture_output=True, timeout=30, env=R.ENV)
 
     try:
@@ -62,7 +63,8 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         sql += (';CREATE TRIGGER trading_capacity_snapshots_immutable BEFORE DELETE OR UPDATE '
                 'ON dispatcher_v2.trading_capacity_snapshots FOR EACH ROW '
                 'EXECUTE FUNCTION dispatcher_v2.reject_mutation();')
-        R.psql(target, sql, actor='postgres')
+        cmd('psql', *target, '--dbname=cripta', '-X', '--set=ON_ERROR_STOP=1',
+            '--command='+sql)
         monkeypatch.setattr(R, 'PRODUCTION', target)
         monkeypatch.setattr(R, 'archive_root', lambda: archive)
         monkeypatch.setattr(R, 'SCRATCH_ROOT', scratch)

@@ -12,7 +12,6 @@ import json
 import os
 import pwd
 import re
-import signal
 import stat
 import subprocess
 import tempfile
@@ -21,6 +20,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from uuid import uuid4
 
 from . import (
     admission_receipt,
@@ -52,6 +52,193 @@ DEPLOY_LOCK = COMPONENT.parent/'deploy.lock'
 READER_DSN = 'dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5'
 WORKER_DSN = 'dbname=cripta user=postgres host=/var/run/postgresql connect_timeout=5'
 MAX_WIRE = canary_review.MAX_WIRE
+
+
+PARENT_UNIT = 'cripta-state-retention.service'
+ACTOR_PREFIX = 'cripta-state-retention-actor-'
+HARDENING = (
+    'NoNewPrivileges=true', 'PrivateTmp=true', 'ProtectSystem=strict',
+    'ProtectHome=true', 'ProtectKernelTunables=true', 'ProtectKernelModules=true',
+    'ProtectControlGroups=true', 'RestrictSUIDSGID=true', 'LockPersonality=true',
+)
+ACTORS = {'reader': 'cripta', 'observer': 'cripta', 'signed': 'cripta',
+          'worker': 'postgres', 'archive': 'postgres', 'scratch': 'postgres'}
+PG_BIN = Path('/usr/lib/postgresql/16/bin')
+
+
+def unit_state(unit: str) -> dict[str, str]:
+    result = subprocess.run(
+        ['/usr/bin/systemctl', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState',
+         '-p', 'MainPID', '-p', 'ControlPID', '-p', 'Job', '-p', 'User',
+         '-p', 'Group', '-p', 'Transient'],
+        env=ENV, text=True, capture_output=True, timeout=8)
+    return dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+
+
+def require_parent() -> None:
+    # No external CLI or general-purpose privileged process launcher.
+    need(os.geteuid() == os.getegid() == 0
+         and unit_state(PARENT_UNIT).get('MainPID') == str(os.getpid()),
+         'ROLLING_NATIVE_PARENT_IDENTITY')
+
+
+def actor_unit(role: str) -> str:
+    need(role in ACTORS, 'ROLLING_NATIVE_ROLE')
+    return ACTOR_PREFIX+role+'-'+uuid4().hex+'.service'
+
+
+def actor_arguments(unit: str, role: str, argv: list[str], env: dict,
+                    seconds: int, writable: tuple[Path, ...] = (),
+                    *, wait: bool = True) -> list[str]:
+    """The installed scheduler selects a closed actor role; systemd sets UID.
+
+    All child units keep the parent's hardening and lifetime binding. No shell,
+    PAM UID change, privilege elevation or configurable executable is used.
+    The only mutable paths are the existing exact journal or disposable cluster.
+    """
+    need(role in ACTORS and re.fullmatch(
+        ACTOR_PREFIX+role+r'-[0-9a-f]{32}\.service', unit) is not None
+         and 1 <= seconds <= 2100 and wait == (role != 'scratch'),
+         'ROLLING_NATIVE_SCOPE')
+    if role in ('reader', 'observer', 'worker'):
+        action = {'reader': '--rolling-read', 'observer': '--rolling-observe',
+                  'worker': '--rolling-worker'}[role]
+        need(len(argv) == 5 and argv[:3] == ['/usr/bin/python3', '-I', '-B']
+             and argv[4] == action, 'ROLLING_NATIVE_READER_COMMAND')
+        path = Path(argv[3])
+        need(path.name == 'canary_review.py' and path.parent.parent == COMPONENT/'releases'
+             and re.fullmatch(r'[0-9a-f]{40}', path.parent.name) is not None
+             and (COMPONENT/'current').resolve() == path.parent,
+             'ROLLING_NATIVE_RELEASE_IDENTITY')
+        need(writable == ((ROOT/'active/journal',) if role == 'worker' else ()),
+             'ROLLING_NATIVE_JOURNAL_SCOPE')
+    elif role == 'signed':
+        client = canary_admission.PRIVATE/'signed-client'
+        need(argv == [str(canary_admission.PRIVATE/'.venv/bin/python'), '-B',
+                      str(client/'component_release_signed_evidence.py')]
+             and not writable and env.get('PYTHONPATH') ==
+             str(client/'src')+':'+str(client), 'ROLLING_NATIVE_SIGNED_COMMAND')
+    else:
+        from . import rolling_archive
+
+        binary = Path(argv[0])
+        need(binary.parent == PG_BIN and binary.name in (
+            ('postgres',) if role == 'scratch' else
+            ('psql', 'pg_dump', 'pg_restore', 'initdb', 'createdb')),
+            'ROLLING_NATIVE_PG_COMMAND')
+        if writable:
+            need(len(writable) == 1, 'ROLLING_NATIVE_SCRATCH_SCOPE')
+            scratch = writable[0]
+            actor = pwd.getpwnam('postgres')
+            st = scratch.lstat()
+            need(scratch.parent == rolling_archive.SCRATCH_ROOT
+                 and re.fullmatch(r'r-[a-z0-9_]{8}', scratch.name) is not None
+                 and scratch.resolve() == scratch and stat.S_ISDIR(st.st_mode)
+                 and st.st_uid == actor.pw_uid and st.st_gid == actor.pw_gid
+                 and stat.S_IMODE(st.st_mode) == 0o700, 'ROLLING_NATIVE_SCRATCH_SCOPE')
+            target = '--host='+str(scratch/'s')
+            if binary.name in ('initdb', 'postgres'):
+                need('-D' in argv and argv[argv.index('-D')+1] == str(scratch/'data'),
+                     'ROLLING_NATIVE_SCRATCH_DATA')
+            else:
+                need(target in argv and '--port=6542' in argv
+                     and '--username=postgres' in argv, 'ROLLING_NATIVE_RESTORE_TARGET')
+        else:
+            need(role == 'archive' and binary.name in ('psql', 'pg_dump')
+                 and all(x in argv for x in rolling_archive.PRODUCTION)
+                 and 'default_transaction_read_only=on' in env.get('PGOPTIONS', ''),
+                 'ROLLING_NATIVE_SOURCE_READONLY')
+    need(set(env) <= {'PATH', 'LANG', 'LC_ALL', 'PGOPTIONS', 'PYTHONNOUSERSITE',
+                      'PYTHONDONTWRITEBYTECODE', 'PYTHONPATH'}
+         and env.get('PATH') == '/usr/bin:/bin', 'ROLLING_NATIVE_ENV')
+    actor = ACTORS[role]
+    cmd = ['/usr/bin/systemd-run', '--unit='+unit, '--quiet', '--collect']
+    if wait:
+        cmd += ['--wait', '--pipe']
+    props = (*HARDENING, 'User='+actor, 'Group='+actor, 'Type=exec',
+             'KillMode=control-group', 'TimeoutStopSec=30s',
+             'RuntimeMaxSec='+str(seconds)+'s', 'PartOf='+PARENT_UNIT,
+             'BindsTo='+PARENT_UNIT)
+    if role == 'scratch':
+        props += ('KillSignal=SIGINT',)
+    cmd += ['--property='+p for p in props]
+    cmd += ['--property=ReadWritePaths='+str(p) for p in writable]
+    cmd += ['--setenv='+k+'='+v for k, v in sorted(env.items())]
+    return [*cmd, '--', *argv]
+
+
+def stop_actor(unit: str, role: str) -> None:
+    state = unit_state(unit)
+    if state.get('LoadState') == 'not-found':
+        return
+    need(state.get('Transient') == 'yes' and state.get('User') == ACTORS[role]
+         and state.get('Group') == ACTORS[role], 'ROLLING_NATIVE_UNIT_IDENTITY')
+    if state.get('ActiveState') not in ('inactive', 'failed') or state.get('Job'):
+        subprocess.run(['/usr/bin/systemctl', 'stop', unit], env=ENV,
+                       capture_output=True, timeout=40, check=True)
+    state = unit_state(unit)
+    need(state.get('LoadState') == 'not-found' or (
+        state.get('ActiveState') in ('inactive', 'failed')
+        and state.get('MainPID') == state.get('ControlPID') == '0'
+        and not state.get('Job')), 'ROLLING_NATIVE_UNIT_NOT_STOPPED')
+
+
+@contextmanager
+def actor_process(role: str, argv: list[str], *, env: dict, seconds: int,
+                  writable: tuple[Path, ...] = (), **pipes):
+    require_parent()
+    unit = actor_unit(role)
+    need(unit_state(unit).get('LoadState') == 'not-found', 'ROLLING_NATIVE_UNIT_EXISTS')
+    command = actor_arguments(unit, role, argv, env, seconds, writable)
+    with subprocess.Popen(command, env=ENV, start_new_session=True, **pipes) as proc:
+        try:
+            yield proc
+        finally:
+            # CLI death is not service death. Stop and verify the exact unit
+            # before any caller can reconcile a worker or reclaim scratch.
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=10)
+            stop_actor(unit, role)
+
+
+def actor_run(role: str, argv: list[str], *, env: dict, seconds: int,
+              writable: tuple[Path, ...] = (), data: bytes = b'') -> bytes:
+    with actor_process(role, argv, env=env, seconds=seconds, writable=writable,
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL) as proc:
+        output, _ = proc.communicate(input=data, timeout=seconds+8)
+        need(proc.returncode == 0, 'ROLLING_NATIVE_'+role.upper()+'_FAILED')
+        return output
+
+
+def scratch_start(scratch: Path, argv: list[str], env: dict, seconds: int) -> str:
+    require_parent()
+    unit = actor_unit('scratch')
+    need(unit_state(unit).get('LoadState') == 'not-found', 'ROLLING_NATIVE_UNIT_EXISTS')
+    command = actor_arguments(unit, 'scratch', argv, env, seconds, (scratch,), wait=False)
+    try:
+        subprocess.run(command, env=ENV, capture_output=True, timeout=30, check=True)
+        state = unit_state(unit)
+        need(state.get('Transient') == 'yes' and state.get('User') == 'postgres'
+             and state.get('Group') == 'postgres' and state.get('ActiveState') == 'active'
+             and int(state.get('MainPID', '0')) > 0, 'ROLLING_NATIVE_SCRATCH_START')
+        return unit
+    except BaseException:
+        stop_actor(unit, 'scratch')
+        raise
+
+
+def native_signed_read(identities: dict[str, str]) -> dict:
+    client = canary_admission.PRIVATE/'signed-client'
+    raw = actor_run('signed', [str(canary_admission.PRIVATE/'.venv/bin/python'), '-B',
+                                str(client/'component_release_signed_evidence.py')],
+                    env={**ENV, 'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1',
+                         'PYTHONPATH': str(client/'src')+':'+str(client)}, seconds=35)
+    need(0 < len(raw) <= 128*1024, 'ADMISSION_SIGNED_SIZE')
+    value = json.loads(raw)
+    canary_admission.validate_signed(value, datetime.now(UTC), identities)
+    return value
 
 
 @contextmanager
@@ -87,6 +274,15 @@ def host_lock():
 def no_workers() -> None:
     # Do not overlap a manually launched exact canary worker or a
     # surviving child of an interrupted rolling job.
+    units = subprocess.run(
+        ['/usr/bin/systemctl', 'list-units', ACTOR_PREFIX+'*.service',
+         '--type=service', '--all', '--no-legend', '--plain', '--no-pager'],
+        env=ENV, capture_output=True, text=True, timeout=8, check=True).stdout
+    for line in units.splitlines():
+        fields = line.split()
+        if fields and fields[0].startswith(ACTOR_PREFIX):
+            need(unit_state(fields[0]).get('ActiveState') in ('inactive', 'failed'),
+                 'ROLLING_EXISTING_NATIVE_ACTOR')
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit():
             continue
@@ -140,13 +336,12 @@ def rolling_plan_snapshot(conn, cursor):
 
 
 def reader(path: Path, action: str, data: dict | None = None) -> dict:
-    result = subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'cripta', '--', '/usr/bin/python3', '-I', '-B',
-         str(path/'canary_review.py'), action],
-        input=canonical(data) if data is not None else b'', env=ENV,
-        capture_output=True, timeout=60, check=True)
-    need(0 < len(result.stdout) <= MAX_WIRE, 'ROLLING_READER_WIRE_LIMIT')
-    report = json.loads(result.stdout)
+    need(action in ('--rolling-read', '--rolling-observe'), 'ROLLING_READER_ACTION')
+    raw = actor_run('reader' if action == '--rolling-read' else 'observer',
+                    ['/usr/bin/python3', '-I', '-B', str(path/'canary_review.py'), action],
+                    data=canonical(data) if data is not None else b'', env=ENV, seconds=60)
+    need(0 < len(raw) <= MAX_WIRE, 'ROLLING_READER_WIRE_LIMIT')
+    report = json.loads(raw)
     need(isinstance(report, dict), 'ROLLING_READER_WIRE')
     return report
 
@@ -262,12 +457,12 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
     with tempfile.TemporaryFile(mode='w+b') as source:
         source.write(audit)
         source.seek(0)
-        proc = subprocess.Popen(
-            ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/python3', '-I', '-B',
-             str(path/'canary_review.py'), '--rolling-worker'],
+        with actor_process(
+            'worker', ['/usr/bin/python3', '-I', '-B',
+                       str(path/'canary_review.py'), '--rolling-worker'],
             stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=ENV, start_new_session=True, bufsize=0)
-        try:
+            env=ENV, seconds=180, writable=(journal,), bufsize=0,
+        ) as proc:
             need(proc.stdout is not None, 'ROLLING_WORKER_PIPE')
             ready = json.loads(canary_admission.read_ready(proc.stdout))
             need(ready == {'status': 'ROLLING_WORKER_PREPARED',
@@ -277,7 +472,7 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
             # excludes source/unit switches; no locks are held in PostgreSQL.
             need(canary_review.check_installed(path, root=COMPONENT) == manifest,
                  'ROLLING_INSTALL_DRIFT')
-            signed = canary_admission.signed_read(evidence.account_identities)
+            signed = native_signed_read(evidence.account_identities)
             receipt_sha = admission_receipt.publish(
                 job/'approval.json', job/'receipt.json',
                 expected_approval_sha=digest(approval), table=page.table,
@@ -292,15 +487,6 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
                  and result['plan_sha256'] == page.plan.sha256,
                  'ROLLING_WORKER_OUTCOME_RECONCILE')
             return result
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=5)
-            if proc.stdout:
-                proc.stdout.close()
 
 
 def reconcile(path: Path, ledger: rolling_ledger.Ledger, *, preferred: str | None = None) -> dict:
@@ -363,7 +549,7 @@ def budget(ledger: rolling_ledger.Ledger, maximum: int) -> None:
 
 def tick(path: Path) -> dict:
     """One autonomous bounded tick; unknown outcomes block, pre-delete failures defer."""
-    need(os.geteuid() == os.getegid() == 0, 'ROLLING_ROOT_ACTOR')
+    require_parent()
     from . import rolling_refresh
 
     refreshed = rolling_refresh.run(path, ROOT, COMPONENT, host_lock)
