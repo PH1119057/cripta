@@ -185,8 +185,13 @@ class Ledger:
                           key) is not None, 'ROLLING_PROGRESS_SCOPE')
         return self.root/('progress-'+key+'.json')
 
+    def checkpoint_round_robin(self, value: dict) -> None:
+        self._checkpoint(self.root/'round-robin.json', value)
+
     def checkpoint(self, key: str, value: dict) -> None:
-        path = self.progress_path(key)
+        self._checkpoint(self.progress_path(key), value)
+
+    def _checkpoint(self, path: Path, value: dict) -> None:
         raw = canonical(value)+b'\n'
         need(len(raw) <= MAX_RECORD, 'ROLLING_PROGRESS_SIZE')
         if os.path.lexists(path):

@@ -265,6 +265,23 @@ def main() -> int:
             return 0
         if len(sys.argv) == 3 and sys.argv[1] == '--db-review' and sys.argv[2] in PAGES:
             return database_child(path, sys.argv[2])
+        if len(sys.argv) == 2 and sys.argv[1] in (
+                '--rolling-tick', '--rolling-read', '--rolling-worker', '--rolling-observe'):
+            load_modules(path)
+            rolling = importlib.import_module(PACKAGE + '.rolling_runtime')
+            action = sys.argv[1]
+            if action == '--rolling-read':
+                raw = sys.stdin.buffer.read(MAX_WIRE+1)
+                need(len(raw) <= MAX_WIRE, 'ROLLING_READER_INPUT')
+                result = rolling.child_read(json.loads(raw))
+            elif action == '--rolling-observe':
+                result = rolling.child_observe()
+            elif action == '--rolling-worker':
+                result = rolling.worker(path, sys.stdin.buffer.read(8*1024**2+1))
+            else:
+                result = rolling.tick(path)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         need(sys.argv[1:] == ['--review'], 'CANARY_ARGUMENTS')
         print(json.dumps(review(path), sort_keys=True))
         return 0
