@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import stat
 import subprocess
 from dataclasses import asdict
@@ -271,6 +272,33 @@ def make_approval(report: dict, family: str, installed_sha: str,
     return approval, evidence
 
 
+def worker_failure_code(output: bytes) -> str:
+    """Preserve bounded structured failure evidence, never raw child output."""
+    fallback = 'ADMISSION_WORKER_NOT_ACCEPTED_RECONCILE'
+    if not 0 < len(output) <= 4096:
+        return fallback
+    try:
+        value = json.loads(output)
+    except (UnicodeDecodeError, ValueError):
+        return fallback
+    if (not isinstance(value, dict) or set(value) != {'status', 'authorized', 'reason'}
+            or value['status'] != 'BLOCKED' or value['authorized'] is not False):
+        return fallback
+    reason = value['reason']
+    if not isinstance(reason, str):
+        return fallback
+    reason = {'QueryCanceled': 'PG_QUERY_CANCELED',
+              'LockNotAvailable': 'PG_LOCK_NOT_AVAILABLE',
+              'OperationalError': 'PG_OPERATIONAL_ERROR',
+              'DeadlockDetected': 'PG_DEADLOCK_DETECTED'}.get(reason, reason)
+    if re.fullmatch(
+        r'(?:RECEIPT|GATE|CANARY|STATE_RETENTION|BOUND|HISTORICAL|PG|CAPACITY|ATTEMPT|JOURNAL|RUN)'
+        r'_[A-Z0-9_]{1,60}', reason
+    ) is None:
+        return fallback
+    return 'ADMISSION_WORKER_RECONCILE_' + reason
+
+
 def run(path: Path, family: str) -> dict[str, Any]:
     """Single attempt. If interrupted, keep all durable evidence; no replay."""
     need(os.geteuid() == os.getegid() == 0 and family in APPROVED,
@@ -330,7 +358,7 @@ def run(path: Path, family: str) -> dict[str, Any]:
         ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/python3', '-I', '-B',
          str(path/'canary_review.py'), '--approved-worker', family],
         input=audit, env=ENV, capture_output=True, timeout=60)
-    need(worker.returncode == 0, 'ADMISSION_WORKER_NOT_ACCEPTED_RECONCILE')
+    need(worker.returncode == 0, worker_failure_code(worker.stdout))
     result = json.loads(worker.stdout)
     need(result['phase'] == 'BATCH_COMMIT_OBSERVED'
          and result['receipt_sha256'] == receipt_sha

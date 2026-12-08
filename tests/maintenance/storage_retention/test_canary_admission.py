@@ -172,3 +172,27 @@ def test_complete_consumer_contract_accepts_protected_component_group(monkeypatc
     monkeypatch.setattr(A, 'source_hash', lambda _: 'b'*64)
     with pytest.raises(RuntimeError, match='ADMISSION_CONSUMER_SOURCE_DRIFT'):
         A.consumer_contract('generation', 'c'*40)
+
+
+@pytest.mark.parametrize('reason,expected', [
+    ('RECEIPT_SIGNED_INVENTORY', 'RECEIPT_SIGNED_INVENTORY'),
+    ('LockNotAvailable', 'PG_LOCK_NOT_AVAILABLE'),
+    ('QueryCanceled', 'PG_QUERY_CANCELED'),
+    ('STATE_RETENTION_BATCH_CHANGED', 'STATE_RETENTION_BATCH_CHANGED'),
+])
+def test_structured_worker_error(reason, expected):
+    import json
+
+    raw = json.dumps({'status': 'BLOCKED', 'authorized': False, 'reason': reason}).encode()
+    assert A.worker_failure_code(raw) == 'ADMISSION_WORKER_RECONCILE_' + expected
+
+
+@pytest.mark.parametrize('raw', [
+    b'', b'\xff', b'x'*4097, b'[]',
+    b'{"status":"BLOCKED","authorized":true,"reason":"RECEIPT_SIGNED_STALE"}',
+    b'{"status":"BLOCKED","authorized":false,"reason":"db password=secret"}',
+    b'{"status":"BLOCKED","authorized":false,"reason":"PG_BAD","detail":"unexpected"}',
+    b'{"status":"BLOCKED","authorized":false,"reason":null}',
+])
+def test_invalid_worker_output(raw):
+    assert A.worker_failure_code(raw) == 'ADMISSION_WORKER_NOT_ACCEPTED_RECONCILE'
