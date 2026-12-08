@@ -1533,9 +1533,129 @@ def test_native_retention_drain_only_stops_timer(monkeypatch):
     ]
 
 
+def test_native_db_probe_selects_exact_terminal_publication_after_partial_retention(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    original = ("ms-bybit-mainnet-public-v1", "1" * 32)
+    old = (122, "a" * 40, "2026-12-07T14:00:18+00:00", "WATERMARKS_ONLY")
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, sql, params=()):
+            if "current_user" in sql:
+                rows = [("cripta", "cripta", "on")]
+            elif "pg_locks" in sql:
+                rows = [(1,)]
+            elif "native_public_trade_source_sessions" in sql and "state='ACTIVE'" in sql:
+                rows = []
+            elif "native_public_trade_source_sessions" in sql:
+                rows = [(original[1], "a" * 40, "GAP", "open", "last", "end")]
+            elif "native_public_trade_source_cursors" in sql:
+                rows = []
+            elif "market_publications" in sql:
+                assert params[:2] == original
+                if "AND publication_id=%s" in sql:
+                    assert params == (*original, 123)
+                    rows = []  # exact terminal expired; an earlier pinned row remains
+                else:
+                    assert "ORDER BY as_of_second DESC LIMIT 1" in sql
+                    rows = [old]
+            else:
+                assert "SET TRANSACTION" in sql
+                rows = []
+            return SimpleNamespace(fetchone=lambda: rows[0] if rows else None,
+                                   fetchall=lambda: rows)
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *a, **k: DB()))
+    import contextlib
+    import io
+
+    def run(exact_id):
+        monkeypatch.setattr(sys, "argv", ["probe", original[1], exact_id])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            exec(stage._NATIVE_DB_PROBE, {})
+        return json.loads(out.getvalue())
+
+    assert run("")["previous_publication"]["id"] == 122
+    assert run("123")["previous_publication"] is None
+
+
+def _native_request_fixture():
+    row = {
+        "schema_version": 6,
+        "operation": "BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
+        "component": "MARKET_SOURCE",
+        "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+        "source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+        "source_sha256": "9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2",
+        "source_manifest_sha256": (
+            "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47"
+        ),
+        "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
+        "source_entry_count": 2926,
+        "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
+    }
+    return (json.dumps(row, indent=2) + "\n").encode()
+
+
+def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
+    prior_raw = _native_request_fixture()
+    key = stage.dep.digest(prior_raw)
+    old_main = "0648c230995b5c32b0f9a3bdedad1896db520895"
+    plan = {**stage.parse_binding_request(prior_raw),
+            "retry_of": key, "retry_reviewed_main": old_main}
+    assert stage.parse_binding_request(json.dumps(plan).encode()) == plan
+    for patch in ({"retry_of": "../escape"}, {"retry_reviewed_main": "bad"}):
+        with pytest.raises(RuntimeError, match="BIND_NATIVE_RETRY_IDENTITY"):
+            stage.parse_binding_request(json.dumps({**plan, **patch}).encode())
+    backup = tmp_path / ("dependency-bind-" + key)
+    backup.mkdir()
+    manifest = b"manifest"
+    (backup / "manifest.json").write_bytes(manifest)
+    (backup / "prior.service").write_bytes(b"prior")
+    (backup / "candidate.service").write_bytes(b"candidate")
+    journal = tmp_path / ("dependency-bind-" + key + ".jsonl")
+    admission = {"phase": "ADMISSION", "request_sha256": key, "reviewed_main": old_main,
+                 "manifest_sha256": stage.dep.digest(manifest)}
+    monkeypatch.setattr(host, "_protected", Mock())
+    git = Mock(return_value=prior_raw)
+
+    def write(phase):
+        journal.write_bytes(stage.dep.canonical(admission) + b"\n" +
+                            stage.dep.canonical({"phase": phase}) + b"\n")
+
+    def check(row):
+        return stage._native_retry_checkpoint(
+            row, reviewed_main="e" * 40, git_bytes=git, state_root=tmp_path,
+            backup_root=tmp_path, prior=b"prior", candidate=b"candidate",
+        )
+
+    write("COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_RETRY_ROLLBACK"):
+        check(plan)
+    write("COMPONENT_ROLLBACK_VERIFIED")
+    assert check(plan) == stage.dep.digest(journal.read_bytes())
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_RETRY_SCOPE"):
+        check({**plan, "source_sha256": "f" * 64})
+    (backup / "manifest.json").write_bytes(b"changed")
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_RETRY_BACKUP"):
+        check(plan)
+
+
 def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
-    raw = (Path(__file__).resolve().parents[1] /
-           "operations/infrastructure/component_release_request.json").read_bytes()
+    prior_raw = _native_request_fixture()
+    raw = json.dumps({
+        **stage.parse_binding_request(prior_raw),
+        "retry_of": stage.dep.digest(prior_raw),
+        "retry_reviewed_main": "0648c230995b5c32b0f9a3bdedad1896db520895",
+    }).encode()
     plan = stage.parse_binding_request(raw)
     assert plan["component"] == "MARKET_SOURCE"
     assert plan["source_commit"] == "b41a00ebd84d1b9d46a8d35e8766c90600192992"

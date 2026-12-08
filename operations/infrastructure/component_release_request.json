@@ -8,5 +8,7 @@
   "source_manifest_sha256": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
   "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
   "source_entry_count": 2926,
-  "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939"
+  "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
+  "retry_of": "f23d76c0396bf2d3bd2479d15968b6d5a0ab0970e881fa4840d1613ce7873d06",
+  "retry_reviewed_main": "0648c230995b5c32b0f9a3bdedad1896db520895"
 }
