@@ -184,7 +184,7 @@ def advance(page: Page, *, disposition: str, observed_plan_sha: str | None = Non
     """
     if disposition == 'KEEP_PAGE':
         need(page.plan is None and observed_plan_sha is None, 'ROLLING_KEEP_SCOPE')
-    elif disposition in ('PINNED_KEEP', 'DEFERRED_PRE_DELETE'):
+    elif disposition in ('PINNED_KEEP', 'DEFERRED_PRE_DELETE', 'ROLLED_BACK_RECONCILED'):
         need(page.plan is not None and observed_plan_sha == page.plan.sha256,
              'ROLLING_DEFER_SCOPE')
     elif disposition == 'BATCH_COMMIT_OBSERVED':

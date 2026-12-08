@@ -10,16 +10,20 @@ from __future__ import annotations
 import fcntl
 import os
 import stat
+import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
-from . import attempt_journal, rolling_plan
+from . import attempt_journal, rolling_plan, rolling_prepare, rolling_wire
 from .gate_receipt import HEX, batch_digest, canonical, digest, need, read_protected
 
 MAX_RECORD = 512*1024
-TERMINALS = {'KEEP_PAGE', 'PINNED_KEEP', 'DEFERRED_PRE_DELETE', 'BATCH_COMMIT_OBSERVED'}
+TERMINALS = {'KEEP_PAGE', 'PINNED_KEEP', 'DEFERRED_PRE_DELETE',
+             'ROLLED_BACK_RECONCILED', 'BATCH_COMMIT_OBSERVED'}
 
 
 def sync_dir(directory: Path) -> None:
@@ -97,14 +101,25 @@ class Ledger:
         need(not os.path.lexists(self.active), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
         self.active.mkdir(mode=0o755)
         sync_dir(self.root)
-        value = {'policy_sha256': policy_sha, 'cursor': rolling_plan.cursor_wire(page.cursor),
+        value = {'attempt_id': uuid4().hex, 'created_at': datetime.now(UTC).isoformat(),
+                 'policy_sha256': policy_sha, 'cursor': rolling_plan.cursor_wire(page.cursor),
                  'next_cursor': (rolling_plan.cursor_wire(page.next_cursor)
                                  if page.next_cursor else None),
                  'table': page.table, 'batch_sha256': batch_digest(page.table, page.batch),
                  'plan': asdict(page.plan) if page.plan else None,
-                 'plan_sha256': page.plan.sha256 if page.plan else None}
+                 'plan_sha256': page.plan.sha256 if page.plan else None,
+                 'wire': rolling_wire.encode(rolling_prepare.ReadPage(
+                     page, (), None, 'PINNED_KEEP' if page.plan else 'KEEP_PAGE'))}
         write_once(self.active/'page.json', value)
         return digest(value)
+
+    def active_page(self) -> rolling_plan.Page:
+        value = read_record(self.active/'page.json')
+        page = rolling_wire.decode_page(value['wire'], rolling_wire.cursor(value['cursor']))
+        need(value['plan_sha256'] == (page.plan.sha256 if page.plan else None)
+             and value['batch_sha256'] == batch_digest(page.table, page.batch),
+             'ROLLING_LEDGER_PAGE_DRIFT')
+        return page
 
     def terminal(self, page: rolling_plan.Page, *, disposition: str,
                  observed_plan_sha: str | None, independent: dict[str, Any]) -> str:
@@ -129,7 +144,7 @@ class Ledger:
             need(attempt_journal.decode_plan(value['plan']) == page.plan,
                  'ROLLING_LEDGER_PLAN_DRIFT')
         journal = self.active/'journal'
-        if disposition == 'BATCH_COMMIT_OBSERVED':
+        if disposition in ('BATCH_COMMIT_OBSERVED', 'ROLLED_BACK_RECONCILED'):
             receipt = read_protected(self.active/'receipt.json')
             pending, plan = attempt_journal.load(journal)
             need(plan == page.plan and pending['receipt_sha256'] == digest(receipt)
@@ -148,6 +163,48 @@ class Ledger:
         write_once(self.active/'terminal.json', result)
         return digest(result)
 
+    def progress(self, key: str, policy_sha: str) -> rolling_plan.Cursor | None:
+        path = self.progress_path(key)
+        if not os.path.lexists(path):
+            return None
+        value = read_record(path)
+        need(set(value) == {'policy_sha256', 'terminal_sha256', 'next_cursor'}
+             and HEX.fullmatch(value['policy_sha256']) is not None
+             and HEX.fullmatch(value['terminal_sha256']) is not None,
+             'ROLLING_PROGRESS_RECORD')
+        # A separately attested policy change starts a new sweep, not a
+        # continuation beyond a possibly changed retention/consumer boundary.
+        if value['policy_sha256'] != policy_sha or value['next_cursor'] is None:
+            return None
+        return rolling_wire.cursor(value['next_cursor'])
+
+    def progress_path(self, key: str) -> Path:
+        import re
+
+        need(re.fullmatch(r'(generation|capacity|reconciliation|mode-[A-Za-z0-9]{1,30})',
+                          key) is not None, 'ROLLING_PROGRESS_SCOPE')
+        return self.root/('progress-'+key+'.json')
+
+    def checkpoint(self, key: str, value: dict) -> None:
+        path = self.progress_path(key)
+        raw = canonical(value)+b'\n'
+        need(len(raw) <= MAX_RECORD, 'ROLLING_PROGRESS_SIZE')
+        if os.path.lexists(path):
+            read_record(path)
+        with tempfile.NamedTemporaryFile(dir=self.root, prefix='.progress-',
+                                         delete=False) as out:
+            temp = Path(out.name)
+            try:
+                os.fchmod(out.fileno(), 0o444)
+                out.write(raw)
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(temp, path)
+            finally:
+                if temp.exists():
+                    temp.unlink()
+                sync_dir(self.root)
+
     def retire(self) -> dict:
         """Archive only an intact terminal; pending evidence is retained.
 
@@ -162,6 +219,14 @@ class Ledger:
              'ROLLING_LEDGER_TERMINAL_DRIFT')
         target = self.root/('terminal-'+digest(result))
         need(not os.path.lexists(target), 'ROLLING_LEDGER_ARCHIVE_EXISTS')
+        cursor = rolling_wire.cursor(value['cursor'])
+        key = cursor.family + ('-'+cursor.instrument if cursor.instrument else '')
+        # Publish progress before moving the active record. On interruption
+        # the active terminal remains authoritative; repeating the same
+        # checkpoint is idempotent and cannot execute a new DELETE.
+        self.checkpoint(key, {'policy_sha256': value['policy_sha256'],
+                             'terminal_sha256': digest(result),
+                             'next_cursor': result['next_cursor']})
         os.rename(self.active, target)
         sync_dir(self.root)
         return result

@@ -36,7 +36,7 @@ def encode(read: rolling_prepare.ReadPage) -> dict:
             'disposition': read.disposition}
 
 
-def decode(value: dict, expected: rolling_plan.Cursor) -> rolling_prepare.ReadPage:
+def decode_page(value: dict, expected: rolling_plan.Cursor) -> rolling_plan.Page:
     need(set(value) == {'page', 'cursor', 'page_sha256', 'candidate_ids', 'plan',
                         'selected', 'evidence', 'disposition'}, 'ROLLING_WIRE_FIELDS')
     current = cursor(value['cursor'])
@@ -79,6 +79,12 @@ def decode(value: dict, expected: rolling_plan.Cursor) -> rolling_prepare.ReadPa
     page = rolling_plan.Page(current, table, batch, plan, nxt, report['rows'],
                              report['disposition'])
     need(canonical(page.report()) == canonical(report), 'ROLLING_WIRE_REPORT_DRIFT')
+    return page
+
+
+def decode(value: dict, expected: rolling_plan.Cursor) -> rolling_prepare.ReadPage:
+    page = decode_page(value, expected)
+    ids, plan = page.batch.candidate_ids, page.plan
     selected = tuple(base64.b64decode(row, validate=True) for row in value['selected'])
     need(sum(map(len, selected)) <= MAX_BATCH_BYTES, 'ROLLING_WIRE_BYTES')
     evidence = db_evidence.DatabaseEvidence(**value['evidence']) if value['evidence'] else None
