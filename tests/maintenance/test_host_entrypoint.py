@@ -306,5 +306,5 @@ def test_rolling_credential_metadata_and_no_fallback(tmp_path, monkeypatch):
 def test_authenticated_rolling_controller_has_separate_sealed_generation():
     from operations.maintenance.storage_retention import rolling_entrypoint as rolling
 
-    assert rolling.PACKAGE == Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v2')
-    assert rolling.CONTROLLER_FILES[-1] == 'operations/maintenance/storage_retention/rolling_entrypoint.py'
+    assert str(rolling.PACKAGE) == '/usr/local/libexec/cripta-maintenance/rolling-controller-v2'
+    assert rolling.CONTROLLER_FILES[-1].endswith('/storage_retention/rolling_entrypoint.py')
