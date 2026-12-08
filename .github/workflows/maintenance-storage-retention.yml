@@ -84,4 +84,5 @@ jobs:
             tests/maintenance/storage_retention/test_rolling_plan.py \
             tests/maintenance/storage_retention/test_rolling_prepare.py \
             tests/maintenance/storage_retention/test_rolling_policy.py \
-            tests/maintenance/storage_retention/test_rolling_runtime.py
+            tests/maintenance/storage_retention/test_rolling_runtime.py \
+            tests/maintenance/storage_retention/test_rolling_archive.py

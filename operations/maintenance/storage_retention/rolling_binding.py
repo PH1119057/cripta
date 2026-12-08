@@ -21,7 +21,7 @@ MODULES = (
     'attempt_journal.py', 'bound_gate.py', 'run_batch.py', 'admission_receipt.py',
     'canary_review.py', 'canary_worker.py', 'canary_admission.py', 'rolling_plan.py',
     'rolling_prepare.py', 'rolling_policy.py', 'rolling_wire.py', 'rolling_ledger.py',
-    'rolling_runtime.py',
+    'rolling_runtime.py', 'rolling_archive.py',
 )
 SPEC = Component(
     COMPONENT,
