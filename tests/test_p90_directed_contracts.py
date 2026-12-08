@@ -22,14 +22,14 @@ from bybit_workbench.p90_component_contracts import (
     declared_requirements,
     r06_checkpoint_requirement,
 )
-from bybit_workbench.universal_entry import r06_financial_promotion as promotion
-from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
-from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
 from bybit_workbench.p90_r06_directed_input import (
     DirectedCheckpointBlocked,
     DirectedCheckpointInput,
     read_directed_checkpoint,
 )
+from bybit_workbench.universal_entry import r06_financial_promotion as promotion
+from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
+from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 from component_registry_r06_shadow import compare_r06_checkpoint  # noqa: E402
