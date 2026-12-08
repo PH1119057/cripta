@@ -306,3 +306,87 @@ def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, m
             )
     finally:
         os.close(fd)
+
+
+def test_initial_r06_only_exact_proven_equality_disposition_is_admitted():
+    from dataclasses import asdict, replace
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
+
+    consumer = member()
+    observer = replace(member("ENTRY_OBSERVER", 101), source_commit="f"*40)
+    g = "initial-r06"
+    cv, ov = consumer.release(), observer.release()
+    provision = R06_CHECKPOINT.provides(ov)
+    requirement = r06_checkpoint_requirement(cv)
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (cv, ov)),
+        provided=(provision,), required=(requirement,),
+        installed_at={m.component: m.accepted_at for m in (consumer, observer)},
+    )
+    lane = ("ENTRY_MAIN", "r06-checkpoint")
+    point = ("a"*32, 100, 0, 45)
+    proof = {
+        "consumer": "ENTRY_MAIN", "strategy_id": "p90l90_legacy_main_ltc_inj",
+        "evidence_kind": "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY",
+        "legacy_state": "BLOCKED_INPUT_CONTRACT",
+        "legacy_reason": "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT",
+        "legacy_checkpoint": None, "directed_state": "COMPATIBLE", "directed_reason": None,
+        "directed_checkpoint": point, "counterfactual_checkpoint": point,
+        "parity": False, "activation_authority": False, "trading_effect": "NONE",
+        "consumer_release": asdict(cv), "provider_release": asdict(ov), "generation_id": g,
+        "receipt_sha256": backfill.digest(dict(plan.receipts)["ENTRY_MAIN"]),
+        "legacy_reader_sha256": (
+            "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+        ),
+        "installed_source_sha256": (
+            "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178"
+        ),
+    }
+    kwargs = dict(generation_id=g, inventory=(consumer, observer),
+                  provided=(provision,), required=(requirement,),
+                  reviewed_lanes=frozenset({lane}), legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_DIVERGENCE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, r06_equality=(proof,)) == plan
+    for field, value in (
+        ("consumer", "GATEWAY"), ("strategy_id", "wrong"),
+        ("legacy_reason", "OTHER"), ("directed_reason", "STALE"),
+        ("generation_id", "other"), ("receipt_sha256", "0"*64),
+        ("consumer_release", asdict(ov)), ("provider_release", asdict(cv)),
+        ("counterfactual_checkpoint", ("a"*32, 101, 0, 45)),
+        ("installed_source_sha256", "0"*64), ("activation_authority", True),
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION"):
+            backfill.build_initial_plan(**kwargs, r06_equality=({**proof, field: value},))
+    with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION_SCOPE"):
+        backfill.build_initial_plan(**kwargs, r06_equality=(proof, proof))
+    with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION_SCOPE"):
+        backfill.verify_shadow_dispositions(plan, {lane: "COMPATIBLE"}, frozenset({lane}),
+                                            (proof,))
+
+
+def test_initial_shadow_audit_preserves_distinct_observations(tmp_path):
+    import os
+
+    from component_registry_receipts import ReceiptDirectory, index_bytes
+
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    index = index_bytes("initial-audit", {"ENTRY_MAIN": {}})
+    kwargs = dict(inventory_sha256="a"*64, legacy=(("ENTRY_MAIN", "r06-checkpoint", "COMPATIBLE"),),
+                  r06_equality=())
+    first = store.record_initial_shadow(index, **kwargs)
+    assert store.record_initial_shadow(index, **kwargs) == first
+    second = store.record_initial_shadow(index, **{**kwargs, "inventory_sha256": "b"*64})
+    assert first != second
+    for key in (first, second):
+        path = tmp_path / ("initial-shadow-" + key + ".json")
+        raw = path.read_bytes()
+        assert backfill.digest(raw) == key
+        assert json.loads(raw)["index_digest"] == backfill.digest(index)
+        assert path.stat().st_mode & 0o777 == 0o400
+    assert store.pending() is None and store.active() is None

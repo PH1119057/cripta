@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -316,6 +316,36 @@ class ReceiptDirectory(_ReceiptFiles):
 
     def pending(self) -> bytes | None:
         return self._read(_PENDING)
+
+    def record_initial_shadow(
+        self, index: bytes, *, inventory_sha256: str,
+        legacy: tuple[tuple[str, str, str], ...],
+        r06_equality: tuple[Mapping[str, Any], ...],
+    ) -> str:
+        """Immutable controller audit of independently admitted initial shadow.
+
+        Keep observations on retries (market checkpoints can advance), never
+        rewrite an earlier record. Content address binds generation and index,
+        and protected file readback precedes registry prepare. No selection,
+        runtime projection or authorization is changed by this audit.
+        """
+        value = parse(index)
+        need(self.pending() is None and self.active() is None, "INITIAL_SHADOW_SCOPE")
+        need(isinstance(inventory_sha256, str) and len(inventory_sha256) == 64
+             and all(c in "0123456789abcdef" for c in inventory_sha256),
+             "INITIAL_SHADOW_INVENTORY")
+        need(bool(legacy) and len({(r[0], r[1]) for r in legacy}) == len(legacy)
+             and all(len(r) == 3 and r[0] in value["members"] for r in legacy),
+             "INITIAL_SHADOW_LANES")
+        raw = canonical({
+            "schema": 1, "generation_id": value["generation_id"],
+            "index_digest": digest(index), "inventory_sha256": inventory_sha256,
+            "legacy": legacy, "r06_equality": r06_equality,
+            "activation_authority": False,
+        })
+        key = digest(raw)
+        self._write("initial-shadow-" + key + ".json", raw, immutable=True)
+        return key
 
     def stage(self, index: bytes, receipts: dict[str, bytes]) -> None:
         need(self.pending() is None, "RECONCILE_REQUIRED")

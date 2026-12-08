@@ -197,10 +197,81 @@ def compare_shadow(
     return tuple(sorted(key for key in reviewed_lanes if decisions[key] != legacy[key]))
 
 
+def verify_shadow_dispositions(
+    plan: Any, legacy: Mapping[tuple[str, str], str],
+    reviewed_lanes: frozenset[tuple[str, str]],
+    r06_equality: tuple[Mapping[str, Any], ...],
+) -> None:
+    """Allow only independently proved removal of the historical R06 equality check.
+
+    Evidence is supplied by the trusted endpoint attestor, not a release request.
+    Bind the narrow disposition to the exact full candidate receipt. No generic
+    parity waiver, no financial readiness, no change to resolver decisions.
+    """
+    from component_registry_receipts import parse
+
+    mismatches = set(compare_shadow(plan, legacy, reviewed_lanes))
+    index = parse(plan.index)
+    receipts = dict(plan.receipts)
+    observed = set()
+    scope = {
+        "ENTRY_MAIN": "p90l90_legacy_main_ltc_inj",
+        "ENTRY_SUB": "p90l90_legacy_sub_dot_arb_apt",
+    }
+    for proof in r06_equality:
+        need(isinstance(proof, Mapping), "R06_DISPOSITION_FORMAT")
+        component = proof.get("consumer")
+        need(isinstance(component, str) and component in scope, "R06_DISPOSITION_SCOPE")
+        lane = (component, "r06-checkpoint")
+        need(lane in mismatches and lane not in observed, "R06_DISPOSITION_SCOPE")
+        need(proof.get("strategy_id") == scope[component]
+             and proof.get("evidence_kind") == "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY"
+             and proof.get("legacy_state") == legacy[lane] == "BLOCKED_INPUT_CONTRACT"
+             and proof.get("legacy_reason") == "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+             and proof.get("legacy_checkpoint") is None
+             and proof.get("directed_state") == "COMPATIBLE"
+             and proof.get("directed_reason") is None
+             and proof.get("parity") is False
+             and proof.get("activation_authority") is False
+             and proof.get("trading_effect") == "NONE", "R06_DISPOSITION_VERDICT")
+        member = index["members"].get(component)
+        provider = index["members"].get("ENTRY_OBSERVER")
+        need(member is not None and provider is not None, "R06_DISPOSITION_MEMBER")
+        need(proof.get("generation_id") == plan.generation_id
+             and proof.get("consumer_release") == member["release"]
+             and proof.get("provider_release") == provider["release"]
+             and member["release"]["source_commit"] != provider["release"]["source_commit"]
+             and proof.get("receipt_sha256") == member["receipt_digest"]
+             and digest(receipts[component]) == member["receipt_digest"],
+             "R06_DISPOSITION_IDENTITY")
+        selected = [row for row in parse(receipts[component])["resolutions"]
+                    if row["requirement"]["requirement_id"] == lane[1]]
+        need(len(selected) == 1 and selected[0]["state"] == "COMPATIBLE"
+             and selected[0]["provider"] == provider["release"]
+             and selected[0]["requirement"]["contract_id"] == "p90.r06.checkpoint-observation"
+             and selected[0]["requirement"]["provider_component_id"] == "ENTRY_OBSERVER",
+             "R06_DISPOSITION_CONTRACT")
+        point = proof.get("directed_checkpoint")
+        counterfactual = proof.get("counterfactual_checkpoint")
+        need(isinstance(point, (list, tuple)) and len(point) == 4
+             and isinstance(counterfactual, (list, tuple)) and tuple(point) == tuple(counterfactual)
+             and isinstance(point[0], str) and re.fullmatch(r"[a-f0-9]{32}", point[0]) is not None
+             and all(type(n) is int and n >= 0 for n in point[1:]) and point[3] > 0,
+             "R06_DISPOSITION_CHECKPOINT")
+        need(proof.get("legacy_reader_sha256") ==
+             "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+             and proof.get("installed_source_sha256") ==
+             "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178",
+             "R06_DISPOSITION_HISTORICAL_SOURCE")
+        observed.add(lane)
+    need(mismatches == observed, "SHADOW_DIVERGENCE")
+
+
 def build_initial_plan(
     *, generation_id: str, inventory: tuple[PhysicalMember, ...],
     provided: tuple[Any, ...], required: tuple[Any, ...],
     reviewed_lanes: frozenset[tuple[str, str]], legacy: Mapping[tuple[str, str], str],
+    r06_equality: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -221,7 +292,7 @@ def build_initial_plan(
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
     )
-    need(not compare_shadow(plan, legacy, reviewed_lanes), "SHADOW_DIVERGENCE")
+    verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality)
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
     physical_index(plan, inventory)
@@ -611,6 +682,7 @@ class InitialContractEvidence:
     required: tuple[Any, ...]
     reviewed_lanes: frozenset[tuple[str, str]]
     legacy: Mapping[tuple[str, str], str]
+    r06_equality: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -702,9 +774,16 @@ def activate_initial_registry(
     plan = build_initial_plan(
         generation_id=generation_id, inventory=before, provided=evidence.provided,
         required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
-        legacy=evidence.legacy,
+        legacy=evidence.legacy, r06_equality=evidence.r06_equality,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
+    source_check()
+    store.record_initial_shadow(
+        plan.index, inventory_sha256=evidence.inventory_sha256,
+        legacy=tuple((c, lane, evidence.legacy[(c, lane)])
+                     for c, lane in sorted(evidence.reviewed_lanes)),
+        r06_equality=evidence.r06_equality,
+    )
     source_check()
     if observed.candidate is None:
         adapter.prepare(plan)
