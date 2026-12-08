@@ -659,3 +659,112 @@ def test_initial_backfill_transaction_rebuilds_physical_index(registry_writer):
     registry_writer.begin_activation(plan)
     assert registry_writer.activate(plan, verified_physical_index=index) == "ACTIVATED"
     assert registry_writer.database.observe(plan.generation_id).active == index
+
+
+
+def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp_path):
+    """Real login, selected receipt and ACL; no SET SESSION AUTH as proof."""
+    import secrets
+    from datetime import UTC, datetime
+
+    import psycopg
+    from psycopg import sql
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
+    from bybit_workbench.component_registry_runtime import (
+        RuntimeReceiptReader,
+        RuntimeRegistryBlocked,
+        reader_role,
+    )
+    from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
+    from bybit_workbench.p90_r06_directed_input import DirectedCheckpointInput
+
+    from component_registry_receipts import ReceiptDirectory, RuntimeReceiptDirectory
+    from component_registry_writer import build_plan
+
+    admin = registry_writer.database.db
+    role = reader_role("ENTRY_MAIN")
+    password = secrets.token_urlsafe(32)
+    try:
+        with pytest.raises(psycopg.errors.RaiseException, match="READER_COMPONENT_SCOPE"):
+            with admin.transaction():
+                admin.execute("SELECT component_registry.provision_runtime_reader('cripta')")
+        with admin.transaction():
+            admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
+                admin.execute("SELECT component_registry.provision_runtime_reader('ENTRY_MAIN')")
+        with admin.transaction():
+            for _ in range(2):
+                assert admin.execute(
+                    "SELECT component_registry.provision_runtime_reader(%s)", ("ENTRY_MAIN",),
+                ).fetchone() == (role,)
+            assert admin.execute(
+                "SELECT rolcanlogin,rolsuper,rolcreaterole,rolbypassrls FROM pg_roles "
+                "WHERE rolname=%s", (role,),
+            ).fetchone() == (False, False, False, False)
+            assert admin.execute(
+                "SELECT pg_has_role('cripta',%s,'MEMBER')", (role,),
+            ).fetchone() == (False,)
+            # Disposable CI role only. Production auth remains a separate gate.
+            admin.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(
+                sql.Identifier(role), sql.Literal(password),
+            ))
+        g = "authenticated-runtime-reader"
+        c = ComponentRelease("ENTRY_MAIN", "main", "a"*40, "a"*64, "b"*64)
+        p = ComponentRelease("ENTRY_OBSERVER", "observer", "c"*40, "c"*64, "b"*64)
+        selected = tuple(ActiveSelection(g, r, g, r) for r in (c, p))
+        req = r06_checkpoint_requirement(c)
+        plan = build_plan(
+            generation_id=g, previous_generation=None, selected=selected,
+            provided=(R06_CHECKPOINT.provides(p),), required=(req,),
+            installed_at={r.component_id: datetime(2026, 12, 8, tzinfo=UTC) for r in (c, p)},
+        )
+        delivery_root = tmp_path / "runtime-delivery"
+        delivery_root.mkdir(mode=0o750)
+        delivery_root.chmod(0o750)
+        control_root = tmp_path / "control"
+        control_root.mkdir(mode=0o700)
+        registry_writer.receipts = ReceiptDirectory(
+            control_root, owner_uid=os.geteuid(),
+            delivery=RuntimeReceiptDirectory(
+                delivery_root, owner_uid=os.geteuid(), reader_gid=os.getegid(),
+            ),
+        )
+        registry_writer.prepare(plan)
+        registry_writer.begin_activation(plan)
+        assert registry_writer.activate(plan, verified_physical_index=plan.index) == "ACTIVATED"
+        reader = RuntimeReceiptReader(
+            delivery_root, owner_uid=os.geteuid(), reader_gid=os.getegid(),
+            expected_database="cripta_integration",
+        )
+        assert DSN is not None
+        with psycopg.connect(DSN, user=role, password=password) as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            assert db.execute("SELECT current_user,session_user").fetchone() == (role, role)
+            proof = reader.read_online(c, db)
+            assert proof.resolve(req).provider == p
+            assert DirectedCheckpointInput.from_online_selection(proof).consumer == c
+            assert db.execute(
+                "SELECT component_id FROM component_registry.runtime_selected_member"
+            ).fetchall() == [("ENTRY_MAIN",)]
+            with pytest.raises(RuntimeRegistryBlocked, match="DB_ACTOR"):
+                reader.read_online(p, db)
+            for statement in (
+                "SELECT * FROM component_registry.component_release",
+                "SELECT * FROM component_registry.runtime_reader_binding",
+                "SET ROLE cripta_component_registry_reader",
+                "SELECT component_registry.provision_runtime_reader('ENTRY_SUB')",
+            ):
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                    db.execute(statement)
+            with pytest.raises(RuntimeRegistryBlocked, match="ONLINE_SELECTION_REQUIRED"):
+                DirectedCheckpointInput.from_online_selection(reader.read_sealed_for_health(c))
+            db.rollback()
+    finally:
+        admin.rollback()
+        with admin.transaction():
+            admin.execute(
+                "DELETE FROM component_registry.runtime_reader_binding WHERE reader_name=%s",
+                (role,),
+            )
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))

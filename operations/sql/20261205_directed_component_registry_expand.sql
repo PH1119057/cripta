@@ -366,4 +366,104 @@ REVOKE ALL ON TABLE component_registry.runtime_reader_binding,
 GRANT USAGE ON SCHEMA component_registry TO cripta_component_registry_reader;
 GRANT SELECT ON component_registry.runtime_selected_member TO cripta_component_registry_reader;
 
+
+-- Fixed scoped reader identity provisioning, invoked only by the reviewed
+-- migration/control actor. NOLOGIN by default: authentication provisioning
+-- through the approved secret/OS identity rail is a separate acceptance gate.
+-- This function never generates passwords, changes pg_hba, enables LOGIN,
+-- adopts an arbitrary existing role, or binds the shared runtime role.
+CREATE FUNCTION component_registry.provision_runtime_reader(p_component text)
+RETURNS name
+LANGUAGE plpgsql
+SET search_path = pg_catalog, component_registry
+AS $provision$
+DECLARE
+    role_name name;
+    role_oid oid;
+    reader_oid oid;
+BEGIN
+    IF current_user <> 'postgres' OR session_user <> 'postgres' THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_PROVISION_ACTOR';
+    END IF;
+    IF p_component IS NULL OR p_component NOT IN (
+        'MARKET_SOURCE', 'ENTRY_OBSERVER', 'ENTRY_MAIN', 'ENTRY_SUB',
+        'PRIVATE_RUNTIME', 'EXIT', 'GATEWAY', 'BYBIT_LATENCY', 'HEALTH_MONITOR',
+        'M3_TRADE_ANALYST', 'DISPATCHER_V2', 'DISPATCHER_CONTEXT_CORRELATOR',
+        'SAFETY_OBSERVER', 'SHADOW_COMMAND_WORKER', 'OPPORTUNITY_TRACKER',
+        'ACCOUNT_POSITION_SUB', 'POSITION_SUPERVISOR', 'JOB_INTAKE', 'JOB_RUNNER',
+        'UNIVERSAL_EXIT_SHADOW', 'LIFECYCLE_SUPERVISOR', 'ACCOUNT_LIFECYCLE_SUB',
+        'RUNTIME_RECOVERY_SUPERVISOR'
+    ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_COMPONENT_SCOPE';
+    END IF;
+    -- Serialize provisioning under the same bounded database control lock
+    -- namespace, independently of caller-supplied role names.
+    PERFORM pg_advisory_xact_lock(190122, 20261205);
+    role_name := ('cripta_registry_' || lower(p_component))::name;
+    SELECT oid INTO role_oid FROM pg_roles WHERE rolname = role_name;
+    SELECT oid INTO reader_oid FROM pg_roles
+        WHERE rolname = 'cripta_component_registry_reader'
+          AND NOT (rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole
+                   OR rolinherit OR rolreplication OR rolbypassrls);
+    IF reader_oid IS NULL OR EXISTS (
+        SELECT 1 FROM pg_auth_members WHERE member = reader_oid
+    ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_GROUP_DRIFT';
+    END IF;
+    IF role_oid IS NULL THEN
+        IF EXISTS (
+            SELECT 1 FROM component_registry.runtime_reader_binding
+            WHERE reader_name = role_name OR component_id = p_component
+        ) THEN
+            RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_BINDING_STALE';
+        END IF;
+        EXECUTE format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+                       'INHERIT NOREPLICATION NOBYPASSRLS', role_name);
+        EXECUTE format('GRANT cripta_component_registry_reader TO %I '
+                       'WITH INHERIT TRUE, SET FALSE, ADMIN FALSE', role_name);
+        SELECT oid INTO STRICT role_oid FROM pg_roles WHERE rolname = role_name;
+        INSERT INTO component_registry.runtime_reader_binding
+            (reader_role, reader_name, component_id)
+        VALUES (role_oid, role_name, p_component);
+    END IF;
+    -- Existing exact bindings may be reconciled without replacing their
+    -- authentication. Unexpected role or binding is never adopted/repaired.
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_roles WHERE oid = role_oid AND rolname = role_name
+          AND rolinherit AND NOT (rolsuper OR rolcreatedb OR rolcreaterole
+                                 OR rolreplication OR rolbypassrls)
+    ) OR NOT EXISTS (
+        SELECT 1 FROM component_registry.runtime_reader_binding
+        WHERE reader_role = role_oid AND reader_name = role_name
+          AND component_id = p_component
+    ) OR (SELECT count(*) FROM component_registry.runtime_reader_binding
+          WHERE component_id = p_component) <> 1
+      OR (SELECT count(*) FROM pg_auth_members WHERE member = role_oid) <> 1
+      OR EXISTS (SELECT 1 FROM pg_auth_members WHERE roleid = role_oid)
+      OR NOT EXISTS (
+          SELECT 1 FROM pg_auth_members WHERE roleid = reader_oid AND member = role_oid
+              AND inherit_option AND NOT set_option AND NOT admin_option
+      ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_IDENTITY_DRIFT';
+    END IF;
+    IF NOT has_schema_privilege(role_oid, 'component_registry', 'USAGE')
+       OR has_schema_privilege(role_oid, 'component_registry', 'CREATE')
+       OR NOT has_table_privilege(
+           role_oid, 'component_registry.runtime_selected_member', 'SELECT'
+       ) OR EXISTS (
+           SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'component_registry' AND c.relkind IN ('r', 'v')
+             AND (has_table_privilege(role_oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE')
+                  OR (c.relname <> 'runtime_selected_member'
+                      AND has_table_privilege(role_oid, c.oid, 'SELECT')))
+       ) THEN
+        RAISE EXCEPTION 'COMPONENT_REGISTRY_READER_ACL_DRIFT';
+    END IF;
+    RETURN role_name;
+END
+$provision$;
+
+REVOKE ALL ON FUNCTION component_registry.provision_runtime_reader(text)
+    FROM PUBLIC, cripta, cripta_component_registry_writer, cripta_component_registry_reader;
+
 COMMIT;
