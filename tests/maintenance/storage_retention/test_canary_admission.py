@@ -130,3 +130,45 @@ def test_consumer_inventory_includes_flat_entrypoint(tmp_path, monkeypatch):
     monkeypatch.setattr(A, 'source_hash', lambda p: hashlib.sha256(p.read_bytes()).hexdigest())
     assert A.consumer_source_inventory({'unit': str(tmp_path)}) == {
         str(flat): hashlib.sha256(flat.read_bytes()).hexdigest()}
+
+
+def test_complete_consumer_contract_accepts_protected_component_group(monkeypatch):
+    import stat
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    root = '/srv/cripta/components/example/releases/abc'
+    source = root + '/worker.py'
+    base = Path('/srv/cripta/components')
+    roots = {'cripta-example.service': root}
+    sources = {source: 'a'*64}
+    proof = {'owner_decision': W.OWNER_DECISION, 'family': 'generation',
+             'installed_sha': 'c'*40, 'plan_sha256': W.APPROVED['generation'][1],
+             'dependency_review_sha256': 'e'*64, 'roots': roots, 'sources': sources}
+    monkeypatch.setattr(A, 'read_protected', lambda _: proof)
+    monkeypatch.setattr(A, 'consumer_roots', lambda: roots)
+    monkeypatch.setattr(A, 'consumer_source_inventory', lambda _: sources)
+    monkeypatch.setattr(A, 'source_hash', lambda _: 'a'*64)
+    monkeypatch.setattr(A.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_gid=109))
+    monkeypatch.setattr(Path, 'resolve', lambda self, **kw: self)
+
+    def metadata(self):
+        group = 109 if self.is_relative_to(base) else 0
+        return SimpleNamespace(st_uid=0, st_gid=group, st_mode=stat.S_IFDIR | 0o750)
+
+    monkeypatch.setattr(Path, 'lstat', metadata)
+    assert A.consumer_contract('generation', 'c'*40) == digest(proof)
+
+    def group_write(self):
+        data = metadata(self)
+        if self == base:
+            data.st_mode |= 0o020
+        return data
+
+    monkeypatch.setattr(Path, 'lstat', group_write)
+    with pytest.raises(RuntimeError, match='ADMISSION_COMPONENT_DIRECTORY'):
+        A.consumer_contract('generation', 'c'*40)
+    monkeypatch.setattr(Path, 'lstat', metadata)
+    monkeypatch.setattr(A, 'source_hash', lambda _: 'b'*64)
+    with pytest.raises(RuntimeError, match='ADMISSION_CONSUMER_SOURCE_DRIFT'):
+        A.consumer_contract('generation', 'c'*40)
