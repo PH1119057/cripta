@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
+from bybit_workbench.runtime_recovery_policy import TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
+
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _SIGNED_SOURCES = frozenset({
     "bybit:signed-flat-linear-usdt:exact-account",
@@ -80,11 +82,11 @@ def _ordered_aware(timestamp: object, *, now: datetime) -> bool:
     )
 
 
-def _fresh(timestamp: object, *, now: datetime) -> bool:
+def _fresh(timestamp: object, *, now: datetime, max_age: int = _FRESH_SECONDS) -> bool:
     return (
         isinstance(timestamp, datetime)
         and _ordered_aware(timestamp, now=now)
-        and 0 <= (now - timestamp).total_seconds() <= _FRESH_SECONDS
+        and 0 <= (now - timestamp).total_seconds() <= max_age
     )
 
 
@@ -128,7 +130,8 @@ def plan_ws_technical_recovery(
         not _ordered_aware(evidence.blocked_at, now=now)
         or not _ordered_aware(evidence.reconnect_verified_at, now=now)
         or evidence.reconnect_verified_at < evidence.blocked_at
-        or not _fresh(evidence.ws_heartbeat_at, now=now)
+        or not _fresh(evidence.ws_heartbeat_at, now=now,
+                      max_age=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS)
         or evidence.ws_heartbeat_at < evidence.reconnect_verified_at
         or not evidence.private_topics_confirmed
     ):

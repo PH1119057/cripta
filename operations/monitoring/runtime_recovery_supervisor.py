@@ -25,6 +25,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from bybit_workbench.runtime_recovery_policy import (  # noqa: E402
+    TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
     ServiceRecoveryObservation,
     UnitState,
     p90_real_v3_recovery_policies,
@@ -54,21 +55,21 @@ ENTRY_CONSUMER_ROUTES = {
 }
 STATUS_PATHS: dict[str, tuple[Path, str, int]] = {
     "cripta-universal-entry-observer.service": (
-        Path("/var/lib/cripta/universal_entry_observer/status.json"), "RUNNING", 15
+        Path("/var/lib/cripta/universal_entry_observer/status.json"), "RUNNING", TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ),
     "cripta-lifecycle-supervisor.service": (
-        Path("/var/lib/cripta/lifecycle_supervisor/status.json"), "RUNNING", 15
+        Path("/var/lib/cripta/lifecycle_supervisor/status.json"), "RUNNING", TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ),
     "cripta-position-supervisor.service": (
-        Path("/run/cripta-position-supervisor/status.json"), "RUNNING", 15
+        Path("/run/cripta-position-supervisor/status.json"), "RUNNING", TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ),
     f"cripta-lifecycle-account@{ACCOUNT}.service": (
         Path(f"/var/lib/cripta/lifecycle_account/account-{ACCOUNT}/status.json"),
-        "VERIFIED_ACCOUNT_SCAN", 45
+        "VERIFIED_ACCOUNT_SCAN", TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ),
     f"cripta-account-position@{ACCOUNT}.service": (
         Path(f"/var/lib/cripta/account_position/account-{ACCOUNT}/status.json"),
-        "SAMPLED_PARTIAL", 45
+        "SAMPLED_PARTIAL", TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ),
 }
 
@@ -170,7 +171,7 @@ def _p90_exit_owner_health(
         and data.get("p90_r06_exit_owner") == "ENABLED"
         and data.get("generic_consumer") == "DISABLED"
         and data.get("error") is None
-        and 0 <= age <= 5
+        and 0 <= age <= TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     )
 
 
@@ -224,7 +225,7 @@ def _entry_consumer_health(
             answer[unit] = None
             continue
         age = (now - observed.astimezone(UTC)).total_seconds()
-        answer[unit] = 0 <= age <= 8
+        answer[unit] = 0 <= age <= TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     return answer
 
 
@@ -325,7 +326,10 @@ def collect_once(*, now: datetime) -> dict[str, object]:
             "dispatch": decision.dispatch,
             "reason": decision.reason,
         }
-    return {"status": "OBSERVE_ONLY", "release": release, "units": output}
+    return {
+        "status": "OBSERVE_ONLY", "release": release, "units": output,
+        "technical_heartbeat_max_age_seconds": TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
+    }
 
 
 def main() -> int:
@@ -340,8 +344,9 @@ def main() -> int:
         if mode == "SUB_WS_TECHNICAL":
             # Only this independently proven, account-scoped transition is
             # enabled; service START/RESTART remains OBSERVE_ONLY.
-            from sub_ws_technical_recovery_adapter import run_once
+            from sub_ws_technical_recovery_adapter import observe_ws_liveness, run_once
 
+            result["sub_ws_liveness"] = observe_ws_liveness(now=datetime.now(UTC))
             try:
                 result["sub_ws_technical"] = run_once(now=datetime.now(UTC))
             except Exception as exc:

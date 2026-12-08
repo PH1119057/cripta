@@ -234,3 +234,33 @@ def test_complete_flat_reconnect_can_clear_only_technical_block(
            WHERE trading_account_id=%s""",
         (SUB,),
     ).fetchone()[0] == 1
+
+
+def test_exact_definer_can_read_only_referenced_slot_columns(
+    disposable: psycopg.Connection,
+) -> None:
+    # Real role ACL, not a postgres/superuser query or mock of the definer.
+    columns = (
+        "exchange_position_slot_claim_id", "trading_account_id", "identity_status",
+        "strategy_position_id", "claim_state", "exchange_position_key",
+    )
+    for column in columns:
+        assert disposable.execute(
+            "SELECT has_column_privilege(%s,%s,%s,'SELECT')",
+            ("cripta_account_entry_safety_recovery",
+             "runtime.exchange_position_slot_claims", column),
+        ).fetchone() == (True,)
+    assert disposable.execute(
+        """SELECT rolcanlogin FROM pg_roles
+            WHERE rolname='cripta_account_entry_safety_recovery'"""
+    ).fetchone() == (False,)
+    disposable.execute("SET LOCAL ROLE cripta_account_entry_safety_recovery")
+    disposable.execute(
+        """SELECT exchange_position_slot_claim_id,trading_account_id,identity_status,
+                  strategy_position_id,claim_state,exchange_position_key
+             FROM runtime.exchange_position_slot_claims LIMIT 0"""
+    )
+    disposable.execute("RESET ROLE")
+    assert disposable.execute(
+        "SELECT has_table_privilege('cripta','runtime.account_entry_safety_blocks','DELETE')"
+    ).fetchone() == (False,)

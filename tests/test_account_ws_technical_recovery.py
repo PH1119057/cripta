@@ -110,7 +110,7 @@ def test_unproven_or_hard_faults_never_request_clear(
     ("field", "value"),
     [
         ("reconnect_verified_at", NOW - timedelta(minutes=15)),
-        ("ws_heartbeat_at", NOW - timedelta(seconds=16)),
+        ("ws_heartbeat_at", NOW - timedelta(seconds=61)),
         ("proof_observed_at", NOW - timedelta(seconds=16)),
         ("generation_completed_at", NOW - timedelta(seconds=16)),
         ("ws_heartbeat_at", NOW + timedelta(seconds=2)),
@@ -159,3 +159,19 @@ def test_owner_disarm_and_strategy_rights_are_never_written_or_inferred() -> Non
     assert "UPDATE " not in src
     assert "INSERT INTO" not in src
     assert "REQUEST_INDEPENDENT_CLEAR" in src
+
+
+def test_ws_heartbeat_sixty_seconds_does_not_extend_signed_proof_ttl() -> None:
+    evidence = replace(
+        proven(), reconnect_verified_at=NOW - timedelta(seconds=70),
+        ws_heartbeat_at=NOW - timedelta(seconds=60),
+    )
+    assert plan_ws_technical_recovery(
+        evidence, now=NOW,
+    ).action is WsTechnicalRecoveryAction.REQUEST_INDEPENDENT_CLEAR
+    assert plan_ws_technical_recovery(
+        replace(evidence, ws_heartbeat_at=NOW - timedelta(seconds=61)), now=NOW,
+    ).action is WsTechnicalRecoveryAction.KEEP_BLOCKED
+    assert plan_ws_technical_recovery(
+        replace(evidence, proof_observed_at=NOW - timedelta(seconds=16)), now=NOW,
+    ).action is WsTechnicalRecoveryAction.KEEP_BLOCKED
