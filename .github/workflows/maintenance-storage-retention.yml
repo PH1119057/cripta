@@ -81,4 +81,5 @@ jobs:
             tests/maintenance/storage_retention/test_canary_review.py \
             tests/maintenance/storage_retention/test_canary_worker.py \
             tests/maintenance/storage_retention/test_canary_admission.py \
-            tests/maintenance/storage_retention/test_rolling_plan.py
+            tests/maintenance/storage_retention/test_rolling_plan.py \
+            tests/maintenance/storage_retention/test_rolling_prepare.py

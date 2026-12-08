@@ -1,0 +1,167 @@
+"""Crash-safe rolling cursor/attempt ledger; not a deletion authority.
+
+One unresolved attempt across all scopes. Root-owned immutable records carry
+the exact plan and outcome; advance is possible only with independently
+observed terminal evidence. The active directory is never removed or reused.
+A later sweep may revisit KEEP/deferred pages.
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import stat
+from contextlib import contextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from . import attempt_journal, rolling_plan
+from .gate_receipt import HEX, batch_digest, canonical, digest, need, read_protected
+
+MAX_RECORD = 512*1024
+TERMINALS = {'KEEP_PAGE', 'PINNED_KEEP', 'DEFERRED_PRE_DELETE', 'BATCH_COMMIT_OBSERVED'}
+
+
+def sync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_once(path: Path, data: dict) -> None:
+    raw = canonical(data)+b'\n'
+    need(len(raw) <= MAX_RECORD, 'ROLLING_LEDGER_SIZE')
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o444)
+    with os.fdopen(fd, 'wb') as out:
+        os.fchmod(out.fileno(), 0o444)
+        out.write(raw)
+        out.flush()
+        os.fsync(out.fileno())
+    sync_dir(path.parent)
+
+
+def read_record(path: Path) -> dict:
+    # Use the same protected metadata contract as receipts, with the journal
+    # size bound for up to 1000 complete row fingerprints.
+    import json
+
+    need(path.is_absolute() and path.resolve() == path, 'ROLLING_LEDGER_PATH')
+    for parent in path.parents:
+        st = parent.lstat()
+        need(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
+             and not st.st_mode & 0o022, 'ROLLING_LEDGER_PARENT')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as src:
+        st = os.fstat(src.fileno())
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+             and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o444,
+             'ROLLING_LEDGER_RECORD')
+        raw = src.read(MAX_RECORD+1)
+    need(len(raw) <= MAX_RECORD, 'ROLLING_LEDGER_SIZE')
+    data = json.loads(raw)
+    need(isinstance(data, dict), 'ROLLING_LEDGER_OBJECT')
+    return data
+
+
+@contextmanager
+def locked(root: Path):
+    """Caller provisions exact protected root and lock; no arbitrary paths."""
+    need(os.geteuid() == os.getegid() == 0, 'ROLLING_LEDGER_ACTOR')
+    from .canary_review import protected_directory
+
+    protected_directory(root)
+    fd = os.open(root/'lock', os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+             and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600,
+             'ROLLING_LEDGER_LOCK')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield Ledger(root)
+    finally:
+        os.close(fd)
+
+
+class Ledger:
+    def __init__(self, root: Path):
+        self.root = root
+
+    @property
+    def active(self) -> Path:
+        return self.root/'active'
+
+    def begin(self, page: rolling_plan.Page, policy_sha: str) -> str:
+        need(HEX.fullmatch(policy_sha) is not None, 'ROLLING_LEDGER_POLICY')
+        need(not os.path.lexists(self.active), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
+        self.active.mkdir(mode=0o755)
+        sync_dir(self.root)
+        value = {'policy_sha256': policy_sha, 'cursor': rolling_plan.cursor_wire(page.cursor),
+                 'next_cursor': (rolling_plan.cursor_wire(page.next_cursor)
+                                 if page.next_cursor else None),
+                 'table': page.table, 'batch_sha256': batch_digest(page.table, page.batch),
+                 'plan': asdict(page.plan) if page.plan else None,
+                 'plan_sha256': page.plan.sha256 if page.plan else None}
+        write_once(self.active/'page.json', value)
+        return digest(value)
+
+    def terminal(self, page: rolling_plan.Page, *, disposition: str,
+                 observed_plan_sha: str | None, independent: dict[str, Any]) -> str:
+        """Bind durable terminal result; never infer success from a worker RC.
+
+        Independent readback must have been performed by the installed owner
+        after the worker exited. This validates scope, not observer identity.
+        """
+        value = read_record(self.active/'page.json')
+        need(value['cursor'] == rolling_plan.cursor_wire(page.cursor)
+             and value['batch_sha256'] == batch_digest(page.table, page.batch)
+             and value['plan_sha256'] == (page.plan.sha256 if page.plan else None),
+             'ROLLING_LEDGER_PAGE_DRIFT')
+        need(disposition in TERMINALS, 'ROLLING_OUTCOME_RECONCILE')
+        expected = ('EXACT_DELETE_AND_KEEP_PRESENT' if disposition == 'BATCH_COMMIT_OBSERVED'
+                    else 'ORIGINAL_PAGE_PRESENT' if page.plan else 'KEEP_PAGE')
+        need(independent.get('disposition') == expected
+             and independent.get('plan_sha256') == observed_plan_sha
+             and independent.get('authorized') is False,
+             'ROLLING_LEDGER_OBSERVATION')
+        if page.plan:
+            need(attempt_journal.decode_plan(value['plan']) == page.plan,
+                 'ROLLING_LEDGER_PLAN_DRIFT')
+        journal = self.active/'journal'
+        if disposition == 'BATCH_COMMIT_OBSERVED':
+            receipt = read_protected(self.active/'receipt.json')
+            pending, plan = attempt_journal.load(journal)
+            need(plan == page.plan and pending['receipt_sha256'] == digest(receipt)
+                 and pending['batch_sha256'] == value['batch_sha256']
+                 and independent.get('pending_sha256') == digest(pending),
+                 'ROLLING_LEDGER_COMMIT_JOURNAL')
+        else:
+            need(not os.path.lexists(journal) or (
+                not journal.is_symlink() and journal.is_dir() and not any(journal.iterdir())),
+                'ROLLING_LEDGER_PENDING_RECONCILE')
+        nxt = rolling_plan.advance(page, disposition=disposition,
+                                   observed_plan_sha=observed_plan_sha)
+        result = {'page_sha256': digest(value), 'disposition': disposition,
+                  'observation': independent,
+                  'next_cursor': rolling_plan.cursor_wire(nxt) if nxt else None}
+        write_once(self.active/'terminal.json', result)
+        return digest(result)
+
+    def retire(self) -> dict:
+        """Archive only an intact terminal; pending evidence is retained.
+
+        If interrupted after terminal publication, call this same method after
+        independently rechecking the terminal; never start another DELETE.
+        """
+        value = read_record(self.active/'page.json')
+        result = read_record(self.active/'terminal.json')
+        need(result['page_sha256'] == digest(value)
+             and result['disposition'] in TERMINALS
+             and result['next_cursor'] == value['next_cursor'],
+             'ROLLING_LEDGER_TERMINAL_DRIFT')
+        target = self.root/('terminal-'+digest(result))
+        need(not os.path.lexists(target), 'ROLLING_LEDGER_ARCHIVE_EXISTS')
+        os.rename(self.active, target)
+        sync_dir(self.root)
+        return result
