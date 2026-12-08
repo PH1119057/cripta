@@ -612,3 +612,50 @@ def test_runtime_reader_is_bound_to_authenticated_component(admin):
         ).fetchall() == [("reader-g2", "consumer")]
     finally:
         admin.execute("RESET SESSION AUTHORIZATION")
+
+
+def test_initial_backfill_transaction_rebuilds_physical_index(registry_writer):
+    from datetime import UTC, datetime
+
+    from component_registry_backfill import (
+        BackfillBlocked,
+        PhysicalMember,
+        ProcessIdentity,
+        build_initial_plan,
+        physical_index,
+    )
+
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    at = datetime(2026, 12, 8, tzinfo=UTC)
+    p = PhysicalMember("provider", "a"*40, "b"*64, "c"*64, at, "d"*64,
+                       (ProcessIdentity("provider.service", 100, "1000"),))
+    c = PhysicalMember("consumer", "e"*40, "f"*64, "c"*64, at, "1"*64,
+                       (ProcessIdentity("consumer.service", 101, "1001"),))
+    provider, consumer = p.release(), c.release()
+    first = ContractVersion.parse("1.0.0")
+    lane = ("consumer", "market")
+    kwargs = dict(
+        generation_id="backfill-initial", inventory=(p, c),
+        provided=(ProvidedContract(provider.component_id, provider.release_id,
+                                   "facts", first, "2"*64),),
+        required=(RequiredContract(consumer.component_id, consumer.release_id,
+                                   "market", provider.component_id, "facts",
+                                   ContractRange(first, ContractVersion.parse("2.0.0")),
+                                   "2"*64),),
+        reviewed_lanes=frozenset({lane}),
+    )
+    with pytest.raises(BackfillBlocked, match="SHADOW_DIVERGENCE"):
+        build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+    assert registry_writer.database.observe("backfill-initial").active is None
+    plan = build_initial_plan(**kwargs, legacy={lane: "COMPATIBLE"})
+    index = physical_index(plan, (p, c))
+    assert registry_writer.prepare(plan) == "PREPARED"
+    registry_writer.begin_activation(plan)
+    assert registry_writer.activate(plan, verified_physical_index=index) == "ACTIVATED"
+    assert registry_writer.database.observe(plan.generation_id).active == index

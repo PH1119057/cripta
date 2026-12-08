@@ -31,6 +31,7 @@ def test_releases_are_artifact_bound_not_process_bound():
 
 def test_index_is_independently_reconstructed():
     from component_registry_writer import build_plan
+
     from bybit_workbench.component_compatibility_registry import ActiveSelection
 
     a = member()
@@ -58,8 +59,13 @@ def test_process_and_component_duplicates_are_rejected():
 
 def test_directed_shadow_requires_exact_coverage_and_no_disagreement():
     from component_registry_writer import build_plan
+
     from bybit_workbench.component_compatibility_registry import (
-        ActiveSelection, ContractRange, ContractVersion, ProvidedContract, RequiredContract,
+        ActiveSelection,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
     )
 
     a, b = member(), member("MARKET_SOURCE", 101)
@@ -78,7 +84,9 @@ def test_directed_shadow_requires_exact_coverage_and_no_disagreement():
     )
     key = (a.component, "market-input")
     assert backfill.compare_shadow(plan, {key: "COMPATIBLE"}, frozenset({key})) == ()
-    assert backfill.compare_shadow(plan, {key: "BLOCKED_INPUT_CONTRACT"}, frozenset({key})) == (key,)
+    assert backfill.compare_shadow(
+        plan, {key: "BLOCKED_INPUT_CONTRACT"}, frozenset({key}),
+    ) == (key,)
     with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
         backfill.compare_shadow(plan, {}, frozenset({key}))
     with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
@@ -140,6 +148,7 @@ def test_select_exact_accepted_graph_rejects_duplicate_and_missing():
     with pytest.raises(backfill.BackfillBlocked, match="ACCEPTED_MISSING"):
         backfill.select_bindings((), expected)
 
+
 def test_initial_plan_rejects_missing_legacy_or_contracts():
     a = member()
     with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
@@ -151,7 +160,10 @@ def test_initial_plan_rejects_missing_legacy_or_contracts():
 
 def test_initial_plan_cannot_promote_legacy_disagreement():
     from bybit_workbench.component_compatibility_registry import (
-        ContractRange, ContractVersion, ProvidedContract, RequiredContract,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
     )
 
     a, b = member(), member("MARKET_SOURCE", 101)
@@ -171,3 +183,125 @@ def test_initial_plan_cannot_promote_legacy_disagreement():
     kwargs["provided"] = ()
     with pytest.raises(backfill.BackfillBlocked, match="REQUIRED_INPUT_BLOCKED"):
         backfill.build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+
+
+def test_protected_source_allows_empty_but_not_empty_receipt(tmp_path, monkeypatch):
+    import component_release_host as host
+
+    empty = tmp_path / "__init__.py"
+    empty.touch()
+    monkeypatch.setattr(host, "_protected", lambda path: path.stat())
+    assert backfill._protected_read(empty, allow_empty=True) == b""
+    with pytest.raises(backfill.BackfillBlocked, match="FILE_BOUNDS"):
+        backfill._protected_read(empty)
+
+
+def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, monkeypatch):
+    import os
+    import component_dependency_prepare as stage
+    import component_release_host as host
+
+    root = tmp_path / "components"
+    state = tmp_path / "state"
+    backup = tmp_path / "backup"
+    closure = state / "component-verified-test"
+    closure.mkdir(parents=True)
+    backup.mkdir()
+    lock = tmp_path / "lock"
+    lock.touch()
+    monkeypatch.setattr(stage, "__file__", str(closure / "component_dependency_prepare.py"))
+    monkeypatch.setattr(stage, "_COMPONENTS", root)
+    monkeypatch.setattr(backfill.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(backfill, "_protected_chain", lambda path: None)
+    dep = "c"*64
+    sha = "b"*40
+    scope = {k: (v.root_name, (v.unit,)) for k, v in stage._OWNERS.items()}
+    scope.update(backfill._SPECIAL)
+    scope["PRIVATE_RUNTIME"] = ("private_runtime", (
+        "cripta-private-runtime.service",
+        "cripta-private-runtime@" + stage._TRADING_SUB + ".service",
+    ))
+    unit_rows = {}
+    receipts = {}
+    processes = {}
+    proof = b"fixture manifest"
+    for component, (name, units) in sorted(scope.items()):
+        receipt = backfill.AcceptedBinding(
+            component, sha, dep, backfill.digest(component.encode()), "d"*40,
+            backfill.digest(proof), datetime(2026, 12, 8, tzinfo=UTC), {},
+        )
+        receipts[component] = receipt
+        members = []
+        for unit in units:
+            pid = 100 + len(unit_rows)
+            cwd = str(root / name / "releases" / sha)
+            unit_rows[unit] = {
+                "Id": unit, "MainPID": str(pid), "NRestarts": "0",
+                "ActiveState": "active", "SubState": "running",
+                "WorkingDirectory": cwd,
+                "ExecStart": f"{{ path={root}/dependencies/{dep}/usr/bin/python ; }}",
+            }
+            members.append(backfill.ProcessIdentity(unit, pid, "1000"))
+        processes[component] = tuple(members)
+    monkeypatch.setattr(host, "_unit", lambda unit: dict(unit_rows[unit]))
+    monkeypatch.setattr(backfill, "_history", lambda *args: receipts)
+    monkeypatch.setattr(backfill, "_protected_read", lambda *args, **kw: proof)
+    calls = []
+
+    def bundle(_state, digest):
+        calls.append(digest)
+        return root / "dependencies" / digest
+
+    def simple(_stage, owner, *_args):
+        return backfill.digest(owner.component.encode()), processes[owner.component]
+
+    def special(_stage, _root, _dep, binding, *_args):
+        return backfill.digest(binding.component.encode()), processes[binding.component]
+
+    monkeypatch.setattr(stage, "_verify_binding_dependency", bundle)
+    monkeypatch.setattr(backfill, "_simple_artifact", simple)
+    monkeypatch.setattr(backfill, "_special_artifact", special)
+    real_path = Path
+
+    # The final stat reread is deliberately isolated from the fixture's PIDs.
+    class ProcFixture:
+        def __init__(self, value):
+            self.value = value
+
+        def __truediv__(self, name):
+            return ProcFixture(self.value + "/" + str(name))
+
+        def read_text(self):
+            return "1 (fixture) " + " ".join(["0"]*19 + ["1000"])
+
+    def fake_path(value):
+        return ProcFixture(value) if value == "/proc" else real_path(value)
+
+    monkeypatch.setattr(backfill, "Path", fake_path)
+    checks = []
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        inventory = backfill.collect_inventory(
+            stage=stage, reviewed_main="d"*40, git_bytes=lambda *args: b"",
+            source_check=lambda: checks.append("checked"), state_root=state,
+            backup_root=backup, lock_path=lock, lock_fd=fd,
+        )
+        assert len(inventory) == 23
+        assert sum(len(m.processes) for m in inventory) == 24
+        assert calls == [dep]
+        assert checks == ["checked", "checked"]
+
+        def changed(_stage, owner, *_args):
+            unit_rows[owner.unit]["MainPID"] = "99999"
+            return simple(_stage, owner, *_args)
+
+        monkeypatch.setattr(backfill, "_simple_artifact", changed)
+        with pytest.raises(backfill.BackfillBlocked, match="COHORT_CHANGED"):
+            backfill.collect_inventory(
+                stage=stage, reviewed_main="d"*40, git_bytes=lambda *args: b"",
+                source_check=lambda: None, state_root=state, backup_root=backup,
+                lock_path=lock, lock_fd=fd,
+            )
+    finally:
+        os.close(fd)
