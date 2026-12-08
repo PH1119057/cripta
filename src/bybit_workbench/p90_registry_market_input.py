@@ -6,14 +6,23 @@ boundary. The ordinary per-tick data transaction remains unchanged.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import hashlib
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
-from .component_compatibility_registry import ComponentRelease, ResolutionState
+from .component_compatibility_registry import (
+    ComponentRelease, ResolutionState, resolve_receipt_input,
+)
 from .component_registry_runtime import RuntimeSelection
-from .market_data.exit_publication_reader import ExitPublicationPin, read_market_publication_pin
-from .market_data.r10_execution_publication import R10ExecutionQuote, read_r10_execution_quote
+from .market_data.exit_publication_reader import (
+    ExitPublicationPin, ExitPublicationUnavailable, read_market_publication_pin,
+)
+from .market_data.r10_execution_publication import (
+    R10ExecutionPublicationUnavailable, R10ExecutionQuote, read_r10_execution_quote,
+)
 from .p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE, SemanticContract
 
 
@@ -99,3 +108,103 @@ def compare_market_input(
         "publication_id": new.publication_id if new is not None else None,
         "trading_effect": "NONE", "activation_authority": False,
     }
+
+
+# This is the fixed P90 contract-attestation scope, not a runtime market universe
+# selector. Additional instruments require their own reviewed contract.
+_SHADOW_SYMBOLS = ("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT")
+_SHADOW_LANES = (("EXIT", "market-publication", MARKET_PUBLICATION),
+                 ("EXIT", "market-quote", MARKET_QUOTE),
+                 ("PRIVATE_RUNTIME", "market-quote", MARKET_QUOTE))
+_QUOTE_FRESHNESS_REFUSALS = frozenset({
+    "R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+    "R10_EXECUTION_TICKER_FIELD_TTL_EXPIRED",
+})
+
+
+def attest_market_input_lanes(
+    connection: Any, *, observed_at: datetime, provider: ComponentRelease,
+    consumers: Mapping[str, ComponentRelease], receipts: Mapping[str, bytes],
+) -> tuple[dict[str, Any], ...]:
+    """Fixed R08/R10 shadow proof, bound to exact candidate receipts.
+
+    The trusted controller attestor must independently verify physical
+    provider/consumer artifacts and original reader source bytes first.
+    This helper neither creates an online selection nor attests provider
+    implementation, account permission or position readiness. In particular,
+    matching freshness refusals are preserved as unavailable data, not READY.
+    """
+    if (connection.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
+            or connection.execute("SHOW transaction_read_only").fetchone() != ("on",)):
+        raise DirectedMarketInputBlocked("MARKET_SHADOW_REQUIRES_ATOMIC_READ_ONLY")
+    if (provider.component_id != "MARKET_SOURCE"
+            or set(consumers) != {"EXIT", "PRIVATE_RUNTIME"}
+            or set(receipts) != set(consumers)
+            or any(component != release.component_id for component, release in consumers.items())):
+        raise DirectedMarketInputBlocked("MARKET_SHADOW_SCOPE")
+    selected = {}
+    generation = None
+    for component, lane, contract in _SHADOW_LANES:
+        raw = receipts[component]
+        try:
+            body = json.loads(raw)
+            if (not isinstance(body, dict)
+                    or json.dumps(body, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=True, allow_nan=False).encode("ascii") != raw):
+                raise ValueError("receipt format")
+            decision = resolve_receipt_input(
+                receipt=body, consumer=consumers[component],
+                requirement=contract.requires(consumers[component], lane, "MARKET_SOURCE"),
+            )
+        except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+            raise DirectedMarketInputBlocked("MARKET_SHADOW_RECEIPT_IDENTITY") from exc
+        if (decision.state != ResolutionState.COMPATIBLE or decision.provider != provider
+                or (generation is not None and decision.generation_id != generation)):
+            raise DirectedMarketInputBlocked("MARKET_SHADOW_SELECTED_PROVIDER")
+        generation = decision.generation_id
+        selected[(component, lane)] = hashlib.sha256(raw).hexdigest()
+
+    # Independently verify actual publication identity even for a quote that
+    # later refuses due to field freshness before returning its provider.
+    pins = {}
+    for symbol in _SHADOW_SYMBOLS:
+        pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
+        verify_source(pin, provider)
+        pins[symbol] = (pin.source_session_id, pin.publication_id)
+    if len(set(pins.values())) != 1:
+        raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
+
+    evidence = []
+    for component, lane, contract in _SHADOW_LANES:
+        if lane == "market-publication":
+            reader, blocked = read_market_publication_pin, ExitPublicationUnavailable
+        else:
+            reader, blocked = read_r10_execution_quote, R10ExecutionPublicationUnavailable
+        results = []
+        for symbol in _SHADOW_SYMBOLS:
+            result = compare_market_input(
+                connection, symbol=symbol, observed_at=observed_at,
+                provider=provider, reader=reader, blocked=blocked,
+            )
+            if not result["same_result"]:
+                raise DirectedMarketInputBlocked("MARKET_SHADOW_DIVERGENCE:" + lane)
+            if result["data_available"]:
+                if result["publication_id"] != pins[symbol][1]:
+                    raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
+            elif lane != "market-quote" or result["legacy_reason"] not in _QUOTE_FRESHNESS_REFUSALS:
+                raise DirectedMarketInputBlocked("MARKET_SHADOW_INPUT_UNVERIFIED:" + lane)
+            results.append(result)
+        if not any(row["data_available"] for row in results):
+            raise DirectedMarketInputBlocked("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane)
+        evidence.append({
+            "consumer": component, "lane": lane, "contract_id": contract.contract_id,
+            "generation_id": generation, "receipt_sha256": selected[(component, lane)],
+            "consumer_release": asdict(consumers[component]),
+            "provider_release": asdict(provider),
+            "source_session_id": next(iter(pins.values()))[0],
+            "publication_id": next(iter(pins.values()))[1],
+            "results": results, "all_available": all(row["data_available"] for row in results),
+            "evidence_kind": "R08_R10_EXACT_INPUT_SHADOW",
+            "trading_effect": "NONE", "activation_authority": False,
+        })
+    return tuple(evidence)
