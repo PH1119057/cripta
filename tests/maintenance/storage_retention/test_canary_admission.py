@@ -196,3 +196,60 @@ def test_structured_worker_error(reason, expected):
 ])
 def test_invalid_worker_output(raw):
     assert A.worker_failure_code(raw) == 'ADMISSION_WORKER_NOT_ACCEPTED_RECONCILE'
+
+
+def test_ready_protocol_has_bounded_line():
+    import os
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, 'rb', buffering=0) as stream:
+        try:
+            os.write(write_fd, b'{"status":"CANARY_WORKER_PREPARED"}\n')
+            assert A.read_ready(stream, timeout=1).endswith(b'\n')
+            with pytest.raises(RuntimeError, match='PREPARE_TIMEOUT'):
+                A.read_ready(stream, timeout=0.01)
+            os.write(write_fd, b'{}\n{}\n')
+            with pytest.raises(RuntimeError, match='PREPARE_PROTOCOL'):
+                A.read_ready(stream, timeout=1)
+        finally:
+            os.close(write_fd)
+
+
+def test_prepare_precedes_receipt_and_result(monkeypatch, tmp_path):
+    import io
+    import json
+
+    events = []
+    ready = dict(status='CANARY_WORKER_PREPARED', family='generation', plan_sha256='a'*64)
+
+    class Worker:
+        returncode = None
+        stdout = io.BytesIO()
+
+        def communicate(self, *, timeout):
+            events.append('result')
+            self.returncode = 0
+            return b'{"phase":"BATCH_COMMIT_OBSERVED"}', None
+
+        def poll(self):
+            return self.returncode
+
+    def start(*args, **kwargs):
+        events.append('start')
+        assert kwargs['stdin'].read() == b'audit'
+        return Worker()
+
+    def read(*args):
+        events.append('prepare')
+        return json.dumps(ready).encode()
+
+    def publish():
+        events.append('signed_and_publish')
+        return 'b'*64
+
+    monkeypatch.setattr(A.subprocess, 'Popen', start)
+    monkeypatch.setattr(A, 'read_ready', read)
+    result, sha = A.prepared_worker(tmp_path, 'generation', b'audit', 'a'*64, publish)
+    assert result['phase'] == 'BATCH_COMMIT_OBSERVED'
+    assert sha == 'b'*64
+    assert events == ['start', 'prepare', 'signed_and_publish', 'result']

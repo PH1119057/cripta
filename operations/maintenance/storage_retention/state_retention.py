@@ -161,7 +161,8 @@ def page_sql(family: str) -> str:
         pins += "".join(
             f" UNION SELECT match[1] FROM {table} b "
             f"CROSS JOIN LATERAL regexp_matches(b.{column}::text,"
-            f"'({GENERATION_ID_PATTERN})','g') AS match"
+            f"'({GENERATION_ID_PATTERN})','g') AS match "
+            f"WHERE strpos(b.{column}::text,'acctgen-')>0"
             for table, column in GENERATION_JSON_REFERENCES
         )
     if family == "mode":

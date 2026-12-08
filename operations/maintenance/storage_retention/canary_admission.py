@@ -12,12 +12,17 @@ import json
 import os
 import pwd
 import re
+import select
+import signal
 import stat
 import subprocess
+import tempfile
+import time
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from . import admission_receipt, attempt_journal, canary_review as review
 from .archive_match import Match
@@ -299,6 +304,67 @@ def worker_failure_code(output: bytes) -> str:
     return 'ADMISSION_WORKER_RECONCILE_' + reason
 
 
+def read_ready(stream: BinaryIO, timeout: float = 60) -> bytes:
+    """One bounded line from the sealed worker, with a total deadline."""
+    deadline = time.monotonic() + timeout
+    raw = bytearray()
+    while len(raw) <= 4096:
+        remaining = deadline - time.monotonic()
+        need(remaining > 0 and bool(select.select([stream], [], [], remaining)[0]),
+             'ADMISSION_WORKER_PREPARE_TIMEOUT_RECONCILE')
+        chunk = os.read(stream.fileno(), 4097-len(raw))
+        need(bool(chunk), 'ADMISSION_WORKER_PREPARE_EOF_RECONCILE')
+        raw.extend(chunk)
+        if b'\n' in raw:
+            need(len(raw) <= 4096 and raw.endswith(b'\n') and raw.count(b'\n') == 1,
+                 'ADMISSION_WORKER_PREPARE_PROTOCOL_RECONCILE')
+            return bytes(raw)
+    raise RuntimeError('ADMISSION_WORKER_PREPARE_PROTOCOL_RECONCILE')
+
+
+def prepared_worker(path: Path, family: str, audit: bytes, plan_sha: str,
+                    publish: Callable[[], str]) -> tuple[dict, str]:
+    """Prepare postgres before requesting signed evidence, without DB locks.
+
+    The inherited anonymous file carries only the exact pinned audit bytes.
+    Every failure preserves the attempt; never issue a second mutation.
+    """
+    with tempfile.TemporaryFile(mode='w+b') as source:
+        source.write(audit)
+        source.seek(0)
+        worker = subprocess.Popen(
+            ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/python3', '-I', '-B',
+             str(path/'canary_review.py'), '--approved-worker', family],
+            stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=ENV, start_new_session=True, bufsize=0)
+        try:
+            assert worker.stdout is not None
+            ready = read_ready(worker.stdout)
+            try:
+                message = json.loads(ready)
+            except (ValueError, UnicodeDecodeError):
+                message = None
+            need(message == {'status': 'CANARY_WORKER_PREPARED', 'family': family,
+                             'plan_sha256': plan_sha}, worker_failure_code(ready))
+            need(worker.poll() is None, 'ADMISSION_WORKER_EXITED_RECONCILE')
+            receipt_sha = publish()
+            output, _ = worker.communicate(timeout=60)
+            need(worker.returncode == 0, worker_failure_code(output))
+            need(0 < len(output) <= 128*1024, 'ADMISSION_WORKER_RESULT_SIZE_RECONCILE')
+            result = json.loads(output)
+            need(isinstance(result, dict), 'ADMISSION_WORKER_RESULT_RECONCILE')
+            return result, receipt_sha
+        finally:
+            if worker.poll() is None:
+                try:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                worker.wait(timeout=5)
+            if worker.stdout is not None:
+                worker.stdout.close()
+
+
 def run(path: Path, family: str) -> dict[str, Any]:
     """Single attempt. If interrupted, keep all durable evidence; no replay."""
     need(os.geteuid() == os.getegid() == 0 and family in APPROVED,
@@ -348,18 +414,15 @@ def run(path: Path, family: str) -> dict[str, Any]:
     write_once(job/'context.json', context)
     # Expensive archive/hash work is completed BEFORE requesting fresh Bybit
     # evidence. The 15-second signed/receipt gate is never extended here.
-    signed = signed_read(evidence.account_identities)
-    receipt_sha = admission_receipt.publish(
-        job/'approval.json', job/'receipt.json',
-        expected_approval_sha=digest(approval), table=plan.table, batch=batch, plan=plan,
-        evidence=evidence, signed=signed, installed_sha=path.name,
-        installed_manifest_sha=manifest)
-    worker = subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/python3', '-I', '-B',
-         str(path/'canary_review.py'), '--approved-worker', family],
-        input=audit, env=ENV, capture_output=True, timeout=60)
-    need(worker.returncode == 0, worker_failure_code(worker.stdout))
-    result = json.loads(worker.stdout)
+    def publish() -> str:
+        signed = signed_read(evidence.account_identities)
+        return admission_receipt.publish(
+            job/'approval.json', job/'receipt.json',
+            expected_approval_sha=digest(approval), table=plan.table, batch=batch, plan=plan,
+            evidence=evidence, signed=signed, installed_sha=path.name,
+            installed_manifest_sha=manifest)
+
+    result, receipt_sha = prepared_worker(path, family, audit, plan.sha256, publish)
     need(result['phase'] == 'BATCH_COMMIT_OBSERVED'
          and result['receipt_sha256'] == receipt_sha
          and result['plan_sha256'] == plan.sha256

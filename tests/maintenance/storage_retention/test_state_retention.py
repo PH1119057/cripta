@@ -108,6 +108,20 @@ def test_postgres_parent_and_direct_pin_selection():
         conn.execute("INSERT INTO runtime.lifecycle_faults(payload) "
                      "VALUES(jsonb_build_object('recovery_generation_id',%s::text))",
                      (generations[5],))
+        # The prefilter is only a necessary literal prefix, never a replacement
+        # for regex extraction of exact tokens in any of the known JSON sources.
+        conn.execute("INSERT INTO strategy_exit.exit_observations(attributes,source_refs) "
+                     "VALUES (jsonb_build_object('nested',%s::text),NULL),"
+                     "(NULL,jsonb_build_array(%s::text)),('{}','[]')",
+                     ('prefix ' + generations[3] + ' / ' + generations[4], 'bad acctgen-xyz'))
+        params = M.parameters("generation", datetime.fromtimestamp(700, UTC),
+                              datetime.fromtimestamp(700, UTC), 100, None)
+        optimized = M.page_sql("generation")
+        original = optimized
+        for _, column in M.GENERATION_JSON_REFERENCES:
+            original = original.replace(f" WHERE strpos(b.{column}::text,'acctgen-')>0", "")
+        assert original != optimized
+        assert conn.execute(optimized, params).fetchall() == conn.execute(original, params).fetchall()
         conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
                      "VALUES('m4')")
         conn.execute(M.CAPACITY_TRIGGER_FUNCTION)
