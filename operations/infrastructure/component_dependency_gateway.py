@@ -1,0 +1,602 @@
+"""Final Gateway component dependency successor under the existing release lock.
+
+No PREARM invocation, signed-account admission, financial writes or other
+service restarts. Historical deployment evidence is retained, never relabelled.
+"""
+from __future__ import annotations
+
+import grp
+import hashlib
+import http.client
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import component_dependency_closure as dep
+import component_dependency_prepare as stage
+import component_release_host as host
+from component_release_runtime import (
+    FullUnitComponentBindings,
+    _JournalUnavailable,
+    gateway_dependency_binding,
+    transition_component,
+)
+
+_UNIT = "cripta-dashboard.service"
+_ENTRY = "operations/dashboard/app.py"
+_WRAPPER = "operations/infrastructure/gateway_prearm_operator.py"
+_PREARM = "operations/implementation/control_p90l90_real_v3_prearm.py"
+_HELPER = "src/bybit_workbench/gateway_dependency_binding.py"
+_VERIFIER = "src/bybit_workbench/gateway_component_manifest.py"
+_DELTA = frozenset({_WRAPPER, _PREARM, _HELPER, _VERIFIER})
+_MANIFEST = "GATEWAY_COMPONENT_MANIFEST.json"
+_RETAINED = "GATEWAY_RETAINED_DEPLOY.json"
+_MARKER = Path("/var/lib/cripta/release/GATEWAY_COMPONENT_DEPLOY.json")
+_OLD_OPERATOR = Path("/usr/local/libexec/cripta-gateway-prearm")
+_PREARM_UNIT = Path("/etc/systemd/system/cripta-gateway-prearm@.service")
+_PREARM_INSTANCES = ("cripta-gateway-prearm@check.service",
+                     "cripta-gateway-prearm@evidence.service")
+_DASH_TEMPLATE = "operations/systemd/cripta-gateway-dashboard.service.in"
+_PREARM_TEMPLATE = "operations/systemd/cripta-gateway-prearm@.service.in"
+_OWNER = stage.BindingOwner("GATEWAY", _UNIT, "gateway", _ENTRY, "", None)
+_SITE = "usr/lib/python3.12/site-packages"
+
+
+def need(ok: bool, reason: str) -> None:
+    if not ok:
+        raise RuntimeError("COMPONENT_DEPENDENCY_GATEWAY_" + reason)
+
+
+def read_file(path: Path, gid: int, mode: int, expected: str | None = None) -> bytes:
+    info = host._protected(path)
+    need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == mode
+         and info.st_size <= 8 * 1024**2, "FILE_METADATA")
+    raw = path.read_bytes()
+    need(expected is None or dep.digest(raw) == expected, "FILE_DIGEST")
+    return raw
+
+
+def seal(row: dict[str, Any]) -> bytes:
+    return dep.canonical({**row, "seal_sha256": dep.digest(dep.canonical(row))})
+
+
+def unseal(raw: bytes) -> dict[str, Any]:
+    row = json.loads(raw)
+    need(isinstance(row, dict) and row.get("seal_sha256") == dep.digest(dep.canonical(
+        {k: v for k, v in row.items() if k != "seal_sha256"})), "SEAL")
+    return dict(row)
+
+
+def tree(root: Path, gid: int) -> tuple[str, int]:
+    info = host._protected(root, directory=True)
+    need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o550, "ROOT_MODE")
+    h = hashlib.sha256()
+    count = 0
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs.sort()
+        files.sort()
+        for name in dirs + files:
+            path = Path(base) / name
+            rel = path.relative_to(root).as_posix()
+            if rel == _MANIFEST:
+                continue
+            s = path.lstat()
+            mode = stat.S_IMODE(s.st_mode)
+            need(s.st_uid == 0 and s.st_gid == gid, "TREE_OWNER")
+            if stat.S_ISDIR(s.st_mode):
+                need(mode == 0o550, "TREE_DIRECTORY")
+                kind, detail = "D", ""
+            elif stat.S_ISREG(s.st_mode):
+                need(mode in (0o440, 0o550) and s.st_nlink == 1, "TREE_FILE")
+                kind, detail = "F", dep._file_digest(path)
+            elif stat.S_ISLNK(s.st_mode):
+                kind, detail = "L", os.readlink(path)
+                need(rel.startswith(".venv/") and (
+                    not detail.startswith("/") or detail == "/usr/bin/python3")
+                    and (path.resolve().is_relative_to(root)
+                         or path.resolve() == Path("/usr/bin/python3").resolve()), "TREE_LINK")
+            else:
+                raise RuntimeError("COMPONENT_DEPENDENCY_GATEWAY_TREE_SPECIAL")
+            h.update(json.dumps([rel, kind, mode, s.st_size if kind == "F" else 0, detail],
+                                separators=(",", ":"), ensure_ascii=True).encode() + b"\n")
+            count += 1
+    return h.hexdigest(), count
+
+
+def prepare_artifact(plan: dict[str, Any], old: Path, root: Path, dependency: Path,
+                     historical: bytes, git_bytes: Callable[..., bytes],
+                     main: str) -> tuple[bytes, dict[str, Any]]:
+    gid = grp.getgrnam("cripta").gr_gid
+    for path in (old.parent.parent, old.parent, old):
+        host._protected(path, directory=True)
+    prior = unseal(read_file(old / _MANIFEST, gid, 0o440, plan["manifest_sha256"]))
+    history = unseal(historical)
+    need(prior["schema"] == "CRIPTA_GATEWAY_COMPONENT_V1"
+         and prior["source_commit"] == old.name and prior["global_cohort"] == plan["cohort"]
+         and "dependency_digest" not in prior and history["component_commit"] == old.name
+         and history["manifest_sha256"] == plan["manifest_sha256"]
+         and history["schema"] == "CRIPTA_GATEWAY_DEPLOY_V2"
+         and dep.digest(historical) == plan["prior_deploy_sha256"], "PRIOR_MANIFEST")
+    need(tree(old, gid) == (prior["tree_sha256"], prior["tree_entries"]), "PRIOR_TREE")
+    need(dep._file_digest(old / ".venv/bin/python") == plan["restart_python_sha256"]
+         == dep._file_digest(dependency / dep._PYTHON), "RESTART_PYTHON")
+    git_bytes("merge-base", "--is-ancestor", old.name, root.name)
+    git_bytes("merge-base", "--is-ancestor", root.name, main)
+    changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z",
+                            old.name, root.name, "--").decode().split("\0")) - {""}
+    need(changed == _DELTA, "SOURCE_DELTA")
+    inventory = prior["source_files"]
+    need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
+         and inventory.get(_ENTRY) == plan["source_sha256"] and _HELPER not in inventory,
+         "SOURCE_INVENTORY")
+    before = host.archive_files(git_bytes("archive", "--format=tar", old.name,
+                                          "--", *sorted(inventory)))
+    files = host.archive_files(git_bytes("archive", "--format=tar", root.name,
+                                         "--", *sorted(set(inventory) | {_HELPER})))
+    need(set(before) == set(inventory) and set(files) == set(inventory) | {_HELPER},
+         "SOURCE_SET")
+    need({p for p in before if before[p] != files[p]} == _DELTA - {_HELPER},
+         "RETAINED_SOURCE_DELTA")
+    for name, data in before.items():
+        need(dep.digest(data) == inventory[name] and (old / name).read_bytes() == data,
+             "PRIOR_SOURCE_BYTES")
+    for name in _DELTA:
+        need(git_bytes("show", main + ":" + name) == files[name], "REVIEWED_SOURCE_BYTES")
+    files[_RETAINED] = historical
+    expected = set(files)
+    dirs = {Path(p).parent for p in files}
+    all_dirs = {a for d in dirs for a in (d, *d.parents) if a != Path(".")}
+    modes = {p: stat.S_IMODE((old / p).stat().st_mode) if p in inventory else 0o440
+             for p in files}
+    pending = root.with_name(".pending-" + root.name)
+    need(not os.path.lexists(pending), "PENDING_RECONCILE")
+    staged = not root.exists()
+    if staged:
+        need(not os.path.lexists(root), "ROOT_SYMLINK")
+        pending.mkdir(mode=0o700)
+        os.chown(pending, 0, gid)
+        for directory in sorted(all_dirs, key=lambda x: len(x.parts)):
+            target = pending / directory
+            target.mkdir(mode=0o750)
+            os.chown(target, 0, gid)
+        for name, data in files.items():
+            host._write(pending / name, data, gid, modes[name])
+        for directory in sorted(all_dirs, key=lambda x: -len(x.parts)):
+            (pending / directory).chmod(0o550)
+            host._syncdir(pending / directory)
+        pending.chmod(0o550)
+    target = pending if staged else root
+    actual = {p.relative_to(target).as_posix() for p in target.rglob("*") if not p.is_dir()}
+    need(actual == expected | (set() if staged else {_MANIFEST}), "ARTIFACT_FILE_SET")
+    need({p.relative_to(target) for p in target.rglob("*") if p.is_dir()} == all_dirs,
+         "ARTIFACT_DIRECTORY_SET")
+    for name, data in files.items():
+        need(read_file(target / name, gid, modes[name]) == data, "CANDIDATE_BYTES")
+    tree_sha, entries = tree(target, gid)
+    meta = {
+        "schema": "CRIPTA_GATEWAY_COMPONENT_V1", "source_commit": root.name,
+        "source_tree": git_bytes("rev-parse", root.name + "^{tree}").decode().strip(),
+        "global_cohort": plan["cohort"], "source_files": {
+            p: dep.digest(files[p]) for p in sorted(expected - {_RETAINED})
+        }, "tree_sha256": tree_sha, "tree_entries": entries,
+        "dependency_origin": str(dependency), "dependency_fingerprint": dependency.name,
+        "python_sha256": plan["restart_python_sha256"], "dependency_digest": dependency.name,
+        "prior_component_commit": old.name, "retained_manifest_sha256": plan["manifest_sha256"],
+        "retained_deploy_sha256": plan["prior_deploy_sha256"],
+    }
+    manifest = seal(meta)
+    if staged:
+        host._write(pending / _MANIFEST, manifest, gid, 0o440)
+        host._syncdir(pending)
+        pending.rename(root)
+        host._syncdir(root.parent)
+    need(read_file(root / _MANIFEST, gid, 0o440) == manifest
+         and tree(root, gid) == (tree_sha, entries), "ARTIFACT_READBACK")
+    return manifest, prior
+
+
+def prearm_binding(old: bytes, prior: Path, root: Path, dependency: Path) -> bytes:
+    before = b"ExecStart=/usr/local/libexec/cripta-gateway-prearm %i\n"
+    command = (f"ExecStart={dependency}/usr/bin/python -B -S -P "
+               f"{root}/{_WRAPPER} %i\n").encode()
+    need(old.count(os.fsencode(prior)) == 3 and old.count(before) == 1
+         and len([l for l in old.splitlines() if l.startswith(b"ExecStart=")]) == 1,
+         "PREARM_UNIT_SCOPE")
+    result = old.replace(os.fsencode(prior), os.fsencode(root)).replace(before, command)
+    need(result.replace(command, before).replace(os.fsencode(root), os.fsencode(prior)) == old,
+         "PREARM_UNIT_DELTA")
+    return result
+
+
+def prearm_state() -> dict[str, dict[str, str]]:
+    keys = ("Id", "ActiveState", "SubState", "MainPID", "NRestarts", "Job", "DropInPaths")
+    result = {}
+    for unit in _PREARM_INSTANCES:
+        raw = host._ctl("show", unit, *[f"--property={k}" for k in keys])
+        fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        need(set(fields) == set(keys) and fields["Id"] == unit
+             and fields["ActiveState"] in ("inactive", "failed")
+             and fields["MainPID"] == "0" and fields["Job"] in ("", "0")
+             and fields["DropInPaths"] == "", "PREARM_ACTIVE")
+        result[unit] = fields
+    listing = host._ctl("list-units", "--all", "--plain", "--no-legend",
+                        "cripta-gateway-prearm@*.service")
+    need(all(line.split()[0] in _PREARM_INSTANCES for line in listing.splitlines()
+             if line.strip()), "PREARM_EXTRA_INSTANCE")
+    return result
+
+
+def command(root: Path, dependency: Path | None) -> list[str]:
+    if dependency is None:
+        return [str(root / ".venv/bin/python"), "-B", str(root / _ENTRY)]
+    return [str(dependency / dep._LAUNCHER), "-B", "-S", "-P", str(root / _ENTRY)]
+
+
+def loaded(plan: dict[str, Any], root: Path, dependency: Path | None,
+           *, old_python: str) -> dict[str, Any]:
+    fields = stage._binding_unit(_OWNER)
+    need(fields["NeedDaemonReload"] == "no" and fields["NRestarts"] == "0", "UNIT_IDENTITY")
+    identity = host._loaded(_UNIT, root, _ENTRY, commit=plan["cohort"])
+    proc = Path("/proc") / str(identity["pid"])
+    args = [os.fsdecode(a) for a in (proc / "cmdline").read_bytes().split(b"\0") if a]
+    expected = command(root, dependency)
+    paths = str(root / "src") + ":" + str(root)
+    if dependency is not None:
+        lib = str(dependency / "usr/bin") + "/../lib/x86_64-linux-gnu"
+        expected = [lib + "/ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path",
+                    lib, "--argv0", expected[0], str(dependency / dep._PYTHON), *expected[1:]]
+        dep.verify_loaded(dependency, identity["pid"])
+        paths += ":" + str(dependency / _SITE)
+    else:
+        need(dep._file_digest(proc / "exe") in (old_python, plan["restart_python_sha256"]),
+             "PRIOR_LOADED_PYTHON")
+    need(args == expected and [a for a in (proc / "environ").read_bytes().split(b"\0")
+         if a.startswith(b"PYTHONPATH=")] == [b"PYTHONPATH=" + paths.encode()],
+         "PROCESS_BINDING")
+    need(host._loaded(_UNIT, root, _ENTRY, commit=plan["cohort"]) == identity,
+         "PROCESS_CHANGED")
+    return identity
+
+
+_IMPORT = r'''
+import hashlib,importlib.metadata as md,json,os,socket,sys
+from pathlib import Path
+import psycopg
+def blocked(*args,**kwargs):
+    raise RuntimeError("GATEWAY_IMPORT_SIDE_EFFECT")
+socket.socket.connect=blocked
+socket.create_connection=blocked
+psycopg.connect=blocked
+psycopg.Connection.connect=blocked
+from operations.dashboard import app
+from operations.implementation import control_p90l90_real_v3_prearm as prearm
+from bybit_workbench.universal_entry.p90l90_real_source_compatibility import consumer_contract_digest
+root=Path(sys.argv[1])
+site=Path(sys.argv[2])
+assert Path(app.__file__).resolve()==root/"operations/dashboard/app.py"
+assert Path(prearm.__file__).resolve()==root/"operations/implementation/control_p90l90_real_v3_prearm.py"
+assert callable(app.Handler.do_GET) and callable(prearm.installed_identity)
+names={"annotated-types","greenlet","psycopg","pydantic","pydantic-core","sqlalchemy",
+       "typing-extensions","typing-inspection","websocket-client"}
+versions={d.metadata["Name"].lower().replace("_","-"):d.version
+          for d in md.distributions(path=[str(site)])
+          if d.metadata["Name"].lower().replace("_","-") in names}
+assert set(versions)==names
+for name in ("annotated_types","greenlet","psycopg","pydantic","pydantic_core","sqlalchemy",
+             "typing_extensions","typing_inspection","websocket"):
+    module=__import__(name)
+    assert Path(module.__file__).resolve().is_relative_to(site)
+for name,mod in tuple(sys.modules.items()):
+    if name.startswith(("bybit_workbench","operations.dashboard","operations.implementation")) and getattr(mod,"__file__",None):
+        assert Path(mod.__file__).resolve().is_relative_to(root)
+print(json.dumps({"python":list(sys.version_info[:3]),"pq":psycopg.pq.version(),
+                  "versions":versions,"consumer_digest":consumer_contract_digest(root)}))
+'''
+
+_SELF = r'''
+import json,sys
+from pathlib import Path
+from bybit_workbench.gateway_component_manifest import (
+    verify_manifest, checked_seal, _validate_deploy_history, validate_deploy,
+    DEPLOY, MANIFEST, RETAINED_DEPLOY,
+)
+from bybit_workbench.gateway_dependency_binding import verify_interpreter
+root=Path(sys.argv[1])
+meta,digest=verify_manifest(root,Path("/srv/cripta/source_checkout"))
+assert verify_interpreter(root,meta) is not None
+old=root.parent/meta["prior_component_commit"]
+retained=checked_seal((root/RETAINED_DEPLOY).read_bytes())
+_validate_deploy_history(retained,old,meta["retained_manifest_sha256"])
+if sys.argv[3]=="loaded":
+    row=checked_seal(DEPLOY.read_bytes())
+    validate_deploy(row,root,digest,meta)
+print(json.dumps({"manifest_sha256":digest,"dependency_digest":meta["dependency_digest"],
+                  "historical_deploy":"VERIFIED","mode":sys.argv[3]}))
+'''
+
+_DB = r'''
+import json,sys
+import psycopg
+from operations.dashboard.app import opportunity_state
+connect=psycopg.connect
+def readonly(*args,**kwargs):
+    options=kwargs.get("options","")
+    kwargs["options"]=options+" -c default_transaction_read_only=on -c statement_timeout=8000"
+    return connect(*args,**kwargs)
+psycopg.connect=readonly
+result=opportunity_state()
+assert isinstance(result,dict) and "counts" in result and "items" in result
+assert isinstance(result["counts"],dict) and isinstance(result["items"],list)
+print(json.dumps({"read_model":"PASS","count_keys":sorted(result["counts"]),
+                  "items":len(result["items"])}))
+'''
+
+
+def probe(root: Path, dependency: Path | None, program: str, cohort: str,
+          *, isolated: bool, mode: str = "import") -> dict[str, Any]:
+    site = (root / ".venv/lib/python3.12/site-packages" if dependency is None
+            else dependency / _SITE)
+    paths = str(root / "src") + ":" + str(root)
+    if dependency is not None:
+        paths += ":" + str(site)
+    argv = command(root, dependency)[:-1]
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=TimeoutStartSec=40",
+        "--property=WorkingDirectory=" + str(root),
+        *(["--property=PrivateNetwork=yes", "--property=PrivateTmp=yes"] if isolated else []),
+        "/usr/bin/env", "PYTHONPATH=" + paths, "PYTHONNOUSERSITE=1",
+        "CRIPTA_RELEASE_COMMIT=" + cohort, *argv, "-c", program,
+        str(root), str(site), mode,
+    ], capture_output=True, text=True, timeout=45, env=host._ENV)
+    need(result.returncode == 0 and 0 < len(result.stdout) <= 16384, "PROBE_" + mode.upper())
+    row = json.loads(result.stdout)
+    need(isinstance(row, dict), "PROBE_FORMAT")
+    return row
+
+
+def http_sample() -> dict[str, Any]:
+    result = {}
+    for route, code in (("/healthz", 200), ("/login", 200), ("/api/status", 401)):
+        connection = http.client.HTTPConnection("127.0.0.1", 8765, timeout=5)
+        try:
+            connection.request("GET", route)
+            reply = connection.getresponse()
+            raw = reply.read(1048577)
+            need(reply.status == code and 0 < len(raw) <= 1048576, "HTTP_STATUS")
+            if route == "/healthz":
+                need(json.loads(raw) == {"status": "ok"}, "HEALTHZ")
+            elif route == "/api/status":
+                need(json.loads(raw).get("error") == "AUTH_REQUIRED", "AUTH_BOUNDARY")
+            result[route] = {"status": code, "sha256": dep.digest(raw)}
+        finally:
+            connection.close()
+    return result
+
+
+def replace(path: Path, prior: bytes, candidate: bytes, *, gid: int, mode: int) -> None:
+    current = read_file(path, gid, mode)
+    need(current in (prior, candidate), "AUXILIARY_OUTCOME_UNKNOWN")
+    if current == candidate:
+        return
+    with tempfile.TemporaryDirectory(prefix=".gateway-dependency-", dir=path.parent) as tmp:
+        target = Path(tmp) / path.name
+        host._write(target, candidate, gid, mode)
+        need(read_file(path, gid, mode) == current, "AUXILIARY_CAS")
+        os.replace(target, path)
+        host._syncdir(path.parent)
+    need(read_file(path, gid, mode) == candidate, "AUXILIARY_READBACK")
+
+
+def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+                source_check: Callable[[], None], state_root: Path, backup_root: Path,
+                dependency: Path) -> str:
+    plan = stage.parse_binding_request(raw)
+    need(plan["component"] == "GATEWAY", "SCOPE")
+    gid = grp.getgrnam("cripta").gr_gid
+    releases = stage._COMPONENTS / "gateway/releases"
+    old, root = releases / plan["prior_commit"], releases / plan["source_commit"]
+    key = dep.digest(raw)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    source_check()
+    replay = journal.exists()
+    if replay:
+        host._protected(journal)
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        need(bool(events) and events[0]["request_sha256"] == key
+             and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
+        historical = read_file(backup / "prior.deploy", 0, 0o600, plan["prior_deploy_sha256"])
+    else:
+        historical = read_file(_MARKER, gid, 0o640, plan["prior_deploy_sha256"])
+    manifest, prior_meta = prepare_artifact(plan, old, root, dependency,
+                                            historical, git_bytes, reviewed_main)
+    prior = (old / _DASH_TEMPLATE).read_bytes().replace(b"@GATEWAY_ROOT@", os.fsencode(old))
+    prior_prearm = (old / _PREARM_TEMPLATE).read_bytes().replace(
+        b"@GATEWAY_ROOT@", os.fsencode(old))
+    need(dep.digest(prior) == plan["prior_unit_sha256"]
+         and dep.digest(prior_prearm) == plan["prior_prearm_unit_sha256"]
+         and read_file(_OLD_OPERATOR, 0, 0o755, plan["prior_operator_sha256"])
+             == (old / _WRAPPER).read_bytes(), "PRIOR_BINDINGS")
+    candidate = gateway_dependency_binding(prior, old.name, root.name, dependency.name)
+    candidate_prearm = prearm_binding(prior_prearm, old, root, dependency)
+    marker = seal({"schema": "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3",
+        "component_commit": root.name, "loaded_path": str(root),
+        "manifest_sha256": dep.digest(manifest), "global_cohort": plan["cohort"],
+        "operator_sha256": dep._file_digest(root / _WRAPPER),
+        "dashboard_unit_sha256": dep.digest(candidate),
+        "prearm_unit_sha256": dep.digest(candidate_prearm),
+        "dependency_digest": dependency.name, "retained_deploy_sha256": dep.digest(historical)})
+    prior_python = prior_meta["python_sha256"]
+    if replay:
+        need(stage._unit_file(_OWNER.unit_path) == candidate
+             and read_file(_PREARM_UNIT, 0, 0o644) == candidate_prearm
+             and read_file(_MARKER, gid, 0o640) == marker, "ACCEPTED_BINDINGS")
+        loaded(plan, root, dependency, old_python=prior_python)
+        probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="loaded")
+        http_sample()
+        return "COMPONENT_ALREADY_ACCEPTED"
+    need(stage._unit_file(_OWNER.unit_path) == prior
+         and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_UNIT")
+    initial = loaded(plan, old, None, old_python=prior_python)
+    prior_imports = probe(old, None, _IMPORT, plan["cohort"], isolated=True)
+    candidate_imports = probe(root, dependency, _IMPORT, plan["cohort"], isolated=True)
+    need(prior_imports == candidate_imports, "IMPORT_ABI_PARITY")
+    probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="prepared")
+    probe(old, None, _DB, plan["cohort"], isolated=False, mode="read_model")
+    probe(root, dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
+    prior_http = http_sample()
+    prearm = prearm_state()
+    neighbors = {u: host._neighbor_unit(u) for u in stage._next_monitor_neighbors(_OWNER)}
+    backup.mkdir(mode=0o700)
+    host._syncdir(backup_root)
+    bindings = {"prior.service": prior, "candidate.service": candidate,
+                "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
+                "prior.deploy": historical, "candidate.deploy": marker}
+    proof = dep.canonical({"request_sha256": key, "reviewed_main": reviewed_main,
+        "prior_process": initial, "source_commit": root.name, "dependency_digest": dependency.name,
+        "manifest_sha256": dep.digest(manifest), "imports": prior_imports,
+        "http": prior_http, "prearm": prearm, "neighbors": neighbors, "migrations": "NONE"})
+    for name, data in {**bindings, "manifest.json": proof}.items():
+        host._write(backup / name, data, 0, 0o600)
+    host._syncdir(backup)
+    host._verify_rollback_checkpoint(backup, proof, bindings)
+    host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
+        "reviewed_main": reviewed_main, "manifest_sha256": dep.digest(proof)}) + b"\n", 0, 0o600)
+    host._syncdir(state_root)
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def neighbor_check(previous: object) -> None:
+        need({u: host._neighbor_unit(u) for u in neighbors} == previous
+             and prearm_state() == prearm, "NEIGHBOR_DRIFT")
+
+    def preflight() -> object:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        need(loaded(plan, old, None, old_python=prior_python) == initial, "PRIOR_PROCESS_DRIFT")
+        need(read_file(_MARKER, gid, 0o640) == historical
+             and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_AUXILIARY")
+        neighbor_check(neighbors)
+        return neighbors
+
+    selected = False
+    stop_attempted = False
+
+    def check_loaded(unit: str, candidate_mode: bool) -> None:
+        nonlocal selected
+        need(unit == _UNIT, "UNIT_SCOPE")
+        loaded(plan, root if candidate_mode else old,
+               dependency if candidate_mode else None, old_python=prior_python)
+        selected = candidate_mode
+
+    def stopped() -> None:
+        need(prearm_state() == prearm, "PREARM_ACTIVE")
+
+    def before_stop() -> None:
+        nonlocal stop_attempted
+        neighbor_check(neighbors)
+        stop_attempted = True
+
+    def scope_check() -> None:
+        neighbor_check(neighbors)
+        need(read_file(_PREARM_UNIT, 0, 0o644) == (
+                candidate_prearm if selected else prior_prearm)
+             and read_file(_MARKER, gid, 0o640) == (marker if selected else historical),
+             "AUXILIARY_SCOPE")
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                need(http_sample() == prior_http, "HTTP_PARITY")
+                break
+            except (OSError, http.client.HTTPException):
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
+        if selected:
+            probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="loaded")
+
+    class GatewayDependencyBindings(FullUnitComponentBindings):
+        def _await_started(self, unit, check):
+            def same_pid():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+                except RuntimeError as exc:
+                    if str(exc) != "COMPONENT_DEPENDENCY_GATEWAY_PROCESS_BINDING":
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid)
+
+        def reconcile(self) -> bool:
+            if not stop_attempted:
+                need(loaded(plan, old, None, old_python=prior_python) == initial,
+                     "PRESTOP_PROCESS_DRIFT")
+                neighbor_check(neighbors)
+                record("GATEWAY_PRESTOP_ABORT_PRIOR_UNCHANGED")
+                return False
+            need(read_file(_PREARM_UNIT, 0, 0o644) in (prior_prearm, candidate_prearm)
+                 and read_file(_MARKER, gid, 0o640) in (historical, marker)
+                 and prearm_state() == prearm, "AUXILIARY_RECONCILE")
+            return super().reconcile()
+
+        def switch(self, *, to_candidate: bool) -> None:
+            super().switch(to_candidate=to_candidate)
+            stopped()
+            for name, path, before, after, group, mode in (
+                ("PREARM", _PREARM_UNIT, prior_prearm, candidate_prearm, 0, 0o644),
+                ("DEPLOY", _MARKER, historical, marker, gid, 0o640),
+            ):
+                record("GATEWAY_AUXILIARY_INTENT", member=name, candidate=to_candidate)
+                replace(path, before if to_candidate else after,
+                        after if to_candidate else before, gid=group, mode=mode)
+                record("GATEWAY_AUXILIARY_VERIFIED", member=name, candidate=to_candidate)
+
+    actuator = GatewayDependencyBindings(
+        component="GATEWAY", commit=root.name, prior_commit=old.name,
+        old=prior, new=candidate, previous_running=True, preflight=preflight,
+        loaded_check=check_loaded, signed_check=None, neighbor_check=neighbor_check,
+        scope_check=scope_check, stopped_check=stopped, dependency_digest=dependency.name,
+        before_stop_check=before_stop,
+    )
+
+    def accept() -> None:
+        process = loaded(plan, root, dependency, old_python=prior_python)
+        start = time.monotonic()
+        samples = 0
+        while time.monotonic() - start < 30 or samples < 3:
+            actuator.verify(candidate=True)
+            neighbor_check(neighbors)
+            need(loaded(plan, root, dependency, old_python=prior_python) == process,
+                 "STABILITY_PROCESS")
+            need(http_sample() == prior_http, "HTTP_PARITY")
+            samples += 1
+            time.sleep(4)
+        scope_check()
+        read_model = probe(root, dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
+        record("GATEWAY_DEPENDENCY_STABILITY_PROVEN", seconds=time.monotonic()-start,
+               samples=samples, process=process, http=prior_http, read_model=read_model,
+               authenticated_browser="NOT_EXERCISED", financial_prearm="NOT_EXERCISED",
+               historical_receipts="PRESERVED")
+
+    return transition_component(actuator, record=lambda phase: record(
+        phase, **({"source_commit": root.name, "dependency_digest": dependency.name}
+                  if phase == "COMPONENT_RUNTIME_ACCEPTED" else {})),
+        accept=accept, exercise_rollback=False, scope_only=True)

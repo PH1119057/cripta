@@ -26,6 +26,7 @@ _UNIT_ROOT = Path("/etc/systemd/system")
 _FULL_UNIT_OWNERS = {
     "ENTRY_OBSERVER": "cripta-universal-entry-observer.service",
     "MARKET_SOURCE": "cripta-native-public-trade-source.service",
+    "GATEWAY": "cripta-dashboard.service",
 }
 _SYSTEMCTL = "/usr/bin/systemctl"
 # Reverse dependencies which can propagate an explicit stop to another unit.
@@ -236,7 +237,8 @@ def coordinated_restart_units(
 
 def component_release_root(component: str, commit: str) -> Path:
     roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
-             "ENTRY_OBSERVER": "entry_observer", "MARKET_SOURCE": "market_source"}
+             "ENTRY_OBSERVER": "entry_observer", "MARKET_SOURCE": "market_source",
+             "GATEWAY": "gateway"}
     _need(component in roots and _SHA.fullmatch(commit) is not None, "RELEASE_IDENTITY")
     return _COMPONENT_ROOT / roots[component] / "releases" / commit
 
@@ -247,7 +249,8 @@ def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) 
     The selected adapter must independently attest the prior unit bytes and
     candidate closure. This pure function never confers installation rights.
     """
-    _need(component in _FULL_UNIT_OWNERS and baseline != commit, "FULL_UNIT_SCOPE")
+    _need(component in ("ENTRY_OBSERVER", "MARKET_SOURCE") and baseline != commit,
+          "FULL_UNIT_SCOPE")
     prior = str(component_release_root(component, baseline)).encode("ascii")
     new = str(component_release_root(component, commit)).encode("ascii")
     old_sha, new_sha = baseline.encode("ascii"), commit.encode("ascii")
@@ -336,10 +339,38 @@ def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str)
     return result
 
 
+def gateway_dependency_binding(old: bytes, baseline: str, commit: str,
+                               dependency_digest: str) -> bytes:
+    prior = component_release_root("GATEWAY", baseline)
+    root = component_release_root("GATEWAY", commit)
+    _need(prior != root and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "GATEWAY_DEPENDENCY_SCOPE")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    prior_root, next_root = os.fsencode(prior), os.fsencode(root)
+    _need(len(old) <= 16384 and old.count(prior_root) == 6 and next_root not in old,
+          "GATEWAY_DEPENDENCY_PRIOR_ROOT")
+    raw = old.replace(prior_root, next_root)
+    old_cmd = f"ExecStart={root}/.venv/bin/python -B {root}/operations/dashboard/app.py\n"
+    new_cmd = (f"ExecStart={bundle}/usr/bin/python -B -S -P "
+               f"{root}/operations/dashboard/app.py\n")
+    old_env = f"Environment=PYTHONPATH={root}/src:{root}\n"
+    new_env = old_env[:-1] + f":{bundle}/usr/lib/python3.12/site-packages\n"
+    _need(raw.count(old_cmd.encode()) == raw.count(old_env.encode()) == 1
+          and len([x for x in raw.splitlines() if x.startswith(b"ExecStart=")]) == 1
+          and len([x for x in raw.splitlines() if x.startswith(b"Environment=PYTHONPATH=")]) == 1,
+          "GATEWAY_DEPENDENCY_PRIOR_COMMAND")
+    result = raw.replace(old_cmd.encode(), new_cmd.encode()).replace(
+        old_env.encode(), new_env.encode())
+    _need(result.replace(new_cmd.encode(), old_cmd.encode()).replace(
+        new_env.encode(), old_env.encode()).replace(next_root, prior_root) == old,
+        "GATEWAY_DEPENDENCY_UNIT_DELTA")
+    return result
+
+
 def pinned_binding(component: str, unit: str, commit: str) -> bytes:
     # The native producer already uses a whole pinned unit, not a legacy
     # drop-in. Never permit two competing bindings for the same writer.
-    _need(component != "MARKET_SOURCE", "FULL_UNIT_BINDING_REQUIRED")
+    _need(component not in ("MARKET_SOURCE", "GATEWAY"), "FULL_UNIT_BINDING_REQUIRED")
     root = component_release_root(component, commit)
     entry = {
         "PRIVATE_RUNTIME": "operations/connectivity/private_runtime.py",
@@ -451,7 +482,9 @@ def transition_component(
         _need(isinstance(io, SystemdComponentBindings)
               and (io.units == ("cripta-universal-entry-observer.service",)
                    or (isinstance(io, FullUnitComponentBindings)
-                       and io.units == (_FULL_UNIT_OWNERS["MARKET_SOURCE"],))
+                       and (io.units == (_FULL_UNIT_OWNERS["MARKET_SOURCE"],)
+                            or (io.units == (_FULL_UNIT_OWNERS["GATEWAY"],)
+                                and io._gateway_dependency)))
                    or (len(io.units) == 2 and io.units[0] == "cripta-private-runtime.service"
                        and _SUB.fullmatch(io.units[1]) is not None))
               and io._scope_check is not None and io._signed_check is None,
@@ -536,6 +569,9 @@ class SystemdComponentBindings:
                   or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
                   or (component == "MARKET_SOURCE" and isinstance(self, FullUnitComponentBindings)
                       and not restart_dependents and all(previous_running.values()))
+                  or (component == "GATEWAY" and isinstance(self, FullUnitComponentBindings)
+                      and self._gateway_dependency and not restart_dependents
+                      and all(previous_running.values()))
               )), "SCOPE_VERIFICATION_OWNER")
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
         _need(set(previous_running) == set(self.units)
@@ -862,14 +898,24 @@ class FullUnitComponentBindings(SystemdComponentBindings):
             _need(prior_commit is not None and previous_running is True
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
+        self._gateway_dependency = component == "GATEWAY" and dependency_digest is not None
         self._observer_dependency = component == "ENTRY_OBSERVER" and dependency_digest is not None
-        if self._observer_dependency:
+        if self._gateway_dependency:
+            _need(prior_commit is not None and prior_commit != commit and previous_running is True
+                  and stopped_check is not None and scope_check is not None
+                  and signed_check is None, "GATEWAY_DEPENDENCY_PROOF_REQUIRED")
+        elif self._observer_dependency:
             _need(prior_commit == commit and previous_running is True
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "OBSERVER_DEPENDENCY_PROOF_REQUIRED")
         elif component != "MARKET_SOURCE":
             _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
-        if dependency_digest is not None:
+        _need(component != "GATEWAY" or self._gateway_dependency, "GATEWAY_DEPENDENCY_ONLY")
+        if self._gateway_dependency:
+            assert prior_commit is not None and dependency_digest is not None
+            _need(new == gateway_dependency_binding(old, prior_commit, commit, dependency_digest)
+                  and before_stop_check is not None, "GATEWAY_DEPENDENCY_UNIT_DELTA")
+        elif dependency_digest is not None:
             _need(component in ("MARKET_SOURCE", "ENTRY_OBSERVER") and prior_commit == commit,
                   "NATIVE_DEPENDENCY_SCOPE")
             builder = (observer_dependency_binding if self._observer_dependency
