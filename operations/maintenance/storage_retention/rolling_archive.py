@@ -14,7 +14,6 @@ import os
 import pwd
 import re
 import shutil
-import signal
 import stat
 import subprocess
 import tempfile
@@ -27,6 +26,7 @@ from . import archive_evidence as A
 from .archive_match import IDENTIFIER, MAX_ROW_BYTES
 from .gate_receipt import canonical, digest, need
 from .rolling_ledger import sync_dir
+from .rolling_runtime import actor_process, actor_run, scratch_start, stop_actor
 from .state_retention import CAPACITY_TRIGGER_FUNCTION
 
 PG = Path('/usr/lib/postgresql/16/bin')
@@ -84,20 +84,33 @@ def copy_block(table: str, lines: Iterable[bytes]) -> tuple[tuple[str, ...], dic
 
 
 def commands(binary: str, *args: str, actor: str | None = None) -> list[str]:
-    need(binary in {'psql', 'pg_dump', 'pg_restore', 'initdb', 'pg_ctl', 'createdb'},
+    need(binary in {'psql', 'pg_dump', 'pg_restore', 'initdb', 'postgres', 'createdb'},
          'ROLLING_ARCHIVE_BINARY')
-    need(actor in (None, 'postgres', 'cripta'), 'ROLLING_ARCHIVE_ACTOR')
-    prefix = ['/usr/sbin/runuser', '-u', actor, '--'] if actor else []
-    return [*prefix, str(PG/binary), *args]
+    need(actor in (None, 'postgres'), 'ROLLING_ARCHIVE_ACTOR')
+    return [str(PG/binary), *args]
+
+
+def pg_scope(args: list[str]) -> tuple[tuple[Path, ...], dict]:
+    """Classify fixed source or disposable restore targets; reject all others."""
+    if all(x in args for x in PRODUCTION):
+        return (), {**ENV, 'PGOPTIONS': ENV['PGOPTIONS']+
+                    ' -c default_transaction_read_only=on'}
+    if '-D' in args:
+        path = Path(args[args.index('-D')+1]).parent
+    else:
+        hosts = [x[len('--host='):] for x in args if x.startswith('--host=')]
+        need(len(hosts) == 1, 'ROLLING_ARCHIVE_TARGET')
+        path = Path(hosts[0]).parent
+    need(path.parent == SCRATCH_ROOT, 'ROLLING_ARCHIVE_TARGET')
+    return (path,), ENV
 
 
 def psql(target: tuple[str, ...], query: str, *, actor: str) -> bytes:
-    proc = subprocess.run(
-        commands('psql', *target, '--dbname=cripta', '-X', '-A', '-t', '-q',
-                 '--set=ON_ERROR_STOP=1', '--command='+query, actor=actor),
-        env=ENV, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=20, check=True)
-    return proc.stdout
+    need(actor == 'postgres', 'ROLLING_ARCHIVE_ACTOR')
+    args = commands('psql', *target, '--dbname=cripta', '-X', '-A', '-t', '-q',
+                    '--set=ON_ERROR_STOP=1', '--command='+query)
+    writable, env = pg_scope(args)
+    return actor_run('archive', args, env=env, seconds=20, writable=writable)
 
 
 def catalog(target: tuple[str, ...], *, actor: str) -> dict:
@@ -176,33 +189,37 @@ def scratch_root(archive: Path) -> Path:
 def supervised(args: list[str], *, path: Path, reserve: int, deadline: float,
                stdin=None, stdout=None, env: dict | None = None) -> None:
     """Bounded child; stop before exhausting the Data SSD, no automatic retry."""
-    with subprocess.Popen(args, stdin=stdin or subprocess.DEVNULL,
-                          stdout=stdout or subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          env=env or ENV, start_new_session=True) as proc:
-        try:
-            while proc.poll() is None:
-                reserve_check(path, reserve)
-                need(time.monotonic() < deadline, 'ROLLING_ARCHIVE_DEADLINE')
-                time.sleep(0.25)
-            need(proc.returncode == 0, 'ROLLING_ARCHIVE_CHILD_FAILED')
-        finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=15)
+    writable, actor_env = pg_scope(args)
+    seconds = int(deadline-time.monotonic())
+    need(seconds > 0, 'ROLLING_ARCHIVE_DEADLINE')
+    with actor_process('archive', args, env=actor_env if env is None else env,
+                       seconds=seconds, writable=writable,
+                       stdin=stdin or subprocess.DEVNULL, stdout=stdout or subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL) as proc:
+        while proc.poll() is None:
+            reserve_check(path, reserve)
+            need(time.monotonic() < deadline, 'ROLLING_ARCHIVE_DEADLINE')
+            time.sleep(0.25)
+        need(proc.returncode == 0, 'ROLLING_ARCHIVE_CHILD_FAILED')
 
 
 def stream(args: list[str], *, deadline: float, path: Path, reserve: int):
     """Stream only fixed local pg tools, with complete terminal RC checking."""
     remaining = int(deadline-time.monotonic())
     need(remaining > 0, 'ROLLING_ARCHIVE_DEADLINE')
-    with subprocess.Popen(
-        ['/usr/bin/timeout', '--kill-after=10s', str(remaining), *args],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=ENV, start_new_session=True,
-    ) as proc:
+    if args[0] == str(PG/'pg_restore') and '--file=-' in args:
+        # Root reads only the sealed archive stream; no production connection.
+        context = subprocess.Popen(
+            ['/usr/bin/timeout', '--kill-after=10s', str(remaining), *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=ENV, start_new_session=True)
+    else:
+        writable, actor_env = pg_scope(args)
+        context = actor_process('archive', args, env=actor_env, seconds=remaining,
+                                writable=writable, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # Popen and the direct-actor context both provide deterministic cleanup.
+    with context as proc:
         try:
             assert proc.stdout is not None
             for index, row in enumerate(A.lines(proc.stdout)):
@@ -213,10 +230,8 @@ def stream(args: list[str], *, deadline: float, path: Path, reserve: int):
             need(proc.wait(timeout=15) == 0, 'ROLLING_ARCHIVE_STREAM_RC')
         finally:
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                # A native unit is stopped by actor_process after its CLI joins.
+                proc.terminate()
                 proc.wait(timeout=15)
 
 
@@ -279,25 +294,29 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
     target = ('--host='+str(socket), '--port='+str(PORT), '--username=postgres')
     dump = stage/'rolling.dump'
     stopped = True
+    scratch_unit = None
 
     def start():
-        nonlocal stopped
+        nonlocal stopped, scratch_unit
         stopped = False
-        supervised(commands('pg_ctl', '-D', str(data), '-l', str(scratch/'postgres.log'),
-                            '-w', '-t', '30', 'start', '-o',
-                            f"-p {PORT} -k {socket} -c listen_addresses='' "
-                            '-c unix_socket_permissions=0700 -c shared_buffers=64MB',
-                            actor='postgres'), path=root, reserve=reserve_bytes,
-                   deadline=deadline)
+        scratch_unit = scratch_start(scratch, commands(
+            'postgres', '-D', str(data), '-p', str(PORT), '-k', str(socket),
+            '-c', "listen_addresses=", '-c', 'unix_socket_permissions=0700',
+            '-c', 'shared_buffers=64MB'), ENV, int(deadline-time.monotonic()))
+        # The server may not have bound its socket yet. Never infer readiness
+        # from successful process creation.
+        until = min(deadline, time.monotonic()+30)
+        while not (socket/f'.s.PGSQL.{PORT}').exists():
+            need(time.monotonic() < until, 'ROLLING_ARCHIVE_SCRATCH_READY')
+            time.sleep(0.1)
+        need((data/'postmaster.pid').exists(), 'ROLLING_ARCHIVE_SCRATCH_READY')
 
     def stop():
-        nonlocal stopped
-        # Only the exact fresh cluster under the job's scratch directory.
-        subprocess.run(commands('pg_ctl', '-D', str(data), '-w', '-t', '30',
-                                '-m', 'fast', 'stop', actor='postgres'),
-                       env=ENV, check=True, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=40)
+        nonlocal stopped, scratch_unit
+        if scratch_unit is not None:
+            stop_actor(scratch_unit, 'scratch')
         need(not (data/'postmaster.pid').exists(), 'ROLLING_ARCHIVE_SCRATCH_RUNNING')
+        scratch_unit = None
         stopped = True
 
     try:

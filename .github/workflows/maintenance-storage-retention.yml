@@ -93,6 +93,9 @@ jobs:
             sudo -n apt-get install -y --no-install-recommends postgresql-16
           fi
           test -x /usr/lib/postgresql/16/bin/initdb
-          sudo -n env GITHUB_ACTIONS=true CRIPTA_ROLLING_RESTORE_CI=1 \
+          sudo -n systemd-run --unit=cripta-state-retention.service \
+            --wait --pipe --collect --quiet --property=Type=exec \
+            --property=RuntimeMaxSec=360s --working-directory="$PWD" \
+            --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_ROLLING_RESTORE_CI=1 \
             "$(command -v python)" -m pytest -q \
             tests/maintenance/storage_retention/test_rolling_archive_integration.py
