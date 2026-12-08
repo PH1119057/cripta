@@ -1587,21 +1587,26 @@ def test_native_db_probe_selects_exact_terminal_publication_after_partial_retent
     assert run("123")["previous_publication"] is None
 
 
+def _native_request_fixture():
+    row = {
+        "schema_version": 6,
+        "operation": "BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
+        "component": "MARKET_SOURCE",
+        "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+        "source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+        "source_sha256": "9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2",
+        "source_manifest_sha256": (
+            "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47"
+        ),
+        "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
+        "source_entry_count": 2926,
+        "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
+    }
+    return (json.dumps(row, indent=2) + "\n").encode()
+
+
 def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
-    prior_raw = (
-        "{\n"
-        "  \"schema_version\": 6,\n"
-        "  \"operation\": \"BIND_SEALED_DEPENDENCY_MARKET_SOURCE\",\n"
-        "  \"component\": \"MARKET_SOURCE\",\n"
-        "  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n"
-        "  \"source_commit\": \"b41a00ebd84d1b9d46a8d35e8766c90600192992\",\n"
-        "  \"source_sha256\": \"9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2\",\n"
-        "  \"source_manifest_sha256\": \"01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47\",\n"
-        "  \"source_tree_sha256\": \"9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488\",\n"
-        "  \"source_entry_count\": 2926,\n"
-        "  \"prior_unit_sha256\": \"75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939\"\n"
-        "}\n"
-    ).encode()
+    prior_raw = _native_request_fixture()
     key = stage.dep.digest(prior_raw)
     old_main = "0648c230995b5c32b0f9a3bdedad1896db520895"
     plan = {**stage.parse_binding_request(prior_raw),
@@ -1645,22 +1650,12 @@ def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, mo
 
 
 def test_native_request_uses_locked_permanent_controller(tmp_path, monkeypatch):
-    raw = (
-        "{\n"
-        "  \"schema_version\": 6,\n"
-        "  \"operation\": \"BIND_SEALED_DEPENDENCY_MARKET_SOURCE\",\n"
-        "  \"component\": \"MARKET_SOURCE\",\n"
-        "  \"dependency_digest\": \"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21\",\n"
-        "  \"source_commit\": \"b41a00ebd84d1b9d46a8d35e8766c90600192992\",\n"
-        "  \"source_sha256\": \"9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2\",\n"
-        "  \"source_manifest_sha256\": \"01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47\",\n"
-        "  \"source_tree_sha256\": \"9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488\",\n"
-        "  \"source_entry_count\": 2926,\n"
-        "  \"prior_unit_sha256\": \"75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939\",\n"
-        "  \"retry_of\": \"f23d76c0396bf2d3bd2479d15968b6d5a0ab0970e881fa4840d1613ce7873d06\",\n"
-        "  \"retry_reviewed_main\": \"0648c230995b5c32b0f9a3bdedad1896db520895\"\n"
-        "}\n"
-    ).encode()
+    prior_raw = _native_request_fixture()
+    raw = json.dumps({
+        **stage.parse_binding_request(prior_raw),
+        "retry_of": stage.dep.digest(prior_raw),
+        "retry_reviewed_main": "0648c230995b5c32b0f9a3bdedad1896db520895",
+    }).encode()
     plan = stage.parse_binding_request(raw)
     assert plan["component"] == "MARKET_SOURCE"
     assert plan["source_commit"] == "b41a00ebd84d1b9d46a8d35e8766c90600192992"
