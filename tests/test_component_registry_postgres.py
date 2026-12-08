@@ -661,7 +661,6 @@ def test_initial_backfill_transaction_rebuilds_physical_index(registry_writer):
     assert registry_writer.database.observe(plan.generation_id).active == index
 
 
-
 def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp_path):
     """Real login, selected receipt and ACL; no SET SESSION AUTH as proof."""
     import secrets
@@ -669,6 +668,9 @@ def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp
 
     import psycopg
     from psycopg import sql
+
+    from component_registry_receipts import ReceiptDirectory, RuntimeReceiptDirectory
+    from component_registry_writer import build_plan
 
     from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
     from bybit_workbench.component_registry_runtime import (
@@ -679,16 +681,14 @@ def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp
     from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
     from bybit_workbench.p90_r06_directed_input import DirectedCheckpointInput
 
-    from component_registry_receipts import ReceiptDirectory, RuntimeReceiptDirectory
-    from component_registry_writer import build_plan
-
     admin = registry_writer.database.db
     role = reader_role("ENTRY_MAIN")
     password = secrets.token_urlsafe(32)
     try:
-        with pytest.raises(psycopg.errors.RaiseException, match="READER_COMPONENT_SCOPE"):
-            with admin.transaction():
-                admin.execute("SELECT component_registry.provision_runtime_reader('cripta')")
+        with pytest.raises(psycopg.errors.RaiseException, match="READER_COMPONENT_SCOPE"), (
+            admin.transaction()
+        ):
+            admin.execute("SELECT component_registry.provision_runtime_reader('cripta')")
         with admin.transaction():
             admin.execute("SET LOCAL ROLE cripta_component_registry_writer")
             with pytest.raises(psycopg.errors.InsufficientPrivilege), admin.transaction():
