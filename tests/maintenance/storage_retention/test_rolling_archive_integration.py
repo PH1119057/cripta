@@ -39,6 +39,9 @@ def test_real_scoped_restore_and_restart(monkeypatch):
     data = source/'data'
     archive = base/'archive'
     archive.mkdir(mode=0o700)
+    scratch = base/'scratch'
+    scratch.mkdir(mode=0o711)
+    scratch.chmod(0o711)
     target = ('--host='+str(sock), '--port=5432', '--username=postgres')
 
     def cmd(binary, *args):
@@ -62,6 +65,7 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         R.psql(target, sql, actor='postgres')
         monkeypatch.setattr(R, 'PRODUCTION', target)
         monkeypatch.setattr(R, 'archive_root', lambda: archive)
+        monkeypatch.setattr(R, 'SCRATCH_ROOT', scratch)
         result = R.renew(maximum_archive_bytes=16*1024**2, reserve_bytes=1024**3,
                          max_seconds=180)
         final = Path(result['directory'])
@@ -69,7 +73,8 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         assert result['status'] == A.ROLLING_STATUS and proof['restart'] == 'PASS'
         assert set(proof['rows']) == set(R.TABLES)
         assert all(v['rows'] == 1 for v in proof['rows'].values())
-        assert not (final/'scratch').exists()
+        assert not any(scratch.iterdir())
+        assert archive.stat().st_mode & 0o777 == 0o700
         assert {p.name for p in final.iterdir()} == {'rolling.dump', 'proof.json'}
         for table in R.TABLES:
             assert R.psql(target, f'SELECT count(*) FROM {table}', actor='postgres') == b'1\n'
@@ -77,7 +82,7 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         if (data/'postmaster.pid').exists():
             cmd('pg_ctl', '-D', str(data), '-w', '-m', 'fast', 'stop')
         # A failure with a surviving restore postmaster must not delete it.
-        for pid in archive.glob('.rolling-642-*/scratch/data/postmaster.pid'):
+        for pid in scratch.glob('r-*/data/postmaster.pid'):
             cmd('pg_ctl', '-D', str(pid.parent), '-w', '-m', 'fast', 'stop')
         assert not list(base.rglob('postmaster.pid'))
         shutil.rmtree(base)

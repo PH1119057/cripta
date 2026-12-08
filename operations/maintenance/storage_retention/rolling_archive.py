@@ -30,6 +30,7 @@ from .rolling_ledger import sync_dir
 from .state_retention import CAPACITY_TRIGGER_FUNCTION
 
 PG = Path('/usr/lib/postgresql/16/bin')
+SCRATCH_ROOT = Path('/data/cripta/rolling_retention_scratch')
 PRODUCTION = ('--host=/var/run/postgresql', '--port=5432', '--username=postgres')
 TABLES = tuple(sorted(A.ROLLING_SCOPE))
 SCHEMAS = ('identity', 'runtime', 'dispatcher_v2')
@@ -160,6 +161,18 @@ def archive_root() -> Path:
     return path
 
 
+def scratch_root(archive: Path) -> Path:
+    """Dedicated postgres-traversable directory; archive ACL stays unchanged."""
+    path = SCRATCH_ROOT
+    st = path.lstat()
+    need(path.resolve() == path and stat.S_ISDIR(st.st_mode)
+         and st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711
+         and st.st_dev == archive.stat().st_dev and path != archive,
+         'ROLLING_SCRATCH_ROOT_IDENTITY')
+    need(not any(path.iterdir()), 'ROLLING_SCRATCH_RECONCILE_REQUIRED')
+    return path
+
+
 def supervised(args: list[str], *, path: Path, reserve: int, deadline: float,
                stdin=None, stdout=None, env: dict | None = None) -> None:
     """Bounded child; stop before exhausting the Data SSD, no automatic retry."""
@@ -256,12 +269,11 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
     reserve_check(root, reserve_bytes+2*size+maximum_archive_bytes)
     source_catalog = catalog(PRODUCTION, actor='postgres')
     actor = pwd.getpwnam('postgres')
+    scratch_parent = scratch_root(root)
     stage = Path(tempfile.mkdtemp(prefix='.rolling-642-', dir=root))
-    os.chmod(stage, 0o711)
-    scratch = stage/'scratch'
-    scratch.mkdir(mode=0o700)
+    scratch = Path(tempfile.mkdtemp(prefix='r-', dir=scratch_parent))
     os.chown(scratch, actor.pw_uid, actor.pw_gid)
-    data, socket = scratch/'data', scratch/'socket'
+    data, socket = scratch/'data', scratch/'s'
     socket.mkdir(mode=0o700)
     os.chown(socket, actor.pw_uid, actor.pw_gid)
     target = ('--host='+str(socket), '--port='+str(PORT), '--username=postgres')
@@ -347,6 +359,7 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
             os.fsync(out.fileno())
         # Remove only the newly created, stopped disposable cluster.
         shutil.rmtree(scratch)
+        sync_dir(SCRATCH_ROOT)
         final = root/('rolling_restore_642_'+coverage.strftime('%Y%m%dT%H%M%SZ'))
         need(not os.path.lexists(final), 'ROLLING_ARCHIVE_GENERATION_EXISTS')
         os.chmod(stage, 0o700)
@@ -366,4 +379,4 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
         if scratch.exists() and stopped:
             need(not (data/'postmaster.pid').exists(), 'ROLLING_ARCHIVE_SCRATCH_RUNNING')
             shutil.rmtree(scratch)
-            sync_dir(stage)
+            sync_dir(SCRATCH_ROOT)

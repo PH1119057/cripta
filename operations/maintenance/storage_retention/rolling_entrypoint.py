@@ -65,6 +65,7 @@ from .rolling_binding import COMPONENT, ROOT, SPEC, policy  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
 LEDGER = ROOT/COMPONENT/'rolling-642'
+SCRATCH_ROOT = Path('/data/cripta/rolling_retention_scratch')
 
 
 def provision_ledger() -> None:
@@ -83,6 +84,12 @@ def provision_ledger() -> None:
         os.close(fd)
     sync_dir(LEDGER)
     sync_dir(LEDGER.parent)
+    SCRATCH_ROOT.mkdir(mode=0o711, exist_ok=True)
+    st = SCRATCH_ROOT.lstat()
+    need(SCRATCH_ROOT.resolve() == SCRATCH_ROOT and stat.S_ISDIR(st.st_mode)
+         and st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711,
+         'ROLLING_SCRATCH_ROOT_IDENTITY')
+    sync_dir(SCRATCH_ROOT.parent)
 
 
 def install(commit: str, pr: int, runs: dict[str, int]) -> dict:

@@ -50,6 +50,7 @@ def policy(stage: Path) -> NewTimerPolicy:
         f'ReadWritePaths={ROOT/COMPONENT/"rolling-642"}',
         'ReadWritePaths=/run/lock/cripta-install-verified-release.lock',
         'ReadWritePaths=/data/cripta/script_archive',
+        'ReadWritePaths=/data/cripta/rolling_retention_scratch',
         f'ReadWritePaths={ROOT/"deploy.lock"}')), 'ROLLING_TIMER_ACTOR_CONTRACT')
     need(f'Unit={SERVICE}'.encode() in timer.splitlines(), 'ROLLING_TIMER_TARGET')
     return NewTimerPolicy(SERVICE, TIMER, 'root', 'root', service, timer, FENCE)

@@ -25,3 +25,4 @@ ReadWritePaths=/usr/local/libexec/cripta-maintenance/rolling_state_retention/rol
 ReadWritePaths=/run/lock/cripta-install-verified-release.lock
 ReadWritePaths=/usr/local/libexec/cripta-maintenance/deploy.lock
 ReadWritePaths=/data/cripta/script_archive
+ReadWritePaths=/data/cripta/rolling_retention_scratch
