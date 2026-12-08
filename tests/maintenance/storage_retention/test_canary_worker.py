@@ -57,6 +57,7 @@ def test_postgres_actor_uid_and_gid_are_independent(monkeypatch):
 
 def test_prepared_before_rechecks_scope_and_keeps_locked_after(monkeypatch):
     from types import SimpleNamespace
+
     from operations.maintenance.storage_retention import attempt_plan, db_evidence
     from operations.maintenance.storage_retention.bound_gate import BoundVerifier
     from operations.maintenance.storage_retention.gate_receipt import Evidence
@@ -92,6 +93,7 @@ def test_prepared_before_rechecks_scope_and_keeps_locked_after(monkeypatch):
 
 def test_prepared_before_refuses_current_drift(monkeypatch):
     from types import SimpleNamespace
+
     from operations.maintenance.storage_retention import attempt_plan
 
     batch, plan = fixture('generation')

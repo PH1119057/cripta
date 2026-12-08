@@ -117,9 +117,15 @@ def test_postgres_parent_and_direct_pin_selection():
         params = M.parameters("generation", datetime.fromtimestamp(700, UTC),
                               datetime.fromtimestamp(700, UTC), 100, None)
         optimized = M.page_sql("generation")
-        original = optimized
-        for _, column in M.GENERATION_JSON_REFERENCES:
-            original = original.replace(f" WHERE strpos(b.{column}::text,'acctgen-')>0", "")
+        start = optimized.index(" UNION SELECT match[1] FROM")
+        end = optimized.index("),\n      scopes AS MATERIALIZED", start)
+        original_pins = "".join(
+            f" UNION SELECT match[1] FROM {table} b "
+            f"CROSS JOIN LATERAL regexp_matches(b.{column}::text,"
+            f"'({M.GENERATION_ID_PATTERN})','g') AS match"
+            for table, column in M.GENERATION_JSON_REFERENCES
+        )
+        original = optimized[:start] + original_pins + optimized[end:]
         assert original != optimized
         assert conn.execute(optimized, params).fetchall() == conn.execute(
             original, params).fetchall()

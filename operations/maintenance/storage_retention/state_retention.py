@@ -157,14 +157,21 @@ def page_sql(family: str) -> str:
         for table, column in spec.references
     )
     if family == "generation":
-        # Extract tokens from known causal/recovery sources, including legacy rows.
-        pins += "".join(
-            f" UNION SELECT match[1] FROM {table} b "
-            f"CROSS JOIN LATERAL regexp_matches(b.{column}::text,"
-            f"'({GENERATION_ID_PATTERN})','g') AS match "
-            f"WHERE strpos(b.{column}::text,'acctgen-')>0"
-            for table, column in GENERATION_JSON_REFERENCES
-        )
+        # Every source remains covered. A space separates fields so that a
+        # token cannot match across field boundaries. The literal prefix is
+        # necessary for every match of the unchanged regex; NULLs match none.
+        by_table: dict[str, list[str]] = {}
+        for table, column in GENERATION_JSON_REFERENCES:
+            by_table.setdefault(table, []).append(column)
+        for table, fields in by_table.items():
+            parts = [f"b.{column}::text" for column in fields]
+            source = parts[0] if len(parts) == 1 else "concat_ws(' ', " + ",".join(parts) + ")"
+            pins += (
+                f" UNION SELECT match[1] FROM {table} b "
+                f"CROSS JOIN LATERAL regexp_matches({source},"
+                f"'({GENERATION_ID_PATTERN})','g') AS match "
+                f"WHERE strpos({source},'acctgen-')>0"
+            )
     if family == "mode":
         # Still-retained parent generations own their exact mode proof IDs.
         # Scan once per bounded page, not once for every candidate.
