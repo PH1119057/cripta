@@ -145,7 +145,7 @@ def operate(action: str, commit: str) -> dict:
                 adapter.activate()
             else:
                 need(action == 'deactivate', 'INVALID_ACTION')
-                adapter.deactivate(drain_seconds=370)
+                adapter.deactivate(drain_seconds=2160)
             return {'installed': commit, 'action': action, 'loaded_status': 'NOT_EXERCISED'}
 
 

@@ -7,7 +7,7 @@ expand that policy. The existing exact canary proof is not a rolling proof.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -46,12 +46,32 @@ class Scope:
 
 
 @dataclass(frozen=True)
+class Refresh:
+    interval_seconds: int
+    maximum_generation_bytes: int
+    maximum_total_bytes: int
+    reserve_bytes: int
+
+    @classmethod
+    def decode(cls, value: dict) -> Refresh:
+        need(set(value) == {'interval_seconds', 'maximum_generation_bytes',
+                           'maximum_total_bytes', 'reserve_bytes'}
+             and all(type(v) is int for v in value.values()), 'ROLLING_REFRESH_FIELDS')
+        obj = cls(**value)
+        need(3600 <= obj.interval_seconds <= 7*86400
+             and 0 < obj.maximum_generation_bytes <= obj.maximum_total_bytes
+             and obj.reserve_bytes >= 1024**3, 'ROLLING_REFRESH_BUDGET')
+        return obj
+
+
+@dataclass(frozen=True)
 class Policy:
     installed_sha: str
     consumer_sha256: str
     sha256: str
     scopes: tuple[Scope, ...]
     max_ledger_bytes: int
+    refresh: Refresh | None = None
 
 
 def scope_from_wire(value: dict) -> Scope:
@@ -73,15 +93,18 @@ def scope_from_wire(value: dict) -> Scope:
 
 
 def decode(value: dict, review: dict, installed_sha: str) -> Policy:
-    need(set(value) == {'schema_version', 'owner_decision', 'operation', 'installed_sha',
-                       'consumer_review_sha256', 'scopes', 'max_ledger_bytes'}
+    fields = {'schema_version', 'owner_decision', 'operation', 'installed_sha',
+              'consumer_review_sha256', 'scopes', 'max_ledger_bytes'}
+    refreshing = 'archive_refresh' in value
+    need(set(value) == fields | ({'archive_refresh'} if refreshing else set())
          and type(value['schema_version']) is int and value['schema_version'] == 1
          and value['owner_decision'] == OWNER_DECISION
          and value['operation'] == 'ROLLING_STATE_RETENTION'
          and SHA.fullmatch(installed_sha) is not None
          and value['installed_sha'] == installed_sha, 'ROLLING_POLICY_IDENTITY')
-    need(set(review) == {'owner_decision', 'operation', 'installed_sha',
-                        'scope_sha256', 'roots', 'sources', 'review_receipts'}
+    review_fields = {'owner_decision', 'operation', 'installed_sha',
+                     'scope_sha256', 'roots', 'sources', 'review_receipts'}
+    need(set(review) == review_fields | ({'refresh_sha256'} if refreshing else set())
          and review['owner_decision'] == OWNER_DECISION
          and review['operation'] == 'ROLLING_CONSUMER_AND_RETENTION_REVIEW'
          and review['installed_sha'] == installed_sha
@@ -102,7 +125,11 @@ def decode(value: dict, review: dict, installed_sha: str) -> Policy:
          and {s.family for s in scopes} <= SCOPES, 'ROLLING_POLICY_DUPLICATE_SCOPE')
     budget = value['max_ledger_bytes']
     need(type(budget) is int and 4*1024*1024 <= budget <= 1024**3, 'ROLLING_LEDGER_BUDGET')
-    return Policy(installed_sha, digest(review), digest(value), scopes, budget)
+    refresh = Refresh.decode(value['archive_refresh']) if refreshing else None
+    if refreshing:
+        need(review['refresh_sha256'] == digest(value['archive_refresh']),
+             'ROLLING_REFRESH_REVIEW_DRIFT')
+    return Policy(installed_sha, digest(review), digest(value), scopes, budget, refresh)
 
 
 def load(root: Path, installed_sha: str, *, verify_inventory: bool = True) -> Policy:
@@ -116,4 +143,41 @@ def load(root: Path, installed_sha: str, *, verify_inventory: bool = True) -> Po
         need(review['roots'] == roots and review['sources'] ==
              canary_admission.consumer_source_inventory(roots, tokens=TOKENS),
              'ROLLING_POLICY_CONSUMER_DRIFT')
-    return policy
+    return effective_archive(root, policy)
+
+
+def effective_archive(root: Path, policy: Policy) -> Policy:
+    """A verified root publisher may advance only the archive coverage.
+
+    The independent consumer/age/scope/budget authority is unchanged.
+    Every candidate still needs the exact restored archive byte match.
+    """
+    import os
+
+    path = root/'archive-current.json'
+    if not os.path.lexists(path):
+        return policy
+    current = read_protected(path)
+    if current.get('policy_sha256') != policy.sha256:
+        return policy  # new separately reviewed policy starts from its initial pins
+    need(policy.refresh is not None
+         and set(current) == {'policy_sha256', 'directory', 'archive_sha256',
+                             'restore_proof_sha256', 'coverage_before', 'archive_bytes',
+                             'status'}, 'ROLLING_REFRESH_POINTER')
+    from .archive_evidence import ROLLING_STATUS
+
+    need(current['status'] == ROLLING_STATUS
+         and type(current['archive_bytes']) is int
+         and 0 < current['archive_bytes'] <= policy.refresh.maximum_generation_bytes,
+         'ROLLING_REFRESH_POINTER_STATUS')
+    coverage = datetime.fromisoformat(current['coverage_before'])
+    need(coverage.utcoffset() is not None and coverage < datetime.now(UTC),
+         'ROLLING_REFRESH_POINTER_COVERAGE')
+    pin = ArchivePin(Path(current['directory']), current['archive_sha256'],
+                     current['restore_proof_sha256'])
+    pin.validate()
+    need(pin.directory.name.startswith('rolling_restore_642_')
+         and all(coverage >= s.coverage_before for s in policy.scopes),
+         'ROLLING_REFRESH_POINTER_REGRESSION')
+    scopes = tuple(replace(s, archive=pin, coverage_before=coverage) for s in policy.scopes)
+    return replace(policy, scopes=scopes)

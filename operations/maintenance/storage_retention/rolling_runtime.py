@@ -364,6 +364,11 @@ def budget(ledger: rolling_ledger.Ledger, maximum: int) -> None:
 def tick(path: Path) -> dict:
     """One autonomous bounded tick; unknown outcomes block, pre-delete failures defer."""
     need(os.geteuid() == os.getegid() == 0, 'ROLLING_ROOT_ACTOR')
+    from . import rolling_refresh
+
+    refreshed = rolling_refresh.run(path, ROOT, COMPONENT, host_lock)
+    if refreshed is not None and refreshed['status'] == 'ARCHIVE_REFRESHED':
+        return refreshed
     with host_lock(), rolling_ledger.locked(ROOT) as ledger:
         manifest = canary_review.check_installed(path, root=COMPONENT)
         if os.path.lexists(ledger.active):
@@ -414,6 +419,7 @@ def check(path: Path) -> dict:
     need(os.geteuid() == os.getegid() == 0, 'ROLLING_ROOT_ACTOR')
     manifest = canary_review.check_installed(path, root=COMPONENT)
     policy = rolling_policy.load(ROOT, path.name)
+    need(policy.refresh is not None, 'ROLLING_REFRESH_POLICY_REQUIRED')
     need(not os.path.lexists(ROOT/'active'), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
     budget(rolling_ledger.Ledger(ROOT), policy.max_ledger_bytes)
     canary_admission.attest_signed_client()

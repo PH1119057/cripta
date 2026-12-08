@@ -51,3 +51,33 @@ def test_wire_roundtrip_and_tamper():
     encoded['page_sha256'] = 'b'*64
     with pytest.raises(RuntimeError, match='WIRE_BATCH'):
         W.decode(encoded, cursor)
+
+
+def test_reviewed_refresh_pointer_preserves_policy_scope(tmp_path, monkeypatch):
+    from operations.maintenance.storage_retention import rolling_refresh as R
+
+    p, review = policy_values()
+    p['archive_refresh'] = dict(interval_seconds=86400, maximum_generation_bytes=10**8,
+                                maximum_total_bytes=10**9, reserve_bytes=2**30)
+    review['refresh_sha256'] = digest(p['archive_refresh'])
+    p['consumer_review_sha256'] = digest(review)
+    policy = Policy.decode(p, review, 'c'*40)
+    now = datetime(2026, 12, 8, tzinfo=UTC)
+    assert R.due(policy, now, {})
+    assert not R.due(policy, now, dict(policy_sha256=policy.sha256,
+                                       attempted_at=now.isoformat()))
+    current = dict(policy_sha256=policy.sha256,
+                   directory='/data/cripta/script_archive/rolling_restore_642_20261207T010101Z',
+                   archive_sha256='e'*64, restore_proof_sha256='f'*64,
+                   coverage_before=datetime(2026, 12, 7, tzinfo=UTC).isoformat(),
+                   archive_bytes=10**7, status='SCOPED_ROLLING_RESTORE_PASS')
+    (tmp_path/'archive-current.json').touch()
+    monkeypatch.setattr(Policy, 'read_protected', lambda _: current)
+    effective = Policy.effective_archive(tmp_path, policy)
+    assert effective.sha256 == policy.sha256
+    assert effective.scopes[0].archive.archive_sha256 == 'e'*64
+    assert effective.scopes[0].minimum_age_seconds == policy.scopes[0].minimum_age_seconds
+    assert effective.scopes[0].limit == policy.scopes[0].limit
+    current['coverage_before'] = datetime(2026, 12, 5, tzinfo=UTC).isoformat()
+    with pytest.raises(RuntimeError, match='REGRESSION'):
+        Policy.effective_archive(tmp_path, policy)

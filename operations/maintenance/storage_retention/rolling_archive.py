@@ -14,6 +14,7 @@ import os
 import pwd
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -164,7 +165,7 @@ def supervised(args: list[str], *, path: Path, reserve: int, deadline: float,
     """Bounded child; stop before exhausting the Data SSD, no automatic retry."""
     with subprocess.Popen(args, stdin=stdin or subprocess.DEVNULL,
                           stdout=stdout or subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          env=env or ENV) as proc:
+                          env=env or ENV, start_new_session=True) as proc:
         try:
             while proc.poll() is None:
                 reserve_check(path, reserve)
@@ -173,7 +174,10 @@ def supervised(args: list[str], *, path: Path, reserve: int, deadline: float,
             need(proc.returncode == 0, 'ROLLING_ARCHIVE_CHILD_FAILED')
         finally:
             if proc.poll() is None:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait(timeout=15)
 
 
@@ -184,7 +188,7 @@ def stream(args: list[str], *, deadline: float, path: Path, reserve: int):
     with subprocess.Popen(
         ['/usr/bin/timeout', '--kill-after=10s', str(remaining), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=ENV,
+        env=ENV, start_new_session=True,
     ) as proc:
         try:
             assert proc.stdout is not None
@@ -196,7 +200,10 @@ def stream(args: list[str], *, deadline: float, path: Path, reserve: int):
             need(proc.wait(timeout=15) == 0, 'ROLLING_ARCHIVE_STREAM_RC')
         finally:
             if proc.poll() is None:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 proc.wait(timeout=15)
 
 
@@ -354,3 +361,9 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
         if not stopped:
             # A failed stop is a hard block. Never delete its live PGDATA.
             stop()
+        # The staged dump and proof are deliberately retained on any error.
+        # Only the private scratch created by this call may be reclaimed.
+        if scratch.exists() and stopped:
+            need(not (data/'postmaster.pid').exists(), 'ROLLING_ARCHIVE_SCRATCH_RUNNING')
+            shutil.rmtree(scratch)
+            sync_dir(stage)

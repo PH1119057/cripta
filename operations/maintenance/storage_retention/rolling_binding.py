@@ -21,7 +21,7 @@ MODULES = (
     'attempt_journal.py', 'bound_gate.py', 'run_batch.py', 'admission_receipt.py',
     'canary_review.py', 'canary_worker.py', 'canary_admission.py', 'rolling_plan.py',
     'rolling_prepare.py', 'rolling_policy.py', 'rolling_wire.py', 'rolling_ledger.py',
-    'rolling_runtime.py', 'rolling_archive.py',
+    'rolling_runtime.py', 'rolling_archive.py', 'rolling_refresh.py',
 )
 SPEC = Component(
     COMPONENT,
@@ -49,6 +49,7 @@ def policy(stage: Path) -> NewTimerPolicy:
         'KillMode=control-group',
         f'ReadWritePaths={ROOT/COMPONENT/"rolling-642"}',
         'ReadWritePaths=/run/lock/cripta-install-verified-release.lock',
+        'ReadWritePaths=/data/cripta/script_archive',
         f'ReadWritePaths={ROOT/"deploy.lock"}')), 'ROLLING_TIMER_ACTOR_CONTRACT')
     need(f'Unit={SERVICE}'.encode() in timer.splitlines(), 'ROLLING_TIMER_TARGET')
     return NewTimerPolicy(SERVICE, TIMER, 'root', 'root', service, timer, FENCE)

@@ -194,6 +194,12 @@ class Ledger:
                           key) is not None, 'ROLLING_PROGRESS_SCOPE')
         return self.root/('progress-'+key+'.json')
 
+    def checkpoint_archive(self, value: dict) -> None:
+        self._checkpoint(self.root/'archive-current.json', value)
+
+    def checkpoint_refresh(self, value: dict) -> None:
+        self._checkpoint(self.root/'archive-refresh.json', value)
+
     def checkpoint_round_robin(self, value: dict) -> None:
         self._checkpoint(self.root/'round-robin.json', value)
 

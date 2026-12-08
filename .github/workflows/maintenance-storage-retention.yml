@@ -86,3 +86,9 @@ jobs:
             tests/maintenance/storage_retention/test_rolling_policy.py \
             tests/maintenance/storage_retention/test_rolling_runtime.py \
             tests/maintenance/storage_retention/test_rolling_archive.py
+      - name: Verify actual scoped archive restore and restart in isolated local clusters
+        run: |
+          test -x /usr/lib/postgresql/16/bin/initdb
+          sudo -n env GITHUB_ACTIONS=true CRIPTA_ROLLING_RESTORE_CI=1 \
+            "$(command -v python)" -m pytest -q \
+            tests/maintenance/storage_retention/test_rolling_archive_integration.py
