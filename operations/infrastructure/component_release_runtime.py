@@ -319,7 +319,8 @@ def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str)
     path = f"Environment=PYTHONPATH={root}/src:{root}\n".encode("ascii")
     replacement = f"ExecStart={bundle / 'usr/bin/python'} -B -S -P {entry}\n".encode("ascii")
     new_path = path[:-1] + f":{bundle / 'usr/lib/python3.12/site-packages'}\n".encode("ascii")
-    _need(len(old) <= 16384 and old.endswith(b"\n") and old.count(previous) == 1
+    # The historical pinned Observer unit may have no final LF; preserve it exactly.
+    _need(len(old) <= 16384 and old.count(previous) == 1
           and old.count(path) == 1
           and [r for r in old.splitlines() if r.startswith(b"ExecStart=")] == [previous[:-1]]
           and [r for r in old.splitlines() if r.startswith(b"Environment=PYTHONPATH=")]
