@@ -189,9 +189,9 @@ def verify_loaded(value: str, pid: int) -> None:
 
 def verify_interpreter(root: Path, manifest: dict[str, Any] | None = None) -> Path | None:
     if manifest is None:
+        from bybit_workbench.component_identity_planner import read_root_file
         from bybit_workbench.gateway_component_manifest import checked_seal
         from bybit_workbench.gateway_live_components import gid
-        from bybit_workbench.component_identity_planner import read_root_file
 
         manifest = checked_seal(read_root_file(root / MANIFEST, gid=gid(), mode=0o440))
     value = manifest.get("dependency_digest")

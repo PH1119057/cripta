@@ -19,8 +19,17 @@ from bybit_workbench.component_identity_planner import (
 )
 from bybit_workbench.gateway_delta_865 import observe_delta
 from bybit_workbench.gateway_dependency_binding import (
-    DEPLOY_SCHEMA, RETAINED_DEPLOY, PYTHON, bundle_path, dashboard_command,
-    dependency_records, loader_argv, operator_command, pythonpath, unit_bytes, verify_interpreter,
+    DEPLOY_SCHEMA,
+    PYTHON,
+    RETAINED_DEPLOY,
+    bundle_path,
+    dashboard_command,
+    dependency_records,
+    loader_argv,
+    operator_command,
+    pythonpath,
+    unit_bytes,
+    verify_interpreter,
     verify_loaded,
 )
 from bybit_workbench.gateway_live_components import (

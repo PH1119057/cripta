@@ -9,7 +9,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrast
 import component_dependency_gateway as adapter  # noqa: E402
 from component_release_runtime import gateway_dependency_binding  # noqa: E402
 from bybit_workbench.gateway_dependency_binding import (  # noqa: E402
-    dashboard_command, loader_argv, operator_command, unit_bytes,
+    dashboard_command,
+    loader_argv,
+    operator_command,
+    unit_bytes,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +58,8 @@ def test_exact_loader_command():
 
 
 def test_request_fixed_successor_scope():
-    plan = json.loads((ROOT / "operations/infrastructure/component_release_request.json").read_bytes())
+    request = ROOT / "operations/infrastructure/component_release_request.json"
+    plan = json.loads(request.read_bytes())
     assert adapter.stage.parse_binding_request(json.dumps(plan).encode()) == plan
     with pytest.raises(RuntimeError, match="BIND_GATEWAY_REQUEST"):
         adapter.stage.parse_binding_request(json.dumps({**plan, "unit": "other.service"}).encode())
