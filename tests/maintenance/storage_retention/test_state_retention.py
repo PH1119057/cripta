@@ -28,6 +28,9 @@ class FixtureGate:
         self.attempts = []
         self.phases = []
 
+    def acquire_pin_locks(self, connection, batch):
+        assert connection.info.transaction_status == 2
+
     def verify(self, batch, *, phase):
         self.phases.append(phase)
         if self.fail_after and phase == "after":
@@ -176,3 +179,69 @@ def test_postgres_parent_and_direct_pin_selection():
             assert gate.phases == ["locked", "after"] and gate.attempts == [batch]
             M.schema_guard(conn, family)
         raise RuntimeError("ROLLBACK_FIXTURE")
+
+
+def test_postgres_nowait_retry_releases_partial_locks(monkeypatch):
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.errors import LockNotAvailable
+
+    suffix = uuid4().hex
+    a = sql.Identifier("public", "retention_lock_a_" + suffix)
+    b = sql.Identifier("public", "retention_lock_b_" + suffix)
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        psycopg.connect(dsn, autocommit=True) as observer,
+        psycopg.connect(dsn, autocommit=True) as blocker,
+    ):
+        for name in (a, b):
+            conn.execute(sql.SQL("CREATE TABLE {} (id int)").format(name))
+        try:
+            blocker.execute("BEGIN")
+            blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
+            attempts = []
+            waits = []
+
+            def acquire():
+                attempts.append(1)
+                for name in (a, b):
+                    conn.execute(sql.SQL("LOCK TABLE {} IN SHARE MODE NOWAIT").format(name))
+
+            def release_and_check(seconds):
+                waits.append(seconds)
+                with observer.transaction():
+                    observer.execute(sql.SQL(
+                        "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(a))
+                blocker.execute("ROLLBACK")
+
+            monkeypatch.setattr(M.time, "sleep", release_and_check)
+            with conn.transaction():
+                M._acquire_lock_set(conn, acquire)
+                assert len(attempts) == 2 and len(waits) == 1
+                for name in (a, b):
+                    with pytest.raises(LockNotAvailable), observer.transaction():
+                        observer.execute(sql.SQL(
+                            "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(name))
+
+            blocker.execute("BEGIN")
+            blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
+            monkeypatch.setattr(M, "LOCK_ATTEMPTS", 2)
+            monkeypatch.setattr(M.time, "sleep", lambda _: None)
+            attempts.clear()
+            with pytest.raises(LockNotAvailable), conn.transaction():
+                M._acquire_lock_set(conn, acquire)
+            assert len(attempts) == 2
+            with observer.transaction():
+                observer.execute(sql.SQL(
+                    "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(a))
+        finally:
+            if blocker.info.transaction_status != 0:
+                blocker.execute("ROLLBACK")
+            for name in (a, b):
+                conn.execute(sql.SQL("DROP TABLE {}").format(name))

@@ -12,11 +12,16 @@ import hashlib
 import json
 import os
 import sys
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
 
 MAX_BATCH = 1000
+LOCK_ATTEMPTS = 8
+LOCK_BUDGET_SECONDS = 1.5
+LOCK_RETRY_INTERVAL = 0.15
 CAPACITY_TRIGGER = "trading_capacity_snapshots_immutable"
 CAPACITY_TRIGGER_DEF = (
     "CREATE TRIGGER trading_capacity_snapshots_immutable BEFORE DELETE OR UPDATE ON "
@@ -127,6 +132,7 @@ class Batch:
 
 
 class Gate(Protocol):
+    def acquire_pin_locks(self, connection: Any, batch: Batch) -> None: ...
     def verify(self, batch: Batch, *, phase: str) -> None: ...
     def record_attempt(self, batch: Batch) -> None: ...
 
@@ -298,20 +304,46 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         require(batch.cutoff < now, "STATE_RETENTION_FUTURE_CUTOFF")
         return _apply_locked(connection, batch, gate)
 
+def _acquire_lock_set(connection: Any, acquire: Callable[[], None]) -> None:
+    """Retry only NOWAIT acquisition, before any DELETE or journal write.
+
+    Failed savepoints release all newly acquired table locks before waiting.
+    No queued locks. The original signed TTL and locked/after gates remain.
+    """
+    from psycopg.errors import LockNotAvailable
+
+    require(connection.info.transaction_status == 2, "STATE_RETENTION_LOCK_TRANSACTION")
+    deadline = time.monotonic() + LOCK_BUDGET_SECONDS
+    for attempt in range(LOCK_ATTEMPTS):
+        try:
+            with connection.transaction():
+                acquire()
+            return
+        except LockNotAvailable:
+            remaining = deadline - time.monotonic()
+            if attempt + 1 == LOCK_ATTEMPTS or remaining <= LOCK_RETRY_INTERVAL:
+                raise
+            time.sleep(LOCK_RETRY_INTERVAL)
+
+
 def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
     """Exact SQL transaction body, called only after actor and before-phase checks."""
     spec = SPECS[batch.family]
-    connection.execute(
-        f"LOCK TABLE {spec.table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
-    # Prevent a concurrent insertion of known direct/non-FK references.
-    # Additional external pin owners are part of the independent Gate.
-    owners = {table for table, _ in spec.references}
-    if batch.family == "generation":
-        owners.update(table for table, _ in GENERATION_JSON_REFERENCES)
-    elif batch.family == "mode":
-        owners.add("runtime.account_state_generations")
-    for table in sorted(owners):
-        connection.execute(f"LOCK TABLE {table} IN SHARE MODE NOWAIT")
+
+    def acquire() -> None:
+        connection.execute(
+            f"LOCK TABLE {spec.table} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+        owners = {table for table, _ in spec.references}
+        if batch.family == "generation":
+            owners.update(table for table, _ in GENERATION_JSON_REFERENCES)
+        elif batch.family == "mode":
+            owners.add("runtime.account_state_generations")
+        for table in sorted(owners):
+            connection.execute(f"LOCK TABLE {table} IN SHARE MODE NOWAIT")
+        # Acquire external owners before page scans in the same savepoint.
+        gate.acquire_pin_locks(connection, batch)
+
+    _acquire_lock_set(connection, acquire)
     schema_guard(connection, batch.family)
     actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
                               before=batch.before, limit=batch.limit,
