@@ -1,14 +1,13 @@
 {
   "schema_version": 6,
-  "operation": "BIND_SEALED_DEPENDENCY_MARKET_SOURCE",
-  "component": "MARKET_SOURCE",
+  "operation": "BIND_SEALED_DEPENDENCY_OBSERVER",
+  "component": "ENTRY_OBSERVER",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
-  "source_sha256": "9cc99744008912e1ab6ce6f9566570f6c89afca2864ad48f602ccb1f2af36de2",
-  "source_manifest_sha256": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
-  "source_tree_sha256": "9413c5f51ebe313746f254f52a21535ccd3bf898398e9b7bff947965cfd62488",
-  "source_entry_count": 2926,
-  "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
-  "retry_of": "78caa836bd2655fd769a42be1f63043ea856d0081775e85fcd18ad1ea14b9d85",
-  "retry_reviewed_main": "086e75cc6f7445d7c98f8fcbfbf666d056409948"
+  "source_commit": "579ed0a3e102902eb202473097c9cfaf16df5243",
+  "producer_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "source_sha256": "4418f38adb607b48379f6e8b171cd270a6d96d51a47ac78caea620238e197be3",
+  "manifest_sha256": "72dbb4aa1e134bf48ddeb2a916f6ee803910ab4d8d0b47061f54a688a6a583b4",
+  "prior_unit_sha256": "2c937f0918ea56b0cc356ba84cd90007ea95a12ae6f923074c038bf0be266c31",
+  "dependency_lock_sha256": "be8740f509a81eac01dddbf38093def2faaac4501f3b170acc192b735d8af887",
+  "restart_python_sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
 }

@@ -41,6 +41,7 @@ def _failure_code(exc: Exception) -> str:
     # Only known machine-token namespaces, never traceback/HTTP/secret text.
     code = str(exc)
     if re.fullmatch(r"(?:COMPONENT_(?:HOST|TRANSITION|SIGNED_EVIDENCE)_"
+                    r"|COMPONENT_DEPENDENCY_OBSERVER_"
                     r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,140}", code):
         return code
     return type(exc).__name__ if type(exc).__name__ in (
@@ -307,6 +308,33 @@ def market_source_dependency_binding(old: bytes, commit: str, dependency_digest:
     return result
 
 
+def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str) -> bytes:
+    """Same sealed Observer source, replace only interpreter and import path."""
+    root = component_release_root("ENTRY_OBSERVER", commit)
+    _need(re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "OBSERVER_DEPENDENCY_DIGEST")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = root / "operations/monitoring/universal_entry_shadow.py"
+    previous = f"ExecStart={root / '.venv/bin/python'} -B {entry}\n".encode("ascii")
+    path = f"Environment=PYTHONPATH={root}/src:{root}\n".encode("ascii")
+    replacement = f"ExecStart={bundle / 'usr/bin/python'} -B -S -P {entry}\n".encode("ascii")
+    new_path = path[:-1] + f":{bundle / 'usr/lib/python3.12/site-packages'}\n".encode("ascii")
+    _need(len(old) <= 16384 and old.endswith(b"\n") and old.count(previous) == 1
+          and old.count(path) == 1
+          and [r for r in old.splitlines() if r.startswith(b"ExecStart=")] == [previous[:-1]]
+          and [r for r in old.splitlines() if r.startswith(b"Environment=PYTHONPATH=")]
+              == [path[:-1]]
+          and [r for r in old.splitlines() if r.startswith(b"WorkingDirectory=")]
+              == [f"WorkingDirectory={root}".encode("ascii")]
+          and [r for r in old.splitlines() if r.startswith(b"Environment=CRIPTA_RELEASE_COMMIT=")]
+              == [f"Environment=CRIPTA_RELEASE_COMMIT={commit}".encode("ascii")]
+          and str(bundle).encode("ascii") not in old, "OBSERVER_DEPENDENCY_PRIOR_BYTES")
+    result = old.replace(previous, replacement, 1).replace(path, new_path, 1)
+    _need(result.replace(replacement, previous, 1).replace(new_path, path, 1) == old,
+          "OBSERVER_DEPENDENCY_UNIT_DELTA")
+    return result
+
+
 def pinned_binding(component: str, unit: str, commit: str) -> bytes:
     # The native producer already uses a whole pinned unit, not a legacy
     # drop-in. Never permit two competing bindings for the same writer.
@@ -500,7 +528,10 @@ class SystemdComponentBindings:
         _need((signed_check is not None) != (scope_check is not None)
               and (scope_check is None or (
                   (component == "ENTRY_OBSERVER" and not restart_dependents
-                   and not any(previous_running.values()))
+                   and (not any(previous_running.values()) or (
+                       isinstance(self, FullUnitComponentBindings)
+                       and self._observer_dependency and all(previous_running.values())
+                   )))
                   or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
                   or (component == "MARKET_SOURCE" and isinstance(self, FullUnitComponentBindings)
                       and not restart_dependents and all(previous_running.values()))
@@ -830,12 +861,19 @@ class FullUnitComponentBindings(SystemdComponentBindings):
             _need(prior_commit is not None and previous_running is True
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
-        else:
+        self._observer_dependency = component == "ENTRY_OBSERVER" and dependency_digest is not None
+        if self._observer_dependency:
+            _need(prior_commit == commit and previous_running is True
+                  and stopped_check is not None and scope_check is not None
+                  and signed_check is None, "OBSERVER_DEPENDENCY_PROOF_REQUIRED")
+        elif component != "MARKET_SOURCE":
             _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
         if dependency_digest is not None:
-            _need(component == "MARKET_SOURCE" and prior_commit == commit,
+            _need(component in ("MARKET_SOURCE", "ENTRY_OBSERVER") and prior_commit == commit,
                   "NATIVE_DEPENDENCY_SCOPE")
-            _need(new == market_source_dependency_binding(old, commit, dependency_digest),
+            builder = (observer_dependency_binding if self._observer_dependency
+                       else market_source_dependency_binding)
+            _need(new == builder(old, commit, dependency_digest),
                   "NATIVE_DEPENDENCY_UNIT_DELTA")
             _need(before_stop_check is not None, "NATIVE_DEPENDENCY_PRESTOP_PROOF")
         else:
