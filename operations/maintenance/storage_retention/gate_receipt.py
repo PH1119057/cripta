@@ -214,6 +214,15 @@ class ExactBatchGate:
         self.receipt_sha: str | None = None
         self.batch_sha: str | None = None
 
+    def acquire_pin_locks(self, connection: Any, batch: Any) -> None:
+        """Acquire external pin locks early without advancing the gate phase."""
+        from . import db_evidence
+
+        need(self.phase == 'before' and self.batch_sha == batch_digest(self.table, batch)
+             and getattr(self.verifier, 'connection', None) is connection,
+             'GATE_LOCK_SCOPE')
+        db_evidence.lock_pin_owners(connection, self.table)
+
     def verify(self, batch: Any, *, phase: str) -> None:
         need((self.phase, phase) in {('new', 'before'), ('before', 'locked'),
                                      ('attempted', 'after')}, 'GATE_PHASE')

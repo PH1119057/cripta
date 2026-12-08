@@ -127,3 +127,37 @@ def test_phase_checks_and_live_financial_drift(tmp_path, monkeypatch):
         gate.verify(Batch(), phase='after')
     assert seen == ['before', 'locked', 'after']
     assert (tmp_path / 'pending.json').exists()
+
+
+def test_acquire_external_locks_preserves_gate_phase(tmp_path, monkeypatch):
+    from operations.maintenance.storage_retention import db_evidence, gate_receipt as G
+
+    receipt, args = fixture()
+    conn = object()
+    seen = []
+    monkeypatch.setattr(G, 'read_protected', lambda path: receipt)
+    monkeypatch.setattr(db_evidence, 'lock_pin_owners',
+                        lambda connection, table: seen.append((connection, table)))
+    evidence = Evidence(args['match'], args['evidence'],
+                        receipt['signed_proof']['financial'], args['account_identities'])
+
+    class Verifier:
+        connection = conn
+
+        def __call__(self, batch, phase):
+            return evidence
+
+    gate = ExactBatchGate(table=TABLE, receipt_path=tmp_path / 'receipt.json',
+                          journal=tmp_path, installed_sha=args['installed_sha'],
+                          installed_manifest_sha=args['installed_manifest_sha'],
+                          verifier=Verifier(), plan=PLAN)
+    with pytest.raises(RuntimeError, match='GATE_LOCK_SCOPE'):
+        gate.acquire_pin_locks(conn, Batch())
+    gate.verify(Batch(), phase='before')
+    with pytest.raises(RuntimeError, match='GATE_LOCK_SCOPE'):
+        gate.acquire_pin_locks(object(), Batch())
+    with pytest.raises(RuntimeError, match='GATE_LOCK_SCOPE'):
+        gate.acquire_pin_locks(conn, Batch((2,)))
+    gate.acquire_pin_locks(conn, Batch())
+    assert seen == [(conn, TABLE)] and gate.phase == 'before'
+    assert not (tmp_path / 'pending.json').exists()
