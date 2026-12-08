@@ -3003,7 +3003,7 @@ psycopg.connect=blocked
 psycopg.Connection.connect=blocked
 root,site=map(Path,sys.argv[1:3])
 for mod in (psycopg,websocket):
-    assert Path(mod.__file__).resolve().is_relative_to(site)
+    assert Path(mod.__file__).resolve() == site / mod.__name__ / "__init__.py"
 m=runpy.run_path(str(root/'operations/monitoring/native_public_trade_source.py'),
                  run_name='dependency_import_probe')
 assert callable(m['main']) and callable(m['_persist_frame'])
@@ -3018,10 +3018,17 @@ print(json.dumps({'python':list(sys.version_info[:3]),'pq':psycopg.pq.version(),
 def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
     _need(dep._file_digest(root / ".venv/bin/python") ==
           dep._file_digest(dependency / dep._PYTHON), "BIND_NATIVE_RESTART_PYTHON")
+    # The retained P90_MINIMAL artifact uses a system-site-packages venv.
+    # psycopg/websocket are distro packages, not private wheel copies.
+    # This exception is only the reviewed predecessor import origin; the
+    # selected dependency closure must still load both from its sealed site.
+    cfg = (root / ".venv/pyvenv.cfg").read_text().splitlines()
+    _need([line for line in cfg if line.startswith("include-system-site-packages")] ==
+          ["include-system-site-packages = true"], "BIND_NATIVE_PRIOR_VENV_MODE")
     results = []
     for candidate in (False, True):
         site = (dependency / "usr/lib/python3.12/site-packages" if candidate
-                else root / ".venv/lib/python3.12/site-packages")
+                else Path("/usr/lib/python3/dist-packages"))
         python = dependency / dep._LAUNCHER if candidate else root / ".venv/bin/python"
         paths = [str(root / "src"), str(root)]
         if candidate:
@@ -3039,7 +3046,9 @@ def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
             str(root), str(site),
         ], capture_output=True, text=True, timeout=30,
            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-        _need(result.returncode == 0 and len(result.stdout) <= 8192, "BIND_NATIVE_IMPORT")
+        stage = "CANDIDATE" if candidate else "PRIOR"
+        _need(result.returncode == 0 and len(result.stdout) <= 8192,
+              "BIND_NATIVE_IMPORT_" + stage)
         row = json.loads(result.stdout)
         _need(isinstance(row, dict) and set(row) == {"python", "pq", "psycopg", "websocket"}
               and row["python"][:2] == [3, 12] and type(row["pq"]) is int
