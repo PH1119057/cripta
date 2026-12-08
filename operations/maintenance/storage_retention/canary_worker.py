@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,7 @@ from .archive_evidence import ArchiveEvidence
 from .archive_match import Match
 from .bound_gate import BoundVerifier
 from .canary_review import AUDIT_SHA, CUTOFF, LEGACY_ID, LEGACY_SHA, PAGES, ROOT
-from .gate_receipt import batch_digest, digest, need, read_protected
+from .gate_receipt import Evidence, batch_digest, digest, need, read_protected
 from .historical_fence import from_audit
 
 # Exact operator decision recorded in issue #642 comment 7493128290.
@@ -57,8 +58,43 @@ def approved(family: str, batch: Any, plan: attempt_plan.AttemptPlan) -> None:
          'CANARY_OWNER_SCOPE_DRIFT')
 
 
+class PreparedCanaryVerifier(BoundVerifier):
+    """Prepare historical evidence before the signed window, with no locks.
+
+    Recheck exact page bytes and current financial/route identity when the
+    receipt arrives. Both locked and after phases retain the full verifier.
+    """
+    _prepared: Evidence | None = None
+
+    def prepare_before(self) -> None:
+        need(self._prepared is None and self.connection.autocommit is True
+             and self.connection.info.transaction_status == 0,
+             'CANARY_PREPARE_STATE')
+        self._prepared = super().__call__(self.batch, 'before')
+        need(self.connection.info.transaction_status == 0,
+             'CANARY_PREPARE_TRANSACTION')
+
+    def __call__(self, batch: Any, phase: str) -> Evidence:
+        if phase != 'before':
+            return super().__call__(batch, phase)
+        need(self._prepared is not None
+             and batch_digest(self.table, batch) == self.exact
+             and self.connection.info.transaction_status == 0,
+             'CANARY_PREPARED_SCOPE')
+        evidence = self._prepared
+        self._prepared = None
+        assert evidence is not None
+        need(attempt_plan.observe(self.connection, self.plan) == 'ORIGINAL_PAGE_PRESENT',
+             'CANARY_PREPARED_PAGE_DRIFT')
+        pair = db_evidence.routes(self.connection, datetime.now(UTC))
+        need(db_evidence.identity_digests(pair) == evidence.account_identities
+             and db_evidence.financial(self.connection) == evidence.local_financial,
+             'CANARY_PREPARED_FINANCIAL_DRIFT')
+        return evidence
+
+
 def verifier(connection: Any, family: str, context: dict, receipt: dict,
-             audit: bytes, installed_sha: str) -> BoundVerifier:
+             audit: bytes, installed_sha: str) -> PreparedCanaryVerifier:
     """Reconstruct actual page in postgres, not a caller-provided page."""
     need(set(context) == FIELDS and context['owner_decision'] == OWNER_DECISION
          and context['family'] == family and context['installed_sha'] == installed_sha,
@@ -89,7 +125,7 @@ def verifier(connection: Any, family: str, context: dict, receipt: dict,
     # BoundVerifier repeats these checks before/locked/after and never trusts
     # a passed boolean from the admission process.
     fence = from_audit(audit, AUDIT_SHA, db_evidence.routes(connection, datetime.now(UTC)))
-    return BoundVerifier(connection, table=plan.table, batch=batch, page=page,
+    return PreparedCanaryVerifier(connection, table=plan.table, batch=batch, page=page,
                          archive=ArchiveEvidence(match, ARCHIVE_SHA, PROOF_SHA),
                          fence=fence, legacy_id=LEGACY_ID, legacy_sha=LEGACY_SHA,
                          consumer_sha=context['consumer_proof_sha256'],
@@ -108,13 +144,27 @@ def execute(path: Path, family: str) -> dict:
     job = JOB_ROOT / family
     receipt_path = job / 'receipt.json'
     context = read_protected(job / 'context.json')
-    receipt = read_protected(receipt_path)
+    need(not os.path.lexists(receipt_path), 'CANARY_EXISTING_RECEIPT_RECONCILE')
+    approval = read_protected(job / 'approval.json')
+    pre_receipt = {**approval, 'policy_sha256': digest(approval)}
     audit = sys.stdin.buffer.read(8*1024**2 + 1)
     with psycopg.connect(DSN, autocommit=True,
                          options='-c statement_timeout=10000 -c lock_timeout=500 -c jit=off') as c, \
          psycopg.connect(DSN, autocommit=True,
                          options='-c default_transaction_read_only=on -c statement_timeout=5000') as r:
-        bound = verifier(c, family, context, receipt, audit, path.name)
+        bound = verifier(c, family, context, pre_receipt, audit, path.name)
+        bound.prepare_before()
+        # No transaction or table locks are held while root obtains signed
+        # evidence. The receipt is published atomically, never overwritten.
+        print(json.dumps({'status': 'CANARY_WORKER_PREPARED', 'family': family,
+                          'plan_sha256': bound.plan.sha256}, sort_keys=True), flush=True)
+        deadline = time.monotonic() + 40
+        while not os.path.lexists(receipt_path):
+            need(time.monotonic() < deadline, 'CANARY_RECEIPT_WAIT_EXPIRED')
+            time.sleep(0.05)
+        receipt = read_protected(receipt_path)
+        need(all(receipt.get(key) == value for key, value in pre_receipt.items()),
+             'CANARY_PREPARED_RECEIPT_DRIFT')
         return run_batch.run(
             c, r, bound, receipt_path=receipt_path, journal=job / 'journal',
             installed_sha=path.name, installed_manifest_sha=context['installed_manifest_sha256'])

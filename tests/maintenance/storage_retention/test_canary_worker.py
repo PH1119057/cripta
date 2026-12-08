@@ -53,3 +53,55 @@ def test_postgres_actor_uid_and_gid_are_independent(monkeypatch):
     # Actor mismatch is checked before any context or DB connection.
     with pytest.raises(RuntimeError, match='CANARY_POSTGRES_ACTOR'):
         W.execute(None, 'generation')
+
+
+def test_prepared_before_rechecks_scope_and_keeps_locked_after(monkeypatch):
+    from types import SimpleNamespace
+
+    from operations.maintenance.storage_retention import attempt_plan, db_evidence
+    from operations.maintenance.storage_retention.bound_gate import BoundVerifier
+    from operations.maintenance.storage_retention.gate_receipt import Evidence
+
+    batch, plan = fixture('generation')
+    v = W.PreparedCanaryVerifier.__new__(W.PreparedCanaryVerifier)
+    v.batch, v.plan, v.table = batch, plan, plan.table
+    v.exact = batch_digest(plan.table, batch)
+    v.connection = SimpleNamespace(autocommit=True,
+                                   info=SimpleNamespace(transaction_status=0))
+    evidence = Evidence(None, {}, {'mainnet': 0}, {'MAIN': 'a', 'SUB': 'b'})
+    phases = []
+
+    def actual(self, _batch, phase):
+        phases.append(phase)
+        return evidence
+
+    monkeypatch.setattr(BoundVerifier, '__call__', actual)
+    monkeypatch.setattr(attempt_plan, 'observe', lambda *_: 'ORIGINAL_PAGE_PRESENT')
+    monkeypatch.setattr(db_evidence, 'routes', lambda *_, **kw: {})
+    monkeypatch.setattr(db_evidence, 'identity_digests', lambda _: evidence.account_identities)
+    monkeypatch.setattr(db_evidence, 'financial', lambda _: evidence.local_financial)
+    v.prepare_before()
+    assert phases == ['before']
+    assert v(batch, 'before') is evidence
+    with pytest.raises(RuntimeError, match='CANARY_PREPARED_SCOPE'):
+        v(batch, 'before')
+    v.connection.info.transaction_status = 2
+    assert v(batch, 'locked') is evidence
+    assert v(batch, 'after') is evidence
+    assert phases == ['before', 'locked', 'after']
+
+
+def test_prepared_before_refuses_current_drift(monkeypatch):
+    from types import SimpleNamespace
+
+    from operations.maintenance.storage_retention import attempt_plan
+
+    batch, plan = fixture('generation')
+    v = W.PreparedCanaryVerifier.__new__(W.PreparedCanaryVerifier)
+    v.batch, v.plan, v.table = batch, plan, plan.table
+    v.exact = batch_digest(plan.table, batch)
+    v.connection = SimpleNamespace(info=SimpleNamespace(transaction_status=0))
+    v._prepared = object()
+    monkeypatch.setattr(attempt_plan, 'observe', lambda *_: 'OUTCOME_UNKNOWN')
+    with pytest.raises(RuntimeError, match='CANARY_PREPARED_PAGE_DRIFT'):
+        v(batch, 'before')
