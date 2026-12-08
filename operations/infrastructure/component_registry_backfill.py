@@ -267,11 +267,94 @@ def verify_shadow_dispositions(
     need(mismatches == observed, "SHADOW_DIVERGENCE")
 
 
+def verify_market_shadow_evidence(
+    plan: Any, reviewed_lanes: frozenset[tuple[str, str]],
+    evidence: tuple[Mapping[str, Any], ...],
+) -> None:
+    """Require exact R08/R10 shadow observations before initial graph preparation.
+
+    The controller's fixed endpoint attestor supplies independently collected
+    observations. This admission check cannot replace physical source/reader
+    attestation. No readiness or activation authority is inferred from a quote
+    refused on freshness; all three selected lanes must have positive samples.
+    """
+    from component_registry_receipts import parse
+
+    fixed = {
+        ("EXIT", "market-publication"): "p90.market.publication",
+        ("EXIT", "market-quote"): "p90.market.execution-quote",
+        ("PRIVATE_RUNTIME", "market-quote"): "p90.market.execution-quote",
+    }
+    scope = set(fixed) & reviewed_lanes
+    need(not scope or scope == set(fixed), "MARKET_SHADOW_SCOPE")
+    members = parse(plan.index)["members"]
+    receipts = dict(plan.receipts)
+    seen: set[tuple[str, str]] = set()
+    symbols = {"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"}
+    freshness = {"R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+                 "R10_EXECUTION_TICKER_FIELD_TTL_EXPIRED"}
+    publication = None
+    for row in evidence:
+        need(isinstance(row, Mapping), "MARKET_SHADOW_FORMAT")
+        component, lane = row.get("consumer"), row.get("lane")
+        need(isinstance(component, str) and isinstance(lane, str), "MARKET_SHADOW_SCOPE")
+        key = (component, lane)
+        need(key in scope and key not in seen, "MARKET_SHADOW_SCOPE")
+        member, provider = members.get(component), members.get("MARKET_SOURCE")
+        need(member is not None and provider is not None, "MARKET_SHADOW_MEMBER")
+        need(row.get("generation_id") == plan.generation_id
+             and row.get("receipt_sha256") == member["receipt_digest"]
+             and digest(receipts[component]) == member["receipt_digest"]
+             and row.get("consumer_release") == member["release"]
+             and row.get("provider_release") == provider["release"]
+             and row.get("contract_id") == fixed[key]
+             and row.get("evidence_kind") == "R08_R10_EXACT_INPUT_SHADOW"
+             and row.get("trading_effect") == "NONE"
+             and row.get("activation_authority") is False, "MARKET_SHADOW_IDENTITY")
+        decisions = [d for d in parse(receipts[component])["resolutions"]
+                     if d["requirement"]["requirement_id"] == lane]
+        need(len(decisions) == 1 and decisions[0]["state"] == "COMPATIBLE"
+             and decisions[0]["provider"] == provider["release"]
+             and decisions[0]["requirement"]["contract_id"] == fixed[key]
+             and decisions[0]["requirement"]["provider_component_id"] == "MARKET_SOURCE",
+             "MARKET_SHADOW_CONTRACT")
+        session, pub = row.get("source_session_id"), row.get("publication_id")
+        need(isinstance(session, str) and re.fullmatch(r"[a-f0-9]{32}", session) is not None
+             and type(pub) is int and pub > 0, "MARKET_SHADOW_PUBLICATION")
+        point = (session, pub)
+        need(publication is None or publication == point, "MARKET_SHADOW_PUBLICATION_SPLIT")
+        publication = point
+        results = row.get("results")
+        need(isinstance(results, (tuple, list)) and len(results) == 5
+             and all(isinstance(r, Mapping) for r in results), "MARKET_SHADOW_RESULTS")
+        need({r.get("symbol") for r in results} == symbols, "MARKET_SHADOW_SYMBOLS")
+        positive = 0
+        for result in results:
+            need(result.get("same_result") is True
+                 and result.get("trading_effect") == "NONE"
+                 and result.get("activation_authority") is False
+                 and result.get("legacy_reason") == result.get("directed_reason"),
+                 "MARKET_SHADOW_PARITY")
+            if result.get("data_available") is True:
+                need(result.get("legacy_reason") is None
+                     and result.get("publication_id") == pub, "MARKET_SHADOW_RESULT_IDENTITY")
+                positive += 1
+            else:
+                need(result.get("data_available") is False and lane == "market-quote"
+                     and result.get("publication_id") is None
+                     and result.get("legacy_reason") in freshness, "MARKET_SHADOW_REFUSAL")
+        need(positive > 0 and row.get("all_available") is (positive == 5),
+             "MARKET_SHADOW_NO_POSITIVE_SAMPLE")
+        seen.add(key)
+    need(seen == scope, "MARKET_SHADOW_COVERAGE")
+
+
 def build_initial_plan(
     *, generation_id: str, inventory: tuple[PhysicalMember, ...],
     provided: tuple[Any, ...], required: tuple[Any, ...],
     reviewed_lanes: frozenset[tuple[str, str]], legacy: Mapping[tuple[str, str], str],
     r06_equality: tuple[Mapping[str, Any], ...] = (),
+    market_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -293,6 +376,7 @@ def build_initial_plan(
         installed_at={member.component: member.accepted_at for member in inventory},
     )
     verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality)
+    verify_market_shadow_evidence(plan, reviewed_lanes, market_shadow)
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
     physical_index(plan, inventory)
@@ -683,6 +767,7 @@ class InitialContractEvidence:
     reviewed_lanes: frozenset[tuple[str, str]]
     legacy: Mapping[tuple[str, str], str]
     r06_equality: tuple[Mapping[str, Any], ...] = ()
+    market_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -775,6 +860,7 @@ def activate_initial_registry(
         generation_id=generation_id, inventory=before, provided=evidence.provided,
         required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
         legacy=evidence.legacy, r06_equality=evidence.r06_equality,
+        market_shadow=evidence.market_shadow,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -782,7 +868,7 @@ def activate_initial_registry(
         plan.index, inventory_sha256=evidence.inventory_sha256,
         legacy=tuple((c, lane, evidence.legacy[(c, lane)])
                      for c, lane in sorted(evidence.reviewed_lanes)),
-        r06_equality=evidence.r06_equality,
+        r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,
     )
     source_check()
     if observed.candidate is None:

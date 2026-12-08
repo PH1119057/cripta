@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import datetime
@@ -200,7 +201,13 @@ def attest_market_input_lanes(
                 if result["publication_id"] != pins[symbol][1]:
                     raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
             elif lane != "market-quote" or result["legacy_reason"] not in _QUOTE_FRESHNESS_REFUSALS:
-                raise DirectedMarketInputBlocked("MARKET_SHADOW_INPUT_UNVERIFIED:" + lane)
+                reason = result["legacy_reason"]
+                safe = reason if isinstance(reason, str) and re.fullmatch(
+                    r"R(?:08|10)_[A-Z0-9_:]{1,140}", reason,
+                ) else "UNCLASSIFIED"
+                raise DirectedMarketInputBlocked(
+                    f"MARKET_SHADOW_INPUT_UNVERIFIED:{lane}:{symbol}:{safe}",
+                )
             results.append(result)
         if not any(row["data_available"] for row in results):
             raise DirectedMarketInputBlocked("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane)

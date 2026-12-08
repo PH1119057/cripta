@@ -390,3 +390,76 @@ def test_initial_shadow_audit_preserves_distinct_observations(tmp_path):
         assert json.loads(raw)["index_digest"] == backfill.digest(index)
         assert path.stat().st_mode & 0o777 == 0o400
     assert store.pending() is None and store.active() is None
+
+
+def test_initial_market_shadow_requires_all_three_bound_lane_observations():
+    from dataclasses import asdict
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE
+
+    members = (member("MARKET_SOURCE", 100), member("EXIT", 101),
+               member("PRIVATE_RUNTIME", 102))
+    releases = {m.component: m.release() for m in members}
+    provider = releases["MARKET_SOURCE"]
+    specs = (("EXIT", "market-publication", MARKET_PUBLICATION),
+             ("EXIT", "market-quote", MARKET_QUOTE),
+             ("PRIVATE_RUNTIME", "market-quote", MARKET_QUOTE))
+    provided = tuple(c.provides(provider) for c in (MARKET_PUBLICATION, MARKET_QUOTE))
+    required = tuple(spec.requires(releases[c], lane, "MARKET_SOURCE")
+                     for c, lane, spec in specs)
+    generation = "market-shadow"
+    plan = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases.values()),
+        provided=provided, required=required,
+        installed_at={m.component: m.accepted_at for m in members},
+    )
+    lanes = frozenset((c, lane) for c, lane, _ in specs)
+    kwargs = dict(generation_id=generation, inventory=members, provided=provided,
+                  required=required, reviewed_lanes=lanes,
+                  legacy=dict.fromkeys(lanes, "COMPATIBLE"))
+
+    def proof(c, lane, spec):
+        results = [
+            {"symbol": symbol, "same_result": True, "data_available": True,
+             "legacy_reason": None, "directed_reason": None, "publication_id": 42,
+             "trading_effect": "NONE", "activation_authority": False}
+            for symbol in ("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT")
+        ]
+        if lane == "market-quote":
+            results[0].update(data_available=False, publication_id=None,
+                              legacy_reason="R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+                              directed_reason="R10_EXECUTION_TICKER_FIELDS_NOT_FRESH")
+        return {
+            "consumer": c, "lane": lane, "contract_id": spec.contract_id,
+            "consumer_release": asdict(releases[c]), "provider_release": asdict(provider),
+            "generation_id": generation,
+            "receipt_sha256": backfill.digest(dict(plan.receipts)[c]),
+            "publication_id": 42, "source_session_id": "a"*32, "results": results,
+            "all_available": lane == "market-publication",
+            "evidence_kind": "R08_R10_EXACT_INPUT_SHADOW",
+            "trading_effect": "NONE", "activation_authority": False,
+        }
+
+    proofs = tuple(proof(*spec) for spec in specs)
+    with pytest.raises(backfill.BackfillBlocked, match="MARKET_SHADOW_COVERAGE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, market_shadow=proofs) == plan
+    for bad in (proofs[:-1], proofs + (proofs[0],),
+                ({**proofs[0], "receipt_sha256": "0"*64}, *proofs[1:]),
+                ({**proofs[0], "publication_id": 43}, *proofs[1:]),
+                ({**proofs[0], "results": proofs[0]["results"][:-1]}, *proofs[1:]),
+                ({**proofs[0], "activation_authority": True}, *proofs[1:])):
+        with pytest.raises(backfill.BackfillBlocked, match="MARKET_SHADOW"):
+            backfill.build_initial_plan(**kwargs, market_shadow=bad)
+    stale = {**proofs[1], "results": [
+        {**r, "data_available": False, "publication_id": None,
+         "legacy_reason": "R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+         "directed_reason": "R10_EXECUTION_TICKER_FIELDS_NOT_FRESH"}
+        for r in proofs[1]["results"]
+    ]}
+    with pytest.raises(backfill.BackfillBlocked, match="NO_POSITIVE_SAMPLE"):
+        backfill.build_initial_plan(**kwargs, market_shadow=(proofs[0], stale, proofs[2]))

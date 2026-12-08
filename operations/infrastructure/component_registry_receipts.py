@@ -321,6 +321,7 @@ class ReceiptDirectory(_ReceiptFiles):
         self, index: bytes, *, inventory_sha256: str,
         legacy: tuple[tuple[str, str, str], ...],
         r06_equality: tuple[Mapping[str, Any], ...],
+        market_shadow: tuple[Mapping[str, Any], ...] = (),
     ) -> str:
         """Immutable controller audit of independently admitted initial shadow.
 
@@ -340,7 +341,7 @@ class ReceiptDirectory(_ReceiptFiles):
         raw = canonical({
             "schema": 1, "generation_id": value["generation_id"],
             "index_digest": digest(index), "inventory_sha256": inventory_sha256,
-            "legacy": legacy, "r06_equality": r06_equality,
+            "legacy": legacy, "r06_equality": r06_equality, "market_shadow": market_shadow,
             "activation_authority": False,
         })
         key = digest(raw)
