@@ -6,6 +6,7 @@ import pytest
 
 from operations.maintenance.storage_retention.archive_match import compare
 from operations.maintenance.storage_retention.db_evidence import (
+    CAPACITY_WINDOW_SQL,
     capacity_windows,
     financial,
     intervals,
@@ -164,6 +165,30 @@ def test_capacity_correlator_windows_actual_pg16():
                         identity_status="PROVEN", observed_at=at.isoformat())
             page.append((key, at, json.dumps(data), True))
         ids = ("c2", "c3")
+        # Compare all returned fields with the previous correlated query.
+        # This explicitly tests the real PostgreSQL planner/result semantics.
+        baseline = CAPACITY_WINDOW_SQL.replace(
+            """), transition_events AS MATERIALIZED (
+    SELECT p.trading_account_id AS account, e.observed_at_epoch_ms
+    FROM supervisor.transitions e
+    JOIN runtime.position_ownership p ON p.position_id=e.position_id
+    WHERE p.identity_status='PROVEN'
+      AND p.trading_account_id IN (SELECT account FROM selected)
+), windows AS (""", "), windows AS (",
+        ).replace(
+            "SELECT 1 FROM transition_events e\n      WHERE e.account=w.account",
+            """SELECT 1 FROM supervisor.transitions e
+      JOIN runtime.position_ownership p ON p.position_id=e.position_id
+      WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account""",
+        )
+        assert "transition_events" not in baseline
+        params = dict(ids=list(ids), accounts=["a", "a"],
+                      times=[page[1][1], page[2][1]])
+        def equivalent():
+            assert conn.execute(CAPACITY_WINDOW_SQL, params).fetchall() == (
+                conn.execute(baseline, params).fetchall()
+            )
+        equivalent()
         proof = capacity_windows(conn, page, ids)
         # Event lies after one candidate and before the next surviving snapshot.
         conn.execute("INSERT INTO runtime.trade_commands VALUES ('PROVEN','a',350000)")
@@ -175,11 +200,44 @@ def test_capacity_correlator_windows_actual_pg16():
         with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
             capacity_windows(conn, page, ids)
         conn.execute("DELETE FROM supervisor.transitions")
+        # Materialized transition evidence is account-scoped, includes null
+        # times, retains tied boundaries and is rebuilt on every invocation.
+        conn.execute("INSERT INTO runtime.position_ownership VALUES ('q','PROVEN','b'),"
+                     "('legacy','LEGACY_UNKNOWN','a')")
+        conn.execute("INSERT INTO supervisor.transitions VALUES "
+                     "('q',NULL),('legacy',NULL),('p',400000),('p',199999)")
+        assert capacity_windows(conn, page, ids) == proof
+        for timestamp in (None, 200000, 399999):
+            conn.execute("INSERT INTO supervisor.transitions VALUES ('p',%s)", (timestamp,))
+            equivalent()
+            with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
+                capacity_windows(conn, page, ids)
+            conn.execute("DELETE FROM supervisor.transitions "
+                         "WHERE position_id='p' AND observed_at_epoch_ms IS NOT DISTINCT FROM %s",
+                         (timestamp,))
+            assert capacity_windows(conn, page, ids) == proof
+        # All other independent pin sources still reject, including nulls.
+        for relation, statement in (
+            ("runtime.trade_commands",
+             "INSERT INTO runtime.trade_commands VALUES ('PROVEN','a',NULL)"),
+            ("runtime.executions",
+             "INSERT INTO runtime.executions VALUES ('PROVEN','a',NULL,NULL)"),
+            ("runtime.position_lifecycle_events",
+             "INSERT INTO runtime.position_lifecycle_events VALUES ('p',to_timestamp(350))"),
+            ("supervisor.exit_decisions",
+             "INSERT INTO supervisor.exit_decisions VALUES ('p',NULL)"),
+        ):
+            conn.execute(statement)
+            with pytest.raises(RuntimeError, match="CAPACITY_CORRELATOR_PIN"):
+                capacity_windows(conn, page, ids)
+            conn.execute(f"DELETE FROM {relation}")
+            assert capacity_windows(conn, page, ids) == proof
         # At the surviving boundary, the old snapshots cannot be selected.
         conn.execute("INSERT INTO runtime.executions VALUES ('PROVEN','a',400000,400000)")
         assert capacity_windows(conn, page, ids) == proof
         conn.execute("DELETE FROM dispatcher_v2.trading_capacity_snapshots "
                      "WHERE capacity_snapshot_id=ANY(%s)", (list(ids),))
+        equivalent()
         assert capacity_windows(conn, page, ids) == proof
         conn.execute("DELETE FROM dispatcher_v2.trading_capacity_snapshots "
                      "WHERE capacity_snapshot_id='c4'")

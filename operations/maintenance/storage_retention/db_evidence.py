@@ -167,9 +167,18 @@ def match_live(table: str, columns: tuple[str, ...], rows: list[bytes],
 # The loaded correlator selects the latest PROVEN capacity at or before an
 # event, by account (not connector). Direct links alone miss pending events.
 # Compare against the next *surviving* snapshot, not the next deleted row.
+# Materialize only the exact transition/account join once per page. Preserve
+# the original timestamp conversion, NULL pin, and half-open interval tests.
+# Rebuild it on every invocation, including locked and after-delete checks.
 CAPACITY_WINDOW_SQL = """WITH selected AS (
     SELECT * FROM unnest(%(ids)s::text[],%(accounts)s::text[],%(times)s::timestamptz[])
       AS x(id,account,at)
+), transition_events AS MATERIALIZED (
+    SELECT p.trading_account_id AS account, e.observed_at_epoch_ms
+    FROM supervisor.transitions e
+    JOIN runtime.position_ownership p ON p.position_id=e.position_id
+    WHERE p.identity_status='PROVEN'
+      AND p.trading_account_id IN (SELECT account FROM selected)
 ), windows AS (
     SELECT x.*,n.at AS next_at FROM selected x
     LEFT JOIN LATERAL (
@@ -198,9 +207,8 @@ SELECT w.id, w.next_at,
       WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account
         AND (e.occurred_at IS NULL OR (e.occurred_at>=w.at AND e.occurred_at<w.next_at))
     ) OR EXISTS (
-      SELECT 1 FROM supervisor.transitions e
-      JOIN runtime.position_ownership p ON p.position_id=e.position_id
-      WHERE p.identity_status='PROVEN' AND p.trading_account_id=w.account
+      SELECT 1 FROM transition_events e
+      WHERE e.account=w.account
         AND (e.observed_at_epoch_ms IS NULL OR
              (to_timestamp(e.observed_at_epoch_ms/1000.0)>=w.at
               AND to_timestamp(e.observed_at_epoch_ms/1000.0)<w.next_at))
