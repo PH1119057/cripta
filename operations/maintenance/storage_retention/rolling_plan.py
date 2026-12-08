@@ -28,6 +28,7 @@ class Cursor:
     before: datetime | int
     limit: int
     instrument: str | None = None
+    before_id: str | None = None
 
     def validate(self) -> None:
         need(self.family in FAMILIES and type(self.limit) is int
@@ -36,10 +37,11 @@ class Cursor:
              'ROLLING_CUTOFF')
         if self.family == 'reconciliation':
             need(type(self.before) is int and 0 < self.before <= MAX_PK
-                 and self.instrument is None, 'ROLLING_RECONCILIATION_CURSOR')
+                 and self.instrument is None and self.before_id is None,
+                 'ROLLING_RECONCILIATION_CURSOR')
         else:
             state_retention.parameters(self.family, self.cutoff, self.before,
-                                       self.limit, self.instrument)
+                                       self.limit, self.instrument, self.before_id)
 
     @classmethod
     def first(cls, family: str, cutoff: datetime, limit: int,
@@ -85,13 +87,20 @@ def cursor_digest(cursor: Cursor) -> str:
     return digest(cursor_wire(cursor))
 
 
-def _next(cursor: Cursor, last: datetime | int, rows: int) -> Cursor | None:
+def _next(cursor: Cursor, last: datetime | int, rows: int,
+          last_id: str | None = None) -> Cursor | None:
     if rows < cursor.limit:
         return None
-    need(last < cursor.before, 'ROLLING_CURSOR_NO_PROGRESS')
-    # Strict timestamp boundaries deliberately keep all unexamined equal-time
-    # rows. Never guess a tie-breaking ID or silently delete a page boundary.
-    return Cursor(cursor.family, cursor.cutoff, last, cursor.limit, cursor.instrument)
+    need(last < cursor.before or (
+        last == cursor.before and last_id is not None
+        and cursor.before_id is not None and last_id != cursor.before_id),
+        'ROLLING_CURSOR_NO_PROGRESS')
+    # Use the same timestamp/key order as PostgreSQL, including tied times.
+    # The executor must reconstruct exactly this cursor under its lock set.
+    result = Cursor(cursor.family, cursor.cutoff, last, cursor.limit,
+                    cursor.instrument, last_id)
+    result.validate()
+    return result
 
 
 def inspect(connection: Any, cursor: Cursor) -> Page:
@@ -128,15 +137,17 @@ def inspect(connection: Any, cursor: Cursor) -> Page:
             table = RECONCILIATION_TABLE
             ids = tuple(str(row.id) for row in rows)
             last = rows[-1].id if rows else None
+            last_id = None
         else:
             state_retention.schema_guard(connection, cursor.family)
             batch, rows = state_retention.make_batch(
                 connection, cursor.family, cutoff=cursor.cutoff, before=cursor.before,
-                limit=cursor.limit, instrument=cursor.instrument)
+                limit=cursor.limit, instrument=cursor.instrument, before_id=cursor.before_id)
             table = state_retention.SPECS[cursor.family].table
             ids = tuple(str(row[0]) for row in rows)
             last = rows[-1][1] if rows else None
-        next_cursor = _next(cursor, last, len(rows)) if last is not None else None
+            last_id = ids[-1] if ids else None
+        next_cursor = _next(cursor, last, len(rows), last_id) if last is not None else None
         plan = None
         if batch.candidate_ids:
             columns, copies = db_evidence.copy_rows(connection, table, ids)

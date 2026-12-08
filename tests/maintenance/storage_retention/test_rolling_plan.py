@@ -38,7 +38,7 @@ def test_invalid_scope():
 def test_terminal_advance_only():
     cursor = R.Cursor.first('generation', CUTOFF, 3)
     earlier = CUTOFF-timedelta(seconds=1)
-    nxt = R._next(cursor, earlier, 3)
+    nxt = R._next(cursor, earlier, 3, 'last')
     batch = S.Batch('generation', CUTOFF, CUTOFF, 3, None, 'a'*64, ('middle',))
     plan = prepare('runtime.account_state_generations', ('generation_id',),
                    [b'first\n', b'middle\n', b'last\n'], ('middle',))
@@ -53,7 +53,8 @@ def test_terminal_advance_only():
     with pytest.raises(RuntimeError):
         R.advance(page, disposition='BATCH_COMMIT_OBSERVED',
                   observed_plan_sha='0'*64)
-    assert R._next(cursor, earlier, 2) is None
+    assert R._next(cursor, earlier, 2, 'last') is None
+    assert R._next(nxt, earlier, 3, 'another').before_id == 'another'
     with pytest.raises(RuntimeError, match='NO_PROGRESS'):
         R._next(cursor, CUTOFF, 3)
     assert page.report()['authorized'] is False
@@ -64,3 +65,18 @@ def test_readonly_identity_and_no_mutation():
                                  info=SimpleNamespace(transaction_status=0))
     with pytest.raises(RuntimeError, match='FRESH_READER'):
         R.inspect(connection, R.Cursor.first('generation', CUTOFF, 100))
+
+
+def test_keyset_digest_preserves_old_canary_contract():
+    from dataclasses import asdict, replace
+
+    from operations.maintenance.storage_retention.gate_receipt import batch_digest, digest
+
+    table = S.SPECS['generation'].table
+    batch = S.Batch('generation', CUTOFF, CUTOFF, 3, None, 'a'*64, ('middle',))
+    original = asdict(batch)
+    del original['before_id']
+    original['before'] = original['cutoff'] = CUTOFF.isoformat()
+    assert batch_digest(table, batch) == digest({'table': table, 'batch': original})
+    keyset = replace(batch, before=CUTOFF-timedelta(seconds=1), before_id='last')
+    assert batch_digest(table, keyset) != batch_digest(table, replace(keyset, before_id=None))

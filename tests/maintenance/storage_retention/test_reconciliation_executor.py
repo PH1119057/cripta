@@ -222,3 +222,35 @@ def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, m
         assert (tmp_path / "pending.json").is_file()
         with pytest.raises(RuntimeError, match="RUN_PENDING_RECONCILIATION"):
             run_batch.run(conn, reader, verifier, **kwargs)
+
+
+def test_rolling_actual_independent_reader(database):
+    from datetime import UTC, datetime
+
+    import psycopg
+
+    from operations.maintenance.storage_retention import rolling_plan as R
+
+    conn, original_batch = database
+    assert conn.execute("SELECT count(*) FROM pg_roles WHERE rolname='cripta'").fetchone() == (0,)
+    conn.execute("CREATE ROLE cripta NOLOGIN")
+    try:
+        conn.execute("GRANT USAGE ON SCHEMA runtime TO cripta")
+        conn.execute("GRANT SELECT ON runtime.reconciliation_runs TO cripta")
+        cutoff = datetime.fromtimestamp(1.1, UTC)
+        with psycopg.connect(os.environ["CRIPTA_RETENTION_INTEGRATION_DSN"],
+                             autocommit=True) as reader:
+            reader.execute("SET SESSION AUTHORIZATION cripta")
+            page = R.inspect(reader, R.Cursor.first('reconciliation', cutoff, 12))
+            assert page.plan is not None and page.rows == 12
+            assert page.batch.candidate_ids == original_batch.candidate_ids
+            assert page.plan.delete_ids == tuple(sorted(map(str, original_batch.candidate_ids)))
+            assert len(page.plan.row_hashes) == 12
+            assert page.report()['authorized'] is False
+            assert page.next_cursor is not None
+            assert R.inspect(reader, page.next_cursor).rows == 0
+        assert ids(conn) == tuple(range(1, 13))
+    finally:
+        conn.execute("REVOKE SELECT ON runtime.reconciliation_runs FROM cripta")
+        conn.execute("REVOKE USAGE ON SCHEMA runtime FROM cripta")
+        conn.execute("DROP ROLE cripta")
