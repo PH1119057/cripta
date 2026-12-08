@@ -280,7 +280,7 @@ def test_rolling_credential_metadata_and_no_fallback(tmp_path, monkeypatch):
     from operations.maintenance.storage_retention import rolling_entrypoint as rolling
 
     # Synthetic root fixture; exercise protected file checks without secrets.
-    monkeypatch.setattr(rolling, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(rolling, 'credential_directory', lambda _: None)
     monkeypatch.setattr(rolling.os, 'geteuid', lambda: 0)
     monkeypatch.setattr(rolling.os, 'getegid', lambda: 0)
     path = tmp_path/'test.pat'
@@ -308,3 +308,42 @@ def test_authenticated_rolling_controller_has_separate_sealed_generation():
 
     assert str(rolling.PACKAGE) == '/usr/local/libexec/cripta-maintenance/rolling-controller-v2'
     assert rolling.CONTROLLER_FILES[-1].endswith('/storage_retention/rolling_entrypoint.py')
+
+
+@pytest.mark.parametrize('uid,gid,mode,valid', [
+    (0, 109, 0o40750, True),
+    (0, 0, 0o40700, True),
+    (0, 109, 0o40770, False),
+    (0, 110, 0o40750, False),
+    (107, 109, 0o40750, False),
+    (0, 109, 0o120750, False),
+])
+def test_rolling_auth_directory_exact_protected_host_contract(
+        monkeypatch, uid, gid, mode, valid):
+    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+
+    path = Path('/etc/cripta')
+    original_lstat = Path.lstat
+    original_resolve = Path.resolve
+    checked = []
+
+    def lstat(self):
+        if self == path:
+            return SimpleNamespace(st_uid=uid, st_gid=gid, st_mode=mode)
+        return original_lstat(self)
+
+    def resolve(self, *args, **kwargs):
+        return path if self == path else original_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'lstat', lstat)
+    monkeypatch.setattr(Path, 'resolve', resolve)
+    monkeypatch.setattr(rolling, 'protected_directory', checked.append)
+    monkeypatch.setattr(rolling.pwd, 'getpwnam', lambda _: SimpleNamespace(pw_gid=109))
+    if valid:
+        rolling.credential_directory(path)
+    else:
+        with pytest.raises(ReleaseBlocked, match='AUTH_DIRECTORY'):
+            rolling.credential_directory(path)
+    assert checked == [Path('/etc')]
+    with pytest.raises(ReleaseBlocked, match='AUTH_DIRECTORY'):
+        rolling.credential_directory(Path('/tmp'))

@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -83,6 +84,22 @@ class RepositoryReadAuthorization(urllib.request.BaseHandler):
         return request
 
 
+def credential_directory(path: Path) -> None:
+    """Accept the actual protected root:cripta directory, not writable by cripta."""
+    need(path == Path('/etc/cripta') and path.resolve() == path,
+         'ROLLING_GITHUB_AUTH_DIRECTORY')
+    protected_directory(path.parent)
+    info = path.lstat()
+    try:
+        group_ok = info.st_gid == 0 or (
+            pwd.getpwnam('cripta').pw_gid == info.st_gid != 0)
+    except KeyError:
+        group_ok = False
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and group_ok
+         and stat.S_IMODE(info.st_mode) in (0o700, 0o750),
+         'ROLLING_GITHUB_AUTH_DIRECTORY')
+
+
 def read_credential() -> str:
     """Read the existing credential in memory, never from CLI/environment.
 
@@ -90,7 +107,7 @@ def read_credential() -> str:
     are handled by the existing GitHub transport; no anonymous retry.
     """
     need(os.geteuid() == os.getegid() == 0, 'ROLLING_GITHUB_AUTH_ACTOR')
-    protected_directory(READ_CREDENTIAL.parent)
+    credential_directory(READ_CREDENTIAL.parent)
     try:
         fd = os.open(READ_CREDENTIAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
