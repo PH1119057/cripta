@@ -39,10 +39,17 @@ class Scope:
         cutoff = min(now-timedelta(seconds=self.minimum_age_seconds), self.coverage_before)
         return rolling_plan.Cursor.first(self.family, cutoff, self.limit, self.instrument)
 
+    def page_limits(self) -> tuple[int, ...]:
+        """The sealed limit is the maximum; only bounded generation refinements."""
+        if self.family != 'generation':
+            return (self.limit,)
+        return (self.limit, *(n for n in (128, 32) if n < self.limit))
+
     def covers(self, cursor: rolling_plan.Cursor, now: datetime) -> bool:
         cursor.validate()
         return (cursor.family == self.family and cursor.instrument == self.instrument
-                and cursor.limit == self.limit and cursor.cutoff <= self.first(now).cutoff)
+                and cursor.limit in self.page_limits()
+                and cursor.cutoff <= self.first(now).cutoff)
 
 
 @dataclass(frozen=True)
