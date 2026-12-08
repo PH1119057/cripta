@@ -809,6 +809,22 @@ def parse_binding_request(raw: bytes) -> dict[str, Any]:
                   and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[name]) is not None,
                   "BIND_OBSERVER_REQUEST_IDENTITY")
         return row
+    if isinstance(row, dict) and row.get("operation") == "BIND_SEALED_DEPENDENCY_GATEWAY":
+        fields = {"source_commit": 40, "prior_commit": 40, "cohort": 40,
+                  "source_sha256": 64, "dependency_digest": 64, "manifest_sha256": 64,
+                  "prior_unit_sha256": 64, "prior_prearm_unit_sha256": 64,
+                  "prior_operator_sha256": 64, "prior_deploy_sha256": 64,
+                  "restart_python_sha256": 64}
+        _need(len(raw) <= 4096 and set(row) == {
+            "schema_version", "operation", "component", *fields,
+        } and type(row["schema_version"]) is int and row["schema_version"] == 6
+              and row["component"] == "GATEWAY", "BIND_GATEWAY_REQUEST")
+        for name, length in fields.items():
+            _need(isinstance(row[name], str)
+                  and re.fullmatch("[a-f0-9]{" + str(length) + "}", row[name]) is not None,
+                  "BIND_GATEWAY_REQUEST_IDENTITY")
+        _need(row["source_commit"] != row["prior_commit"], "BIND_GATEWAY_SUCCESSOR")
+        return row
     required = {
         "schema_version", "operation", "component", "dependency_digest",
         "source_commit", "source_sha256",
@@ -2444,6 +2460,8 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
         _need(len(plans) == 1, "BIND_NATIVE_INDEPENDENT_SCOPE")
     if any(plan["component"] == "ENTRY_OBSERVER" for plan in plans):
         _need(len(plans) == 1, "BIND_OBSERVER_INDEPENDENT_SCOPE")
+    if any(plan["component"] == "GATEWAY" for plan in plans):
+        _need(len(plans) == 1, "BIND_GATEWAY_INDEPENDENT_SCOPE")
     if any(plan["component"] == "PRIVATE_RUNTIME" for plan in plans):
         _need(tuple(plan["component"] for plan in plans)
               == ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME")
@@ -2534,6 +2552,13 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     source_check=reviewed_check, state_root=state_root,
                     backup_root=backup_root, dependency=dependency,
                 )
+            elif parse_binding_request(member)["component"] == "GATEWAY":
+                gateway = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
+                status = gateway.bind_locked(
+                    member, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=reviewed_check, state_root=state_root,
+                    backup_root=backup_root, dependency=dependency,
+                )
             else:
                 status = _bind_dependency_locked(
                     member, reviewed_main=reviewed_main, git_bytes=git_bytes,
@@ -2574,6 +2599,26 @@ def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes
     _write(path, data, 0, 0o400)
     module = importlib.import_module(name)
     _need(Path(module.__file__).resolve() == path, "BIND_OBSERVER_MODULE_ORIGIN")
+    return module
+
+
+def _load_gateway_dependency(reviewed_main: str, git_bytes: Callable[..., bytes],
+                             state_root: Path) -> Any:
+    from component_release_host import _protected, _write
+
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "BIND_GATEWAY_MANAGEMENT_CLOSURE")
+    _protected(closure, directory=True)
+    name = "component_dependency_gateway"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024 * 1024 and name not in sys.modules,
+          "BIND_GATEWAY_MODULE_IDENTITY")
+    compile(data, name, "exec")
+    _write(path, data, 0, 0o400)
+    module = importlib.import_module(name)
+    _need(Path(module.__file__).resolve() == path, "BIND_GATEWAY_MODULE_ORIGIN")
     return module
 
 
