@@ -60,6 +60,7 @@ from bybit_workbench.universal_entry.owner_full_contour_runtime import (
 )
 from bybit_workbench.universal_entry.r06_financial_promotion import (
     R06FinancialPromotionBlocked,
+    r06_input_required,
 )
 from bybit_workbench.universal_entry.r06_financial_promotion import (
     promote_next as promote_next_r06_financial_signal,
@@ -2136,11 +2137,22 @@ def main() -> int:
                             "OWNER_DIAGNOSTIC_PLAN_ACK_NOT_READY:"
                             + type(exc).__name__,
                         )
-                registry_ready = checkpoint_reader.refresh() if ready else False
+                registry_ready = True
+                registry_detail = "READY"
+                if ready:
+                    try:
+                        if r06_input_required(
+                            connection, trading_account_id=TRADING_ACCOUNT_ID, now=current,
+                        ):
+                            registry_ready = checkpoint_reader.refresh()
+                            registry_detail = checkpoint_reader.reason
+                    except R06FinancialPromotionBlocked as exc:
+                        registry_ready = False
+                        registry_detail = "BLOCKED_INPUT_CONTRACT:R06_ROUTE:" + str(exc)
                 _write_consumer_health(
                     connection,
                     ready=ready and registry_ready,
-                    detail=(checkpoint_reader.reason if ready else ",".join(reasons)),
+                    detail=registry_detail if ready else ",".join(reasons),
                     now=current,
                 )
                 # Independent no-signal safety guard; never touches positions/Exit.

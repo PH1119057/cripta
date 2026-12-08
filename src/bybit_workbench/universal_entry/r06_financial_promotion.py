@@ -266,6 +266,13 @@ def _route_bundle(
     return matches[0]
 
 
+def r06_input_required(
+    connection: Any, *, trading_account_id: str, now: datetime,
+) -> bool:
+    """Only active P90 routes depend on the R06 lane at readiness cadence."""
+    return _route_bundle(connection, trading_account_id=trading_account_id, now=now) is not None
+
+
 def _compatible_checkpoint_writers(
     connection: Any,
     *,

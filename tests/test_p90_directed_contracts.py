@@ -305,12 +305,16 @@ def test_entry_runtime_adapter_blocks_stale_and_changed_local_selection(monkeypa
     from unittest.mock import Mock
 
     from bybit_workbench import p90_registry_entry_input as entry
-    from bybit_workbench.component_registry_runtime import RuntimeRegistryBlocked, RuntimeSelection
+    from bybit_workbench.component_registry_runtime import (
+        RuntimeReceiptReader,
+        RuntimeRegistryBlocked,
+        RuntimeSelection,
+    )
 
     direct = selection()
     raw = json.dumps(direct.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
     online = RuntimeSelection(direct.consumer, raw, "VERIFIED_DB_SELECTION", True)
-    reader = Mock()
+    reader = Mock(spec=RuntimeReceiptReader)
     reader.read_authenticated_local.return_value = online
     clock = [100.0]
     monkeypatch.setattr(entry.time, "monotonic", lambda: clock[0])
