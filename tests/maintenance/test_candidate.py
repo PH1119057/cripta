@@ -14,6 +14,7 @@ from operations.maintenance.storage_retention.binding import (
     LIMITS,
     SERVICE,
     SPEC,
+    STATE_MODULES,
     TIMER,
     policy,
     selected_unit,
@@ -216,3 +217,24 @@ def test_empty_association_does_not_weaken_provenance(evidence, tmp_path, key, v
     with pytest.raises(ReleaseBlocked, match=reason):
         prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'bad')
     assert not (tmp_path / 'bad').exists()
+
+def test_state_libraries_sealed_without_changing_market_schedule(evidence, tmp_path):
+    stage = tmp_path / 'candidate'
+    prepared = prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, stage)
+    assert len(STATE_MODULES) == 17
+    assert set(STATE_MODULES) <= set(prepared.manifest['files'])
+    assert 'entrypoint.py' not in prepared.manifest['files']
+    bound = policy(legacy_service(), b'[Timer]\nOnActiveSec=30s\n', stage)
+    assert bound.selected_unit == selected_unit(legacy_service())
+    assert all(name.encode() not in bound.selected_unit for name in STATE_MODULES)
+    assert bound.selected_unit.count(b'--apply') == 3
+    assert bound.timer_unit == b'[Timer]\nOnActiveSec=30s\n'
+
+
+def test_missing_new_library_blocks_candidate(evidence, tmp_path):
+    tree = evidence[f'{API}/git/trees/{TREE}?recursive=1']
+    tree['tree'] = [r for r in tree['tree']
+                    if not r['path'].endswith('/admission_receipt.py')]
+    with pytest.raises(ReleaseBlocked, match='GIT_PAYLOAD_INCOMPLETE'):
+        prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'candidate')
+    assert not (tmp_path / 'candidate').exists()

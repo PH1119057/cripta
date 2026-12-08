@@ -161,3 +161,83 @@ def test_terminal_failed_controller_is_not_active_writer(tmp_path):
         with pytest.raises(ReleaseBlocked, match='LEGACY_CONTROLLER_ACTIVE'), global_interlock(
                 manager, lock):
             pytest.fail('live or queued writer admitted')
+
+def test_disk_binding_exact_units_and_payload():
+    from operations.maintenance.disk_housekeeping import binding
+    stage = Path(binding.__file__).parent
+    result = binding.policy(stage)
+    assert result.actor == 'cripta'
+    assert result.fence == binding.FENCE
+    assert set(dict(binding.SPEC.files).values()) == {
+        'audit.py', 'monitor.py', 'settings.json', 'execution_guard.py',
+        binding.SERVICE, binding.TIMER,
+    }
+
+
+def test_disk_binding_refuses_changed_exec(tmp_path):
+    from operations.maintenance.disk_housekeeping import binding
+    stage = Path(binding.__file__).parent
+    for name in (binding.SERVICE, binding.TIMER):
+        (tmp_path / name).write_bytes((stage / name).read_bytes())
+    unit = tmp_path / binding.SERVICE
+    unit.write_bytes(unit.read_bytes().replace(b'/monitor.py', b'/other.py'))
+    with pytest.raises(ReleaseBlocked, match='DISK_MONITOR_COMMAND_MISMATCH'):
+        binding.policy(tmp_path)
+
+
+def test_reclaim_readiness_binding_excludes_write_executor():
+    from operations.maintenance.disk_housekeeping import readiness_binding as binding
+    stage = Path(binding.__file__).parent
+    result = binding.policy(stage)
+    assert result.actor == 'root' and result.group == 'root'
+    assert result.fence == binding.FENCE
+    assert 'reclaim_executor.py' not in dict(binding.SPEC.files).values()
+    assert binding.preflight_command(stage)[-1] == '--check'
+
+
+def test_reclaim_controller_binding_is_fixed():
+    from operations.maintenance.disk_housekeeping import entrypoint
+    assert set(entrypoint.BINDINGS) == {
+        'disk_housekeeping', 'disk_reclaim_readiness', 'disk_reclaim_pg_diagnostics',
+    }
+    assert entrypoint.BINDINGS['disk_housekeeping'].CONFIG != (
+        entrypoint.BINDINGS['disk_reclaim_readiness'].CONFIG)
+
+
+def test_native_pg_binding_and_readiness_have_no_write_executor():
+    from operations.maintenance.disk_housekeeping import pg_diagnostics_binding as pg
+    from operations.maintenance.disk_housekeeping import readiness_binding as ready
+    stage = Path(pg.__file__).parent
+    policy = pg.policy(stage)
+    assert policy.actor == 'postgres' and policy.group == 'postgres'
+    assert policy.fence == pg.FENCE
+    assert 'reclaim_executor.py' not in dict(pg.SPEC.files).values()
+    assert 'reclaim_executor.py' not in dict(ready.SPEC.files).values()
+    assert 'reclaim_diagnostics.py' not in dict(ready.SPEC.files).values()
+    assert pg.preflight_command(stage)[-1] == '--check'
+
+
+def test_review_cli_accepts_exact_installed_generation():
+    parser = entry.cli_parser()
+    for action in ('recover', 'rollback', 'review'):
+        args = parser.parse_args([action, 'a'*40])
+        assert args.action == action and args.commit == 'a'*40
+    with pytest.raises(SystemExit):
+        parser.parse_args(['review'])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['review', 'a'*40, '--apply'])
+    with pytest.raises(SystemExit):
+        parser.parse_args(['apply', 'a'*40])
+
+
+def test_review_cli_dispatches_without_installer_or_rollback(monkeypatch, capsys):
+    commit = 'a'*40
+    monkeypatch.setattr(entry, 'PACKAGE', Path(entry.__file__).resolve().parents[3])
+    monkeypatch.setattr(entry.sys, 'flags', SimpleNamespace(isolated=True, no_site=True))
+    monkeypatch.setattr(entry.sys, 'dont_write_bytecode', True)
+    monkeypatch.setattr(entry.sys, 'argv', ['entrypoint.py', 'review', commit])
+    monkeypatch.setattr(entry, 'install', lambda *a: pytest.fail('unexpected install'))
+    monkeypatch.setattr(entry, 'recover_or_rollback', lambda *a: pytest.fail('unexpected recovery'))
+    monkeypatch.setattr(entry, 'review_installed', lambda c: {'commit': c, 'authorized': False})
+    assert entry.main() == 0
+    assert json.loads(capsys.readouterr().out) == {'commit': commit, 'authorized': False}

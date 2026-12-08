@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "kind": "OWNER_APPROVED_PUBLIC_GITHUB_READ_RETRY",
+  "operation_id": "b7e63aadefa0897e1323dac233e87739feb3339034996776963859e2157361c3",
+  "exact_path_hash": "1e060f6e2344b2dd204c8ec19a6faa63955732fd63ce927c34e4c080a5b10f15",
+  "attempt": 217,
+  "request_id": "A2D0:8CB8A:6EEA80:ACC907:6B15C9B7",
+  "instruction_id": "owner-849-20261207-explicit-recovery",
+  "expires_at_utc": "2026-12-07T20:55:00+00:00"
+}

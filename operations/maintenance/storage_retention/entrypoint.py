@@ -10,12 +10,13 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 # Isolated script invocation avoids importing from the mutable source checkout.
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/controller-v4')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'storage_retention/binding.py', 'storage_retention/entrypoint.py',
@@ -209,7 +210,53 @@ def recover_or_rollback(action: str, commit: str) -> dict:
         return rail.recover() if action == 'recover' else rail.rollback()
 
 
-def main() -> int:
+def review_installed(commit: str) -> dict:
+    """Read-only review from the verified installed payload, under the existing interlock."""
+    rail = existing_rail(commit)
+    with global_interlock(rail.adapter.transport), rail.locked():
+        state = rail._baseline()
+        need(state['installed'] == commit, 'CANARY_GENERATION_MISMATCH')
+        from ..release_transaction import validate
+
+        dest = rail.releases / commit
+        validate(dest, state['manifest'], installed=True)
+        result = subprocess.run(
+            ['/usr/bin/python3', '-I', '-B', str(dest / 'canary_review.py'), '--review'],
+            check=True, capture_output=True, timeout=240,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+        )
+        report = json.loads(result.stdout)
+        need(report.get('status') == 'CANARY_ARCHIVE_DB_REVIEW_PASS'
+             and report.get('authorized') is False, 'CANARY_REVIEW_FAILED')
+        return report
+
+
+def apply_canary(commit: str, family: str) -> dict:
+    need(family in ('generation', 'capacity'), 'CANARY_FAMILY')
+    rail = existing_rail(commit)
+    with global_interlock(rail.adapter.transport), rail.locked():
+        state = rail._baseline()
+        need(state['installed'] == commit, 'CANARY_GENERATION_MISMATCH')
+        from ..release_transaction import validate
+
+        dest = rail.releases / commit
+        validate(dest, state['manifest'], installed=True)
+        result = subprocess.run(
+            ['/usr/bin/python3', '-I', '-B', str(dest / 'canary_review.py'),
+             '--approved-admission', family],
+            capture_output=True, timeout=240,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+        )
+        report = json.loads(result.stdout)
+        if result.returncode != 0:
+            reason = report.get('reason', 'CANARY_ADMISSION_FAILED')
+            need(False, reason if isinstance(reason, str) and reason.isascii()
+                 and reason.replace('_', '').isalnum() else 'CANARY_ADMISSION_FAILED')
+        need(report.get('phase') == 'BATCH_COMMIT_OBSERVED', 'CANARY_OUTCOME_UNKNOWN')
+        return report
+
+
+def cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     sub = parser.add_subparsers(dest='action', required=True)
     new = sub.add_parser('install', allow_abbrev=False)
@@ -217,10 +264,17 @@ def main() -> int:
     new.add_argument('pr', type=int)
     for name in ('scope', 'quality', 'transaction', 'retention'):
         new.add_argument(name, type=int)
-    for name in ('recover', 'rollback'):
+    for name in ('recover', 'rollback', 'review'):
         cmd = sub.add_parser(name, allow_abbrev=False)
         cmd.add_argument('commit')
-    args = parser.parse_args()
+    canary = sub.add_parser('apply-canary', allow_abbrev=False)
+    canary.add_argument('commit')
+    canary.add_argument('family', choices=('generation', 'capacity'))
+    return parser
+
+
+def main() -> int:
+    args = cli_parser().parse_args()
     try:
         need(Path(__file__).resolve() == PACKAGE / CONTROLLER_FILES[-1]
              and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
@@ -228,9 +282,13 @@ def main() -> int:
         if args.action == 'install':
             result = install(args.commit, args.pr, {SCOPE: args.scope, QUALITY: args.quality,
                 RAIL: args.transaction, SPEC.workflow: args.retention})
+        elif args.action == 'apply-canary':
+            result = apply_canary(identity(args.commit), args.family)
+        elif args.action == 'review':
+            result = review_installed(identity(args.commit))
         else:
             result = recover_or_rollback(args.action, args.commit)
-    except (ReleaseBlocked, OSError, ValueError, KeyError) as exc:
+    except (ReleaseBlocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print(f'MAINTENANCE_BLOCKED={type(exc).__name__}: {exc}', file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))

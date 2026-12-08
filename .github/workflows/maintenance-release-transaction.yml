@@ -30,3 +30,4 @@ jobs:
           tests/maintenance/test_systemd_timer_adapter.py
           tests/maintenance/test_candidate.py
           tests/maintenance/test_host_entrypoint.py
+          tests/maintenance/test_new_timer_adapter.py

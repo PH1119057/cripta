@@ -26,6 +26,7 @@ _UNIT_ROOT = Path("/etc/systemd/system")
 _FULL_UNIT_OWNERS = {
     "ENTRY_OBSERVER": "cripta-universal-entry-observer.service",
     "MARKET_SOURCE": "cripta-native-public-trade-source.service",
+    "GATEWAY": "cripta-dashboard.service",
 }
 _SYSTEMCTL = "/usr/bin/systemctl"
 # Reverse dependencies which can propagate an explicit stop to another unit.
@@ -41,6 +42,7 @@ def _failure_code(exc: Exception) -> str:
     # Only known machine-token namespaces, never traceback/HTTP/secret text.
     code = str(exc)
     if re.fullmatch(r"(?:COMPONENT_(?:HOST|TRANSITION|SIGNED_EVIDENCE)_"
+                    r"|COMPONENT_DEPENDENCY_OBSERVER_"
                     r"|ENTRY_OBSERVER_865_|EXIT_SIGNED_PREFLIGHT_)[A-Z0-9_]{1,140}", code):
         return code
     return type(exc).__name__ if type(exc).__name__ in (
@@ -235,7 +237,8 @@ def coordinated_restart_units(
 
 def component_release_root(component: str, commit: str) -> Path:
     roots = {"PRIVATE_RUNTIME": "private_runtime", "EXIT": "exit",
-             "ENTRY_OBSERVER": "entry_observer", "MARKET_SOURCE": "market_source"}
+             "ENTRY_OBSERVER": "entry_observer", "MARKET_SOURCE": "market_source",
+             "GATEWAY": "gateway"}
     _need(component in roots and _SHA.fullmatch(commit) is not None, "RELEASE_IDENTITY")
     return _COMPONENT_ROOT / roots[component] / "releases" / commit
 
@@ -246,7 +249,8 @@ def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) 
     The selected adapter must independently attest the prior unit bytes and
     candidate closure. This pure function never confers installation rights.
     """
-    _need(component in _FULL_UNIT_OWNERS and baseline != commit, "FULL_UNIT_SCOPE")
+    _need(component in ("ENTRY_OBSERVER", "MARKET_SOURCE") and baseline != commit,
+          "FULL_UNIT_SCOPE")
     prior = str(component_release_root(component, baseline)).encode("ascii")
     new = str(component_release_root(component, commit)).encode("ascii")
     old_sha, new_sha = baseline.encode("ascii"), commit.encode("ascii")
@@ -265,6 +269,101 @@ def full_unit_successor(component: str, old: bytes, baseline: str, commit: str) 
           and result.count(new_sha) == count + 1
           and result.replace(new, prior).replace(marker.replace(old_sha, new_sha), marker, 1)
               == old, "FULL_UNIT_SUCCESSOR_BYTES")
+    return result
+
+
+def market_source_dependency_binding(old: bytes, commit: str, dependency_digest: str) -> bytes:
+    """Same-source full-unit dependency binding; never alter producer configuration.
+
+    The caller must attest the complete prior unit, mixed source inventory,
+    sealed dependency and rollback. The explicit ExecStart environment wins
+    over the shared EnvironmentFile without editing that file.
+    """
+    root = component_release_root("MARKET_SOURCE", commit)
+    _need(isinstance(dependency_digest, str)
+          and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "NATIVE_DEPENDENCY_DIGEST")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = root / "operations/monitoring/native_public_trade_source.py"
+    prior = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"{root / '.venv/bin/python'} {entry}"
+    ).encode("ascii")
+    pythonpath = f"{root}/src:{root}"
+    lines = old.splitlines()
+    _need(len(old) <= 16384 and old.endswith(b"\n")
+          and [line for line in lines if line.startswith(b"ExecStart=")] == [prior]
+          and [line for line in lines if line.startswith(b"WorkingDirectory=")]
+              == [f"WorkingDirectory={root}".encode("ascii")]
+          and [line for line in lines if line.startswith(b"Environment=PYTHONPATH=")]
+              == [f"Environment=PYTHONPATH={pythonpath}".encode("ascii")]
+          and old.count(prior + b"\n") == 1
+          and str(bundle).encode("ascii") not in old,
+          "NATIVE_DEPENDENCY_PRIOR_BYTES")
+    candidate = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"PYTHONPATH={pythonpath}:{bundle / 'usr/lib/python3.12/site-packages'} "
+        f"{bundle / 'usr/bin/python'} -B -S -P {entry}"
+    ).encode("ascii")
+    result = old.replace(prior + b"\n", candidate + b"\n", 1)
+    _need(result.replace(candidate + b"\n", prior + b"\n", 1) == old,
+          "NATIVE_DEPENDENCY_UNIT_BYTES")
+    return result
+
+
+def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str) -> bytes:
+    """Same sealed Observer source, replace only interpreter and import path."""
+    root = component_release_root("ENTRY_OBSERVER", commit)
+    _need(re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "OBSERVER_DEPENDENCY_DIGEST")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = root / "operations/monitoring/universal_entry_shadow.py"
+    previous = f"ExecStart={root / '.venv/bin/python'} -B {entry}\n".encode("ascii")
+    path = f"Environment=PYTHONPATH={root}/src:{root}\n".encode("ascii")
+    replacement = f"ExecStart={bundle / 'usr/bin/python'} -B -S -P {entry}\n".encode("ascii")
+    new_path = path[:-1] + f":{bundle / 'usr/lib/python3.12/site-packages'}\n".encode("ascii")
+    # The historical pinned Observer unit may have no final LF; preserve it exactly.
+    _need(len(old) <= 16384 and old.count(previous) == 1
+          and old.count(path) == 1
+          and [r for r in old.splitlines() if r.startswith(b"ExecStart=")] == [previous[:-1]]
+          and [r for r in old.splitlines() if r.startswith(b"Environment=PYTHONPATH=")]
+              == [path[:-1]]
+          and [r for r in old.splitlines() if r.startswith(b"WorkingDirectory=")]
+              == [f"WorkingDirectory={root}".encode("ascii")]
+          and [r for r in old.splitlines() if r.startswith(b"Environment=CRIPTA_RELEASE_COMMIT=")]
+              == [f"Environment=CRIPTA_RELEASE_COMMIT={commit}".encode("ascii")]
+          and str(bundle).encode("ascii") not in old, "OBSERVER_DEPENDENCY_PRIOR_BYTES")
+    result = old.replace(previous, replacement, 1).replace(path, new_path, 1)
+    _need(result.replace(replacement, previous, 1).replace(new_path, path, 1) == old,
+          "OBSERVER_DEPENDENCY_UNIT_DELTA")
+    return result
+
+
+def gateway_dependency_binding(old: bytes, baseline: str, commit: str,
+                               dependency_digest: str) -> bytes:
+    prior = component_release_root("GATEWAY", baseline)
+    root = component_release_root("GATEWAY", commit)
+    _need(prior != root and re.fullmatch(r"[a-f0-9]{64}", dependency_digest) is not None,
+          "GATEWAY_DEPENDENCY_SCOPE")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    prior_root, next_root = os.fsencode(prior), os.fsencode(root)
+    _need(len(old) <= 16384 and old.count(prior_root) == 6 and next_root not in old,
+          "GATEWAY_DEPENDENCY_PRIOR_ROOT")
+    raw = old.replace(prior_root, next_root)
+    old_cmd = f"ExecStart={root}/.venv/bin/python -B {root}/operations/dashboard/app.py\n"
+    new_cmd = (f"ExecStart={bundle}/usr/bin/python -B -S -P "
+               f"{root}/operations/dashboard/app.py\n")
+    old_env = f"Environment=PYTHONPATH={root}/src:{root}\n"
+    new_env = old_env[:-1] + f":{bundle}/usr/lib/python3.12/site-packages\n"
+    _need(raw.count(old_cmd.encode()) == raw.count(old_env.encode()) == 1
+          and len([x for x in raw.splitlines() if x.startswith(b"ExecStart=")]) == 1
+          and len([x for x in raw.splitlines() if x.startswith(b"Environment=PYTHONPATH=")]) == 1,
+          "GATEWAY_DEPENDENCY_PRIOR_COMMAND")
+    result = raw.replace(old_cmd.encode(), new_cmd.encode()).replace(
+        old_env.encode(), new_env.encode())
+    _need(result.replace(new_cmd.encode(), old_cmd.encode()).replace(
+        new_env.encode(), old_env.encode()).replace(next_root, prior_root) == old,
+        "GATEWAY_DEPENDENCY_UNIT_DELTA")
     return result
 
 
@@ -294,7 +393,7 @@ def pinned_binding(
 ) -> bytes:
     # The native producer already uses a whole pinned unit, not a legacy
     # drop-in. Never permit two competing bindings for the same writer.
-    _need(component != "MARKET_SOURCE", "FULL_UNIT_BINDING_REQUIRED")
+    _need(component not in ("MARKET_SOURCE", "GATEWAY"), "FULL_UNIT_BINDING_REQUIRED")
     root = component_release_root(component, commit)
     entry = {
         "PRIVATE_RUNTIME": "operations/connectivity/private_runtime.py",
@@ -428,7 +527,9 @@ def transition_component(
         _need(isinstance(io, SystemdComponentBindings)
               and (io.units == ("cripta-universal-entry-observer.service",)
                    or (isinstance(io, FullUnitComponentBindings)
-                       and io.units == (_FULL_UNIT_OWNERS["MARKET_SOURCE"],))
+                       and (io.units == (_FULL_UNIT_OWNERS["MARKET_SOURCE"],)
+                            or (io.units == (_FULL_UNIT_OWNERS["GATEWAY"],)
+                                and io._gateway_dependency)))
                    or (len(io.units) == 2 and io.units[0] == "cripta-private-runtime.service"
                        and _SUB.fullmatch(io.units[1]) is not None))
               and io._scope_check is not None and io._signed_check is None,
@@ -532,10 +633,16 @@ class SystemdComponentBindings:
         _need((signed_check is not None) != (scope_check is not None)
               and (scope_check is None or (
                   (component == "ENTRY_OBSERVER" and not restart_dependents
-                   and not any(previous_running.values()))
+                   and (not any(previous_running.values()) or (
+                       isinstance(self, FullUnitComponentBindings)
+                       and self._observer_dependency and all(previous_running.values())
+                   )))
                   or (component == "PRIVATE_RUNTIME" and all(previous_running.values()))
                   or (component == "MARKET_SOURCE" and isinstance(self, FullUnitComponentBindings)
                       and not restart_dependents and all(previous_running.values()))
+                  or (component == "GATEWAY" and isinstance(self, FullUnitComponentBindings)
+                      and self._gateway_dependency and not restart_dependents
+                      and all(previous_running.values()))
               )), "SCOPE_VERIFICATION_OWNER")
         _need(set(previous) == set(self.units), "PRIOR_BINDING_SET")
         _need(set(previous_running) == set(self.units)
@@ -884,15 +991,42 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         signed_check: Callable[[], None] | None, neighbor_check: Callable[[object], None],
         scope_check: Callable[[], None] | None = None,
         stopped_check: Callable[[], None] | None = None,
+        dependency_digest: str | None = None,
+        before_stop_check: Callable[[], None] | None = None,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
             _need(prior_commit is not None and previous_running is True
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
-        else:
+        self._gateway_dependency = component == "GATEWAY" and dependency_digest is not None
+        self._observer_dependency = component == "ENTRY_OBSERVER" and dependency_digest is not None
+        if self._gateway_dependency:
+            _need(prior_commit is not None and prior_commit != commit and previous_running is True
+                  and stopped_check is not None and scope_check is not None
+                  and signed_check is None, "GATEWAY_DEPENDENCY_PROOF_REQUIRED")
+        elif self._observer_dependency:
+            _need(prior_commit == commit and previous_running is True
+                  and stopped_check is not None and scope_check is not None
+                  and signed_check is None, "OBSERVER_DEPENDENCY_PROOF_REQUIRED")
+        elif component != "MARKET_SOURCE":
             _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
-        if prior_commit is not None:
+        _need(component != "GATEWAY" or self._gateway_dependency, "GATEWAY_DEPENDENCY_ONLY")
+        if self._gateway_dependency:
+            assert prior_commit is not None and dependency_digest is not None
+            _need(new == gateway_dependency_binding(old, prior_commit, commit, dependency_digest)
+                  and before_stop_check is not None, "GATEWAY_DEPENDENCY_UNIT_DELTA")
+        elif dependency_digest is not None:
+            _need(component in ("MARKET_SOURCE", "ENTRY_OBSERVER") and prior_commit == commit,
+                  "NATIVE_DEPENDENCY_SCOPE")
+            builder = (observer_dependency_binding if self._observer_dependency
+                       else market_source_dependency_binding)
+            _need(new == builder(old, commit, dependency_digest),
+                  "NATIVE_DEPENDENCY_UNIT_DELTA")
+            _need(before_stop_check is not None, "NATIVE_DEPENDENCY_PRESTOP_PROOF")
+        else:
+            _need(before_stop_check is None, "NATIVE_DEPENDENCY_PRESTOP_SCOPE")
+        if dependency_digest is None and prior_commit is not None:
             _need(new == full_unit_successor(component, old, prior_commit, commit),
                   "FULL_UNIT_DELTA")
         # Legacy Observer first adoption still has its reviewed adapter's
@@ -900,6 +1034,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         self._full_unit = _FULL_UNIT_OWNERS[component]
         self._full_candidate = new
         self._stopped_check = stopped_check
+        self._before_stop_check = before_stop_check
         super().__init__(
             component=component, units=(self._full_unit,), commit=commit,
             previous={self._full_unit: old}, previous_running={self._full_unit: previous_running},
@@ -915,6 +1050,14 @@ class FullUnitComponentBindings(SystemdComponentBindings):
     def _path(self, unit: str) -> Path:
         _need(unit == self._full_unit, "FULL_UNIT_SCOPE")
         return _UNIT_ROOT / unit
+
+    def stop_owned(self) -> None:
+        # The same hook applies to forward cutover and rollback. The adapter
+        # must persist the exact active epoch before a stop may be issued.
+        if self._before_stop_check is not None:
+            self._verify_stop_scope()
+            self._before_stop_check()
+        super().stop_owned()
 
     def prove_stopped(self) -> None:
         super().prove_stopped()
@@ -1032,6 +1175,8 @@ def _selected_generation(state: GenerationReadback) -> bool:
 def select_component_generation(
     io: FullUnitComponentBindings, *, boot_state: str, record: Callable[[str], None],
     intent_exists: bool, selected_committed: bool,
+    verify_failed_prior: Callable[[], None] | None = None,
+    prior_stop_intent_exists: bool = False, prior_reset_intent_exists: bool = False,
 ) -> GenerationReadback:
     """Select immutable software without attempting functional activation.
 
@@ -1041,16 +1186,47 @@ def select_component_generation(
     unit before any further side effect. No readiness or signed call here.
     """
     _need(not selected_committed or intent_exists, "GENERATION_INTENT_MISSING")
+    _need(not prior_stop_intent_exists or intent_exists, "GENERATION_PRIOR_STOP_INTENT_MISSING")
+    _need(not prior_reset_intent_exists or prior_stop_intent_exists,
+          "GENERATION_PRIOR_RESET_INTENT_MISSING")
     prior = io._preflight()
     io.verify_neighbors(prior)
     state = read_component_generation(io, boot_state=boot_state)
     if selected_committed:
         _need(_selected_generation(state), "GENERATION_COMMITTED_DRIFT")
         return state
+    failed_prior = state == GenerationReadback("PRIOR", "PRIOR", False, False, True)
     if not intent_exists:
-        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
-              "GENERATION_INTENT_REQUIRED")
+        _need(state == GenerationReadback("PRIOR", "PRIOR", False, False)
+              or (failed_prior and verify_failed_prior is not None), "GENERATION_INTENT_REQUIRED")
         _generation_record(record, "GENERATION_SELECTION_INTENT")
+    if failed_prior:
+        _need(verify_failed_prior is not None, "GENERATION_FAILED_PRIOR_UNVERIFIED")
+        assert verify_failed_prior is not None
+        verify_failed_prior()
+        _need(read_component_generation(io, boot_state=boot_state) == state,
+              "GENERATION_FAILED_PRIOR_DRIFT")
+        # systemctl stop on an already failed service can return success
+        # while leaving ActiveState=failed. Never replay a recorded stop.
+        if not prior_stop_intent_exists:
+            _generation_record(record, "GENERATION_FAILED_PRIOR_STOP_INTENT")
+            io.stop_owned()
+        io.prove_stopped()
+        state = read_component_generation(io, boot_state=boot_state)
+        if state == GenerationReadback("PRIOR", "PRIOR", False, False, True):
+            _need(not prior_reset_intent_exists, "GENERATION_PRIOR_RESET_OUTCOME_UNKNOWN")
+            verify_failed_prior()
+            _need(read_component_generation(io, boot_state=boot_state) == state,
+                  "GENERATION_FAILED_PRIOR_DRIFT")
+            io.verify_neighbors(prior)
+            _generation_record(record, "GENERATION_FAILED_PRIOR_RESET_INTENT")
+            # Single proven stopped unit only; preserve its exit evidence in
+            # the immutable admission, and do not restart the failed binary.
+            io._ctl("reset-failed", io.bindings[0].unit)
+            io.prove_stopped()
+            state = read_component_generation(io, boot_state=boot_state)
+            _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
+                  "GENERATION_PRIOR_RESET_OUTCOME_UNKNOWN")
     if state.disk == "PRIOR":
         _need(state == GenerationReadback("PRIOR", "PRIOR", False, False),
               "GENERATION_PRIOR_OUTCOME_UNKNOWN")
@@ -1120,6 +1296,8 @@ class GenerationProgress:
     rollback_started: bool = False
     rolled_back: bool = False
     failed_start_reconciled: bool = False
+    prior_stop_intent_exists: bool = False
+    prior_reset_intent_exists: bool = False
 
 
 _GENERATION_ROLLBACK_PHASES = (
@@ -1142,6 +1320,7 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
     _need(phases[0] == "GENERATION_SELECTION_INTENT", "GENERATION_JOURNAL_INTENT")
     selected = started = loaded = accepted = binding_intent = False
     rollback_started = rolled_back = failed_start_reconciled = False
+    prior_stop_intent = prior_reset_intent = False
     rollback_phases = _GENERATION_ROLLBACK_PHASES
     rollback_offset = 0
     for phase in phases[1:]:
@@ -1155,7 +1334,15 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
             _need(selected, "GENERATION_JOURNAL_ROLLBACK_ORDER")
             rollback_started = True
             continue
-        if phase == "GENERATION_BINDING_INTENT":
+        if phase == "GENERATION_FAILED_PRIOR_STOP_INTENT":
+            _need(not selected and not binding_intent and not prior_stop_intent,
+                  "GENERATION_JOURNAL_PRIOR_STOP_ORDER")
+            prior_stop_intent = True
+        elif phase == "GENERATION_FAILED_PRIOR_RESET_INTENT":
+            _need(prior_stop_intent and not prior_reset_intent
+                  and not selected and not binding_intent, "GENERATION_JOURNAL_PRIOR_RESET_ORDER")
+            prior_reset_intent = True
+        elif phase == "GENERATION_BINDING_INTENT":
             _need(not selected, "GENERATION_JOURNAL_BINDING_ORDER")
             binding_intent = True
         elif phase == "GENERATION_RELOAD_INTENT":
@@ -1193,7 +1380,8 @@ def generation_progress(phases: list[str]) -> GenerationProgress:
         else:
             raise ComponentTransitionBlocked("COMPONENT_TRANSITION_GENERATION_JOURNAL_PHASE")
     return GenerationProgress(True, selected, started, loaded, accepted,
-                              rollback_started, rolled_back, failed_start_reconciled)
+                              rollback_started, rolled_back, failed_start_reconciled,
+                              prior_stop_intent, prior_reset_intent)
 
 
 def _continue_generation_rollback(

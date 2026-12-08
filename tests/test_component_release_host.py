@@ -19,7 +19,19 @@ def _retained_observer_selector():
     return b'''{
   "schema_version": 3,
   "component": "ENTRY_OBSERVER",
-  "request_sha256": "95f6f29f39c1f0ec5ea34113348033837fc4245bafc4db12c59bb729cabb0770",
+  "request_sha256": "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57",
+  "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
+  "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
+}
+'''
+
+
+def _accepted_observer_selector():
+    """Schema-4 exact selector from the accepted Observer release."""
+    return b'''{
+  "schema_version": 4,
+  "component": "ENTRY_OBSERVER",
+  "request_sha256": "9e0ae5af2184b5561c8ae0da0aeee0caccb7e58f85c1069794b865e8f922e050",
   "sub_account": "ta-853ac5fcd58185697396d33cd57459fa",
   "historical_private_request_commit": "2c98ff90883dcffea69e2d3a050f70b5afc5c245"
 }
@@ -105,10 +117,15 @@ def test_controller_routes_component_before_legacy_installer():
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")
-    value = host._selected_observer_request(_retained_observer_selector())
+    value = host._component_selector(_accepted_observer_selector())
     assert value is not None and value["component"] == "ENTRY_OBSERVER"
     assert value["request_sha256"] == host._hash(
         path.with_name("component_release_observer_request.json").read_bytes(),
+    )
+    historical = host._selected_observer_request(_retained_observer_selector())
+    assert historical is not None and historical["schema_version"] == 3
+    assert historical["request_sha256"] == (
+        "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57"
     )
 
 
@@ -637,12 +654,10 @@ def test_selected_observer_does_not_require_private_release(tmp_path, monkeypatc
         assert run() == "COMPONENT_RUNTIME_ACCEPTED"
 
 
-def test_repository_selected_request_matches_exact_observer_request_bytes():
+def test_accepted_observer_selector_matches_exact_retained_request_bytes():
     root = Path(__file__).resolve().parents[1] / "operations/infrastructure"
-    selection = host._selected_observer_request(
-        _retained_observer_selector(),
-    )
-    assert selection is not None
+    selection = host._component_selector(_accepted_observer_selector())
+    assert selection is not None and selection["component"] == "ENTRY_OBSERVER"
     assert selection["request_sha256"] == host._hash(
         (root / "component_release_observer_request.json").read_bytes(),
     )
@@ -698,7 +713,7 @@ def test_selected_observer_calls_actual_adapter_with_reviewed_timing(tmp_path, m
 
     adapter = importlib.import_module("component_release_observer")
     root = Path(host.__file__).parent
-    raw = _retained_observer_selector()
+    raw = _accepted_observer_selector()
     selected = (root / "component_release_observer_request.json").read_bytes()
     main = "a" * 40
     lock = tmp_path / "lock"

@@ -96,3 +96,84 @@ def test_non_autocommit_refused_before_query():
     with pytest.raises(RuntimeError, match='PG_AUTOCOMMIT_REQUIRED'):
         audit.database(c)
     c.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(('used_pct', 'expected'), [
+    (69, 'NORMAL'), (70, 'NORMAL'), (71, 'WATCH'), (79, 'WATCH'),
+    (80, 'MAINTENANCE'), (89, 'MAINTENANCE'), (90, 'CRITICAL'),
+    (94, 'CRITICAL'), (95, 'EMERGENCY'),
+])
+def test_configured_system_boundaries(used_pct, expected):
+    cfg = audit.load_settings()
+    capacity = 20 * audit.GIB
+    row = {'path': '/', 'device': 1, 'total_bytes': capacity,
+           'used_bytes': capacity * used_pct // 100,
+           'available_bytes': capacity - capacity * used_pct // 100}
+    # GiB division rounds bytes downward; use a capacity divisible by 100 instead.
+    capacity = 20_000_000_000
+    row.update(total_bytes=capacity, used_bytes=capacity * used_pct // 100,
+               available_bytes=capacity * (100-used_pct) // 100)
+    result = audit.system_policy(row, cfg)
+    assert result['state'] == expected
+    assert result['authorized'] is False
+    assert result['operation_specific_headroom_required'] is True
+
+
+def test_settings_change_and_hysteresis(tmp_path):
+    import json
+    cfg = audit.load_settings()
+    cfg.update(target_usage_pct=60, maintenance_trigger_pct=75)
+    path = tmp_path / 'settings.json'
+    path.write_text(json.dumps({'schema_version': 1, 'system_ssd': cfg}))
+    cfg = audit.load_settings(path)
+    row = {'path': '/', 'device': 1, 'total_bytes': 21_000_000_000,
+           'used_bytes': 15_000_000_000, 'available_bytes': 5_000_000_000}
+    active = audit.system_policy(row, cfg)
+    assert active['state'] == 'MAINTENANCE' and active['usage_pct'] == 75
+    previous = {**row, 'system_policy': active}
+    row.update(used_bytes=14_000_000_000, available_bytes=6_000_000_000)
+    assert audit.system_policy(row, cfg, previous)['state'] == 'MAINTENANCE'
+    assert audit.system_policy(row, cfg)['state'] == 'WATCH'
+    row.update(used_bytes=12_000_000_000, available_bytes=8_000_000_000)
+    assert audit.system_policy(row, cfg, previous)['state'] == 'NORMAL'
+
+
+@pytest.mark.parametrize(('key', 'value'), [
+    ('target_usage_pct', True), ('target_usage_pct', 80),
+    ('critical_usage_pct', 96), ('emergency_reserve_mib', 0),
+    ('monitoring_interval_seconds', 0), ('predictive_maintenance', 'false'),
+    ('unknown_key', 1),
+])
+def test_invalid_settings_fail_closed(tmp_path, key, value):
+    import json
+    cfg = audit.load_settings()
+    cfg[key] = value
+    path = tmp_path / 'invalid.json'
+    path.write_text(json.dumps({'schema_version': 1, 'system_ssd': cfg}))
+    with pytest.raises(ValueError):
+        audit.load_settings(path)
+
+
+def test_absolute_reserve_and_forecast():
+    cfg = audit.load_settings()
+    row = {'path': '/', 'device': 1, 'total_bytes': 20_000_000_000,
+           'used_bytes': 15_999_999_999, 'available_bytes': 4_000_000_001}
+    assert audit.system_policy(row, cfg)['state'] == 'WATCH'
+    assert audit.system_policy(row, cfg, growth_per_day=86400)['state'] == 'MAINTENANCE'
+    cfg['predictive_maintenance'] = False
+    assert audit.system_policy(row, cfg, growth_per_day=86400)['state'] == 'WATCH'
+    cfg['emergency_reserve_mib'] = 5000
+    result = audit.system_policy(row, cfg)
+    assert result['state'] == 'EMERGENCY' and not result['authorized']
+    with pytest.raises(ValueError, match='INCOMPATIBLE_WITH_RESERVE'):
+        audit.system_policy({**row, 'used_bytes': audit.GIB,
+                             'available_bytes': audit.GIB}, cfg)
+
+
+def test_proposal_reserve_can_only_tighten():
+    row = {'schema': 'analytics', 'table': 'market_minutes',
+           'total_bytes': audit.GIB, 'estimated_live_rows': 1, 'estimated_dead_rows': 1}
+    assert audit.proposals({'relations': [row]}, 3 * audit.GIB, 3 * audit.GIB)[0][
+        'rewrite_screen'] == 'INSUFFICIENT_HEADROOM'
+    assert audit.proposals({'relations': [row]}, 3 * audit.GIB, 0)[0][
+        'rewrite_screen_bytes'] == 2 * audit.GIB

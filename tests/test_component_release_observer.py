@@ -893,9 +893,17 @@ def _legacy_guarded_request() -> bytes:
 def test_current_selector_is_exact_generation_successor():
     raw = (Path(__file__).resolve().parents[1] / observer._REQUEST).read_bytes()
     plan = observer.parse_observer_request(raw)
-    assert plan["schema_version"] == 4
-    assert plan["payload"] == "3ca8a06eb1781a35d527e5d7763e84009ca3ead9"
-    assert plan["prior_request_sha256"] == observer._hash(_legacy_guarded_request())
+    assert plan["schema_version"] == 5
+    assert plan["payload"] == "579ed0a3e102902eb202473097c9cfaf16df5243"
+    assert plan["baseline"] == "55383be3de5a9a5747f3acd280f5393d1f67dd4d"
+    assert plan["prior_request_sha256"] == (
+        "96030518938ec900b5f32b347c923b2c7b60480aed6665e1b54cd32f57e5cd57"
+    )
+    assert plan["baseline_manifest_sha256"] == (
+        "5cdcc6f252d4c280ef0d66e9687238cc46d4e7b39366fa336e61307ef9f7864c"
+    )
+    assert plan["source_session"] == "f7007f07f0074471ab3a951ca91d142a"
+    assert plan["prior_request_main"] == "8189c362b4dec250e66c8d15eab445c5bd7d2579"
 
 
 def test_stopped_predecessor_binding_is_readback_only(monkeypatch):
@@ -938,3 +946,62 @@ def test_stopped_status_projection_keeps_exact_terminal_fault():
         "state", "observer_ready", "source_commit", "observer_epoch_id",
         "trading_effect", "updated_at",
     }
+
+
+def test_repeat_successor_only_admits_observer_worker_delta():
+    plan = _generation_successor_plan()
+    prior = {**plan, "payload": plan["baseline"], "baseline": "8" * 40}
+    paths = {observer._WORKER, "tests/test_r06_pg_only_entry_runtime_470.py"}
+
+    def git_bytes(*args):
+        if args[0] == "diff":
+            return "\n".join(sorted(paths)).encode()
+        if args[1].endswith(":" + observer._REQUEST):
+            return json.dumps(prior).encode()
+        return b"same"
+
+    assert observer._successor_source_scope(plan, "2" * 40, git_bytes) == {observer._WORKER}
+    paths.add("src/bybit_workbench/universal_entry/p90l90_scoped_native_dispatch.py")
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+        observer._successor_source_scope(plan, "2" * 40, git_bytes)
+
+
+def test_terminal_generation_request_and_owned_delta():
+    plan = {**_generation_successor_plan(), "schema_version": 5}
+    assert observer.parse_observer_request(json.dumps(plan).encode()) == plan
+    paths = {
+        observer._WORKER, "tests/test_r06_pg_only_entry_runtime_470.py",
+        "tests/test_r06_financial_promotion_642.py",
+        "tests/test_r06_observer_closed_ref_recovery_865.py",
+        "tests/test_r06_pg_mode_no_legacy_ws_470.py",
+    }
+
+    def git_bytes(*args):
+        return "\n".join(sorted(paths)).encode() if args[0] == "diff" else b"same"
+
+    assert observer._successor_source_scope(plan, "2"*40, git_bytes) == {observer._WORKER}
+    paths.add("operations/monitoring/native_public_trade_source.py")
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_SOURCE_SCOPE"):
+        observer._successor_source_scope(plan, "2"*40, git_bytes)
+
+
+def test_terminal_generation_routes_admission_before_stage(monkeypatch, tmp_path):
+    plan = {**_generation_successor_plan(), "schema_version": 5}
+    raw = json.dumps(plan).encode()
+    monkeypatch.setattr(observer, "ComponentGenerationJournal",
+                        lambda *_: SimpleNamespace(exists=lambda: False))
+    monkeypatch.setattr(observer, "component_release_root",
+                        lambda *_: tmp_path / "releases" / plan["payload"])
+
+    def terminal_admit(selected, **kwargs):
+        assert selected == plan
+        raise RuntimeError("TERMINAL_ADMISSION_TEST")
+
+    monkeypatch.setattr(observer, "_terminal_generation_initial", terminal_admit)
+    monkeypatch.setattr(observer, "_prepare_successor",
+                        lambda *_a, **_kw: pytest.fail("stage before terminal admission"))
+    with pytest.raises(RuntimeError, match="TERMINAL_ADMISSION_TEST"):
+        observer.run_observer_release(
+            raw, reviewed_main="2"*40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path, sub="test",
+        )

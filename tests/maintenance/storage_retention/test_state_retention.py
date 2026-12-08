@@ -1,0 +1,247 @@
+"""Shared state retention: fixed SQL and actual disposable PG16 tests."""
+from __future__ import annotations
+
+import os
+from datetime import UTC, datetime
+
+import pytest
+
+from operations.maintenance.storage_retention import state_retention as M
+
+
+def test_fixed_families_and_bounds():
+    t = datetime.now(UTC)
+    for family in M.SPECS:
+        params = M.parameters(family, t, t, 100, "LTCUSDT" if family == "mode" else None)
+        assert params["limit"] == 100
+        sql = M.page_sql(family)
+        assert "WITH page AS MATERIALIZED" in sql
+        assert "DELETE" not in sql
+        assert "identity_status='PROVEN'" in sql
+    with pytest.raises(RuntimeError, match="BOUNDS"):
+        M.parameters("not_a_table", t, t, 100, None)
+
+
+class FixtureGate:
+    def __init__(self, fail_after=False):
+        self.fail_after = fail_after
+        self.attempts = []
+        self.phases = []
+
+    def acquire_pin_locks(self, connection, batch):
+        assert connection.info.transaction_status == 2
+
+    def verify(self, batch, *, phase):
+        self.phases.append(phase)
+        if self.fail_after and phase == "after":
+            raise RuntimeError("FIXTURE_DENIED_AFTER")
+
+    def record_attempt(self, batch):
+        self.attempts.append(batch)
+
+
+def test_postgres_parent_and_direct_pin_selection():
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_FIXTURE"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database()").fetchone() == ("cripta",)
+        scopes = {
+            "runtime", "strategy_entry", "strategy_exit", "research_context",
+            "dispatcher_v2", "analytics", "control",
+        }
+        for schema in scopes:
+            conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+        # Existing CI fixture tables are restored by rollback.
+        refs: dict[str, dict[str, str]] = {}
+        for name, column in M.CAPACITY_REFERENCES + M.MODE_REFERENCES:
+            refs.setdefault(name, {})[column] = "text"
+        for name, column in M.GENERATION_JSON_REFERENCES:
+            refs.setdefault(name, {})[column] = "jsonb"
+        for name, columns in refs.items():
+            conn.execute(f"DROP TABLE IF EXISTS {name} CASCADE")
+            fields = ",".join(f"{column} {kind}" for column, kind in sorted(columns.items()))
+            conn.execute(f"CREATE TABLE {name} ({fields})")
+        for spec in M.SPECS.values():
+            conn.execute(f"DROP TABLE IF EXISTS {spec.table} CASCADE")
+        common = ("trading_account_id text,account_connector_id text,identity_status text")
+        conn.execute("CREATE TABLE runtime.account_state_generations("
+                     "generation_id text PRIMARY KEY,started_at timestamptz,"
+                     "completed_at timestamptz,account_ref text,state text,reason text,"
+                     "error text,positions_count int,active_orders_count int,"
+                     "position_mode_refs jsonb," + common + ")")
+        conn.execute("CREATE TABLE dispatcher_v2.trading_capacity_snapshots("
+                     "capacity_snapshot_id text PRIMARY KEY,observed_at timestamptz,"
+                     "created_at timestamptz,source_account_ref text,data_quality text,"
+                     "freshness_status text,trading_effect text,open_positions_count int,"
+                     "active_orders_count int," + common + ")")
+        conn.execute("CREATE TABLE runtime.position_mode_states("
+                     "position_mode_state_ref text PRIMARY KEY,observed_at timestamptz,"
+                     "fresh_until timestamptz,account_ref text,product_category text,"
+                     "instrument text,instrument_id text,position_mode text,position_idx int,"
+                     + common + ")")
+        generations = {i: f"acctgen-{i:032x}" for i in range(1, 7)}
+        for i in range(1, 7):
+            t = datetime.fromtimestamp(i * 100, UTC)
+            conn.execute(
+                "INSERT INTO runtime.account_state_generations VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','COMPLETE','periodic','',0,0,%s::jsonb,"
+                "'a','c','PROVEN')", (generations[i], t, t, '{"LTCUSDT":"m3"}'))
+            conn.execute(
+                "INSERT INTO dispatcher_v2.trading_capacity_snapshots VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','HIGH','FRESH','NONE',0,0,'a','c','PROVEN')",
+                (f"c{i}", t, t))
+            conn.execute(
+                "INSERT INTO runtime.position_mode_states VALUES("
+                "%s,%s,%s,'BYBIT:UNIFIED','LINEAR','LTCUSDT','i','ONE_WAY',0,"
+                "'a','c','PROVEN')", (f"m{i}", t, t))
+        conn.execute("INSERT INTO runtime.capital_reservations VALUES(%s),('c3')",
+                     (generations[3],))
+        # Two different non-FK owners pin generation IDs, even without identity fields.
+        conn.execute("INSERT INTO runtime.position_lifecycle_events(exact_ids) "
+                     "VALUES(jsonb_build_object('account_generation_id',%s::text))",
+                     (generations[4],))
+        conn.execute("INSERT INTO runtime.lifecycle_faults(payload) "
+                     "VALUES(jsonb_build_object('recovery_generation_id',%s::text))",
+                     (generations[5],))
+        # The prefilter is only a necessary literal prefix, never a replacement
+        # for regex extraction of exact tokens in any of the known JSON sources.
+        conn.execute("INSERT INTO strategy_exit.exit_observations(attributes,source_refs) "
+                     "VALUES (jsonb_build_object('nested',%s::text),NULL),"
+                     "(NULL,jsonb_build_array(%s::text)),('{}','[]')",
+                     ('prefix ' + generations[3] + ' / ' + generations[4], 'bad acctgen-xyz'))
+        params = M.parameters("generation", datetime.fromtimestamp(700, UTC),
+                              datetime.fromtimestamp(700, UTC), 100, None)
+        optimized = M.page_sql("generation")
+        start = optimized.index(" UNION SELECT match[1] FROM")
+        end = optimized.index("),\n      scopes AS MATERIALIZED", start)
+        original_pins = "".join(
+            f" UNION SELECT match[1] FROM {table} b "
+            f"CROSS JOIN LATERAL regexp_matches(b.{column}::text,"
+            f"'({M.GENERATION_ID_PATTERN})','g') AS match"
+            for table, column in M.GENERATION_JSON_REFERENCES
+        )
+        original = optimized[:start] + original_pins + optimized[end:]
+        assert original != optimized
+        assert conn.execute(optimized, params).fetchall() == conn.execute(
+            original, params).fetchall()
+        conn.execute("INSERT INTO strategy_entry.entry_decisions(position_mode_state_ref) "
+                     "VALUES('m4')")
+        conn.execute(M.CAPACITY_TRIGGER_FUNCTION)
+        conn.execute(M.CAPACITY_TRIGGER_DEF)
+        conn.execute(
+            "ALTER TABLE research_context.dispatcher_v2_event_links "
+            "ADD FOREIGN KEY(capacity_snapshot_id) "
+            "REFERENCES dispatcher_v2.trading_capacity_snapshots(capacity_snapshot_id)")
+        for name, column in (M.MODE_REFERENCES[i] for i in (0, 1, 3, 5)):
+            conn.execute(f"ALTER TABLE {name} ADD FOREIGN KEY({column}) "
+                         "REFERENCES runtime.position_mode_states(position_mode_state_ref)")
+        for family in M.SPECS:
+            M.schema_guard(conn, family)
+        # A changed trigger is not a candidate for blanket suppression.
+        with pytest.raises(RuntimeError, match="TRIGGER_CONTRACT"), conn.transaction():
+            conn.execute("ALTER TABLE dispatcher_v2.trading_capacity_snapshots "
+                         "DISABLE TRIGGER trading_capacity_snapshots_immutable")
+            M.schema_guard(conn, "capacity")
+        M.schema_guard(conn, "capacity")
+        cutoff = datetime.fromtimestamp(700, UTC)
+        for family, expected in (("generation", (generations[2],)),
+                                 ("capacity", ("c2", "c4", "c5")),
+                                 ("mode", ("m2", "m5"))):
+            batch, rows = M.make_batch(
+                conn, family, cutoff=cutoff, before=cutoff, limit=100,
+                instrument="LTCUSDT" if family == "mode" else None)
+            assert len(rows) == 6
+            assert batch.candidate_ids == expected
+            spec = M.SPECS[family]
+            get_ids = f"SELECT {spec.key} FROM {spec.table} ORDER BY {spec.key}"
+            original = conn.execute(get_ids).fetchall()
+            # A post-write denial rolls back the exact DELETE and trigger change.
+            gate = FixtureGate(fail_after=True)
+            with pytest.raises(RuntimeError, match="FIXTURE_DENIED_AFTER"), conn.transaction():
+                M._apply_locked(conn, batch, gate)
+            assert conn.execute(get_ids).fetchall() == original
+            M.schema_guard(conn, family)
+            assert gate.attempts == [batch]
+            gate = FixtureGate()
+            with conn.transaction():
+                assert M._apply_locked(conn, batch, gate) == len(expected)
+            assert conn.execute(get_ids).fetchall() == [
+                r for r in original if r[0] not in expected
+            ]
+            assert gate.phases == ["locked", "after"] and gate.attempts == [batch]
+            M.schema_guard(conn, family)
+        raise RuntimeError("ROLLBACK_FIXTURE")
+
+
+def test_postgres_nowait_retry_releases_partial_locks(monkeypatch):
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.errors import LockNotAvailable
+
+    suffix = uuid4().hex
+    a = sql.Identifier("public", "retention_lock_a_" + suffix)
+    b = sql.Identifier("public", "retention_lock_b_" + suffix)
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        psycopg.connect(dsn, autocommit=True) as observer,
+        psycopg.connect(dsn, autocommit=True) as blocker,
+    ):
+        for name in (a, b):
+            conn.execute(sql.SQL("CREATE TABLE {} (id int)").format(name))
+        try:
+            blocker.execute("BEGIN")
+            blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
+            attempts = []
+            waits = []
+
+            def acquire():
+                attempts.append(1)
+                for name in (a, b):
+                    conn.execute(sql.SQL("LOCK TABLE {} IN SHARE MODE NOWAIT").format(name))
+
+            def release_and_check(seconds):
+                waits.append(seconds)
+                with observer.transaction():
+                    observer.execute(sql.SQL(
+                        "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(a))
+                blocker.execute("ROLLBACK")
+
+            monkeypatch.setattr(M.time, "sleep", release_and_check)
+            with conn.transaction():
+                M._acquire_lock_set(conn, acquire)
+                assert len(attempts) == 2 and len(waits) == 1
+                for name in (a, b):
+                    with pytest.raises(LockNotAvailable), observer.transaction():
+                        observer.execute(sql.SQL(
+                            "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(name))
+
+            blocker.execute("BEGIN")
+            blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
+            monkeypatch.setattr(M, "LOCK_ATTEMPTS", 2)
+            monkeypatch.setattr(M.time, "sleep", lambda _: None)
+            attempts.clear()
+            with pytest.raises(LockNotAvailable), conn.transaction():
+                M._acquire_lock_set(conn, acquire)
+            assert len(attempts) == 2
+            with observer.transaction():
+                observer.execute(sql.SQL(
+                    "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(a))
+        finally:
+            if blocker.info.transaction_status != 0:
+                blocker.execute("ROLLBACK")
+            for name in (a, b):
+                conn.execute(sql.SQL("DROP TABLE {}").format(name))

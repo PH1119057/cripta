@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "operations/infrastructure"))
 
 from component_release_exit_unit_spec import (  # noqa: E402
+    build_exit_dependency_binding,
     build_exit_unit_candidate,
     check_protected_exit_parent_plan,
 )
@@ -229,6 +230,68 @@ class ExitPinnedUnitContractTests(unittest.TestCase):
         case["/srv/cripta/runtime/components"] = dict(base["/srv"])
         with self.assertRaises(ValueError):
             check_protected_exit_parent_plan(case)
+
+
+
+
+class ExitSealedDependencyContractTests(unittest.TestCase):
+    def prior(self):
+        return build_exit_unit_candidate(
+            source_unit=SOURCE_UNIT.read_text(encoding="utf-8"),
+            component_commit=SOURCE_COMMIT, component_lock_sha256=LOCK_SHA,
+            source_compatibility_commit=SOURCE_COMPAT_COMMIT,
+        )["unit_text"].encode("ascii")
+
+    def binding(self, prior, **patch):
+        values = dict(
+            prior=prior, prior_unit_sha256=hashlib.sha256(prior).hexdigest(),
+            component_commit=SOURCE_COMMIT, source_compatibility_commit=SOURCE_COMPAT_COMMIT,
+            dependency_digest="d" * 64,
+        )
+        return build_exit_dependency_binding(**{**values, **patch})
+
+    def test_exact_delta_preserves_separate_source_and_component_identities(self):
+        old = self.prior()
+        root = "/srv/cripta/components/exit/releases/" + SOURCE_COMMIT
+        bundle = "/srv/cripta/components/dependencies/" + "d" * 64
+        path = ("Environment=PYTHONPATH=" + root + "/src:"
+                + root + "/operations/connectivity").encode()
+        entry = root + "/operations/connectivity/universal_exit_consumer.py"
+        prior_exec = ("ExecStart=" + root + "/.venv/bin/python " + entry).encode()
+        expected = old.replace(path + b"\n", path + (
+            ":" + bundle + "/usr/lib/python3.12/site-packages\n").encode()).replace(
+            prior_exec + b"\n",
+            ("ExecStart=" + bundle + "/usr/bin/python -B -S -P " + entry + "\n").encode(),
+        )
+        self.assertEqual(self.binding(old), expected)
+        self.assertIn(("Environment=CRIPTA_RELEASE_COMMIT=" + SOURCE_COMPAT_COMMIT).encode(),
+                      expected)
+        self.assertIn(("Environment=CRIPTA_EXIT_COMPONENT_COMMIT=" + SOURCE_COMMIT).encode(),
+                      expected)
+
+    def test_rejects_wrong_digest_or_ambiguous_prior_even_with_matching_hash(self):
+        old = self.prior()
+        for patch in (
+            {"prior_unit_sha256": "f" * 64},
+            {"component_commit": "b" * 40},
+            {"source_compatibility_commit": "b" * 40},
+            {"dependency_digest": "../unsafe"},
+        ):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.binding(old, **patch)
+        for changed in (
+            old + b"ExecStart=/bin/false\n",
+            old + b"Environment=CRIPTA_RELEASE_COMMIT=" + b"f" * 40 + b"\n",
+            old.replace(b"Environment=PYTHONPATH=", b"Environment=UNKNOWN_PATH="),
+            old.replace(b"WorkingDirectory=", b"ReadWritePaths="),
+        ):
+            with self.subTest(changed=changed[-120:]), self.assertRaises(ValueError):
+                self.binding(changed)
+
+    def test_candidate_cannot_be_used_as_prior(self):
+        candidate = self.binding(self.prior())
+        with self.assertRaisesRegex(ValueError, "EXIT_DEPENDENCY_PRIOR_UNIT"):
+            self.binding(candidate)
 
 
 if __name__ == "__main__":

@@ -473,6 +473,102 @@ def test_market_source_whole_unit_successor_preserves_all_other_bytes():
         )
 
 
+def test_market_source_dependency_binding_preserves_source_and_all_non_exec_bytes():
+    commit, digest = "a" * 40, "d" * 64
+    root = runtime.component_release_root("MARKET_SOURCE", commit)
+    bundle = root.parents[2] / "dependencies" / digest
+    old = _market_source_unit(commit)
+    candidate = runtime.market_source_dependency_binding(old, commit, digest)
+    old_exec = next(line for line in old.splitlines() if line.startswith(b"ExecStart="))
+    new_exec = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={commit} "
+        f"PYTHONPATH={root}/src:{root}:{bundle / 'usr/lib/python3.12/site-packages'} "
+        f"{bundle / 'usr/bin/python'} -B -S -P "
+        f"{root}/operations/monitoring/native_public_trade_source.py"
+    ).encode()
+    assert candidate == old.replace(old_exec, new_exec)
+    assert b".venv/bin/python" not in candidate
+
+
+@pytest.mark.parametrize("fault", ["digest", "source", "second_exec", "path", "cwd"])
+def test_market_source_dependency_binding_rejects_ambiguous_prior(fault):
+    commit, digest = "a" * 40, "d" * 64
+    old = _market_source_unit(commit)
+    if fault == "digest":
+        digest = "../unsafe"
+    elif fault == "source":
+        commit = "b" * 40
+    elif fault == "second_exec":
+        old += b"ExecStart=/bin/false\n"
+    elif fault == "path":
+        old = old.replace(b"Environment=PYTHONPATH=", b"Environment=FOREIGN_PATH=")
+    else:
+        old = old.replace(b"WorkingDirectory=", b"ReadWritePaths=")
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_DEPENDENCY"):
+        runtime.market_source_dependency_binding(old, commit, digest)
+
+
+def test_native_dependency_full_unit_reuses_exact_stop_scope(monkeypatch):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    commit, digest = "a" * 40, "d" * 64
+    old = _market_source_unit(commit)
+    candidate = runtime.market_source_dependency_binding(old, commit, digest)
+    stopped = []
+    args = dict(
+        component="MARKET_SOURCE", commit=commit, prior_commit=commit,
+        old=old, new=candidate, previous_running=True, dependency_digest=digest,
+        preflight=lambda: {}, loaded_check=lambda *_: None, signed_check=None,
+        neighbor_check=lambda _: None, scope_check=lambda: None,
+        stopped_check=lambda: stopped.append(True),
+        before_stop_check=lambda: stopped.append("captured"),
+    )
+    actor = runtime.FullUnitComponentBindings(**args)
+    assert len(actor.bindings) == 1
+    assert actor.bindings[0].candidate == candidate
+    assert actor.bindings[0].prior == old
+    actor._state = lambda _: {"ActiveState": "inactive", "MainPID": "0"}
+    actor.prove_stopped()
+    assert stopped == [True]
+    stopped.clear()
+    monkeypatch.setattr(actor, "_verify_stop_scope", lambda: None)
+    monkeypatch.setattr(actor, "_ctl", lambda *_: stopped.append("stop"))
+    actor.stop_owned()
+    assert stopped == ["captured", "stop"]
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_DEPENDENCY_PRESTOP_PROOF"):
+        runtime.FullUnitComponentBindings(**{**args, "before_stop_check": None})
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_DEPENDENCY_UNIT_DELTA"):
+        runtime.FullUnitComponentBindings(**{**args, "new": candidate + b"Restart=no\n"})
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_DEPENDENCY_SCOPE"):
+        runtime.FullUnitComponentBindings(**{**args, "prior_commit": "b" * 40})
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_SOURCE_PROOF_REQUIRED"):
+        runtime.FullUnitComponentBindings(**{**args, "stopped_check": None})
+
+
+def test_native_dependency_capture_failure_prevents_physical_stop(monkeypatch):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    commit, digest = "a" * 40, "d" * 64
+    old = _market_source_unit(commit)
+    calls = []
+
+    def capture():
+        calls.append("capture")
+        raise RuntimeError("EPOCH_JOURNAL_UNVERIFIED")
+
+    actor = runtime.FullUnitComponentBindings(
+        component="MARKET_SOURCE", commit=commit, prior_commit=commit,
+        old=old, new=runtime.market_source_dependency_binding(old, commit, digest),
+        previous_running=True, dependency_digest=digest,
+        preflight=lambda: {}, loaded_check=lambda *_: None, signed_check=None,
+        neighbor_check=lambda _: None, scope_check=lambda: None,
+        stopped_check=lambda: None, before_stop_check=capture,
+    )
+    monkeypatch.setattr(actor, "_verify_stop_scope", lambda: None)
+    monkeypatch.setattr(actor, "_ctl", lambda *_: calls.append("stop"))
+    with pytest.raises(RuntimeError, match="EPOCH_JOURNAL_UNVERIFIED"):
+        actor.stop_owned()
+    assert calls == ["capture"]
+
+
 @pytest.fixture
 def native_full_unit(monkeypatch):
     monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)

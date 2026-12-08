@@ -318,7 +318,8 @@ def publication_age_wait(status: dict[str, Any], *, session: str, producer: str,
 def validate_stopped_predecessor(
     snapshot: dict[str, Any], initial: dict[str, Any], receipt: dict[str, Any],
     status: dict[str, Any], *, session: str, producer: str, payload: str,
-    accepted_at: datetime,
+    accepted_at: datetime, bootstrap_payload: str | None = None,
+    start_intent_at: str | None = None, historical_terminal: bool = False,
 ) -> None:
     """Historical acceptance plus current stopped-owner evidence, not READY.
 
@@ -330,9 +331,14 @@ def validate_stopped_predecessor(
     """
     identity = receipt.get("identity")
     seconds = receipt.get("stability_seconds")
-    require(receipt.get("state") == "OBSERVER_FRESH_GENERATION_PASS"
-            and receipt.get("selected_commit") == receipt.get("loaded_commit") == payload
-            and receipt.get("source_session") == session and receipt.get("producer") == producer
+    repeated = bootstrap_payload is not None
+    require((receipt.get("state") == "OBSERVER_RETAINED_RESUME_PASS"
+             and receipt.get("installed_commit") == receipt.get("loaded_commit") == payload
+             and receipt.get("session") == session
+             if repeated else receipt.get("state") == "OBSERVER_FRESH_GENERATION_PASS"
+             and receipt.get("selected_commit") == receipt.get("loaded_commit") == payload
+             and receipt.get("source_session") == session)
+            and receipt.get("producer") == producer
             and receipt.get("neighbors_unchanged") is True
             and receipt.get("financial_mutation") is False
             and isinstance(identity, dict) and identity.get("commit") == payload
@@ -340,9 +346,11 @@ def validate_stopped_predecessor(
             and type(identity.get("start_ticks")) is int and identity["start_ticks"] > 0
             and type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 1800,
             "SUCCESSOR_PREDECESSOR_RECEIPT")
-    cutover = stamp(receipt["cutover"])
+    cutover = stamp(receipt["original_cutover"] if repeated else receipt["cutover"])
+    require(not repeated or isinstance(start_intent_at, str), "SUCCESSOR_PREDECESSOR_CLOCK")
+    start = stamp(start_intent_at) if start_intent_at is not None else cutover
     require(accepted_at.utcoffset() == timedelta(0)
-            and accepted_at >= cutover + timedelta(seconds=seconds),
+            and start >= cutover and accepted_at >= start + timedelta(seconds=seconds),
             "SUCCESSOR_PREDECESSOR_CLOCK")
     require(initial["source"] == [session, producer, "ACTIVE"]
             and receipt["history"] == initial["history"]
@@ -350,6 +358,10 @@ def validate_stopped_predecessor(
             "SUCCESSOR_PREDECESSOR_HISTORY")
     require(snapshot["owner_count"] == snapshot["observer_locks"] == 0
             and not snapshot["owner_pids"], "SUCCESSOR_PREDECESSOR_OWNER")
+    # An exact historical GAP is NOT an accepted current source. Only the
+    # separate fresh-generation route may use it to validate a stopped owner.
+    require(snapshot["source"] == [session, producer, "GAP" if historical_terminal else "ACTIVE"],
+            "SUCCESSOR_PREDECESSOR_SOURCE")
     # The terminal R06 exact-seed failure deliberately publishes epoch_id=None,
     # zero active strategies and the explicit no-order fault scope. It does
     # not establish session identity; the protected receipt and current
@@ -357,8 +369,15 @@ def validate_stopped_predecessor(
     symbols = status.get("symbols")
     terminal_seed_fault = (
         "observer_epoch_id" in status and status["observer_epoch_id"] is None
-        and status.get("reason")
-        == "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING"
+        and (
+            status.get("reason") in (
+                "R06_PG_ONLY_BLOCKED:R06ResumeBlocked:R06_GEOMETRY_EXACT_SEED_MISSING",
+                "R06_PG_ONLY_BLOCKED:P90ScopedConsumerBlocked:"
+                "P90_SCOPED_PUBLICATION_STALE_BEFORE_DECISION",
+            )
+            or historical_terminal and status.get("reason") ==
+            "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
+        )
         and status.get("fact_source_id") == "ms-bybit-mainnet-public-v1"
         and type(status.get("active_strategies")) is int and status["active_strategies"] == 0
         and isinstance(symbols, list) and len(symbols) == len(SYMBOLS)
@@ -378,4 +397,5 @@ def validate_stopped_predecessor(
     require(validate_sample(
         snapshot, initial, previous, session=session, producer=producer, payload=payload,
         cutover=cutover, startup=True, contained=True, technical_retained=True,
+        bootstrap_payload=bootstrap_payload, historical_terminal=historical_terminal,
     ), "SUCCESSOR_PREDECESSOR_PROGRESS")

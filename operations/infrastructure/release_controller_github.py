@@ -1,9 +1,9 @@
 """Public GitHub evidence collector for bounded Release Controller (#288).
 
-No GitHub credential is required: the canonical repository is public. The
-collector never writes to GitHub. Owner authorization is a machine-readable
-comment in the fixed approval-ledger Issue #291, authenticated by GitHub user
-metadata and rechecked locally before any server mutation.
+The canonical repository is public. An optional root-only, fine-grained
+read credential raises the API quota without granting deployment authority.
+The collector never writes to GitHub. Authentication does not replace any
+source, CI, release authorization or operation-ledger gate.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ APPROVAL_PREFIX = "CRIPTA_RELEASE_REQUEST_V1\n"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_PAGES = 20
+_GITHUB_PAT = Path("/etc/cripta/release-controller-github.pat")
 
 
 class GitHubEvidenceError(RuntimeError):
@@ -91,12 +92,81 @@ def _github_headers(headers: Any) -> tuple[str | None, float, str]:
         if not math.isfinite(delay):
             delay = 0
     code = "rate_limit_error" if headers.get("X-RateLimit-Remaining") == "0" else ""
+    if code:
+        reset = headers.get("X-RateLimit-Reset")
+        if isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset):
+            delay = max(delay, int(reset) - time.time() + 1)
     return request_id, max(0, delay), code
+
+
+def _github_http_error(exc: urllib.error.HTTPError) -> ToolResult:
+    """Classify provider quota exhaustion without persisting the raw error body."""
+    request_id, delay, code = _github_headers(exc.headers)
+    if exc.code in (403, 429) and request_id:
+        try:
+            raw = exc.read(8193)
+            body = json.loads(raw) if len(raw) <= 8192 else {}
+            message = body.get("message", "") if isinstance(body, dict) else ""
+        except (OSError, ValueError, UnicodeError):
+            message = ""
+        if isinstance(message, str):
+            normalized = message.lower()
+            if code == "rate_limit_error" and normalized.startswith("api rate limit exceeded"):
+                reset = exc.headers.get("X-RateLimit-Reset") if exc.headers is not None else None
+                if isinstance(reset, str) and re.fullmatch(r"[0-9]{1,12}", reset):
+                    code = "github_primary_rate_limit"
+            elif "secondary rate limit" in normalized:
+                code = "github_secondary_rate_limit"
+                delay = max(delay, 60.0)
+    return ToolResult(
+        http_status=exc.code, host_reached="YES", request_id=request_id,
+        retry_after_seconds=delay, code=code,
+    )
+
+
+def _read_github_pat() -> str | None:
+    """Fixed root-only secret source; no environment, CLI, Git or ledger secret."""
+    try:
+        parent = _GITHUB_PAT.parent.lstat()
+        info = _GITHUB_PAT.lstat()
+    except FileNotFoundError:
+        # Legacy unprovisioned installation; never fall back after an HTTP
+        # error or after a malformed/insecure credential has been found.
+        return None
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+            or parent.st_mode & 0o022 or _GITHUB_PAT.parent.resolve() != _GITHUB_PAT.parent
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 0 < info.st_size <= 512):
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_PERMISSIONS")
+    try:
+        fd = os.open(_GITHUB_PAT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                    or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
+                    or opened.st_gid != 0 or stat.S_IMODE(opened.st_mode) != 0o600
+                    or opened.st_nlink != 1):
+                raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_PERMISSIONS")
+            raw = handle.read(513)
+        value = raw.decode("ascii").removesuffix("\n")
+    except (OSError, UnicodeError):
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_UNAVAILABLE") from None
+    if re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,490}", value) is None:
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_FORMAT")
+    return value
+
+
+class _NoAuthenticatedRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a credential, or follow a redirect into a different read."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _get_json_http(
     path: str, params: dict[str, object] | None = None, *,
     observe: Callable[[ToolResult], None] | None = None,
+    read_pat: str | None = None,
 ) -> Any:
     def report(response: ToolResult) -> None:
         if observe is not None:
@@ -116,8 +186,13 @@ def _get_json_http(
         },
         method="GET",
     )
+    if read_pat is not None:
+        request.add_unredirected_header("Authorization", "Bearer " + read_pat)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        response_context = (urllib.request.build_opener(_NoAuthenticatedRedirect()).open(
+            request, timeout=10,
+        ) if read_pat is not None else urllib.request.urlopen(request, timeout=10))
+        with response_context as response:
             request_id, delay, code = _github_headers(getattr(response, "headers", None))
             if response.status != 200:
                 report(ToolResult(
@@ -127,11 +202,10 @@ def _get_json_http(
                 raise GitHubEvidenceError(f"GITHUB_HTTP_{response.status}")
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        request_id, delay, code = _github_headers(exc.headers)
-        report(ToolResult(
-            http_status=exc.code, host_reached="YES", request_id=request_id,
-            retry_after_seconds=delay, code=code,
-        ))
+        outcome = _github_http_error(exc)
+        report(outcome)
+        if outcome.code in _GITHUB_RATE_LIMIT_CODES:
+            raise GitHubEvidenceError("GITHUB_RATE_LIMIT_DEFERRED") from exc
         raise GitHubEvidenceError(f"GITHUB_HTTP_{exc.code}") from exc
     except urllib.error.URLError as exc:
         report(ToolResult(code="network_error"))
@@ -152,24 +226,30 @@ def _get_json_http(
 
 
 def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+    read_pat = _read_github_pat()
     ledger = configured_operation_ledger()
+    auth = read_pat is not None
+    auth_kwargs = {"read_pat": read_pat} if auth else {}
     if ledger is None:
-        return _get_json_http(path, params)
+        return _get_json_http(path, params, **auth_kwargs)
     payload = {"method": "GET", "path": path, "params": params or {}}
     safe, _ = _redact(payload)
     operation = OperationSpec(
-        logical_id="github-get:" + _digest(safe),
+        logical_id=("github-auth-get:" if auth else "github-get:") + _digest(safe),
         tool="urllib.request.urlopen", surface="github-public-api",
-        actor="root:public-unauthenticated", transport="https", encoding="json",
-        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+        actor="root:github-read-only" if auth else "root:public-unauthenticated",
+        transport="https", encoding="json",
+        credential_ref="release-controller-pat" if auth else "none",
+        side_effect="READ_ONLY", payload=payload,
     )
-    ticket = ledger.begin(operation, fresh_read=True)
+    instruction = ledger.github_retry_instruction(operation)
+    ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
     responses: list[ToolResult] = []
     try:
-        value = _get_json_http(path, params, observe=responses.append)
+        value = _get_json_http(path, params, observe=responses.append, **auth_kwargs)
     except Exception as exc:
         result = responses[-1] if responses else ToolResult(
-            code="internal_error", message=str(exc),
+            code="internal_error", message=type(exc).__name__ if auth else str(exc),
         )
         ledger.finish(operation, ticket["attempt"], result)
         raise
@@ -486,6 +566,7 @@ TERMINAL_RESULTS = frozenset({
     "OUTCOME_UNKNOWN", "COMPLETED",
 })
 RETRY_DELAYS = (10, 30, 60, 120, 300)
+_GITHUB_RATE_LIMIT_CODES = frozenset({"github_primary_rate_limit", "github_secondary_rate_limit"})
 _HASH256 = re.compile(r"[0-9a-f]{64}\Z")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_.:@/+-]{1,192}\Z")
 _SECRET_KEY = re.compile(
@@ -613,6 +694,96 @@ class OperationSpec:
         }
 
 
+def _public_github_get(operation: OperationSpec) -> bool:
+    payload = operation.payload
+    return (
+        operation.tool == "urllib.request.urlopen"
+        and operation.surface == "github-public-api"
+        and operation.actor == "root:public-unauthenticated"
+        and operation.transport == "https" and operation.encoding == "json"
+        and operation.credential_ref == "none" and operation.side_effect == "READ_ONLY"
+        and isinstance(payload, dict) and set(payload) == {"method", "path", "params"}
+        and payload["method"] == "GET" and isinstance(payload["path"], str)
+        and payload["path"].startswith("/") and "://" not in payload["path"]
+        and "\\" not in payload["path"] and isinstance(payload["params"], dict)
+        and operation.logical_id == "github-get:" + safe_payload_hash(payload)
+        and not operation.identity()["payload_redacted"]
+    )
+
+
+def _authenticated_github_get(operation: OperationSpec) -> bool:
+    # The authenticated route has its own operation ID, never overwrites the
+    # anonymous ledger, and cannot inherit an old owner-retry approval.
+    if (operation.actor != "root:github-read-only"
+            or operation.credential_ref != "release-controller-pat"
+            or operation.logical_id != "github-auth-get:" + safe_payload_hash(operation.payload)):
+        return False
+    return _public_github_get(OperationSpec(
+        logical_id="github-get:" + safe_payload_hash(operation.payload),
+        tool=operation.tool, surface=operation.surface,
+        actor="root:public-unauthenticated", transport=operation.transport,
+        encoding=operation.encoding, credential_ref="none",
+        side_effect=operation.side_effect, payload=operation.payload,
+    ))
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewedGitHubReadRetry:
+    """One explicit owner decision delivered by the sealed management source.
+
+    Never authorizes a mutation, another actor or another request.
+    The existing ledger consumes the only permitted owner retry.
+    """
+
+    operation_id: str
+    exact_path_hash: str
+    attempt: int
+    request_id: str
+    instruction_id: str
+    expires_at: datetime
+
+    @classmethod
+    def parse(cls, raw: str) -> ReviewedGitHubReadRetry:
+        row = json.loads(raw)
+        if (
+            not isinstance(row, dict)
+            or set(row) != {
+                "schema_version", "kind", "operation_id", "exact_path_hash",
+                "attempt", "request_id", "instruction_id", "expires_at_utc",
+            }
+            or type(row["schema_version"]) is not int or row["schema_version"] != 1
+            or row["kind"] != "OWNER_APPROVED_PUBLIC_GITHUB_READ_RETRY"
+            or not all(isinstance(row[k], str) and _HASH256.fullmatch(row[k])
+                       for k in ("operation_id", "exact_path_hash"))
+            or type(row["attempt"]) is not int or row["attempt"] < 1
+        ):
+            raise OperationDenied("GITHUB_OWNER_RETRY_SCHEMA")
+        return cls(
+            row["operation_id"], row["exact_path_hash"], row["attempt"],
+            _id(row["request_id"]), _id(row["instruction_id"]),
+            _parse_time(row["expires_at_utc"]),
+        )
+
+    def verify(self, operation: OperationSpec, attempt: int, instruction: str) -> bool:
+        return (
+            _public_github_get(operation)
+            and operation.operation_id == self.operation_id
+            and operation.identity()["exact_path_hash"] == self.exact_path_hash
+            and attempt == self.attempt and instruction == self.instruction_id
+            and datetime.now(UTC) < self.expires_at
+        )
+
+    def matches(self, operation: OperationSpec, previous: dict[str, Any]) -> bool:
+        return (
+            self.verify(operation, previous["attempt"], self.instruction_id)
+            and previous["result"] == "SECURITY_DENIED"
+            and previous["reason"] == "HTTP_AUTH_DENIED"
+            and previous["http_status"] == 403 and previous["host_reached"] == "YES"
+            and previous["request_id"] == self.request_id
+            and previous["job_id"] is None
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     """Normalized adapter response. Raw message is examined, never journaled."""
@@ -648,6 +819,12 @@ def classify_result(response: ToolResult) -> tuple[str, str]:
         and "permission denied" in message
     ):
         return "SECURITY_DENIED", "EFFECTIVE_ACTOR_DENIED"
+    if (
+        status in (403, 429) and code in _GITHUB_RATE_LIMIT_CODES
+        and response.host_reached == "YES" and response.request_id
+        and response.job_id is None
+    ):
+        return "TOOL_TRANSIENT", "CONFIRMED_GITHUB_RATE_LIMIT"
     if status in (401, 403):
         return "SECURITY_DENIED", "HTTP_AUTH_DENIED"
     if (
@@ -731,6 +908,23 @@ class OperationLedger:
         self.clock = clock
         self.verify_reconciliation = verify_reconciliation
         self.verify_owner_retry = verify_owner_retry
+        self.github_read_retry: ReviewedGitHubReadRetry | None = None
+
+    def set_reviewed_github_retry(self, approval: ReviewedGitHubReadRetry | None) -> None:
+        if approval is not None:
+            if self.verify_owner_retry is not None or self.github_read_retry is not None:
+                raise OperationDenied("GITHUB_OWNER_RETRY_ALREADY_CONFIGURED")
+            self.github_read_retry = approval
+            self.verify_owner_retry = approval.verify
+
+    def github_retry_instruction(self, operation: OperationSpec) -> str | None:
+        approval = self.github_read_retry
+        if approval is None or operation.operation_id != approval.operation_id:
+            return None
+        previous = self.state(operation)
+        if previous is not None and approval.matches(operation, previous):
+            return approval.instruction_id
+        return None
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -873,6 +1067,8 @@ class OperationLedger:
                 elif result == "SECURITY_DENIED":
                     if (
                         owner_instruction is None or owner_used or denied is None
+                        or (self.github_read_retry is not None
+                            and not self.github_read_retry.matches(operation, previous))
                         or previous["retry_budget_remaining"]["owner"] != 1
                         or identity["payload_redacted"]
                         or operation.side_effect == "MUTATION" and not previous["retry_reconciled"]
@@ -945,6 +1141,27 @@ class OperationLedger:
                 budget["transient"] = 0
                 budget["owner"] = int(count == 1 and not record["owner_retry_used"]
                                       and not identity["payload_redacted"])
+            elif (
+                result == "TOOL_TRANSIENT" and reason == "CONFIRMED_GITHUB_RATE_LIMIT"
+                and (_public_github_get(operation) or _authenticated_github_get(operation))
+            ):
+                # A rejected public GET cannot create a job or mutate production.
+                # This exact terminal response is not an unknown outcome.
+                record["provider_code"] = response.code
+                record["reconciliation_sha256"] = _digest({
+                    "kind": ("GITHUB_AUTH_GET_RATE_LIMIT" if _authenticated_github_get(operation)
+                             else "GITHUB_PUBLIC_GET_RATE_LIMIT"),
+                    "operation_id": operation.operation_id, "attempt": attempt,
+                    "request_id": response.request_id, "http_status": response.http_status,
+                    "provider_code": response.code,
+                    "retry_after_seconds": response.retry_after_seconds,
+                })
+                record["reconciled_monotonic_ns"] = now
+                if budget["transient"] > 0:
+                    delay = max(RETRY_DELAYS[len(RETRY_DELAYS) - budget["transient"]],
+                                response.retry_after_seconds)
+                    record["retry_not_before_monotonic_ns"] = now + int(delay * 1e9)
+                    record["retry_reconciled"] = True
             elif result in {"APPLICATION_BLOCKED", "COMPLETED"}:
                 budget["transient"] = 0
                 if result == "COMPLETED" and record["owner_retry_used"]:

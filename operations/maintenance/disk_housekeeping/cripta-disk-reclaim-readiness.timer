@@ -1,0 +1,12 @@
+[Unit]
+Description=CRIPTA disk reclaim readiness scheduling tick
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/disk_reclaim_readiness/deployment.pending
+
+[Timer]
+OnActiveSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Unit=cripta-disk-reclaim-readiness.service
+
+[Install]
+WantedBy=timers.target
