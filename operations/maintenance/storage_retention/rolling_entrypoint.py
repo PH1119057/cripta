@@ -17,7 +17,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v1')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v2')
 CONTROLLER_FILES = tuple('operations/maintenance/'+n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'storage_retention/rolling_binding.py',

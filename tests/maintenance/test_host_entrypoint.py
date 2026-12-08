@@ -301,3 +301,10 @@ def test_rolling_credential_metadata_and_no_fallback(tmp_path, monkeypatch):
     path.symlink_to(tmp_path/'absent')
     with pytest.raises(ReleaseBlocked, match='AUTH_UNAVAILABLE'):
         rolling.read_credential()
+
+
+def test_authenticated_rolling_controller_has_separate_sealed_generation():
+    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+
+    assert rolling.PACKAGE == Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v2')
+    assert len(rolling.CONTROLLER_FILES) == 7
