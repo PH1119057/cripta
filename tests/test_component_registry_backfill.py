@@ -139,3 +139,35 @@ def test_select_exact_accepted_graph_rejects_duplicate_and_missing():
         backfill.select_bindings((a, a), expected)
     with pytest.raises(backfill.BackfillBlocked, match="ACCEPTED_MISSING"):
         backfill.select_bindings((), expected)
+
+def test_initial_plan_rejects_missing_legacy_or_contracts():
+    a = member()
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(a,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+
+
+def test_initial_plan_cannot_promote_legacy_disagreement():
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange, ContractVersion, ProvidedContract, RequiredContract,
+    )
+
+    a, b = member(), member("MARKET_SOURCE", 101)
+    av, bv = a.release(), b.release()
+    v = ContractVersion.parse("1.0.0")
+    req = RequiredContract(av.component_id, av.release_id, "market-input", bv.component_id,
+                           "market-facts", ContractRange(v, ContractVersion.parse("2.0.0")),
+                           "e"*64)
+    provision = ProvidedContract(bv.component_id, bv.release_id, "market-facts", v, "e"*64)
+    lane = (a.component, "market-input")
+    kwargs = dict(generation_id="initial", inventory=(a, b), provided=(provision,),
+                  required=(req,), reviewed_lanes=frozenset({lane}))
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_DIVERGENCE"):
+        backfill.build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+    plan = backfill.build_initial_plan(**kwargs, legacy={lane: "COMPATIBLE"})
+    assert backfill.physical_index(plan, (a, b)) == plan.index
+    kwargs["provided"] = ()
+    with pytest.raises(backfill.BackfillBlocked, match="REQUIRED_INPUT_BLOCKED"):
+        backfill.build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})

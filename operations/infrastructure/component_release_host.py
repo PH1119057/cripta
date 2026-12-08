@@ -1253,8 +1253,16 @@ def _load_registry_writer(
     loaded = []
     try:
         for name, data in (*sources, host_source):
-            _need(name not in sys.modules and 0 < len(data) <= 1024*1024,
-                  "REGISTRY_MODULE_IDENTITY")
+            _need(0 < len(data) <= 1024*1024, "REGISTRY_MODULE_IDENTITY")
+            if name == host_source[0] and name in sys.modules:
+                # Backfill uses the existing verified dependency adapter first.
+                # Reuse only that exact protected module, never an arbitrary import.
+                path = closure / (name + ".py")
+                _protected(path)
+                _need(Path(sys.modules[name].__file__).resolve() == path
+                      and path.read_bytes() == data, "REGISTRY_MODULE_IDENTITY")
+                continue
+            _need(name not in sys.modules, "REGISTRY_MODULE_IDENTITY")
             module = types.ModuleType(name)
             module.__file__ = str(closure / (name.rsplit(".", 1)[-1] + ".py"))
             sys.modules[name] = module
@@ -1279,6 +1287,55 @@ def _load_registry_writer(
         for name in reversed(loaded):
             sys.modules.pop(name, None)
         raise
+
+
+def _collect_registry_inventory(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    """Read-only backfill helper inside the existing verified management closure.
+
+    No selector or standalone privileged command is introduced. The controller
+    must separately admit the complete reviewed contract graph and legacy
+    shadow probes before registry preparation/activation.
+    """
+    closure = Path(__file__).resolve().parent
+    _need(os.geteuid() == 0 and closure.parent == state_root
+          and closure.name.startswith("component-verified-"), "REGISTRY_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    source_check()
+    name = "component_registry_backfill"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024*1024, "REGISTRY_MODULE_BOUNDS")
+    if name in sys.modules:
+        module = sys.modules[name]
+        _protected(path)
+        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+              "REGISTRY_MODULE_IDENTITY")
+        stage = sys.modules["component_dependency_prepare"]
+        for dependency in ("component_dependency_prepare", "component_dependency_closure"):
+            verified = closure / (dependency + ".py")
+            _protected(verified)
+            _need(Path(sys.modules[dependency].__file__).resolve() == verified
+                  and verified.read_bytes() == git_bytes(
+                      "show", reviewed_main + ":operations/infrastructure/" + dependency + ".py",
+                  ), "REGISTRY_MODULE_IDENTITY")
+    else:
+        stage = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
+        compile(data, name, "exec")
+        _write(path, data, 0, 0o400)
+        module = importlib.import_module(name)
+        _need(Path(module.__file__).resolve() == path, "REGISTRY_MODULE_IDENTITY")
+    return module.collect_inventory(
+        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        lock_path=lock_path, lock_fd=lock_fd,
+    )
 
 
 def _verify_prior_successor(

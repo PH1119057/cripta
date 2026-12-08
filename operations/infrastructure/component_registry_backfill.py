@@ -197,13 +197,51 @@ def compare_shadow(
     return tuple(sorted(key for key in reviewed_lanes if decisions[key] != legacy[key]))
 
 
-def _protected_read(path: Path, maximum: int = _MAX_JOURNAL) -> bytes:
+def build_initial_plan(
+    *, generation_id: str, inventory: tuple[PhysicalMember, ...],
+    provided: tuple[Any, ...], required: tuple[Any, ...],
+    reviewed_lanes: frozenset[tuple[str, str]], legacy: Mapping[tuple[str, str], str],
+) -> Any:
+    """Construct the initial candidate only after independent shadow comparison.
+
+    accepted_at is the controller's durable observation that the component
+    was installed and loaded (not an invented earlier installation time).
+    The caller supplies reviewed endpoint contracts and actual legacy results;
+    this function does not infer either from the physical inventory.
+    """
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from component_registry_writer import build_plan
+
+    inventory_digest(inventory)
+    releases = tuple(member.release() for member in inventory)
+    plan = build_plan(
+        generation_id=generation_id, previous_generation=None,
+        selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                       for release in releases),
+        provided=provided, required=required,
+        installed_at={member.component: member.accepted_at for member in inventory},
+    )
+    need(not compare_shadow(plan, legacy, reviewed_lanes), "SHADOW_DIVERGENCE")
+    need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
+         "REQUIRED_INPUT_BLOCKED")
+    physical_index(plan, inventory)
+    return plan
+
+
+def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
+                    allow_empty: bool = False) -> bytes:
     from component_release_host import _protected
 
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        # Reading may legitimately change atime; it must not change bytes/owner.
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
     info = _protected(path)
-    need(0 < info.st_size <= maximum, "FILE_BOUNDS")
+    need((0 if allow_empty else 1) <= info.st_size <= maximum, "FILE_BOUNDS")
     raw = path.read_bytes()
-    need(len(raw) == info.st_size and _protected(path) == info, "FILE_DRIFT")
+    need(len(raw) == info.st_size and identity(_protected(path)) == identity(info),
+         "FILE_DRIFT")
     return raw
 
 
@@ -285,7 +323,7 @@ def _verify_git_inventory(
     files = archive_files(git_bytes("archive", "--format=tar", commit, "--", *sorted(inventory)))
     need(set(files) == set(inventory), "SOURCE_SET")
     for name, data in files.items():
-        need(digest(data) == inventory[name] and _protected_read(root / name) == data,
+        need(digest(data) == inventory[name] and _protected_read(root / name, allow_empty=True) == data,
              "SOURCE_BYTES")
 
 
@@ -319,7 +357,7 @@ def _simple_artifact(
     need(manifest.get("local_sources", {}) == {name: digest(data) for name, data in local.items()},
          "SIMPLE_SOURCE_SET")
     for name, data in local.items():
-        need(_protected_read(root / name) == data
+        need(_protected_read(root / name, allow_empty=True) == data
              and git_bytes("show", baseline + ":" + name) == data, "SIMPLE_SOURCE")
     files = set(local) | {owner.script_name, "COMPONENT_MANIFEST.json"}
     if owner.component in stage._TRADING_ENTRY_OWNERS:
