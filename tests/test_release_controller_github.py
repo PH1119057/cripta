@@ -464,7 +464,7 @@ def test_auth_get_uses_distinct_non_secret_ledger_identity(tmp_path, monkeypatch
     def read(path, params=None, *, observe=None, read_pat=None):
         seen.append((path, read_pat))
         observe(github.ToolResult(http_status=200, host_reached="YES",
-                                  request_id="abc", returncode=0))
+                                  request_id="abc", returncode=0, output_valid=True))
         return {"sha": TARGET}
     monkeypatch.setattr(github, "_get_json_http", read)
     try:
