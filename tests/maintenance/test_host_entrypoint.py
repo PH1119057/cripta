@@ -307,4 +307,4 @@ def test_authenticated_rolling_controller_has_separate_sealed_generation():
     from operations.maintenance.storage_retention import rolling_entrypoint as rolling
 
     assert rolling.PACKAGE == Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v2')
-    assert len(rolling.CONTROLLER_FILES) == 7
+    assert rolling.CONTROLLER_FILES[-1] == 'operations/maintenance/storage_retention/rolling_entrypoint.py'
