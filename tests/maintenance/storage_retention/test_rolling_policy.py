@@ -81,3 +81,24 @@ def test_reviewed_refresh_pointer_preserves_policy_scope(tmp_path, monkeypatch):
     current['coverage_before'] = datetime(2026, 12, 5, tzinfo=UTC).isoformat()
     with pytest.raises(RuntimeError, match='REGRESSION'):
         Policy.effective_archive(tmp_path, policy)
+
+
+def test_generation_refinement_does_not_expand_sealed_scope():
+    from dataclasses import replace
+
+    p, review = policy_values()
+    scope = Policy.decode(p, review, 'c'*40).scopes[0]
+    now = datetime(2026, 12, 8, tzinfo=UTC)
+    cursor = scope.first(now)
+    assert scope.page_limits() == (100, 32)
+    assert scope.covers(replace(cursor, limit=32), now)
+    assert not scope.covers(replace(cursor, limit=33), now)
+    assert not scope.covers(replace(cursor, limit=128), now)
+    assert replace(scope, limit=1000).page_limits() == (1000, 128, 32)
+    assert replace(scope, limit=16).page_limits() == (16,)
+    assert not scope.covers(replace(cursor, cutoff=now, before=now, limit=32), now)
+    for family, instrument in [('capacity', None), ('mode', 'LTCUSDT'),
+                               ('reconciliation', None)]:
+        other = replace(scope, family=family, instrument=instrument)
+        assert other.page_limits() == (100,)
+        assert not other.covers(replace(other.first(now), limit=32), now)
