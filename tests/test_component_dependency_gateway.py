@@ -5,15 +5,16 @@ from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
-import component_dependency_gateway as adapter  # noqa: E402
-from component_release_runtime import gateway_dependency_binding  # noqa: E402
-from bybit_workbench.gateway_dependency_binding import (  # noqa: E402
+from bybit_workbench.gateway_dependency_binding import (
     dashboard_command,
     loader_argv,
     operator_command,
     unit_bytes,
 )
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+import component_dependency_gateway as adapter  # noqa: E402
+from component_release_runtime import gateway_dependency_binding  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = Path("/srv/cripta/components/gateway/releases")
