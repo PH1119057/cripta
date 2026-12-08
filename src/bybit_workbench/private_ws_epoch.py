@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from bybit_workbench.private_ws_subscriptions import PRIVATE_TOPICS
+
 # Owner-approved technical WS liveness only; keep this credential-local
 # module independent of the service recovery planner.
 TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS = 60
