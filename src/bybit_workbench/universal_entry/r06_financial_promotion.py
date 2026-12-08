@@ -38,7 +38,6 @@ from .p90l90_real_source_compatibility import (
     inspect_r06_checkpoint_writers,
 )
 from .p90l90_strategy_embargo import StrategyHardStopEmbargoPolicy
-from .r06_directed_input import DirectedCheckpointBlocked, DirectedCheckpointInput
 from .r07_publication_provenance import require_r07_publication_provenance
 from .registry import ActivePlanRegistry
 from .runtime_loader import load_active_strategy_bundles
@@ -320,8 +319,6 @@ def _r06_checkpoint(
     bundle: Any,
     loaded_release_commit: str,
     lock: bool,
-    directed_checkpoint: DirectedCheckpointInput | None = None,
-    gateway: bool = False,
 ) -> tuple[str, int, int, int]:
     suffix = " FOR SHARE OF cp" if lock else ""
     rows = connection.execute(
@@ -346,17 +343,7 @@ def _r06_checkpoint(
     ):
         raise R06FinancialPromotionBlocked("R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT")
     checkpoint_writer = str(row[6])
-    if directed_checkpoint is not None:
-        try:
-            directed_checkpoint.verify_checkpoint(
-                connection, bundle=bundle, row=row, gateway=gateway,
-            )
-        except (DirectedCheckpointBlocked, ValueError) as exc:
-            code = str(exc) if isinstance(exc, DirectedCheckpointBlocked) else (
-                "BLOCKED_INPUT_CONTRACT:r06-checkpoint:CONSUMER_IDENTITY"
-            )
-            raise R06FinancialPromotionBlocked(code) from exc
-    elif checkpoint_writer != loaded_release_commit:
+    if checkpoint_writer != loaded_release_commit:
         _compatible_checkpoint_writers(
             connection,
             loaded_release_commit=loaded_release_commit,
@@ -372,7 +359,6 @@ def sync_disarmed_baseline(
     account_connector_id: str,
     loaded_release_commit: str,
     now: datetime,
-    directed_checkpoint: DirectedCheckpointInput | None = None,
 ) -> str:
     """Tail R06 while mainnet is closed; never create financial Entry facts."""
     del account_connector_id
@@ -387,7 +373,6 @@ def sync_disarmed_baseline(
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
         lock=True,
-        directed_checkpoint=directed_checkpoint,
     )
     connection.execute(
         """INSERT INTO strategy_entry.p90_r06_financial_promotion_checkpoints(
@@ -433,7 +418,6 @@ def require_disarmed_baseline(
     trading_account_id: str,
     loaded_release_commit: str,
     now: datetime,
-    directed_checkpoint: DirectedCheckpointInput | None = None,
 ) -> dict[str, object]:
     route = _route_bundle(connection, trading_account_id=trading_account_id, now=now)
     if route is None:
@@ -444,8 +428,6 @@ def require_disarmed_baseline(
         bundle=bundle,
         loaded_release_commit=loaded_release_commit,
         lock=False,
-        directed_checkpoint=directed_checkpoint,
-        gateway=True,
     )
     row = connection.execute(
         """SELECT strategy_activation_id,strategy_execution_binding_id,
@@ -529,7 +511,6 @@ def promote_next(
     account_connector_id: str,
     loaded_release_commit: str,
     now: datetime,
-    directed_checkpoint: DirectedCheckpointInput | None = None,
 ) -> str:
     """Promote at most one future R06 observation into ordinary REAL admission."""
     route = _route_bundle(connection, trading_account_id=trading_account_id, now=now)
@@ -541,7 +522,6 @@ def promote_next(
     source = _r06_checkpoint(
         connection, bundle=bundle,
         loaded_release_commit=loaded_release_commit, lock=True,
-        directed_checkpoint=directed_checkpoint,
     )
     cursor = connection.execute(
         """SELECT strategy_activation_id,strategy_execution_binding_id,

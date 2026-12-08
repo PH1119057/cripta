@@ -18,8 +18,8 @@ from bybit_workbench.component_compatibility_registry import (
 from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
 from bybit_workbench.p90_component_contracts import r06_checkpoint_requirement
 
-from .p90l90_legacy_strategy import MAIN_ID, SUB_ID
-from .p90l90_real_contract_v3 import VERSION
+from .universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
+from .universal_entry.p90l90_real_contract_v3 import VERSION
 
 _SESSION = re.compile(r"[a-f0-9]{32}\Z")
 _SHA = re.compile(r"[a-f0-9]{40}\Z")
@@ -87,3 +87,38 @@ class DirectedCheckpointInput:
         _need(source_session == session and isinstance(pub_producer, str)
               and _SHA.fullmatch(pub_producer) is not None and pub_producer == active_producer
               and status == "WATERMARKS_ONLY", "R06_PUBLICATION_LINEAGE")
+
+
+def read_directed_checkpoint(
+    connection: Any, *, bundle: Any, directed: DirectedCheckpointInput,
+    lock: bool, gateway: bool = False,
+) -> tuple[str, int, int, int]:
+    """Alternative input reader, outside the frozen legacy consumer inventory.
+
+    Preserve the existing checkpoint row-lock boundary. Do not install this
+    reader as the financial path until the controller and scoped receipt
+    admission are accepted. A rejected input never falls back to the legacy
+    equality/allowlist predicate.
+    """
+    suffix = " FOR SHARE OF cp" if lock else ""
+    rows = connection.execute(
+        """SELECT cp.source_session_id,cp.frame_number,cp.frame_index,
+                  cp.last_publication_id,cp.entry_plan_fingerprint,
+                  cp.exit_plan_fingerprint,cp.consumer_release_commit
+             FROM strategy_entry.p90_scoped_native_consumer_checkpoints cp
+             JOIN analytics.native_public_trade_source_sessions s
+               ON s.source_session_id=cp.source_session_id
+            WHERE cp.strategy_id=%s AND cp.strategy_version=%s
+              AND s.state='ACTIVE'"""
+        + suffix,
+        (bundle.card.strategy_id, bundle.card.strategy_version),
+    ).fetchall()
+    _need(len(rows) == 1, "R06_CURRENT_CHECKPOINT_MISSING")
+    row = rows[0]
+    try:
+        directed.verify_checkpoint(connection, bundle=bundle, row=row, gateway=gateway)
+    except ValueError as exc:
+        raise DirectedCheckpointBlocked(
+            "BLOCKED_INPUT_CONTRACT:r06-checkpoint:CONSUMER_IDENTITY"
+        ) from exc
+    return str(row[0]), int(row[1]), int(row[2]), int(row[3])

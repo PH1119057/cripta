@@ -4,10 +4,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from bybit_workbench.universal_entry.r06_directed_input import DirectedCheckpointInput
-from bybit_workbench.universal_entry.r06_financial_promotion import (
-    R06FinancialPromotionBlocked,
-    _r06_checkpoint,
+from bybit_workbench.p90_r06_directed_input import (
+    DirectedCheckpointBlocked,
+    DirectedCheckpointInput,
+    read_directed_checkpoint,
 )
 
 
@@ -30,11 +30,10 @@ def compare_r06_checkpoint(
     except legacy_blocked as exc:
         legacy_reason = str(exc)
     try:
-        candidate = _r06_checkpoint(
-            connection, bundle=bundle, loaded_release_commit=loaded_release_commit,
-            lock=False, directed_checkpoint=directed,
+        candidate = read_directed_checkpoint(
+            connection, bundle=bundle, lock=False, directed=directed,
         )
-    except R06FinancialPromotionBlocked as exc:
+    except DirectedCheckpointBlocked as exc:
         directed_reason = str(exc)
     return {
         "consumer": directed.consumer.component_id,

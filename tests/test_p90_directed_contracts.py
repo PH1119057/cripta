@@ -25,7 +25,11 @@ from bybit_workbench.p90_component_contracts import (
 from bybit_workbench.universal_entry import r06_financial_promotion as promotion
 from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
-from bybit_workbench.universal_entry.r06_directed_input import DirectedCheckpointInput
+from bybit_workbench.p90_r06_directed_input import (
+    DirectedCheckpointBlocked,
+    DirectedCheckpointInput,
+    read_directed_checkpoint,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 from component_registry_r06_shadow import compare_r06_checkpoint  # noqa: E402
@@ -135,9 +139,9 @@ def test_directed_checkpoint_accepts_selected_writer_preserves_lock(
 
     monkeypatch.setattr(promotion, "_compatible_checkpoint_writers", forbidden)
     db = DB()
-    assert promotion._r06_checkpoint(
-        db, bundle=bundle(strategy), loaded_release_commit=ENTRY, lock=True,
-        directed_checkpoint=selection(component),
+    assert read_directed_checkpoint(
+        db, bundle=bundle(strategy), lock=True,
+        directed=selection(component),
     ) == (SESSION, 100, 2, 45)
     assert "FOR SHARE OF cp" in db.queries[0]
     assert all(q.lstrip().startswith("SELECT") for q in db.queries)
@@ -146,7 +150,7 @@ def test_directed_checkpoint_accepts_selected_writer_preserves_lock(
 @pytest.mark.parametrize(("db", "component", "strategy", "reason"), [
     (DB(writer=ENTRY), "ENTRY_MAIN", MAIN_ID, "R06_CHECKPOINT_PROVIDER_IDENTITY"),
     (DB(producer="9"*40), "ENTRY_MAIN", MAIN_ID, "R06_PUBLICATION_LINEAGE"),
-    (DB(entry="wrong"), "ENTRY_MAIN", MAIN_ID, "CHECKPOINT_IDENTITY_DRIFT"),
+    (DB(entry="wrong"), "ENTRY_MAIN", MAIN_ID, "R06_CHECKPOINT_SHAPE"),
     (DB(), "ENTRY_MAIN", SUB_ID, "R06_CONSUMER_SCOPE"),
     (DB(), "GATEWAY", MAIN_ID, "R06_CONSUMER_SCOPE"),
 ])
@@ -155,35 +159,35 @@ def test_directed_invalid_input_never_falls_back(monkeypatch, db, component, str
         pytest.fail("must not fallback")
 
     monkeypatch.setattr(promotion, "_compatible_checkpoint_writers", forbidden)
-    with pytest.raises(promotion.R06FinancialPromotionBlocked, match=reason):
-        promotion._r06_checkpoint(
-            db, bundle=bundle(strategy), loaded_release_commit=ENTRY, lock=False,
-            directed_checkpoint=selection(component),
+    with pytest.raises(DirectedCheckpointBlocked, match=reason):
+        read_directed_checkpoint(
+            db, bundle=bundle(strategy), lock=False,
+            directed=selection(component),
         )
 
 
 def test_gateway_read_only_scope_and_incompatible_contract():
     db = DB()
-    assert promotion._r06_checkpoint(
-        db, bundle=bundle(), loaded_release_commit=ENTRY, lock=False,
-        directed_checkpoint=selection("GATEWAY"), gateway=True,
+    assert read_directed_checkpoint(
+        db, bundle=bundle(), lock=False,
+        directed=selection("GATEWAY"), gateway=True,
     ) == (SESSION, 100, 2, 45)
     provider = release("ENTRY_OBSERVER", OBSERVER)
     wrong = replace(R06_CHECKPOINT.provides(provider), schema_behavior_digest="0"*64)
-    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="CONTRACT_DIGEST_MISMATCH"):
-        promotion._r06_checkpoint(
-            db, bundle=bundle(), loaded_release_commit=ENTRY, lock=False,
-            directed_checkpoint=selection(provider=provider, supplied=wrong),
+    with pytest.raises(DirectedCheckpointBlocked, match="CONTRACT_DIGEST_MISMATCH"):
+        read_directed_checkpoint(
+            db, bundle=bundle(), lock=False,
+            directed=selection(provider=provider, supplied=wrong),
         )
 
 
 def test_receipt_requirement_drift_rejected():
     proof = selection()
     proof.receipt["resolutions"][0]["requirement"]["schema_behavior_digest"] = "0"*64
-    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="REQUIREMENT_DRIFT"):
-        promotion._r06_checkpoint(
-            DB(), bundle=bundle(), loaded_release_commit=ENTRY, lock=False,
-            directed_checkpoint=proof,
+    with pytest.raises(DirectedCheckpointBlocked, match="REQUIREMENT_DRIFT"):
+        read_directed_checkpoint(
+            DB(), bundle=bundle(), lock=False,
+            directed=proof,
         )
 
 
