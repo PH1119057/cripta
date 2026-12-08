@@ -1,0 +1,563 @@
+"""Read-only initial registry inventory for the existing verified release owner.
+
+Physical identity and legacy acceptance are independent of semantic compatibility.
+No DB connection, service command, install, receipt publication or CLI. Never
+infer a contract version from a commit, common dependency or prior cohort.
+"""
+from __future__ import annotations
+
+import fcntl
+import grp
+import hashlib
+import json
+import os
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
+from itertools import islice
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+_SHA = re.compile(r"[a-f0-9]{40}\Z")
+_DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+_REQUEST = "operations/infrastructure/component_release_request.json"
+_MAX_JOURNAL = 16 * 1024**2
+_MAX_JOURNALS = 512
+_SPECIAL = {
+    "MARKET_SOURCE": ("market_source", ("cripta-native-public-trade-source.service",)),
+    "ENTRY_OBSERVER": ("entry_observer", ("cripta-universal-entry-observer.service",)),
+    "EXIT": ("exit", ("cripta-universal-exit-consumer.service",)),
+    "GATEWAY": ("gateway", ("cripta-dashboard.service",)),
+}
+_STATES = frozenset({"COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"})
+
+
+class BackfillBlocked(RuntimeError):
+    pass
+
+
+def need(ok: bool, reason: str) -> None:
+    if not ok:
+        raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_" + reason)
+
+
+def digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("ascii")
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedBinding:
+    component: str
+    source_commit: str
+    dependency_digest: str
+    request_digest: str
+    reviewed_main: str
+    admission_manifest_digest: str
+    accepted_at: datetime
+    plan: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessIdentity:
+    unit: str
+    pid: int
+    start_ticks: str
+
+
+@dataclass(frozen=True, slots=True)
+class PhysicalMember:
+    component: str
+    source_commit: str
+    artifact_digest: str
+    dependency_digest: str
+    accepted_at: datetime
+    request_digest: str
+    processes: tuple[ProcessIdentity, ...]
+
+    def release(self) -> ComponentRelease:
+        from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+        identity = digest(_canonical([
+            self.component, self.source_commit, self.artifact_digest, self.dependency_digest,
+        ]))
+        return ComponentRelease(self.component, "artifact-" + identity, self.source_commit,
+                                self.artifact_digest, self.dependency_digest)
+
+
+def accepted_binding(
+    request_digest: str, body: bytes, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], members: Callable[[bytes], tuple[bytes, ...]],
+    parse_request: Callable[[bytes], dict[str, Any]],
+) -> AcceptedBinding:
+    """Resolve the exact historical child request, including batch byte identity."""
+    need(0 < len(body) <= _MAX_JOURNAL and body.endswith(b"\n"), "JOURNAL_BOUNDS")
+    events = [json.loads(line) for line in body.splitlines()]
+    need(len(events) >= 2 and all(isinstance(row, dict) for row in events),
+         "JOURNAL_FORMAT")
+    first, last = events[0], events[-1]
+    main = first.get("reviewed_main")
+    manifest = first.get("manifest_sha256")
+    need(first.get("phase") == "ADMISSION"
+         and _DIGEST.fullmatch(request_digest) is not None
+         and first.get("request_sha256") == request_digest
+         and isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and isinstance(manifest, str) and _DIGEST.fullmatch(manifest) is not None,
+         "JOURNAL_IDENTITY")
+    need(last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED", "JOURNAL_TERMINAL")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    matches = tuple(child for child in members(raw) if digest(child) == request_digest)
+    need(len(matches) == 1, "REVIEWED_REQUEST_IDENTITY")
+    plan = parse_request(matches[0])
+    commit, dependency = plan["source_commit"], plan["dependency_digest"]
+    need(last.get("source_commit") == commit and last.get("dependency_digest") == dependency,
+         "ACCEPTED_REQUEST_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", commit, main)
+    at = datetime.fromisoformat(last["at"])
+    need(at.tzinfo is not None and at.utcoffset() is not None, "ACCEPTED_TIME")
+    return AcceptedBinding(plan["component"], commit, dependency, request_digest,
+                           main, manifest, at.astimezone(UTC), plan)
+
+
+def select_bindings(
+    receipts: tuple[AcceptedBinding, ...], expected: Mapping[str, tuple[str, str]],
+) -> dict[str, AcceptedBinding]:
+    selected = {}
+    for receipt in receipts:
+        if expected.get(receipt.component) != (receipt.source_commit, receipt.dependency_digest):
+            continue
+        need(receipt.component not in selected, "ACCEPTED_AMBIGUOUS")
+        selected[receipt.component] = receipt
+    need(set(selected) == set(expected), "ACCEPTED_MISSING")
+    return selected
+
+
+def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
+    need(bool(inventory) and len({m.component for m in inventory}) == len(inventory),
+         "COMPONENT_SCOPE")
+    processes = [p for m in inventory for p in m.processes]
+    need(all(m.processes for m in inventory)
+         and len({p.unit for p in processes}) == len(processes)
+         and len({p.pid for p in processes}) == len(processes)
+         and all(type(p.pid) is int and p.pid > 0 and p.start_ticks.isdigit()
+                 for p in processes), "PROCESS_SCOPE")
+    return digest(_canonical([
+        {**asdict(m), "accepted_at": m.accepted_at.isoformat()}
+        for m in sorted(inventory, key=lambda m: m.component)
+    ]))
+
+
+def physical_index(plan: Any, inventory: tuple[PhysicalMember, ...]) -> bytes:
+    """Rebuild index from independent physical members and exact candidate receipts."""
+    from component_registry_receipts import index_bytes, parse
+
+    inventory_digest(inventory)
+    expected = parse(plan.index)
+    receipts = dict(plan.receipts)
+    by_component = {member.component: member for member in inventory}
+    need(set(by_component) == set(expected["members"]) == set(receipts)
+         and len(receipts) == len(plan.receipts), "PHYSICAL_SCOPE")
+    members = {}
+    for component, member in sorted(by_component.items()):
+        release = asdict(member.release())
+        raw = receipts[component]
+        receipt = parse(raw)
+        need(receipt.get("generation_id") == plan.generation_id
+             and receipt.get("release") == release
+             and expected["members"][component]["release"] == release, "PHYSICAL_RELEASE")
+        members[component] = {"release": release, "receipt_digest": digest(raw)}
+    rebuilt = index_bytes(plan.generation_id, members)
+    need(rebuilt == plan.index, "PHYSICAL_INDEX")
+    return rebuilt
+
+
+def compare_shadow(
+    plan: Any, legacy: Mapping[tuple[str, str], str],
+    reviewed_lanes: frozenset[tuple[str, str]],
+) -> tuple[tuple[str, str], ...]:
+    """Compare only compatibility decisions, never ARM, liveness or signed readiness.
+
+    Both lane coverage and legacy verdicts must come from independent reviewed
+    declarations/probes. This is a comparison helper, not a legacy probe.
+    """
+    decisions = {(row[0], row[2]): row[-2] for row in plan.resolutions}
+    need(bool(reviewed_lanes) and set(decisions) == set(legacy) == reviewed_lanes
+         and len(decisions) == len(plan.resolutions)
+         and set(legacy.values()) <= _STATES and set(decisions.values()) <= _STATES,
+         "SHADOW_COVERAGE")
+    return tuple(sorted(key for key in reviewed_lanes if decisions[key] != legacy[key]))
+
+
+def _protected_read(path: Path, maximum: int = _MAX_JOURNAL) -> bytes:
+    from component_release_host import _protected
+
+    info = _protected(path)
+    need(0 < info.st_size <= maximum, "FILE_BOUNDS")
+    raw = path.read_bytes()
+    need(len(raw) == info.st_size and _protected(path) == info, "FILE_DRIFT")
+    return raw
+
+
+def _protected_chain(path: Path) -> None:
+    from component_release_host import _protected
+
+    for parent in (*reversed(path.parents), path):
+        _protected(parent, directory=True)
+
+
+def _history(
+    stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, AcceptedBinding]:
+    paths = tuple(islice(state_root.glob("dependency-bind-*.jsonl"), _MAX_JOURNALS + 1))
+    need(len(paths) <= _MAX_JOURNALS, "HISTORY_BOUNDS")
+    candidates = []
+    for path in paths:
+        request = path.name.removeprefix("dependency-bind-").removesuffix(".jsonl")
+        need(_DIGEST.fullmatch(request) is not None, "HISTORY_PATH")
+        body = _protected_read(path)
+        need(body.endswith(b"\n"), "HISTORY_INCOMPLETE")
+        last = json.loads(body.splitlines()[-1])
+        if last.get("phase") != "COMPONENT_RUNTIME_ACCEPTED":
+            continue
+        if (last.get("source_commit"), last.get("dependency_digest")) not in expected.values():
+            continue
+        candidates.append(accepted_binding(
+            request, body, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            members=stage._binding_members, parse_request=stage.parse_binding_request,
+        ))
+    return select_bindings(tuple(candidates), expected)
+
+
+def _unit_proof(unit: str, root: Path, dependency: Path, script: Path,
+                argv: tuple[str, ...], pythonpath: str, *, account: str | None = None,
+                cohort: str | None = None) -> ProcessIdentity:
+    from component_dependency_closure import verify_loaded
+    from component_release_host import _ctl, _unit
+
+    fields = _unit(unit)
+    pid = int(fields["MainPID"])
+    need(pid > 0 and fields["ActiveState"] == "active" and fields["SubState"] == "running"
+         and fields["NRestarts"] == "0" and fields["WorkingDirectory"] == str(root),
+         "UNIT_IDENTITY")
+    raw = _ctl("show", unit, "-p", "User", "-p", "Group", "-p", "NeedDaemonReload")
+    need(dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+         == {"User": "cripta", "Group": "cripta", "NeedDaemonReload": "no"}, "UNIT_ACTOR")
+    proc = Path("/proc") / str(pid)
+    ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    lib = str(dependency / "usr/bin") + "/../lib/x86_64-linux-gnu"
+    command = [lib + "/ld-linux-x86-64.so.2", "--inhibit-cache", "--library-path", lib,
+               "--argv0", str(dependency / "usr/bin/python"), str(dependency / "usr/bin/python3.12"),
+               "-B", "-S", "-P", str(script), *argv]
+    need((proc / "cwd").resolve() == root
+         and (proc / "cmdline").read_bytes() == b"\0".join(os.fsencode(x) for x in command) + b"\0",
+         "PROCESS_ARTIFACT")
+    env = (proc / "environ").read_bytes().split(b"\0")
+    need([x for x in env if x.startswith(b"PYTHONPATH=")] == [
+        b"PYTHONPATH=" + pythonpath.encode("ascii")], "PROCESS_IMPORT_PATH")
+    for key, value in (("CRIPTA_TRADING_ACCOUNT_ID", account), ("CRIPTA_RELEASE_COMMIT", cohort)):
+        if value is not None:
+            prefix = key.encode("ascii") + b"="
+            need([x for x in env if x.startswith(prefix)] == [prefix + value.encode("ascii")],
+                 "PROCESS_ACCOUNT_OR_COHORT")
+    verify_loaded(dependency, pid)
+    need(_unit(unit) == fields and (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+         == ticks, "PROCESS_DRIFT")
+    return ProcessIdentity(unit, pid, ticks)
+
+
+def _verify_git_inventory(
+    root: Path, commit: str, inventory: Mapping[str, str],
+    git_bytes: Callable[..., bytes],
+) -> None:
+    from component_release_host import archive_files
+
+    need(0 < len(inventory) <= 5000, "SOURCE_INVENTORY")
+    files = archive_files(git_bytes("archive", "--format=tar", commit, "--", *sorted(inventory)))
+    need(set(files) == set(inventory), "SOURCE_SET")
+    for name, data in files.items():
+        need(digest(data) == inventory[name] and _protected_read(root / name) == data,
+             "SOURCE_BYTES")
+
+
+def _simple_artifact(
+    stage: Any, owner: Any, root: Path, dependency: Path, binding: AcceptedBinding,
+    backup: Path, git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    from component_release_host import _protected, archive_files
+
+    plan = binding.plan
+    raw = _protected_read(root / "COMPONENT_MANIFEST.json")
+    manifest = json.loads(raw)
+    need(digest(raw) == binding.admission_manifest_digest
+         and _protected_read(backup / "manifest.json") == raw
+         and manifest["schema"] == 1 and manifest["component"] == owner.component
+         and manifest["source_commit"] == root.name
+         and manifest["dependency_digest"] == dependency.name
+         and manifest["entrypoint"] == str(root / owner.script_name), "SIMPLE_MANIFEST")
+    commit = root.name
+    baseline = plan["baseline_commit"]
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    entry = git_bytes("show", commit + ":" + owner.entry)
+    need(digest(entry) == manifest["source_sha256"] == plan["source_sha256"]
+         and git_bytes("show", baseline + ":" + owner.entry) == entry
+         and _protected_read(root / owner.script_name) == entry, "SIMPLE_ENTRY")
+    if owner.component in stage._TRADING_ENTRY_OWNERS:
+        local = archive_files(git_bytes("archive", "--format=tar", commit, "--", "src"))
+        owner = replace(owner, local_sources=tuple(sorted(local)))
+    else:
+        local = {name: git_bytes("show", commit + ":" + name) for name in owner.local_sources}
+    need(manifest.get("local_sources", {}) == {name: digest(data) for name, data in local.items()},
+         "SIMPLE_SOURCE_SET")
+    for name, data in local.items():
+        need(_protected_read(root / name) == data
+             and git_bytes("show", baseline + ":" + name) == data, "SIMPLE_SOURCE")
+    files = set(local) | {owner.script_name, "COMPONENT_MANIFEST.json"}
+    if owner.component in stage._TRADING_ENTRY_OWNERS:
+        need(_protected_read(root / "INSTALLED_COMMIT") == (commit + "\n").encode("ascii"),
+             "SIMPLE_MARKER")
+        files.add("INSTALLED_COMMIT")
+    directories = {p.as_posix() for name in files for p in Path(name).parents if p != Path(".")}
+    actual = set()
+    for path in root.rglob("*"):
+        _protected(path, directory=path.is_dir())
+        actual.add(path.relative_to(root).as_posix())
+    need(actual == files | directories, "SIMPLE_ARTIFACT_SET")
+    prior = git_bytes("show", binding.reviewed_main + ":" + owner.prior_fixture)
+    candidate = stage.owner_binding(owner, prior, root, dependency)
+    need(digest(candidate) == manifest["unit_sha256"]
+         and _protected_read(backup / "candidate.service") == candidate
+         and stage._unit_file(owner.unit_path) == candidate, "SIMPLE_BINDING")
+    stage._binding_unit(owner)
+    account = None
+    cohort = None
+    if owner.component in stage._TRADING_ENTRY_OWNERS:
+        account = stage._TRADING_SUB if owner.component == "ENTRY_SUB" else stage._TRADING_MAIN
+        cohort = commit
+    process = _unit_proof(owner.unit, root, dependency, root / owner.script_name, owner.argv,
+                          stage._candidate_pythonpath(owner, root, dependency),
+                          account=account, cohort=cohort)
+    return digest(raw), (process,)
+
+
+def _verified_adapter(stage: Any, name: str, loader: Callable[..., Any],
+                      reviewed_main: str, git_bytes: Callable[..., bytes],
+                      state_root: Path) -> Any:
+    import sys
+
+    path = Path(stage.__file__).resolve().parent / (name + ".py")
+    if name in sys.modules:
+        module = sys.modules[name]
+        need(Path(module.__file__).resolve() == path
+             and _protected_read(path) == git_bytes("show", reviewed_main +
+                 ":operations/infrastructure/" + name + ".py"), "ADAPTER_DRIFT")
+        return module
+    return loader(reviewed_main, git_bytes, state_root)
+
+
+def _special_artifact(
+    stage: Any, root: Path, dependency: Path, binding: AcceptedBinding,
+    units: tuple[str, ...], backup: Path, state_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    from component_release_host import (
+        _candidate_files, _private_request_at, _verify_artifact, parse_request,
+    )
+    from component_release_runtime import SystemdComponentBindings
+
+    component, plan = binding.component, binding.plan
+    proof = json.loads(_protected_read(backup / "manifest.json"))
+    need(proof.get("source_commit") == root.name and proof.get("dependency_digest") == dependency.name,
+         "SPECIAL_PROOF_IDENTITY")
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    entry: str
+    paths: str
+    cohort = root.name
+    if component == "MARKET_SOURCE":
+        raw, _ = stage._native_artifact(root, plan)
+        meta = json.loads(raw)
+        need(digest(raw) == proof["artifact_sha256"], "NATIVE_MANIFEST")
+        _verify_git_inventory(root, root.name, meta["overlay_sha256"], git_bytes)
+        stage._native_loaded(root, dependency, root.name, candidate=True)
+        entry, paths = stage._NATIVE_ENTRY, f"{root}/src:{root}:{site}"
+    elif component == "ENTRY_OBSERVER":
+        adapter = _verified_adapter(stage, "component_dependency_observer",
+                                    stage._load_observer_dependency, reviewed_main,
+                                    git_bytes, state_root)
+        adapter.artifact(plan, root, dependency, git_bytes, reviewed_main)
+        raw = _protected_read(root / "COMPONENT_MANIFEST.json")
+        need(digest(raw) == proof["manifest_sha256"], "OBSERVER_MANIFEST")
+        adapter.loaded(plan, root, dependency, candidate=True)
+        entry, paths = adapter._ENTRY, f"{root}/src:{root}:{site}"
+    elif component == "EXIT":
+        adapter = _verified_adapter(stage, "component_dependency_exit",
+                                    stage._load_exit_binding, reviewed_main,
+                                    git_bytes, state_root)
+        adapter.verify_artifact(plan, root, dependency, git_bytes, reviewed_main)
+        raw = _protected_read(root / "EXIT_COMPONENT_PREPARED.json")
+        meta = json.loads(raw)
+        _verify_git_inventory(root, root.name, meta["blob_sha256"], git_bytes)
+        need(proof["retained_artifact_sha256"] == plan["payload_sha256"]
+             and proof["retained_manifest_sha256"] == plan["manifest_sha256"], "EXIT_MANIFEST")
+        adapter.loaded(plan, dependency, new=True)
+        entry = adapter._ENTRY
+        paths = f"{root}/src:{root}/operations/connectivity:{site}"
+        cohort = plan["source_compatibility_commit"]
+    elif component == "GATEWAY":
+        adapter = _verified_adapter(stage, "component_dependency_gateway",
+                                    stage._load_gateway_dependency, reviewed_main,
+                                    git_bytes, state_root)
+        raw = _protected_read(root / adapter._MANIFEST)
+        meta = adapter.unseal(raw)
+        need(meta["schema"] == "CRIPTA_GATEWAY_COMPONENT_V1"
+             and meta["source_commit"] == root.name and meta["dependency_digest"] == dependency.name
+             and meta["global_cohort"] == plan["cohort"]
+             and digest(raw) == proof["manifest_sha256"]
+             and adapter.tree(root, grp.getgrnam("cripta").gr_gid)
+             == (meta["tree_sha256"], meta["tree_entries"]), "GATEWAY_MANIFEST")
+        _verify_git_inventory(root, root.name, meta["source_files"], git_bytes)
+        deployment = _protected_read(adapter._MARKER)
+        marker = adapter.unseal(deployment)
+        need(deployment == _protected_read(backup / "candidate.deploy")
+             and marker["component_commit"] == root.name and marker["manifest_sha256"] == digest(raw)
+             and marker["dependency_digest"] == dependency.name
+             and _protected_read(adapter._PREARM_UNIT) == _protected_read(backup / "candidate.prearm"),
+             "GATEWAY_AUXILIARY")
+        adapter.prearm_state()
+        adapter.loaded(plan, root, dependency, old_python=plan["restart_python_sha256"])
+        entry, paths = adapter._ENTRY, f"{root}/src:{root}:{site}"
+        cohort = plan["cohort"]
+    else:
+        need(component == "PRIVATE_RUNTIME", "SPECIAL_SCOPE")
+        prior_main = plan["prior_request_main"]
+        git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
+        prior_raw = _private_request_at(prior_main, git_bytes)
+        prior = parse_request(prior_raw)
+        need(digest(prior_raw) == plan["prior_request_sha256"]
+             and prior["payload"] == root.name and prior["sub_account"] == stage._TRADING_SUB,
+             "PRIVATE_PRIOR_REQUEST")
+        history = _protected_read(state_root / ("component-" + digest(prior_raw) + ".jsonl"))
+        events = [json.loads(line) for line in history.splitlines()]
+        raw = _protected_read(root / "COMPONENT_MANIFEST.json")
+        need(events[0]["request_sha256"] == digest(prior_raw)
+             and events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
+             and events[-1]["artifact_sha256"] == digest(raw)
+             and events[-1]["installed"] == root.name
+             and proof["source_manifest_sha256"] == digest(raw)
+             and proof["prior_journal_sha256"] == digest(history), "PRIVATE_PRIOR_RECEIPT")
+        files = _candidate_files(prior, prior.get("helper_commit", prior_main), git_bytes, root)
+        _verify_artifact(root, files, prior["dependency_fingerprint"], raw)
+        need(_protected_read(root.parent.parent / "COMPONENT_INSTALLED_COMMIT")
+             == (root.name + "\n").encode("ascii"), "PRIVATE_MARKER")
+        entry = stage._TRADING_PRIVATE
+        paths = stage._private_dependency_pythonpath(root, dependency)
+        for unit in units:
+            stage._private_dependency_loaded(unit, root, root.name, dependency, candidate=True)
+            need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
+                 == _protected_read(backup / (unit + ".candidate")), "PRIVATE_BINDING")
+    if component != "PRIVATE_RUNTIME":
+        need(len(units) == 1 and stage._unit_file(Path("/etc/systemd/system") / units[0])
+             == _protected_read(backup / "candidate.service"), "SPECIAL_BINDING")
+    processes = []
+    for unit in units:
+        sub = component == "PRIVATE_RUNTIME" and "@" in unit
+        account = (stage._TRADING_SUB if sub else stage._TRADING_MAIN
+                   ) if component == "PRIVATE_RUNTIME" else None
+        processes.append(_unit_proof(unit, root, dependency, root / entry,
+                                    ("--sub-account=" + stage._TRADING_SUB,) if sub else (),
+                                    paths, account=account, cohort=cohort))
+    return digest(raw), tuple(processes)
+
+
+def collect_inventory(
+    *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    lock_path: Path, lock_fd: int,
+) -> tuple[PhysicalMember, ...]:
+    """Re-observe the fixed accepted cohort under the existing controller lock.
+
+    No arbitrary unit/commit/path list from a request. Historical request and
+    backup bytes are read-only. Shared dependency verified once per digest.
+    A completed observation is not a registry write or fresh signed proof.
+    """
+    from component_release_host import _protected, _unit
+
+    need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None, "ACTOR")
+    need(Path(stage.__file__).resolve().parent.parent == state_root
+         and Path(stage.__file__).resolve().parent.name.startswith("component-verified-"),
+         "MANAGEMENT_CLOSURE")
+    _protected_chain(state_root)
+    _protected_chain(backup_root)
+    info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    source_check()
+    scope = {key: (owner.root_name, (owner.unit,)) for key, owner in stage._OWNERS.items()}
+    scope.update(_SPECIAL)
+    scope["PRIVATE_RUNTIME"] = ("private_runtime", ("cripta-private-runtime.service",
+        "cripta-private-runtime@" + stage._TRADING_SUB + ".service"))
+    need(len(scope) == 23 and len({u for _, units in scope.values() for u in units}) == 24,
+         "REVIEWED_SCOPE")
+    expected = {}
+    before = {}
+    for component, (name, units) in sorted(scope.items()):
+        parent = stage._COMPONENTS / name / "releases"
+        for unit in units:
+            fields = _unit(unit)
+            before[unit] = fields
+            root = Path(fields["WorkingDirectory"])
+            need(root.parent == parent and _SHA.fullmatch(root.name) is not None
+                 and fields["ActiveState"] == "active" and fields["SubState"] == "running",
+                 "UNIT_SOURCE_ROOT")
+            matches = set(re.findall(re.escape(str(stage._COMPONENTS / "dependencies")) +
+                                     r"/([a-f0-9]{64})/usr/bin/python(?: |;|$)",
+                                     fields["ExecStart"]))
+            need(len(matches) == 1, "UNIT_DEPENDENCY")
+            identity = (root.name, next(iter(matches)))
+            need(expected.get(component, identity) == identity, "GROUP_IDENTITY")
+            expected[component] = identity
+    receipts = _history(stage, state_root, expected, reviewed_main, git_bytes)
+    bundles = {key: stage._verify_binding_dependency(state_root, key)
+               for key in sorted({dep for _, dep in expected.values()})}
+    inventory = []
+    for component, (name, units) in sorted(scope.items()):
+        binding = receipts[component]
+        root = stage._COMPONENTS / name / "releases" / binding.source_commit
+        dependency = bundles[binding.dependency_digest]
+        backup = backup_root / ("dependency-bind-" + binding.request_digest)
+        _protected_chain(root)
+        _protected_chain(backup)
+        need(digest(_protected_read(backup / "manifest.json")) == binding.admission_manifest_digest,
+             "BACKUP_MANIFEST")
+        if component in stage._OWNERS:
+            artifact, processes = _simple_artifact(
+                stage, stage._OWNERS[component], root, dependency, binding, backup, git_bytes,
+            )
+        else:
+            artifact, processes = _special_artifact(
+                stage, root, dependency, binding, units, backup, state_root, reviewed_main, git_bytes,
+            )
+        need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+        inventory.append(PhysicalMember(component, binding.source_commit, artifact,
+                                        binding.dependency_digest, binding.accepted_at,
+                                        binding.request_digest, processes))
+    result = tuple(inventory)
+    inventory_digest(result)
+    need({unit: _unit(unit) for unit in before} == before, "COHORT_CHANGED")
+    # PID reuse without a systemd field change is not a valid snapshot either.
+    for member in result:
+        for process in member.processes:
+            ticks = (Path("/proc") / str(process.pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+            need(ticks == process.start_ticks, "COHORT_PROCESS_CHANGED")
+    source_check()
+    return result
