@@ -13,6 +13,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -233,6 +234,56 @@ class RuntimeReceiptReader:
             "VERIFIED_DB_SELECTION" if state == "SELECTED" else "DEGRADED_TRANSITION_PENDING",
             True,
         )
+
+    def read_authenticated_local(
+        self, release: ComponentRelease, *, approved_password: Callable[[str], str],
+    ) -> RuntimeSelection:
+        """Fixed production socket/database/role; require actual SCRAM authentication.
+
+        The service-specific secret supplier must be independently provisioned
+        through an approved store. No password is generated, persisted or
+        discovered here. No DSN, shared runtime role, peer/trust downgrade,
+        remote host, or error-triggered offline admission.
+        """
+        import psycopg
+
+        role = reader_role(release.component_id)
+        _need(self.root == ROOT and self.owner_uid == 0 and self.expected_database == "cripta",
+              "AUTH_PRODUCTION_SCOPE")
+        _need(not any(os.environ.get(k) for k in (
+            "PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE",
+        )), "AUTH_ENVIRONMENT")
+        _need(psycopg.pq.version() >= 160000, "AUTH_LIBPQ_VERSION")
+        try:
+            password = approved_password(role)
+        except Exception:
+            raise RuntimeRegistryBlocked("BLOCKED_INPUT_CONTRACT:REGISTRY_SECRET_UNAVAILABLE") \
+                from None
+        _need(isinstance(password, str) and 32 <= len(password) <= 1024
+              and "\0" not in password, "AUTH_SECRET_FORMAT")
+        try:
+            with psycopg.connect(
+                host="/var/run/postgresql", port=5432, dbname="cripta", user=role,
+                password=password, require_auth="scram-sha-256", connect_timeout=5,
+                application_name="cripta-registry-reader",
+                options="-c default_transaction_read_only=on -c statement_timeout=5000 "
+                        "-c lock_timeout=1000",
+            ) as db:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                identity = db.execute(
+                    "SELECT inet_server_addr() IS NULL,pg_is_in_recovery(),"
+                    "current_setting('server_version_num')::int"
+                ).fetchone()
+                _need(db.info.host == "/var/run/postgresql" and db.info.port == 5432
+                      and bool(db.pgconn.used_password) and identity is not None
+                      and identity[:2] == (True, False)
+                      and 160000 <= identity[2] < 170000, "AUTH_DB_IDENTITY")
+                result = self.read_online(release, db)
+                db.rollback()
+                return result
+        except psycopg.Error:
+            # Do not propagate driver diagnostics/connection strings to health.
+            raise RuntimeRegistryBlocked("BLOCKED_INPUT_CONTRACT:REGISTRY_AUTH_OR_DB") from None
 
     def read_sealed_for_health(self, release: ComponentRelease) -> RuntimeSelection:
         """Explicit offline health/recovery view; never a new financial permission."""

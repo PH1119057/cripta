@@ -737,7 +737,15 @@ def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp
             expected_database="cripta_integration",
         )
         assert DSN is not None
-        with psycopg.connect(DSN, user=role, password=password) as db:
+        # A connection with a user argument alone does not prove authentication:
+        # require actual SCRAM and independently exercise a wrong password.
+        with pytest.raises(psycopg.OperationalError):
+            psycopg.connect(DSN, user=role, password=secrets.token_urlsafe(32),
+                            require_auth="scram-sha-256", connect_timeout=5)
+        with psycopg.connect(
+            DSN, user=role, password=password, require_auth="scram-sha-256",
+        ) as db:
+            assert db.pgconn.used_password
             db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             assert db.execute("SELECT current_user,session_user").fetchone() == (role, role)
             proof = reader.read_online(c, db)

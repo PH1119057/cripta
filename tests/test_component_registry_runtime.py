@@ -193,3 +193,62 @@ def test_projection_changed_during_db_read_blocks(stores):
     db.execute.side_effect = changed
     with pytest.raises(RuntimeRegistryBlocked, match="SELECTED_DRIFT"):
         reader.read_online(c, db)
+
+
+def test_fixed_local_connection_requires_scram_and_exact_component_secret(monkeypatch):
+    import psycopg
+
+    from bybit_workbench.component_registry_runtime import ROOT
+
+    c = ComponentRelease("ENTRY_MAIN", "main", "a"*40, "b"*64, "c"*64)
+    reader = RuntimeReceiptReader(ROOT, owner_uid=0, reader_gid=107)
+    for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(psycopg.pq, "version", lambda: 160015)
+    connect = Mock()
+    db = connect.return_value.__enter__.return_value
+    db.info.host, db.info.port = "/var/run/postgresql", 5432
+    db.pgconn.used_password = True
+    db.execute.return_value.fetchone.return_value = (True, False, 160015)
+    monkeypatch.setattr(psycopg, "connect", connect)
+    proof = Mock()
+    read = Mock(return_value=proof)
+    monkeypatch.setattr(reader, "read_online", read)
+    secret = Mock(return_value="fixture-only-secret-" + "x"*32)
+    assert reader.read_authenticated_local(c, approved_password=secret) is proof
+    secret.assert_called_once_with(reader_role("ENTRY_MAIN"))
+    assert connect.call_args.kwargs["require_auth"] == "scram-sha-256"
+    assert connect.call_args.kwargs["host"] == "/var/run/postgresql"
+    assert connect.call_args.kwargs["dbname"] == "cripta"
+    assert connect.call_args.kwargs["user"] == reader_role("ENTRY_MAIN")
+    db.rollback.assert_called_once()
+    read.assert_called_once_with(c, db)
+    db.pgconn.used_password = False
+    with pytest.raises(RuntimeRegistryBlocked, match="AUTH_DB_IDENTITY"):
+        reader.read_authenticated_local(c, approved_password=secret)
+    assert read.call_count == 1
+
+
+def test_local_auth_failure_cannot_fallback_or_disclose_driver_diagnostics(monkeypatch):
+    import psycopg
+
+    from bybit_workbench.component_registry_runtime import ROOT
+
+    c = ComponentRelease("ENTRY_MAIN", "main", "a"*40, "b"*64, "c"*64)
+    reader = RuntimeReceiptReader(ROOT, owner_uid=0, reader_gid=107)
+    for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(psycopg.pq, "version", lambda: 160015)
+    connect = Mock(side_effect=psycopg.OperationalError("sensitive diagnostic"))
+    monkeypatch.setattr(psycopg, "connect", connect)
+    offline = Mock()
+    monkeypatch.setattr(reader, "read_sealed_for_health", offline)
+    with pytest.raises(RuntimeRegistryBlocked, match="REGISTRY_AUTH_OR_DB") as caught:
+        reader.read_authenticated_local(c, approved_password=lambda _role: "x"*32)
+    assert "sensitive diagnostic" not in str(caught.value)
+    assert caught.value.__suppress_context__
+    offline.assert_not_called()
+    monkeypatch.setenv("PGHOSTADDR", "192.0.2.1")
+    with pytest.raises(RuntimeRegistryBlocked, match="AUTH_ENVIRONMENT"):
+        reader.read_authenticated_local(c, approved_password=lambda _role: "x"*32)
+    assert connect.call_count == 1

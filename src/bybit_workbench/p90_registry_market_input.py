@@ -8,15 +8,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, TypeVar
+from typing import Any
 
 from .component_compatibility_registry import ComponentRelease, ResolutionState
 from .component_registry_runtime import RuntimeSelection
 from .market_data.exit_publication_reader import ExitPublicationPin, read_market_publication_pin
 from .market_data.r10_execution_publication import R10ExecutionQuote, read_r10_execution_quote
 from .p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE, SemanticContract
-
-T = TypeVar("T", ExitPublicationPin, R10ExecutionQuote)
 
 
 class DirectedMarketInputBlocked(RuntimeError):
@@ -40,7 +38,8 @@ def selected_provider(selection: RuntimeSelection, lane: str,
     return decision.provider
 
 
-def verify_source(value: T, provider: ComponentRelease) -> T:
+def verify_source(value: ExitPublicationPin | R10ExecutionQuote,
+                  provider: ComponentRelease) -> ExitPublicationPin | R10ExecutionQuote:
     if (provider.component_id != "MARKET_SOURCE"
             or value.producer_release_commit != provider.source_commit):
         raise DirectedMarketInputBlocked("BLOCKED_INPUT_CONTRACT:MARKET_PROVIDER_IDENTITY")
@@ -69,7 +68,7 @@ def read_selected_market_input(
 
 def compare_market_input(
     connection: Any, *, symbol: str, observed_at: datetime,
-    provider: ComponentRelease, reader: Callable[..., T],
+    provider: ComponentRelease, reader: Callable[..., ExitPublicationPin | R10ExecutionQuote],
     blocked: type[Exception],
 ) -> dict[str, Any]:
     """Read-only shadow, independent legacy input and directed identity result.
@@ -80,8 +79,8 @@ def compare_market_input(
     if (connection.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
             or connection.execute("SHOW transaction_read_only").fetchone() != ("on",)):
         raise DirectedMarketInputBlocked("MARKET_SHADOW_REQUIRES_ATOMIC_READ_ONLY")
-    old: T | None = None
-    new: T | None = None
+    old: ExitPublicationPin | R10ExecutionQuote | None = None
+    new: ExitPublicationPin | R10ExecutionQuote | None = None
     old_reason = new_reason = None
     try:
         old = reader(connection, symbol=symbol, observed_at=observed_at)
