@@ -22,6 +22,8 @@ from typing import Any, Protocol
 MAX_BATCH = 1000
 LOCK_ATTEMPTS = 8
 LOCK_BUDGET_SECONDS = 1.5
+SIGNED_LOCK_MAX_SECONDS = 4.0
+SIGNED_LOCK_MAX_ATTEMPTS = 28
 LOCK_RETRY_INTERVAL = 0.15
 CAPACITY_TRIGGER = "trading_capacity_snapshots_immutable"
 CAPACITY_TRIGGER_DEF = (
@@ -135,6 +137,7 @@ class Batch:
 
 class Gate(Protocol):
     def acquire_pin_locks(self, connection: Any, batch: Batch) -> None: ...
+    def lock_retry_deadline(self, batch: Batch) -> float | None: ...
     def verify(self, batch: Batch, *, phase: str) -> None: ...
     def record_attempt(self, batch: Batch) -> None: ...
 
@@ -318,24 +321,36 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         require(batch.cutoff < now, "STATE_RETENTION_FUTURE_CUTOFF")
         return _apply_locked(connection, batch, gate)
 
-def _acquire_lock_set(connection: Any, acquire: Callable[[], None]) -> None:
+def _acquire_lock_set(connection: Any, acquire: Callable[[], None], *,
+                      signed_deadline: float | None = None) -> None:
     """Retry only NOWAIT acquisition, before any DELETE or journal write.
 
     Failed savepoints release all newly acquired table locks before waiting.
-    No queued locks. The original signed TTL and locked/after gates remain.
+    No queued locks. A verified receipt may allow a longer but bounded retry
+    window; its earliest expiry and a reserve for locked/after checks cap it.
+    Never acquire another lock set after that window has expired.
     """
     from psycopg.errors import LockNotAvailable
 
     require(connection.info.transaction_status == 2, "STATE_RETENTION_LOCK_TRANSACTION")
-    deadline = time.monotonic() + LOCK_BUDGET_SECONDS
-    for attempt in range(LOCK_ATTEMPTS):
+    start = time.monotonic()
+    deadline = start + LOCK_BUDGET_SECONDS
+    attempts = LOCK_ATTEMPTS
+    if signed_deadline is not None:
+        deadline = min(signed_deadline, start + SIGNED_LOCK_MAX_SECONDS)
+        attempts = SIGNED_LOCK_MAX_ATTEMPTS
+    for attempt in range(attempts):
+        require(time.monotonic() < deadline, "STATE_RETENTION_LOCK_WINDOW_EXHAUSTED")
         try:
             with connection.transaction():
                 acquire()
+                if signed_deadline is not None:
+                    require(time.monotonic() < deadline,
+                            "STATE_RETENTION_LOCK_WINDOW_EXHAUSTED")
             return
         except LockNotAvailable:
             remaining = deadline - time.monotonic()
-            if attempt + 1 == LOCK_ATTEMPTS or remaining <= LOCK_RETRY_INTERVAL:
+            if attempt + 1 == attempts or remaining <= LOCK_RETRY_INTERVAL:
                 raise
             time.sleep(LOCK_RETRY_INTERVAL)
 
@@ -357,7 +372,7 @@ def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
         # Acquire external owners before page scans in the same savepoint.
         gate.acquire_pin_locks(connection, batch)
 
-    _acquire_lock_set(connection, acquire)
+    _acquire_lock_set(connection, acquire, signed_deadline=gate.lock_retry_deadline(batch))
     schema_guard(connection, batch.family)
     actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
                               before=batch.before, limit=batch.limit,

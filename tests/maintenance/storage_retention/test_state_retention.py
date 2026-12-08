@@ -31,6 +31,9 @@ class FixtureGate:
     def acquire_pin_locks(self, connection, batch):
         assert connection.info.transaction_status == 2
 
+    def lock_retry_deadline(self, batch):
+        return None
+
     def verify(self, batch, *, phase):
         self.phases.append(phase)
         if self.fail_after and phase == "after":
@@ -246,6 +249,36 @@ def test_postgres_nowait_retry_releases_partial_locks(monkeypatch):
                     with pytest.raises(LockNotAvailable), observer.transaction():
                         observer.execute(sql.SQL(
                             "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(name))
+
+            # A receipt-bounded longer window can survive more than the old
+            # eight attempts without keeping partially acquired table locks.
+            blocker.execute("BEGIN")
+            blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
+            attempts.clear()
+            waits.clear()
+
+            def release_later(seconds):
+                waits.append(seconds)
+                with observer.transaction():
+                    observer.execute(sql.SQL(
+                        "LOCK TABLE {} IN ROW EXCLUSIVE MODE NOWAIT").format(a))
+                if len(waits) == 10:
+                    blocker.execute("ROLLBACK")
+
+            monkeypatch.setattr(M.time, "sleep", release_later)
+            with conn.transaction():
+                M._acquire_lock_set(conn, acquire,
+                                    signed_deadline=M.time.monotonic()+4.0)
+                assert len(attempts) == 11 and len(waits) == 10
+
+            attempts.clear()
+            with (
+                pytest.raises(RuntimeError, match="STATE_RETENTION_LOCK_WINDOW_EXHAUSTED"),
+                conn.transaction(),
+            ):
+                M._acquire_lock_set(conn, acquire,
+                                    signed_deadline=M.time.monotonic()-1)
+            assert not attempts
 
             blocker.execute("BEGIN")
             blocker.execute(sql.SQL("LOCK TABLE {} IN ROW EXCLUSIVE MODE").format(b))
