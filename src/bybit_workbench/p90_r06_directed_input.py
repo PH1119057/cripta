@@ -80,8 +80,10 @@ class DirectedCheckpointInput:
               "R06_CHECKPOINT_SHAPE")
         _need(writer == provider.source_commit, "R06_CHECKPOINT_PROVIDER_IDENTITY")
         rows = connection.execute(
-            """SELECT p.source_session_id,p.producer_release_commit,
-                      s.producer_release_commit,p.publication_status
+            """SELECT p.source_session_id,
+                      p.producer_release_commit AS publication_producer_commit,
+                      s.producer_release_commit AS active_producer_commit,
+                      p.publication_status
                  FROM analytics.market_publications p
                  JOIN analytics.native_public_trade_source_sessions s
                    ON s.source_session_id=p.source_session_id

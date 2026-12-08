@@ -96,6 +96,8 @@ class DB:
         if "p90_scoped_native_consumer_checkpoints" in sql:
             return Result([self.row])
         if "analytics.market_publications" in sql:
+            assert "AS publication_producer_commit" in sql
+            assert "AS active_producer_commit" in sql
             assert params[:2] == (45, SESSION)
             return Result([self.publication])
         pytest.fail(sql)
