@@ -59,7 +59,9 @@ def artifact(plan: dict[str, Any], root: Path, dependency: Path,
     need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
          and inventory.get(_ENTRY) == plan["source_sha256"]
          and inventory.get(_LOCK) == plan["dependency_lock_sha256"], "INVENTORY")
-    files = host.archive_files(git_bytes("archive", "--format=tar", commit, "--", *sorted(inventory)))
+    files = host.archive_files(git_bytes(
+        "archive", "--format=tar", commit, "--", *sorted(inventory),
+    ))
     need(set(files) == set(inventory), "SOURCE_SET")
     gid = grp.getgrnam("cripta").gr_gid
     expected = set(files) | {"COMPONENT_MANIFEST.json", "pinned_observer.service",
@@ -215,7 +217,8 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
     owners=lock("R06_P90_PG_ONLY_ENTRY_DECISION_OWNER","hashtext(%s)::bigint")
     source_owners=lock("cripta:market-source:native-public-trade:one-producer:v1",
                        "hashtextextended(%s,0)")
-    print(json.dumps({"source":source,"source_owners":source_owners,"cursors":cursors,
+    print(json.dumps({"source":source,"source_count":len(active),"source_owners":source_owners,
+        "cursors":cursors,
         "owners":owners,"rows":rows,"sessions":sessions,"transitions":transitions,
         "bridges":digest(bridges),"registrations":digest(regs)},sort_keys=True))
 '''
@@ -303,6 +306,34 @@ def preserve(before: dict[str, Any], after: dict[str, Any]) -> None:
         )), "RECOVERY_PLAN_DRIFT")
 
 
+def retained_baseline(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Stopping Observer never requires it to bootstrap a new upstream epoch.
+
+    If the producer has a genuine GAP while Observer is stopping, retain
+    the last verified epoch's exact checkpoints as the reference. The next
+    live sample must prove the actual fresh transition, not invent one.
+    """
+    source = after["source"]
+    old_session = before["source"]["source_session_id"]
+    old_keys = keyed(before["rows"]).keys()
+    new_keys = keyed(after["rows"]).keys()
+    if source is not None and (
+        source["source_session_id"] == old_session or new_keys != old_keys
+    ):
+        preserve(before, after)
+        return after
+    terminal = [r for r in after["sessions"] if r["source_session_id"] == old_session]
+    need(after["source_count"] <= 1 and len(terminal) == 1
+         and terminal[0]["state"] == "GAP" and terminal[0]["ended_at"] is not None,
+         "STOPPED_UPSTREAM_GAP_UNVERIFIED")
+    retained = {**after, "source": before["source"]}
+    preserve(before, retained)
+    need(all(stamp(r["checked_at"]) <= stamp(terminal[0]["ended_at"])
+             for r in retained["rows"] if r["source_session_id"] == old_session),
+         "STOPPED_UPSTREAM_CHECKPOINT_AFTER_GAP")
+    return retained
+
+
 def socket_table() -> dict[str, tuple[str, str, list[int]]]:
     result = subprocess.run(["/usr/bin/ss", "-xnpH"], capture_output=True, text=True, timeout=5)
     need(result.returncode == 0 and not result.stderr.strip(), "SOCKET_DIAGNOSTICS")
@@ -334,7 +365,8 @@ def prove_owner(backend: int, pid: int) -> None:
     need(peers == {pid}, "ADVISORY_OWNER_PID")
 
 
-def loaded(plan: dict[str, Any], root: Path, dependency: Path, *, candidate: bool) -> dict[str, Any]:
+def loaded(plan: dict[str, Any], root: Path, dependency: Path, *,
+           candidate: bool) -> dict[str, Any]:
     fields = stage._binding_unit(_OWNER)
     need(fields["NeedDaemonReload"] == "no" and fields["NRestarts"] == "0", "UNIT_IDENTITY")
     identity = host._loaded(_UNIT, root, _ENTRY, commit=root.name)
@@ -360,9 +392,16 @@ def loaded(plan: dict[str, Any], root: Path, dependency: Path, *, candidate: boo
 def active_rows(plan: dict[str, Any], snapshot: dict[str, Any], *, now: float,
                 owner: bool) -> dict[str, dict[str, Any]]:
     source = snapshot.get("source")
-    need(isinstance(source, dict) and source["state"] == "ACTIVE"
-         and source["producer_release_commit"] == plan["producer_commit"]
-         and len(snapshot["source_owners"]) == 1, "UPSTREAM")
+    if snapshot["source_count"] == 0:
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING")
+    need(snapshot["source_count"] == 1 and isinstance(source, dict)
+         and source["state"] == "ACTIVE"
+         and source["producer_release_commit"] == plan["producer_commit"], "UPSTREAM")
+    if not snapshot["source_owners"]:
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING")
+    need(len(snapshot["source_owners"]) == 1, "UPSTREAM")
+    if owner and not snapshot["owners"]:
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING")
     need(len(snapshot["owners"]) == int(owner), "OWNER_COUNT")
     session = source["source_session_id"]
     rows = {r["strategy_id"]: r for r in snapshot["rows"] if r["source_session_id"] == session}
@@ -370,7 +409,8 @@ def active_rows(plan: dict[str, Any], snapshot: dict[str, Any], *, now: float,
     for row in rows.values():
         need(row["consumer_release_commit"] == plan["source_commit"]
              and row["producer_release_commit"] == plan["producer_commit"]
-             and 0 < row["bootstrap_publication_id"] <= row["last_publication_id"], "CHECKPOINT_SCOPE")
+             and 0 < row["bootstrap_publication_id"] <= row["last_publication_id"],
+             "CHECKPOINT_SCOPE")
     if owner:
         need({c["external_symbol"] for c in snapshot["cursors"]} == _SYMBOLS
              and all(-2 <= now - stamp(c["accepted_at"]) < 90 for c in snapshot["cursors"]),
@@ -483,8 +523,8 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     def before_stop() -> None:
         nonlocal before, stopped_snapshot, stopped_done, in_transition
         neighbor_check(neighbors)
-        before = run_probe(dependency, root, _DB)
-        preserve(last, before)
+        actual = run_probe(dependency, root, _DB)
+        before = retained_baseline(last, actual)
         # A candidate that failed before obtaining the advisory lock may be
         # rolled back, but a second owner or foreign owner is never stopped.
         fields = stage._binding_unit(_OWNER)
@@ -493,7 +533,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             prove_owner(before["owners"][0], int(fields["MainPID"]))
         elif not in_transition:
             need(False, "PRIOR_OWNER_MISSING")
-        record("OBSERVER_STOP_CHECKPOINT", snapshot=before, pid=fields["MainPID"])
+        record("OBSERVER_STOP_CHECKPOINT", snapshot=actual, pid=fields["MainPID"])
         stopped_snapshot = None
         stopped_done = False
         in_transition = True
@@ -502,13 +542,13 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         nonlocal stopped_snapshot, stopped_done, last
         row = run_probe(dependency, root, _DB)
         need(row["owners"] == [], "STOP_OWNER_RETAINED")
-        preserve(before, row)
+        retained = retained_baseline(before, row)
         if stopped_done:
             need(stopped_snapshot is not None and row["rows"] == stopped_snapshot["rows"],
                  "STOPPED_CHECKPOINT_DRIFT")
         else:
             stopped_snapshot = row
-            last = row
+            last = retained
             record("OBSERVER_STOPPED_CHECKPOINT", snapshot=row)
             stopped_done = True
 
@@ -530,7 +570,8 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             except RuntimeError as exc:
                 if str(exc) not in {
                     "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING",
-                    "COMPONENT_DEPENDENCY_OBSERVER_OWNER_COUNT",
+                    "COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING",
                     "COMPONENT_DEPENDENCY_OBSERVER_CHECKPOINT_SET",
                     "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_FRESHNESS",
                 } or time.monotonic() >= deadline:
@@ -538,6 +579,17 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
                 time.sleep(timing.startup_poll_seconds)
 
     class ObserverDependencyBindings(FullUnitComponentBindings):
+        def reconcile(self) -> bool:
+            if not in_transition:
+                # Failed pre-stop proof: no service command was issued.
+                need(stage._unit_file(_OWNER.unit_path) == prior
+                     and loaded(plan, root, dependency, candidate=False) == identity,
+                     "PRESTOP_PROCESS_DRIFT")
+                neighbor_check(neighbors)
+                record("OBSERVER_PRESTOP_ABORT_PRIOR_UNCHANGED")
+                return False
+            return super().reconcile()
+
         def _await_started(self, unit, check):
             def same_pid():
                 try:
@@ -582,8 +634,8 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
                 a = {r["strategy_id"]: r for r in first["rows"]
                      if r["source_session_id"] == first["source"]["source_session_id"]}
                 b = active_rows(plan, last, now=time.time(), owner=True)
-                need(all(b[k]["last_publication_id"] > a[k]["last_publication_id"] for k in _SCOPES),
-                     "NO_PROGRESS")
+                need(all(b[k]["last_publication_id"] > a[k]["last_publication_id"]
+                         for k in _SCOPES), "NO_PROGRESS")
                 record("OBSERVER_DEPENDENCY_STABILITY_PROVEN", seconds=now-start, samples=samples,
                        process=process, snapshot=last, financial_readiness="NOT_CHECKED_HERE")
                 return

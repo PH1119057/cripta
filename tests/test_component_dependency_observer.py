@@ -74,3 +74,35 @@ def test_observer_request_fixed_scope():
     assert obs.stage.parse_binding_request(json.dumps(plan).encode()) == plan
     with pytest.raises(RuntimeError, match="BIND_OBSERVER_REQUEST"):
         obs.stage.parse_binding_request(json.dumps({**plan, "unit": "other.service"}).encode())
+
+
+def test_stopped_gap_preserves_checkpoint_without_bootstrapping():
+    before = dict(source={"source_session_id": "old"}, rows=[row()],
+                  transitions=[], bridges="bridges", registrations="regs")
+    after = copy.deepcopy(before)
+    after["source"] = {"source_session_id": "new"}
+    after["source_count"] = 1
+    after["sessions"] = [{"source_session_id": "old", "state": "GAP",
+                          "ended_at": "2026-12-08T01:00:02+00:00"}]
+    retained = obs.retained_baseline(before, after)
+    assert retained["source"] == before["source"]
+    assert retained["rows"] == after["rows"]
+    assert after["source"]["source_session_id"] == "new"
+    after["sessions"][0]["state"] = "ACTIVE"
+    with pytest.raises(RuntimeError, match="STOPPED_UPSTREAM_GAP_UNVERIFIED"):
+        obs.retained_baseline(before, after)
+
+
+def test_pending_is_not_duplicate_owner_or_wrong_producer():
+    plan = {"source_commit": "c", "producer_commit": "p"}
+    source = {"source_session_id": "old", "state": "ACTIVE",
+              "producer_release_commit": "p"}
+    sample = {"source_count": 1, "source": source, "source_owners": [1], "owners": []}
+    with pytest.raises(RuntimeError, match="OWNER_PENDING"):
+        obs.active_rows(plan, sample, now=0, owner=True)
+    with pytest.raises(RuntimeError, match="OWNER_COUNT"):
+        obs.active_rows(plan, {**sample, "owners": [2, 3]}, now=0, owner=True)
+    with pytest.raises(RuntimeError, match="UPSTREAM_PENDING"):
+        obs.active_rows(plan, {**sample, "source_count": 0, "source": None}, now=0, owner=True)
+    with pytest.raises(RuntimeError, match="UPSTREAM$"):
+        obs.active_rows(plan, {**sample, "source_count": 2, "source": None}, now=0, owner=True)
