@@ -1303,6 +1303,25 @@ def test_native_acceptance_requires_one_writer_five_fresh_real_cursors():
         stage._native_sample(row, commit="a" * 40, now=now, session="2" * 32)
 
 
+def test_native_active_before_first_trade_is_pending_not_accepted():
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    pending = {**row, "active": {**row["active"], "last": None},
+               "cursors": {}, "publication": None}
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_FIRST_EVENT_PENDING") as exc:
+        stage._native_sample(pending, commit="a" * 40, now=now)
+    assert str(exc.value) in stage._NATIVE_STARTUP_PENDING
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_FIRST_EVENT_INCONSISTENT") as exc:
+        stage._native_sample({**pending, "cursors": row["cursors"]},
+                             commit="a" * 40, now=now)
+    assert str(exc.value) not in stage._NATIVE_STARTUP_PENDING
+    malformed = {**pending, "active": {**pending["active"], "last": "invalid"}}
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_TIME") as exc:
+        stage._native_sample(malformed, commit="a" * 40, now=now)
+    assert str(exc.value) not in stage._NATIVE_STARTUP_PENDING
+    assert stage._native_sample(row, commit="a" * 40, now=now)["session"] == "1" * 32
+
+
 def test_native_progress_and_terminal_gap_preserve_history():
     import copy
 
