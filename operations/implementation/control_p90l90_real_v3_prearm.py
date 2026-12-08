@@ -94,9 +94,10 @@ def installed_identity() -> str:
         release.parent == Path("/srv/cripta/components/gateway/releases"),
         "GATEWAY_COMPONENT_PATH",
     )
-    from bybit_workbench.gateway_dependency_binding import verify_interpreter
+    if Path(sys.prefix).resolve() != (release / ".venv").resolve():
+        from bybit_workbench.gateway_dependency_binding import verify_interpreter
 
-    verify_interpreter(release)
+        require(verify_interpreter(release) is not None, "WRONG_PINNED_VENV")
     require(
         Path(__file__).resolve() == (release / SCRIPT_REL).resolve(),
         "INSTALLED_SCRIPT_IDENTITY",
