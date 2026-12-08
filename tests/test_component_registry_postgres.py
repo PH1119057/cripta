@@ -667,10 +667,9 @@ def test_scoped_runtime_reader_actual_authenticated_session(registry_writer, tmp
     from datetime import UTC, datetime
 
     import psycopg
-    from psycopg import sql
-
     from component_registry_receipts import ReceiptDirectory, RuntimeReceiptDirectory
     from component_registry_writer import build_plan
+    from psycopg import sql
 
     from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
     from bybit_workbench.component_registry_runtime import (
