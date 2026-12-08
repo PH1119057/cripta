@@ -215,7 +215,7 @@ def consumer_contract(family: str, installed_sha: str) -> str:
         need(p.is_absolute() and p.is_relative_to('/srv/cripta/components')
              and p.suffix == '.py' and HEX.fullmatch(expected) is not None,
              'ADMISSION_CONSUMER_SOURCE')
-        review.protected_directory(p.parent)
+        component_directory(p.parent)
         need(source_hash(p) == expected, 'ADMISSION_CONSUMER_SOURCE_DRIFT')
     return digest(value)
 
