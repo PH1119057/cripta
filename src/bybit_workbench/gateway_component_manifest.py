@@ -281,7 +281,10 @@ def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
                           argv_prefix=command if dependency is None else
                           loader_argv(dependency, command), command_prefix=command)
     if dependency is not None:
-        verify_loaded(row["dependency_digest"], int(loaded["pid"]))
+        pid = loaded["pid"]
+        require(type(pid) is int, "GATEWAY_LOADED_PID")
+        assert isinstance(pid, int)
+        verify_loaded(row["dependency_digest"], pid)
     result = observe_delta(source=source, head=head, gateway_root=root,
                            gateway_files=row["source_files"],
                            gateway_manifest_digest=manifest_hash, gateway_commit=root.name)
