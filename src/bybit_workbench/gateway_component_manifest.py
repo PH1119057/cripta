@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import shlex
 import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,11 @@ from bybit_workbench.component_identity_planner import (
     require,
 )
 from bybit_workbench.gateway_delta_865 import observe_delta
+from bybit_workbench.gateway_dependency_binding import (
+    DEPLOY_SCHEMA, RETAINED_DEPLOY, PYTHON, bundle_path, dashboard_command,
+    dependency_records, loader_argv, pythonpath, unit_bytes, verify_interpreter,
+    verify_loaded,
+)
 from bybit_workbench.gateway_live_components import (
     GLOBAL,
     RELEASE_STATE,
@@ -82,7 +86,7 @@ def _effective_properties(unit: str) -> dict[str, str]:
     return props
 
 
-def effective_units(root: Path) -> dict[str, dict[str, Any]]:
+def effective_units(root: Path, dependency: Path | None = None) -> dict[str, dict[str, Any]]:
     """Normalize only volatile ExecStart execution metadata, not arguments or sandbox."""
     result: dict[str, dict[str, Any]] = {}
     common = {"User": "cripta", "Group": "cripta", "WorkingDirectory": str(root),
@@ -90,13 +94,12 @@ def effective_units(root: Path) -> dict[str, dict[str, Any]]:
               "NeedDaemonReload": "no", "DropInPaths": "", "PrivateTmp": "yes"}
     env = {"PYTHONPATH": str(root / "src") + ":" + str(root),
            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
-    dashboard_env = {**env, "PYTHONUNBUFFERED": "1",
+    dashboard_env = {**env, "PYTHONPATH": pythonpath(root, dependency), "PYTHONUNBUFFERED": "1",
                      "CRIPTA_TRADING_ACCOUNT_ID": "ta-2122c81ecff14f3b85b102db605212f7",
                      "CRIPTA_DATA_ROOT": "/data/cripta", "CRIPTA_APP_ROOT": "/srv/cripta",
                      "CRIPTA_UNIVERSAL_ENTRY_SOURCE": str(root / "src")}
     for unit, args in (
-        ("cripta-dashboard.service", [str(root / ".venv/bin/python"), "-B",
-                                      str(root / DASHBOARD_REL)]),
+        ("cripta-dashboard.service", dashboard_command(root, dependency)),
         ("cripta-gateway-prearm@check.service", [str(OPERATOR), "check"]),
         ("cripta-gateway-prearm@evidence.service", [str(OPERATOR), "evidence"]),
     ):
@@ -128,7 +131,7 @@ def effective_units(root: Path) -> dict[str, dict[str, Any]]:
     return result
 
 
-def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None:
+def _validate_deploy_history(row: dict[str, Any], root: Path, manifest_hash: str) -> None:
     require(set(row) == DEPLOY_KEYS and row.get("schema") == "CRIPTA_GATEWAY_DEPLOY_V2"
             and row.get("component_commit") == root.name
             and row.get("global_cohort") == GLOBAL
@@ -141,7 +144,6 @@ def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None
         raw = (root / "operations/systemd" / template).read_text().replace(
             "@GATEWAY_ROOT@", str(root)).encode()
         require(digest(raw) == row.get(key), "GATEWAY_UNIT_HASH:" + key)
-    require(row.get("effective_units") == effective_units(root), "GATEWAY_EFFECTIVE_UNIT_DRIFT")
     require(row.get("release_env_sha256") == digest(read_root_file(
         Path("/etc/cripta/release.env"), gid=gid(), mode=0o640)), "GATEWAY_RELEASE_ENV_DRIFT")
     from bybit_workbench.gateway_release_probe import validate_receipt, validate_safety_snapshot
@@ -153,6 +155,41 @@ def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str) -> None
     deployed = datetime.fromisoformat(row["deployed_at"])
     require(started <= checked <= deployed and 0 <= (deployed - checked).total_seconds() <= 30,
             "GATEWAY_DEPLOY_RECEIPT_CHRONOLOGY")
+
+
+def validate_deploy(row: dict[str, Any], root: Path, manifest_hash: str,
+                    manifest: dict[str, Any] | None = None) -> None:
+    if manifest is None or "dependency_digest" not in manifest:
+        _validate_deploy_history(row, root, manifest_hash)
+        require(row.get("effective_units") == effective_units(root),
+                "GATEWAY_EFFECTIVE_UNIT_DRIFT")
+        return
+    require(set(row) == {"schema", "component_commit", "loaded_path", "manifest_sha256",
+                         "global_cohort", "operator_sha256", "dashboard_unit_sha256",
+                         "prearm_unit_sha256", "dependency_digest", "retained_deploy_sha256",
+                         "seal_sha256"} and row["schema"] == DEPLOY_SCHEMA
+            and row["component_commit"] == root.name and row["loaded_path"] == str(root)
+            and row["manifest_sha256"] == manifest_hash and row["global_cohort"] == GLOBAL
+            and row["dependency_digest"] == manifest["dependency_digest"]
+            and row["retained_deploy_sha256"] == manifest["retained_deploy_sha256"],
+            "GATEWAY_DEPENDENCY_DEPLOY_IDENTITY")
+    prior = RELEASES / manifest["prior_component_commit"]
+    prior_raw = read_root_file(root / RETAINED_DEPLOY, gid=gid(), mode=0o440)
+    require(digest(prior_raw) == row["retained_deploy_sha256"],
+            "GATEWAY_RETAINED_DEPLOY_DIGEST")
+    prior_manifest = read_root_file(prior / MANIFEST, gid=gid(), mode=0o440)
+    require(digest(prior_manifest) == manifest["retained_manifest_sha256"],
+            "GATEWAY_RETAINED_MANIFEST_DIGEST")
+    _validate_deploy_history(checked_seal(prior_raw), prior, digest(prior_manifest))
+    dependency = bundle_path(row["dependency_digest"])
+    for key, template, dashboard in (
+        ("dashboard_unit_sha256", "cripta-gateway-dashboard.service.in", True),
+        ("prearm_unit_sha256", "cripta-gateway-prearm@.service.in", False),
+    ):
+        raw = unit_bytes((root / "operations/systemd" / template).read_bytes(),
+                         root, dependency, dashboard=dashboard)
+        require(digest(raw) == row[key], "GATEWAY_DEPENDENCY_UNIT_HASH:" + key)
+    effective_units(root, dependency)
 
 
 def checked_seal(raw: bytes) -> dict[str, Any]:
@@ -193,36 +230,59 @@ def verify_manifest(root: Path, source: Path) -> tuple[dict[str, Any], str]:
         payload = (root / name).read_bytes()
         require(digest(payload) == expected and git_blob(payload) == blobs.get(name),
                 "GATEWAY_SOURCE_BLOB:" + name)
-    require("include-system-site-packages = false" in (root / ".venv/pyvenv.cfg").read_text(),
-            "GATEWAY_VENV_NOT_ISOLATED")
-    require(digest(Path("/usr/bin/python3").resolve().read_bytes()) ==
-            row.get("python_sha256"), "GATEWAY_PYTHON_ABI")
+    if "dependency_digest" not in row:
+        require("include-system-site-packages = false" in (root / ".venv/pyvenv.cfg").read_text(),
+                "GATEWAY_VENV_NOT_ISOLATED")
+        require(digest(Path("/usr/bin/python3").resolve().read_bytes()) ==
+                row.get("python_sha256"), "GATEWAY_PYTHON_ABI")
+    else:
+        dependency, records = dependency_records(row["dependency_digest"])
+        require(set(row) == {"schema", "source_commit", "source_tree", "global_cohort",
+                             "source_files", "tree_sha256", "tree_entries", "dependency_origin",
+                             "dependency_fingerprint", "python_sha256", "seal_sha256",
+                             "dependency_digest", "prior_component_commit",
+                             "retained_manifest_sha256", "retained_deploy_sha256"}
+                and row["dependency_origin"] == str(dependency)
+                and row["dependency_fingerprint"] == row["dependency_digest"]
+                and row["python_sha256"] == records[PYTHON]["sha256"]
+                and isinstance(row["prior_component_commit"], str)
+                and SHA.fullmatch(row["prior_component_commit"]) is not None
+                and row["prior_component_commit"] != root.name
+                and not (root / ".venv").exists(),
+                "GATEWAY_DEPENDENCY_MANIFEST_SCOPE")
     return row, digest(raw)
 
 
 def inspect_gateway(*, source: Path, head: str, cohort: str) -> dict[str, Any]:
     root = Path(__file__).resolve().parents[2]
     require(cohort == GLOBAL, "GATEWAY_GLOBAL_COHORT")
-    require(Path(sys.prefix).resolve() == root / ".venv", "GATEWAY_INTERPRETER")
     row, manifest_hash = verify_manifest(root, source)
+    dependency = verify_interpreter(root, row)
     deploy = checked_seal(read_root_file(DEPLOY, gid=gid(), mode=0o640))
-    validate_deploy(deploy, root, manifest_hash)
+    validate_deploy(deploy, root, manifest_hash, row)
     wrapper = read_root_file(OPERATOR, gid=0, mode=0o755)
     require(digest(wrapper) == deploy.get("operator_sha256")
             and wrapper == (root / "operations/infrastructure/"
                                   "gateway_prearm_operator.py").read_bytes(),
             "GATEWAY_OPERATOR_DRIFT")
-    python = str(root / ".venv/bin/python")
-    dashboard = str(root / DASHBOARD_REL)
+    command = dashboard_command(root, dependency)
     loaded = check_loaded(unit="cripta-dashboard.service", root=root,
                           script=DASHBOARD_REL, cohort=GLOBAL, component=None,
-                          pythonpath=str(root / "src") + ":" + str(root),
-                          argv_prefix=[python, "-B", dashboard],
-                          command_prefix=[python, "-B", dashboard])
+                          pythonpath=pythonpath(root, dependency),
+                          argv_prefix=command if dependency is None else
+                          loader_argv(dependency, command), command_prefix=command)
+    if dependency is not None:
+        verify_loaded(row["dependency_digest"], int(loaded["pid"]))
     result = observe_delta(source=source, head=head, gateway_root=root,
                            gateway_files=row["source_files"],
                            gateway_manifest_digest=manifest_hash, gateway_commit=root.name)
     result["gateway_loaded"] = loaded
     result["gateway_manifest_sha256"] = manifest_hash
-    result["compatibility_receipt"] = deploy["compatibility_receipt"]
+    if dependency is None:
+        result["compatibility_receipt"] = deploy["compatibility_receipt"]
+    else:
+        historical = checked_seal(read_root_file(root / RETAINED_DEPLOY,
+                                                 gid=gid(), mode=0o440))
+        result["historical_compatibility_receipt"] = historical["compatibility_receipt"]
+        result["gateway_dependency_digest"] = row["dependency_digest"]
     return result
