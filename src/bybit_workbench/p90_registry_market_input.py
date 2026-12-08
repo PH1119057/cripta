@@ -14,14 +14,20 @@ from datetime import datetime
 from typing import Any
 
 from .component_compatibility_registry import (
-    ComponentRelease, ResolutionState, resolve_receipt_input,
+    ComponentRelease,
+    ResolutionState,
+    resolve_receipt_input,
 )
 from .component_registry_runtime import RuntimeSelection
 from .market_data.exit_publication_reader import (
-    ExitPublicationPin, ExitPublicationUnavailable, read_market_publication_pin,
+    ExitPublicationPin,
+    ExitPublicationUnavailable,
+    read_market_publication_pin,
 )
 from .market_data.r10_execution_publication import (
-    R10ExecutionPublicationUnavailable, R10ExecutionQuote, read_r10_execution_quote,
+    R10ExecutionPublicationUnavailable,
+    R10ExecutionQuote,
+    read_r10_execution_quote,
 )
 from .p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE, SemanticContract
 
@@ -175,6 +181,8 @@ def attest_market_input_lanes(
         raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
 
     evidence = []
+    reader: Callable[..., ExitPublicationPin | R10ExecutionQuote]
+    blocked: type[Exception]
     for component, lane, contract in _SHADOW_LANES:
         if lane == "market-publication":
             reader, blocked = read_market_publication_pin, ExitPublicationUnavailable
