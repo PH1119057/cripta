@@ -17,11 +17,11 @@ from typing import Any
 import psycopg
 
 from bybit_workbench.account_ws_technical_recovery import (
+    TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
     WsTechnicalRecoveryAction,
     WsTechnicalRecoveryEvidence,
     plan_ws_technical_recovery,
 )
-from bybit_workbench.runtime_recovery_policy import TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
 from bybit_workbench.universal_exit.p90l90_real_private_ipc import (
     P90PrivateProofClient,
 )

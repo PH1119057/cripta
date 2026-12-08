@@ -11,8 +11,6 @@ from enum import StrEnum
 
 from .real_service_profiles import p90_real_v3_service_specs
 
-# OWNER 2026-12-09: technical liveness only; not financial evidence TTL.
-TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS = 60
 RECOVERY_POLICY_VERSION = "runtime-recovery-policy-v1"
 
 

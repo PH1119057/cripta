@@ -322,7 +322,11 @@ def test_flat_reconciliation_refusal_is_narrow_and_never_a_positive_proof(monkey
         reader()
     assert not requested
     assert snapshot["private"]["reconciliation_error"] == "synthetic"
-    for field, invalid in (("last_verified_message_epoch", now-46), ("state", "disconnected"),
+    snapshot["private"]["last_verified_message_epoch"] = now - 60
+    with pytest.raises(flat.P90RealFlatAccountUnverified, match="RECONCILIATION_READ_UNAVAILABLE"):
+        check()
+    snapshot["private"]["last_verified_message_epoch"] = now - 1
+    for field, invalid in (("last_verified_message_epoch", now-61), ("state", "disconnected"),
                            ("subscriptions_topics", []), ("reconciliation_error_kind", "UNKNOWN")):
         original = snapshot["private"][field]
         snapshot["private"][field] = invalid

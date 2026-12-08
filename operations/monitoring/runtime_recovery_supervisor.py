@@ -24,8 +24,10 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from bybit_workbench.runtime_recovery_policy import (  # noqa: E402
+from bybit_workbench.account_ws_technical_recovery import (  # noqa: E402
     TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
+)
+from bybit_workbench.runtime_recovery_policy import (  # noqa: E402
     ServiceRecoveryObservation,
     UnitState,
     p90_real_v3_recovery_policies,

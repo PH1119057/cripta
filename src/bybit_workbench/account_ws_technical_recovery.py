@@ -12,7 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 
-from bybit_workbench.runtime_recovery_policy import TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
+# Technical recovery heartbeat budget, not signed proof freshness.
+TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS = 60
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _SIGNED_SOURCES = frozenset({
