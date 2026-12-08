@@ -1,0 +1,182 @@
+"""Sealed generic maintenance controller binding for the independent rolling timer.
+
+Installation is inert. Activation requires independently reviewed protected
+policy, restored archives, actual consumer inventory and exact installed bytes.
+This controller never creates a retention policy or edits trading services.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/rolling-controller-v1')
+CONTROLLER_FILES = tuple('operations/maintenance/'+n for n in (
+    'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
+    'new_timer_adapter.py', 'storage_retention/rolling_binding.py',
+    'storage_retention/rolling_entrypoint.py',
+))
+
+
+def check_package() -> None:
+    for directory in (PACKAGE, *PACKAGE.parents):
+        st = directory.lstat()
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                or st.st_mode & 0o022):
+            raise RuntimeError('ROLLING_CONTROLLER_DIRECTORY')
+    actual = set()
+    for path in PACKAGE.rglob('*'):
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_uid != 0 or st.st_gid != 0 or st.st_mode & 0o022:
+                raise RuntimeError('ROLLING_CONTROLLER_DIRECTORY')
+        else:
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                    or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o444):
+                raise RuntimeError('ROLLING_CONTROLLER_FILE')
+            actual.add(path.relative_to(PACKAGE).as_posix())
+    if actual != set(CONTROLLER_FILES):
+        raise RuntimeError('ROLLING_CONTROLLER_FILE_SET')
+
+
+if __name__ == '__main__' and not __package__:
+    if (Path(__file__).resolve() != PACKAGE/CONTROLLER_FILES[-1]
+            or not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode):
+        raise SystemExit('SEALED_ROLLING_CONTROLLER_REQUIRED')
+    check_package()
+    sys.path.insert(0, str(PACKAGE))
+    __package__ = 'operations.maintenance.storage_retention'
+
+from ..candidate import API, QUALITY, RAIL, SCOPE, prepare  # noqa: E402
+from ..host import (  # noqa: E402
+    GitHub, global_interlock, mirror_identity, protected_directory, verify_controller,
+)
+from ..new_timer_adapter import NewTimerAdapter  # noqa: E402
+from ..release_transaction import (  # noqa: E402
+    Rail, ReleaseBlocked, identity, need, sync_dir, validate,
+)
+from ..systemd_timer_adapter import Systemctl  # noqa: E402
+from .rolling_binding import COMPONENT, ROOT, SPEC, policy  # noqa: E402
+
+UNIT_DIR = Path('/etc/systemd/system')
+LEDGER = ROOT/COMPONENT/'rolling-642'
+
+
+def provision_ledger() -> None:
+    """Empty protected state only, never a policy/consumer proof."""
+    protected_directory(LEDGER.parent)
+    LEDGER.mkdir(mode=0o755, exist_ok=True)
+    protected_directory(LEDGER)
+    fd = os.open(LEDGER/'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+             and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600,
+             'ROLLING_LEDGER_LOCK')
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    sync_dir(LEDGER)
+    sync_dir(LEDGER.parent)
+
+
+def install(commit: str, pr: int, runs: dict[str, int]) -> dict:
+    need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
+    check_package()
+    protected_directory(ROOT)
+    protected_directory(UNIT_DIR)
+    api = GitHub()
+    manager = Systemctl()
+    with global_interlock(manager):
+        with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:
+            stage = Path(directory)/'payload'
+            prepared = prepare(api, SPEC, identity(commit), pr, runs, stage)
+            proof = json.loads((stage/'SOURCE_PROOF.json').read_text())
+            verify_controller(api, proof['tree'], PACKAGE, CONTROLLER_FILES)
+            adapter = NewTimerAdapter(policy(stage), UNIT_DIR, manager)
+            need(api(f'{API}/git/ref/heads/main')['object']['sha'] == prepared.reviewed_main
+                 and mirror_identity() == (prepared.reviewed_main, True), 'MAIN_OR_MIRROR_MOVED')
+            result = Rail(ROOT, COMPONENT, adapter).install(stage, prepared.manifest)
+            provision_ledger()
+            return result
+
+
+def operate(action: str, commit: str) -> dict:
+    need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
+    check_package()
+    protected_directory(ROOT)
+    protected_directory(UNIT_DIR)
+    dest = ROOT/COMPONENT/'releases'/identity(commit)
+    protected_directory(dest)
+    adapter = NewTimerAdapter(policy(dest), UNIT_DIR, Systemctl())
+    rail = Rail(ROOT, COMPONENT, adapter)
+    with global_interlock(adapter.transport):
+        if action == 'recover':
+            with rail.locked():
+                state = rail._state()
+                selected = (state.get('target') or state['baseline']['installed']
+                            if state['phase'] != 'COMMITTED' else
+                            state['installed'] or state.get('recovery_commit')
+                            or state.get('previous'))
+                need(selected == commit, 'RECOVERY_GENERATION_MISMATCH')
+            return rail.recover()
+        if action == 'rollback':
+            with rail.locked():
+                need(rail._baseline()['installed'] == commit, 'INSTALLED_GENERATION_MISMATCH')
+            return rail.rollback()
+        with rail.locked():
+            state = rail._baseline()
+            need(state['installed'] == commit, 'INSTALLED_GENERATION_MISMATCH')
+            validate(dest, state['manifest'], installed=True)
+            if action == 'activate':
+                provision_ledger()
+                preflight = subprocess.run(
+                    ['/usr/bin/python3', '-I', '-B', str(dest/'canary_review.py'),
+                     '--rolling-check'], capture_output=True, timeout=120, check=True,
+                    env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+                check = json.loads(preflight.stdout)
+                need(check['status'] == 'CHECK' and check['authorized'] is False
+                     and check['installed_sha'] == commit, 'ROLLING_PREFLIGHT_FAILED')
+                adapter.activate()
+            else:
+                need(action == 'deactivate', 'INVALID_ACTION')
+                adapter.deactivate(drain_seconds=370)
+            return {'installed': commit, 'action': action, 'loaded_status': 'NOT_EXERCISED'}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    sub = parser.add_subparsers(dest='action', required=True)
+    new = sub.add_parser('install', allow_abbrev=False)
+    new.add_argument('commit')
+    new.add_argument('pr', type=int)
+    for name in ('scope', 'quality', 'transaction', 'retention'):
+        new.add_argument(name, type=int)
+    for action in ('recover', 'rollback', 'activate', 'deactivate'):
+        cmd = sub.add_parser(action, allow_abbrev=False)
+        cmd.add_argument('commit')
+    args = parser.parse_args()
+    try:
+        need(Path(__file__).resolve() == PACKAGE/CONTROLLER_FILES[-1]
+             and sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
+             'SEALED_ROLLING_CONTROLLER_REQUIRED')
+        if args.action == 'install':
+            result = install(args.commit, args.pr, {SCOPE: args.scope, QUALITY: args.quality,
+                RAIL: args.transaction, SPEC.workflow: args.retention})
+        else:
+            result = operate(args.action, identity(args.commit))
+    except (ReleaseBlocked, RuntimeError, OSError, ValueError, KeyError,
+            subprocess.SubprocessError) as exc:
+        print('ROLLING_MAINTENANCE_BLOCKED='+type(exc).__name__, file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

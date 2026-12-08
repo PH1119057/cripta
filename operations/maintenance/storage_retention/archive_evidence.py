@@ -167,3 +167,36 @@ def collect(directory: Path, *, table: str, columns: tuple[str, ...],
             os.close(fd)
     finally:
         os.close(dfd)
+
+
+def attest(directory: Path, *, table: str, expected_archive_sha: str,
+           expected_proof_sha: str) -> None:
+    """Verify a complete independently restored archive before timer activation.
+
+    No production connection, no restore execution and no row authorization.
+    Each actual deletion still requires collect() for complete selected rows.
+    """
+    need(os.geteuid() == os.getegid() == 0 and table in KEYS
+         and HEX.fullmatch(expected_archive_sha) is not None
+         and HEX.fullmatch(expected_proof_sha) is not None, 'ARCHIVE_ATTEST_SCOPE')
+    dfd = archive_directory(directory)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open('proof.json', flags, dir_fd=dfd), 'rb') as stream:
+            before = file_identity(stream.fileno())
+            raw = stream.read(MAX_PROOF+1)
+            need(len(raw) <= MAX_PROOF and before == file_identity(stream.fileno())
+                 and hashlib.sha256(raw).hexdigest() == expected_proof_sha,
+                 'ARCHIVE_PROOF_DRIFT')
+        proof = json.loads(raw)
+        name = 'state.dump' if table in STATE else 'reconciliation.dump'
+        fd = os.open(name, flags, dir_fd=dfd)
+        try:
+            before = file_identity(fd)
+            need(hash_fd(fd) == expected_archive_sha, 'ARCHIVE_HASH_DRIFT')
+            validate_restore(proof, table, expected_archive_sha, before[2])
+            need(before == file_identity(fd), 'ARCHIVE_ATTEST_DRIFT')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)

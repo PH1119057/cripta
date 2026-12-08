@@ -26,7 +26,7 @@ def policy_values():
     policy = {'schema_version': 1, 'owner_decision': Policy.OWNER_DECISION,
               'operation': 'ROLLING_STATE_RETENTION', 'installed_sha': 'c'*40,
               'consumer_review_sha256': digest(review), 'scopes': [scope],
-              'max_ledger_bytes': 1024*1024}
+              'max_ledger_bytes': 4*1024*1024}
     return policy, review
 
 

@@ -11,6 +11,7 @@ import fcntl
 import json
 import os
 import pwd
+import re
 import signal
 import stat
 import subprocess
@@ -274,7 +275,8 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
                  and proc.poll() is None, 'ROLLING_WORKER_PREPARE')
             # Recheck installation before the signed read. The same host lock
             # excludes source/unit switches; no locks are held in PostgreSQL.
-            need(canary_review.check_installed(path, root=COMPONENT) == manifest, 'ROLLING_INSTALL_DRIFT')
+            need(canary_review.check_installed(path, root=COMPONENT) == manifest,
+                 'ROLLING_INSTALL_DRIFT')
             signed = canary_admission.signed_read(evidence.account_identities)
             receipt_sha = admission_receipt.publish(
                 job/'approval.json', job/'receipt.json',
@@ -282,8 +284,8 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
                 batch=page.batch, plan=page.plan, evidence=evidence, signed=signed,
                 installed_sha=path.name, installed_manifest_sha=manifest)
             output, _ = proc.communicate(timeout=60)
-            need(proc.returncode == 0 and 0 < len(output) <= 128*1024,
-                 'ROLLING_WORKER_RECONCILE')
+            need(proc.returncode == 0, canary_admission.worker_failure_code(output))
+            need(0 < len(output) <= 128*1024, 'ROLLING_WORKER_RESULT_LIMIT')
             result = json.loads(output)
             need(result['phase'] == 'BATCH_COMMIT_OBSERVED'
                  and result['receipt_sha256'] == receipt_sha
@@ -349,7 +351,7 @@ def reconcile(path: Path, ledger: rolling_ledger.Ledger, *, preferred: str | Non
 def budget(ledger: rolling_ledger.Ledger, maximum: int) -> None:
     total = count = 0
     # Reserve space for the complete next plan, receipt and terminal evidence.
-    maximum -= 768*1024
+    maximum -= 2*1024*1024
     for root, dirs, files in os.walk(ledger.root, followlinks=False):
         for name in dirs+files:
             st = (Path(root)/name).lstat()
@@ -394,13 +396,15 @@ def tick(path: Path) -> dict:
                 prepared = rolling_prepare.match_archive(read, scope.archive)
                 execute(path, ledger, prepared, policy, scope, manifest, audit)
             except Exception as exc:
-                error = type(exc).__name__
+                reason = str(exc)
+                error = (reason if re.fullmatch(r'[A-Z][A-Z0-9_]{1,100}', reason)
+                         else type(exc).__name__)
                 no_workers()
                 rolling_ledger.write_once(ledger.active/'attempt-error.json', {
-                    'error_type': error, 'observed_at': datetime.now(UTC).isoformat()})
+                    'reason': error, 'observed_at': datetime.now(UTC).isoformat()})
             result = reconcile(path, ledger)
             if error:
-                result = {**result, 'attempt_error_type': error}
+                result = {**result, 'attempt_error': error}
         return {'status': 'ROLLING_TICK_TERMINAL', 'scope': scope.key,
                 'result': result, 'installed_sha': path.name}
 
@@ -413,5 +417,18 @@ def check(path: Path) -> dict:
     need(not os.path.lexists(ROOT/'active'), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
     budget(rolling_ledger.Ledger(ROOT), policy.max_ledger_bytes)
     canary_admission.attest_signed_client()
+    from .archive_evidence import attest
+
+    seen = set()
+    for scope in policy.scopes:
+        table = (rolling_plan.RECONCILIATION_TABLE if scope.family == 'reconciliation'
+                 else state_retention.SPECS[scope.family].table)
+        pin = scope.archive
+        key = (pin.directory, pin.archive_sha256, pin.restore_proof_sha256,
+               table == rolling_plan.RECONCILIATION_TABLE)
+        if key not in seen:
+            attest(pin.directory, table=table, expected_archive_sha=pin.archive_sha256,
+                   expected_proof_sha=pin.restore_proof_sha256)
+            seen.add(key)
     return {'status': 'CHECK', 'authorized': False, 'installed_sha': path.name,
             'manifest_sha256': manifest, 'scopes': [s.key for s in policy.scopes]}

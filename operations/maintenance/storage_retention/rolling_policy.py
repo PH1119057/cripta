@@ -101,7 +101,7 @@ def decode(value: dict, review: dict, installed_sha: str) -> Policy:
     need(len({s.key for s in scopes}) == len(scopes)
          and {s.family for s in scopes} <= SCOPES, 'ROLLING_POLICY_DUPLICATE_SCOPE')
     budget = value['max_ledger_bytes']
-    need(type(budget) is int and 1024*1024 <= budget <= 1024**3, 'ROLLING_LEDGER_BUDGET')
+    need(type(budget) is int and 4*1024*1024 <= budget <= 1024**3, 'ROLLING_LEDGER_BUDGET')
     return Policy(installed_sha, digest(review), digest(value), scopes, budget)
 
 

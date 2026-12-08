@@ -37,13 +37,18 @@ def sync_dir(directory: Path) -> None:
 def write_once(path: Path, data: dict) -> None:
     raw = canonical(data)+b'\n'
     need(len(raw) <= MAX_RECORD, 'ROLLING_LEDGER_SIZE')
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o444)
-    with os.fdopen(fd, 'wb') as out:
-        os.fchmod(out.fileno(), 0o444)
-        out.write(raw)
-        out.flush()
-        os.fsync(out.fileno())
-    sync_dir(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.ledger-',
+                                     delete=False) as out:
+        temp = Path(out.name)
+        try:
+            os.fchmod(out.fileno(), 0o444)
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+            os.link(temp, path, follow_symlinks=False)
+        finally:
+            temp.unlink()
+            sync_dir(path.parent)
 
 
 def read_record(path: Path) -> dict:
@@ -99,9 +104,11 @@ class Ledger:
     def begin(self, page: rolling_plan.Page, policy_sha: str) -> str:
         need(HEX.fullmatch(policy_sha) is not None, 'ROLLING_LEDGER_POLICY')
         need(not os.path.lexists(self.active), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
-        self.active.mkdir(mode=0o755)
+        attempt_id = uuid4().hex
+        stage = self.root/('prepare-'+attempt_id)
+        stage.mkdir(mode=0o755)
         sync_dir(self.root)
-        value = {'attempt_id': uuid4().hex, 'created_at': datetime.now(UTC).isoformat(),
+        value = {'attempt_id': attempt_id, 'created_at': datetime.now(UTC).isoformat(),
                  'policy_sha256': policy_sha, 'cursor': rolling_plan.cursor_wire(page.cursor),
                  'next_cursor': (rolling_plan.cursor_wire(page.next_cursor)
                                  if page.next_cursor else None),
@@ -110,7 +117,9 @@ class Ledger:
                  'plan_sha256': page.plan.sha256 if page.plan else None,
                  'wire': rolling_wire.encode(rolling_prepare.ReadPage(
                      page, (), None, 'PINNED_KEEP' if page.plan else 'KEEP_PAGE'))}
-        write_once(self.active/'page.json', value)
+        write_once(stage/'page.json', value)
+        os.rename(stage, self.active)
+        sync_dir(self.root)
         return digest(value)
 
     def active_page(self) -> rolling_plan.Page:
