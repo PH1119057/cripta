@@ -43,10 +43,11 @@ from .gate_receipt import Evidence, batch_digest, canonical, digest, need, read_
 from .historical_fence import from_audit
 from .reconciliation_executor import _page, _schema, prepare
 
-ROOT = canary_review.ROOT/'rolling-642'
+COMPONENT = canary_review.ROOT.parent/'rolling_state_retention'
+ROOT = COMPONENT/'rolling-642'
 ENV = canary_admission.ENV
 GLOBAL_LOCK = Path('/run/lock/cripta-install-verified-release.lock')
-DEPLOY_LOCK = canary_review.ROOT.parent/'deploy.lock'
+DEPLOY_LOCK = COMPONENT.parent/'deploy.lock'
 READER_DSN = 'dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5'
 WORKER_DSN = 'dbname=cripta user=postgres host=/var/run/postgresql connect_timeout=5'
 MAX_WIRE = canary_review.MAX_WIRE
@@ -73,24 +74,28 @@ def host_lock():
         need(values['ActiveState'] in ('inactive', 'failed')
              and values['MainPID'] == values['ControlPID'] == '0'
              and not values['Job'], 'ROLLING_RELEASE_CONTROLLER_ACTIVE')
-        need(not os.path.lexists(canary_review.ROOT/'deployment.pending'),
+        need(not os.path.lexists(COMPONENT/'deployment.pending'),
              'ROLLING_DEPLOYMENT_PENDING')
-        # Do not overlap a manually launched exact canary worker or a
-        # surviving child of an interrupted rolling job.
-        for proc in Path('/proc').iterdir():
-            if not proc.name.isdigit():
-                continue
-            try:
-                args = (proc/'cmdline').read_bytes().split(b'\0')
-            except FileNotFoundError:
-                continue
-            need(not any(x in args for x in
-                         (b'--rolling-worker', b'--approved-worker', b'--approved-admission')),
-                 'ROLLING_EXISTING_WORKER')
+        no_workers()
         yield
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+def no_workers() -> None:
+    # Do not overlap a manually launched exact canary worker or a
+    # surviving child of an interrupted rolling job.
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            args = (proc/'cmdline').read_bytes().split(b'\0')
+        except FileNotFoundError:
+            continue
+        need(not any(x in args for x in
+                     (b'--rolling-worker', b'--approved-worker', b'--approved-admission')),
+             'ROLLING_EXISTING_WORKER')
 
 
 def reader_actor() -> None:
@@ -269,7 +274,7 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
                  and proc.poll() is None, 'ROLLING_WORKER_PREPARE')
             # Recheck installation before the signed read. The same host lock
             # excludes source/unit switches; no locks are held in PostgreSQL.
-            need(canary_review.check_installed(path) == manifest, 'ROLLING_INSTALL_DRIFT')
+            need(canary_review.check_installed(path, root=COMPONENT) == manifest, 'ROLLING_INSTALL_DRIFT')
             signed = canary_admission.signed_read(evidence.account_identities)
             receipt_sha = admission_receipt.publish(
                 job/'approval.json', job/'receipt.json',
@@ -298,6 +303,7 @@ def execute(path: Path, ledger: rolling_ledger.Ledger, prepared, policy, scope,
 
 def reconcile(path: Path, ledger: rolling_ledger.Ledger, *, preferred: str | None = None) -> dict:
     """Only after the child is joined and while host and ledger locks are held."""
+    no_workers()
     page = ledger.active_page()
     if page.plan is None:
         observation = {'disposition': 'KEEP_PAGE', 'plan_sha256': None, 'authorized': False}
@@ -342,6 +348,8 @@ def reconcile(path: Path, ledger: rolling_ledger.Ledger, *, preferred: str | Non
 
 def budget(ledger: rolling_ledger.Ledger, maximum: int) -> None:
     total = count = 0
+    # Reserve space for the complete next plan, receipt and terminal evidence.
+    maximum -= 768*1024
     for root, dirs, files in os.walk(ledger.root, followlinks=False):
         for name in dirs+files:
             st = (Path(root)/name).lstat()
@@ -355,7 +363,7 @@ def tick(path: Path) -> dict:
     """One autonomous bounded tick; unknown outcomes block, pre-delete failures defer."""
     need(os.geteuid() == os.getegid() == 0, 'ROLLING_ROOT_ACTOR')
     with host_lock(), rolling_ledger.locked(ROOT) as ledger:
-        manifest = canary_review.check_installed(path)
+        manifest = canary_review.check_installed(path, root=COMPONENT)
         if os.path.lexists(ledger.active):
             return {'status': 'RECONCILED', 'result': reconcile(path, ledger)}
         policy = rolling_policy.load(ROOT, path.name)
@@ -387,8 +395,23 @@ def tick(path: Path) -> dict:
                 execute(path, ledger, prepared, policy, scope, manifest, audit)
             except Exception as exc:
                 error = type(exc).__name__
+                no_workers()
+                rolling_ledger.write_once(ledger.active/'attempt-error.json', {
+                    'error_type': error, 'observed_at': datetime.now(UTC).isoformat()})
             result = reconcile(path, ledger)
             if error:
                 result = {**result, 'attempt_error_type': error}
         return {'status': 'ROLLING_TICK_TERMINAL', 'scope': scope.key,
                 'result': result, 'installed_sha': path.name}
+
+
+def check(path: Path) -> dict:
+    """Read-only activation preflight; caller holds the existing host locks."""
+    need(os.geteuid() == os.getegid() == 0, 'ROLLING_ROOT_ACTOR')
+    manifest = canary_review.check_installed(path, root=COMPONENT)
+    policy = rolling_policy.load(ROOT, path.name)
+    need(not os.path.lexists(ROOT/'active'), 'ROLLING_EXISTING_ATTEMPT_RECONCILE')
+    budget(rolling_ledger.Ledger(ROOT), policy.max_ledger_bytes)
+    canary_admission.attest_signed_client()
+    return {'status': 'CHECK', 'authorized': False, 'installed_sha': path.name,
+            'manifest_sha256': manifest, 'scopes': [s.key for s in policy.scopes]}

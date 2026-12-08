@@ -1,0 +1,26 @@
+[Unit]
+Description=CRIPTA bounded policy-admitted state retention
+After=postgresql@16-main.service
+Requires=postgresql@16-main.service
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/rolling_state_retention/deployment.pending
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecCondition=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/rolling_state_retention/current/execution_guard.py /usr/local/libexec/cripta-maintenance/rolling_state_retention/deployment.pending
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/rolling_state_retention/current/canary_review.py --rolling-tick
+TimeoutStartSec=360
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/usr/local/libexec/cripta-maintenance/rolling_state_retention/rolling-642
+ReadWritePaths=/run/lock/cripta-install-verified-release.lock
+ReadWritePaths=/usr/local/libexec/cripta-maintenance/deploy.lock
