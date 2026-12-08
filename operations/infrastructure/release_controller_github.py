@@ -1,9 +1,9 @@
 """Public GitHub evidence collector for bounded Release Controller (#288).
 
-No GitHub credential is required: the canonical repository is public. The
-collector never writes to GitHub. Owner authorization is a machine-readable
-comment in the fixed approval-ledger Issue #291, authenticated by GitHub user
-metadata and rechecked locally before any server mutation.
+The canonical repository is public. An optional root-only, fine-grained
+read credential raises the API quota without granting deployment authority.
+The collector never writes to GitHub. Authentication does not replace any
+source, CI, release authorization or operation-ledger gate.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ APPROVAL_PREFIX = "CRIPTA_RELEASE_REQUEST_V1\n"
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_PAGES = 20
+_GITHUB_PAT = Path("/etc/cripta/release-controller-github.pat")
 
 
 class GitHubEvidenceError(RuntimeError):
@@ -123,9 +124,49 @@ def _github_http_error(exc: urllib.error.HTTPError) -> ToolResult:
     )
 
 
+def _read_github_pat() -> str | None:
+    """Fixed root-only secret source; no environment, CLI, Git or ledger secret."""
+    try:
+        parent = _GITHUB_PAT.parent.lstat()
+        info = _GITHUB_PAT.lstat()
+    except FileNotFoundError:
+        # Legacy unprovisioned installation; never fall back after an HTTP
+        # error or after a malformed/insecure credential has been found.
+        return None
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+            or parent.st_mode & 0o022 or _GITHUB_PAT.parent.resolve() != _GITHUB_PAT.parent
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+            or not 0 < info.st_size <= 512):
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_PERMISSIONS")
+    try:
+        fd = os.open(_GITHUB_PAT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if ((opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+                    or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
+                    or opened.st_gid != 0 or stat.S_IMODE(opened.st_mode) != 0o600
+                    or opened.st_nlink != 1):
+                raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_PERMISSIONS")
+            raw = handle.read(513)
+        value = raw.decode("ascii").removesuffix("\n")
+    except (OSError, UnicodeError):
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_UNAVAILABLE") from None
+    if re.fullmatch(r"github_pat_[A-Za-z0-9_]{20,490}", value) is None:
+        raise GitHubEvidenceError("GITHUB_READ_CREDENTIAL_FORMAT")
+    return value
+
+
+class _NoAuthenticatedRedirect(urllib.request.HTTPRedirectHandler):
+    """Never forward a credential, or follow a redirect into a different read."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _get_json_http(
     path: str, params: dict[str, object] | None = None, *,
     observe: Callable[[ToolResult], None] | None = None,
+    read_pat: str | None = None,
 ) -> Any:
     def report(response: ToolResult) -> None:
         if observe is not None:
@@ -145,8 +186,13 @@ def _get_json_http(
         },
         method="GET",
     )
+    if read_pat is not None:
+        request.add_unredirected_header("Authorization", "Bearer " + read_pat)
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
+        response_context = (urllib.request.build_opener(_NoAuthenticatedRedirect()).open(
+            request, timeout=10,
+        ) if read_pat is not None else urllib.request.urlopen(request, timeout=10))
+        with response_context as response:
             request_id, delay, code = _github_headers(getattr(response, "headers", None))
             if response.status != 200:
                 report(ToolResult(
@@ -180,25 +226,30 @@ def _get_json_http(
 
 
 def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
+    read_pat = _read_github_pat()
     ledger = configured_operation_ledger()
+    auth = read_pat is not None
+    auth_kwargs = {"read_pat": read_pat} if auth else {}
     if ledger is None:
-        return _get_json_http(path, params)
+        return _get_json_http(path, params, **auth_kwargs)
     payload = {"method": "GET", "path": path, "params": params or {}}
     safe, _ = _redact(payload)
     operation = OperationSpec(
-        logical_id="github-get:" + _digest(safe),
+        logical_id=("github-auth-get:" if auth else "github-get:") + _digest(safe),
         tool="urllib.request.urlopen", surface="github-public-api",
-        actor="root:public-unauthenticated", transport="https", encoding="json",
-        credential_ref="none", side_effect="READ_ONLY", payload=payload,
+        actor="root:github-read-only" if auth else "root:public-unauthenticated",
+        transport="https", encoding="json",
+        credential_ref="release-controller-pat" if auth else "none",
+        side_effect="READ_ONLY", payload=payload,
     )
     instruction = ledger.github_retry_instruction(operation)
     ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
     responses: list[ToolResult] = []
     try:
-        value = _get_json_http(path, params, observe=responses.append)
+        value = _get_json_http(path, params, observe=responses.append, **auth_kwargs)
     except Exception as exc:
         result = responses[-1] if responses else ToolResult(
-            code="internal_error", message=str(exc),
+            code="internal_error", message=type(exc).__name__ if auth else str(exc),
         )
         ledger.finish(operation, ticket["attempt"], result)
         raise
@@ -660,6 +711,22 @@ def _public_github_get(operation: OperationSpec) -> bool:
     )
 
 
+def _authenticated_github_get(operation: OperationSpec) -> bool:
+    # The authenticated route has its own operation ID, never overwrites the
+    # anonymous ledger, and cannot inherit an old owner-retry approval.
+    if (operation.actor != "root:github-read-only"
+            or operation.credential_ref != "release-controller-pat"
+            or operation.logical_id != "github-auth-get:" + safe_payload_hash(operation.payload)):
+        return False
+    return _public_github_get(OperationSpec(
+        logical_id="github-get:" + safe_payload_hash(operation.payload),
+        tool=operation.tool, surface=operation.surface,
+        actor="root:public-unauthenticated", transport=operation.transport,
+        encoding=operation.encoding, credential_ref="none",
+        side_effect=operation.side_effect, payload=operation.payload,
+    ))
+
+
 @dataclass(frozen=True, slots=True)
 class ReviewedGitHubReadRetry:
     """One explicit owner decision delivered by the sealed management source.
@@ -1076,13 +1143,14 @@ class OperationLedger:
                                       and not identity["payload_redacted"])
             elif (
                 result == "TOOL_TRANSIENT" and reason == "CONFIRMED_GITHUB_RATE_LIMIT"
-                and _public_github_get(operation)
+                and (_public_github_get(operation) or _authenticated_github_get(operation))
             ):
                 # A rejected public GET cannot create a job or mutate production.
                 # This exact terminal response is not an unknown outcome.
                 record["provider_code"] = response.code
                 record["reconciliation_sha256"] = _digest({
-                    "kind": "GITHUB_PUBLIC_GET_RATE_LIMIT",
+                    "kind": ("GITHUB_AUTH_GET_RATE_LIMIT" if _authenticated_github_get(operation)
+                             else "GITHUB_PUBLIC_GET_RATE_LIMIT"),
                     "operation_id": operation.operation_id, "attempt": attempt,
                     "request_id": response.request_id, "http_status": response.http_status,
                     "provider_code": response.code,
