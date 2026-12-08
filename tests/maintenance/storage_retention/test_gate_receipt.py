@@ -130,7 +130,8 @@ def test_phase_checks_and_live_financial_drift(tmp_path, monkeypatch):
 
 
 def test_acquire_external_locks_preserves_gate_phase(tmp_path, monkeypatch):
-    from operations.maintenance.storage_retention import db_evidence, gate_receipt as G
+    from operations.maintenance.storage_retention import db_evidence
+    from operations.maintenance.storage_retention import gate_receipt as G
 
     receipt, args = fixture()
     conn = object()
