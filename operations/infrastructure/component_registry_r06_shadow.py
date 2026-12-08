@@ -1,7 +1,11 @@
 """Read-only R06 legacy/candidate comparison; never accepts a divergence."""
 from __future__ import annotations
 
+import ast
+import hashlib
+import json
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Any
 
 from bybit_workbench.p90_r06_directed_input import (
@@ -45,4 +49,83 @@ def compare_r06_checkpoint(
         "legacy_checkpoint": legacy, "directed_checkpoint": candidate,
         "parity": legacy is not None and legacy == candidate,
         "trading_effect": "NONE", "activation_authority": False,
+    }
+
+
+_LEGACY_EQUALITY_READER_SHA256 = "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+
+
+class LegacyEqualityProofBlocked(RuntimeError):
+    """The historical equality-only rejection has not been proved."""
+
+
+def attest_entry_r06_legacy_equality(
+    connection: Any, *, bundle: Any, directed: DirectedCheckpointInput,
+    installed_source: bytes, reviewed_source: bytes,
+) -> dict[str, Any]:
+    """Prove the exact historical Entry reader's false negative, in shadow only.
+
+    The physical attestor supplies installed bytes and their independently
+    verified Git counterpart. Only the reviewed equality-only SELECT function
+    is executed, never the surrounding financial module. The second legacy
+    call is a read-only counterfactual, not a change of loaded identity or a
+    runtime fallback. This evidence is not an activation permission.
+    """
+    if directed.consumer.component_id not in {"ENTRY_MAIN", "ENTRY_SUB"}:
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_CONSUMER_SCOPE")
+    if (not installed_source or installed_source != reviewed_source
+            or len(installed_source) > 1024 * 1024):
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_SOURCE_IDENTITY")
+    try:
+        source = installed_source.decode("utf-8")
+        tree = ast.parse(source)
+        readers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name == "_r06_checkpoint"]
+        if len(readers) != 1 or readers[0].decorator_list:
+            raise LegacyEqualityProofBlocked("R06_EQUALITY_READER_IDENTITY")
+        segment = ast.get_source_segment(source, readers[0])
+        if (segment is None or hashlib.sha256(segment.encode("utf-8")).hexdigest()
+                != _LEGACY_EQUALITY_READER_SHA256):
+            raise LegacyEqualityProofBlocked("R06_EQUALITY_READER_IDENTITY")
+    except (UnicodeError, SyntaxError, ValueError) as exc:
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_SOURCE_FORMAT") from exc
+
+    # Execute the independently byte-matched, fixed historical SELECT alone.
+    # No module-level code, other functions, or request-supplied expression.
+    namespace: dict[str, Any] = {
+        "Any": Any, "R06FinancialPromotionBlocked": LegacyEqualityProofBlocked,
+    }
+    exec(compile(segment, "<reviewed-r06-equality-reader>", "exec"), namespace)
+    legacy_reader = namespace["_r06_checkpoint"]
+    provider = directed.provider(strategy_id=bundle.card.strategy_id, gateway=False)
+    if provider.source_commit == directed.consumer.source_commit:
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_NO_IDENTITY_DRIFT")
+    comparison = compare_r06_checkpoint(
+        connection, bundle=bundle, loaded_release_commit=directed.consumer.source_commit,
+        directed=directed, legacy_reader=legacy_reader,
+        legacy_blocked=LegacyEqualityProofBlocked,
+    )
+    if (comparison["legacy_reason"] != "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+            or comparison["directed_state"] != "COMPATIBLE"):
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_DIVERGENCE_UNPROVEN")
+    try:
+        counterfactual = legacy_reader(
+            connection, bundle=bundle, loaded_release_commit=provider.source_commit, lock=False,
+        )
+    except LegacyEqualityProofBlocked as exc:
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_COUNTERFACTUAL_BLOCKED") from exc
+    if counterfactual != comparison["directed_checkpoint"]:
+        raise LegacyEqualityProofBlocked("R06_EQUALITY_CHECKPOINT_DRIFT")
+    receipt = json.dumps(directed.receipt, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False).encode("ascii")
+    return {
+        **comparison,
+        "evidence_kind": "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY",
+        "consumer_release": asdict(directed.consumer),
+        "provider_release": asdict(provider),
+        "generation_id": directed.receipt["generation_id"],
+        "receipt_sha256": hashlib.sha256(receipt).hexdigest(),
+        "legacy_reader_sha256": _LEGACY_EQUALITY_READER_SHA256,
+        "installed_source_sha256": hashlib.sha256(installed_source).hexdigest(),
+        "counterfactual_checkpoint": counterfactual,
     }

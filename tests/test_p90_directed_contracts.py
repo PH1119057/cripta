@@ -340,3 +340,78 @@ def test_entry_runtime_adapter_blocks_stale_and_changed_local_selection(monkeypa
     with pytest.raises(promotion.R06FinancialPromotionBlocked, match="SELECTED_DRIFT"):
         adapter(DB(), bundle=bundle(), loaded_release_commit=ENTRY, lock=True)
     assert adapter.reason.startswith("BLOCKED_INPUT_CONTRACT")
+
+
+def _legacy_equality_source():
+    return (Path(__file__).parent / "fixtures/r06_legacy_equality_reader.py.txt").read_bytes()
+
+
+@pytest.mark.parametrize(("component", "strategy"), [
+    ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+])
+def test_exact_legacy_equality_disposition_is_read_only(component, strategy):
+    from component_registry_r06_shadow import attest_entry_r06_legacy_equality
+
+    source = _legacy_equality_source()
+    db = DB()
+    directed = selection(component)
+    proof = attest_entry_r06_legacy_equality(
+        db, bundle=bundle(strategy), directed=directed,
+        installed_source=source, reviewed_source=source,
+    )
+    assert proof["evidence_kind"] == "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY"
+    assert proof["legacy_state"] == "BLOCKED_INPUT_CONTRACT"
+    assert proof["directed_state"] == "COMPATIBLE"
+    assert proof["counterfactual_checkpoint"] == proof["directed_checkpoint"] == (
+        SESSION, 100, 2, 45,
+    )
+    assert proof["consumer_release"]["component_id"] == component
+    assert proof["provider_release"]["source_commit"] == OBSERVER
+    assert proof["generation_id"] == G
+    assert proof["parity"] is False and proof["activation_authority"] is False
+    assert all(q.startswith("SHOW ") or q.lstrip().startswith("SELECT") for q in db.queries)
+    assert all("FOR SHARE" not in q for q in db.queries)
+
+
+@pytest.mark.parametrize("db", [
+    DB(writer=ENTRY), DB(entry="wrong"), DB(producer="9"*40),
+])
+def test_equality_proof_does_not_waive_other_input_guards(db):
+    from component_registry_r06_shadow import (
+        LegacyEqualityProofBlocked,
+        attest_entry_r06_legacy_equality,
+    )
+
+    source = _legacy_equality_source()
+    with pytest.raises(LegacyEqualityProofBlocked, match="DIVERGENCE_UNPROVEN"):
+        attest_entry_r06_legacy_equality(
+            db, bundle=bundle(), directed=selection(),
+            installed_source=source, reviewed_source=source,
+        )
+
+
+def test_equality_proof_requires_reviewed_exact_reader_and_read_only_snapshot():
+    from component_registry_r06_shadow import (
+        LegacyEqualityProofBlocked,
+        attest_entry_r06_legacy_equality,
+    )
+
+    source = _legacy_equality_source()
+
+    def prove(db, installed, reviewed):
+        return attest_entry_r06_legacy_equality(
+            db, bundle=bundle(), directed=selection(),
+            installed_source=installed, reviewed_source=reviewed,
+        )
+
+    with pytest.raises(LegacyEqualityProofBlocked, match="SOURCE_IDENTITY"):
+        prove(DB(), source + b"\n", source)
+    changed = source.replace(b"!= loaded_release_commit", b"!= loaded_release_commit.upper()")
+    assert changed != source
+    with pytest.raises(LegacyEqualityProofBlocked, match="READER_IDENTITY"):
+        prove(DB(), changed, changed)
+    with pytest.raises(RuntimeError, match="ATOMIC_READ_ONLY"):
+        prove(DB(read_only=False), source, source)
+    # Other top-level module bytes are not executed by this read-only probe.
+    not_executed = b'raise AssertionError("module must not execute")\n\n' + source
+    assert prove(DB(), not_executed, not_executed)["activation_authority"] is False
