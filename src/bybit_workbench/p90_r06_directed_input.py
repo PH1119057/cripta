@@ -15,6 +15,7 @@ from bybit_workbench.component_compatibility_registry import (
     ResolutionState,
     resolve_receipt_input,
 )
+from bybit_workbench.component_registry_runtime import RuntimeSelection
 from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
 from bybit_workbench.p90_component_contracts import r06_checkpoint_requirement
 
@@ -40,6 +41,12 @@ class DirectedCheckpointInput:
 
     consumer: ComponentRelease
     receipt: Mapping[str, Any]
+
+    @classmethod
+    def from_online_selection(cls, selected: RuntimeSelection) -> DirectedCheckpointInput:
+        """Runtime admission path; offline inspection cannot create a trading input."""
+        selected.require_online()
+        return cls(selected.release, selected.receipt())
 
     def provider(self, *, strategy_id: str, gateway: bool) -> ComponentRelease:
         expected = {MAIN_ID: "ENTRY_MAIN", SUB_ID: "ENTRY_SUB"}.get(strategy_id)
