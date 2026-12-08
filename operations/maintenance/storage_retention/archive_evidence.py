@@ -25,6 +25,8 @@ ARCHIVE_ROOT = Path('/data/cripta/script_archive')
 IDENTITY = {'identity.venues', 'identity.trading_accounts', 'identity.account_connectors'}
 STATE = set(KEYS) - {'runtime.reconciliation_runs'}
 MAX_PROOF = 65536
+ROLLING_SCOPE = IDENTITY | STATE | {'identity.instruments', 'runtime.reconciliation_runs'}
+ROLLING_STATUS = 'SCOPED_ROLLING_RESTORE_PASS'
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,9 @@ def validate_restore(proof: dict[str, Any], table: str, archive_sha: str,
                      archive_bytes: int) -> None:
     """Accept the two actual #642 restore formats, never a listing-only check."""
     need(table in KEYS and HEX.fullmatch(archive_sha) is not None, 'ARCHIVE_SCOPE')
+    if proof.get('status') == ROLLING_STATUS:
+        validate_rolling_restore(proof, archive_sha, archive_bytes)
+        return
     scope = (IDENTITY | {'runtime.reconciliation_runs'} if table not in STATE
              else IDENTITY | STATE | {'identity.instruments'})
     expected = ('SCOPED_ARCHIVE_RESTORE_PASS' if table in STATE
@@ -72,6 +77,43 @@ def validate_restore(proof: dict[str, Any], table: str, archive_sha: str,
                      for k in fields), 'RESTORE_ROW_HASH')
 
 
+def validate_rolling_restore(proof: dict[str, Any], archive_sha: str,
+                             archive_bytes: int) -> None:
+    from datetime import datetime
+
+    need(proof.get('schema_version') == 1 and proof.get('restart') == 'PASS'
+         and proof.get('production_write') is False
+         and proof.get('full_cluster_restore') is False
+         and proof.get('roles_and_acl_restored') is False
+         and proof.get('exact_batch_archive_match_required') is True,
+         'ROLLING_RESTORE_STATUS')
+    need(proof.get('archive_sha256') == archive_sha
+         and type(proof.get('archive_bytes')) is int
+         and proof['archive_bytes'] == archive_bytes > 0, 'ROLLING_RESTORE_ARCHIVE')
+    need(set(proof.get('scope', [])) == ROLLING_SCOPE
+         and set(proof.get('rows', {})) == ROLLING_SCOPE, 'ROLLING_RESTORE_TABLE_SET')
+    at = datetime.fromisoformat(proof['coverage_before'])
+    finished = datetime.fromisoformat(proof['utc'])
+    need(at.utcoffset() is not None and finished.utcoffset() is not None
+         and at <= finished, 'ROLLING_RESTORE_COVERAGE')
+    need(type(proof.get('constraints')) is int and proof['constraints'] > 0
+         and type(proof.get('indexes')) is int and proof['indexes'] > 0
+         and proof.get('triggers') == 1
+         and HEX.fullmatch(proof['catalog_sha256']) is not None,
+         'ROLLING_RESTORE_CATALOG')
+    for row in proof['rows'].values():
+        need(set(row) == {'rows', 'sum256', 'sum_square256'}
+             and type(row['rows']) is int and row['rows'] > 0
+             and all(HEX.fullmatch(row[k]) for k in ('sum256', 'sum_square256')),
+             'ROLLING_RESTORE_ROWS')
+
+
+def archive_name(proof: dict, table: str) -> str:
+    if proof.get('status') == ROLLING_STATUS:
+        return 'rolling.dump'
+    return 'state.dump' if table in STATE else 'reconciliation.dump'
+
+
 def hash_fd(fd: int) -> str:
     before = file_identity(fd)
     os.lseek(fd, 0, os.SEEK_SET)
@@ -97,7 +139,8 @@ def archive_directory(directory: Path) -> int:
     proof hashes; an exchanged directory cannot substitute different bytes.
     """
     need(directory.parent == ARCHIVE_ROOT and re.fullmatch(
-        r'(?:state_retention|reconciliation)_restore_642_20[0-9]{6}', directory.name
+        r'(?:(?:state_retention|reconciliation)_restore_642_20[0-9]{6}'
+        r'|rolling_restore_642_20[0-9]{6}T[0-9]{6}Z)', directory.name
     ) is not None, 'ARCHIVE_DIRECTORY_SCOPE')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.open('/', flags)
@@ -138,7 +181,7 @@ def collect(directory: Path, *, table: str, columns: tuple[str, ...],
                  and hashlib.sha256(raw).hexdigest() == expected_proof_sha,
                  'ARCHIVE_PROOF_DRIFT')
         proof = json.loads(raw)
-        name = 'state.dump' if table in STATE else 'reconciliation.dump'
+        name = archive_name(proof, table)
         fd = os.open(name, flags, dir_fd=dfd)
         try:
             before = file_identity(fd)
@@ -163,6 +206,39 @@ def collect(directory: Path, *, table: str, columns: tuple[str, ...],
                         process.wait(timeout=15)
             need(before == file_identity(fd), 'ARCHIVE_CHANGED_DURING_STREAM')
             return ArchiveEvidence(match, expected_archive_sha, expected_proof_sha)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dfd)
+
+
+def attest(directory: Path, *, table: str, expected_archive_sha: str,
+           expected_proof_sha: str) -> None:
+    """Verify a complete independently restored archive before timer activation.
+
+    No production connection, no restore execution and no row authorization.
+    Each actual deletion still requires collect() for complete selected rows.
+    """
+    need(os.geteuid() == os.getegid() == 0 and table in KEYS
+         and HEX.fullmatch(expected_archive_sha) is not None
+         and HEX.fullmatch(expected_proof_sha) is not None, 'ARCHIVE_ATTEST_SCOPE')
+    dfd = archive_directory(directory)
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open('proof.json', flags, dir_fd=dfd), 'rb') as stream:
+            before = file_identity(stream.fileno())
+            raw = stream.read(MAX_PROOF+1)
+            need(len(raw) <= MAX_PROOF and before == file_identity(stream.fileno())
+                 and hashlib.sha256(raw).hexdigest() == expected_proof_sha,
+                 'ARCHIVE_PROOF_DRIFT')
+        proof = json.loads(raw)
+        name = archive_name(proof, table)
+        fd = os.open(name, flags, dir_fd=dfd)
+        try:
+            before = file_identity(fd)
+            need(hash_fd(fd) == expected_archive_sha, 'ARCHIVE_HASH_DRIFT')
+            validate_restore(proof, table, expected_archive_sha, before[2])
+            need(before == file_identity(fd), 'ARCHIVE_ATTEST_DRIFT')
         finally:
             os.close(fd)
     finally:

@@ -173,9 +173,12 @@ def consumer_roots() -> dict[str, str]:
     return result
 
 
-def consumer_source_inventory(roots: dict[str, str]) -> dict[str, str]:
+def consumer_source_inventory(roots: dict[str, str], *,
+                              tokens: tuple[bytes, ...] = (
+                                  b'account_state_generations',
+                                  b'trading_capacity_snapshots',
+                              )) -> dict[str, str]:
     """Detect source inventory drift; semantic classification is independently reviewed."""
-    tokens = (b'account_state_generations', b'trading_capacity_snapshots')
     result = {}
     for root in sorted(set(roots.values())):
         release = Path(root)

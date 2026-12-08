@@ -7,6 +7,7 @@ No cursor may advance on an unknown outcome.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -104,6 +105,13 @@ def _next(cursor: Cursor, last: datetime | int, rows: int,
 
 
 def inspect(connection: Any, cursor: Cursor) -> Page:
+    with reader_snapshot(connection, cursor):
+        page, _ = inspect_snapshot(connection, cursor)
+        return page
+
+
+@contextmanager
+def reader_snapshot(connection: Any, cursor: Cursor):
     """Inspect one actual page in a fresh independent read-only PG16 snapshot.
 
     Classification alone is not temporal/consumer/restore/signed authorization.
@@ -127,34 +135,43 @@ def inspect(connection: Any, cursor: Cursor) -> Page:
              and identity[4:] == ('on', False), 'ROLLING_READER_IDENTITY')
         now = connection.execute('SELECT clock_timestamp()').fetchone()[0]
         need(cursor.cutoff < now, 'ROLLING_FUTURE_CUTOFF')
-        if cursor.family == 'reconciliation':
-            reconciliation_executor._schema(connection)
-            rows = [Row(*r) for r in connection.execute(
-                PAGE_SQL, (cursor.before, cursor.limit)).fetchall()]
-            batch = reconciliation_executor.prepare(
-                rows, before_id=cursor.before, page_limit=cursor.limit,
-                cutoff_ms=int(cursor.cutoff.timestamp()*1000))
-            table = RECONCILIATION_TABLE
-            ids = tuple(str(row.id) for row in rows)
-            last = rows[-1].id if rows else None
-            last_id = None
-        else:
-            state_retention.schema_guard(connection, cursor.family)
-            batch, rows = state_retention.make_batch(
-                connection, cursor.family, cutoff=cursor.cutoff, before=cursor.before,
-                limit=cursor.limit, instrument=cursor.instrument, before_id=cursor.before_id)
-            table = state_retention.SPECS[cursor.family].table
-            ids = tuple(str(row[0]) for row in rows)
-            last = rows[-1][1] if rows else None
-            last_id = ids[-1] if ids else None
-        next_cursor = _next(cursor, last, len(rows), last_id) if last is not None else None
-        plan = None
-        if batch.candidate_ids:
-            columns, copies = db_evidence.copy_rows(connection, table, ids)
-            plan = attempt_plan.prepare(table, columns, copies,
-                                        tuple(str(i) for i in batch.candidate_ids))
-        return Page(cursor, table, batch, plan, next_cursor, len(rows),
-                    'REVIEW_CANDIDATE' if plan else 'KEEP_PAGE')
+        yield
+
+
+def inspect_snapshot(connection: Any, cursor: Cursor) -> tuple[Page, list[Any]]:
+    """Use the caller's independently verified read-only snapshot."""
+    need(connection.info.transaction_status == 2, 'ROLLING_SNAPSHOT_REQUIRED')
+    need(connection.execute("SHOW transaction_read_only").fetchone() == ('on',),
+         'ROLLING_SNAPSHOT_REQUIRED')
+    if cursor.family == 'reconciliation':
+        reconciliation_executor._schema(connection)
+        rows = [Row(*r) for r in connection.execute(
+            PAGE_SQL, (cursor.before, cursor.limit)).fetchall()]
+        batch = reconciliation_executor.prepare(
+            rows, before_id=cursor.before, page_limit=cursor.limit,
+            cutoff_ms=int(cursor.cutoff.timestamp()*1000))
+        table = RECONCILIATION_TABLE
+        ids = tuple(str(row.id) for row in rows)
+        last = rows[-1].id if rows else None
+        last_id = None
+    else:
+        state_retention.schema_guard(connection, cursor.family)
+        batch, rows = state_retention.make_batch(
+            connection, cursor.family, cutoff=cursor.cutoff, before=cursor.before,
+            limit=cursor.limit, instrument=cursor.instrument, before_id=cursor.before_id)
+        table = state_retention.SPECS[cursor.family].table
+        ids = tuple(str(row[0]) for row in rows)
+        last = rows[-1][1] if rows else None
+        last_id = ids[-1] if ids else None
+    next_cursor = _next(cursor, last, len(rows), last_id) if last is not None else None
+    plan = None
+    if batch.candidate_ids:
+        columns, copies = db_evidence.copy_rows(connection, table, ids)
+        plan = attempt_plan.prepare(table, columns, copies,
+                                    tuple(str(i) for i in batch.candidate_ids))
+    page = Page(cursor, table, batch, plan, next_cursor, len(rows),
+                'REVIEW_CANDIDATE' if plan else 'KEEP_PAGE')
+    return page, rows
 
 
 def advance(page: Page, *, disposition: str, observed_plan_sha: str | None = None
@@ -167,7 +184,7 @@ def advance(page: Page, *, disposition: str, observed_plan_sha: str | None = Non
     """
     if disposition == 'KEEP_PAGE':
         need(page.plan is None and observed_plan_sha is None, 'ROLLING_KEEP_SCOPE')
-    elif disposition in ('PINNED_KEEP', 'DEFERRED_PRE_DELETE'):
+    elif disposition in ('PINNED_KEEP', 'DEFERRED_PRE_DELETE', 'ROLLED_BACK_RECONCILED'):
         need(page.plan is not None and observed_plan_sha == page.plan.sha256,
              'ROLLING_DEFER_SCOPE')
     elif disposition == 'BATCH_COMMIT_OBSERVED':
