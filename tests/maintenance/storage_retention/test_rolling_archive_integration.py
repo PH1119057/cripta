@@ -18,12 +18,17 @@ import pytest
 
 from operations.maintenance.storage_retention import archive_evidence as A
 from operations.maintenance.storage_retention import rolling_archive as R
-from operations.maintenance.storage_retention.state_retention import CAPACITY_TRIGGER_FUNCTION
+from operations.maintenance.storage_retention.state_retention import (
+    CAPACITY_TRIGGER_FUNCTION,
+    MODE_REF_FUNCTION_DDL,
+    MODE_REF_INDEX_DEF,
+)
 
 
 @pytest.mark.skipif(os.environ.get('CRIPTA_ROLLING_RESTORE_CI') != '1',
                     reason='explicit disposable root CI step only')
-def test_real_scoped_restore_and_restart(monkeypatch):
+@pytest.mark.parametrize('indexed_mode', [False, True])
+def test_real_scoped_restore_and_restart(monkeypatch, indexed_mode):
     assert os.environ.get('GITHUB_ACTIONS') == 'true'
     assert os.geteuid() == os.getegid() == 0
     assert (R.PG/'initdb').is_file() and (R.PG/'pg_dump').is_file()
@@ -57,8 +62,15 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         cmd('createdb', *target, 'cripta')
         sql = ';'.join('CREATE SCHEMA '+s for s in R.SCHEMAS)+';'
         for table in R.TABLES:
-            sql += f'CREATE TABLE {table} (id text PRIMARY KEY, payload jsonb NOT NULL);'
+            extra = (", position_mode_refs jsonb NOT NULL DEFAULT '{}'::jsonb "
+                     "CHECK(jsonb_typeof(position_mode_refs)='object')"
+                     if table == 'runtime.account_state_generations' else '')
+            sql += f'CREATE TABLE {table} (id text PRIMARY KEY, payload jsonb NOT NULL{extra});'
             sql += f"INSERT INTO {table} VALUES ('row',jsonb_build_object('key','text'));"
+        if indexed_mode:
+            sql += ("UPDATE runtime.account_state_generations "
+                    "SET position_mode_refs=jsonb_build_object('arbitrary','mode-ci');")
+            sql += MODE_REF_FUNCTION_DDL+';'+MODE_REF_INDEX_DEF+';'
         sql += CAPACITY_TRIGGER_FUNCTION
         sql += (';CREATE TRIGGER trading_capacity_snapshots_immutable BEFORE DELETE OR UPDATE '
                 'ON dispatcher_v2.trading_capacity_snapshots FOR EACH ROW '
@@ -73,6 +85,17 @@ def test_real_scoped_restore_and_restart(monkeypatch):
         final = Path(result['directory'])
         proof = json.loads((final/'proof.json').read_bytes())
         assert result['status'] == A.ROLLING_STATUS and proof['restart'] == 'PASS'
+        if indexed_mode:
+            # Confirm the dependency really is omitted by the table dump,
+            # while the exact expression index is present in its TOC.
+            listing = subprocess.run(
+                [str(R.PG/'pg_restore'), '--list', str(final/'rolling.dump')],
+                check=True, capture_output=True, text=True, timeout=30,
+            ).stdout
+            assert 'INDEX runtime ix_account_state_generations_mode_ref_values_v1' in listing
+            assert 'FUNCTION runtime position_mode_ref_values_v1' not in listing
+        assert R.catalog(target, actor='postgres')['mode_reference_index'] == (
+            'EXACT' if indexed_mode else 'ABSENT')
         assert set(proof['rows']) == set(R.TABLES)
         assert all(v['rows'] == 1 for v in proof['rows'].values())
         assert not any(scratch.iterdir())

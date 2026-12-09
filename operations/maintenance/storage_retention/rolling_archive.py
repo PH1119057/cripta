@@ -27,7 +27,11 @@ from .archive_match import IDENTIFIER, MAX_ROW_BYTES
 from .gate_receipt import canonical, digest, need
 from .rolling_ledger import sync_dir
 from .rolling_runtime import actor_process, actor_run, scratch_start, stop_actor
-from .state_retention import CAPACITY_TRIGGER_FUNCTION
+from .state_retention import (
+    CAPACITY_TRIGGER_FUNCTION,
+    MODE_REF_FUNCTION_DDL,
+    MODE_REF_INDEX_SQL,
+)
 
 PG = Path('/usr/lib/postgresql/16/bin')
 SCRATCH_ROOT = Path('/data/cripta/rolling_retention_scratch')
@@ -151,6 +155,9 @@ def catalog(target: tuple[str, ...], *, actor: str) -> dict:
          and len(data['triggers']) == 1
          and data['triggers'][0]['function'] == CAPACITY_TRIGGER_FUNCTION,
          'ROLLING_ARCHIVE_CATALOG')
+    mode_index = psql(target, MODE_REF_INDEX_SQL, actor=actor).decode('ascii').strip()
+    need(mode_index in ('ABSENT', 'EXACT'), 'ROLLING_ARCHIVE_MODE_INDEX_DRIFT')
+    data['mode_reference_index'] = mode_index
     return data
 
 
@@ -344,6 +351,11 @@ def renew(*, maximum_archive_bytes: int, reserve_bytes: int,
                    path=root, reserve=reserve_bytes, deadline=deadline)
         psql(target, ';'.join('CREATE SCHEMA '+s for s in SCHEMAS)+';'+
              CAPACITY_TRIGGER_FUNCTION, actor='postgres')
+        # pg_dump --table includes the index definition, but not a dependent
+        # function. Install only the exact fixed reviewed helper, never SQL
+        # extracted from the production catalog, and only on scratch.
+        if source_catalog['mode_reference_index'] == 'EXACT':
+            psql(target, MODE_REF_FUNCTION_DDL, actor='postgres')
         with dump.open('rb') as src:
             supervised(commands('pg_restore', *target, '--dbname=cripta', '--exit-on-error',
                                 '--no-owner', '--no-privileges', actor='postgres'),
