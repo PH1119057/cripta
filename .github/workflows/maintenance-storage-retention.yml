@@ -33,7 +33,7 @@ permissions:
 
 jobs:
   scoped-retention-postgres:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -80,4 +80,22 @@ jobs:
             tests/maintenance/storage_retention/test_admission_receipt.py \
             tests/maintenance/storage_retention/test_canary_review.py \
             tests/maintenance/storage_retention/test_canary_worker.py \
-            tests/maintenance/storage_retention/test_canary_admission.py
+            tests/maintenance/storage_retention/test_canary_admission.py \
+            tests/maintenance/storage_retention/test_rolling_plan.py \
+            tests/maintenance/storage_retention/test_rolling_prepare.py \
+            tests/maintenance/storage_retention/test_rolling_policy.py \
+            tests/maintenance/storage_retention/test_rolling_runtime.py \
+            tests/maintenance/storage_retention/test_rolling_archive.py
+      - name: Verify actual scoped archive restore and restart in isolated local clusters
+        run: |
+          if ! test -x /usr/lib/postgresql/16/bin/initdb; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends postgresql-16
+          fi
+          test -x /usr/lib/postgresql/16/bin/initdb
+          sudo -n systemd-run --unit=cripta-state-retention.service \
+            --wait --pipe --collect --quiet --property=Type=exec \
+            --property=RuntimeMaxSec=360s --working-directory="$PWD" \
+            --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_ROLLING_RESTORE_CI=1 \
+            "$(command -v python)" -m pytest -q \
+            tests/maintenance/storage_retention/test_rolling_archive_integration.py

@@ -55,6 +55,27 @@ class ClosureTests(unittest.TestCase):
                 rail.record("a" * 40, "b" * 40, "c" * 40, self.material,
                             {**self.material, p: b"changed"}, props())
 
+    def test_exact_migration_actor_attestation_keeps_other_protections(self):
+        path = rail._unit_source()
+        new = {**self.material, path: rail._MIGRATION_ACTOR_DELTA}
+        row = {**props(), "AmbientCapabilities": "cap_setuid",
+               "CapabilityBoundingSet": "cap_setuid cap_setgid",
+               **{key: "yes" for key in (
+                   "PrivateTmp", "PrivateDevices", "ProtectHome", "ProtectKernelTunables",
+                   "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID",
+                   "LockPersonality",
+               )}}
+        proof = rail.record("a"*40, "b"*40, "c"*40, new, new, row)
+        self.assertEqual(proof["effective_systemd"]["AmbientCapabilities"], ["cap_setuid"])
+        for delta in ({"AmbientCapabilities": "cap_setuid cap_sys_admin"},
+                      {"AmbientCapabilities": ""}, {"CapabilityBoundingSet": "cap_setgid"},
+                      {"NoNewPrivileges": "no"}, {"PrivateDevices": "no"},
+                      {"ProtectKernelModules": "no"}, {"RestrictSUIDSGID": "no"}):
+            with self.subTest(delta=delta), self.assertRaises(rail.Blocked):
+                rail.record("a"*40, "b"*40, "c"*40, new, new, {**row, **delta})
+        with self.assertRaises(rail.Blocked):
+            rail.record("a"*40, "b"*40, "c"*40, self.material, self.material, row)
+
     def test_missing_or_forged_marker(self):
         for actual in (None, {}, {**self.proof, "schema_version": 1},
                        {**self.proof, "seal_sha256": "0" * 64}):

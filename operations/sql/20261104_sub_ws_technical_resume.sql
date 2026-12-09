@@ -68,6 +68,14 @@ GRANT SELECT ON runtime.connection_events,
                 runtime.position_ownership,
                 runtime.position_exit_claims
 TO cripta_account_entry_safety_recovery;
+-- #511: the existing definer joins the slot table even on a signed FLAT
+-- account. Grant exactly the referenced columns to its NOLOGIN owner;
+-- no new access for runtime cripta and no table-wide SELECT/UPDATE/DELETE.
+GRANT SELECT (
+    exchange_position_slot_claim_id, trading_account_id, identity_status,
+    strategy_position_id, claim_state, exchange_position_key
+) ON runtime.exchange_position_slot_claims
+TO cripta_account_entry_safety_recovery;
 GRANT INSERT ON runtime.account_ws_technical_resume_events
 TO cripta_account_entry_safety_recovery;
 GRANT USAGE, SELECT ON SEQUENCE
@@ -164,7 +172,8 @@ BEGIN
      WHERE trading_account_id=p_account_id
        AND account_connector_id=p_connector_id
        AND release_commit=p_release_commit
-       AND observed_at >= clock_timestamp() - interval '8 seconds'
+       -- Technical heartbeat only; signed generation/proof stays 15s.
+       AND observed_at >= clock_timestamp() - interval '60 seconds'
        AND observed_at <= clock_timestamp()
   ) THEN
     RAISE EXCEPTION 'SUB_WS_TECHNICAL_RESUME_LOADED_RELEASE_UNVERIFIED';

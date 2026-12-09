@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.51
-**Дата:** 2026-12-04
+**Версия:** 12.53
+**Дата:** 2026-12-09
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -295,6 +295,48 @@ sentinelx
 ```
 
 Credential/key/SSH details в этот snapshot не входят.
+
+### Release Controller migration actor — CHECKED HERE 2026-12-09 (#511)
+
+Actual diagnostic on robot, 14:35 UTC: permanent
+`cripta-release-controller.service`, UID/GID 0, effective/permitted
+`000001fff7fcff7f`, bounding `000001fff7fcffff`, NoNewPrivs=1,
+Seccomp=2. `CAP_SETGID=true`, `CAP_SETUID=false` in effective/permitted,
+although bounding permits it. PID1 full capability sets; Python3.12
+has no security.capability xattr. Unit has no drop-in, no explicit
+CAP_SETUID removal in checked source or manager configuration; exact
+source of the effective/permitted restriction remains NOT ESTABLISHED.
+Historical `runuser` failures happened before SQL mutation/stop intent;
+PAM optional keyinit warning corroborates actor problem, but does not
+prove policy origin. External postgres peer read-only smoke PASS does
+not attest controller authority.
+
+Diagnostic receipt `successor-actor-diagnostic-784aa755c013928971187656f4790948bf060f4b3a776cbcc60ca803b7cb45a9.json`
+on reviewed main `eb047103eebbf0e387976b6a3c987b483ef08b56`:
+CONTROLLER_ACTOR_CAPABILITY_MISSING, sql_executed=false,
+activation_authority=false. See Issue #511 comment 7554496130.
+Existing retry journal remains fenced; schema and prior Supervisor
+unchanged. Stage 4 remains BLOCKED, not DEPLOYED.
+
+Subsequent causal finding, same date: installed systemd
+255.4-1ubuntu8.18; upstream v255.4 `src/core/exec-invoke.c` line 4914
+calls `drop_capability(CAP_SETUID)` after explicit UID enforcement in
+the keep-seccomp-privileges branch when the capability is absent from
+ambient set. Unit explicitly uses User=root and seccomp-triggering
+hardening; actual systemd-journald PID244 (NoNewPrivs=1, Seccomp=2,
+User unset) retains CAP_SETUID. This is a strong source/host match,
+not proof of the exact Ubuntu-patched executable's control flow.
+Installed management launcher schema3 bootstrap commit
+48d8cbe1288661e7c1eff23554d3244987a81c14, current sealed management
+commit afe897a6d40ddafdf38facaed2472ae4ae449d5b, unit SHA256
+d37fabb215d771403bc6de0277c1937dac93d58c2e92b55ebee6ed250fb7ee48.
+Its existing _update_scope permits only the previous exact timeout
+and address-family unit changes. No general capability exclusion
+in PID1; no evidence of PostgreSQL privilege rejection. Owner
+approved exact management repair, #511 comment 7556512223.
+DEV §13.1 owns the new narrow contract; proposed unit, new launcher,
+actual installation and migration remain NOT VERIFIED.
+Recheck live state before any future operation.
 
 ### Source checkout
 

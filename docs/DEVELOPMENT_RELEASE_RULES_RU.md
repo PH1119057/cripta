@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.32 · 2026-12-06
+**Версия:** 2.34 · 2026-12-09
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -460,6 +460,62 @@ REQUIRED_OWNER_APPROVAL / RELEASE_GATE
 - **DDL, migration, schema repair, historical backfill** — только approved migration actor и DB role (обычно system/DB `postgres`), с проверкой actual rights/tool rail, backup и migration approval. Не выполнять работу мигратора от runtime `cripta`, а также не приписывать Unix `postgres` автоматически статус DB superuser: это разные сущности.
 - **Runtime Consumer/Service, Entry/Exit, application DML** — только их штатный effective actor/DB role (обычно `cripta`) с exact canonical SQL GRANT и actual DB verification. `SELECT`, `INSERT` и `UPDATE` разрешены только там и тем субъектам, где они явно предусмотрены контрактом и доказаны; `UPDATE` для штатной source-session записи нельзя молча запрещать общим утверждением «runtime only SELECT». Исторический backfill не становится runtime DML.
 - **Проверка прав** — read-only `pg_catalog`/`information_schema`, `has_table_privilege`, owner, GRANT и `current_user` с exact approved connection; отдельно smoke мигратора и отдельно Consumer согласно операциям, а не один чужой успешный smoke.
+
+**Actual migration actor admission — OWNER DIRECTION 2026-12-09 (#511).**
+Проверка Unix actor должна выполняться внутри фактического защищённого
+процесса permanent Release Controller, а не переносить PASS внешнего
+`sudo -u postgres` или root shell. Для существующего migration path
+`runuser -u postgres` требуется root UID и фактическое наличие
+`CAP_SETUID` / `CAP_SETGID` в effective, permitted и bounding наборах
+(`/proc/self/status`), затем fixed identity-only probe ожидаемого UID,
+затем отдельная read-only проверка DB actor/schema. `User=root` и
+unit `CapabilityBoundingSet` не являются доказательством effective authority.
+При отсутствии capability или невозможности проверить status блокировать
+fresh activation до импорта/backup admission/остановки службы; повторно
+проверять capability перед каждым SQL intent. Сохранять только безопасное
+машиночитаемое evidence, не raw stderr/credentials. Это необходимая, но
+не достаточная проверка: identity и DB grants остаются отдельными gates.
+
+Отсутствие capability — факт effective-actor boundary, а не само по себе
+доказательство политики, которая его сформировала. Не возвращать
+capability и не менять actor/transport ради обхода denial. Действуют
+§19.5–19.6, durable journal и reconciliation gate.
+
+**OWNER DECISION 2026-12-09 20:31 Almaty, #511 — исправление контракта
+management actor.** В systemd 255.4 upstream `src/core/exec-invoke.c`
+ветка `keep_seccomp_privileges` после `enforce_user()` при явном
+`User=root` снимает `CAP_SETUID` из effective/permitted, если capability
+не объявлена ambient. Это соответствует actual host evidence MAP §1.4,
+не является отказом PostgreSQL ACL и требует проверки на изолированном
+systemd стенде и после установки. Владелец явно одобрил узкую коррекцию
+существующего permanent management actor: точный reviewed unit
+`cripta-release-controller.service` может сохранять только необходимый
+`CAP_SETUID` через `AmbientCapabilities=CAP_SETUID` при прежнем
+`User=root`, `Group=root`, `NoNewPrivileges=yes` и неизменных прочих
+директивах. Это capability процесса, а не ограниченный ядром выбор UID;
+его использование по-прежнему ограничено reviewed фиксированными
+management procedures. Не добавлять другие ambient capabilities,
+не расширять bounding set, sandbox paths, sudo/PAM, DB grants или
+полномочия runtime/trading.
+
+Действующий запечатанный management installer v3 не принимает такой
+unit delta. Сначала отдельное проверенное административное обновление
+существующего launcher через approved root-sealed staged generation,
+тот же lock, проверку Git/CI, exact prior/target bytes, backup,
+атомарную promotion, readback и rollback. Старые поколения и receipts
+сохраняются; допускается только точно утверждённый unit delta, не
+произвольное изменение security contract. Source merge сам по себе не
+разрешает запуск нового installer и не доказывает его installation.
+
+После установки обязательны actual same-process capability/UID proof
+и подтверждение неизменности остальных protective properties.
+Historical rejected SQL journal сохраняется без редактирования; новая
+admission требует отдельного точного reviewed binding к отказу, actual
+новой management identity, доказательства отсутствия предыдущей
+mutation, fresh backup, source/lock/actor/DB read-only gates. Не
+считать эту запись разрешением на blind retry или снятие reconciliation
+fence. ARCH §54.1.1, SQL, financial/LIVE и ownership инварианты неизменны.
+Issue #511 остаётся OPEN до реальной активации и проверок.
 
 Строго различать три источника доказательств:
 

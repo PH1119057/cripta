@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.17
-**Дата:** 2026-12-04
+**Версия:** 3.19
+**Дата:** 2026-12-09
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -1605,6 +1605,39 @@ Recovery выполняется по explicit recovery class. Stateless/read-mod
 специального reconcile-before-resume contract. Arbitrary unit/shell, infinite
 restart loop и privilege expansion запрещены.
 
+### 54.1.1 Временный запас технической живучести и автоматический SUB WS recovery — OWNER DECISION 2026-12-09 (#511)
+
+Обычный обрыв Private WebSocket не является постоянным запретом новых Entry.
+Повторно использовать существующий независимый Runtime Recovery Supervisor,
+credential-local signed recovery IPC и узкий `control.clear_sub_ws_transient_latch`
+с неизменённой account/connector identity, exact latch epoch, сериализацией,
+полным signed inventory и защитой OPEN-позиций. После доказанного восстановления
+технический latch должен сниматься автоматически, не через ручной DELETE, не
+через повторный OWNER ARM. История блокировок и audit сохраняются. Разрешения,
+gate, Strategy, Exit и Exchange mutation не меняются. Исторические аккаунты
+вне действующей MAIN/SUB пары и nontransient/unknown-mutation latches не затрагиваются.
+
+Временно, с наблюдением реальных задержек: максимум **60 секунд** для
+подтверждённого Private WS heartbeat и технических status/heartbeat observations
+Recovery Supervisor, включая его входы Lifecycle/Position/Entry/Exit.
+Это не увеличение 15-second signed account/position/generation freshness,
+15-second position-specific Exit ownership/protection proof, 2-second R10
+execution quote, первого окна TRAIL035 либо иных финансовых admission/ARM
+предикатов. Не увеличивать polling cadence и не принимать disconnected,
+wrong identity, unconfirmed subscriptions, future timestamps или actual faults
+как READY. Ввести/проверить границы 60/61s и собирать действующий возраст
+наблюдений и typed reasons; окончательные пороги — после evidence review.
+
+Для существующего SECURITY DEFINER recovery owner допустим только SELECT
+шести реально используемых столбцов `runtime.exchange_position_slot_claims`;
+runtime actor не получает UPDATE/DELETE или дополнительные финансовые права.
+Временная SQL concurrency/freshness rejection с доказанным rollback может
+повторяться после 60s cooldown, с новым signed proof и exact latch readback;
+неизвестный результат сначала reconcile, hard failure остаётся fail-closed.
+Не увеличивать бесконтрольно mutation attempt budget. Проверять actual PG16
+role ACL и реальные переходы, а не только mocked control. До verified component
+release изменения не считаются действующими в production.
+
 ### 54.2 Exit continuity
 
 Technical Entry BLOCKED никогда не отключает ownership уже открытой
@@ -2101,6 +2134,29 @@ unbounded days of second-level data or multiple redundant physical views.
 | MAYAK/Dispatcher full JSON | Child→parent FK-aware <=24h retention; event-pinned records kept until independently safe |
 | Historical market_minutes | Retain exact current approved P90 horizons and necessary seeds; older raw/compact facts expire unless explicitly necessary for live causal/recovery |
 | Old account/capacity/reconciliation/supervisor generations | Retain latest signed state per account plus complete linked position/order/Exit/fault/financial evidence; retire superseded unpinned generations only after referential and independent audit checks |
+
+**OWNER DECISION 2026-12-09 21:01 Almaty (#642) — Reconciliation historical fence.**
+Для `runtime.reconciliation_runs` допускается единый существующий
+проверяемый historical-fence contract вместо дублирующего безусловного
+временного pin на точную legacy CLOSED-запись с отсутствующим `closed_at`.
+Это не новая TTL и не исправление исторической позиции. Только для
+независимо аттестованного exact-batch retention path: повторно проверить
+защищённый audit терминальной signed MAIN/SUB flat boundary, current proven
+account/connector scopes, весь исходный интервал страницы строго после
+границы, неизменный полный хеш конкретной legacy-строки и полный inventory
+прямых ссылок с сохранением всех связанных доказательств. Исключение относится
+только к этой строке из temporal predicate `position_ownership`; все прочие
+строки, включая unknown/open, все остальные temporal sources, NULL semantics,
+page boundaries, exception/recovery neighbors и latest successful evidence
+остаются защищёнными. Не присваивать legacy account или `closed_at`, не удалять
+саму строку и связанные записи. Reader и sealed executor используют один
+проверяемый контракт; transaction-local proof повторяется под существующим
+полным набором pin-owner locks до DELETE и после него до COMMIT, с тем же
+exact receipt/digest. Без этого bound gate действует исходный консервативный
+screen. Неизвестный результат, drift или отсутствующее evidence блокируют
+удаление; archive/restore, signed freshness, financial, consumer, exact KEEP,
+actor/authorization и durable reconciliation gates не меняются. Source/CI,
+installation и реальные подтверждённые удаления — отдельные состояния.
 
 **Before/after capability.** BEFORE: legacy observation, historical
 strategy/report/research tables remain physically queryable. AFTER: their

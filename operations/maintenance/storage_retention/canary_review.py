@@ -95,16 +95,16 @@ def read_audit() -> bytes:
         os.close(fd)
 
 
-def payload() -> Path:
+def payload(root: Path = ROOT) -> Path:
     need(sys.flags.isolated and sys.dont_write_bytecode, 'CANARY_ISOLATION')
     path = Path(__file__).resolve().parent
-    need(path.parent == ROOT / 'releases'
+    need(path.parent == root / 'releases'
          and re.fullmatch(r'[0-9a-f]{40}', path.name) is not None,
          'CANARY_INSTALLED_PATH')
     protected_directory(path)
     need(stat.S_IMODE(path.stat().st_mode) == 0o555, 'CANARY_RELEASE_MODE')
-    need(os.readlink(ROOT / 'current') == 'releases/' + path.name
-         and not os.path.lexists(ROOT / 'deployment.pending'), 'CANARY_CURRENT_RELEASE')
+    need(os.readlink(root / 'current') == 'releases/' + path.name
+         and not os.path.lexists(root / 'deployment.pending'), 'CANARY_CURRENT_RELEASE')
     return path
 
 
@@ -208,9 +208,9 @@ def archive_check(modules: tuple, report: dict[str, Any], family: str) -> dict[s
     return report
 
 
-def check_installed(path: Path) -> str:
+def check_installed(path: Path, *, root: Path = ROOT) -> str:
     """Verify root-owned rail state and exact bytes before importing any payload."""
-    state = json.loads(sealed_file(ROOT / 'journal.json', 1024*1024, mode=0o600))
+    state = json.loads(sealed_file(root / 'journal.json', 1024*1024, mode=0o600))
     need(state['phase'] == 'COMMITTED' and state['installed'] == path.name,
          'CANARY_INSTALL_JOURNAL')
     manifest = state['manifest']
@@ -252,7 +252,8 @@ def review(path: Path) -> dict[str, Any]:
 
 def main() -> int:
     try:
-        path = payload()
+        rolling_mode = len(sys.argv) == 2 and sys.argv[1].startswith('--rolling-')
+        path = payload(ROOT.parent/'rolling_state_retention' if rolling_mode else ROOT)
         if len(sys.argv) == 3 and sys.argv[1] == '--approved-admission' and sys.argv[2] in PAGES:
             load_modules(path)
             admission = importlib.import_module(PACKAGE + '.canary_admission')
@@ -265,6 +266,26 @@ def main() -> int:
             return 0
         if len(sys.argv) == 3 and sys.argv[1] == '--db-review' and sys.argv[2] in PAGES:
             return database_child(path, sys.argv[2])
+        if len(sys.argv) == 2 and sys.argv[1] in (
+                '--rolling-tick', '--rolling-read', '--rolling-worker', '--rolling-observe',
+                '--rolling-check'):
+            load_modules(path)
+            rolling = importlib.import_module(PACKAGE + '.rolling_runtime')
+            action = sys.argv[1]
+            if action == '--rolling-read':
+                raw = sys.stdin.buffer.read(MAX_WIRE+1)
+                need(len(raw) <= MAX_WIRE, 'ROLLING_READER_INPUT')
+                result = rolling.child_read(json.loads(raw))
+            elif action == '--rolling-observe':
+                result = rolling.child_observe()
+            elif action == '--rolling-worker':
+                result = rolling.worker(path, sys.stdin.buffer.read(8*1024**2+1))
+            elif action == '--rolling-check':
+                result = rolling.check(path)
+            else:
+                result = rolling.tick(path)
+            print(json.dumps(result, sort_keys=True))
+            return 0
         need(sys.argv[1:] == ['--review'], 'CANARY_ARGUMENTS')
         print(json.dumps(review(path), sort_keys=True))
         return 0

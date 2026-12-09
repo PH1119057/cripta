@@ -56,7 +56,8 @@ def run(connection: Any, reader: Any, verifier: BoundVerifier, *,
         count = state_retention.apply_verified(connection, batch, gate)
     elif isinstance(batch, reconciliation_executor.Batch):
         need(table == 'runtime.reconciliation_runs', 'RUN_FAMILY_SCOPE')
-        # The original conservative temporal screen remains mandatory.
+        # The exact bound gate owns the historical screen at all three phases.
+        # Unbound callers retain the conservative screen.
         count = reconciliation_executor.apply_verified(connection, batch, gate)
     else:
         raise RuntimeError('RUN_BATCH_TYPE')

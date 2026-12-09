@@ -113,9 +113,9 @@ def test_temporal_pin_blocks_before_attempt(database, monkeypatch):
     assert gate.attempts == [] and len(ids(conn)) == 12
 
 
-@pytest.mark.parametrize("fail_after", [False, True])
+@pytest.mark.parametrize("failure", [None, "financial_after", "pin_locked", "pin_after"])
 def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, monkeypatch,
-                                                           fail_after):
+                                                           failure):
     """Real PostgreSQL transaction and full COPY/journal; synthetic external proofs only."""
     from dataclasses import asdict
     from datetime import UTC, datetime
@@ -155,13 +155,19 @@ def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, m
         assert connection is conn
         phase_calls.append(conn.info.transaction_status)
         local = dict(financial)
-        if fail_after and len(phase_calls) == 3:
+        if failure == "financial_after" and len(phase_calls) == 3:
             local["running"] = 1
+        if (failure == "pin_locked" and len(phase_calls) == 2
+                or failure == "pin_after" and len(phase_calls) == 3):
+            raise RuntimeError("PG_TEMPORAL_PIN")
         return db_evidence.DatabaseEvidence(local, identity, "e"*64)
 
     # This fixture does not prove external signed exchange or pin-owner identity.
+    lock_calls = []
     monkeypatch.setattr(db_evidence, "check", check)
-    monkeypatch.setattr(db_evidence, "lock_pin_owners", lambda *_: None)
+    monkeypatch.setattr(db_evidence, "lock_pin_owners", lambda *_: lock_calls.append(True))
+    # Old raw check vetoes the otherwise attested legacy-only page.
+    monkeypatch.setattr(M, "temporal_pins", lambda *_: ("position_ownership",))
     verifier = BoundVerifier(
         conn, table=table, batch=batch, page=page, archive=archive,
         fence=Fence(at, frozenset(), "f"*64), legacy_id="fixture",
@@ -203,10 +209,16 @@ def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, m
                   installed_sha="a"*40, installed_manifest_sha="3"*64)
     with psycopg.connect(os.environ["CRIPTA_RETENTION_INTEGRATION_DSN"],
                          autocommit=True) as reader:
-        if fail_after:
-            with pytest.raises(RuntimeError, match="GATE_LOCAL_FINANCIAL_DRIFT"):
+        if failure:
+            reason = ("GATE_LOCAL_FINANCIAL_DRIFT" if failure == "financial_after"
+                      else "PG_TEMPORAL_PIN")
+            with pytest.raises(RuntimeError, match=reason):
                 run_batch.run(conn, reader, verifier, **kwargs)
             assert ids(conn) == original
+            if failure == "pin_locked":
+                assert len(phase_calls) == 2 and lock_calls == [True]
+                assert not (tmp_path / "pending.json").exists()
+                return
             outcome = attempt_journal.reconcile(
                 reader, tmp_path, expected_receipt_sha=gate_receipt.digest(receipt),
                 expected_batch_sha=gate_receipt.batch_digest(table, batch),
@@ -218,7 +230,50 @@ def test_real_gate_executor_and_independent_reconciliation(database, tmp_path, m
             assert result["phase"] == "BATCH_COMMIT_OBSERVED"
             assert result["deleted"] == len(selected)
             assert ids(conn) == (1, 5, 6, 7, 11, 12)
-        assert len(phase_calls) == 3
+        assert len(phase_calls) == 3 and lock_calls == [True]
         assert (tmp_path / "pending.json").is_file()
         with pytest.raises(RuntimeError, match="RUN_PENDING_RECONCILIATION"):
             run_batch.run(conn, reader, verifier, **kwargs)
+
+
+def test_rolling_actual_independent_reader(database):
+    from datetime import UTC, datetime
+
+    import psycopg
+
+    from operations.maintenance.storage_retention import rolling_plan as R
+
+    conn, original_batch = database
+    assert conn.execute("SELECT count(*) FROM pg_roles WHERE rolname='cripta'").fetchone() == (0,)
+    conn.execute("CREATE ROLE cripta NOLOGIN")
+    try:
+        conn.execute("GRANT USAGE ON SCHEMA runtime TO cripta")
+        conn.execute("GRANT SELECT ON runtime.reconciliation_runs TO cripta")
+        cutoff = datetime.fromtimestamp(1.1, UTC)
+        with psycopg.connect(os.environ["CRIPTA_RETENTION_INTEGRATION_DSN"],
+                             autocommit=True) as reader:
+            reader.execute("SET SESSION AUTHORIZATION cripta")
+            page = R.inspect(reader, R.Cursor.first('reconciliation', cutoff, 12))
+            assert page.plan is not None and page.rows == 12
+            assert page.batch.candidate_ids == original_batch.candidate_ids
+            assert page.plan.delete_ids == tuple(sorted(map(str, original_batch.candidate_ids)))
+            assert len(page.plan.row_hashes) == 12
+            assert page.report()['authorized'] is False
+            assert page.next_cursor is not None
+            assert R.inspect(reader, page.next_cursor).rows == 0
+        assert ids(conn) == tuple(range(1, 13))
+    finally:
+        conn.execute("REVOKE SELECT ON runtime.reconciliation_runs FROM cripta")
+        conn.execute("REVOKE USAGE ON SCHEMA runtime FROM cripta")
+        conn.execute("DROP ROLE cripta")
+
+
+def test_unbound_or_wrong_verifier_cannot_claim_historical_gate():
+    from operations.maintenance.storage_retention.gate_receipt import ExactBatchGate
+
+    conn, batch = object(), object()
+    assert not M._bound_historical_gate(conn, batch, FixtureGate())
+    gate = object.__new__(ExactBatchGate)
+    gate.verifier = FixtureGate()
+    with pytest.raises(M.ReconciliationBlocked, match="HISTORICAL_GATE_SCOPE"):
+        M._bound_historical_gate(conn, batch, gate)

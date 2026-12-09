@@ -1773,3 +1773,602 @@ def test_native_import_origin_is_exact_not_any_system_path(tmp_path, monkeypatch
     psycopg.__file__ = str(site / "foreign/psycopg/__init__.py")
     with pytest.raises(AssertionError):
         exec(prefix, {})
+
+
+def test_sealed_successor_derives_exact_prior_and_candidate_closure():
+    owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
+    dependency = stage._COMPONENTS / "dependencies" / ("d" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    old_unit = stage.owner_binding(owner, template, old_root, dependency)
+    prior = {name: (repo / name).read_bytes()
+             for name in (owner.entry, *owner.local_sources)}
+    target = dict(prior)
+    target[owner.entry] += b"\n# successor\n"
+    for name in stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component]:
+        target[name] = (repo / name).read_bytes()
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": owner.component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.entry), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(prior[owner.entry]),
+        "unit_sha256": stage.dep.digest(old_unit),
+        "prior_unit_sha256": stage.dep.digest(template),
+        "local_sources": {name: stage.dep.digest(prior[name])
+                          for name in owner.local_sources},
+    })
+    request = {
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": owner.component, "source_commit": commit, "baseline_commit": baseline,
+        "dependency_digest": dependency.name,
+        "prior_manifest_sha256": stage.dep.digest(manifest),
+        "prior_unit_sha256": stage.dep.digest(old_unit),
+    }
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1:] in (("--is-ancestor", baseline, commit),
+                                ("--is-ancestor", commit, main))
+            return b""
+        ref, name = args[1].split(":", 1)
+        if name == owner.prior_fixture:
+            return template
+        return (prior if ref == baseline else target)[name]
+
+    def plan(value, old=manifest, unit=old_unit):
+        return stage.sealed_successor_plan(
+            stage.dep.canonical(value), reviewed_main=main, git_bytes=git,
+            prior_manifest=old, prior_unit=unit, dependency=dependency,
+        )
+
+    candidate_owner, root, files, unit = plan(request)
+    assert len(candidate_owner.local_sources) == 131
+    assert root == old_root.parent / commit
+    assert set(files) == set(target) | {"COMPONENT_MANIFEST.json"}
+    assert unit != old_unit and str(old_root).encode() not in unit
+    assert b"CRIPTA_RUNTIME_RECOVERY_MODE=SUB_WS_TECHNICAL" in unit
+    assert str(dependency).encode() in unit
+    candidate = json.loads(files["COMPONENT_MANIFEST.json"])
+    assert candidate["baseline_commit"] == baseline
+    assert candidate["rollback"] == "SEALED_PREDECESSOR"
+    assert set(candidate["changed_sources"]) == {
+        owner.entry, *stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component],
+    }
+    for bad in ({"component": "EXIT"}, {"source_commit": baseline},
+                {"prior_unit_sha256": "e" * 64}, {"path": "/etc/shadow"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR"):
+            plan({**request, **bad})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(request, old=manifest + b" ")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(request, unit=old_unit + b" ")
+    prior[owner.local_sources[0]] += b"\n# drift"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_SOURCE"):
+        plan(request)
+
+
+def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
+    owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
+    from dataclasses import replace
+
+    successor = stage._successor_owner(owner)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_OWNER_SCOPE"):
+        stage._next_import_code(replace(successor, local_sources=(*successor.local_sources,
+                                                                 "src/foreign.py")))
+    repo = Path(__file__).resolve().parents[1]
+    for name in (successor.entry, *successor.local_sources):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((repo / name).read_bytes())
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        (str(tmp_path / "operations/monitoring"), str(tmp_path / "src"))
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", "-c", stage._next_import_code(successor),
+         str(tmp_path / successor.entry), str(tmp_path / "src")],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "BIND_IMPORT_PASS"
+
+
+def test_ws_schema_successor_preserves_every_other_statement():
+    repo = Path(__file__).resolve().parents[1]
+    new = (repo / stage._WS_SQL_PATH).read_text(encoding="utf-8")
+    old = new.replace(stage._WS_SQL_GRANT, "", 1).replace(
+        stage._WS_SQL_NEW_TTL, stage._WS_SQL_OLD_TTL, 1,
+    )
+    up, down = stage.ws_recovery_schema_successor(old.encode(), new.encode())
+    assert b"CREATE OR REPLACE TRIGGER" not in up + down
+    assert b"CREATE TABLE" not in up + down
+    assert b"REVOKE SELECT (" in down and b"GRANT SELECT (" in up
+    assert b"WS_SCHEMA_MIGRATION_FUNCTION_DRIFT" in up + down
+    assert b"WS_SCHEMA_MIGRATION_ACL_DRIFT" in up + down
+    assert b"WS_SCHEMA_MIGRATION_ACTOR" in up + down
+    assert b"interval '15 seconds'" in up and b"interval '15 seconds'" in down
+    for bad in (new.replace("interval '15 seconds'", "interval '60 seconds'", 1),
+                new.replace("TO cripta_account_entry_safety_recovery;", "TO cripta;", 1),
+                new + "\\nDROP TABLE runtime.position_ownership;"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+            stage.ws_recovery_schema_successor(old.encode(), bad.encode())
+
+
+
+def _activation_fixture():
+    prepared = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "RUNTIME_RECOVERY_SUPERVISOR", "source_commit": "b" * 40,
+        "baseline_commit": "a" * 40, "dependency_digest": "d" * 64,
+        "prior_manifest_sha256": "e" * 64, "prior_unit_sha256": "f" * 64,
+    })
+    receipt = stage._successor_prepared_receipt(
+        prepared, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+    )
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "RUNTIME_RECOVERY_SUPERVISOR", "prepare_commit": "c" * 40,
+        "prepare_request_sha256": stage.dep.digest(prepared),
+        "prepare_receipt_sha256": stage.dep.digest(receipt),
+    }
+    return selection, prepared, receipt
+
+
+def test_activation_selector_and_preparation_receipt_are_exact():
+    selection, prepared, receipt = _activation_fixture()
+    git = Mock(side_effect=[b"", prepared])
+    parsed, request_bytes = stage._selected_successor_preparation(
+        stage.dep.canonical(selection), reviewed_main="1" * 40, git_bytes=git,
+    )
+    assert parsed == selection and request_bytes == prepared
+    assert git.call_args_list[0].args == (
+        "merge-base", "--is-ancestor", selection["prepare_commit"], "1" * 40,
+    )
+    for bad in ({"component": "ENTRY_SUB"}, {"prepare_commit": "main"},
+                {"prepare_receipt_sha256": "../receipt"}, {"path": "/etc"},
+                {"schema_version": True}, {"operation": "PREPARE_SEALED_SUCCESSOR"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
+            stage._successor_activation_request(stage.dep.canonical({**selection, **bad}))
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=b"manifest", candidate_unit=b"unit",
+        prior_pid=123,
+    )
+    for manifest, unit, pid in ((b"other", b"unit", 123), (b"manifest", b"other", 123),
+                                (b"manifest", b"unit", 124)):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_RECEIPT_DRIFT"):
+            stage._verify_successor_prepared_receipt(
+                selection, prepared, receipt, manifest=manifest, candidate_unit=unit,
+                prior_pid=pid,
+            )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
+        stage._selected_successor_preparation(
+            stage.dep.canonical({**selection, "prepare_request_sha256": "0" * 64}),
+            reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
+        )
+
+
+def _schema_fixture():
+    root = Path(__file__).resolve().parents[1]
+    new = (root / stage._WS_SQL_PATH).read_text(encoding="utf-8")
+    old = new.replace(stage._WS_SQL_GRANT, "", 1).replace(
+        stage._WS_SQL_NEW_TTL, stage._WS_SQL_OLD_TTL, 1,
+    )
+    return old.encode(), new.encode()
+
+
+@pytest.mark.parametrize("operation", ["check_prior", "check_target", "apply", "reverse"])
+def test_schema_runner_fixed_actor_transaction_and_intent(monkeypatch, operation):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
+    old, new = _schema_fixture()
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    digest = stage._run_ws_schema_program(old, new, operation, record=record)
+    args, kwargs = run.call_args
+    assert args[0][:5] == [
+        "/usr/sbin/runuser", "-u", "postgres", "--", "/usr/lib/postgresql/16/bin/psql",
+    ]
+    assert kwargs["cwd"] == "/" and kwargs["env"]["PGCONNECT_TIMEOUT"] == "5"
+    assert "--single-transaction" in args[0] and "ON_ERROR_STOP=1" in args[0]
+    assert kwargs["input"].startswith(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
+    assert digest == stage.dep.digest(kwargs["input"])
+    assert record.call_count == 2
+    if operation.startswith("check_"):
+        assert b"SET TRANSACTION READ ONLY" in kwargs["input"]
+        assert b"CREATE OR REPLACE FUNCTION" not in kwargs["input"]
+        assert b"GRANT SELECT (" not in kwargs["input"]
+        assert record.call_args_list[0].args == ("SCHEMA_READ_INTENT",)
+        assert record.call_args_list[1].args == ("SCHEMA_READ_VERIFIED",)
+    else:
+        assert b"SET TRANSACTION READ ONLY" not in kwargs["input"]
+        assert record.call_args_list[0].args == ("SCHEMA_MUTATION_INTENT",)
+        assert record.call_args_list[1].args == ("SCHEMA_TRANSACTION_COMMITTED",)
+        assert b"interval '15 seconds'" in kwargs["input"]
+
+
+@pytest.mark.parametrize("failure", [
+    subprocess.TimeoutExpired("psql", 45), OSError("transport"),
+    subprocess.CompletedProcess([], 2), subprocess.CompletedProcess([], 3),
+])
+def test_schema_mutation_uncertain_is_never_retried(monkeypatch, failure):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
+    old, new = _schema_fixture()
+    run = (Mock(side_effect=failure) if isinstance(failure, Exception)
+           else Mock(return_value=failure))
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_OUTCOME_UNKNOWN"):
+        stage._run_ws_schema_program(old, new, "apply", record=record)
+    assert run.call_count == 1
+    assert record.call_args_list[0].args == ("SCHEMA_MUTATION_INTENT",)
+    assert record.call_args_list[-1].args == ("SCHEMA_OUTCOME_UNKNOWN",)
+
+
+def test_schema_runner_rejects_actor_delta_and_failed_journal_before_sql(monkeypatch):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
+    old, new = _schema_fixture()
+    run = Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 107)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_ROOT_ACTOR"):
+        stage._run_ws_schema_program(old, new, "apply", record=Mock())
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+        stage._run_ws_schema_program(old, new + b"\nDROP TABLE x;", "apply", record=Mock())
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_OPERATION"):
+        stage._run_ws_schema_program(old, new, "arbitrary", record=Mock())
+    with pytest.raises(OSError):
+        stage._run_ws_schema_program(old, new, "apply", record=Mock(side_effect=OSError))
+    run.assert_not_called()
+
+
+def _switch_hooks():
+    trace = []
+
+    def step(name):
+        return lambda *args: trace.append((name, *args))
+
+    def schema(operation):
+        trace.append(("schema", operation))
+        return "digest"
+
+    def accept(new):
+        trace.append(("accept", new))
+        return {"runtime_liveness_verified": True, "runtime_behavior_verified": False}
+
+    def record(phase, **fields):
+        trace.append(("record", phase))
+
+    return trace, dict(
+        record=record, verify_admission=step("admission"), stop=step("stop"),
+        verify_stopped=step("stopped"), schema=schema, select=step("select"),
+        reload=step("reload"), start=step("start"), accept=accept,
+        reconcile=step("reconcile"),
+    )
+
+
+def test_successor_activation_selects_only_after_committed_schema():
+    trace, hooks = _switch_hooks()
+    assert stage._switch_prepared_successor(**hooks) == (
+        "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    )
+    assert trace.index(("record", "SUCCESSOR_STOP_INTENT")) < trace.index(("stop",))
+    assert trace.index(("stopped",)) < trace.index(("schema", "apply"))
+    assert trace.index(("schema", "check_target")) < trace.index(("select", True))
+    assert trace.index(("select", True)) < trace.index(("start",))
+    assert trace[-1] == ("record", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    assert ("schema", "reverse") not in trace
+
+
+def test_successor_unknown_sql_never_restarts_or_replays():
+    trace, hooks = _switch_hooks()
+    original = hooks["schema"]
+
+    def uncertain(operation):
+        original(operation)
+        if operation == "apply":
+            raise RuntimeError("SUCCESSOR_SQL_OUTCOME_UNKNOWN")
+
+    hooks["schema"] = uncertain
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RECONCILIATION_REQUIRED"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.count(("schema", "apply")) == 1
+    assert ("schema", "reverse") not in trace
+    assert ("start",) not in trace
+    assert ("select", True) not in trace
+    assert trace[-1] == ("record", "SUCCESSOR_RECONCILIATION_REQUIRED")
+
+
+def test_successor_failed_candidate_rolls_back_known_schema_and_binding():
+    trace, hooks = _switch_hooks()
+    original = hooks["accept"]
+
+    def fail_candidate(new):
+        evidence = original(new)
+        if new:
+            raise RuntimeError("candidate failed")
+        return evidence
+
+    hooks["accept"] = fail_candidate
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.index(("reconcile",)) < trace.index(("select", False))
+    assert trace.index(("select", False)) < trace.index(("schema", "reverse"))
+    assert trace.count(("schema", "check_prior")) == 2
+    assert trace.index(("schema", "reverse")) < trace.index(("accept", False))
+    assert trace[-1] == ("record", "SUCCESSOR_ROLLBACK_VERIFIED")
+
+
+def test_successor_unavailable_journal_prevents_mutation():
+    trace, hooks = _switch_hooks()
+
+    def no_journal(phase, **fields):
+        raise stage._BindJournalUnavailable("no journal")
+
+    hooks["record"] = no_journal
+    with pytest.raises(stage._BindJournalUnavailable):
+        stage._switch_prepared_successor(**hooks)
+    assert ("stop",) not in trace and ("schema", "apply") not in trace
+
+
+def test_successor_runtime_observation_is_not_recovery_acceptance(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {
+        "release": "a" * 40, "file_mtime_ms": 100000,
+        "evidence": {
+            "status": "OBSERVE_ONLY", "release": "a" * 40,
+            "units": {"entry": {"dispatch": False}},
+            "technical_heartbeat_max_age_seconds": 60,
+            "sub_ws_liveness": {"max_age_seconds": 60, "activation_authority": False},
+            "sub_ws_technical": {"state": "BLOCKED", "reason": "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"},
+        },
+    }
+    args = dict(release="a" * 40, expected_units={"entry"}, started=99.0,
+                previous=0, new=True)
+    assert stage._successor_observation(row, **args) == 100000
+    for patch in ({"technical_heartbeat_max_age_seconds": 61},
+                  {"sub_ws_liveness": {"max_age_seconds": 60, "activation_authority": True}},
+                  {"units": {"entry": {"dispatch": True}}},
+                  {"sub_ws_technical": {"state": "RECOVERED", "gate_change": True}}):
+        bad = {**row, "evidence": {**row["evidence"], **patch}}
+        with pytest.raises(RuntimeError, match="SUCCESSOR_OBSERVATION"):
+            stage._successor_observation(bad, **args)
+
+
+
+def test_successor_writer_admission_uses_runtime_namespace_not_controller_write(tmp_path):
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o750)
+    directory.chmod(0o750)
+    journal = directory / "ws_technical.json"
+    journal.write_bytes(b'{"phase":"PENDING"}')
+    journal.chmod(0o644)
+    fields = {"User": "cripta", "Group": "cripta", "ProtectSystem": "strict",
+              "ReadWritePaths": str(directory)}
+    assert stage._successor_writer_state(
+        fields, journal=journal, uid=os.geteuid(), gid=os.getegid(),
+    ) == journal.read_bytes()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STATE_WRITER_SCOPE"):
+        stage._successor_writer_state(
+            {**fields, "ReadWritePaths": str(directory) + " /etc"},
+            journal=journal, uid=os.geteuid(), gid=os.getegid(),
+        )
+    journal.chmod(0o666)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STATE_JOURNAL"):
+        stage._successor_writer_state(
+            fields, journal=journal, uid=os.geteuid(), gid=os.getegid(),
+        )
+
+
+
+def test_schema_client_diagnostics_do_not_disclose_raw_error():
+    assert stage._ws_schema_client_failure(b"FATAL: permission denied for secret") == (
+        "SCHEMA_ACTOR_OR_POLICY_DENIED"
+    )
+    assert stage._ws_schema_client_failure(b"P0001: WS_SCHEMA_MIGRATION_ACL_DRIFT") == (
+        "WS_SCHEMA_MIGRATION_ACL_DRIFT"
+    )
+    assert stage._ws_schema_client_failure(b"connection to server failed") == (
+        "SCHEMA_CLIENT_CONNECTION_FAILED"
+    )
+    assert stage._ws_schema_client_failure(b"unclassified private input") == (
+        "SCHEMA_CLIENT_UNCLASSIFIED"
+    )
+
+
+def test_exact_old_pre_mutation_client_failure_has_one_reviewed_repair_path(tmp_path):
+    prior = "a" * 40
+    main = "b" * 40
+    key, preparation, manifest, check = ("c" * 64, "d" * 64, "e" * 64, "f" * 64)
+    backup = tmp_path / "backup"
+    events = [
+        {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": prior, "request_sha256": key,
+         "prepare_request_sha256": preparation, "manifest_sha256": manifest,
+         "prior_pid": 123, "backup": str(backup)},
+        {"phase": "SCHEMA_READ_INTENT", "at": "2026-12-09T13:46:58+00:00",
+         "actor": "postgres", "operation": "check_prior", "sql_sha256": check},
+        {"phase": "SCHEMA_READ_FAILED", "at": "2026-12-09T13:46:59+00:00",
+         "operation": "check_prior", "sql_sha256": check, "returncode": 1},
+    ]
+    args = dict(request_sha=key, prepare_sha=preparation, manifest_sha=manifest,
+                prior_pid=123, backup=backup, check_sha=check, reviewed_main=main)
+    assert stage._successor_pre_mutation_retry(
+        events, **args, git_bytes=Mock(side_effect=[b"", b"old", b"new"]),
+    )
+    for patch in ({"reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}, {"returncode": 3},
+                  {"operation": "apply"}, {"sql_sha256": "0" * 64}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRE_MUTATION_RETRY_EVIDENCE"):
+            stage._successor_pre_mutation_retry(
+                [*events[:2], {**events[-1], **patch}], **args, git_bytes=Mock(),
+            )
+    assert not stage._successor_pre_mutation_retry(
+        [*events, {"phase": "SUCCESSOR_STOP_INTENT"}], **args, git_bytes=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RETRY_WITHOUT_REPAIR"):
+        stage._successor_pre_mutation_retry(
+            events, **args, git_bytes=Mock(side_effect=[b"", b"same", b"same"]),
+        )
+
+
+
+def test_ws_identity_diagnostic_never_executes_sql(monkeypatch):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\t00000000000000c0\nCapPrm:\tc0\nCapBnd:\tc0\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    monkeypatch.setattr(stage.pwd, "getpwnam", lambda _name: Mock(pw_uid=106))
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 1, b"", b"runuser: cannot set groups: Operation not permitted",
+    ))
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    row = stage._ws_actor_identity_diagnostic()
+    assert row["result"] == "RUNUSER_SETGROUPS_FAILED"
+    assert run.call_args.args[0] == [
+        "/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/id", "-u",
+    ]
+    assert "input" not in run.call_args.kwargs
+    assert run.call_count == 1
+    run.reset_mock()
+    run.return_value = subprocess.CompletedProcess([], 0, b"106\n", b"")
+    assert stage._ws_actor_identity_diagnostic()["result"] == "POSTGRES_UID_PROVEN"
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\t0000000000000000\nCapPrm:\t0\nCapBnd:\tc0\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    run.reset_mock()
+    assert stage._ws_actor_identity_diagnostic()["result"] == (
+        "CONTROLLER_ACTOR_CAPABILITY_MISSING"
+    )
+    run.assert_not_called()
+
+
+def test_ws_denied_identity_diagnostic_matches_only_pre_mutation_denial(tmp_path):
+    backup = tmp_path / "retry-1"
+    params = dict(request_sha="a"*64, prepare_sha="b"*64, manifest_sha="c"*64,
+                  prior_pid=123, backup=backup, retry_of="d"*64, check_sha="e"*64)
+    events = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": params["request_sha"],
+         "prepare_request_sha256": params["prepare_sha"],
+         "manifest_sha256": params["manifest_sha"],
+         "prior_pid": 123, "backup": str(backup),
+         "prior_read_failure_journal_sha256": params["retry_of"]},
+        {"phase": "SCHEMA_READ_INTENT", "actor": "postgres", "operation": "check_prior",
+         "sql_sha256": params["check_sha"]},
+        {"phase": "SCHEMA_READ_FAILED", "operation": "check_prior",
+         "sql_sha256": params["check_sha"],
+         "returncode": 1, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"},
+    ]
+    assert stage._ws_denied_identity_diagnostic_allowed(events, **params)
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        [*events, {"phase": "SUCCESSOR_STOP_INTENT"}], **params,
+    )
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        [*events[:2], {**events[2], "operation": "apply"}], **params,
+    )
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        events, **{**params, "prior_pid": 124},
+    )
+
+
+
+@pytest.mark.parametrize("effective,permitted,bounding", [
+    ("40", "40", "c0"),  # Actual host: bounding includes UID, process does not.
+    ("40", "c0", "c0"),  # Permitted is not sufficient.
+    ("c0", "40", "c0"),  # Reject inconsistent status.
+    ("c0", "c0", "40"),  # Reject missing bounding authority.
+])
+def test_schema_capability_preflight_rejects_before_intent_or_sql(
+    monkeypatch, capsys, effective, permitted, bounding,
+):
+    old, new = _schema_fixture()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        f"CapEff:\t{effective}\nCapPrm:\t{permitted}\nCapBnd:\t{bounding}\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    run, record = Mock(), Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    for operation in ("check_prior", "apply", "check_target", "reverse"):
+        with pytest.raises(RuntimeError, match="CONTROLLER_ACTOR_CAPABILITY_MISSING"):
+            stage._run_ws_schema_program(old, new, operation, record=record)
+    run.assert_not_called()
+    record.assert_not_called()
+    assert '"sql_executed":false' in capsys.readouterr().out
+
+
+def test_schema_capability_status_unreadable_is_not_authority(monkeypatch):
+    old, new = _schema_fixture()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: "CapEff:\tc0\n")
+    run, record = Mock(), Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTOR_STATUS_UNVERIFIED"):
+        stage._run_ws_schema_program(old, new, "check_prior", record=record)
+    run.assert_not_called()
+    record.assert_not_called()
+
+
+def test_schema_capability_preflight_accepts_complete_actual_sets(monkeypatch):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\tc0\nCapPrm:\tc0\nCapBnd:\tc0\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    stage._require_ws_migration_capabilities()
+
+
+def test_exact_actor_repair_receipt_is_not_generic_denial_override(monkeypatch):
+    denied = b"reviewed historical read-only denial"
+    marker = {
+        "schema_version": 2, "management_controller_commit": "a"*40,
+        "sealing": {"result": "PASS"},
+        "effective_systemd": {"AmbientCapabilities": ["cap_setuid"], "NoNewPrivileges": "yes"},
+    }
+    marker["seal_sha256"] = stage.dep.digest(stage.dep.canonical(marker))
+    proof = {**stage._WS_ACTOR_REPAIR, "denial_sha256": stage.dep.digest(denied),
+             "management_commit": "a"*40, "management_seal": marker["seal_sha256"]}
+    monkeypatch.setattr(stage, "_WS_ACTOR_REPAIR", proof)
+    diagnostic = {
+        "activation_authority": False, "cap_setgid": True, "cap_setuid": False,
+        "controller_euid": 0, "denial_sha256": proof["denial_sha256"],
+        "no_new_privs": 1, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING",
+        "reviewed_main": "eb047103eebbf0e387976b6a3c987b483ef08b56",
+        "seccomp": 2, "sql_executed": False,
+    }
+    assert stage._ws_actor_repair_receipt(denied, diagnostic, marker) == proof
+    with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_DENIAL_IDENTITY"):
+        stage._ws_actor_repair_receipt(denied + b"changed", diagnostic, marker)
+    for delta in ({"sql_executed": True}, {"cap_setuid": True},
+                  {"activation_authority": True}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_DIAGNOSTIC_IDENTITY"):
+            stage._ws_actor_repair_receipt(denied, {**diagnostic, **delta}, marker)
+    for delta in ({"seal_sha256": "0"*64}, {"management_controller_commit": "b"*40},
+                  {"effective_systemd": {"NoNewPrivileges": "no"}}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_MANAGEMENT_ATTESTATION"):
+            stage._ws_actor_repair_receipt(denied, diagnostic, {**marker, **delta})
+
+
+def test_repaired_loaded_management_unit_keeps_exact_protections():
+    row = {
+        "User": "root", "Group": "root", "ProtectSystem": "strict",
+        "NoNewPrivileges": "yes", "PrivateDevices": "yes", "PrivateTmp": "yes",
+        "ProtectHome": "yes", "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes",
+        "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+        "AmbientCapabilities": "cap_setuid", "NeedDaemonReload": "no",
+        "FragmentPath": str(stage._WS_MANAGEMENT_UNIT), "DropInPaths": "",
+        "MainPID": "123", "ActiveState": "activating", "ReadWritePaths": "/a /b",
+        "RestrictAddressFamilies": "AF_UNIX AF_INET",
+    }
+    marker = {"effective_systemd": {"ReadWritePaths": ["/a", "/b"],
+                                  "RestrictAddressFamilies": ["AF_INET", "AF_UNIX"]}}
+    stage._ws_actor_repair_loaded_unit(row, marker, pid=123)
+    for delta in ({"MainPID": "124"}, {"NoNewPrivileges": "no"},
+                  {"AmbientCapabilities": "cap_setuid cap_sys_admin"},
+                  {"DropInPaths": "/tmp/override"}, {"NeedDaemonReload": "yes"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_MANAGEMENT_UNIT"):
+            stage._ws_actor_repair_loaded_unit({**row, **delta}, marker, pid=123)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_SANDBOX_DRIFT"):
+        stage._ws_actor_repair_loaded_unit({**row, "ReadWritePaths": "/"}, marker, pid=123)

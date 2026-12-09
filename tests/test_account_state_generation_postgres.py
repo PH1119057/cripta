@@ -147,3 +147,145 @@ def test_dict_row_runtime_consumer_loads_complete_and_rejects_failed() -> None:
             current_complete_account_state_generation(
                 connection, account_ref=account_ref,
             )
+
+
+def test_mode_reference_index_exact_migration_and_rollback() -> None:
+    """Only on the existing disposable lifecycle CI; use actual psql artifacts."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.skip("exact production-name DB fixture requires disposable GitHub CI")
+    import json
+    import subprocess
+    from pathlib import Path
+
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    assert DSN is not None
+    assert conninfo_to_dict(DSN)["dbname"] == "cripta_integration"
+    root = Path(__file__).resolve().parents[1]
+    migration = root / "operations/sql/20261209_mode_reference_lookup_index.sql"
+    rollback = root / "operations/sql/rollback/20261209_mode_reference_lookup_index.sql"
+    # Keep the extended budget strictly scoped to the online index build.
+    forward_sql = migration.read_text(encoding="utf-8")
+    assert "SET lock_timeout = '3s';" in forward_sql
+    assert forward_sql.count("SET statement_timeout = '120s';") == 2
+    assert forward_sql.count("SET statement_timeout = '900s';") == 1
+    assert (
+        "SET statement_timeout = '900s';\n"
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_account_state_generations_mode_ref_values_v1\n"
+        "    ON runtime.account_state_generations\n"
+        "    USING gin (runtime.position_mode_ref_values_v1(position_mode_refs));\n"
+        "SET statement_timeout = '120s';"
+    ) in forward_sql
+    dsn = make_conninfo(DSN, dbname="cripta")
+    table = "runtime.account_state_generations"
+    idx = "runtime.ix_account_state_generations_mode_ref_values_v1"
+    fn = "runtime.position_mode_ref_values_v1"
+    with psycopg.connect(DSN, autocommit=True) as admin:
+        assert admin.execute("SELECT current_user").fetchone() == ("postgres",)
+        assert admin.execute(
+            "SELECT count(*) FROM pg_database WHERE datname='cripta'"
+        ).fetchone() == (0,)
+        admin.execute("CREATE DATABASE cripta")
+        try:
+            def apply(path, error=None):
+                result = subprocess.run(
+                    ["psql", "-X", "-v", "ON_ERROR_STOP=1", "--dbname", dsn,
+                     "-f", str(path)],
+                    capture_output=True, text=True, timeout=150, check=False,
+                )
+                if error:
+                    assert result.returncode != 0 and error in result.stderr, result.stderr
+                else:
+                    assert result.returncode == 0, result.stderr
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute("CREATE SCHEMA runtime")
+                conn.execute(f"""
+                    CREATE TABLE {table}(id bigint PRIMARY KEY,
+                    position_mode_refs jsonb NOT NULL DEFAULT '{{}}'
+                    CHECK(jsonb_typeof(position_mode_refs)='object'))
+                """)
+                conn.execute("GRANT USAGE ON SCHEMA runtime TO cripta")
+                conn.execute(f"GRANT SELECT,INSERT,UPDATE ON {table} TO cripta")
+                fixture = [
+                    {"arbitrary": "keep", "duplicate": "keep", "null": None},
+                    {"number": 42, "bool": True, "array": [1, 2], "object": {"x": 3}},
+                    {"empty": "", "literal_null": "null", "escaped": 'a"b'},
+                    {},
+                ]
+                for i, obj in enumerate(fixture, start=1):
+                    conn.execute(f"INSERT INTO {table} VALUES (%s,%s::jsonb)",
+                                 (i, json.dumps(obj)))
+
+                # Neither the forward nor rollback script may touch a foreign
+                # same-name index or function. No helper is created on index conflict.
+                conn.execute(f"CREATE INDEX {idx.split('.')[-1]} ON {table}(id)")
+                for script in (migration, rollback):
+                    apply(script, "MODE_REF_INDEX_DEFINITION_OR_STATE_UNVERIFIED")
+                assert conn.execute("SELECT to_regprocedure(%s)", (fn+"(jsonb)",)
+                                    ).fetchone() == (None,)
+                conn.execute(f"DROP INDEX {idx}")
+                conn.execute(f"CREATE FUNCTION {fn}(refs jsonb) RETURNS text[] "
+                             "LANGUAGE sql AS $$SELECT ARRAY[]::text[]$$")
+                for script in (migration, rollback):
+                    apply(script, "MODE_REF_INDEX_FUNCTION_DEFINITION_UNVERIFIED")
+                conn.execute(f"DROP FUNCTION {fn}(jsonb)")
+
+                # Force an actual interrupted concurrent build on this
+                # disposable table. Reapply must fail closed until rollback.
+                with psycopg.connect(dsn, autocommit=True) as blocker:
+                    blocker.execute("BEGIN")
+                    blocker.execute(f"INSERT INTO {table} VALUES(99,'{{}}')")
+                    try:
+                        apply(migration, "lock timeout")
+                    finally:
+                        blocker.execute("ROLLBACK")
+                invalid = conn.execute(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid=to_regclass(%s)",
+                    (idx,),
+                ).fetchone()
+                assert invalid == (False,)
+                apply(migration, "MODE_REF_INDEX_DEFINITION_OR_STATE_UNVERIFIED")
+                apply(rollback)
+                assert conn.execute("SELECT to_regclass(%s),to_regprocedure(%s)",
+                                    (idx, fn+"(jsonb)")).fetchone() == (None, None)
+
+                apply(migration)
+                apply(migration)
+                assert conn.execute(
+                    "SELECT indisvalid,indisready,indislive FROM pg_index "
+                    "WHERE indexrelid=%s::regclass", (idx,)
+                ).fetchone() == (True, True, True)
+                before_acl = conn.execute("SELECT relacl::text FROM pg_class "
+                                          "WHERE oid=%s::regclass", (table,)).fetchone()
+                conn.execute("SET ROLE cripta")
+                try:
+                    assert conn.execute("SELECT current_user").fetchone() == ("cripta",)
+                    conn.execute(f"INSERT INTO {table}(id) VALUES(5)")
+                    conn.execute(f"UPDATE {table} SET position_mode_refs="
+                                 "jsonb_build_object('arbitrary_key','new') WHERE id=5")
+                    ids = ["keep", "42", "true", "[1, 2]", '{"x": 3}', "", "null",
+                           'a"b', "new", None, "absent"]
+                    old = f"""SELECT DISTINCT v.value FROM {table} g
+                        CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
+                        WHERE v.value=ANY(%s::text[]) ORDER BY 1"""
+                    new = f"""SELECT DISTINCT v.value FROM {table} g
+                        CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
+                        WHERE {fn}(g.position_mode_refs) && %s::text[]
+                        AND v.value=ANY(%s::text[]) ORDER BY 1"""
+                    expected = conn.execute(old, (ids,)).fetchall()
+                    assert len(expected) == 9
+                    assert conn.execute(new, (ids, ids)).fetchall() == expected
+                finally:
+                    conn.execute("RESET ROLE")
+                before = conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()
+                apply(rollback)
+                apply(rollback)
+                assert conn.execute(f"SELECT * FROM {table} ORDER BY id").fetchall() == before
+                assert conn.execute("SELECT relacl::text FROM pg_class "
+                                    "WHERE oid=%s::regclass", (table,)).fetchone() == before_acl
+                assert conn.execute("SELECT to_regclass(%s),to_regprocedure(%s)",
+                                    (idx, fn+"(jsonb)")).fetchone() == (None, None)
+                print("MODE_REFERENCE_MIGRATION_ROLLBACK=PASS")
+        finally:
+            admin.execute("DROP DATABASE cripta")

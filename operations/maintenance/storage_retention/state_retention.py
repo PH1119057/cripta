@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -21,6 +22,8 @@ from typing import Any, Protocol
 MAX_BATCH = 1000
 LOCK_ATTEMPTS = 8
 LOCK_BUDGET_SECONDS = 1.5
+SIGNED_LOCK_MAX_SECONDS = 4.0
+SIGNED_LOCK_MAX_ATTEMPTS = 28
 LOCK_RETRY_INTERVAL = 0.15
 CAPACITY_TRIGGER = "trading_capacity_snapshots_immutable"
 CAPACITY_TRIGGER_DEF = (
@@ -34,6 +37,59 @@ CAPACITY_TRIGGER_FUNCTION = (
     "    RAISE EXCEPTION 'dispatcher_v2 contexts are append-only';\n"
     "END;\n$function$\n"
 )
+
+# The consumer accepts only the exact reviewed additive CORE migration #1045.
+# This fixed helper is also the dependency required by the scoped table dump
+# when restoring into the isolated archive validation cluster.
+MODE_REF_FUNCTION_BODY = (
+    'SELECT ARRAY(SELECT v.value FROM pg_catalog.jsonb_each_text(refs) AS v '
+    'WHERE v.value IS NOT NULL ORDER BY v.key COLLATE "C")'
+)
+MODE_REF_FUNCTION_DDL = (
+    "CREATE FUNCTION runtime.position_mode_ref_values_v1(refs jsonb) "
+    "RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE "
+    "SET search_path = pg_catalog AS $body$"+MODE_REF_FUNCTION_BODY+"$body$"
+)
+MODE_REF_INDEX_DEF = (
+    "CREATE INDEX ix_account_state_generations_mode_ref_values_v1 "
+    "ON runtime.account_state_generations USING gin "
+    "(runtime.position_mode_ref_values_v1(position_mode_refs))"
+)
+MODE_REF_INDEX_SQL = f"""
+    WITH objects AS (
+        SELECT to_regprocedure('runtime.position_mode_ref_values_v1(jsonb)') AS fn,
+               to_regclass('runtime.ix_account_state_generations_mode_ref_values_v1') AS idx,
+               to_regclass('runtime.account_state_generations') AS target
+    )
+    SELECT CASE WHEN fn IS NULL AND idx IS NULL THEN 'ABSENT'
+        WHEN EXISTS (
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+             WHERE p.oid=fn AND pg_get_userbyid(p.proowner)='postgres'
+               AND p.prokind='f' AND l.lanname='sql'
+               AND p.prorettype='text[]'::regtype AND NOT p.proretset
+               AND p.proargnames=ARRAY['refs']::text[]
+               AND p.provolatile='i' AND p.proparallel='s' AND p.proisstrict
+               AND NOT p.prosecdef AND NOT p.proleakproof
+               AND p.proconfig=ARRAY['search_path=pg_catalog']::text[]
+               AND p.proacl IS NULL
+               AND p.prosrc=$body${MODE_REF_FUNCTION_BODY}$body$
+        ) AND EXISTS (
+            SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+             WHERE i.indexrelid=idx AND i.indrelid=target AND NOT i.indisunique
+               AND pg_get_userbyid(c.relowner)='postgres'
+               AND i.indisvalid AND i.indisready AND i.indislive
+               AND pg_get_indexdef(i.indexrelid)=$definition${MODE_REF_INDEX_DEF}$definition$
+        ) AND EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid=target
+              AND attname='position_mode_refs' AND NOT attisdropped
+              AND atttypid='jsonb'::regtype AND attnotnull
+        ) AND EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conrelid=target
+              AND contype='c' AND convalidated
+              AND pg_get_constraintdef(oid)=
+                  'CHECK ((jsonb_typeof(position_mode_refs) = ''object''::text))'
+        ) THEN 'EXACT' ELSE 'DRIFT' END FROM objects
+"""
 
 
 @dataclass(frozen=True)
@@ -54,6 +110,9 @@ CAPACITY_REFERENCES = (
     ("runtime.capital_reservations", "capacity_snapshot_id"),
     ("strategy_entry.entry_decisions", "capacity_snapshot_id"),
     ("analytics.counterfactual_candidates", "capacity_snapshot_id"),
+)
+GENERATION_REFERENCES = CAPACITY_REFERENCES + (
+    ("runtime.account_ws_technical_resume_events", "generation_id"),
 )
 MODE_REFERENCES = (
     ("runtime.exchange_position_slot_claims", "position_mode_state_ref"),
@@ -95,7 +154,7 @@ SPECS = {
         "AND x.positions_count=0 AND x.active_orders_count=0 "
         "AND x.generation_id ~ '^acctgen-[0-9a-f]{32}$'",
         "y.account_ref=x.account_ref AND y.state='COMPLETE'",
-        "x.account_ref='BYBIT:UNIFIED'", CAPACITY_REFERENCES, ("account_ref",),
+        "x.account_ref='BYBIT:UNIFIED'", GENERATION_REFERENCES, ("account_ref",),
     ),
     "capacity": Spec(
         "dispatcher_v2.trading_capacity_snapshots", "capacity_snapshot_id", "observed_at",
@@ -129,10 +188,12 @@ class Batch:
     instrument: str | None
     page_sha256: str
     candidate_ids: tuple[str, ...]
+    before_id: str | None = None
 
 
 class Gate(Protocol):
     def acquire_pin_locks(self, connection: Any, batch: Batch) -> None: ...
+    def lock_retry_deadline(self, batch: Batch) -> float | None: ...
     def verify(self, batch: Batch, *, phase: str) -> None: ...
     def record_attempt(self, batch: Batch) -> None: ...
 
@@ -143,7 +204,7 @@ def require(ok: bool, reason: str) -> None:
 
 
 def parameters(family: str, cutoff: datetime, before: datetime, limit: int,
-               instrument: str | None) -> dict[str, Any]:
+               instrument: str | None, before_id: str | None = None) -> dict[str, Any]:
     require(family in SPECS and type(limit) is int and 1 <= limit <= MAX_BATCH,
             "STATE_RETENTION_BOUNDS")
     require(isinstance(cutoff, datetime) and cutoff.utcoffset() is not None
@@ -153,10 +214,23 @@ def parameters(family: str, cutoff: datetime, before: datetime, limit: int,
              and instrument.isascii() and instrument.isalnum()
              and 1 <= len(instrument) <= 30)
             or (family != "mode" and instrument is None), "STATE_RETENTION_INSTRUMENT")
-    return {"cutoff": cutoff, "before": before, "limit": limit, "instrument": instrument}
+    require(before_id is None or (
+        isinstance(before_id, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,200}", before_id)
+        and before < cutoff), "STATE_RETENTION_KEYSET")
+    params = {"cutoff": cutoff, "before": before, "limit": limit, "instrument": instrument}
+    if before_id is not None:
+        params["before_id"] = before_id
+    return params
 
 
-def page_sql(family: str) -> str:
+def mode_reference_index(connection: Any) -> bool:
+    row = connection.execute(MODE_REF_INDEX_SQL).fetchone()
+    require(row in (("ABSENT",), ("EXACT",)), "STATE_RETENTION_MODE_INDEX_DRIFT")
+    return row == ("EXACT",)
+
+
+def page_sql(family: str, *, keyset: bool = False, indexed_mode: bool = False) -> str:
+    require(not indexed_mode or family == "mode", "STATE_RETENTION_MODE_INDEX_SCOPE")
     spec = SPECS[family]
     pins = " UNION ".join(
         f"SELECT {column} AS id FROM {table} WHERE {column} IS NOT NULL"
@@ -181,21 +255,36 @@ def page_sql(family: str) -> str:
     if family == "mode":
         # Still-retained parent generations own their exact mode proof IDs.
         # Scan once per bounded page, not once for every candidate.
-        # Production may time out until superseded parents have been retired.
-        # Never replace this with a guessed time window or treat timeout as empty.
+        # The expression-index overlap is a necessary prefilter, not a
+        # replacement for the exact original equality. All parent keys and
+        # identities remain covered, including parents without proven identity.
         pins += """
           UNION SELECT v.value FROM runtime.account_state_generations g
             CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
             JOIN page p ON p.position_mode_state_ref=v.value
         """
+        if indexed_mode:
+            pins += """
+            WHERE runtime.position_mode_ref_values_v1(g.position_mode_refs)
+                  && ARRAY(SELECT position_mode_state_ref FROM page)
+            """
     columns = ("trading_account_id", "account_connector_id", *spec.scope_columns)
     scope_columns = ",".join(columns)
     scope_join = " AND ".join(f"l.{col} IS NOT DISTINCT FROM x.{col}" for col in columns)
     newer = spec.newer.replace("x.", "s.")
+    boundary = f"x.{spec.time}<%(before)s"
+    if keyset:
+        boundary = (f"({boundary} OR (x.{spec.time}=%(before)s "
+                    f"AND x.{spec.key}<%(before_id)s))")
+        if family == "generation":
+            # A necessary, redundant time bound lets the existing
+            # account/started index seek to the cursor. Keep the original
+            # strict timestamp/ID predicate, including tied-time handling.
+            boundary = f"x.{spec.time}<=%(before)s AND {boundary}"
     return f"""
       WITH page AS MATERIALIZED (
         SELECT x.* FROM {spec.table} x
-         WHERE x.{spec.time}<%(before)s AND {spec.scope_filter}
+         WHERE {boundary} AND {spec.scope_filter}
          ORDER BY x.{spec.time} DESC,x.{spec.key} DESC LIMIT %(limit)s
       ), pins AS MATERIALIZED ({pins}),
       scopes AS MATERIALIZED (
@@ -226,9 +315,12 @@ def page_sql(family: str) -> str:
 
 
 def make_batch(connection: Any, family: str, *, cutoff: datetime, before: datetime,
-               limit: int, instrument: str | None = None) -> tuple[Batch, list[tuple]]:
-    params = parameters(family, cutoff, before, limit, instrument)
-    rows = connection.execute(page_sql(family), params).fetchall()
+               limit: int, instrument: str | None = None,
+               before_id: str | None = None) -> tuple[Batch, list[tuple]]:
+    params = parameters(family, cutoff, before, limit, instrument, before_id)
+    indexed_mode = family == "mode" and mode_reference_index(connection)
+    rows = connection.execute(page_sql(
+        family, keyset=before_id is not None, indexed_mode=indexed_mode), params).fetchall()
     require(len(rows) <= limit and len({r[0] for r in rows}) == len(rows),
             "STATE_RETENTION_PAGE_DRIFT")
     # Preserve both page boundaries; do not delete the latest tied timestamp
@@ -236,7 +328,7 @@ def make_batch(connection: Any, family: str, *, cutoff: datetime, before: dateti
     ids = tuple(sorted(str(r[0]) for r in rows[1:-1] if r[3] is True))
     encoded = json.dumps(rows, default=str, separators=(",", ":"), ensure_ascii=True)
     return Batch(family, cutoff, before, limit, instrument,
-                 hashlib.sha256(encoded.encode("ascii")).hexdigest(), ids), rows
+                 hashlib.sha256(encoded.encode("ascii")).hexdigest(), ids, before_id), rows
 
 
 def schema_guard(connection: Any, family: str) -> None:
@@ -285,7 +377,8 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
             "STATE_RETENTION_POSTGRES_ACTOR")
     require(connection.autocommit is True and connection.info.transaction_status == 0,
             "STATE_RETENTION_FRESH_CONNECTION")
-    parameters(batch.family, batch.cutoff, batch.before, batch.limit, batch.instrument)
+    parameters(batch.family, batch.cutoff, batch.before, batch.limit, batch.instrument,
+               batch.before_id)
     require(0 < len(batch.candidate_ids) <= batch.limit, "STATE_RETENTION_EMPTY_BATCH")
     gate.verify(batch, phase="before")
     with connection.transaction():
@@ -304,24 +397,36 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         require(batch.cutoff < now, "STATE_RETENTION_FUTURE_CUTOFF")
         return _apply_locked(connection, batch, gate)
 
-def _acquire_lock_set(connection: Any, acquire: Callable[[], None]) -> None:
+def _acquire_lock_set(connection: Any, acquire: Callable[[], None], *,
+                      signed_deadline: float | None = None) -> None:
     """Retry only NOWAIT acquisition, before any DELETE or journal write.
 
     Failed savepoints release all newly acquired table locks before waiting.
-    No queued locks. The original signed TTL and locked/after gates remain.
+    No queued locks. A verified receipt may allow a longer but bounded retry
+    window; its earliest expiry and a reserve for locked/after checks cap it.
+    Never acquire another lock set after that window has expired.
     """
     from psycopg.errors import LockNotAvailable
 
     require(connection.info.transaction_status == 2, "STATE_RETENTION_LOCK_TRANSACTION")
-    deadline = time.monotonic() + LOCK_BUDGET_SECONDS
-    for attempt in range(LOCK_ATTEMPTS):
+    start = time.monotonic()
+    deadline = start + LOCK_BUDGET_SECONDS
+    attempts = LOCK_ATTEMPTS
+    if signed_deadline is not None:
+        deadline = min(signed_deadline, start + SIGNED_LOCK_MAX_SECONDS)
+        attempts = SIGNED_LOCK_MAX_ATTEMPTS
+    for attempt in range(attempts):
+        require(time.monotonic() < deadline, "STATE_RETENTION_LOCK_WINDOW_EXHAUSTED")
         try:
             with connection.transaction():
                 acquire()
+                if signed_deadline is not None:
+                    require(time.monotonic() < deadline,
+                            "STATE_RETENTION_LOCK_WINDOW_EXHAUSTED")
             return
         except LockNotAvailable:
             remaining = deadline - time.monotonic()
-            if attempt + 1 == LOCK_ATTEMPTS or remaining <= LOCK_RETRY_INTERVAL:
+            if attempt + 1 == attempts or remaining <= LOCK_RETRY_INTERVAL:
                 raise
             time.sleep(LOCK_RETRY_INTERVAL)
 
@@ -343,11 +448,11 @@ def _apply_locked(connection: Any, batch: Batch, gate: Gate) -> int:
         # Acquire external owners before page scans in the same savepoint.
         gate.acquire_pin_locks(connection, batch)
 
-    _acquire_lock_set(connection, acquire)
+    _acquire_lock_set(connection, acquire, signed_deadline=gate.lock_retry_deadline(batch))
     schema_guard(connection, batch.family)
     actual, rows = make_batch(connection, batch.family, cutoff=batch.cutoff,
                               before=batch.before, limit=batch.limit,
-                              instrument=batch.instrument)
+                              instrument=batch.instrument, before_id=batch.before_id)
     require(actual == batch, "STATE_RETENTION_BATCH_CHANGED")
     gate.verify(batch, phase="locked")
     gate.record_attempt(batch)

@@ -1,0 +1,12 @@
+[Unit]
+Description=CRIPTA independent state-retention schedule
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/rolling_state_retention/deployment.pending
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=cripta-state-retention.service
+
+[Install]
+WantedBy=timers.target

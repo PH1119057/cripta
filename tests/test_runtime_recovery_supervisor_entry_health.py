@@ -78,7 +78,7 @@ def test_both_consumer_heartbeats_ready_exact_scope_and_read_only(
     )
 
 
-@pytest.mark.parametrize("age", [9, 30, -1])
+@pytest.mark.parametrize("age", [61, 90, -1])
 def test_stale_or_future_timestamp_is_not_ready(
     monkeypatch: pytest.MonkeyPatch, age: int
 ) -> None:
@@ -230,3 +230,13 @@ def test_p90_exit_owner_health_fails_closed_on_identity_or_state_drift(
 
     monkeypatch.setitem(globals_dict, "Path", RedirectPath)
     assert EXIT_HEALTH(release_commit=RELEASE, now=NOW) is False
+
+
+@pytest.mark.parametrize("age", [9, 30, 60])
+def test_technical_entry_health_uses_temporary_sixty_second_budget(
+    monkeypatch: pytest.MonkeyPatch, age: int,
+) -> None:
+    rows = ready_rows()
+    rows[0] = (*rows[0][:4], NOW - timedelta(seconds=age))
+    install_rows(monkeypatch, rows)
+    assert HEALTH(release_commit=RELEASE, now=NOW) == dict.fromkeys(ROUTES, True)

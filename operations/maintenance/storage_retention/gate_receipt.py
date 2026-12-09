@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -48,6 +49,10 @@ def digest(value: Any) -> str:
 def batch_digest(table: str, batch: Any) -> str:
     need(table in KEYS, 'RECEIPT_TABLE')
     data = asdict(batch)
+    # Preserve exact pre-keyset canary identities. A real keyset ID remains
+    # part of the digest and cannot be added or removed after admission.
+    if 'before_id' in data and data['before_id'] is None:
+        del data['before_id']
     for k, v in data.items():
         if isinstance(v, datetime):
             need(v.utcoffset() is not None, 'RECEIPT_BATCH_TIME')
@@ -87,6 +92,22 @@ def validate_signed(signed: dict[str, Any], now: datetime,
          and all(recovery[k] is False for k in ('release_authorized', 'rollback_ready',
                  'runtime_behavior_verified', 'financial_mutation_authorized'))
          and 0 <= age(now, recovery['observed_at']) <= 15, 'RECEIPT_RECOVERY')
+
+
+def signed_lock_window(receipt: dict[str, Any], now: datetime) -> float:
+    """Scheduling budget only; never a substitute for full receipt validation.
+
+    All five timestamps contribute to the earliest 15-second expiry.
+    Reserve three seconds for the locked/after phases. Every phase still
+    validates the real wall-clock freshness and exact receipt independently.
+    """
+    signed = receipt['signed_proof']
+    values = [receipt['issued_at'], signed['observed_at'],
+              signed['recovery_snapshot']['observed_at'],
+              *(signed['signed'][label]['observed_at'] for label in sorted(LABELS))]
+    ages = [age(now, value) for value in values]
+    need(all(0 <= seconds <= 15 for seconds in ages), 'GATE_LOCK_WINDOW_STALE')
+    return min(4.0, max(0.0, 15.0-max(ages)-3.0))
 
 
 def validate(receipt: dict[str, Any], *, table: str, batch: Any, match: Match,
@@ -213,6 +234,7 @@ class ExactBatchGate:
         self.phase = 'new'
         self.receipt_sha: str | None = None
         self.batch_sha: str | None = None
+        self._lock_deadline: float | None = None
 
     def acquire_pin_locks(self, connection: Any, batch: Any) -> None:
         """Acquire external pin locks early without advancing the gate phase."""
@@ -222,6 +244,11 @@ class ExactBatchGate:
              and getattr(self.verifier, 'connection', None) is connection,
              'GATE_LOCK_SCOPE')
         db_evidence.lock_pin_owners(connection, self.table)
+
+    def lock_retry_deadline(self, batch: Any) -> float | None:
+        need(self.phase == 'before' and self.batch_sha == batch_digest(self.table, batch),
+             'GATE_LOCK_SCOPE')
+        return self._lock_deadline
 
     def verify(self, batch: Any, *, phase: str) -> None:
         need((self.phase, phase) in {('new', 'before'), ('before', 'locked'),
@@ -233,15 +260,20 @@ class ExactBatchGate:
         local = evidence.local_financial
         need(set(local) == FINANCIAL and all(type(v) is int and v == 0
              for v in local.values()), 'GATE_LOCAL_FINANCIAL_DRIFT')
+        now = datetime.now(UTC)
+        monotonic_now = time.monotonic()
         identity = validate(
             receipt, table=self.table, batch=batch, match=evidence.match,
             installed_sha=self.installed_sha, installed_manifest_sha=self.manifest_sha,
-            now=datetime.now(UTC), evidence=evidence.digests,
+            now=now, evidence=evidence.digests,
             account_identities=evidence.account_identities, plan_sha256=self.plan.sha256,
         )
         exact = batch_digest(self.table, batch)
         need(self.phase == 'new' or (identity == self.receipt_sha
                                      and exact == self.batch_sha), 'GATE_RECEIPT_DRIFT')
+        if phase == 'before' and self.table in ('runtime.account_state_generations',
+                                                'dispatcher_v2.trading_capacity_snapshots'):
+            self._lock_deadline = monotonic_now + signed_lock_window(receipt, now)
         self.receipt_sha, self.batch_sha = identity, exact
         self.phase = phase
 
