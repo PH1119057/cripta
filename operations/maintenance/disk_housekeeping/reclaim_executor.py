@@ -256,11 +256,18 @@ def heap_snapshot(conn: Any, target: HeapTarget) -> dict[str, Any]:
 
 
 def heap_contract(state: dict[str, Any]) -> tuple:
+    # VACUUM FULL may replace the internal TOAST relation and its index.
+    # Preserve user index identities/definitions and separately compare the
+    # TOAST index contract, not its replaceable physical OIDs.
     indexes = sorted((i['oid'], i['schema'], i['name'], i['table_oid'], i['am'],
                       i['definition'], i['unique'], i['primary'], i['constraint_backed'],
-                      i['exclusion'], i['tablespace']) for i in state['indexes'])
-    return (state['toast_oid'], state['pk'], state['metadata'], state['columns'],
-            state['triggers'], state['constraints'], indexes)
+                      i['exclusion'], i['tablespace']) for i in state['indexes']
+                     if i['table_oid'] != state['toast_oid'])
+    toast = sorted((i['schema'], i['am'], i['unique'], i['primary'],
+                    i['constraint_backed'], i['exclusion'], i['tablespace'])
+                   for i in state['indexes'] if i['table_oid'] == state['toast_oid'])
+    return (bool(state['toast_oid']), state['pk'], state['metadata'], state['columns'],
+            state['triggers'], state['constraints'], indexes, toast)
 
 
 def heap_fingerprint(conn: Any, target: HeapTarget, pk: list[str]) -> tuple[int, str]:
