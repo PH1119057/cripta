@@ -79,7 +79,8 @@ def test_postgres_parent_and_direct_pin_selection():
                      "generation_id text PRIMARY KEY,started_at timestamptz,"
                      "completed_at timestamptz,account_ref text,state text,reason text,"
                      "error text,positions_count int,active_orders_count int,"
-                     "position_mode_refs jsonb," + common + ")")
+                     "position_mode_refs jsonb NOT NULL "
+                     "CHECK(jsonb_typeof(position_mode_refs)='object')," + common + ")")
         conn.execute("CREATE TABLE dispatcher_v2.trading_capacity_snapshots("
                      "capacity_snapshot_id text PRIMARY KEY,observed_at timestamptz,"
                      "created_at timestamptz,source_account_ref text,data_quality text,"
@@ -206,6 +207,34 @@ def test_postgres_parent_and_direct_pin_selection():
                 generations[4], generations[3], generations[2], generations[1],
             ]
             raise RuntimeError("ROLLBACK_GENERATION_TIE")
+        # Test the complete Mode query and existing locked-delete path,
+        # not just the isolated array lookup. Neither missing nor malformed
+        # index dependencies may silently omit a protected reference.
+        mode_params = M.parameters("mode", cutoff, cutoff, 100, "LTCUSDT")
+        assert not M.mode_reference_index(conn)
+        old_mode = conn.execute(M.page_sql("mode"), mode_params).fetchall()
+        conn.execute(M.MODE_REF_FUNCTION_DDL)
+        with pytest.raises(RuntimeError, match="STATE_RETENTION_MODE_INDEX_DRIFT"):
+            M.mode_reference_index(conn)
+        conn.execute(M.MODE_REF_INDEX_DEF)
+        assert M.mode_reference_index(conn)
+        assert conn.execute(M.page_sql("mode", indexed_mode=True),
+                            mode_params).fetchall() == old_mode
+        with pytest.raises(RuntimeError, match="ROLLBACK_LEGACY_PARENT"), conn.transaction():
+            at = datetime.fromtimestamp(300, UTC)
+            conn.execute(
+                "INSERT INTO runtime.account_state_generations VALUES("
+                "%s,%s,%s,'OTHER','FAILED','legacy','',0,0,%s::jsonb,"
+                "NULL,NULL,'LEGACY_UNKNOWN')",
+                ('legacy-parent', at, at, '{"UNRELATED_KEY":"m2"}'))
+            legacy = conn.execute(M.page_sql("mode"), mode_params).fetchall()
+            assert conn.execute(M.page_sql("mode", indexed_mode=True),
+                                mode_params).fetchall() == legacy
+            assert next(r[3] for r in legacy if r[0] == "m2") is False
+            batch, _ = M.make_batch(conn, "mode", cutoff=cutoff, before=cutoff,
+                                    limit=100, instrument="LTCUSDT")
+            assert "m2" not in batch.candidate_ids
+            raise RuntimeError("ROLLBACK_LEGACY_PARENT")
         for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):
