@@ -34,13 +34,13 @@ RESTORE = Path("/data/cripta/script_archive/rolling_restore_642_20261208T192031Z
 RESTORE_HASH = "8ddbf97cd64b8e4a8b6943b0746c808db316f3d69177a419999b6b0eea62a7e8"
 ARCHIVE_HASH = "53c5caff8ff15eb61fe81cb759ccce1af8540de52d81d8fa031afdd326a9cc38"
 COMPONENT = Path("/usr/local/libexec/cripta-maintenance/rolling_state_retention")
-PACKAGE = COMPONENT / "releases/ade9d378b10b6f17afbc1a9dde5b5be66bdfa236"
-PACKAGE_MANIFEST = "303824edf26ee7492f3e36eaf8870d5a5601133d612b2c71acfc8db0f481b61f"
+PACKAGE = COMPONENT / "releases/c48c0ffffd3f86f31c6d90d5351ca3641274a383"
+PACKAGE_MANIFEST = "30eec72fd5a173d7d4511f4c4ac63d711f08e623b5510de2d422ba99a7149742"
 SEALED_PACKAGE = "_cripta_sealed_retention"
 PACKAGE_HASHES = {
-    "state_retention.py": "fe521b1830cccce4c848de0ec8ab6bf2c9c8aa6fe55606935cdf0605c7017051",
+    "state_retention.py": "02214d42d6fdf728165a55435fcbb03c36b69d3c8c9c7d4b32c69a65cff99f9f",
     "rolling_archive.py": "b21c94c2a4d7a3539b9c50d20d3e9b8ccbe528038aa47ede63e24f1d663e7703",
-    "rolling_runtime.py": "70bf0682e0c5dc6bd690143cc8e938bcde5da43d7b445b25419a0ef3f9f5cd96",
+    "rolling_runtime.py": "8a7ea9b5812ddff951284e691ceca09fb96be7dc7ff3312708e0db9a42b5cf0c",
     "rolling_ledger.py": "08b451adb8b355b4e4388822367543078226bf6f93d96c4c918522b51c2b0c9e",
 }
 LOCKS = (
@@ -174,6 +174,21 @@ def verify_installed() -> None:
         require(info.st_uid == 0 and info.st_gid == 0 and info.st_mode & 0o022 == 0,
                 "INSTALLED_RAIL_OWNER_MODE")
     require(stat.S_ISREG(INSTALLED.lstat().st_mode), "INSTALLED_RAIL_NOT_REGULAR")
+
+
+def actor_admission() -> None:
+    """Prove UID transition inside this exact migration process."""
+    need_caps = (1 << 6) | (1 << 7)
+    status = dict(line.split(":", 1) for line in
+                  Path("/proc/self/status").read_text().splitlines() if ":" in line)
+    require(os.geteuid() == 0 and all(
+        int(status.get(key, "0"), 16) & need_caps == need_caps
+        for key in ("CapEff", "CapPrm", "CapBnd")), "MODE_MIGRATION_ACTOR_CAPABILITY")
+    result = subprocess.run(
+        ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/id", "-u"],
+        env=ENV, capture_output=True, check=False, timeout=5)
+    require(result.returncode == 0 and result.stdout.strip() == b"106",
+            "MODE_MIGRATION_ACTOR_UID")
 
 
 def psql(data: bytes, *, readonly: bool, timeout: int) -> str:
@@ -434,7 +449,7 @@ READER_CODE = r"""
 import datetime,json,os,pwd,sys,types,psycopg
 from pathlib import Path
 assert os.geteuid()==pwd.getpwnam('cripta').pw_uid!=0
-p=Path('/usr/local/libexec/cripta-maintenance/rolling_state_retention/releases/ade9d378b10b6f17afbc1a9dde5b5be66bdfa236')
+p=Path('/usr/local/libexec/cripta-maintenance/rolling_state_retention/releases/c48c0ffffd3f86f31c6d90d5351ca3641274a383')
 pkg='_cripta_sealed_retention'
 m=types.ModuleType(pkg);m.__path__=[str(p)];sys.modules[pkg]=m
 from _cripta_sealed_retention import db_evidence as db
@@ -529,6 +544,7 @@ def mutation_sql(data: bytes, *, timeout: int) -> None:
     On interruption the database may still be unwinding. Never infer that
     the SQL rolled back, and never retry automatically.
     """
+    actor_admission()
     opts = "-c maintenance_work_mem=64MB -c max_parallel_maintenance_workers=0"
     proc = subprocess.Popen(
         PSQL, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -647,6 +663,7 @@ def main() -> int:
     try:
         mode = parse_mode(sys.argv[1:])
         verify_installed()
+        actor_admission()
         up, down = source_bytes()
         if mode == "--check":
             report = execute(mode, up, down)
