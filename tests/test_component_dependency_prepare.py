@@ -1966,7 +1966,10 @@ def test_schema_runner_fixed_actor_transaction_and_intent(monkeypatch, operation
     record = Mock()
     digest = stage._run_ws_schema_program(old, new, operation, record=record)
     args, kwargs = run.call_args
-    assert args[0][:5] == ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/psql"]
+    assert args[0][:5] == [
+        "/usr/sbin/runuser", "-u", "postgres", "--", "/usr/lib/postgresql/16/bin/psql",
+    ]
+    assert kwargs["cwd"] == "/" and kwargs["env"]["PGCONNECT_TIMEOUT"] == "5"
     assert "--single-transaction" in args[0] and "ON_ERROR_STOP=1" in args[0]
     assert kwargs["input"].startswith(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
     assert digest == stage.dep.digest(kwargs["input"])
@@ -2154,4 +2157,54 @@ def test_successor_writer_admission_uses_runtime_namespace_not_controller_write(
     with pytest.raises(RuntimeError, match="SUCCESSOR_STATE_JOURNAL"):
         stage._successor_writer_state(
             fields, journal=journal, uid=os.geteuid(), gid=os.getegid(),
+        )
+
+
+
+def test_schema_client_diagnostics_do_not_disclose_raw_error():
+    assert stage._ws_schema_client_failure(b"FATAL: permission denied for secret") == (
+        "SCHEMA_ACTOR_OR_POLICY_DENIED"
+    )
+    assert stage._ws_schema_client_failure(b"P0001: WS_SCHEMA_MIGRATION_ACL_DRIFT") == (
+        "WS_SCHEMA_MIGRATION_ACL_DRIFT"
+    )
+    assert stage._ws_schema_client_failure(b"connection to server failed") == (
+        "SCHEMA_CLIENT_CONNECTION_FAILED"
+    )
+    assert stage._ws_schema_client_failure(b"unclassified private input") == (
+        "SCHEMA_CLIENT_UNCLASSIFIED"
+    )
+
+
+def test_exact_old_pre_mutation_client_failure_has_one_reviewed_repair_path(tmp_path):
+    prior = "a" * 40
+    main = "b" * 40
+    key, preparation, manifest, check = ("c" * 64, "d" * 64, "e" * 64, "f" * 64)
+    backup = tmp_path / "backup"
+    events = [
+        {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": prior, "request_sha256": key,
+         "prepare_request_sha256": preparation, "manifest_sha256": manifest,
+         "prior_pid": 123, "backup": str(backup)},
+        {"phase": "SCHEMA_READ_INTENT", "at": "2026-12-09T13:46:58+00:00",
+         "actor": "postgres", "operation": "check_prior", "sql_sha256": check},
+        {"phase": "SCHEMA_READ_FAILED", "at": "2026-12-09T13:46:59+00:00",
+         "operation": "check_prior", "sql_sha256": check, "returncode": 1},
+    ]
+    args = dict(request_sha=key, prepare_sha=preparation, manifest_sha=manifest,
+                prior_pid=123, backup=backup, check_sha=check, reviewed_main=main)
+    assert stage._successor_pre_mutation_retry(
+        events, **args, git_bytes=Mock(side_effect=[b"", b"old", b"new"]),
+    )
+    for patch in ({"reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}, {"returncode": 3},
+                  {"operation": "apply"}, {"sql_sha256": "0" * 64}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRE_MUTATION_RETRY_EVIDENCE"):
+            stage._successor_pre_mutation_retry(
+                [*events[:2], {**events[-1], **patch}], **args, git_bytes=Mock(),
+            )
+    assert not stage._successor_pre_mutation_retry(
+        [*events, {"phase": "SUCCESSOR_STOP_INTENT"}], **args, git_bytes=Mock(),
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RETRY_WITHOUT_REPAIR"):
+        stage._successor_pre_mutation_retry(
+            events, **args, git_bytes=Mock(side_effect=[b"", b"same", b"same"]),
         )

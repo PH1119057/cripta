@@ -2794,6 +2794,24 @@ def _verify_successor_prepared_receipt(
           ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
 
 
+def _ws_schema_client_failure(stderr: bytes | None) -> str:
+    # Never emit raw libpq/server diagnostics or arbitrary SQL parameters.
+    error = (stderr or b"").decode("utf-8", errors="replace").lower()
+    if any(value in error for value in (
+        "permission denied", "operation not permitted", "authentication failed",
+        "not allowed", "access denied", "account is locked",
+    )):
+        return "SCHEMA_ACTOR_OR_POLICY_DENIED"
+    for reason in ("ACTOR", "FUNCTION_DRIFT", "ACL_DRIFT", "FINANCIAL_STATE"):
+        if "ws_schema_migration_" + reason.lower() in error:
+            return "WS_SCHEMA_MIGRATION_" + reason
+    if "connection to server" in error or "could not connect" in error:
+        return "SCHEMA_CLIENT_CONNECTION_FAILED"
+    if "no such file or directory" in error or "could not execute" in error:
+        return "SCHEMA_CLIENT_EXECUTABLE_UNAVAILABLE"
+    return "SCHEMA_CLIENT_UNCLASSIFIED"
+
+
 def _run_ws_schema_program(
     prior: bytes, target: bytes, operation: str, *,
     record: Callable[..., None],
@@ -2818,12 +2836,15 @@ def _run_ws_schema_program(
            operation=operation, sql_sha256=digest, actor="postgres")
     try:
         result = subprocess.run(
-            ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/psql",
+            # Pin the actual PG16 client, not Debian's environment-dependent
+            # pg_wrapper. Keep the same runuser/PAM actor and peer socket.
+            ["/usr/sbin/runuser", "-u", "postgres", "--",
+             "/usr/lib/postgresql/16/bin/psql",
              "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432",
              "-U", "postgres", "-d", "cripta", "-v", "ON_ERROR_STOP=1",
-             "--single-transaction", "--file=-"],
-            input=sql, capture_output=True, check=False, timeout=45,
-            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+             "-v", "VERBOSITY=verbose", "--single-transaction", "--file=-"],
+            input=sql, capture_output=True, check=False, timeout=45, cwd="/",
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PGCONNECT_TIMEOUT": "5"},
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         record("SCHEMA_READ_FAILED" if is_read else "SCHEMA_OUTCOME_UNKNOWN",
@@ -2832,7 +2853,8 @@ def _run_ws_schema_program(
                            else "SUCCESSOR_SQL_OUTCOME_UNKNOWN") from None
     if result.returncode != 0:
         record("SCHEMA_READ_FAILED" if is_read else "SCHEMA_OUTCOME_UNKNOWN",
-               operation=operation, sql_sha256=digest, returncode=result.returncode)
+               operation=operation, sql_sha256=digest, returncode=result.returncode,
+               reason=_ws_schema_client_failure(result.stderr))
         raise RuntimeError("SUCCESSOR_SQL_READ_FAILED" if is_read
                            else "SUCCESSOR_SQL_OUTCOME_UNKNOWN")
     record("SCHEMA_READ_VERIFIED" if is_read else "SCHEMA_TRANSACTION_COMMITTED",
@@ -3079,6 +3101,45 @@ def _successor_writer_state(
     return data
 
 
+def _successor_pre_mutation_retry(
+    events: list[dict[str, Any]], *, request_sha: str, prepare_sha: str,
+    manifest_sha: str, prior_pid: int, backup: Path, check_sha: str,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> bool:
+    """One reviewed repair of the legacy client failure before ANY mutation.
+
+    Only the old three-record format with no typed denial and return code 1
+    is eligible. A typed denial, guard rejection, extra phase, unknown SQL
+    outcome or any stop intent stays fenced. The old journal is retained.
+    """
+    if [event.get("phase") for event in events] != [
+        "SUCCESSOR_ADMISSION", "SCHEMA_READ_INTENT", "SCHEMA_READ_FAILED",
+    ]:
+        return False
+    admission, intent, failure = events
+    previous = admission.get("reviewed_main")
+    _need(isinstance(previous, str) and re.fullmatch(r"[a-f0-9]{40}", previous) is not None
+          and previous != reviewed_main
+          and admission == {
+              "phase": "SUCCESSOR_ADMISSION", "reviewed_main": previous,
+              "request_sha256": request_sha, "prepare_request_sha256": prepare_sha,
+              "manifest_sha256": manifest_sha, "prior_pid": prior_pid, "backup": str(backup),
+          }
+          and intent == {"phase": "SCHEMA_READ_INTENT", "at": intent.get("at"),
+                         "actor": "postgres", "operation": "check_prior",
+                         "sql_sha256": check_sha}
+          and failure == {"phase": "SCHEMA_READ_FAILED", "at": failure.get("at"),
+                          "operation": "check_prior", "sql_sha256": check_sha,
+                          "returncode": 1}
+          and isinstance(intent.get("at"), str) and isinstance(failure.get("at"), str),
+          "SUCCESSOR_PRE_MUTATION_RETRY_EVIDENCE")
+    git_bytes("merge-base", "--is-ancestor", previous, reviewed_main)
+    module = ":operations/infrastructure/component_dependency_prepare.py"
+    _need(git_bytes("show", previous + module) != git_bytes("show", reviewed_main + module),
+          "SUCCESSOR_RETRY_WITHOUT_REPAIR")
+    return True
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -3146,8 +3207,39 @@ def activate_sealed_successor(
         key = dep.digest(raw)
         journal = state_root / ("successor-activation-" + key + ".jsonl")
         backup = backup_root / ("successor-activation-" + key)
-        # No activation is replayed after an interruption. An accepted selected
-        # generation is independently read back; all other states need reconcile.
+        # A proven read-only client failure is not an uncertain mutation.
+        # Preserve that attempt and permit one reviewed repaired admission.
+        # All later attempts (including any mutation intent) remain fenced.
+        retry_of: str | None = None
+        if journal.exists():
+            _protected(journal)
+            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+            original = journal.read_bytes()
+            old_events = [json.loads(line) for line in original.splitlines()]
+            check_sha = dep.digest(
+                b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                b"SET TRANSACTION READ ONLY;\n"
+                + _ws_schema_programs(old_sql, new_sql)["check_prior"]
+            )
+            if _successor_pre_mutation_retry(
+                old_events, request_sha=key, prepare_sha=dep.digest(prepared),
+                manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+                prior_pid=receipt_pid, backup=backup, check_sha=check_sha,
+                reviewed_main=reviewed_main, git_bytes=git_bytes,
+            ):
+                _protected(backup, directory=True)
+                for name, data in (("prior.service", prior_unit),
+                                   ("candidate.service", candidate_unit),
+                                   ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                                   ("preparation.json", receipt), ("forward.sql", up),
+                                   ("reverse.sql", down)):
+                    _protected(backup / name)
+                    _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
+                retry_of = dep.digest(original)
+                journal = state_root / ("successor-activation-" + key + ".retry-1.jsonl")
+                backup = backup_root / ("successor-activation-" + key + ".retry-1")
+        # Never repeat an uncertain or failed mutation. A selected generation
+        # may only be read back, not executed a second time.
         if journal.exists():
             _protected(journal)
             _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
@@ -3240,6 +3332,7 @@ def activate_sealed_successor(
             "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
             "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
             "prior_pid": pid, "backup": str(backup),
+            **({"prior_read_failure_journal_sha256": retry_of} if retry_of else {}),
         }) + b"\n", 0, 0o600)
         _syncdir(state_root)
 
