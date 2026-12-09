@@ -349,7 +349,7 @@ def reader(path: Path, action: str, data: dict | None = None) -> dict:
 def read_scope_page(path: Path, scope: rolling_policy.Scope,
                     cursor: rolling_plan.Cursor, now: datetime,
                     audit: bytes) -> rolling_prepare.ReadPage:
-    """Refine an explicitly pinned generation page before opening any attempt.
+    """Refine an explicitly pinned generation or mode page before an attempt.
 
     Always restart each read at the same exact keyset/cutoff. The chosen
     page alone may enter the ledger; the executor rechecks that exact page
