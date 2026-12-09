@@ -4458,7 +4458,8 @@ def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
 
 
 def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool,
-                   predecessor_pid: int | None = None) -> dict[str, Any]:
+                   predecessor_pid: int | None = None,
+                   expected_restarts: str = "0") -> dict[str, Any]:
     from component_release_host import _ctl, _loaded
 
     raw = _ctl("show", _NATIVE_UNIT, "-p", "User", "-p", "Group", "-p", "FragmentPath",
@@ -4470,7 +4471,8 @@ def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool
     identity = _loaded(_NATIVE_UNIT, root, _NATIVE_ENTRY, commit=commit)
     proc = Path("/proc") / str(identity["pid"])
     _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / _NATIVE_ENTRY, ())
-          and identity["restarts"] == "0", "BIND_NATIVE_PROCESS")
+          and expected_restarts.isdigit() and identity["restarts"] == expected_restarts,
+          "BIND_NATIVE_PROCESS")
     env = (proc / "environ").read_bytes().split(b"\0")
     paths = f"{root}/src:{root}"
     if candidate:

@@ -366,9 +366,10 @@ def prove_owner(backend: int, pid: int) -> None:
 
 
 def loaded(plan: dict[str, Any], root: Path, dependency: Path, *,
-           candidate: bool) -> dict[str, Any]:
+           candidate: bool, expected_restarts: str = "0") -> dict[str, Any]:
     fields = stage._binding_unit(_OWNER)
-    need(fields["NeedDaemonReload"] == "no" and fields["NRestarts"] == "0", "UNIT_IDENTITY")
+    need(fields["NeedDaemonReload"] == "no" and expected_restarts.isdigit()
+         and fields["NRestarts"] == expected_restarts, "UNIT_IDENTITY")
     identity = host._loaded(_UNIT, root, _ENTRY, commit=root.name)
     proc = Path("/proc") / str(identity["pid"])
     argv = (proc / "cmdline").read_bytes().split(b"\0")

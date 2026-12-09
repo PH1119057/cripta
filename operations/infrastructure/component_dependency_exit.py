@@ -185,7 +185,7 @@ def import_parity(plan: dict[str, Any], root: Path, dependency: Path, *,
 
 
 def loaded(plan: dict[str, Any], dependency: Path, *, new: bool,
-           allow_deleted: bool = False) -> dict[str, object]:
+           allow_deleted: bool = False, expected_restarts: int = 0) -> dict[str, object]:
     from component_release_host import _ctl
 
     args = ["show", _UNIT]
@@ -199,7 +199,8 @@ def loaded(plan: dict[str, Any], dependency: Path, *, new: bool,
         allow_deleted_predecessor=allow_deleted,
     )
     pid = int(str(identity["pid"]))
-    _need(identity["n_restarts"] == 0, "RESTART_DRIFT")
+    _need(type(expected_restarts) is int and expected_restarts >= 0
+          and identity["n_restarts"] == expected_restarts, "RESTART_DRIFT")
     if new:
         dep.verify_loaded(dependency, pid)
     elif not allow_deleted:

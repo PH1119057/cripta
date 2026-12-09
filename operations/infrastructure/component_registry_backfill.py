@@ -71,6 +71,7 @@ class ProcessIdentity:
     unit: str
     pid: int
     start_ticks: str
+    n_restarts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,8 @@ class PhysicalMember:
     accepted_at: datetime
     request_digest: str
     processes: tuple[ProcessIdentity, ...]
+    selection_kind: str = "DEPENDENCY_BIND_ACCEPTED"
+    selection_journal_sha256: str | None = None
 
     def release(self) -> ComponentRelease:
         from bybit_workbench.component_compatibility_registry import ComponentRelease
@@ -149,6 +152,7 @@ def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
          and len({p.unit for p in processes}) == len(processes)
          and len({p.pid for p in processes}) == len(processes)
          and all(type(p.pid) is int and p.pid > 0 and p.start_ticks.isdigit()
+                 and type(p.n_restarts) is int and p.n_restarts >= 0
                  for p in processes), "PROCESS_SCOPE")
     return digest(_canonical([
         {**asdict(m), "accepted_at": m.accepted_at.isoformat()}
@@ -531,6 +535,186 @@ def _history(
     return select_bindings(tuple(candidates), expected)
 
 
+@dataclass(frozen=True, slots=True)
+class SelectedRecovery:
+    """Physical selection, explicitly not a terminal behavior acceptance."""
+
+    request_digest: str
+    journal_digest: str
+    reviewed_main: str
+    selection: dict[str, Any]
+    prepared: bytes
+    plan: dict[str, Any]
+    manifest_digest: str
+    prior_pid: int
+    selected_pid: int
+    selected_at: datetime
+    backup: Path
+
+
+_RECOVERY = "RUNTIME_RECOVERY_SUPERVISOR"
+_RECOVERY_PHASES = (
+    "SUCCESSOR_ADMISSION", "SCHEMA_READ_INTENT", "SCHEMA_READ_VERIFIED",
+    "SUCCESSOR_STOP_INTENT", "SCHEMA_MUTATION_INTENT", "SCHEMA_TRANSACTION_COMMITTED",
+    "SCHEMA_READ_INTENT", "SCHEMA_READ_VERIFIED", "SUCCESSOR_BINDING_INTENT",
+    "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+)
+
+
+def recovery_selection(
+    stage: Any, body: bytes, *, expected: tuple[str, str], reviewed_main: str,
+    git_bytes: Callable[..., bytes], backup_root: Path,
+) -> SelectedRecovery:
+    """Read the fixed #511 successor journal; never replay an activation.
+
+    The accepted historical actor-repair rail supplies immutable identity, not
+    a generic permission to accept another operation or a failed transition.
+    """
+    need(0 < len(body) <= 1024 * 1024 and body.endswith(b"\\n"), "SUCCESSOR_JOURNAL_BOUNDS")
+    rows = [json.loads(line) for line in body.splitlines()]
+    need(all(isinstance(row, dict) for row in rows)
+         and tuple(row.get("phase") for row in rows) == _RECOVERY_PHASES,
+         "SUCCESSOR_JOURNAL_SEQUENCE")
+    first, last = rows[0], rows[-1]
+    proof = stage._WS_ACTOR_REPAIR
+    key = proof["request_sha256"]
+    backup = backup_root / ("successor-activation-" + key + ".actor-repair-1")
+    main, manifest, prior_pid = (first.get(k) for k in
+                                 ("reviewed_main", "manifest_sha256", "prior_pid"))
+    need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and isinstance(manifest, str) and _DIGEST.fullmatch(manifest) is not None
+         and type(prior_pid) is int and prior_pid > 0
+         and first.get("request_sha256") == key and first.get("backup") == str(backup)
+         and first.get("prior_read_failure_journal_sha256") == proof["first_failure_sha256"]
+         and first.get("prior_actor_denial_sha256") == proof["denial_sha256"]
+         and first.get("management_receipt_seal_sha256") == proof["management_seal"],
+         "SUCCESSOR_ADMISSION_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(raw) == key, "SUCCESSOR_REVIEWED_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        raw, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    need(plan["component"] == _RECOVERY
+         and (plan["source_commit"], plan["dependency_digest"]) == expected
+         and first.get("prepare_request_sha256") == digest(prepared),
+         "SUCCESSOR_SELECTED_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
+    old = git_bytes("show", plan["baseline_commit"] + ":" + stage._WS_SQL_PATH)
+    new = git_bytes("show", plan["source_commit"] + ":" + stage._WS_SQL_PATH)
+    programs = stage._ws_schema_programs(old, new)
+    for index, operation in ((1, "check_prior"), (4, "apply"), (6, "check_target")):
+        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\\n"
+        if operation != "apply":
+            prefix += b"SET TRANSACTION READ ONLY;\\n"
+        sql_sha = digest(prefix + programs[operation])
+        need(all(row.get("actor") == "postgres" and row.get("operation") == operation
+                 and row.get("sql_sha256") == sql_sha for row in rows[index:index+2]),
+             "SUCCESSOR_SCHEMA_EVIDENCE")
+    try:
+        stamps = [datetime.fromisoformat(row["at"]) for row in rows[1:]]
+        need(all(stamp.utcoffset() is not None for stamp in stamps)
+             and stamps == sorted(stamps), "SUCCESSOR_CLOCK")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_SUCCESSOR_CLOCK") from exc
+    evidence = last.get("evidence")
+    need(isinstance(evidence, dict) and evidence.get("source_commit") == expected[0]
+         and type(evidence.get("pid")) is int and evidence["pid"] > 0
+         and evidence["pid"] != prior_pid and type(evidence.get("samples")) is int
+         and evidence["samples"] >= 3 and type(evidence.get("seconds")) in (int, float)
+         and 30 <= evidence["seconds"] <= 120
+         and evidence.get("runtime_liveness_verified") is True
+         and evidence.get("runtime_behavior_verified") is False
+         and last.get("runtime_behavior_verified") is False, "SUCCESSOR_LIVENESS")
+    return SelectedRecovery(key, digest(body), main, selection, prepared, plan, manifest,
+                            prior_pid, evidence["pid"], stamps[-1], backup)
+
+
+def _recovery_history(
+    stage: Any, state_root: Path, backup_root: Path,
+    expected: Mapping[str, tuple[str, str]], reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> SelectedRecovery | None:
+    proof = stage._WS_ACTOR_REPAIR
+    prefix = state_root / ("successor-activation-" + proof["request_sha256"])
+    path = prefix.with_suffix(".actor-repair-1.jsonl")
+    if not os.path.lexists(path):
+        return None
+    selected = recovery_selection(
+        stage, _protected_read(path), expected=expected[_RECOVERY],
+        reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
+    )
+    for suffix, field in ((".jsonl", "first_failure_sha256"),
+                          (".retry-1.jsonl", "denial_sha256")):
+        need(digest(_protected_read(prefix.with_suffix(suffix))) == proof[field],
+             "SUCCESSOR_PRIOR_HISTORY")
+    return selected
+
+
+def _recovery_artifact(
+    stage: Any, root: Path, dependency: Path, selected: SelectedRecovery,
+    predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
+    git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    """Derive exact sealed bytes from reviewed Git and both historical receipts."""
+    owner = stage._OWNERS[_RECOVERY]
+    old_root = root.parent / selected.plan["baseline_commit"]
+    _protected_chain(old_root)
+    _protected_chain(selected.backup)
+    old_backup = backup_root / ("dependency-bind-" + predecessor.request_digest)
+    _protected_chain(old_backup)
+    old_manifest = _protected_read(old_root / "COMPONENT_MANIFEST.json")
+    need(predecessor.component == _RECOVERY
+         and predecessor.source_commit == old_root.name
+         and predecessor.dependency_digest == dependency.name
+         and digest(old_manifest) == predecessor.admission_manifest_digest
+         and _protected_read(old_backup / "manifest.json") == old_manifest,
+         "SUCCESSOR_PREDECESSOR_MANIFEST")
+    old_unit = _protected_read(old_backup / "candidate.service")
+    candidate, derived_root, files, candidate_unit = stage.sealed_successor_plan(
+        selected.prepared, reviewed_main=selected.reviewed_main, git_bytes=git_bytes,
+        prior_manifest=old_manifest, prior_unit=old_unit, dependency=dependency,
+    )
+    need(derived_root == root and digest(files["COMPONENT_MANIFEST.json"])
+         == selected.manifest_digest, "SUCCESSOR_DERIVED_ARTIFACT")
+    stage._sealed_successor_files(old_root, {
+        "COMPONENT_MANIFEST.json": old_manifest,
+        **{name: git_bytes("show", old_root.name + ":" + name)
+           for name in (owner.entry, *owner.local_sources)},
+    })
+    stage._sealed_successor_files(root, files)
+    receipt = _protected_read(
+        state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096,
+    )
+    stage._verify_successor_prepared_receipt(
+        selected.selection, selected.prepared, receipt,
+        manifest=files["COMPONENT_MANIFEST.json"], candidate_unit=candidate_unit,
+        prior_pid=selected.prior_pid,
+    )
+    old = git_bytes("show", old_root.name + ":" + stage._WS_SQL_PATH)
+    new = git_bytes("show", root.name + ":" + stage._WS_SQL_PATH)
+    up, down = stage.ws_recovery_schema_successor(old, new)
+    for name, data in (("prior.service", old_unit), ("candidate.service", candidate_unit),
+                       ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                       ("preparation.json", receipt), ("forward.sql", up), ("reverse.sql", down)):
+        need(_protected_read(selected.backup / name) == data, "SUCCESSOR_BACKUP_DRIFT")
+    need(digest(_protected_read(selected.backup / "prior_recovery_journal.json"))
+         == stage._WS_ACTOR_REPAIR["recovery_journal_sha256"], "SUCCESSOR_RECOVERY_HISTORY")
+    fields = stage._binding_unit(candidate)
+    need(fields["NeedDaemonReload"] == "no"
+         and fields["FragmentPath"] == str(candidate.unit_path)
+         and stage._unit_file(candidate.unit_path) == candidate_unit,
+         "SUCCESSOR_UNIT_DRIFT")
+    process = _unit_proof(candidate.unit, root, dependency, root / candidate.script_name,
+                          candidate.argv, stage._candidate_pythonpath(candidate, root, dependency))
+    # This specific receipt proves this process only. A later restart needs
+    # independent accepted lineage, not a fabricated terminal behavior event.
+    need(process.pid == selected.selected_pid and process.n_restarts == 0
+         and stage._binding_unit(candidate) == fields, "SUCCESSOR_PROCESS_DRIFT")
+    return selected.manifest_digest, (process,)
+
+
 def _unit_proof(unit: str, root: Path, dependency: Path, script: Path,
                 argv: tuple[str, ...], pythonpath: str, *, account: str | None = None,
                 cohort: str | None = None) -> ProcessIdentity:
@@ -540,7 +724,7 @@ def _unit_proof(unit: str, root: Path, dependency: Path, script: Path,
     fields = _unit(unit)
     pid = int(fields["MainPID"])
     need(pid > 0 and fields["ActiveState"] == "active" and fields["SubState"] == "running"
-         and fields["NRestarts"] == "0" and fields["WorkingDirectory"] == str(root),
+         and fields["NRestarts"].isdigit() and fields["WorkingDirectory"] == str(root),
          "UNIT_IDENTITY")
     raw = _ctl("show", unit, "-p", "User", "-p", "Group", "-p", "NeedDaemonReload")
     need(dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
@@ -565,7 +749,7 @@ def _unit_proof(unit: str, root: Path, dependency: Path, script: Path,
     verify_loaded(dependency, pid)
     need(_unit(unit) == fields and (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
          == ticks, "PROCESS_DRIFT")
-    return ProcessIdentity(unit, pid, ticks)
+    return ProcessIdentity(unit, pid, ticks, int(fields["NRestarts"]))
 
 
 def _verify_git_inventory(
@@ -663,7 +847,7 @@ def _special_artifact(
     git_bytes: Callable[..., bytes],
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     from component_release_host import (
-        _candidate_files, _private_request_at, _verify_artifact, parse_request,
+        _candidate_files, _private_request_at, _unit, _verify_artifact, parse_request,
     )
     from component_release_runtime import SystemdComponentBindings
 
@@ -680,7 +864,8 @@ def _special_artifact(
         meta = json.loads(raw)
         need(digest(raw) == proof["artifact_sha256"], "NATIVE_MANIFEST")
         _verify_git_inventory(root, root.name, meta["overlay_sha256"], git_bytes)
-        stage._native_loaded(root, dependency, root.name, candidate=True)
+        stage._native_loaded(root, dependency, root.name, candidate=True,
+                             expected_restarts=_unit(units[0])["NRestarts"])
         entry, paths = stage._NATIVE_ENTRY, f"{root}/src:{root}:{site}"
     elif component == "ENTRY_OBSERVER":
         adapter = _verified_adapter(stage, "component_dependency_observer",
@@ -689,7 +874,8 @@ def _special_artifact(
         adapter.artifact(plan, root, dependency, git_bytes, reviewed_main)
         raw = _protected_read(root / "COMPONENT_MANIFEST.json")
         need(digest(raw) == proof["manifest_sha256"], "OBSERVER_MANIFEST")
-        adapter.loaded(plan, root, dependency, candidate=True)
+        adapter.loaded(plan, root, dependency, candidate=True,
+                       expected_restarts=_unit(units[0])["NRestarts"])
         entry, paths = adapter._ENTRY, f"{root}/src:{root}:{site}"
     elif component == "EXIT":
         adapter = _verified_adapter(stage, "component_dependency_exit",
@@ -701,7 +887,8 @@ def _special_artifact(
         _verify_git_inventory(root, root.name, meta["blob_sha256"], git_bytes)
         need(proof["retained_artifact_sha256"] == plan["payload_sha256"]
              and proof["retained_manifest_sha256"] == plan["manifest_sha256"], "EXIT_MANIFEST")
-        adapter.loaded(plan, dependency, new=True)
+        adapter.loaded(plan, dependency, new=True,
+                       expected_restarts=int(_unit(units[0])["NRestarts"]))
         entry = adapter._ENTRY
         paths = f"{root}/src:{root}/operations/connectivity:{site}"
         cohort = plan["source_compatibility_commit"]
@@ -726,7 +913,8 @@ def _special_artifact(
              and _protected_read(adapter._PREARM_UNIT) == _protected_read(backup / "candidate.prearm"),
              "GATEWAY_AUXILIARY")
         adapter.prearm_state()
-        adapter.loaded(plan, root, dependency, old_python=plan["restart_python_sha256"])
+        adapter.loaded(plan, root, dependency, old_python=plan["restart_python_sha256"],
+                       expected_restarts=_unit(units[0])["NRestarts"])
         entry, paths = adapter._ENTRY, f"{root}/src:{root}:{site}"
         cohort = plan["cohort"]
     else:
@@ -820,12 +1008,30 @@ def collect_inventory(
             identity = (root.name, next(iter(matches)))
             need(expected.get(component, identity) == identity, "GROUP_IDENTITY")
             expected[component] = identity
-    receipts = _history(stage, state_root, expected, reviewed_main, git_bytes)
+    successor = _recovery_history(stage, state_root, backup_root, expected, reviewed_main, git_bytes)
+    historical = dict(expected)
+    if successor is not None:
+        historical[_RECOVERY] = (successor.plan["baseline_commit"], successor.plan["dependency_digest"])
+    receipts = _history(stage, state_root, historical, reviewed_main, git_bytes)
     bundles = {key: stage._verify_binding_dependency(state_root, key)
                for key in sorted({dep for _, dep in expected.values()})}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
         binding = receipts[component]
+        if component == _RECOVERY and successor is not None:
+            root = stage._COMPONENTS / name / "releases" / successor.plan["source_commit"]
+            _protected_chain(root)
+            artifact, processes = _recovery_artifact(
+                stage, root, bundles[successor.plan["dependency_digest"]], successor,
+                binding, state_root, backup_root, git_bytes,
+            )
+            need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            inventory.append(PhysicalMember(
+                component, root.name, artifact, successor.plan["dependency_digest"],
+                successor.selected_at, successor.request_digest, processes,
+                "SUCCESSOR_SELECTED_BEHAVIOR_PENDING", successor.journal_digest,
+            ))
+            continue
         root = stage._COMPONENTS / name / "releases" / binding.source_commit
         dependency = bundles[binding.dependency_digest]
         backup = backup_root / ("dependency-bind-" + binding.request_digest)
@@ -848,6 +1054,8 @@ def collect_inventory(
     result = tuple(inventory)
     inventory_digest(result)
     need({unit: _unit(unit) for unit in before} == before, "COHORT_CHANGED")
+    need(all(p.n_restarts == int(before[p.unit]["NRestarts"])
+             for member in result for p in member.processes), "COHORT_RESTART_DRIFT")
     # PID reuse without a systemd field change is not a valid snapshot either.
     for member in result:
         for process in member.processes:

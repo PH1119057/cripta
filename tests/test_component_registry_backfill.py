@@ -246,6 +246,7 @@ def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, m
             members.append(backfill.ProcessIdentity(unit, pid, "1000"))
         processes[component] = tuple(members)
     monkeypatch.setattr(host, "_unit", lambda unit: dict(unit_rows[unit]))
+    monkeypatch.setattr(backfill, "_recovery_history", lambda *args: None)
     monkeypatch.setattr(backfill, "_history", lambda *args: receipts)
     monkeypatch.setattr(backfill, "_protected_read", lambda *args, **kw: proof)
     calls = []
@@ -463,3 +464,87 @@ def test_initial_market_shadow_requires_all_three_bound_lane_observations():
     ]}
     with pytest.raises(backfill.BackfillBlocked, match="NO_POSITIVE_SAMPLE"):
         backfill.build_initial_plan(**kwargs, market_shadow=(proofs[0], stale, proofs[2]))
+
+
+def test_restart_counter_is_preserved_in_inventory_identity():
+    from dataclasses import replace
+
+    a = member()
+    b = replace(a, processes=(replace(a.processes[0], n_restarts=1),))
+    assert a.release() == b.release()
+    assert backfill.inventory_digest((a,)) != backfill.inventory_digest((b,))
+    with pytest.raises(backfill.BackfillBlocked, match="PROCESS_SCOPE"):
+        backfill.inventory_digest((replace(a, processes=(
+            replace(a.processes[0], n_restarts=-1),
+        )),))
+
+
+def test_successor_history_keeps_selection_distinct_from_behavior(tmp_path):
+    from types import SimpleNamespace
+
+    raw, prepared = b"reviewed activation", b"reviewed preparation"
+    key = backfill.digest(raw)
+    sha, dep, main = "a"*40, "b"*64, "c"*40
+    proof = {"request_sha256": key, "first_failure_sha256": "d"*64,
+             "denial_sha256": "e"*64, "management_seal": "f"*64}
+    plan = {"component": backfill._RECOVERY, "source_commit": sha,
+            "dependency_digest": dep, "baseline_commit": "0"*40}
+    programs = {op: op.encode() for op in ("check_prior", "apply", "check_target")}
+    stage = SimpleNamespace(
+        _WS_ACTOR_REPAIR=proof, _WS_SQL_PATH="fixture.sql",
+        _selected_successor_preparation=lambda *args, **kw: ({}, prepared),
+        _successor_request=lambda value: plan, _ws_schema_programs=lambda *args: programs,
+    )
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        return raw if args[1] == main + ":" + backfill._REQUEST else b"fixture sql"
+
+    rows = [{"phase": phase, "at": "2026-12-09T16:37:14+00:00"}
+            for phase in backfill._RECOVERY_PHASES]
+    rows[0].update(
+        reviewed_main=main, manifest_sha256="1"*64, prior_pid=100,
+        request_sha256=key, prepare_request_sha256=backfill.digest(prepared),
+        backup=str(tmp_path / ("successor-activation-" + key + ".actor-repair-1")),
+        prior_read_failure_journal_sha256=proof["first_failure_sha256"],
+        prior_actor_denial_sha256=proof["denial_sha256"],
+        management_receipt_seal_sha256=proof["management_seal"],
+    )
+    for index, operation in ((1, "check_prior"), (4, "apply"), (6, "check_target")):
+        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\\n"
+        if operation != "apply":
+            prefix += b"SET TRANSACTION READ ONLY;\\n"
+        for row in rows[index:index+2]:
+            row.update(actor="postgres", operation=operation,
+                       sql_sha256=backfill.digest(prefix + programs[operation]))
+    rows[-1].update(runtime_behavior_verified=False, evidence={
+        "source_commit": sha, "pid": 101, "samples": 3, "seconds": 31,
+        "runtime_liveness_verified": True, "runtime_behavior_verified": False,
+    })
+
+    def read(events, expected=(sha, dep)):
+        body = b"\\n".join(json.dumps(row).encode() for row in events) + b"\\n"
+        return backfill.recovery_selection(
+            stage, body, expected=expected, reviewed_main=main, git_bytes=git,
+            backup_root=tmp_path,
+        )
+
+    selected = read(rows)
+    assert selected.selected_pid == 101 and selected.prior_pid == 100
+    assert selected.plan == plan and selected.request_digest == key
+    with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_SELECTED_IDENTITY"):
+        read(rows, ("9"*40, dep))
+    with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_JOURNAL_SEQUENCE"):
+        read(rows[:-1])
+    for index, change, code in (
+        (0, {"prior_actor_denial_sha256": "9"*64}, "ADMISSION_IDENTITY"),
+        (5, {"phase": "SCHEMA_OUTCOME_UNKNOWN"}, "JOURNAL_SEQUENCE"),
+        (5, {"sql_sha256": "9"*64}, "SCHEMA_EVIDENCE"),
+        (11, {"runtime_behavior_verified": True}, "LIVENESS"),
+        (11, {"evidence": {**rows[-1]["evidence"], "samples": 2}}, "LIVENESS"),
+    ):
+        changed = [dict(row) for row in rows]
+        changed[index].update(change)
+        with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_" + code):
+            read(changed)
