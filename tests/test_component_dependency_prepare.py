@@ -1852,9 +1852,10 @@ def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
     owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
     from dataclasses import replace
 
-    successor = replace(owner, local_sources=tuple(sorted(
-        set(owner.local_sources) | set(stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component])
-    )))
+    successor = stage._successor_owner(owner)
+    with pytest.raises(RuntimeError, match="BIND_NEXT_OWNER_SCOPE"):
+        stage._next_import_code(replace(successor, local_sources=(*successor.local_sources,
+                                                                 "src/foreign.py")))
     repo = Path(__file__).resolve().parents[1]
     for name in (successor.entry, *successor.local_sources):
         path = tmp_path / name

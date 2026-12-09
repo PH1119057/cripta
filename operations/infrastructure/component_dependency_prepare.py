@@ -1239,7 +1239,10 @@ def _account_position_sample(row: dict[str, Any], *, started: float, previous: i
 
 def _next_import_code(owner: BindingOwner) -> str:
     """Import only: guard project module origin and never invoke a worker loop."""
-    _need(_NEXT_OWNERS.get(owner.component) == owner, "BIND_NEXT_OWNER_SCOPE")
+    registered = _NEXT_OWNERS.get(owner.component)
+    _need(registered == owner or (registered is not None
+          and owner.component in _SUCCESSOR_ADDITIONAL_SOURCES
+          and _successor_owner(registered) == owner), "BIND_NEXT_OWNER_SCOPE")
     exports = {
         "JOB_INTAKE": ("main", "accept"),
         "JOB_RUNNER": ("main", "next_job", "execute"),
@@ -2516,6 +2519,14 @@ _SUCCESSOR_ADDITIONAL_SOURCES = {
 }
 
 
+def _successor_owner(owner: BindingOwner) -> BindingOwner:
+    _need(_NEXT_OWNERS.get(owner.component) == owner
+          and owner.component in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_OWNER")
+    return replace(owner, local_sources=tuple(sorted(
+        set(owner.local_sources) | set(_SUCCESSOR_ADDITIONAL_SOURCES[owner.component])
+    )))
+
+
 def _successor_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
     fields = {"source_commit": 40, "baseline_commit": 40,
@@ -2575,9 +2586,7 @@ def sealed_successor_plan(
           and owner_binding(owner, template, prior_root, dependency) == prior_unit
           and git_bytes("show", commit + ":" + owner.prior_fixture) == template,
           "SUCCESSOR_UNIT_CONTRACT")
-    candidate_owner = replace(owner, local_sources=tuple(sorted(
-        set(owner.local_sources) | set(_SUCCESSOR_ADDITIONAL_SOURCES[owner.component])
-    )))
+    candidate_owner = _successor_owner(owner)
     files = {name: git_bytes("show", commit + ":" + name)
              for name in (owner.entry, *candidate_owner.local_sources)}
     _need(all(files.values()), "SUCCESSOR_EMPTY_SOURCE")
