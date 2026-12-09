@@ -375,3 +375,69 @@ def test_management_snapshot_does_not_query_trading_inventory(tmp_path, monkeypa
         "units": dict.fromkeys(rail.NEIGHBORS, units),
         "global_commit": "a" * 40 + "\n",
     }
+
+
+def test_migration_actor_unit_delta_is_exact_reviewed_prior():
+    source = rail._unit_source()
+    current = (Path(__file__).resolve().parents[1] / source).read_bytes()
+    old_unit = current.replace(rail._MIGRATION_ACTOR_DELTA, b"NoNewPrivileges=yes\n")
+    assert rail.digest(old_unit) == rail._MIGRATION_ACTOR_PRIOR_UNIT_SHA256
+    old = {p: b"unchanged" for p, _, _ in rail.FILES}
+    old[source] = old_unit
+    new = {**old, source: current}
+    assert rail._update_scope(old, new) == frozenset({source})
+    for extra in (b"ReadWritePaths=/\n", b"AmbientCapabilities=CAP_SYS_ADMIN\n",
+                  b"CapabilityBoundingSet=~\n"):
+        with pytest.raises(rail.Blocked):
+            rail._update_scope(old, {**new, source: current + extra})
+    with pytest.raises(rail.Blocked):
+        rail._update_scope(old, {**new, source: current.replace(
+            b"NoNewPrivileges=yes", b"NoNewPrivileges=no",
+        )})
+    with pytest.raises(rail.Blocked):
+        rail._update_scope({**old, source: old_unit + b"# drift\n"},
+                           {**new, source: current + b"# drift\n"})
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch, failure):
+    component_fixture(fixture, monkeypatch)
+    old, new = fixture[-2:]
+    source = rail._unit_source()
+    current = (Path(__file__).resolve().parents[1] / source).read_bytes()
+    old[source] = current.replace(rail._MIGRATION_ACTOR_DELTA, b"NoNewPrivileges=yes\n")
+    new.clear()
+    new.update(old)
+    new[source] = current
+    rail.UNIT.write_bytes(old[source])
+    def properties(*_args):
+        return {
+            "TimeoutStartUSec": "1h 30min",
+            "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "AmbientCapabilities": (
+                "cap_setuid" if rail._MIGRATION_ACTOR_DELTA in rail.UNIT.read_bytes() else ""
+            ),
+            "CapabilityBoundingSet": "cap_setuid cap_setgid",
+            **{key: "yes" for key in (
+                "PrivateTmp", "PrivateDevices", "ProtectHome", "ProtectKernelTunables",
+                "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID",
+                "LockPersonality",
+            )},
+        }
+    monkeypatch.setattr(rail, "show", properties)
+    fixture[1].write_bytes(rail.canonical(rail.record(
+        "a"*40, "b"*40, "c"*40, old, old, properties(),
+    )))
+    def fail(at):
+        if at == "after_unit_reload":
+            raise RuntimeError("injected")
+    if failure:
+        with pytest.raises(RuntimeError, match="injected"):
+            invoke(fixture, fail)
+        assert_material(fixture, old)
+        assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+    else:
+        result = invoke(fixture)
+        assert result["effective_systemd"]["AmbientCapabilities"] == ["cap_setuid"]
+        assert_material(fixture, new)
+        assert journal(fixture)[-1]["event"] == "COMMITTED"
