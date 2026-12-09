@@ -130,3 +130,76 @@ def test_reconciliation_reader_uses_exact_historical_proof(monkeypatch, failure)
         assert read.evidence == (None if failure else evidence)
         assert read.selected == (() if failure else (b"2\n",))
     assert calls == [True]
+
+
+def test_lossless_noop_pack_and_interrupted_retirement(tmp_path, monkeypatch):
+    import json
+
+    from operations.maintenance.storage_retention.gate_receipt import canonical, digest
+
+    monkeypatch.setattr(L, 'read_record', lambda p: json.loads(p.read_bytes()))
+    monkeypatch.setattr(L, 'PACK_COUNT', 2)
+    ledger = L.Ledger(tmp_path)
+    records = {}
+    for n in range(2):
+        p = page()
+        ledger.begin(p, 'a'*64)
+        L.write_once(ledger.active/'terminal.json', {
+            'page_sha256': digest(L.read_record(ledger.active/'page.json')),
+            'disposition': 'PINNED_KEEP', 'next_cursor': None,
+            'observation': {'disposition': 'ORIGINAL_PAGE_PRESENT',
+                            'plan_sha256': p.plan.sha256, 'authorized': False}})
+        result = ledger.retire()
+        name = 'terminal-'+digest(result)
+        records[name] = L.sealed_noop(tmp_path/name)
+    # A committed/deferred terminal with extra evidence is never selected.
+    excluded = tmp_path/('terminal-'+'f'*64)
+    excluded.mkdir()
+    (excluded/'receipt.json').write_bytes(b'protected')
+    pack = L.publish_pack(tmp_path, records)
+    assert L.read_pack(pack) == records
+    ledger._checkpoint(tmp_path/'pack-pending.json', {'pack': pack.name})
+    first = next(iter(records))
+    hidden = tmp_path/('.retired-'+pack.name[12:76]+'-'+first)
+    (tmp_path/first).rename(hidden)
+    (hidden/'page.json').unlink()
+    assert ledger.compact_noop() == 2
+    assert not hidden.exists()
+    assert not (tmp_path/'pack-pending.json').exists()
+    assert excluded.exists()
+    # Excluded fixture is not a valid audit terminal: remove only the fixture.
+    (excluded/'receipt.json').unlink()
+    excluded.rmdir()
+    restored = {name: (p, t) for name, p, t in L.iter_terminal_records(tmp_path)}
+    assert set(restored) == set(records)
+    for name, record in records.items():
+        original = L.validate_packed_terminal(name, record)
+        assert tuple(canonical(x) for x in restored[name]) == tuple(
+            canonical(x) for x in original)
+    assert ledger.compact_noop() == 0
+    pack.chmod(0o644)
+    with pack.open('ab') as out:
+        out.write(b'tampered')
+    pack.chmod(0o444)
+    with pytest.raises(RuntimeError, match='PACK_HASH'):
+        L.read_pack(pack)
+
+
+def test_noop_pack_never_handles_active_or_wrong_outcome(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(L, 'read_record', lambda p: json.loads(p.read_bytes()))
+    ledger = L.Ledger(tmp_path)
+    p = page()
+    ledger.begin(p, 'a'*64)
+    with pytest.raises(RuntimeError, match='PACK_ACTIVE'):
+        ledger.compact_noop()
+    ledger.terminal(p, disposition='DEFERRED_PRE_DELETE',
+                    observed_plan_sha=p.plan.sha256,
+                    independent={'disposition': 'ORIGINAL_PAGE_PRESENT',
+                                 'plan_sha256': p.plan.sha256, 'authorized': False})
+    result = ledger.retire()
+    from operations.maintenance.storage_retention.gate_receipt import digest
+    path = tmp_path/('terminal-'+digest(result))
+    with pytest.raises(RuntimeError, match='PACK_TERMINAL_DRIFT'):
+        L.sealed_noop(path)
