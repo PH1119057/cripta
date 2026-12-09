@@ -78,3 +78,59 @@ def test_pg16_concurrent_reindex_primitive(scenario):
             "WHERE oid='runtime.position_mode_states_pkey'::regclass"
         ).fetchone()[0]
         assert (current == index_oid) == (scenario == 'denied')
+
+
+class FixtureHeapGate(FixtureGate):
+    def verify_quiesced(self, target):
+        self.calls.append('quiesced')
+
+
+@pytest.mark.parametrize('scenario', ['success', 'denied', 'postcheck_failed'])
+def test_pg16_offline_heap_rewrite_primitive(scenario):
+    dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
+    if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
+        pytest.skip('isolated PostgreSQL fixture only')
+    import psycopg
+    relation = 'analytics.public_market_source_seconds'
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute('CREATE SCHEMA IF NOT EXISTS analytics')
+        conn.execute('DROP TABLE IF EXISTS analytics.public_market_source_seconds')
+        conn.execute('CREATE TABLE analytics.public_market_source_seconds '
+                     '(id int PRIMARY KEY, payload text NOT NULL CHECK(length(payload)>0))')
+        conn.execute('CREATE INDEX fixture_source_payload_idx '
+                     'ON analytics.public_market_source_seconds(payload)')
+        conn.execute("INSERT INTO analytics.public_market_source_seconds "
+                     "SELECT i, repeat(md5(i::text),16) FROM generate_series(1,4000) i")
+        conn.execute('DELETE FROM analytics.public_market_source_seconds WHERE id<=3900')
+        before = conn.execute('SELECT * FROM analytics.public_market_source_seconds '
+                              'ORDER BY id').fetchall()
+        oid, node, size = conn.execute(
+            'SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) '
+            'FROM pg_class WHERE oid=%s::regclass', (relation,)).fetchone()
+        selection = {'status': 'HEAP_GATE_PROVIDER_REQUIRED', 'heap_candidate': {
+            'relation': relation, 'table_oid': oid, 'relfilenode': node,
+            'current_bytes': size, 'method': 'VACUUM_FULL_OFFLINE_REVIEW',
+            'screen': 'ADDITIONAL_GATES_REQUIRED', 'authorized': False,
+        }}
+        gate = FixtureHeapGate(denied=scenario=='denied', fail_after=scenario=='postcheck_failed')
+        limits = engine.Limits(1000, 30000, 128*1024, 64*1024)
+        if scenario == 'denied':
+            with pytest.raises(engine.ReclaimBlocked, match='FIXTURE_GATE_DENIED'):
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert gate.calls == ['before']
+        elif scenario == 'postcheck_failed':
+            with pytest.raises(engine.OutcomeUnknown, match='HEAP_REWRITE_RECONCILIATION_REQUIRED'):
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced', 'after']
+        else:
+            proof = cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert proof['row_preservation'] and proof['row_count'] == 100
+            assert proof['catalog_preservation'] and proof['new_relfilenode'] != node
+            assert proof['new_relation_bytes'] < proof['old_relation_bytes']
+            assert proof['physical_filesystem_reclaim_bytes'] is None
+            assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced', 'after']
+        assert conn.execute('SELECT * FROM analytics.public_market_source_seconds '
+                            'ORDER BY id').fetchall() == before
+        after = conn.execute('SELECT relfilenode::bigint FROM pg_class '
+                             'WHERE oid=%s::regclass', (relation,)).fetchone()[0]
+        assert (after == node) == (scenario == 'denied')

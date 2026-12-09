@@ -81,6 +81,8 @@ def test_pg16_physical_diagnostics():
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute('CREATE INDEX IF NOT EXISTS fixture_minutes_idx '
                      'ON analytics.market_minutes(id)')
+        conn.execute("CREATE INDEX IF NOT EXISTS fixture_minutes_gin "
+                     "ON analytics.market_minutes USING gin(to_tsvector('simple',data))")
         for schema in ('control', 'strategy_entry', 'runtime'):
             conn.execute('CREATE SCHEMA IF NOT EXISTS ' + schema)
         conn.execute('CREATE TABLE control.execution_gates (mode text, enabled smallint)')
@@ -101,7 +103,12 @@ def test_pg16_physical_diagnostics():
         assert report['complete'] and not report['authorized']
         row = next(t for t in report['tables'] if t['relation']=='analytics.market_minutes')
         assert row['heaps'][0]['bytes'] > 0
-        assert row['indexes'][0]['status'] == 'MEASURED'
+        assert any(i['status'] == 'MEASURED' for i in row['indexes'])
+        gin = next(i for i in row['indexes'] if i['am'] == 'gin')
+        assert gin['status'] == 'MEASURED_GIN_PENDING'
+        assert gin['bloat_status'] == 'NOT_MEASURED' and gin['pending_pages'] >= 0
+        assert 'internal_unused_page_bytes' not in gin
+        assert gin['physical_reclaim_bytes'] is None
         assert report['wal_bytes'] >= 0
         assert report['local_financial']['status'] == 'LOCAL_GATES_ZERO'
         assert report['local_financial']['signed'] is False
@@ -133,3 +140,40 @@ def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
     with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
         reader.execute('SELECT 3')
     assert conn.execute.call_count == 4
+
+
+def test_heap_screen_is_offline_and_advisory_only():
+    now = datetime.now(UTC)
+    report = fixture_report(now)
+    table = report['tables'][0]
+    table.update(relation='analytics.public_market_source_seconds',
+                 relfilenode=123, tablespace=0, total_bytes=diag.GIB)
+    result = screen(report, now)
+    item = result['heap_candidates'][0]
+    assert item['method'] == 'VACUUM_FULL_OFFLINE_REVIEW'
+    assert item['screen'] == 'ADDITIONAL_GATES_REQUIRED'
+    assert item['physical_reclaim_bytes'] is None and not item['authorized']
+    assert 'OFFLINE_WRITER_EXCLUSION' in item['required_gates']
+    table['relation'] = 'runtime.account_state_generations'
+    assert not screen(report, now)['heap_candidates']
+    table['relation'] = 'analytics.public_market_source_seconds'
+    report['volumes_after']['/']['available_bytes'] = diag.GIB
+    assert screen(report, now)['heap_candidates'][0]['screen'] == 'INSUFFICIENT_HEADROOM'
+
+
+def test_heap_selection_does_not_authorize_offline_ddl():
+    from operations.maintenance.disk_housekeeping import reclaim_cycle as cycle
+    cfg = {'emergency_reserve_mib': 1024}
+    now = datetime.now(UTC)
+    market = fixture_report(now)
+    market['group'] = 'market'
+    table = market['tables'][0]
+    table.update(relation='analytics.public_market_source_seconds',
+                 relfilenode=123, tablespace=0, total_bytes=diag.GIB, indexes=[])
+    other = {**market, 'group': 'native_private', 'tables': []}
+    signal = {'requested': True, 'monitor_status': 'FRESH_ADVISORY', 'authorized': False}
+    result = cycle.select([market, other], cfg, {'min_unused_mib': 128,
+                          'min_unused_pct': 20, 'growth_margin_mib': 256}, signal, now=now)
+    assert result['status'] == 'HEAP_GATE_PROVIDER_REQUIRED'
+    assert result['heap_candidate']['relation'] == table['relation']
+    assert result['candidate'] is None and not result['authorized']
