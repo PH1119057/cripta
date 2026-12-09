@@ -9,6 +9,7 @@ No service lifecycle, grants, trading, Exchange or financial mutation.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import sys
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from types import ModuleType
 
 INSTALLED = Path("/usr/local/libexec/cripta-mode-reference-index-migration-642.py")
 SOURCE = Path("/srv/cripta/source_checkout/operations/sql")
@@ -31,6 +33,8 @@ RESTORE_HASH = "8ddbf97cd64b8e4a8b6943b0746c808db316f3d69177a419999b6b0eea62a7e8
 ARCHIVE_HASH = "53c5caff8ff15eb61fe81cb759ccce1af8540de52d81d8fa031afdd326a9cc38"
 COMPONENT = Path("/usr/local/libexec/cripta-maintenance/rolling_state_retention")
 PACKAGE = COMPONENT / "releases/ade9d378b10b6f17afbc1a9dde5b5be66bdfa236"
+PACKAGE_MANIFEST = "303824edf26ee7492f3e36eaf8870d5a5601133d612b2c71acfc8db0f481b61f"
+SEALED_PACKAGE = "_cripta_sealed_retention"
 PACKAGE_HASHES = {
     "state_retention.py": "fe521b1830cccce4c848de0ec8ab6bf2c9c8aa6fe55606935cdf0605c7017051",
     "rolling_archive.py": "b21c94c2a4d7a3539b9c50d20d3e9b8ccbe528038aa47ede63e24f1d663e7703",
@@ -243,6 +247,8 @@ def affected_restore() -> dict:
                                  root_owned=True))
     row = proof["rows"]["runtime.account_state_generations"]
     require(proof.get("status") == "SCOPED_ROLLING_RESTORE_PASS"
+            and proof.get("production_write") is False
+            and "runtime.account_state_generations" in proof.get("scope", [])
             and proof.get("restart") == "PASS"
             and proof.get("archive_sha256") == ARCHIVE_HASH
             and row == {
@@ -316,16 +322,58 @@ def quiet_unit(unit: str) -> None:
 
 
 def consumer() -> None:
-    require((COMPONENT / "current").resolve() == PACKAGE, "MODE_CONSUMER_IDENTITY")
+    """Attest the full fixed installed package before any import."""
+    require((COMPONENT / "current").resolve() == PACKAGE and PACKAGE.resolve() == PACKAGE,
+            "MODE_CONSUMER_IDENTITY")
+    for parent in (PACKAGE, *PACKAGE.parents):
+        st = parent.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
+                and not st.st_mode & 0o022, "MODE_CONSUMER_DIRECTORY")
+    journal = json.loads(read_bytes(COMPONENT / "journal.json", limit=MIB,
+                                   root_owned=True))
+    manifest = journal["manifest"]
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=True).encode("ascii")
+    require(journal["phase"] == "COMMITTED" and journal["installed"] == PACKAGE.name
+            and manifest["commit"] == PACKAGE.name
+            and hashlib.sha256(raw).hexdigest() == PACKAGE_MANIFEST,
+            "MODE_CONSUMER_MANIFEST")
+    require(set(manifest["files"]) == {p.name for p in PACKAGE.iterdir()},
+            "MODE_CONSUMER_FILE_SET")
+    for name, entry in manifest["files"].items():
+        require(re.fullmatch(r"[A-Za-z0-9_.-]+", name) is not None
+                and name not in (".", "..") and entry["uid"] == entry["gid"] == 0
+                and entry["mode"] == 0o444, "MODE_CONSUMER_MANIFEST_ENTRY")
+        f = PACKAGE / name
+        st = f.lstat()
+        require(st.st_uid == st.st_gid == 0 and st.st_nlink == 1
+                and stat.S_ISREG(st.st_mode) and stat.S_IMODE(st.st_mode) == 0o444,
+                "MODE_CONSUMER_FILE_MODE")
+        read_bytes(f, limit=MIB, digest=entry["sha256"], root_owned=True)
     for name, digest in PACKAGE_HASHES.items():
-        read_bytes(PACKAGE / name, digest=digest, root_owned=True)
+        require(manifest["files"][name]["sha256"] == digest, "MODE_CONSUMER_CONTRACT")
+
+
+def reconcile_consumer() -> None:
+    consumer()
     require(not os.path.lexists(COMPONENT / "deployment.pending")
             and not os.path.lexists(COMPONENT / "rolling-642/active"),
             "RETENTION_RECONCILIATION_REQUIRED")
 
 
-def quiet_consumer() -> None:
+def sealed_admission():
     consumer()
+    module = sys.modules.get(SEALED_PACKAGE)
+    if module is None:
+        module = ModuleType(SEALED_PACKAGE)
+        module.__path__ = [str(PACKAGE)]
+        sys.modules[SEALED_PACKAGE] = module
+    require(module.__path__ == [str(PACKAGE)], "MODE_CONSUMER_IMPORT_PATH")
+    return importlib.import_module(SEALED_PACKAGE + ".canary_admission")
+
+
+def quiet_consumer() -> None:
+    reconcile_consumer()
     quiet_unit("cripta-release-controller.service")
     quiet_unit("cripta-state-retention.service")
     # Timers do not have MainPID/ControlPID. The service is checked separately.
@@ -373,6 +421,101 @@ def release_lock():
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
+
+
+# Fixed internal read-only child. No caller-controlled SQL or additional
+# externally registered command mode.
+READER_CODE = r"""
+import datetime,json,os,pwd,sys,types,psycopg
+from pathlib import Path
+assert os.geteuid()==pwd.getpwnam('cripta').pw_uid!=0
+p=Path('/usr/local/libexec/cripta-maintenance/rolling_state_retention/releases/ade9d378b10b6f17afbc1a9dde5b5be66bdfa236')
+pkg='_cripta_sealed_retention'
+m=types.ModuleType(pkg);m.__path__=[str(p)];sys.modules[pkg]=m
+from _cripta_sealed_retention import db_evidence as db
+with psycopg.connect('host=/var/run/postgresql port=5432 dbname=cripta user=cripta connect_timeout=5',options='-c default_transaction_read_only=on -c statement_timeout=5000 -c lock_timeout=1000',autocommit=True) as c:
+ with c.transaction():
+  c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+  assert c.execute("select current_user,session_user,current_database(),current_setting('transaction_read_only'),pg_is_in_recovery()").fetchone()==('cripta','cripta','cripta','on',False)
+  routes=db.routes(c,datetime.datetime.now(datetime.UTC))
+  financial=db.financial(c)
+  generations={}
+  for label,(account,connector,_) in routes.items():
+   row=c.execute("select generation_id,state,completed_at,positions_count,active_orders_count,extract(epoch from clock_timestamp()-completed_at)::float8 from runtime.account_state_generations where trading_account_id=%s and account_connector_id=%s and identity_status='PROVEN' and state in ('COMPLETE','FAILED') order by started_at desc,generation_id desc limit 1",(account,connector)).fetchone()
+   assert row is not None and row[2] is not None
+   generations[label]={'id':row[0],'state':row[1],'completed_at':row[2].isoformat(),'positions':row[3],'orders':row[4],'age':row[5]}
+  print(json.dumps({'identities':db.identity_digests(routes),'financial':financial,'generations':generations},sort_keys=True))
+"""
+WRITER_UNITS = (
+    "cripta-private-runtime.service",
+    "cripta-private-runtime@ta-853ac5fcd58185697396d33cd57459fa.service",
+    "cripta-safety-observer.service",
+    "cripta-universal-exit-consumer.service",
+)
+
+
+def writers() -> dict:
+    consumer()
+    result = subprocess.run(
+        ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/python3",
+         "-I", "-B", "-c", READER_CODE], env=ENV, capture_output=True,
+        check=True, timeout=20)
+    require(0 < len(result.stdout) <= 16384, "MODE_WRITER_READ_SIZE")
+    value = json.loads(result.stdout)
+    require(set(value["identities"]) == set(value["generations"]) == {"MAIN", "SUB"}
+            and len(set(value["identities"].values())) == 2
+            and all(re.fullmatch(r"[0-9a-f]{64}", v) for v in value["identities"].values()),
+            "MODE_WRITER_ROUTE_DRIFT")
+    require(set(value["financial"]) == {"mainnet", "permissions", "arms",
+                                       "account_arms", "queued", "running"}
+            and all(type(v) is int and v == 0 for v in value["financial"].values()),
+            "MODE_WRITER_FINANCIAL_DRIFT")
+    for g in value["generations"].values():
+        # Bounded diagnostic observation, not a runtime freshness policy change.
+        require(g["state"] == "COMPLETE" and g["positions"] == g["orders"] == 0
+                and re.fullmatch(r"acctgen-[0-9a-f]{32}", g["id"]) is not None
+                and type(g["age"]) in (float, int) and 0 <= g["age"] <= 60,
+                "MODE_WRITER_GENERATION_UNVERIFIED")
+    units = {}
+    for unit in WRITER_UNITS:
+        out = subprocess.run(
+            ["/usr/bin/systemctl", "show", unit, "-p", "ActiveState", "-p", "SubState",
+             "-p", "MainPID", "-p", "NRestarts", "-p", "WorkingDirectory",
+             "-p", "ExecMainStartTimestampMonotonic"],
+            env=ENV, capture_output=True, text=True, check=True, timeout=5).stdout
+        st = dict(line.split("=", 1) for line in out.splitlines())
+        pid = int(st["MainPID"])
+        root = Path(st["WorkingDirectory"])
+        require(st["ActiveState"] == "active" and st["SubState"] == "running"
+                and pid > 0 and root.is_relative_to("/srv/cripta/components")
+                and root.resolve() == root
+                and Path("/proc", str(pid), "cwd").resolve(strict=True) == root,
+                "MODE_PROTECTED_SERVICE_NOT_RUNNING")
+        units[unit] = st
+    value["units"] = units
+    return value
+
+
+def continuity(before: dict, after: dict, *, advanced: bool) -> None:
+    require(before["identities"] == after["identities"]
+            and before["units"] == after["units"], "MODE_PROTECTED_IDENTITY_CHANGED")
+    if advanced:
+        for label, generation in before["generations"].items():
+            current = after["generations"][label]
+            require(current["id"] != generation["id"]
+                    and datetime.fromisoformat(current["completed_at"])
+                    > datetime.fromisoformat(generation["completed_at"]),
+                    "MODE_WRITER_ADVANCE_NOT_VERIFIED")
+
+
+def signed_admission(before: dict):
+    ad = sealed_admission()
+    ad.attest_signed_client()
+    signed = ad.signed_read(before["identities"])
+    after = writers()
+    continuity(before, after, advanced=False)
+    ad.validate_signed(signed, datetime.now(UTC), after["identities"])
+    return ad, signed, after
 
 
 def execute(mode: str, up: bytes, down: bytes) -> dict:
