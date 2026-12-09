@@ -164,3 +164,31 @@ def test_launcher_promotion_rejects_tampered_stage(launcher_pair):
     with pytest.raises(rail.Blocked, match="LAUNCH_SEAL"):
         rail._promote_permanent_launcher(107)
     assert (live / "controller.py").read_bytes() == old.encode()
+
+
+def test_v4_promotion_preserves_prior_generation_and_rejects_unrelated_scope(
+    launcher_pair, monkeypatch,
+):
+    live, stage, backups, old, new = launcher_pair
+    legacy = stage.with_name("retained-v2")
+    legacy.mkdir()
+    (legacy / "evidence").write_bytes(b"retained")
+    monkeypatch.setattr(rail, "LAUNCH_STAGE_V4", stage)
+    monkeypatch.setattr(rail, "LAUNCH_STAGE", legacy)
+    for path, version in ((live, 3), (stage, 4)):
+        manifest = path / "SOURCE_MANIFEST.json"
+        row = json.loads(manifest.read_bytes())
+        row["schema_version"] = version
+        manifest.write_bytes(rail.canonical(row))
+    monkeypatch.setattr(rail, "_update_scope", lambda *a: frozenset({"wrong"}))
+    with pytest.raises(rail.Blocked, match="LAUNCH_V4_MANAGEMENT_SCOPE"):
+        rail._promote_permanent_launcher(107, stage=stage)
+    assert (live / "controller.py").read_bytes() == old.encode()
+    monkeypatch.setattr(rail, "_update_scope", lambda *a: frozenset({rail._unit_source()}))
+    result = rail._promote_permanent_launcher(107, stage=stage)
+    assert result["state"] == "MANAGEMENT_LAUNCHER_PROMOTED"
+    assert (live / "controller.py").read_bytes() == new.encode()
+    assert (stage / "controller.py").read_bytes() == old.encode()
+    assert (legacy / "evidence").read_bytes() == b"retained"
+    assert rail.last_event(backups / ("management-launcher-promotion-" + new)) == "COMMITTED"
+    rail._reconcile_launcher_promotion(107, stage=stage)

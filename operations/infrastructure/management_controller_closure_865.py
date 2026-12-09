@@ -34,6 +34,17 @@ LAUNCH = Path("/usr/local/libexec/cripta-management-closure-v2-865")
 # Fixed same-parent staging generation, not a second permanent controller.
 # After atomic promotion this directory retains the complete legacy launcher.
 LAUNCH_STAGE = LAUNCH.with_name(".cripta-management-closure-v3-stage")
+# Retain the original v2 predecessor at LAUNCH_STAGE. V4 promotion has its
+# own fixed staging path and journal; never overwrite a retained generation.
+LAUNCH_STAGE_V4 = LAUNCH.with_name(".cripta-management-closure-v4-stage")
+_MIGRATION_ACTOR_PRIOR_UNIT_SHA256 = (
+    "d37fabb215d771403bc6de0277c1937dac93d58c2e92b55ebee6ed250fb7ee48"
+)
+_MIGRATION_ACTOR_DELTA = (
+    b"NoNewPrivileges=yes\n"
+    b"# Preserve the approved migration actor on systemd 255 (owner decision #511).\n"
+    b"AmbientCapabilities=CAP_SETUID\n"
+)
 SELF = "operations/infrastructure/management_controller_closure_865.py"
 FILES = (
     ("operations/infrastructure/cripta-release-controller", DIR / "cripta-release-controller", 0o755),
@@ -55,7 +66,10 @@ UNIT_FIELDS = (
     "Id", "ExecStart", "User", "Group", "ProtectSystem", "ReadWritePaths",
     "NoNewPrivileges", "WorkingDirectory", "ActiveState", "MainPID", "NRestarts",
     "FragmentPath", "DropInPaths", "NeedDaemonReload", "Environment", "Type",
-    "RestrictAddressFamilies", "Job",
+    "RestrictAddressFamilies", "Job", "AmbientCapabilities", "CapabilityBoundingSet",
+    "PrivateTmp", "PrivateDevices", "ProtectHome", "ProtectKernelTunables",
+    "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID",
+    "LockPersonality",
 )
 NEIGHBORS = (
     "cripta-native-public-trade-source.service", "cripta-universal-entry-observer.service",
@@ -187,6 +201,28 @@ def record(commit: str, tree: str, reviewed_head: str, material: dict[str, bytes
             "AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK",
         }, "MANAGEMENT_SOCKET_DIAGNOSTICS_SANDBOX")
         effective["RestrictAddressFamilies"] = sorted(families)
+    unit = material[_unit_source()]
+    if b"AmbientCapabilities=CAP_SETUID\n" in unit:
+        require(unit.count(b"AmbientCapabilities=") == 1
+                and properties.get("AmbientCapabilities", "").split() == ["cap_setuid"]
+                and {"cap_setuid", "cap_setgid"} <= set(
+                    properties.get("CapabilityBoundingSet", "").split()
+                ), "MANAGEMENT_MIGRATION_ACTOR_CAPABILITY")
+        security = {
+            "PrivateTmp": "yes", "PrivateDevices": "yes", "ProtectHome": "yes",
+            "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes",
+            "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes",
+            "LockPersonality": "yes",
+        }
+        require(all(properties.get(k) == v for k, v in security.items()),
+                "MANAGEMENT_MIGRATION_ACTOR_SANDBOX")
+        effective.update(security)
+        effective["AmbientCapabilities"] = ["cap_setuid"]
+        # Loaded unit declarations are not process-level capability proof.
+        # Actual identity is checked inside the release process before SQL.
+    else:
+        require(not properties.get("AmbientCapabilities", "").split(),
+                "MANAGEMENT_UNEXPECTED_AMBIENT_CAPABILITIES")
     proof = {"schema_version": 2, "management_controller_commit": commit,
              "source_tree": tree, "reviewed_head": reviewed_head, "objects": objects,
              "effective_systemd": effective,
@@ -377,8 +413,16 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
     expected = {source for source, _, _ in FILES}
     require(set(old) == set(material) == expected, "UPDATE_CLOSURE_FILE_SET")
     changed = frozenset(p for p in material if material[p] != old[p])
-    if changed == COMPONENT_UPDATE_FILES:
-        unit = _unit_source()
+    unit = _unit_source()
+    if changed == frozenset({unit}):
+        # Exact owner-approved one-time repair of the attested unit. This
+        # is not permission for arbitrary capability or sandbox deltas.
+        require(digest(old[unit]) == _MIGRATION_ACTOR_PRIOR_UNIT_SHA256
+                and old[unit].count(b"NoNewPrivileges=yes\n") == 1
+                and old[unit].replace(b"NoNewPrivileges=yes\n",
+                                      _MIGRATION_ACTOR_DELTA) == material[unit],
+                "UPDATE_MIGRATION_ACTOR_EXACT_UNIT_SCOPE")
+    elif changed == COMPONENT_UPDATE_FILES:
         timeout = (old[unit].count(b"TimeoutStartSec=1800\n") == 1
                    and old[unit].replace(b"TimeoutStartSec=1800\n", b"TimeoutStartSec=5400\n")
                    == material[unit])
@@ -880,7 +924,7 @@ def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
     require(isinstance(seal, dict)
             and (set(seal) == fields
                  or (set(seal) == fields | {"schema_version"}
-                     and seal["schema_version"] == 3))
+                     and seal["schema_version"] in (3, 4)))
             and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
             and all(isinstance(seal[k], str) and re.fullmatch("[0-9a-f]{40}", seal[k])
                     is not None for k in ("commit", "tree", "reviewed_head")),
@@ -891,8 +935,8 @@ def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
 
 def _launcher_promotion_intent(old: tuple[dict, bytes, bytes],
                                new: tuple[dict, bytes, bytes]) -> dict:
-    require("schema_version" not in old[0] and new[0].get("schema_version") == 3,
-            "LAUNCH_PROMOTION_GENERATIONS")
+    require((old[0].get("schema_version"), new[0].get("schema_version"))
+            in ((None, 3), (3, 4)), "LAUNCH_PROMOTION_GENERATIONS")
     return {
         "schema": "MANAGEMENT_LAUNCHER_PROMOTION_V1",
         "old_commit": old[0]["commit"], "new_commit": new[0]["commit"],
@@ -906,15 +950,19 @@ def _promotion_backup(commit: str) -> Path:
     return BACKUPS / ("management-launcher-promotion-" + commit)
 
 
-def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
+def _promote_permanent_launcher(gid: int, *, fault=None, stage: Path | None = None) -> dict:
     """One-time verified bootstrap using the existing management actor/lock.
 
     Both complete generations are root-sealed. The caller is the fixed staged
     no-argument file. Never install workers, reset systemd or touch a database.
     """
     inject = fault if fault is not None else lambda point: None
+    stage = LAUNCH_STAGE if stage is None else stage
+    require(stage in (LAUNCH_STAGE, LAUNCH_STAGE_V4), "LAUNCH_PROMOTION_STAGE_PATH")
     inactive()
-    old, new = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    old, new = _launcher_material(LAUNCH), _launcher_material(stage)
+    require(new[0].get("schema_version") == (4 if stage == LAUNCH_STAGE_V4 else 3),
+            "LAUNCH_PROMOTION_STAGE_GENERATION")
     intent = _launcher_promotion_intent(old, new)
     bootstrap = source_material(old[0]["commit"], old[0]["tree"], old[0]["blobs"])
     commit, tree, reviewed, material = _current_management_target(old[0], bootstrap)
@@ -927,7 +975,13 @@ def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
     directory(BACKUPS, 0, 0, 0o700)
     backup = _promotion_backup(commit)
     old_marker = json.loads(read_exact(MARKER, 0, gid, 0o640))
-    verify_prior(old_marker, prior_material(old_marker), closure_material(DIR))
+    prior = prior_material(old_marker)
+    verify_prior(old_marker, prior, closure_material(DIR))
+    if stage == LAUNCH_STAGE_V4:
+        # V4 is authorized only for this exact management unit correction,
+        # with the former permanent launcher and closure fully retained.
+        require(_update_scope(prior, material) == frozenset({_unit_source()}),
+                "LAUNCH_V4_MANAGEMENT_SCOPE")
     before = snapshot()
     record = {**intent, "before": before}
     if backup.exists() or backup.is_symlink():
@@ -942,23 +996,23 @@ def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
         journal_event(backup, "PREPARED")
     _verify_source_head(commit, tree)
     inactive()
-    require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+    require(_launcher_material(LAUNCH) == old and _launcher_material(stage) == new,
             "LAUNCH_PROMOTION_COMPARE_AND_SWAP")
     journal_event(backup, "EXCHANGE_INTENT")
     inject("before_exchange")
-    exchange_directories(LAUNCH, LAUNCH_STAGE)
+    exchange_directories(LAUNCH, stage)
     inject("after_exchange")
     try:
-        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+        require(_launcher_material(LAUNCH) == new and _launcher_material(stage) == old,
                 "LAUNCH_PROMOTION_READBACK")
         require(snapshot() == before, "LAUNCH_PROMOTION_NEIGHBOR_DRIFT")
         journal_event(backup, "COMMITTED")
     except Exception:
         # Only an exactly identified complete generation may be exchanged back.
-        require(_launcher_material(LAUNCH) == new and _launcher_material(LAUNCH_STAGE) == old,
+        require(_launcher_material(LAUNCH) == new and _launcher_material(stage) == old,
                 "LAUNCH_PROMOTION_UNKNOWN")
-        exchange_directories(LAUNCH, LAUNCH_STAGE)
-        require(_launcher_material(LAUNCH) == old and _launcher_material(LAUNCH_STAGE) == new,
+        exchange_directories(LAUNCH, stage)
+        require(_launcher_material(LAUNCH) == old and _launcher_material(stage) == new,
                 "LAUNCH_PROMOTION_ROLLBACK_UNKNOWN")
         journal_event(backup, "ROLLED_BACK")
         raise
@@ -966,13 +1020,18 @@ def _promote_permanent_launcher(gid: int, *, fault=None) -> dict:
             "controller_updated": False, "worker_restarted": False}
 
 
-def _reconcile_launcher_promotion(gid: int) -> None:
+def _reconcile_launcher_promotion(gid: int, *, stage: Path | None = None) -> None:
     """Recover only the exact atomic exchange; never replay an unknown write."""
-    if not LAUNCH_STAGE.exists() and not LAUNCH_STAGE.is_symlink():
+    stage = LAUNCH_STAGE if stage is None else stage
+    require(stage in (LAUNCH_STAGE, LAUNCH_STAGE_V4), "LAUNCH_RECONCILE_STAGE_PATH")
+    if not stage.exists() and not stage.is_symlink():
         # A separately sealed initial v3 installation has no legacy stage.
+        require(stage == LAUNCH_STAGE, "LAUNCH_V4_PREDECESSOR_MISSING")
         return
     inactive()
-    new, old = _launcher_material(LAUNCH), _launcher_material(LAUNCH_STAGE)
+    new, old = _launcher_material(LAUNCH), _launcher_material(stage)
+    require(new[0].get("schema_version") == (4 if stage == LAUNCH_STAGE_V4 else 3),
+            "LAUNCH_RECONCILE_STAGE_GENERATION")
     intent = _launcher_promotion_intent(old, new)
     backup = _promotion_backup(new[0]["commit"])
     directory(backup, 0, 0, 0o700)
@@ -996,13 +1055,15 @@ def main() -> int:
 
     launch_path = Path(__file__).parent
     require(sys.platform == "linux" and os.geteuid() == 0 and len(sys.argv) == 1
-            and launch_path in (LAUNCH, LAUNCH_STAGE)
+            and launch_path in (LAUNCH, LAUNCH_STAGE, LAUNCH_STAGE_V4)
             and Path(__file__) == launch_path / "controller.py",
             "SEALED_ROOT_NOARG_REQUIRED")
     seal, _raw, _manifest = _launcher_material(launch_path)
-    permanent = seal.get("schema_version") == 3
-    promoting = launch_path == LAUNCH_STAGE
-    require(not promoting or permanent, "LAUNCH_PROMOTION_STAGE_REQUIRED")
+    version = seal.get("schema_version")
+    permanent = version in (3, 4)
+    promoting = launch_path in (LAUNCH_STAGE, LAUNCH_STAGE_V4)
+    require(not promoting or version == (4 if launch_path == LAUNCH_STAGE_V4 else 3),
+            "LAUNCH_PROMOTION_STAGE_REQUIRED")
     commit, tree = seal["commit"], seal["tree"]
     material = source_material(commit, tree, seal["blobs"])
     if not permanent:
@@ -1018,9 +1079,13 @@ def main() -> int:
         run(preflight_args())
         gid = grp.getgrnam("cripta").gr_gid
         if promoting:
-            proof = _promote_permanent_launcher(gid)
+            if launch_path == LAUNCH_STAGE_V4:
+                _reconcile_launcher_promotion(gid)
+            proof = _promote_permanent_launcher(gid, stage=launch_path)
         elif permanent:
-            _reconcile_launcher_promotion(gid)
+            _reconcile_launcher_promotion(
+                gid, stage=LAUNCH_STAGE_V4 if version == 4 else LAUNCH_STAGE,
+            )
             proof = _permanent_update(seal, material, gid)
         else:
             _verify_source_head(commit, tree)
