@@ -315,6 +315,26 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
     ):
         disposable.execute(down)
     disposable.execute("UPDATE control.execution_gates SET enabled=0 WHERE mode='mainnet'")
+    # Other lifecycle tests deliberately leave enabled permissions and ACTIVE
+    # arms in the shared disposable database. Normalize all fixture controls
+    # inside this rollback-only test transaction, preserving their history.
+    disposable.execute(
+        """UPDATE strategy_entry.execution_permissions
+              SET enabled=false, disabled_at=clock_timestamp(),
+                  change_reason='DISPOSABLE_SCHEMA_SUCCESSOR_TEST'
+            WHERE enabled=true"""
+    )
+    disposable.execute(
+        """UPDATE control.live_arm_sessions
+              SET state='CLOSED', deactivated_at=clock_timestamp(),
+                  updated_at=clock_timestamp()
+            WHERE state='ACTIVE'"""
+    )
+    disposable.execute(
+        """UPDATE control.account_live_arm_sessions
+              SET state='DISARMED', deactivated_at=clock_timestamp()
+            WHERE state='ACTIVE'"""
+    )
     assert disposable.execute(
         """SELECT (SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
                   (SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
