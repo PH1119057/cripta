@@ -24,7 +24,10 @@ def status():
     return {'uid': os.geteuid(), 'eff': int(rows['CapEff'], 16),
             'prm': int(rows['CapPrm'], 16), 'nnp': int(rows['NoNewPrivs'])}
 row = status()
-child = "import os,json; r=dict(l.split(':',1) for l in open('/proc/self/status') if ':' in l); print(json.dumps({'uid':os.geteuid(),'eff':int(r['CapEff'],16),'nnp':int(r['NoNewPrivs'])}))"
+child = ("import os,json; "
+         "r=dict(l.split(':',1) for l in open('/proc/self/status') if ':' in l); "
+         "print(json.dumps({'uid':os.geteuid(),'eff':int(r['CapEff'],16),"
+         "'nnp':int(r['NoNewPrivs'])}))")
 result = subprocess.run(['/usr/sbin/runuser','-u','nobody','--','/usr/bin/python3','-c',child],
                         capture_output=True,check=False,timeout=10)
 row['child_rc'] = result.returncode

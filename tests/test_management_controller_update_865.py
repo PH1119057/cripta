@@ -399,7 +399,8 @@ def test_migration_actor_unit_delta_is_exact_reviewed_prior():
                            {**new, source: current + b"# drift\n"})
 
 
-def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch):
+@pytest.mark.parametrize("failure", [False, True])
+def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch, failure):
     component_fixture(fixture, monkeypatch)
     old, new = fixture[-2:]
     source = rail._unit_source()
@@ -409,17 +410,34 @@ def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch):
     new.update(old)
     new[source] = current
     rail.UNIT.write_bytes(old[source])
-    monkeypatch.setattr(rail, "record", lambda commit, tree, reviewed, material, live, props: {
-        "management_controller_commit": commit, "source_tree": tree, "reviewed_head": reviewed,
-        "effective_systemd": {}, "seal_sha256": rail.digest(rail.canonical(
-            {p: rail.digest(raw) for p, raw in material.items()}
-        )),
-    })
-    fixture[1].write_bytes(rail.canonical(rail.record("a"*40, "b"*40, "c"*40, old, old, {})))
+    def properties(*_args):
+        return {
+            "TimeoutStartUSec": "1h 30min",
+            "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            "AmbientCapabilities": (
+                "cap_setuid" if rail._MIGRATION_ACTOR_DELTA in rail.UNIT.read_bytes() else ""
+            ),
+            "CapabilityBoundingSet": "cap_setuid cap_setgid",
+            **{key: "yes" for key in (
+                "PrivateTmp", "PrivateDevices", "ProtectHome", "ProtectKernelTunables",
+                "ProtectKernelModules", "ProtectControlGroups", "RestrictSUIDSGID",
+                "LockPersonality",
+            )},
+        }
+    monkeypatch.setattr(rail, "show", properties)
+    fixture[1].write_bytes(rail.canonical(rail.record(
+        "a"*40, "b"*40, "c"*40, old, old, properties(),
+    )))
     def fail(at):
         if at == "after_unit_reload":
             raise RuntimeError("injected")
-    with pytest.raises(RuntimeError, match="injected"):
-        invoke(fixture, fail)
-    assert_material(fixture, old)
-    assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+    if failure:
+        with pytest.raises(RuntimeError, match="injected"):
+            invoke(fixture, fail)
+        assert_material(fixture, old)
+        assert journal(fixture)[-1]["event"] == "ROLLED_BACK"
+    else:
+        result = invoke(fixture)
+        assert result["effective_systemd"]["AmbientCapabilities"] == ["cap_setuid"]
+        assert_material(fixture, new)
+        assert journal(fixture)[-1]["event"] == "COMMITTED"
