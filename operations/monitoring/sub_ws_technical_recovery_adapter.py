@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import psycopg
 
 from bybit_workbench.account_ws_technical_recovery import (
+    TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
     WsTechnicalRecoveryAction,
     WsTechnicalRecoveryEvidence,
     plan_ws_technical_recovery,
@@ -108,7 +109,7 @@ def _independent_lifecycle(now: datetime) -> tuple[bool, bool]:
     position = _json(SUB_POSITION)
     if (
         global_service.get("state") != "RUNNING"
-        or not _fresh_iso(global_service.get("observed_at"), now=now, ttl=15)
+        or not _fresh_iso(global_service.get("observed_at"), now=now, ttl=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS)
         or not _sub_hard_faults_clear()
     ):
         return False, False
@@ -117,7 +118,7 @@ def _independent_lifecycle(now: datetime) -> tuple[bool, bool]:
     protections = local.get("protection_states")
     local_ready = (
         local.get("state") == "VERIFIED_ACCOUNT_SCAN"
-        and _fresh_iso(local.get("observed_at"), now=now, ttl=30)
+        and _fresh_iso(local.get("observed_at"), now=now, ttl=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS)
         and type(count) is int and count >= 0
         and type(exchange_count) is int and exchange_count == count
         and local.get("opened_faults") == 0
@@ -128,7 +129,7 @@ def _independent_lifecycle(now: datetime) -> tuple[bool, bool]:
     sampled = position.get("sampled")
     position_ready = (
         position.get("state") == "SAMPLED_PARTIAL"
-        and _fresh_iso(position.get("observed_at"), now=now, ttl=45)
+        and _fresh_iso(position.get("observed_at"), now=now, ttl=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS)
         and type(sampled) is int and type(count) is int
         and sampled >= count
     )
@@ -198,6 +199,38 @@ def _signed_inventory_matches(signed_positions: object, *, now: datetime) -> boo
     return True
 
 
+def observe_ws_liveness(*, now: datetime) -> dict[str, object]:
+    """Read the observed heartbeat age for diagnostics, never signed readiness."""
+    result: dict[str, object] = {
+        "max_age_seconds": TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
+        "age_seconds": None, "state": "UNVERIFIED",
+        "activation_authority": False,
+    }
+    try:
+        raw = _json(PRIVATE)
+        identity, private = raw.get("identity"), raw.get("private")
+        if (
+            not isinstance(identity, dict) or not isinstance(private, dict)
+            or identity.get("trading_account_id") != ACCOUNT
+            or identity.get("account_connector_id") != CONNECTOR
+            or identity.get("state") != "READY"
+            or type(private.get("last_verified_message_epoch")) is not int
+        ):
+            return result
+        heartbeat = datetime.fromtimestamp(private["last_verified_message_epoch"], UTC)
+        age = (now - heartbeat).total_seconds()
+        result["age_seconds"] = age
+        if private.get("state") != "connected":
+            result["state"] = "NOT_CONNECTED"
+        elif 0 <= age <= TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS:
+            result["state"] = "OBSERVED_WITHIN_BUDGET"
+        else:
+            result["state"] = "OUTSIDE_BUDGET"
+    except (OSError, ValueError, TypeError, OverflowError):
+        pass
+    return result
+
+
 def _ws_heartbeat(*, blocked_at: datetime, now: datetime) -> datetime | None:
     raw = _json(PRIVATE)
     identity = raw.get("identity")
@@ -228,7 +261,7 @@ def _ws_heartbeat(*, blocked_at: datetime, now: datetime) -> datetime | None:
     if (
         confirmed < blocked_at
         or connected < blocked_at
-        or not 0 <= (now - heartbeat).total_seconds() <= 15
+        or not 0 <= (now - heartbeat).total_seconds() <= TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
         or heartbeat < connected
     ):
         return None
@@ -317,11 +350,13 @@ def _journal(blocked_at: datetime, release: str) -> dict[str, object]:
     attempts = raw.get("attempts")
     if type(attempts) is not int or not 0 <= attempts <= 2:
         raise RuntimeError("RECOVERY_JOURNAL_ATTEMPTS_UNVERIFIED")
-    return {"attempts": attempts, "phase": raw.get("phase", "BLOCKED")}
+    return {"attempts": attempts, "phase": raw.get("phase", "BLOCKED"),
+            "reason": raw.get("reason"), "retry_not_before": raw.get("retry_not_before")}
 
 
 def _save(
     *, blocked_at: datetime, release: str, attempts: int, phase: str, reason: str,
+    retry_not_before: datetime | None = None,
 ) -> None:
     if not STATE.parent.is_dir() or STATE.parent.is_symlink():
         raise RuntimeError("RECOVERY_STATE_DIRECTORY_UNPREPARED")
@@ -330,10 +365,56 @@ def _save(
         json.dumps({
             "release": release, "blocked_at": blocked_at.isoformat(),
             "attempts": attempts, "phase": phase, "reason": reason,
+            "retry_not_before": (retry_not_before.isoformat() if retry_not_before else None),
         }, sort_keys=True),
         encoding="utf-8",
     )
     temporary.replace(STATE)
+
+
+# A server-reported serialization/deadlock/lock or exact freshness rejection
+# is not an ambiguous COMMIT response. Even then independently reconcile the
+# exact latch before a new attempt. Do not retry arbitrary DB errors.
+_RETRYABLE_CONTROL_REASONS = frozenset({
+    "SUB_WS_TECHNICAL_RESUME_PROOF_STALE",
+    "SUB_WS_TECHNICAL_RESUME_LOADED_RELEASE_UNVERIFIED",
+    "SUB_WS_TECHNICAL_RESUME_FLAT_GENERATION_UNPROVEN",
+})
+_RETRYABLE_SQLSTATES = frozenset({"40001", "40P01", "55P03"})
+_SLOT_READ_COLUMNS = (
+    "exchange_position_slot_claim_id", "trading_account_id", "identity_status",
+    "strategy_position_id", "claim_state", "exchange_position_key",
+)
+
+
+def _control_acl_ready() -> bool:
+    """No signed read or attempt-budget consumption for the known ACL defect."""
+    with psycopg.connect(DSN, connect_timeout=3) as conn:
+        conn.execute("SET TRANSACTION READ ONLY")
+        row = conn.execute(
+            """SELECT bool_and(has_column_privilege(
+                   'cripta_account_entry_safety_recovery',
+                   'runtime.exchange_position_slot_claims', c, 'SELECT'))
+                 FROM unnest(%s::text[]) AS cols(c)""",
+            (list(_SLOT_READ_COLUMNS),),
+        ).fetchone()
+    return row == (True,)
+
+
+def _control_rejection(exc: psycopg.Error) -> tuple[str, bool]:
+    """Return a safe reason and whether a fresh retry can follow reconciliation."""
+    if exc.sqlstate == "42501":
+        return "RECOVERY_CONTROL_ACL_DENIED", False
+    if exc.sqlstate in _RETRYABLE_SQLSTATES:
+        return "RECOVERY_CONTROL_TRANSACTION_REJECTED", True
+    primary = exc.diag.message_primary
+    if exc.sqlstate == "P0001" and primary in _RETRYABLE_CONTROL_REASONS:
+        return str(primary), True
+    if exc.sqlstate == "P0001" and isinstance(primary, str) and re.fullmatch(
+        r"SUB_WS_TECHNICAL_RESUME_[A-Z0-9_]{1,100}", primary,
+    ):
+        return primary, False
+    return "RECOVERY_CONTROL_OUTCOME_UNCERTAIN", False
 
 
 def run_once(*, now: datetime) -> dict[str, object]:
@@ -355,6 +436,17 @@ def run_once(*, now: datetime) -> dict[str, object]:
         # proving its exact latch is still present (i.e. no clear committed).
         if not _pending_clear_not_committed(blocked_at):
             return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
+    elif journal["phase"] == "RETRY_WAIT":
+        try:
+            retry_at = datetime.fromisoformat(str(journal["retry_not_before"]))
+        except (ValueError, KeyError, TypeError):
+            return _block("RECOVERY_RETRY_CLOCK_UNVERIFIED")
+        if retry_at.tzinfo is None or retry_at.utcoffset() is None:
+            return _block("RECOVERY_RETRY_CLOCK_UNVERIFIED")
+        if now < retry_at:
+            return _block("RECOVERY_RETRY_COOLDOWN")
+        if not _pending_clear_not_committed(blocked_at):
+            return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
     elif journal["phase"] not in {"IDLE", "COMPLETE"}:
         return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
     if attempts >= 2:
@@ -364,6 +456,8 @@ def run_once(*, now: datetime) -> dict[str, object]:
     event_id, reconnect_at = event
     if reconnect_at < blocked_at:
         return _block("POST_BLOCK_RECONNECT_UNVERIFIED")
+    if not _control_acl_ready():
+        return _block("RECOVERY_CONTROL_ACL_DENIED")
     # Hard gate before any signed remote read. Re-read after proof as well.
     protection, exit_owner = _independent_lifecycle(now)
     if not protection or not exit_owner:
@@ -419,19 +513,39 @@ def run_once(*, now: datetime) -> dict[str, object]:
         blocked_at=blocked_at, release=release, attempts=attempts + 1,
         phase="PENDING", reason="CONTROL_REQUEST_UNCERTAIN",
     )
-    with psycopg.connect(DSN, connect_timeout=3) as conn:
-        conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
-        response = conn.execute(
-            """SELECT control.clear_sub_ws_transient_latch(
-                 %s,%s,%s,%s,%s,%s,%s,%s)""",
-            (
-                ACCOUNT, CONNECTOR, release, proof.private_generation_id,
-                proof.signed_uid, event_id, blocked_at, proof.observed_at,
-            ),
-        ).fetchone()
-        if response != (ACCOUNT,):
-            raise RuntimeError("RECOVERY_CONTROL_RESULT_UNVERIFIED")
-        conn.commit()
+    try:
+        with psycopg.connect(DSN, connect_timeout=3) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            response = conn.execute(
+                """SELECT control.clear_sub_ws_transient_latch(
+                     %s,%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    ACCOUNT, CONNECTOR, release, proof.private_generation_id,
+                    proof.signed_uid, event_id, blocked_at, proof.observed_at,
+                ),
+            ).fetchone()
+            if response != (ACCOUNT,):
+                raise RuntimeError("RECOVERY_CONTROL_RESULT_UNVERIFIED")
+            conn.commit()
+    except psycopg.Error as exc:
+        reason, retryable = _control_rejection(exc)
+        # Persist the safe reason while preserving the original PENDING fence.
+        _save(
+            blocked_at=blocked_at, release=release, attempts=attempts + 1,
+            phase="PENDING", reason=reason,
+        )
+        if retryable and _pending_clear_not_committed(blocked_at):
+            # The same exact latch, serialized behind the original writer,
+            # proves this control transition did not commit. A new attempt
+            # needs a new complete proof and a bounded cooldown, not a waiver.
+            _save(
+                blocked_at=blocked_at, release=release, attempts=attempts,
+                phase="RETRY_WAIT", reason=reason,
+                retry_not_before=datetime.now(UTC) + timedelta(
+                    seconds=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
+                ),
+            )
+        return _block(reason)
     _save(
         blocked_at=blocked_at, release=release, attempts=attempts + 1,
         phase="COMPLETE", reason="SCOPED_TECHNICAL_LATCH_CLEARED",

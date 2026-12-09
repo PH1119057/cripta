@@ -11,6 +11,10 @@ from collections.abc import Mapping
 
 from bybit_workbench.private_ws_subscriptions import PRIVATE_TOPICS
 
+# Owner-approved technical WS liveness only; keep this credential-local
+# module independent of the service recovery planner.
+TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS = 60
+
 
 def verified_private_ws_epoch(
     state: Mapping[str, object],
@@ -18,14 +22,14 @@ def verified_private_ws_epoch(
     trading_account_id: str,
     account_connector_id: str,
     now_epoch: int,
-    max_message_age_seconds: int = 45,
+    max_message_age_seconds: int = TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
 ) -> bool:
     """Fail closed unless this exact process has a fresh, ACK'd WS epoch."""
     if (
         not trading_account_id or not account_connector_id
         or type(now_epoch) is not int or now_epoch <= 0
         or type(max_message_age_seconds) is not int
-        or not 0 < max_message_age_seconds <= 45
+        or not 0 < max_message_age_seconds <= TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS
     ):
         return False
     identity = state.get("identity")

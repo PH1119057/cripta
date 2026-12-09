@@ -56,7 +56,8 @@ def test_missing_acks_reconnect_or_missing_private_heartbeat_fails_closed(
 
 def test_stale_heartbeat_and_old_status_file_are_not_ready() -> None:
     state = _state()
-    assert _proven(state, now=2050) is False
+    assert _proven(state, now=2055) is True
+    assert _proven(state, now=2056) is False
 
 
 def test_old_sub_connected_state_cannot_satisfy_main() -> None:
