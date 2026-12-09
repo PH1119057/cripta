@@ -17,6 +17,7 @@ from bybit_workbench.component_compatibility_registry import (
     resolve_required_inputs,
 )
 from bybit_workbench.p90_component_contracts import (
+    PRIVATE_ACCOUNT,
     R06_CHECKPOINT,
     declared_provisions,
     declared_requirements,
@@ -303,6 +304,33 @@ def test_directed_checkpoint_mapping_sequence_row():
     ) == (SESSION, 100, 2, 45)
 
 
+def _entry_online_selection(component="ENTRY_MAIN", *, private="valid"):
+    from bybit_workbench.component_registry_runtime import RuntimeSelection
+
+    consumer = release(component)
+    observer = release("ENTRY_OBSERVER", OBSERVER)
+    provider = release("PRIVATE_RUNTIME", "7"*40)
+    selected = (consumer, observer, provider)
+    provided = [R06_CHECKPOINT.provides(observer)]
+    required = declared_requirements(consumer)
+    if private == "valid":
+        provided.append(PRIVATE_ACCOUNT.provides(provider))
+    elif private == "incompatible":
+        provided.append(replace(PRIVATE_ACCOUNT.provides(provider),
+                                schema_behavior_digest="0"*64))
+    elif private == "omitted":
+        required = (r06_checkpoint_requirement(consumer),)
+    plan = build_plan(
+        generation_id=G, previous_generation=None,
+        selected=tuple(ActiveSelection(G, r, G, r) for r in selected),
+        provided=tuple(provided), required=required,
+        installed_at={r.component_id: datetime(2026, 12, 8, tzinfo=UTC)
+                      for r in selected},
+    )
+    return RuntimeSelection(consumer, dict(plan.receipts)[component],
+                            "VERIFIED_DB_SELECTION", True)
+
+
 def test_entry_runtime_adapter_blocks_stale_and_changed_local_selection(monkeypatch):
     from unittest.mock import Mock
 
@@ -310,18 +338,15 @@ def test_entry_runtime_adapter_blocks_stale_and_changed_local_selection(monkeypa
     from bybit_workbench.component_registry_runtime import (
         RuntimeReceiptReader,
         RuntimeRegistryBlocked,
-        RuntimeSelection,
     )
 
-    direct = selection()
-    raw = json.dumps(direct.receipt, sort_keys=True, separators=(",", ":")).encode("ascii")
-    online = RuntimeSelection(direct.consumer, raw, "VERIFIED_DB_SELECTION", True)
+    online = _entry_online_selection()
     reader = Mock(spec=RuntimeReceiptReader)
     reader.read_authenticated_local.return_value = online
     clock = [100.0]
     monkeypatch.setattr(entry.time, "monotonic", lambda: clock[0])
     adapter = entry.EntryCheckpointReader(
-        component="ENTRY_MAIN", identity=lambda: direct.consumer,
+        component="ENTRY_MAIN", identity=lambda: online.release,
         reader=reader, password=lambda _role: pytest.fail("fixture must not read secret"),
     )
     assert adapter.refresh()
@@ -506,3 +531,35 @@ def test_initial_r06_batch_rejects_split_checkpoint(monkeypatch):
     monkeypatch.setattr(shadow, "attest_entry_r06_legacy_equality", altered)
     with pytest.raises(shadow.LegacyEqualityProofBlocked, match="CHECKPOINT_SPLIT"):
         shadow.attest_initial_r06_batch(DB(), **args)
+
+@pytest.mark.parametrize(("component", "strategy"), [
+    ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+])
+@pytest.mark.parametrize("private", ["omitted", "missing", "incompatible"])
+def test_entry_runtime_rejects_unverified_private_account_lane(component, strategy, private):
+    from unittest.mock import Mock
+
+    from bybit_workbench import p90_registry_entry_input as entry
+    from bybit_workbench.component_registry_runtime import RuntimeReceiptReader
+
+    online = _entry_online_selection(component)
+    bad = _entry_online_selection(component, private=private)
+    reader = Mock(spec=RuntimeReceiptReader)
+    reader.read_authenticated_local.return_value = online
+    adapter = entry.EntryCheckpointReader(
+        component=component, identity=lambda: online.release, reader=reader,
+        password=lambda _role: pytest.fail("fixture must not read secret"),
+    )
+    assert adapter.refresh()
+    reader.read_authenticated_local.return_value = bad
+    assert not adapter.refresh()
+    assert adapter.reason.startswith("BLOCKED_INPUT_CONTRACT:")
+    db = DB()
+    with pytest.raises(promotion.R06FinancialPromotionBlocked, match="ENTRY_SELECTION_STALE"):
+        adapter(db, bundle=bundle(strategy), loaded_release_commit=ENTRY, lock=True)
+    assert not db.queries
+    reader.read_authenticated_local.return_value = online
+    assert adapter.refresh()
+    assert adapter(db, bundle=bundle(strategy), loaded_release_commit=ENTRY, lock=True) == (
+        SESSION, 100, 2, 45,
+    )

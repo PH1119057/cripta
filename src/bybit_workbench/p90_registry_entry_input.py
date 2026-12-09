@@ -19,7 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .component_compatibility_registry import ComponentRelease
+from .component_compatibility_registry import ComponentRelease, ResolutionState
 from .component_identity_planner import read_root_file
 from .component_registry_runtime import (
     RuntimeReceiptReader,
@@ -27,6 +27,7 @@ from .component_registry_runtime import (
     RuntimeSelection,
 )
 from .gateway_dependency_binding import verify_loaded
+from .p90_component_contracts import declared_requirements
 from .p90_r06_directed_input import (
     DirectedCheckpointBlocked,
     DirectedCheckpointInput,
@@ -172,6 +173,13 @@ class EntryCheckpointReader:
             current = self._reader.read_authenticated_local(
                 self._release, approved_password=self._password,
             )
+            current.require_online()
+            _need(current.release == self._release, "ENTRY_LOADED_IDENTITY")
+            for required in declared_requirements(self._release):
+                decision = current.resolve(required)
+                _need(decision.state == ResolutionState.COMPATIBLE
+                      and decision.provider is not None,
+                      "ENTRY_INPUT:" + required.requirement_id + ":" + decision.reason)
             directed = DirectedCheckpointInput.from_online_selection(current)
             directed.provider(strategy_id=MAIN_ID if self.component == "ENTRY_MAIN" else SUB_ID,
                               gateway=False)
