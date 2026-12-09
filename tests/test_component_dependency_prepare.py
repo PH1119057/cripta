@@ -1872,3 +1872,24 @@ def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "BIND_IMPORT_PASS"
+
+
+def test_ws_schema_successor_preserves_every_other_statement():
+    repo = Path(__file__).resolve().parents[1]
+    new = (repo / stage._WS_SQL_PATH).read_text(encoding="utf-8")
+    old = new.replace(stage._WS_SQL_GRANT, "", 1).replace(
+        stage._WS_SQL_NEW_TTL, stage._WS_SQL_OLD_TTL, 1,
+    )
+    up, down = stage.ws_recovery_schema_successor(old.encode(), new.encode())
+    assert b"CREATE OR REPLACE TRIGGER" not in up + down
+    assert b"CREATE TABLE" not in up + down
+    assert b"REVOKE SELECT (" in down and b"GRANT SELECT (" in up
+    assert b"WS_SCHEMA_MIGRATION_FUNCTION_DRIFT" in up + down
+    assert b"WS_SCHEMA_MIGRATION_ACL_DRIFT" in up + down
+    assert b"WS_SCHEMA_MIGRATION_ACTOR" in up + down
+    assert b"interval '15 seconds'" in up and b"interval '15 seconds'" in down
+    for bad in (new.replace("interval '15 seconds'", "interval '60 seconds'", 1),
+                new.replace("TO cripta_account_entry_safety_recovery;", "TO cripta;", 1),
+                new + "\\nDROP TABLE runtime.position_ownership;"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+            stage.ws_recovery_schema_successor(old.encode(), bad.encode())

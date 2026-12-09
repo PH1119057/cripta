@@ -6,6 +6,7 @@ Never touches production, live Exchange, gate authorization or owner arms.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -264,3 +265,51 @@ def test_exact_definer_can_read_only_referenced_slot_columns(
     assert disposable.execute(
         "SELECT has_table_privilege('cripta','runtime.account_entry_safety_blocks','DELETE')"
     ).fetchone() == (False,)
+
+
+def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
+    disposable: psycopg.Connection,
+) -> None:
+    """Apply/reverse on real PG16, never replay the old migration batch."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    try:
+        from component_dependency_prepare import (  # noqa: PLC0415
+            _WS_SQL_GRANT,
+            _WS_SQL_NEW_TTL,
+            _WS_SQL_OLD_TTL,
+            _WS_SQL_PATH,
+            ws_recovery_schema_successor,
+        )
+    finally:
+        sys.path.pop(0)
+    target = Path(_WS_SQL_PATH).read_text(encoding="utf-8")
+    predecessor = target.replace(_WS_SQL_GRANT, "", 1).replace(
+        _WS_SQL_NEW_TTL, _WS_SQL_OLD_TTL, 1,
+    )
+    up, down = ws_recovery_schema_successor(predecessor.encode(), target.encode())
+    signature = "control.clear_sub_ws_transient_latch(text,text,text,text,text,bigint,timestamptz,timestamptz)"
+
+    def snapshot():
+        return disposable.execute(
+            """SELECT p.oid,p.proowner,p.proacl::text,p.proconfig,p.prosrc,
+                      (SELECT count(*) FROM runtime.account_entry_safety_blocks),
+                      (SELECT count(*) FROM runtime.account_ws_technical_resume_events),
+                      (SELECT enabled FROM control.execution_gates WHERE mode='mainnet')
+                 FROM pg_proc p WHERE oid=to_regprocedure(%s)""",
+            (signature,),
+        ).fetchone()
+
+    initial = snapshot()
+    assert initial is not None
+    # CI bootstrap has the current migration already installed. Prove a
+    # complete down/up roundtrip and preservation of existing rows and OID.
+    disposable.execute(down)
+    old = snapshot()
+    assert old is not None and old[:4] == initial[:4] and old[5:] == initial[5:]
+    assert _WS_SQL_OLD_TTL in old[4]
+    disposable.execute(up)
+    assert snapshot() == initial
+    with pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"):
+        with disposable.transaction():
+            disposable.execute(up)
+    assert snapshot() == initial

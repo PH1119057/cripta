@@ -2612,6 +2612,121 @@ def sealed_successor_plan(
     return candidate_owner, root, files, candidate_unit
 
 
+# A scoped schema successor is derived from the *reviewed* predecessor and
+# target SQL rather than replaying the whole historical migration. The
+# transaction is supplied by the migration actor; this planner executes no SQL.
+_WS_SQL_PATH = "operations/sql/20261104_sub_ws_technical_resume.sql"
+_WS_SQL_OLD_TTL = "       AND observed_at >= clock_timestamp() - interval '8 seconds'"
+_WS_SQL_NEW_TTL = (
+    "       -- Technical heartbeat only; signed generation/proof stays 15s.\n"
+    "       AND observed_at >= clock_timestamp() - interval '60 seconds'"
+)
+_WS_SQL_GRANT = """-- #511: the existing definer joins the slot table even on a signed FLAT
+-- account. Grant exactly the referenced columns to its NOLOGIN owner;
+-- no new access for runtime cripta and no table-wide SELECT/UPDATE/DELETE.
+GRANT SELECT (
+    exchange_position_slot_claim_id, trading_account_id, identity_status,
+    strategy_position_id, claim_state, exchange_position_key
+) ON runtime.exchange_position_slot_claims
+TO cripta_account_entry_safety_recovery;
+"""
+_WS_SQL_FUNCTION = (
+    "control.clear_sub_ws_transient_latch(text,text,text,text,text,"
+    "bigint,timestamptz,timestamptz)"
+)
+_WS_SQL_COLUMNS = (
+    "exchange_position_slot_claim_id", "trading_account_id", "identity_status",
+    "strategy_position_id", "claim_state", "exchange_position_key",
+)
+
+
+def _ws_sql_guard(body: str, *, granted: bool) -> str:
+    _need("$ws_expected$" not in body and "$ws_guard$" not in body,
+          "SUCCESSOR_SQL_DELIMITER")
+    columns = ",".join("'" + c + "'" for c in _WS_SQL_COLUMNS)
+    expected = "TRUE" if granted else "FALSE"
+    return f"""
+DO $ws_guard$
+DECLARE f pg_catalog.pg_proc%ROWTYPE;
+BEGIN
+  IF session_user <> 'postgres' OR current_user <> 'postgres'
+     OR current_setting('transaction_isolation') <> 'serializable'
+     OR current_setting('server_version_num')::int NOT BETWEEN 160000 AND 169999
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_ACTOR';
+  END IF;
+  SELECT * INTO f FROM pg_catalog.pg_proc
+    WHERE oid=to_regprocedure('{_WS_SQL_FUNCTION}');
+  IF NOT FOUND OR pg_get_userbyid(f.proowner) <> 'cripta_account_entry_safety_recovery'
+     OR NOT f.prosecdef OR f.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']
+     OR f.prosrc IS DISTINCT FROM $ws_expected${body}$ws_expected$
+     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE oid=f.proowner AND NOT rolcanlogin)
+     OR NOT has_function_privilege('cripta',f.oid,'EXECUTE')
+     OR EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
+          WHERE a.grantee NOT IN (f.proowner, (SELECT oid FROM pg_roles WHERE rolname='cripta'))
+             OR a.privilege_type <> 'EXECUTE' OR (a.grantee <> f.proowner AND a.is_grantable))
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FUNCTION_DRIFT';
+  END IF;
+  IF has_table_privilege('cripta_account_entry_safety_recovery',
+                         'runtime.exchange_position_slot_claims','SELECT')
+     OR has_table_privilege('cripta_account_entry_safety_recovery',
+                            'runtime.exchange_position_slot_claims','UPDATE,DELETE')
+     OR has_table_privilege('cripta','runtime.account_entry_safety_blocks','DELETE')
+     OR EXISTS (SELECT 1 FROM unnest(ARRAY[{columns}]) AS cols(c)
+          WHERE has_column_privilege('cripta_account_entry_safety_recovery',
+                    'runtime.exchange_position_slot_claims',c,'SELECT')
+                    IS DISTINCT FROM {expected})
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_ACL_DRIFT';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM control.execution_gates
+                   WHERE mode='mainnet' AND enabled=0)
+     OR EXISTS (SELECT 1 FROM strategy_entry.execution_permissions WHERE enabled=true)
+     OR EXISTS (SELECT 1 FROM control.live_arm_sessions WHERE state='ACTIVE')
+     OR EXISTS (SELECT 1 FROM control.account_live_arm_sessions WHERE state='ACTIVE')
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FINANCIAL_STATE';
+  END IF;
+END;
+$ws_guard$;
+"""
+
+
+def ws_recovery_schema_successor(prior: bytes, target: bytes) -> tuple[bytes, bytes]:
+    """Exact additive forward/reverse DDL, never the original migration batch.
+
+    Refuse drift in any other SQL statement, or any change to the signed
+    evidence TTL, protection predicate, owner/connector scope or latch logic.
+    Caller must use the existing exclusive release lock, fresh verified
+    backup, postgres actor and durable transaction/rollback evidence.
+    """
+    old = prior.decode("utf-8")
+    new = target.decode("utf-8")
+    marker = "GRANT INSERT ON runtime.account_ws_technical_resume_events\n"
+    _need(old.count(_WS_SQL_OLD_TTL) == old.count(marker) == 1
+          and _WS_SQL_GRANT not in old
+          and new == old.replace(_WS_SQL_OLD_TTL, _WS_SQL_NEW_TTL, 1).replace(
+              marker, _WS_SQL_GRANT + marker, 1), "SUCCESSOR_SQL_DELTA")
+    start = "CREATE OR REPLACE FUNCTION control.clear_sub_ws_transient_latch("
+    def function_and_body(source: str) -> tuple[str, str]:
+        _need(source.count(start) == source.count("AS $resume$") == 1
+              and source.count("$resume$;") == 1, "SUCCESSOR_SQL_FUNCTION")
+        function = start + source.split(start, 1)[1].split("$resume$;", 1)[0] + "$resume$;\n"
+        return function, function.split("AS $resume$", 1)[1].split("$resume$;", 1)[0]
+    old_function, old_body = function_and_body(old)
+    new_function, new_body = function_and_body(new)
+    revoke = _WS_SQL_GRANT[_WS_SQL_GRANT.index("GRANT SELECT"):].replace(
+        "GRANT SELECT", "REVOKE SELECT", 1,
+    ).replace("TO cripta_account_entry_safety_recovery;", "FROM cripta_account_entry_safety_recovery;")
+    prefix = "SET LOCAL lock_timeout = '3s';\nSET LOCAL statement_timeout = '20s';\n"
+    up = (prefix + _ws_sql_guard(old_body, granted=False) + _WS_SQL_GRANT
+          + new_function + _ws_sql_guard(new_body, granted=True))
+    down = (prefix + _ws_sql_guard(new_body, granted=True) + old_function
+            + revoke + _ws_sql_guard(old_body, granted=False))
+    return up.encode(), down.encode()
+
+
 def prepare_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, lock_path: Path,
