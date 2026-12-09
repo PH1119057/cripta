@@ -123,7 +123,8 @@ def test_pg16_offline_heap_rewrite_primitive(scenario):
                 cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
             assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced', 'after']
         else:
-            proof = cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            proof = cycle.execute_heap_selected(
+                conn, selection, limits, gate, expected_role='cripta')
             assert proof['row_preservation'] and proof['row_count'] == 100
             assert proof['catalog_preservation'] and proof['new_relfilenode'] != node
             assert proof['new_relation_bytes'] < proof['old_relation_bytes']
