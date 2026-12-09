@@ -135,9 +135,14 @@ def test_observer_recovery_preparation_is_not_activation():
                      component="ENTRY_OBSERVER", prepare_commit="a"*40,
                      prepare_request_sha256="b"*64, prepare_receipt_sha256="c"*64)
     assert obs.stage._successor_activation_request(obs.dep.canonical(selection)) == selection
-    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST"):
-        obs.stage._successor_activation_request(obs.dep.canonical(
-            {**selection, "prepare_receipt_sha256": "bad"}))
+    for key in ("prepare_commit", "prepare_request_sha256", "prepare_receipt_sha256"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_IDENTITY$"):
+            obs.stage._successor_activation_request(obs.dep.canonical(
+                {**selection, key: "bad"}))
+        broken = dict(selection)
+        del broken[key]
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST$"):
+            obs.stage._successor_activation_request(obs.dep.canonical(broken))
 
 
 def test_recovery_prior_reason_is_exact_known_reversible(monkeypatch):
