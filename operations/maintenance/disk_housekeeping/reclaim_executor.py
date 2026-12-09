@@ -18,6 +18,8 @@ from .reclaim_plan import HEAP_REWRITE_RELATIONS
 # Shared by future physical-reclaim jobs, not a replacement for coordination
 # with retention, migrations and other writers.
 LOCK_KEY = 642_001
+MAX_LINKED_TABLES = 16
+MAX_LINKED_BYTES = 256*1024**2
 
 
 class ReclaimBlocked(RuntimeError):
@@ -270,11 +272,12 @@ def heap_contract(state: dict[str, Any]) -> tuple:
             state['triggers'], state['constraints'], indexes, toast)
 
 
-def heap_fingerprint(conn: Any, target: HeapTarget, pk: list[str]) -> tuple[int, str]:
+def relation_fingerprint(conn: Any, relation: tuple[str, ...],
+                         pk: list[str]) -> tuple[int, str]:
     """Stream the full logical row set, ordered by the actual primary key."""
     from psycopg import sql
 
-    name = sql.Identifier(*target.relation.split('.'))
+    name = sql.Identifier(*relation)
     order = sql.SQL(',').join(sql.Identifier(column) for column in pk)
     query = sql.SQL('COPY (SELECT * FROM {} ORDER BY {}) TO STDOUT (FORMAT binary)').format(
         name, order)
@@ -284,6 +287,51 @@ def heap_fingerprint(conn: Any, target: HeapTarget, pk: list[str]) -> tuple[int,
             digest.update(block)
     count = conn.execute(sql.SQL('SELECT count(*) FROM {}').format(name)).fetchone()[0]
     return count, digest.hexdigest()
+
+
+def heap_fingerprint(conn: Any, target: HeapTarget, pk: list[str]) -> tuple[int, str]:
+    return relation_fingerprint(conn, tuple(target.relation.split('.')), pk)
+
+
+def inbound_fingerprints(conn: Any, target: HeapTarget) -> list[dict[str, Any]]:
+    """Preserve all rows of every direct FK child, not just catalog definitions.
+
+    Called only under the existing external quiescence gate. No SQL identifier
+    is accepted from a caller: child relations and primary keys come from the
+    live catalog. Whole-child coverage includes NULL/unlinked rows and avoids
+    guessing FK equality, composite keys, or event pin semantics.
+    """
+    rows = conn.execute(
+        "SELECT DISTINCT n.nspname,t.relname,t.oid::bigint,t.relkind,"
+        "t.relpersistence,t.reltablespace::bigint,pg_total_relation_size(t.oid),"
+        "EXISTS(SELECT 1 FROM pg_inherits h WHERE h.inhrelid=t.oid "
+        "OR h.inhparent=t.oid) "
+        "FROM pg_constraint f JOIN pg_class t ON t.oid=f.conrelid "
+        "JOIN pg_namespace n ON n.oid=t.relnamespace "
+        "WHERE f.contype='f' AND f.confrelid=%s::oid AND t.oid<>%s::oid "
+        "ORDER BY 1,2 LIMIT %s",
+        (target.table_oid, target.table_oid, MAX_LINKED_TABLES+1),
+    ).fetchall()
+    need(len(rows) <= MAX_LINKED_TABLES
+         and sum(r[6] for r in rows) <= MAX_LINKED_BYTES,
+         'HEAP_LINKED_FINGERPRINT_BUDGET')
+    need(all(r[3] == 'r' and r[4] == 'p' and r[5] == 0 and not r[7]
+             for r in rows), 'HEAP_LINKED_RELATION_REVIEW_REQUIRED')
+    result = []
+    for schema, name, oid, *_ in rows:
+        pk = conn.execute(
+            "SELECT a.attname FROM pg_constraint k "
+            "JOIN unnest(k.conkey) WITH ORDINALITY x(attnum,ord) ON true "
+            "JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=x.attnum "
+            "WHERE k.conrelid=%s::oid AND k.contype='p' AND k.convalidated "
+            "ORDER BY x.ord", (oid,),
+        ).fetchall()
+        need(bool(pk) and len(pk) <= 16, 'HEAP_LINKED_PRIMARY_KEY_REQUIRED')
+        columns = [x[0] for x in pk]
+        count, sha = relation_fingerprint(conn, (schema, name), columns)
+        result.append({'schema': schema, 'relation': name, 'oid': oid,
+                       'primary_key': columns, 'row_count': count, 'row_sha256': sha})
+    return result
 
 
 def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGate, *,
@@ -334,6 +382,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
         gate.before(target, limits, before['total_bytes'])
         gate.verify_quiesced(target)
         proof = heap_fingerprint(conn, target, before['pk'])
+        linked_before = inbound_fingerprints(conn, target)
         fresh = heap_snapshot(conn, target)
         need(heap_contract(before) == heap_contract(fresh)
              and (fresh['table_node'], fresh['total_bytes']) ==
@@ -351,6 +400,8 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
         gate.verify_quiesced(target)
         after = heap_snapshot(conn, target)
         after_proof = heap_fingerprint(conn, target, after['pk'])
+        linked_after = inbound_fingerprints(conn, target)
+        need(linked_before == linked_after, 'POST_HEAP_LINKED_PRESERVATION_FAILED')
         need(after['table_node'] != fresh['table_node']
              and heap_contract(fresh) == heap_contract(after)
              and proof == after_proof, 'POST_HEAP_PRESERVATION_FAILED')
@@ -365,6 +416,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
             'row_count': proof[0], 'row_sha256': proof[1],
             'physical_filesystem_reclaim_bytes': None,
             'catalog_preservation': True, 'row_preservation': True,
+            'linked_row_preservation': True, 'linked_tables': linked_after,
         }
         gate.after(target, evidence)
         return evidence
