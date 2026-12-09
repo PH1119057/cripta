@@ -96,11 +96,11 @@ def test_native_roles_keep_hardening_and_cannot_select_root(monkeypatch):
         R.actor_arguments(unit, 'reader', command, R.ENV, 60, (Path('/etc'),))
 
 
-def _refinement_scope():
+def _refinement_scope(family='generation'):
     from operations.maintenance.storage_retention.rolling_policy import Scope
     from operations.maintenance.storage_retention.rolling_prepare import ArchivePin
 
-    return Scope('generation', None, 90, 1000,
+    return Scope(family, 'LTCUSDT' if family == 'mode' else None, 90, 1000,
                  ArchivePin(Path('/unused'), 'a'*64, 'b'*64), AT)
 
 
@@ -114,9 +114,10 @@ def _refinement_response(cursor, disposition):
     batch = S.Batch(cursor.family, cursor.cutoff, cursor.before, cursor.limit,
                     cursor.instrument, 'a'*64, ids, cursor.before_id)
     copies = [f'{key}\n'.encode() for key in keys]
-    plan = prepare(TABLE, ('generation_id',), copies, ids)
+    spec = S.SPECS[cursor.family]
+    plan = prepare(spec.table, (spec.key,), copies, ids)
     nxt = P._next(cursor, cursor.before-timedelta(seconds=1), len(keys), keys[-1])
-    page = P.Page(cursor, TABLE, batch, plan, nxt, len(keys), 'REVIEW_CANDIDATE')
+    page = P.Page(cursor, spec.table, batch, plan, nxt, len(keys), 'REVIEW_CANDIDATE')
     candidate = disposition == 'REVIEW_CANDIDATE'
     return R.rolling_wire.encode(R.rolling_prepare.ReadPage(
         page, tuple(copies[1:-1]) if candidate else (),
@@ -129,10 +130,11 @@ def _refinement_response(cursor, disposition):
     (['PINNED_KEEP', 'PINNED_KEEP', 'REVIEW_CANDIDATE'], [1000, 128, 32]),
     (['PINNED_KEEP', 'PINNED_KEEP', 'PINNED_KEEP'], [1000, 128, 32]),
 ])
-def test_generation_refines_only_pinned_page(monkeypatch, dispositions, limits):
+@pytest.mark.parametrize('family', ['generation', 'mode'])
+def test_refines_only_pinned_page(monkeypatch, dispositions, limits, family):
     from dataclasses import replace
 
-    scope = _refinement_scope()
+    scope = _refinement_scope(family)
     now = AT.replace(day=8)
     saved = replace(scope.first(now), before=AT.replace(day=5),
                     before_id='saved-key', limit=32)
@@ -159,8 +161,9 @@ def test_generation_refines_only_pinned_page(monkeypatch, dispositions, limits):
     assert scope.covers(read.page.next_cursor, now)
 
 
-def test_generation_reader_failure_does_not_refine(monkeypatch):
-    scope = _refinement_scope()
+@pytest.mark.parametrize('family', ['generation', 'mode'])
+def test_reader_failure_does_not_refine(monkeypatch, family):
+    scope = _refinement_scope(family)
     now = AT.replace(day=8)
     calls = []
 
@@ -174,15 +177,16 @@ def test_generation_reader_failure_does_not_refine(monkeypatch):
     assert len(calls) == 1
 
 
-def test_generation_refinement_rejects_wrong_wire_cursor(monkeypatch):
-    scope = _refinement_scope()
+@pytest.mark.parametrize('family', ['generation', 'mode'])
+def test_refinement_rejects_wrong_wire_cursor(monkeypatch, family):
+    scope = _refinement_scope(family)
     now = AT.replace(day=8)
     calls = []
 
     def wrong(path, action, data):
         calls.append(data)
         return _refinement_response(scope.first(now) if len(calls) == 1 else
-                                    P.Cursor.first('generation', AT, 32),
+                                    P.Cursor.first(family, AT, 32, scope.instrument),
                                     'PINNED_KEEP')
 
     monkeypatch.setattr(R, 'reader', wrong)

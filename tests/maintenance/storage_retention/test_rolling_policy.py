@@ -97,8 +97,16 @@ def test_generation_refinement_does_not_expand_sealed_scope():
     assert replace(scope, limit=1000).page_limits() == (1000, 128, 32)
     assert replace(scope, limit=16).page_limits() == (16,)
     assert not scope.covers(replace(cursor, cutoff=now, before=now, limit=32), now)
-    for family, instrument in [('capacity', None), ('mode', 'LTCUSDT'),
-                               ('reconciliation', None)]:
+    mode = replace(scope, family='mode', instrument='LTCUSDT', limit=1000)
+    mode_cursor = mode.first(now)
+    assert mode.page_limits() == (1000, 128, 32)
+    assert mode.covers(replace(mode_cursor, limit=128), now)
+    assert mode.covers(replace(mode_cursor, limit=32), now)
+    assert not mode.covers(replace(mode_cursor, limit=64), now)
+    assert not mode.covers(replace(mode_cursor, instrument='DOTUSDT', limit=32), now)
+    assert not mode.covers(replace(mode_cursor, cutoff=now, before=now, limit=32), now)
+    assert replace(mode, limit=16).page_limits() == (16,)
+    for family, instrument in [('capacity', None), ('reconciliation', None)]:
         other = replace(scope, family=family, instrument=instrument)
         assert other.page_limits() == (100,)
         assert not other.covers(replace(other.first(now), limit=32), now)
