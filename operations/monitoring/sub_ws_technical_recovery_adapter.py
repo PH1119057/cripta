@@ -8,8 +8,11 @@ the restricted PostgreSQL control transition repeats all durable invariants.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import stat
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -350,26 +353,117 @@ def _journal(blocked_at: datetime, release: str) -> dict[str, object]:
     attempts = raw.get("attempts")
     if type(attempts) is not int or not 0 <= attempts <= 2:
         raise RuntimeError("RECOVERY_JOURNAL_ATTEMPTS_UNVERIFIED")
+    retries = raw.get("transient_retries_used", 0)
+    if type(retries) is not int or not 0 <= retries <= 1:
+        raise RuntimeError("RECOVERY_JOURNAL_RETRY_BUDGET_UNVERIFIED")
     return {"attempts": attempts, "phase": raw.get("phase", "BLOCKED"),
-            "reason": raw.get("reason"), "retry_not_before": raw.get("retry_not_before")}
+            "reason": raw.get("reason"), "retry_not_before": raw.get("retry_not_before"),
+            "transient_retries_used": retries}
 
 
 def _save(
     *, blocked_at: datetime, release: str, attempts: int, phase: str, reason: str,
     retry_not_before: datetime | None = None,
+    transient_retries_used: int = 0,
 ) -> None:
     if not STATE.parent.is_dir() or STATE.parent.is_symlink():
         raise RuntimeError("RECOVERY_STATE_DIRECTORY_UNPREPARED")
+    if type(transient_retries_used) is not int or not 0 <= transient_retries_used <= 1:
+        raise RuntimeError("RECOVERY_JOURNAL_RETRY_BUDGET_UNVERIFIED")
     temporary = STATE.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps({
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({
             "release": release, "blocked_at": blocked_at.isoformat(),
             "attempts": attempts, "phase": phase, "reason": reason,
             "retry_not_before": (retry_not_before.isoformat() if retry_not_before else None),
-        }, sort_keys=True),
-        encoding="utf-8",
-    )
+            "transient_retries_used": transient_retries_used,
+        }, stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
     temporary.replace(STATE)
+    _sync_state_directory()
+
+
+def _sync_state_directory() -> None:
+    fd = os.open(STATE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# Reviewed historical reconciliation receipt: issue #511, 2026-12-09.
+# The predecessor's two PG16 errors are AFTER its exact account/connector
+# and serialized latch-epoch check, but BEFORE DELETE/audit insertion.
+# Both reported LOADED_RELEASE_UNVERIFIED while the SUB consumer was dead.
+# Parameters were not captured by PostgreSQL; do not invent them.
+# This receipt admits only the exact preserved legacy journal and live latch;
+# it is not a general budget reset, a new financial authority, or a proof.
+_LEGACY_REJECTION = {
+    "journal_sha256": "90766af813fde315d9c5ee16a7b439edec5c3f3b8e8aa0cd46b87b9d1b4b783c",
+    "release": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+    "blocked_at": "2026-12-09T07:51:59.270085+00:00",
+    "reason": "SUB_WS_TECHNICAL_RESUME_LOADED_RELEASE_UNVERIFIED",
+    "rejected_at": ["2026-12-09T07:52:53.422+00:00", "2026-12-09T07:53:43.656+00:00"],
+    "issue": 511,
+}
+
+
+def _reconcile_reviewed_legacy_pending(
+    *, blocked_at: datetime, release: str, now: datetime,
+) -> bool:
+    """Consume a single exact historical repair receipt; retain original bytes.
+
+    An interruption after archive creation is fenced, never automatically
+    replayed. The runtime state owner, not the release controller, writes it.
+    """
+    proof = _LEGACY_REJECTION
+    if release != proof["release"] or blocked_at.isoformat() != proof["blocked_at"]:
+        return False
+    rejected = proof["rejected_at"]
+    if not isinstance(rejected, list) or len(rejected) != 2:
+        return False
+    last = datetime.fromisoformat(str(rejected[-1]))
+    if now < last + timedelta(seconds=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS):
+        return False
+    if not STATE.parent.is_dir() or STATE.parent.is_symlink():
+        return False
+    archive = STATE.with_name("ws_technical.legacy-" + str(proof["journal_sha256"]) + ".json")
+    if os.path.lexists(archive):
+        return False
+    fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or info.st_size > 4096):
+            return False
+        raw = stream.read()
+    if hashlib.sha256(raw).hexdigest() != proof["journal_sha256"]:
+        return False
+    original = json.loads(raw)
+    if original != {
+        "release": release, "blocked_at": blocked_at.isoformat(),
+        "attempts": 2, "phase": "PENDING", "reason": "CONTROL_REQUEST_UNCERTAIN",
+    }:
+        return False
+    if not _control_acl_ready() or not _pending_clear_not_committed(blocked_at):
+        return False
+    # Create-once archive before changing the active journal. Original bytes
+    # are included exactly (hex), not a reconstructed/reformatted copy.
+    fd = os.open(archive, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"receipt": proof, "original_hex": raw.hex(),
+                   "reconciled_at": now.isoformat(), "additional_attempts": 1},
+                  stream, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _sync_state_directory()
+    _save(blocked_at=blocked_at, release=release, attempts=1,
+          phase="RETRY_WAIT", reason=str(proof["reason"]),
+          retry_not_before=now + timedelta(seconds=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS),
+          transient_retries_used=1)
+    return True
 
 
 # A server-reported serialization/deadlock/lock or exact freshness rejection
@@ -430,12 +524,18 @@ def run_once(*, now: datetime) -> dict[str, object]:
         return _block("NONTRANSIENT_ACCOUNT_SAFETY_BLOCK")
     journal = _journal(blocked_at, release)
     attempts = int(journal["attempts"])
+    transient_retries = int(journal.get("transient_retries_used", 0))
     if journal["phase"] == "PENDING":
         # The prior SQL outcome is unknown from the local journal alone.
         # Never retry before serializing behind the original DB writer and
         # proving its exact latch is still present (i.e. no clear committed).
         if not _pending_clear_not_committed(blocked_at):
             return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
+        # A typed hard rejection or an interrupted retry classification is not
+        # a permit to send the next request. Only RETRY_WAIT records the
+        # independently reconciled, bounded transient retry and its cooldown.
+        if journal.get("reason") not in (None, "CONTROL_REQUEST_UNCERTAIN"):
+            return _block("RECOVERY_PENDING_REJECTION_REQUIRES_RECONCILIATION")
     elif journal["phase"] == "RETRY_WAIT":
         try:
             retry_at = datetime.fromisoformat(str(journal["retry_not_before"]))
@@ -450,6 +550,12 @@ def run_once(*, now: datetime) -> dict[str, object]:
     elif journal["phase"] not in {"IDLE", "COMPLETE"}:
         return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
     if attempts >= 2:
+        if (journal["phase"] == "PENDING"
+                and journal.get("reason") == "CONTROL_REQUEST_UNCERTAIN"
+                and _reconcile_reviewed_legacy_pending(
+                    blocked_at=blocked_at, release=release, now=now,
+                )):
+            return _block("RECOVERY_RETRY_COOLDOWN")
         return _block("RECOVERY_ATTEMPT_BUDGET_EXHAUSTED")
     if event is None:
         return _block("POST_BLOCK_RECONNECT_UNVERIFIED")
@@ -512,6 +618,7 @@ def run_once(*, now: datetime) -> dict[str, object]:
     _save(
         blocked_at=blocked_at, release=release, attempts=attempts + 1,
         phase="PENDING", reason="CONTROL_REQUEST_UNCERTAIN",
+        transient_retries_used=transient_retries,
     )
     try:
         with psycopg.connect(DSN, connect_timeout=3) as conn:
@@ -533,8 +640,9 @@ def run_once(*, now: datetime) -> dict[str, object]:
         _save(
             blocked_at=blocked_at, release=release, attempts=attempts + 1,
             phase="PENDING", reason=reason,
+            transient_retries_used=transient_retries,
         )
-        if retryable and _pending_clear_not_committed(blocked_at):
+        if retryable and transient_retries < 1 and _pending_clear_not_committed(blocked_at):
             # The same exact latch, serialized behind the original writer,
             # proves this control transition did not commit. A new attempt
             # needs a new complete proof and a bounded cooldown, not a waiver.
@@ -544,11 +652,13 @@ def run_once(*, now: datetime) -> dict[str, object]:
                 retry_not_before=datetime.now(UTC) + timedelta(
                     seconds=TECHNICAL_HEARTBEAT_MAX_AGE_SECONDS,
                 ),
+                transient_retries_used=transient_retries + 1,
             )
         return _block(reason)
     _save(
         blocked_at=blocked_at, release=release, attempts=attempts + 1,
         phase="COMPLETE", reason="SCOPED_TECHNICAL_LATCH_CLEARED",
+        transient_retries_used=transient_retries,
     )
     return {
         "state": "RECOVERED", "reason": "INDEPENDENT_TECHNICAL_CLEAR_PROVEN",

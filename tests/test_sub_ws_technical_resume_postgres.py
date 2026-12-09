@@ -278,6 +278,7 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
             _WS_SQL_NEW_TTL,
             _WS_SQL_OLD_TTL,
             _WS_SQL_PATH,
+            _ws_schema_programs,
             ws_recovery_schema_successor,
         )
     finally:
@@ -287,6 +288,8 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
         _WS_SQL_NEW_TTL, _WS_SQL_OLD_TTL, 1,
     )
     up, down = ws_recovery_schema_successor(predecessor.encode(), target.encode())
+    programs = _ws_schema_programs(predecessor.encode(), target.encode())
+    assert (programs["apply"], programs["reverse"]) == (up, down)
     signature = (
         "control.clear_sub_ws_transient_latch(text,text,text,text,text,"
         "bigint,timestamptz,timestamptz)"
@@ -342,13 +345,30 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
     ).fetchone() == (0, 0, 0)
     initial = snapshot()
     assert initial is not None and initial[-1] == 0
+    disposable.execute(programs["check_target"])
+    assert snapshot() == initial
+    with (
+        pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"),
+        disposable.transaction(),
+    ):
+        disposable.execute(programs["check_prior"])
+    assert snapshot() == initial
     # CI bootstrap has the current migration already installed. Prove a
     # complete down/up roundtrip and preservation of existing rows and OID.
     disposable.execute(down)
     old = snapshot()
     assert old is not None and old[:4] == initial[:4] and old[5:] == initial[5:]
     assert _WS_SQL_OLD_TTL in old[4]
+    disposable.execute(programs["check_prior"])
+    assert snapshot() == old
+    with (
+        pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"),
+        disposable.transaction(),
+    ):
+        disposable.execute(programs["check_target"])
+    assert snapshot() == old
     disposable.execute(up)
+    disposable.execute(programs["check_target"])
     assert snapshot() == initial
     with (
         pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"),
