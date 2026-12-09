@@ -1,6 +1,7 @@
 """Source-only Mode migration admission checks. No real PostgreSQL or host writes."""
 from __future__ import annotations
 
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ def state():
         "port": 5432, "version": 160016, "superuser": True,
         "owner": "postgres", "kind": "r", "schema_ok": True,
         "gate": 0, "permissions": 0, "arms": 0, "account_arms": 0,
+        "queued": 0, "running": 0,
         "grants": [True, True, True, False],
         "rows": 1056491, "max_wal_bytes": rail.GIB,
         "archive_mode": "off", "replication_slots": 0,
@@ -30,11 +32,18 @@ class ModeMigrationTests(unittest.TestCase):
             with self.assertRaises(rail.Blocked):
                 rail.parse_mode(args)
 
-    def test_mutation_denied_until_signed_writer_binding(self):
-        with patch.object(rail, "psql") as sql:
-            for mode in ("--apply", "--rollback"):
-                with self.assertRaisesRegex(rail.Blocked, "ADMISSION_NOT_BOUND"):
-                    rail.execute(mode, b"UP", b"DOWN")
+    def test_signed_failure_prevents_mutation(self):
+        with (patch.object(rail, "consumer"),
+              patch.object(rail, "quiet_consumer"),
+              patch.object(rail, "probe", return_value=state()),
+              patch.object(rail, "free_bytes", return_value=4 * rail.GIB),
+              patch.object(rail, "backup", return_value={}),
+              patch.object(rail, "affected_restore", return_value={}),
+              patch.object(rail, "writers", return_value={}),
+              patch.object(rail, "signed_admission", side_effect=rail.Blocked("signed")),
+              patch.object(rail, "mutation_sql") as sql,
+              self.assertRaises(rail.Blocked)):
+            rail.execute("--apply", b"UP", b"DOWN")
             sql.assert_not_called()
 
     def test_schema_and_state(self):
@@ -67,12 +76,100 @@ class ModeMigrationTests(unittest.TestCase):
               patch.object(rail, "free_bytes", return_value=4 * rail.GIB),
               patch.object(rail, "backup", return_value={"stamp": "test"}),
               patch.object(rail, "affected_restore", return_value={"rows": 1037685}),
-              patch.object(rail, "psql") as sql):
+              patch.object(rail, "writers", return_value={}),
+              patch.object(rail, "signed_admission") as signed,
+              patch.object(rail, "mutation_sql") as sql):
+            signed.return_value = (signed, {"observed_at": "test"}, {"identities": {}})
             result = rail.execute("--check", b"UP", b"DOWN")
             self.assertEqual(result["state"], "CHECK_ONLY")
             self.assertFalse(result["mutation_admitted"])
             self.assertFalse(result["runtime_behavior_verified"])
             sql.assert_not_called()
+
+    def test_apply_and_rollback_use_exact_bytes_once(self):
+        partial = {**state(), "fn_oid": 1, "function_exact": True}
+        exact = {**partial, "idx_oid": 2, "index_exact": True, "index_valid": True}
+        for mode, initial, final, expected, timeout in (
+            ("--apply", state(), exact, b"UP", 1200),
+            ("--rollback", exact, state(), b"DOWN", 380),
+            ("--rollback", partial, state(), b"DOWN", 380),
+        ):
+            with (patch.object(rail, "consumer"),
+                  patch.object(rail, "quiet_consumer"),
+                  patch.object(rail, "probe", side_effect=[initial, initial, final]),
+                  patch.object(rail, "free_bytes", return_value=4 * rail.GIB),
+                  patch.object(rail, "backup", return_value={}),
+                  patch.object(rail, "affected_restore", return_value={}),
+                  patch.object(rail, "writers", return_value={}),
+                  patch.object(rail, "wait_writers", return_value={}),
+                  patch.object(rail, "signed_admission") as signed,
+                  patch.object(rail, "continuity"),
+                  patch.object(rail, "mutation_sql") as sql):
+                signed.return_value = (signed, {"observed_at": "test"}, {"identities": {}})
+                report = rail.execute(mode, b"UP", b"DOWN")
+                sql.assert_called_once_with(expected, timeout=timeout)
+                self.assertTrue(report["writer_progress_verified"])
+                self.assertFalse(report["runtime_behavior_verified"])
+
+    def test_postproof_failure_does_not_retry_or_rollback(self):
+        partial = {**state(), "fn_oid": 1, "function_exact": True}
+        exact = {**partial, "idx_oid": 2, "index_exact": True, "index_valid": True}
+        with (patch.object(rail, "consumer"),
+              patch.object(rail, "quiet_consumer"),
+              patch.object(rail, "probe", side_effect=[state(), state(), exact]),
+              patch.object(rail, "free_bytes", return_value=4 * rail.GIB),
+              patch.object(rail, "backup", return_value={}),
+              patch.object(rail, "affected_restore", return_value={}),
+              patch.object(rail, "writers", return_value={}),
+              patch.object(rail, "signed_admission") as signed,
+              patch.object(rail, "wait_writers", side_effect=rail.Blocked("writer")),
+              patch.object(rail, "mutation_sql") as sql,
+              self.assertRaisesRegex(rail.Blocked, "COMPLETED_POSTPROOF_FAILED")):
+            signed.return_value = (signed, {"observed_at": "test"}, {"identities": {}})
+            rail.execute("--apply", b"UP", b"DOWN")
+            sql.assert_called_once_with(b"UP", timeout=1200)
+
+    def test_continuity_requires_advancing_generation_and_unchanged_units(self):
+        before = {"identities": {"MAIN": "a", "SUB": "b"}, "units": {"writer": 1},
+                  "generations": {"MAIN": {"id": "old", "completed_at": "2026-12-09T10:00:00+00:00"}}}
+        after = {**before, "generations": {
+            "MAIN": {"id": "new", "completed_at": "2026-12-09T10:00:01+00:00"}}}
+        rail.continuity(before, after, advanced=True)
+        with self.assertRaises(rail.Blocked):
+            rail.continuity(before, before, advanced=True)
+        with self.assertRaises(rail.Blocked):
+            rail.continuity(before, {**after, "units": {"writer": 2}}, advanced=False)
+
+    def test_apply_never_retries_existing_or_partial_objects(self):
+        partial = {**state(), "fn_oid": 1, "function_exact": True}
+        exact = {**partial, "idx_oid": 2, "index_exact": True, "index_valid": True}
+        for present in (partial, exact):
+            with (patch.object(rail, "consumer"),
+                  patch.object(rail, "probe", return_value=present),
+                  patch.object(rail, "mutation_sql") as sql,
+                  self.assertRaises(rail.Blocked)):
+                rail.execute("--apply", b"UP", b"DOWN")
+                sql.assert_not_called()
+
+    def test_disk_stop_marks_outcome_unknown_and_stops_only_own_group(self):
+        with (patch.object(rail.subprocess, "Popen") as spawn,
+              patch.object(rail, "free_bytes", return_value=rail.GIB - 1),
+              patch.object(rail.os, "killpg") as kill,
+              self.assertRaisesRegex(rail.Blocked, "OUTCOME_UNKNOWN_RECONCILE_NO_RETRY")):
+            proc = spawn.return_value
+            proc.communicate.side_effect = subprocess.TimeoutExpired(rail.PSQL, 1)
+            proc.poll.return_value = None
+            proc.pid = 12345
+            rail.mutation_sql(b"UP", timeout=1200)
+            kill.assert_called_once_with(12345, rail.signal.SIGTERM)
+            spawn.assert_called_once()
+
+    def test_reader_source_compiles_and_is_read_only(self):
+        compile(rail.READER_CODE, "<reader>", "exec")
+        self.assertIn("REPEATABLE READ READ ONLY", rail.READER_CODE)
+        self.assertIn("db.financial(c)", rail.READER_CODE)
+        self.assertIn("db.identity_digests(routes)", rail.READER_CODE)
+        self.assertIn("user=cripta", rail.READER_CODE)
 
 
 if __name__ == "__main__":
