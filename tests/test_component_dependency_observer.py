@@ -139,6 +139,7 @@ def test_observer_recovery_preparation_is_not_activation():
         obs.stage._successor_activation_request(obs.dep.canonical(
             {**selection, "prepare_receipt_sha256": "bad"}))
 
+
 def test_recovery_prior_reason_is_exact_known_reversible(monkeypatch):
     monkeypatch.setattr(obs.time, "time", lambda: 1796860800.0)
     status = {
@@ -159,3 +160,27 @@ def test_recovery_prior_reason_is_exact_known_reversible(monkeypatch):
     ):
         with pytest.raises(RuntimeError, match="RECOVERY_TERMINAL_REASON_UNVERIFIED"):
             obs.recovery_stopped_reason({**status, **patch}, "a"*40)
+
+def test_recovery_status_belongs_to_failed_invocation():
+    manager = {"ExecMainStartTimestamp": "Wed 2026-12-09 08:48:51 UTC",
+               "ExecMainExitTimestamp": "Wed 2026-12-09 20:00:41 UTC"}
+    obs.verify_recovery_status_invocation({"updated_at": "2026-12-09T20:00:40.9+00:00"},
+                                          manager)
+    for at in ("2026-12-08T00:00:00+00:00", "2026-12-09T20:00:42+00:00"):
+        with pytest.raises(RuntimeError, match="RECOVERY_STATUS_INVOCATION"):
+            obs.verify_recovery_status_invocation({"updated_at": at}, manager)
+
+
+def test_recovery_activation_requires_stop_graph_before_adoption():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(obs.activate_recovery_locked))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)]
+    before = next(n.lineno for n in calls if isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "actuator" and n.func.attr == "before")
+    adopt = next(n.lineno for n in calls if n.func.attr == "_adopt_successor_with_retry")
+    switch = next(n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Name) and n.func.id == "transition_component")
+    assert before < adopt < switch

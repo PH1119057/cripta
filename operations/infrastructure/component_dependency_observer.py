@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -703,7 +703,9 @@ def stopped_recovery_manager(bound: bytes) -> dict[str, str]:
     from component_release_runtime import observer_recovery_manager_matches
 
     keys = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ExecMainStatus",
-            "ExecMainCode", "Job", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+            "ExecMainCode", "ExecMainPID", "InvocationID", "ExecMainStartTimestamp",
+            "ExecMainExitTimestamp", "ExecMainStartTimestampMonotonic",
+            "ExecMainExitTimestampMonotonic", "Job", "FragmentPath", "DropInPaths", "NeedDaemonReload",
             "WorkingDirectory", "ExecStart", "Restart", "RestartPreventExitStatus",
             "RestartUSec", "StartLimitIntervalUSec", "StartLimitBurst")
     args = ["show", _UNIT]
@@ -715,6 +717,13 @@ def stopped_recovery_manager(bound: bytes) -> dict[str, str]:
          and fields["ActiveState"] == fields["SubState"] == "failed"
          and fields["MainPID"] == "0" and fields["ExecMainStatus"] == "42"
          and fields["ExecMainCode"] == "1" and fields["Job"] in ("", "0")
+         and fields["ExecMainPID"].isdigit() and int(fields["ExecMainPID"]) > 0
+         and re.fullmatch(r"[a-f0-9]{32}", fields["InvocationID"]) is not None
+         and fields["InvocationID"] != "0"*32
+         and all(fields[key].isdigit() for key in ("ExecMainStartTimestampMonotonic",
+                                                   "ExecMainExitTimestampMonotonic"))
+         and 0 < int(fields["ExecMainStartTimestampMonotonic"]) <=
+         int(fields["ExecMainExitTimestampMonotonic"])
          and observer_recovery_manager_matches(fields, bound)
          and stage._unit_file(_OWNER.unit_path) == bound, "RECOVERY_PRIOR_MANAGER")
     return fields
@@ -902,6 +911,19 @@ def recovery_stopped_reason(status: dict[str, Any], baseline: str) -> str:
     return reason
 
 
+def verify_recovery_status_invocation(status: dict[str, Any], manager: dict[str, str]) -> None:
+    """The status must belong to the actual last failed invocation."""
+    try:
+        start = datetime.strptime(manager["ExecMainStartTimestamp"],
+                                  "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+        end = datetime.strptime(manager["ExecMainExitTimestamp"],
+                                "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+    except (KeyError, ValueError) as exc:
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RECOVERY_STATUS_CLOCK") from exc
+    need(0 < start <= stamp(status["updated_at"]) < end + 1,
+         "RECOVERY_STATUS_INVOCATION")
+
+
 def activate_recovery_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -939,6 +961,7 @@ def activate_recovery_locked(
     )
     old_status = stage._binding_status(_OWNER)
     reason = recovery_stopped_reason(old_status, prior.name)
+    verify_recovery_status_invocation(old_status, manager)
     session = initial["source"]["source_session_id"]
     producer = previous["producer_commit"]
     candidate_plan = {**previous, "source_commit": root.name}
@@ -997,6 +1020,7 @@ def activate_recovery_locked(
 
     def recheck() -> None:
         source_check()
+        actuator._verify_stop_scope()
         need(stopped_recovery_manager(bound) == manager
              and stage._binding_status(_OWNER) == old_status, "RECOVERY_PRIOR_DRIFT")
         host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
@@ -1005,27 +1029,11 @@ def activate_recovery_locked(
         neighbor_check(neighbors)
         need(read_adoption_db() == baseline, "RECOVERY_PREADOPTION_DRIFT")
 
-    recheck()
-    # Journal intent precedes the existing guarded atomic registration.
-    record("SUCCESSOR_ADOPTION_INTENT", baseline_sha256=dep.digest(dep.canonical(baseline)))
-    adapter._adopt_successor_with_retry(
-        root, adoption_plan, baseline, dependency=dependency, recheck=recheck,
-        record_retry=lambda number, why: record(
-            "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", retry_number=number, reason=why,
-        ),
-    )
-    adopted = read_adoption_db()
-    adapter._validate_successor_adoption(
-        baseline, adopted, prior.name, root.name, technical_retained=True,
-    )
-    host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
-    host._syncdir(backup)
-    record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(dep.canonical(adopted)))
-    last = run_probe(dependency, root, _DB)
-    current = active_rows(candidate_plan, last, now=time.time(), owner=False)
-    need(list(sorted(current.values(), key=lambda r: r["strategy_id"])) == adopted["rows"],
-         "RECOVERY_ADOPTED_READBACK")
-    first_adopted = last
+    # Construct the fixed actuator before adoption. Its stopped-owner and
+    # stop-graph preflight must succeed BEFORE the first append-only write.
+    adopted = baseline
+    last = initial
+    first_adopted = initial
     started = time.time()
 
     def preflight() -> object:
@@ -1122,6 +1130,29 @@ def activate_recovery_locked(
         loaded_check=check_loaded, signed_check=None, neighbor_check=neighbor_check,
         scope_check=scope_check, dependency_digest=dependency.name, observer_recovery=True,
     )
+
+    recheck()
+    actuator.before()
+    # Journal intent precedes the existing guarded atomic registration.
+    record("SUCCESSOR_ADOPTION_INTENT", baseline_sha256=dep.digest(dep.canonical(baseline)))
+    adapter._adopt_successor_with_retry(
+        root, adoption_plan, baseline, dependency=dependency, recheck=recheck,
+        record_retry=lambda number, why: record(
+            "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", retry_number=number, reason=why,
+        ),
+    )
+    adopted = read_adoption_db()
+    adapter._validate_successor_adoption(
+        baseline, adopted, prior.name, root.name, technical_retained=True,
+    )
+    host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
+    host._syncdir(backup)
+    record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(dep.canonical(adopted)))
+    last = run_probe(dependency, root, _DB)
+    current = active_rows(candidate_plan, last, now=time.time(), owner=False)
+    need(list(sorted(current.values(), key=lambda r: r["strategy_id"])) == adopted["rows"],
+         "RECOVERY_ADOPTED_READBACK")
+    first_adopted = last
 
     def accept() -> None:
         scope_check()
