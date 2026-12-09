@@ -61,7 +61,7 @@ def test_readiness_does_not_retry_identity_or_scope_private_ipc(monkeypatch):
     inputs = object()
     monkeypatch.setattr(app.GatewayInputs, "production", lambda _unit: inputs)
 
-    def evidence(*_args, **_kwargs):
+    def evidence(*_args, **kwargs):
         nonlocal calls
         calls += 1
         assert kwargs["gateway_inputs"] is inputs
