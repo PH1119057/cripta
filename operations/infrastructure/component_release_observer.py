@@ -340,7 +340,8 @@ def _read_probe(root: Path, program: str) -> dict[str, Any]:
 
 
 def _db(root: Path, session: str, *, include_bridges: bool = False,
-        terminal_history: bool = False, rollback_history: bool = False) -> dict[str, Any]:
+        terminal_history: bool = False, rollback_history: bool = False,
+        probe: Callable[[Path, str], dict[str, Any]] | None = None) -> dict[str, Any]:
     program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
     _need(not (terminal_history and rollback_history), "OBSERVER_TERMINAL_HISTORY_SCOPE")
     if terminal_history or rollback_history:
@@ -375,7 +376,7 @@ def _db(root: Path, session: str, *, include_bridges: bool = False,
     bridge_rows=docs("SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
                      "ORDER BY to_jsonb(b)::text")
     print(json.dumps({"bridge_rows":bridge_rows,"source":''', 1)
-    return _read_probe(root, program)
+    return (probe or _read_probe)(root, program)
 
 
 def _verify_candidate(
@@ -1484,11 +1485,15 @@ def _adopt_successor(
 def _adopt_successor_with_retry(
     root: Path, plan: dict[str, Any], initial: dict[str, Any], *,
     recheck: Callable[[], None], record_retry: Callable[[int, str], None],
+    dependency: Path | None = None,
 ) -> None:
     """Retry a proven aborted transaction, never an uncertain child outcome."""
     for attempt in range(len(_ADOPTION_RETRY_DELAYS) + 1):
         try:
-            _adopt_successor(root, plan, initial)
+            if dependency is None:
+                _adopt_successor(root, plan, initial)
+            else:
+                _adopt_successor(root, plan, initial, dependency=dependency)
             return
         except RuntimeError as exc:
             if (attempt == len(_ADOPTION_RETRY_DELAYS)

@@ -131,8 +131,31 @@ def test_observer_recovery_preparation_is_not_activation():
         del broken[key]
         with pytest.raises(RuntimeError, match="SUCCESSOR_REQUEST"):
             obs.stage._successor_request(obs.dep.canonical(broken))
+    selection = dict(schema_version=6, operation="ACTIVATE_SEALED_SUCCESSOR",
+                     component="ENTRY_OBSERVER", prepare_commit="a"*40,
+                     prepare_request_sha256="b"*64, prepare_receipt_sha256="c"*64)
+    assert obs.stage._successor_activation_request(obs.dep.canonical(selection)) == selection
     with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST"):
-        obs.stage._successor_activation_request(obs.dep.canonical(dict(
-            schema_version=6, operation="ACTIVATE_SEALED_SUCCESSOR", component="ENTRY_OBSERVER",
-            prepare_commit="a"*40, prepare_request_sha256="b"*64, prepare_receipt_sha256="c"*64,
-        )))
+        obs.stage._successor_activation_request(obs.dep.canonical(
+            {**selection, "prepare_receipt_sha256": "bad"}))
+
+def test_recovery_prior_reason_is_exact_known_reversible(monkeypatch):
+    monkeypatch.setattr(obs.time, "time", lambda: 1796860800.0)
+    status = {
+        "reason": "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_DISPATCH_PIN_WAIT_EXPIRED",
+        "state": "BLOCKED", "observer_ready": False, "trading_effect": "NONE",
+        "source_commit": "a"*40, "observer_epoch_id": None,
+        "fact_source_id": "ms-bybit-mainnet-public-v1", "active_strategies": 0,
+        "symbols": sorted(obs._SYMBOLS),
+        "sensor_status": {"native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS"},
+        "updated_at": "2026-12-09T00:00:00+00:00",
+    }
+    assert obs.recovery_stopped_reason(status, "a"*40) == status["reason"]
+    for patch in (
+        {"reason": "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"},
+        {"reason": "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_SOURCE_EPOCH_AMBIGUOUS"},
+        {"observer_ready": True}, {"source_commit": "b"*40},
+        {"sensor_status": {}}, {"trading_effect": "ORDER"},
+    ):
+        with pytest.raises(RuntimeError, match="RECOVERY_TERMINAL_REASON_UNVERIFIED"):
+            obs.recovery_stopped_reason({**status, **patch}, "a"*40)

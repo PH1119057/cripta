@@ -2749,7 +2749,8 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES,
+          and (row["component"] == "ENTRY_OBSERVER"
+               or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
           "SUCCESSOR_ACTIVATION_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -3415,8 +3416,15 @@ def activate_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
         )
         plan = _successor_request(prepared)
-        old_owner = _OWNERS[plan["component"]]
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
+        if plan["component"] == "ENTRY_OBSERVER":
+            adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
+            return str(adapter.activate_recovery_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            ))
+        old_owner = _OWNERS[plan["component"]]
         baseline, commit = plan["baseline_commit"], plan["source_commit"]
         old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
         _protected(old_root, directory=True)
