@@ -4,15 +4,17 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Any
 
+from bybit_workbench.component_compatibility_registry import ComponentRelease
 from bybit_workbench.p90_r06_directed_input import (
     DirectedCheckpointBlocked,
     DirectedCheckpointInput,
     read_directed_checkpoint,
 )
+from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
 
 
 def compare_r06_checkpoint(
@@ -140,3 +142,68 @@ def attest_entry_r06_legacy_equality(
         "counterfactual_checkpoint": counterfactual,
         "legacy_loaded_commit": legacy_commit,
     }
+
+
+def attest_initial_r06_batch(
+    connection: Any, *, plan: Any, releases: Mapping[str, ComponentRelease],
+    bundles: tuple[Any, ...], installed_readers: Mapping[str, bytes],
+    reviewed_readers: Mapping[str, bytes], verified_gateway_cohort: str,
+) -> tuple[dict[str, Any], ...]:
+    """Collect the four historical R06 comparisons in one read-only snapshot.
+
+    Only the fixed initial migration scope is admitted. The controller supplies
+    independently verified physical releases, installed/Git reader bytes and
+    the Gateway's observed legacy cohort. The draft plan is not an activation.
+    """
+    from component_registry_receipts import digest, parse
+
+    consumers = {"ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"}
+    if (set(releases) != consumers | {"ENTRY_OBSERVER"}
+            or set(installed_readers) != consumers or set(reviewed_readers) != consumers
+            or any(name != release.component_id for name, release in releases.items())
+            or plan.previous_generation is not None or plan.rollback_of is not None):
+        raise LegacyEqualityProofBlocked("R06_BATCH_SCOPE")
+    strategies = {bundle.card.strategy_id: bundle for bundle in bundles}
+    if len(bundles) != 2 or set(strategies) != {MAIN_ID, SUB_ID}:
+        raise LegacyEqualityProofBlocked("R06_BATCH_STRATEGIES")
+    if (connection.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
+            or connection.execute("SHOW transaction_read_only").fetchone() != ("on",)):
+        raise LegacyEqualityProofBlocked("R06_BATCH_ATOMIC_READ_ONLY")
+    index = parse(plan.index)
+    receipts = dict(plan.receipts)
+    if (index.get("generation_id") != plan.generation_id
+            or len(receipts) != len(plan.receipts)
+            or not set(releases) <= set(receipts)):
+        raise LegacyEqualityProofBlocked("R06_BATCH_GENERATION")
+    for name, release in releases.items():
+        member = index["members"].get(name)
+        raw = receipts[name]
+        body = parse(raw)
+        if (member != {"release": asdict(release), "receipt_digest": digest(raw)}
+                or body.get("release") != asdict(release)
+                or body.get("generation_id") != plan.generation_id):
+            raise LegacyEqualityProofBlocked("R06_BATCH_MEMBER")
+    proofs = []
+    points: dict[str, tuple[Any, ...]] = {}
+    for component, strategy in (
+        ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+        ("GATEWAY", MAIN_ID), ("GATEWAY", SUB_ID),
+    ):
+        directed = DirectedCheckpointInput(releases[component], parse(receipts[component]))
+        if directed.provider(strategy_id=strategy, gateway=component == "GATEWAY") != (
+            releases["ENTRY_OBSERVER"]
+        ):
+            raise LegacyEqualityProofBlocked("R06_BATCH_PROVIDER")
+        proof = attest_entry_r06_legacy_equality(
+            connection, bundle=strategies[strategy], directed=directed,
+            installed_source=installed_readers[component],
+            reviewed_source=reviewed_readers[component],
+            verified_gateway_cohort=verified_gateway_cohort if component == "GATEWAY" else None,
+        )
+        point = tuple(proof["directed_checkpoint"])
+        if points.setdefault(strategy, point) != point:
+            raise LegacyEqualityProofBlocked("R06_BATCH_CHECKPOINT_SPLIT")
+        proofs.append(proof)
+    if points[MAIN_ID][0] != points[SUB_ID][0]:
+        raise LegacyEqualityProofBlocked("R06_BATCH_SESSION_SPLIT")
+    return tuple(proofs)

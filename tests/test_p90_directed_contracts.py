@@ -435,3 +435,74 @@ def test_gateway_equality_proof_uses_verified_legacy_cohort_not_executable(strat
     for wrong in (None, ENTRY, OBSERVER):
         with pytest.raises(LegacyEqualityProofBlocked, match="GATEWAY_COHORT"):
             attest_entry_r06_legacy_equality(DB(), **args, verified_gateway_cohort=wrong)
+
+
+def _initial_r06_batch_args():
+    releases = {r.component_id: r for r in (
+        release("ENTRY_OBSERVER", OBSERVER), release("ENTRY_MAIN"),
+        release("ENTRY_SUB"), release("GATEWAY"),
+    )}
+    consumers = ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY")
+    plan = build_plan(
+        generation_id=G, previous_generation=None,
+        selected=tuple(ActiveSelection(G, r, G, r) for r in releases.values()),
+        provided=(R06_CHECKPOINT.provides(releases["ENTRY_OBSERVER"]),),
+        required=tuple(r06_checkpoint_requirement(releases[name]) for name in consumers),
+        installed_at={name: datetime(2026, 12, 8, tzinfo=UTC) for name in releases},
+    )
+    readers = {name: _legacy_equality_source() for name in consumers}
+    return dict(plan=plan, releases=releases, bundles=(bundle(MAIN_ID), bundle(SUB_ID)),
+                installed_readers=readers, reviewed_readers=readers,
+                verified_gateway_cohort="8bd45e9874d6ce811d7261ee152fc2c43729e1b9")
+
+
+def test_initial_r06_batch_collects_exact_four_proofs():
+    from component_registry_r06_shadow import attest_initial_r06_batch
+
+    db = DB()
+    args = _initial_r06_batch_args()
+    rows = attest_initial_r06_batch(db, **args)
+    assert [(row["consumer"], row["strategy_id"]) for row in rows] == [
+        ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+        ("GATEWAY", MAIN_ID), ("GATEWAY", SUB_ID),
+    ]
+    assert all(row["generation_id"] == G and not row["activation_authority"] for row in rows)
+    assert all(q.startswith("SHOW ") or q.lstrip().startswith("SELECT") for q in db.queries)
+    assert all("FOR SHARE" not in q for q in db.queries)
+
+
+def test_initial_r06_batch_rejects_incomplete_scope_and_unverified_receipts():
+    from component_registry_r06_shadow import (
+        LegacyEqualityProofBlocked,
+        attest_initial_r06_batch,
+    )
+
+    args = _initial_r06_batch_args()
+    with pytest.raises(LegacyEqualityProofBlocked, match="STRATEGIES"):
+        attest_initial_r06_batch(DB(), **{**args, "bundles": (bundle(MAIN_ID),)})
+    with pytest.raises(LegacyEqualityProofBlocked, match="ATOMIC_READ_ONLY"):
+        attest_initial_r06_batch(DB(read_only=False), **args)
+    plan = args["plan"]
+    changed = {**args["releases"], "ENTRY_MAIN": release("ENTRY_MAIN", "9"*40)}
+    with pytest.raises(LegacyEqualityProofBlocked, match="MEMBER"):
+        attest_initial_r06_batch(DB(), **{**args, "releases": changed})
+    with pytest.raises(LegacyEqualityProofBlocked, match="GENERATION"):
+        attest_initial_r06_batch(DB(), **{**args, "plan": replace(plan, generation_id="other")})
+
+
+def test_initial_r06_batch_rejects_split_checkpoint(monkeypatch):
+    import component_registry_r06_shadow as shadow
+
+    args = _initial_r06_batch_args()
+    original = shadow.attest_entry_r06_legacy_equality
+
+    def altered(*a, **kw):
+        row = original(*a, **kw)
+        if row["consumer"] == "GATEWAY" and row["strategy_id"] == MAIN_ID:
+            point = (SESSION, 101, 2, 45)
+            return {**row, "directed_checkpoint": point, "counterfactual_checkpoint": point}
+        return row
+
+    monkeypatch.setattr(shadow, "attest_entry_r06_legacy_equality", altered)
+    with pytest.raises(shadow.LegacyEqualityProofBlocked, match="CHECKPOINT_SPLIT"):
+        shadow.attest_initial_r06_batch(DB(), **args)

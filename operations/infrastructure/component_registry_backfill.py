@@ -333,6 +333,7 @@ def verify_shadow_dispositions(
     sub = "p90l90_legacy_sub_dot_arb_apt"
     scope = {"ENTRY_MAIN": {main}, "ENTRY_SUB": {sub}, "GATEWAY": {main, sub}}
     covered: dict[str, set[str]] = {}
+    points: dict[str, tuple[Any, ...]] = {}
     for proof in r06_equality:
         need(isinstance(proof, Mapping), "R06_DISPOSITION_FORMAT")
         component = proof.get("consumer")
@@ -383,7 +384,10 @@ def verify_shadow_dispositions(
              and proof.get("installed_source_sha256") ==
              "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178",
              "R06_DISPOSITION_HISTORICAL_SOURCE")
+        need(points.setdefault(strategy, tuple(point)) == tuple(point),
+             "R06_DISPOSITION_CHECKPOINT_SPLIT")
         covered.setdefault(component, set()).add(strategy)
+    need(len({point[0] for point in points.values()}) <= 1, "R06_DISPOSITION_SESSION_SPLIT")
     need(all(strategies == scope[component] for component, strategies in covered.items()),
          "R06_DISPOSITION_COVERAGE")
     observed.update((component, "r06-checkpoint") for component in covered)
