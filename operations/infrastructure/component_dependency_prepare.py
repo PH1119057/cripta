@@ -2832,6 +2832,7 @@ def _run_ws_schema_program(
         prefix += b"SET TRANSACTION READ ONLY;\n"
     sql = prefix + programs[operation]
     digest = dep.digest(sql)
+    _require_ws_migration_capabilities()
     record("SCHEMA_READ_INTENT" if is_read else "SCHEMA_MUTATION_INTENT",
            operation=operation, sql_sha256=digest, actor="postgres")
     try:
@@ -3140,23 +3141,54 @@ def _successor_pre_mutation_retry(
     return True
 
 
+def _ws_migration_capability_evidence() -> dict[str, Any]:
+    """Read actual process authority, never infer it from root or unit bounds."""
+    try:
+        status = dict(
+            line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines()
+            if ":" in line
+        )
+        caps = {key: int(status[key].strip(), 16) for key in ("CapEff", "CapPrm", "CapBnd")}
+        evidence: dict[str, Any] = {
+            "controller_euid": os.geteuid(),
+            "no_new_privs": int(status["NoNewPrivs"].strip()),
+            "seccomp": int(status["Seccomp"].strip()),
+        }
+        for name, bit in (("setgid", 6), ("setuid", 7)):
+            for key, suffix in (("CapEff", ""), ("CapPrm", "_permitted"),
+                                ("CapBnd", "_bounding")):
+                evidence["cap_" + name + suffix] = bool(caps[key] & (1 << bit))
+    except (OSError, KeyError, ValueError) as exc:
+        raise RuntimeError("SUCCESSOR_ACTOR_STATUS_UNVERIFIED") from exc
+    return evidence
+
+
+def _ws_migration_capabilities_proven(evidence: dict[str, Any]) -> bool:
+    return evidence["controller_euid"] == 0 and all(
+        evidence.get("cap_" + name + suffix) is True
+        for name in ("setuid", "setgid")
+        for suffix in ("", "_permitted", "_bounding")
+    )
+
+
+def _require_ws_migration_capabilities() -> None:
+    evidence = _ws_migration_capability_evidence()
+    if not _ws_migration_capabilities_proven(evidence):
+        print("SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT=" + dep.canonical({
+            **evidence, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING",
+            "sql_executed": False, "activation_authority": False,
+        }).decode("ascii"), flush=True)
+        raise RuntimeError("CONTROLLER_ACTOR_CAPABILITY_MISSING")
+
+
 def _ws_actor_identity_diagnostic() -> dict[str, Any]:
     """Diagnose identity only, within the controller's actual sandbox.
 
     Never execute psql with SQL, open a database connection, retry a denied
     schema program, change policy, or use a different actor/transport.
     """
-    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines()
-                  if ":" in line)
-    effective = int(status["CapEff"].strip(), 16)
-    evidence: dict[str, Any] = {
-        "controller_euid": os.geteuid(),
-        "cap_setgid": bool(effective & (1 << 6)),
-        "cap_setuid": bool(effective & (1 << 7)),
-        "no_new_privs": int(status["NoNewPrivs"].strip()),
-        "seccomp": int(status["Seccomp"].strip()),
-    }
-    if os.geteuid() != 0 or not evidence["cap_setuid"] or not evidence["cap_setgid"]:
+    evidence = _ws_migration_capability_evidence()
+    if not _ws_migration_capabilities_proven(evidence):
         return {**evidence, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING"}
     expected = str(pwd.getpwnam("postgres").pw_uid).encode("ascii")
     # This is an independent identity query, not a replay of the rejected SQL.
@@ -3391,6 +3423,15 @@ def activate_sealed_successor(
                                    record=lambda phase, **kw: None)
             return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
 
+        # Fresh admission: actual UID/GID capability and identity must be
+        # proved before import probes, backup admission, or any stop intent.
+        # Existing denial journals are handled above and never unlocked here.
+        identity = _ws_actor_identity_diagnostic()
+        print("SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT=" + dep.canonical({
+            **identity, "sql_executed": False, "activation_authority": False,
+        }).decode("ascii"), flush=True)
+        _need(identity["result"] == "POSTGRES_UID_PROVEN",
+              "SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT_FAILED")
         initial = _binding_unit(old_owner)
         pid = int(initial["MainPID"])
         _need(pid == receipt_pid and initial["ActiveState"] == "active"

@@ -1959,6 +1959,7 @@ def _schema_fixture():
 
 @pytest.mark.parametrize("operation", ["check_prior", "check_target", "apply", "reverse"])
 def test_schema_runner_fixed_actor_transaction_and_intent(monkeypatch, operation):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
     old, new = _schema_fixture()
     run = Mock(return_value=subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
@@ -1992,6 +1993,7 @@ def test_schema_runner_fixed_actor_transaction_and_intent(monkeypatch, operation
     subprocess.CompletedProcess([], 2), subprocess.CompletedProcess([], 3),
 ])
 def test_schema_mutation_uncertain_is_never_retried(monkeypatch, failure):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
     old, new = _schema_fixture()
     run = (Mock(side_effect=failure) if isinstance(failure, Exception)
            else Mock(return_value=failure))
@@ -2006,6 +2008,7 @@ def test_schema_mutation_uncertain_is_never_retried(monkeypatch, failure):
 
 
 def test_schema_runner_rejects_actor_delta_and_failed_journal_before_sql(monkeypatch):
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
     old, new = _schema_fixture()
     run = Mock()
     monkeypatch.setattr(stage.subprocess, "run", run)
@@ -2214,7 +2217,8 @@ def test_exact_old_pre_mutation_client_failure_has_one_reviewed_repair_path(tmp_
 def test_ws_identity_diagnostic_never_executes_sql(monkeypatch):
     monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
     monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
-        "CapEff:\t00000000000000c0\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+        "CapEff:\t00000000000000c0\nCapPrm:\tc0\nCapBnd:\tc0\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
     ))
     monkeypatch.setattr(stage.pwd, "getpwnam", lambda _name: Mock(pw_uid=106))
     run = Mock(return_value=subprocess.CompletedProcess(
@@ -2232,7 +2236,8 @@ def test_ws_identity_diagnostic_never_executes_sql(monkeypatch):
     run.return_value = subprocess.CompletedProcess([], 0, b"106\n", b"")
     assert stage._ws_actor_identity_diagnostic()["result"] == "POSTGRES_UID_PROVEN"
     monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
-        "CapEff:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+        "CapEff:\t0000000000000000\nCapPrm:\t0\nCapBnd:\tc0\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
     ))
     run.reset_mock()
     assert stage._ws_actor_identity_diagnostic()["result"] == (
@@ -2267,3 +2272,49 @@ def test_ws_denied_identity_diagnostic_matches_only_pre_mutation_denial(tmp_path
     assert not stage._ws_denied_identity_diagnostic_allowed(
         events, **{**params, "prior_pid": 124},
     )
+
+
+
+@pytest.mark.parametrize("effective,permitted,bounding", [
+    ("40", "40", "c0"),  # Actual host: bounding includes UID, process does not.
+    ("40", "c0", "c0"),  # Permitted is not sufficient.
+    ("c0", "40", "c0"),  # Reject inconsistent status.
+    ("c0", "c0", "40"),  # Reject missing bounding authority.
+])
+def test_schema_capability_preflight_rejects_before_intent_or_sql(
+    monkeypatch, capsys, effective, permitted, bounding,
+):
+    old, new = _schema_fixture()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        f"CapEff:\t{effective}\nCapPrm:\t{permitted}\nCapBnd:\t{bounding}\n"
+        "NoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    run, record = Mock(), Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    for operation in ("check_prior", "apply", "check_target", "reverse"):
+        with pytest.raises(RuntimeError, match="CONTROLLER_ACTOR_CAPABILITY_MISSING"):
+            stage._run_ws_schema_program(old, new, operation, record=record)
+    run.assert_not_called()
+    record.assert_not_called()
+    assert '"sql_executed":false' in capsys.readouterr().out
+
+
+def test_schema_capability_status_unreadable_is_not_authority(monkeypatch):
+    old, new = _schema_fixture()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: "CapEff:\tc0\n")
+    run, record = Mock(), Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTOR_STATUS_UNVERIFIED"):
+        stage._run_ws_schema_program(old, new, "check_prior", record=record)
+    run.assert_not_called()
+    record.assert_not_called()
+
+
+def test_schema_capability_preflight_accepts_complete_actual_sets(monkeypatch):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\tc0\nCapPrm:\tc0\nCapBnd:\tc0\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    stage._require_ws_migration_capabilities()
