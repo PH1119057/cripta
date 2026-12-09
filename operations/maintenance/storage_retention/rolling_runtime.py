@@ -616,6 +616,7 @@ def tick(path: Path) -> dict:
         if os.path.lexists(ledger.active):
             return {'status': 'RECONCILED', 'result': reconcile(path, ledger)}
         policy = rolling_policy.load(ROOT, path.name)
+        packed = ledger.compact_noop()
         budget(ledger, policy.max_ledger_bytes)
         rr = ROOT/'round-robin.json'
         last = rolling_ledger.read_record(rr) if os.path.lexists(rr) else {}
@@ -649,7 +650,7 @@ def tick(path: Path) -> dict:
             if error:
                 result = {**result, 'attempt_error': error}
         return {'status': 'ROLLING_TICK_TERMINAL', 'scope': scope.key,
-                'result': result, 'installed_sha': path.name}
+                'result': result, 'installed_sha': path.name, 'packed_noop_terminals': packed}
 
 
 def check(path: Path) -> dict:
