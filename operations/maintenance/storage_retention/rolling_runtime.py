@@ -2,7 +2,7 @@
 
 No caller SQL, arbitrary targets or self-issued policy. All production DELETEs
 use the existing exact transaction, archive, signed and write-ahead gates.
-One bounded page per tick, persistent cursor, round-robin across reviewed scopes.
+One bounded page per tick, persistent cursor, round-robin across reviewed families and their scopes.
 """
 from __future__ import annotations
 
@@ -571,6 +571,38 @@ def budget(ledger: rolling_ledger.Ledger, maximum: int) -> None:
             need(total < maximum and count <= 100000, 'ROLLING_LEDGER_BUDGET_REACHED')
 
 
+def next_scope(policy: rolling_policy.Policy, last: dict) -> tuple[rolling_policy.Scope, dict]:
+    """One turn per family, then rotate that family's existing approved scopes.
+
+    The prior two-field checkpoint is a valid starting point. Scheduling state
+    never changes exact page progress or grants authority to delete.
+    """
+    groups: dict[str, list[rolling_policy.Scope]] = {}
+    by_key = {scope.key: scope for scope in policy.scopes}
+    for scope in policy.scopes:
+        groups.setdefault(scope.family, []).append(scope)
+    families = list(groups)
+    previous = None
+    turns: dict[str, str] = {}
+    if last.get('policy_sha256') == policy.sha256:
+        previous = last.get('scope')
+        need(previous in by_key, 'ROLLING_SCHEDULE_SCOPE_DRIFT')
+        saved = last.get('family_scopes', {by_key[previous].family: previous})
+        need(isinstance(saved, dict) and all(
+            family in groups and key in by_key and by_key[key].family == family
+            for family, key in saved.items()), 'ROLLING_SCHEDULE_FAMILY_DRIFT')
+        turns = dict(saved)
+        need(turns.get(by_key[previous].family) == previous, 'ROLLING_SCHEDULE_LAST_DRIFT')
+    family = (families[(families.index(by_key[previous].family)+1) % len(families)]
+              if previous is not None else families[0])
+    scopes = groups[family]
+    keys = [scope.key for scope in scopes]
+    selected = scopes[(keys.index(turns[family])+1) % len(keys) if family in turns else 0]
+    turns[family] = selected.key
+    return selected, {'policy_sha256': policy.sha256, 'scope': selected.key,
+                      'family_scopes': turns}
+
+
 def tick(path: Path) -> dict:
     """One autonomous bounded tick; unknown outcomes block, pre-delete failures defer."""
     require_parent()
@@ -587,12 +619,10 @@ def tick(path: Path) -> dict:
         budget(ledger, policy.max_ledger_bytes)
         rr = ROOT/'round-robin.json'
         last = rolling_ledger.read_record(rr) if os.path.lexists(rr) else {}
-        previous = last.get('scope') if last.get('policy_sha256') == policy.sha256 else None
-        keys = [s.key for s in policy.scopes]
-        scope = policy.scopes[(keys.index(previous)+1) % len(keys) if previous in keys else 0]
-        # Update round-robin before work, even if this independent scope is
-        # unavailable. Exact page progress changes only on terminal evidence.
-        ledger.checkpoint_round_robin({'policy_sha256': policy.sha256, 'scope': scope.key})
+        scope, checkpoint = next_scope(policy, last)
+        # Advance scheduling even when a scope is temporarily unavailable.
+        # Exact page progress still changes only on terminal evidence.
+        ledger.checkpoint_round_robin(checkpoint)
         now = datetime.now(UTC)
         cursor = ledger.progress(scope.key, policy.sha256) or scope.first(now)
         need(scope.covers(cursor, now), 'ROLLING_CURSOR_POLICY_DRIFT')
