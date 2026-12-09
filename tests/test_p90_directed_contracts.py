@@ -592,14 +592,16 @@ def _baseline_fixture(monkeypatch, *, ready=False, armed=False):
     old = source.replace(
         "    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,\n", "",
     ).replace(
-        "    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint\n",
+        "    checkpoint = checkpoint_reader if checkpoint_reader is not None "
+        "else _r06_checkpoint\n",
         "",
     ).replace(" = checkpoint(\n", " = _r06_checkpoint(\n")
     # Restore only the historical equality SELECT used by the shadow fixture.
     import ast
 
     tree = ast.parse(old)
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_r06_checkpoint")
+    node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "_r06_checkpoint")
     old = old.replace(ast.get_source_segment(old, node), _legacy_equality_source().decode().strip())
     raw = old.encode()
     monkeypatch.setattr(shadow, "_BASELINE_BLOB",
