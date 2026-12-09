@@ -558,3 +558,28 @@ def test_exhausted_pending_other_epoch_never_receives_legacy_retry(monkeypatch):
     monkeypatch.setattr(adapter, "P90PrivateProofClient",
                         lambda **kw: pytest.fail("no signed proof after exhaustion"))
     assert adapter.run_once(now=now)["reason"] == "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"
+
+
+
+@pytest.mark.parametrize("reason", [
+    "RECOVERY_CONTROL_ACL_DENIED",
+    "RECOVERY_CONTROL_OUTCOME_UNCERTAIN",
+    "SUB_WS_TECHNICAL_RESUME_SIGNED_UID_MISMATCH",
+    "SUB_WS_TECHNICAL_RESUME_LOADED_RELEASE_UNVERIFIED",
+])
+def test_pending_typed_rejection_without_retry_receipt_is_fail_closed(monkeypatch, reason):
+    now, blocked, event = _sample()
+    monkeypatch.setattr(adapter, "_release", lambda: "a" * 40)
+    monkeypatch.setattr(adapter, "_latch_and_reconnect", lambda: (
+        (blocked, "PRIVATE_ACCOUNT_WS_RECOVERY_UNPROVEN"), (3, event),
+    ))
+    monkeypatch.setattr(adapter, "_journal", lambda *_args: {
+        "attempts": 1, "phase": "PENDING", "reason": reason,
+        "transient_retries_used": 0,
+    })
+    monkeypatch.setattr(adapter, "_pending_clear_not_committed", lambda _epoch: True)
+    monkeypatch.setattr(adapter, "P90PrivateProofClient",
+                        lambda **kw: pytest.fail("no implicit retry of typed rejection"))
+    assert adapter.run_once(now=now)["reason"] == (
+        "RECOVERY_PENDING_REJECTION_REQUIRES_RECONCILIATION"
+    )

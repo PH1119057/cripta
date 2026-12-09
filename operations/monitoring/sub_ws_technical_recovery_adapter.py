@@ -531,6 +531,11 @@ def run_once(*, now: datetime) -> dict[str, object]:
         # proving its exact latch is still present (i.e. no clear committed).
         if not _pending_clear_not_committed(blocked_at):
             return _block("PRIOR_RECOVERY_OUTCOME_UNCERTAIN")
+        # A typed hard rejection or an interrupted retry classification is not
+        # a permit to send the next request. Only RETRY_WAIT records the
+        # independently reconciled, bounded transient retry and its cooldown.
+        if journal.get("reason") not in (None, "CONTROL_REQUEST_UNCERTAIN"):
+            return _block("RECOVERY_PENDING_REJECTION_REQUIRES_RECONCILIATION")
     elif journal["phase"] == "RETRY_WAIT":
         try:
             retry_at = datetime.fromisoformat(str(journal["retry_not_before"]))
