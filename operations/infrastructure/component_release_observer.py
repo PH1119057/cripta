@@ -54,6 +54,8 @@ from component_release_runtime import (
     activate_component_generation,
     component_release_root,
     generation_progress,
+    observer_dependency_binding,
+    observer_recovery_successor_binding,
     prove_automatic_restart,
     read_component_generation,
     resume_component_generation_rollback,
@@ -856,6 +858,82 @@ def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
     _need(previous.encode() not in result and result.count(newroot) == 8,
           "OBSERVER_SUCCESSOR_UNIT_DRIFT")
     return result
+
+
+_RECOVERY_UNIT_TEMPLATE = "operations/systemd/cripta-universal-entry-observer.service"
+_RECOVERY_SOURCE_DELTA = frozenset({_WORKER, _RECOVERY_UNIT_TEMPLATE})
+
+
+def plan_sealed_recovery_successor(
+    *, baseline: str, payload: str, dependency_digest: str, reviewed_main: str,
+    prior_manifest_sha256: str, prior_bound_unit_sha256: str,
+    manifest: bytes, pinned_unit: bytes, bound_unit: bytes,
+    git_bytes: Callable[..., bytes],
+) -> tuple[dict[str, bytes], bytes]:
+    """Pure recovery package admission, not permission to install or adopt.
+
+    Keep the deployed Observer consumer closure byte-for-byte except for the
+    reviewed worker and restart policy. The dependency binding is the accepted
+    physical unit, not the old manifest's historical unbound pinned unit.
+    No legacy .venv is copied and no runtime fallback is generated.
+    """
+    _need(all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{40}", x)
+              for x in (baseline, payload, reviewed_main)) and baseline != payload
+          and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x)
+                  for x in (dependency_digest, prior_manifest_sha256, prior_bound_unit_sha256)),
+          "OBSERVER_RECOVERY_PLAN_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", baseline, payload)
+    git_bytes("merge-base", "--is-ancestor", payload, reviewed_main)
+    meta = json.loads(manifest)
+    _need(_hash(manifest) == prior_manifest_sha256 and isinstance(meta, dict)
+          and meta.get("component") == "ENTRY_OBSERVER"
+          and meta.get("schema") == "ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2"
+          and meta.get("source_commit") == baseline and meta.get("migrations") == "NONE"
+          and meta.get("unit_sha256") == _hash(pinned_unit)
+          and _hash(bound_unit) == prior_bound_unit_sha256
+          and observer_dependency_binding(pinned_unit, baseline, dependency_digest) == bound_unit,
+          "OBSERVER_RECOVERY_PRIOR_BINDING")
+    inventory = meta.get("source_sha256")
+    _need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
+          and {_ENTRY, *_RECOVERY_SOURCE_DELTA} <= inventory.keys()
+          and all(isinstance(k, str) and Path(k).as_posix() == k
+                  and not Path(k).is_absolute() and ".." not in Path(k).parts
+                  and ".venv" not in Path(k).parts
+                  and isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v)
+                  for k, v in inventory.items()), "OBSERVER_RECOVERY_INVENTORY")
+    delta = set(git_bytes("diff", "--no-renames", "--name-only", baseline, payload, "--")
+                .decode().splitlines())
+    _need(delta == _RECOVERY_SOURCE_DELTA, "OBSERVER_RECOVERY_SOURCE_DELTA")
+    before = archive_files(git_bytes("archive", "--format=tar", baseline, "--", *sorted(inventory)))
+    files = archive_files(git_bytes("archive", "--format=tar", payload, "--", *sorted(inventory)))
+    _need(set(before) == set(files) == set(inventory)
+          and all(_hash(before[k]) == inventory[k] for k in before)
+          and {k for k in files if files[k] != before[k]} == _RECOVERY_SOURCE_DELTA
+          and all(git_bytes("show", reviewed_main + ":" + k) == files[k]
+                  for k in _RECOVERY_SOURCE_DELTA), "OBSERVER_RECOVERY_SOURCE_BYTES")
+    # The reviewed template itself must contain the matching exact policy.
+    template = files[_RECOVERY_UNIT_TEMPLATE].splitlines()
+    _need([line for line in template if line.startswith(b"RestartPreventExitStatus=")]
+          == [b"RestartPreventExitStatus=42 44"], "OBSERVER_RECOVERY_TEMPLATE_POLICY")
+    unit = observer_recovery_successor_binding(bound_unit, baseline, payload, dependency_digest)
+    prepared = {
+        "schema": "ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1",
+        "component": "ENTRY_OBSERVER", "source_commit": payload,
+        "previous_component_commit": baseline, "controller_commit": reviewed_main,
+        "previous_manifest_sha256": prior_manifest_sha256,
+        "previous_pinned_unit_sha256": _hash(pinned_unit),
+        "rollback_unit_sha256": prior_bound_unit_sha256, "unit_sha256": _hash(unit),
+        "dependency_digest": dependency_digest,
+        "dependency_lock_sha256": meta["dependency_lock_sha256"],
+        "producer_commit": meta["producer_commit"], "migrations": "NONE",
+        "source_sha256": {k: _hash(v) for k, v in files.items()},
+    }
+    return {
+        **files, "COMPONENT_MANIFEST.json": _json(prepared) + b"\n",
+        "pinned_observer.service": unit,
+        "INSTALLED_COMMIT": (payload + "\n").encode(),
+        "COMPONENT_INSTALLED_COMMIT": (payload + "\n").encode(),
+    }, unit
 
 
 def _rehearsal_reviewed_anchor(

@@ -1005,3 +1005,69 @@ def test_terminal_generation_routes_admission_before_stage(monkeypatch, tmp_path
             raw, reviewed_main="2"*40, git_bytes=lambda *_: b"",
             source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path, sub="test",
         )
+
+def test_sealed_recovery_plan_preserves_exact_closure(monkeypatch):
+    import hashlib
+    import importlib
+    from pathlib import Path
+
+    baseline, payload, main, dependency = "a"*40, "b"*40, "c"*40, "d"*64
+    first = importlib.import_module("component_release_observer_865")
+    runtime = importlib.import_module("component_release_runtime")
+    fixture = Path(__file__).parent / "fixtures/observer_legacy_unit_865.service"
+    old_template = fixture.read_bytes()
+    pinned = runtime.full_unit_successor(
+        "ENTRY_OBSERVER", first.build_unit(old_template), first.PAYLOAD, baseline,
+    )
+    bound = runtime.observer_dependency_binding(pinned, baseline, dependency)
+    old_files = {
+        observer._ENTRY: b"unchanged entrypoint",
+        observer._WORKER: b"old worker",
+        observer._RECOVERY_UNIT_TEMPLATE: old_template,
+        "src/bybit_workbench/universal_entry/engine.py": b"unchanged Engine",
+    }
+    next_files = {**old_files, observer._WORKER: b"new worker",
+                  observer._RECOVERY_UNIT_TEMPLATE:
+                      old_template.replace(b"RestartPreventExitStatus=42\n",
+                                           b"RestartPreventExitStatus=42 44\n")}
+    def digest(data):
+        return hashlib.sha256(data).hexdigest()
+    raw = json.dumps({
+        "schema": "ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2", "component": "ENTRY_OBSERVER",
+        "source_commit": baseline, "migrations": "NONE", "unit_sha256": digest(pinned),
+        "producer_commit": "e"*40, "dependency_lock_sha256": "f"*64,
+        "source_sha256": {k: digest(v) for k, v in old_files.items()},
+        "venv_fingerprint": "historical only",
+    }).encode()
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "diff":
+            return ("\n".join(sorted(observer._RECOVERY_SOURCE_DELTA))+"\n").encode()
+        if args[0] == "archive":
+            return args[2].encode()
+        if args[0] == "show":
+            return next_files[args[1].split(":", 1)[1]]
+        raise AssertionError(args)
+    monkeypatch.setattr(observer, "archive_files",
+                        lambda data: old_files if data == baseline.encode() else next_files)
+    kw = dict(baseline=baseline, payload=payload, dependency_digest=dependency,
+              reviewed_main=main, prior_manifest_sha256=digest(raw),
+              prior_bound_unit_sha256=digest(bound), manifest=raw,
+              pinned_unit=pinned, bound_unit=bound, git_bytes=git)
+    files, unit = observer.plan_sealed_recovery_successor(**kw)
+    assert files[observer._ENTRY] == old_files[observer._ENTRY]
+    assert files["src/bybit_workbench/universal_entry/engine.py"] == old_files[
+        "src/bybit_workbench/universal_entry/engine.py"]
+    assert b"RestartPreventExitStatus=42 44\n" in unit
+    assert not any(".venv" in name for name in files)
+    manifest = json.loads(files["COMPONENT_MANIFEST.json"])
+    assert manifest["dependency_digest"] == dependency
+    assert manifest["rollback_unit_sha256"] == digest(bound)
+    assert manifest["unit_sha256"] == digest(unit)
+    assert "venv_fingerprint" not in manifest
+    with pytest.raises(RuntimeError, match="OBSERVER_RECOVERY_PRIOR_BINDING"):
+        observer.plan_sealed_recovery_successor(**{**kw, "bound_unit": pinned})
+    next_files["src/bybit_workbench/universal_entry/engine.py"] = b"unexpected Engine"
+    with pytest.raises(RuntimeError, match="OBSERVER_RECOVERY_SOURCE_BYTES"):
+        observer.plan_sealed_recovery_successor(**kw)
