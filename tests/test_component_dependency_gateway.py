@@ -59,8 +59,22 @@ def test_exact_loader_command():
 
 
 def test_request_fixed_successor_scope():
-    request = ROOT / "operations/infrastructure/component_release_request.json"
-    plan = json.loads(request.read_bytes())
+    # The live request selects the current component; this fixture tests the
+    # permanent Gateway contract independently of that operator selection.
+    plan = {
+        "schema_version": 6,
+        "operation": "BIND_SEALED_DEPENDENCY_GATEWAY",
+        "component": "GATEWAY",
+        "source_commit": "a" * 40,
+        "prior_commit": "b" * 40,
+        "cohort": "c" * 40,
+        **dict.fromkeys((
+            "source_sha256", "dependency_digest", "manifest_sha256",
+            "prior_unit_sha256", "prior_prearm_unit_sha256",
+            "prior_operator_sha256", "prior_deploy_sha256",
+            "restart_python_sha256",
+        ), "d" * 64),
+    }
     assert adapter.stage.parse_binding_request(json.dumps(plan).encode()) == plan
     with pytest.raises(RuntimeError, match="BIND_GATEWAY_REQUEST"):
         adapter.stage.parse_binding_request(json.dumps({**plan, "unit": "other.service"}).encode())
