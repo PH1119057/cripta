@@ -337,8 +337,8 @@ def test_postgres_mode_reference_gin_proof(capsys):
     if not dsn:
         pytest.skip("disposable PostgreSQL CI required")
     assert os.environ.get("GITHUB_ACTIONS") == "true"
-    from time import monotonic
     import json
+    from time import monotonic
 
     import psycopg
 
@@ -498,9 +498,9 @@ def test_postgres_mode_index_concurrent_build_and_rollback(capsys):
     if not dsn:
         pytest.skip("disposable PostgreSQL CI required")
     assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import json
     from concurrent.futures import ThreadPoolExecutor
     from time import monotonic, sleep
-    import json
 
     import psycopg
 
@@ -550,7 +550,8 @@ def test_postgres_mode_index_concurrent_build_and_rollback(capsys):
                     builder.execute("SET statement_timeout='25s'")
                     builder.execute("SET lock_timeout='15s'")
                     builder.execute(
-                        f"CREATE INDEX CONCURRENTLY mode_refs_gin ON {table} USING gin ({fn}(refs))")
+                        f"CREATE INDEX CONCURRENTLY mode_refs_gin ON {table} "
+                        f"USING gin ({fn}(refs))")
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(build)
                 try:
