@@ -648,3 +648,207 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
 
     return transition_component(actuator, record=phase, accept=accept,
                                 exercise_rollback=False, scope_only=True)
+
+def recovery_prior_receipt(
+    plan: dict[str, Any], prior_raw: bytes, *, journal_raw: bytes, backup_raw: bytes,
+    pinned: bytes, bound: bytes, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, Any]:
+    """Re-attest the accepted dependency transition, not an old live PID."""
+    previous = stage.parse_binding_request(prior_raw)
+    key = dep.digest(prior_raw)
+    need(previous["component"] == "ENTRY_OBSERVER"
+         and previous["source_commit"] == plan["baseline_commit"]
+         and previous["dependency_digest"] == plan["dependency_digest"]
+         and previous["manifest_sha256"] == plan["prior_manifest_sha256"]
+         and previous["prior_unit_sha256"] == dep.digest(pinned)
+         and plan["prior_unit_sha256"] == dep.digest(bound)
+         and key == plan["prior_binding_request_sha256"]
+         and observer_dependency_binding(pinned, previous["source_commit"],
+                                         previous["dependency_digest"]) == bound,
+         "RECOVERY_PRIOR_REQUEST")
+    need(0 < len(journal_raw) <= 16 * 1024 * 1024 and 0 < len(backup_raw) <= 4 * 1024 * 1024,
+         "RECOVERY_PRIOR_RECEIPT_BOUNDS")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    proof = json.loads(backup_raw)
+    phases = [event["phase"] for event in events]
+    need(bool(events) and phases[0] == "ADMISSION" and phases.count("ADMISSION") == 1
+         and phases[-1] == "COMPONENT_RUNTIME_ACCEPTED"
+         and phases.count("COMPONENT_RUNTIME_ACCEPTED") == 1
+         and phases.count("OBSERVER_DEPENDENCY_STABILITY_PROVEN") == 1
+         and not any(phase.startswith(("ROLLBACK_", "COMPONENT_FAILURE")) for phase in phases),
+         "RECOVERY_PRIOR_TERMINAL_RECEIPT")
+    accepted = events[-1]
+    stable = events[phases.index("OBSERVER_DEPENDENCY_STABILITY_PROVEN")]
+    need(events[0]["request_sha256"] == key
+         and events[0]["manifest_sha256"] == dep.digest(backup_raw)
+         and events[0]["reviewed_main"] == proof["reviewed_main"]
+         and proof["request_sha256"] == key
+         and proof["source_commit"] == previous["source_commit"]
+         and proof["dependency_digest"] == previous["dependency_digest"]
+         and proof["manifest_sha256"] == previous["manifest_sha256"]
+         and accepted["source_commit"] == previous["source_commit"]
+         and accepted["dependency_digest"] == previous["dependency_digest"]
+         and accepted["neighbors_unchanged"] is True
+         and type(stable["seconds"]) in (int, float) and stable["seconds"] >= 1800
+         and type(stable["samples"]) is int and stable["samples"] > 0
+         and stable["process"]["commit"] == previous["source_commit"]
+         and int(stable["process"]["pid"]) > 0, "RECOVERY_PRIOR_ACCEPTANCE")
+    git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
+    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == prior_raw,
+         "RECOVERY_PRIOR_REVIEWED_REQUEST")
+    return stable["snapshot"]
+
+
+def stopped_recovery_manager(bound: bytes) -> dict[str, str]:
+    from component_release_runtime import observer_recovery_manager_matches
+
+    keys = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ExecMainStatus",
+            "ExecMainCode", "Job", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+            "WorkingDirectory", "ExecStart", "Restart", "RestartPreventExitStatus",
+            "RestartUSec", "StartLimitIntervalUSec", "StartLimitBurst")
+    args = ["show", _UNIT]
+    for key in keys:
+        args.extend(("-p", key))
+    fields = dict(line.split("=", 1) for line in host._ctl(*args).splitlines() if "=" in line)
+    need(set(fields) == set(keys) and fields["Id"] == _UNIT
+         and fields["LoadState"] == "loaded" and fields["FragmentPath"] == str(_OWNER.unit_path)
+         and fields["ActiveState"] == fields["SubState"] == "failed"
+         and fields["MainPID"] == "0" and fields["ExecMainStatus"] == "42"
+         and fields["ExecMainCode"] == "1" and fields["Job"] in ("", "0")
+         and observer_recovery_manager_matches(fields, bound)
+         and stage._unit_file(_OWNER.unit_path) == bound, "RECOVERY_PRIOR_MANAGER")
+    return fields
+
+
+def prepare_recovery_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Existing PREPARE_SEALED_SUCCESSOR rail, no start, bridge or financial write.
+
+    The caller holds the permanent lock and verifies main/CI/dependency.
+    Activation remains a separate explicit reviewed selection.
+    """
+    plan = stage._successor_request(raw)
+    need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
+    source_check()
+    need(git_bytes("show", reviewed_main + ":" + stage._REQUEST) == raw,
+         "RECOVERY_REQUEST_DRIFT")
+    prior_main = plan["prior_binding_main"]
+    git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
+    prior_raw = git_bytes("show", prior_main + ":" + stage._REQUEST)
+    previous = stage.parse_binding_request(prior_raw)
+    key = plan["prior_binding_request_sha256"]
+    need(dep.digest(prior_raw) == key, "RECOVERY_PRIOR_REQUEST")
+    prior = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
+    root = prior.parent / plan["source_commit"]
+    pinned = artifact(previous, prior, dependency, git_bytes, reviewed_main)
+    bound = stage._unit_file(_OWNER.unit_path)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    info = host._protected(journal)
+    need(0 < info.st_size <= 16 * 1024 * 1024, "RECOVERY_PRIOR_JOURNAL_BOUNDS")
+    host._protected(backup, directory=True)
+    info = host._protected(backup / "manifest.json")
+    need(0 < info.st_size <= 4 * 1024 * 1024, "RECOVERY_PRIOR_BACKUP_BOUNDS")
+    journal_raw, backup_raw = journal.read_bytes(), (backup / "manifest.json").read_bytes()
+    host._verify_rollback_checkpoint(
+        backup, backup_raw, {"prior.service": pinned, "candidate.service": bound},
+    )
+    accepted = recovery_prior_receipt(
+        plan, prior_raw, journal_raw=journal_raw, backup_raw=backup_raw,
+        pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
+    manager = stopped_recovery_manager(bound)
+    initial = run_probe(dependency, prior, _DB)
+    active_rows(previous, initial, now=time.time(), owner=False)
+    preserve(accepted, initial)
+    need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    # The controller's fixed reviewed Observer adapter owns source planning
+    # and exact archive rehearsal evidence. No second release controller.
+    adapter = host._load_observer_adapter(reviewed_main, git_bytes, state_root)
+    files, unit = adapter.plan_sealed_recovery_successor(
+        baseline=prior.name, payload=root.name, dependency_digest=dependency.name,
+        reviewed_main=reviewed_main, prior_manifest_sha256=plan["prior_manifest_sha256"],
+        prior_bound_unit_sha256=plan["prior_unit_sha256"],
+        manifest=(prior / "COMPONENT_MANIFEST.json").read_bytes(),
+        pinned_unit=pinned, bound_unit=bound, git_bytes=git_bytes,
+    )
+    proof_sha = adapter._successor_rehearsal({"payload": root.name}, reviewed_main, git_bytes)
+    manifest = json.loads(files["COMPONENT_MANIFEST.json"])
+    manifest["candidate_receipt_sha256"] = proof_sha
+    manifest["prior_binding_request_sha256"] = key
+    files["COMPONENT_MANIFEST.json"] = host._json(manifest) + b"\n"
+    gid = grp.getgrnam("cripta").gr_gid
+    for directory in (root.parent.parent, root.parent):
+        host._protected(directory, directory=True)
+    pending = root.with_name(".pending-" + root.name)
+    need(not pending.exists() and not pending.is_symlink(), "RECOVERY_PENDING_STAGE_UNKNOWN")
+    if not root.exists():
+        host._dir(pending, gid)
+        destinations = {pending / name: data for name, data in files.items()}
+        directories = {parent for path in destinations for parent in path.parents
+                       if parent != pending and parent.is_relative_to(pending)}
+        for directory in sorted(directories, key=lambda p: len(p.parts)):
+            host._dir(directory, gid)
+        for path, data in destinations.items():
+            host._write(path, data, gid)
+        for directory in sorted(directories, key=lambda p: -len(p.parts)):
+            host._syncdir(directory)
+        host._syncdir(pending)
+        pending.rename(root)
+        host._syncdir(root.parent)
+    host._protected(root, directory=True)
+    expected = {root / name for name in files}
+    directories = {parent for path in expected for parent in path.parents
+                   if parent != root and parent.is_relative_to(root)}
+    need(set(root.rglob("*")) == expected | directories, "RECOVERY_ARTIFACT_SET")
+    for path in (root, *directories):
+        info = host._protected(path, directory=True)
+        need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750,
+             "RECOVERY_ARTIFACT_DIRECTORY")
+    for name, data in files.items():
+        path = root / name
+        info = host._protected(path)
+        need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o440
+             and path.read_bytes() == data, "RECOVERY_ARTIFACT_BYTES")
+    # Compare the exact new executable with the installed sealed ABI, not the
+    # retired local interpreter. The import probe denies network and DB access.
+    versions = {}
+    for line in (root / _LOCK).read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([a-z0-9-]+)==([0-9.]+) --hash=sha256:[a-f0-9]{64}", line)
+        need(match is not None, "RECOVERY_LOCK_FORMAT")
+        assert match is not None
+        name, version = match.groups()
+        need(name not in versions, "RECOVERY_LOCK_DUPLICATE")
+        versions[name] = version
+    need(len(versions) == 9, "RECOVERY_LOCK_CLOSURE")
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    probes = [
+        run_probe(dependency, candidate, _IMPORT, isolated=True,
+                  args=(str(candidate), site, json.dumps(versions, sort_keys=True)))
+        for candidate in (prior, root)
+    ]
+    need(probes[0] == probes[1] and probes[1].get("versions") == versions
+         and probes[1].get("python", [])[:2] == [3, 12]
+         and type(probes[1].get("pq")) is int and probes[1]["pq"] > 0, "RECOVERY_IMPORT_ABI")
+    source_check()
+    need(stopped_recovery_manager(bound) == manager
+         and journal.read_bytes() == journal_raw, "RECOVERY_PRIOR_DRIFT")
+    current = run_probe(dependency, prior, _DB)
+    active_rows(previous, current, now=time.time(), owner=False)
+    need(current["rows"] == initial["rows"] and current["bridges"] == initial["bridges"]
+         and current["registrations"] == initial["registrations"] and current["owners"] == [],
+         "RECOVERY_STOPPED_CHECKPOINT_DRIFT")
+    receipt = stage._successor_prepared_receipt(
+        raw, manifest=files["COMPONENT_MANIFEST.json"], candidate_unit=unit, prior_pid=0,
+    )
+    path = state_root / ("successor-" + dep.digest(raw) + ".json")
+    if not path.exists():
+        host._write(path, receipt, 0, 0o600)
+        host._syncdir(state_root)
+    host._protected(path)
+    need(path.read_bytes() == receipt, "RECOVERY_PREPARE_RECEIPT_DRIFT")
+    return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"

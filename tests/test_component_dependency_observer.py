@@ -108,3 +108,31 @@ def test_pending_is_not_duplicate_owner_or_wrong_producer():
         obs.active_rows(plan, {**sample, "source_count": 0, "source": None}, now=0, owner=True)
     with pytest.raises(RuntimeError, match="UPSTREAM$"):
         obs.active_rows(plan, {**sample, "source_count": 2, "source": None}, now=0, owner=True)
+
+def test_observer_recovery_preparation_is_not_activation():
+    plan = dict(schema_version=6, operation="PREPARE_SEALED_SUCCESSOR",
+                component="ENTRY_OBSERVER", source_commit="a"*40, baseline_commit="b"*40,
+                dependency_digest="c"*64, prior_manifest_sha256="d"*64,
+                prior_unit_sha256="e"*64, prior_binding_main="f"*40,
+                prior_binding_request_sha256="1"*64)
+    raw = obs.dep.canonical(plan)
+    assert obs.stage._successor_request(raw) == plan
+    receipt = json.loads(obs.stage._successor_prepared_receipt(
+        raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=0,
+    ))
+    assert receipt["activation_authority"] is False
+    assert receipt["runtime_behavior_verified"] is False
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_PID"):
+        obs.stage._successor_prepared_receipt(
+            raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+        )
+    for key in ("prior_binding_main", "prior_binding_request_sha256"):
+        broken = dict(plan)
+        del broken[key]
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REQUEST"):
+            obs.stage._successor_request(obs.dep.canonical(broken))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST"):
+        obs.stage._successor_activation_request(obs.dep.canonical(dict(
+            schema_version=6, operation="ACTIVATE_SEALED_SUCCESSOR", component="ENTRY_OBSERVER",
+            prepare_commit="a"*40, prepare_request_sha256="b"*64, prepare_receipt_sha256="c"*64,
+        )))
