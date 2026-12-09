@@ -661,3 +661,50 @@ def test_postgres_mode_index_concurrent_build_and_rollback(capsys):
             admin.execute(f"DROP FUNCTION IF EXISTS {fn}(jsonb)")
             admin.execute("DROP SCHEMA "+schema)
             admin.execute("DROP ROLE "+role)
+
+
+def test_resume_generation_column_grant_and_rollback():
+    from pathlib import Path
+
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import psycopg
+
+    root = Path(__file__).resolve().parents[3] / "operations/sql"
+    name = "20261209_resume_generation_read_642.sql"
+    apply = (root / name).read_text(encoding="utf-8")
+    rollback = (root / "rollback" / name).read_text(encoding="utf-8")
+    table = "runtime.account_ws_technical_resume_events"
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_ACL_FIXTURE"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_user,current_database()").fetchone() == (
+            "postgres", "cripta")
+        conn.execute("CREATE SCHEMA IF NOT EXISTS runtime")
+        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname='cripta'").fetchone():
+            conn.execute("CREATE ROLE cripta NOLOGIN")
+        conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
+        conn.execute(f"CREATE TABLE {table}(generation_id text NOT NULL, private_proof text)")
+        conn.execute(f"REVOKE ALL ON {table} FROM PUBLIC, cripta")
+        conn.execute(f"INSERT INTO {table} VALUES('pinned','protected')")
+        conn.execute("GRANT USAGE ON SCHEMA runtime TO cripta")
+        conn.execute(apply)
+        conn.execute("SET LOCAL ROLE cripta")
+        assert conn.execute(f"SELECT generation_id FROM {table}").fetchall() == [("pinned",)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(f"SELECT private_proof FROM {table}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            conn.execute(f"DELETE FROM {table}")
+        conn.execute("RESET ROLE")
+        with pytest.raises(psycopg.errors.RaiseException, match="ACL_DRIFT"), conn.transaction():
+            conn.execute(apply)
+        conn.execute(rollback)
+        assert not conn.execute(
+            "SELECT has_column_privilege('cripta',%s,'generation_id','SELECT')", (table,)
+        ).fetchone()[0]
+        assert conn.execute(f"SELECT * FROM {table}").fetchall() == [("pinned", "protected")]
+        raise RuntimeError("ROLLBACK_ACL_FIXTURE")
