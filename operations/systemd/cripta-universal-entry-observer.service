@@ -3,7 +3,7 @@ Description=Cripta Universal Entry multi-Strategy production observer
 After=network-online.target postgresql.service
 Wants=network-online.target
 # R06 current-source loss exits 43 and may restart only within this finite
-# window. Terminal fail-closed exit 42 remains explicitly non-restartable.
+# window. Unknown 42 and known non-recoverable 44 are non-restartable.
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
@@ -29,7 +29,7 @@ Environment=CRIPTA_UNIVERSAL_ENTRY_OBSERVER_STATE_ROOT=/var/lib/cripta/universal
 EnvironmentFile=/etc/cripta/universal_entry_observer.env
 ExecStart=/srv/cripta/runtime/current/.venv/bin/python /srv/cripta/runtime/current/operations/monitoring/universal_entry_shadow.py
 Restart=on-failure
-RestartPreventExitStatus=42
+RestartPreventExitStatus=42 44
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true

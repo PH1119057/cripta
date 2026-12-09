@@ -156,7 +156,7 @@ def test_bad_ref_is_terminal_even_with_other_stale_scopes(field: str, value: str
         db.pin()
     assert caught.value.diagnostic.predicate == "ref_" + field
     assert caught.value.diagnostic.symbol == SYMS[-1]
-    assert worker._worker_exit_status(caught.value) == 42
+    assert worker._worker_exit_status(caught.value) == 44
     assert not worker._bootstrap_transient_retryable(
         caught.value, detached_at=BASE, observed_at=BASE + timedelta(seconds=16),
     )
@@ -352,7 +352,7 @@ def test_actual_worker_wait_holds_owner_and_both_checkpoints(monkeypatch: pytest
     else:
         assert commits == [(15, (930482, 930482))]
         assert len(evaluations) == 2
-        assert caught.value.code == (42 if mode == "forged" else 43)
+        assert caught.value.code == (44 if mode == "forged" else 43)
         assert statuses[-1]["state"] == "BLOCKED"
         if mode in ("timeout", "same_pin"):
             assert second == 46
@@ -576,7 +576,7 @@ def test_worker_repin_preserves_owner_and_committed_checkpoints(monkeypatch, mod
     else:
         assert not commits and cursors == initial
         assert len(attempts) == 1
-        assert stopped.value.code == (42 if mode == "timeout" else 43)
+        assert stopped.value.code == 43
         assert statuses[-1]["state"] == "BLOCKED"
 
 
@@ -762,7 +762,7 @@ def test_worker_rejects_old_publication_during_19_second_source_stall(monkeypatc
         assert serialized_statuses[-1]["observer_ready"] is True
     else:
         assert processed == [old_id]
-        assert stopped.value.code == 42
+        assert stopped.value.code == (44 if mode in ("wrong_epoch", "wrong_producer") else 43)
         assert cursors == dict.fromkeys(worker._STRATEGIES, old_id)
         assert serialized_statuses[-1]["observer_ready"] is False
         if mode in ("timeout", "rolling_stale", "late_read", "late_checkpoint_read"):
