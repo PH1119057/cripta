@@ -64,6 +64,7 @@ from operations.monitoring.r06_entry_publication_shadow_probe import (
     FIVE,
     verify_current_entry_plan_scope,
 )
+from operations.monitoring.r06_entry_epoch import R06EpochTransitionBlocked
 from operations.monitoring.r06_entry_resume import (
     R06ResumeBlocked,
     bridge_checkpoint_release,
@@ -283,9 +284,27 @@ _UNKNOWN_FAILURE = "R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
 # Only the narrower retry table below may authorize a process restart.
 _PROOF_FAILURE_TYPES = (
     R06PublishedEntryBlocked, EntryPublicationUnavailable, R06FreshCutoverBlocked,
-    R06ResumeBlocked, R06PinnedSeedBlocked, R06NoOrderStateBlocked,
+    R06ResumeBlocked, R06PinnedSeedBlocked, R06NoOrderStateBlocked, R06EpochTransitionBlocked,
     P90ScopedConsumerBlocked,
 )
+# The unchanged engine exposes these exact structural refusals as RuntimeError.
+# They are known terminal reasons, NEVER retryable based on the message.
+_KNOWN_ENGINE_RUNTIME_REASONS = frozenset({
+    "P90L90_PRECOMPUTED_CANDIDATE_FINGERPRINT_INVALID",
+    "P90L90_PRECOMPUTED_CAUSAL_TIME_INVALID",
+    "P90L90_PRECOMPUTED_EXACT_ONE_STRATEGY_REQUIRED",
+    "P90L90_PRECOMPUTED_NATIVE_PROVENANCE_INVALID",
+    "P90L90_PRECOMPUTED_REAL_ADMISSION_FORBIDDEN",
+    "P90L90_PRECOMPUTED_SOURCE_OR_PLAN_INVALID",
+    "P90L90_PRECOMPUTED_STATE_TIME_MISSING",
+    "P90L90_REAL_NATIVE_ADMISSION_NOT_VERIFIED",
+    "P90L90_REAL_NATIVE_CURSOR_REQUIRED",
+    "P90L90_REAL_NATIVE_TP_FACT_INVALID",
+    "P90L90_REAL_NATIVE_TP_FACT_MISSING",
+    "P90L90_SOURCE_ONLY_FINANCIAL_INPUT_FORBIDDEN",
+    "P90L90_SOURCE_ONLY_NATIVE_CURSOR_REQUIRED",
+    "P90L90_SOURCE_ONLY_SCOPE_OR_ADMISSION_INVALID",
+})
 _RETRYABLE_WORKER_REASONS = frozenset({
     "R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT",
     "R06_SOURCE_EPOCH_UNAVAILABLE",
@@ -319,6 +338,8 @@ def _worker_block_code(exc: BaseException) -> str:
         return "R06_OS_" + errno.errorcode[exc.errno]
     if isinstance(exc, TimeoutError):
         return "R06_RUNTIME_TIMEOUT"
+    if type(exc) is RuntimeError and str(exc) in _KNOWN_ENGINE_RUNTIME_REASONS:
+        return str(exc)
     if isinstance(exc, _PROOF_FAILURE_TYPES):
         code = str(exc).split(":", 1)[0]
         if re.fullmatch(r"(?:R06|P90|P90L90)_[A-Z0-9_]{1,100}", code):

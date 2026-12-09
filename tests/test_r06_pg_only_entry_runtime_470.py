@@ -394,6 +394,9 @@ def test_worker_failure_classification_never_leaks_private_exception_detail():
     assert mod._worker_block_code(
         RuntimeError("P90L90_PRECOMPUTED_REAL_ADMISSION_FORBIDDEN"),
     ) == "P90L90_PRECOMPUTED_REAL_ADMISSION_FORBIDDEN"
+    assert mod._worker_exit_status(
+        RuntimeError("P90L90_PRECOMPUTED_REAL_ADMISSION_FORBIDDEN"),
+    ) == 44
 
 
 @pytest.mark.parametrize("legacy", [False, True])
