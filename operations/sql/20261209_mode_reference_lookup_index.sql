@@ -68,9 +68,12 @@ BEGIN
 END
 $guard$;
 
+-- Full-heap rehearsal (#642): 396.823s; bound only the concurrent build.
+SET statement_timeout = '900s';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_account_state_generations_mode_ref_values_v1
     ON runtime.account_state_generations
     USING gin (runtime.position_mode_ref_values_v1(position_mode_refs));
+SET statement_timeout = '120s';
 
 DO $guard$
 DECLARE
