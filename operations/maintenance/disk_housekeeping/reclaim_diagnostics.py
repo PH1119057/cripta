@@ -151,6 +151,9 @@ def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
         'SELECT index_size,leaf_pages,empty_pages,deleted_pages,avg_leaf_density '
         'FROM {}.pgstatindex(%s::oid::regclass)'
     ).format(sql.Identifier(extension_schema))
+    gin_query = sql.SQL(
+        'SELECT pending_pages,pending_tuples FROM {}.pgstatginindex(%s::oid::regclass)'
+    ).format(sql.Identifier(extension_schema))
     for target in GROUPS[group]:
         table: dict[str, Any] = {'relation': target, 'heaps': [], 'indexes': [],
                                  'complete': True, 'authorized': False}
@@ -178,7 +181,27 @@ def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
                 item = dict(zip(INDEX_FIELDS, values, strict=True))
                 item['status'] = 'NOT_MEASURED'
                 table['indexes'].append(item)
-                if item['am'] != 'btree' or not all(item[k] for k in ('valid', 'ready', 'live')):
+                if not all(item[k] for k in ('valid', 'ready', 'live')):
+                    table['complete'] = False
+                    continue
+                if item['am'] == 'gin':
+                    pending_pages, pending_tuples = reader.execute(
+                        gin_query, (item['oid'],)).fetchone()
+                    after = reader.execute(
+                        'SELECT relfilenode::bigint,pg_relation_size(oid) '
+                        'FROM pg_class WHERE oid=%s::oid', (item['oid'],)).fetchone()
+                    stable = (after == (item['relfilenode'], item['bytes'])
+                              and pending_pages >= 0 and pending_tuples >= 0)
+                    # GIN pending-list measurements are not B-tree free-page
+                    # measurements and never create a reindex estimate.
+                    item.update(status='MEASURED_GIN_PENDING' if stable else 'VOLATILE',
+                                measured_bytes=item['bytes'], pending_pages=pending_pages,
+                                pending_tuples=pending_tuples, bloat_status='NOT_MEASURED',
+                                physical_reclaim_bytes=None)
+                    if not stable:
+                        table['complete'] = False
+                    continue
+                if item['am'] != 'btree':
                     table['complete'] = False
                     continue
                 size, leaves, empty, deleted, density = reader.execute(

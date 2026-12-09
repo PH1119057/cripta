@@ -12,6 +12,12 @@ from typing import Any
 GIB = 1024**3
 MIB = 1024**2
 
+# Initial exact heap rewrite review scope. Native event, private and financial
+# tables are deliberately not admitted to the offline heap path here.
+HEAP_REWRITE_RELATIONS = frozenset({
+    'analytics.public_market_source_seconds', 'analytics.market_publications',
+})
+
 
 def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,
          maintenance_requested: bool, min_unused_bytes: int,
@@ -23,7 +29,7 @@ def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,
             or type(max_age_seconds) is not int or not 0 < max_age_seconds <= 300):
         raise ValueError('RECLAIM_POLICY_INVALID')
     result: dict[str, Any] = {'authorized': False, 'candidates': [], 'heap_review': [],
-                              'status': 'DIAGNOSTICS_REQUIRED'}
+                              'heap_candidates': [], 'status': 'DIAGNOSTICS_REQUIRED'}
     if report.get('mode') != 'READ_ONLY_PHYSICAL_DIAGNOSTICS' or not report.get('complete'):
         return result
     started = datetime.fromisoformat(report['utc'])
@@ -55,6 +61,32 @@ def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,
             'physical_reclaim_bytes': None, 'method': 'REVIEW_HEAP_RETENTION_AND_REWRITE',
             'authorized': False,
         })
+        # Advisory only. Charge the entire old relation size twice for
+        # conservative copy/WAL screening; actual peak scratch/WAL and restore
+        # evidence must be independently supplied to the execution gate.
+        total = table.get('total_bytes')
+        if (table['relation'] in HEAP_REWRITE_RELATIONS
+                and type(total) is int and total > 0
+                and type(table.get('oid')) is int and table['oid'] > 0
+                and type(table.get('relfilenode')) is int and table['relfilenode'] > 0
+                and table.get('tablespace') == 0
+                and min_unused_bytes <= heap_free <= total
+                and heap_free * 100 >= total * min_unused_pct):
+            required = reserve + 2 * total + wal + growth_margin_bytes
+            result['heap_candidates'].append({
+                'relation': table['relation'], 'table_oid': table['oid'],
+                'relfilenode': table['relfilenode'], 'current_bytes': total,
+                'internal_approx_free_bytes': heap_free, 'physical_reclaim_bytes': None,
+                'method': 'VACUUM_FULL_OFFLINE_REVIEW',
+                'screen_required_root_bytes': required,
+                'screen': 'ADDITIONAL_GATES_REQUIRED' if root['available_bytes'] >= required
+                else 'INSUFFICIENT_HEADROOM',
+                'required_gates': ['FRESH_IDENTITY_AND_LOCKS', 'PROTECTED_CONSUMER_PROOF',
+                                   'BACKUP_RESTORE_PROOF', 'SIGNED_ACCOUNT_SAFETY',
+                                   'PEAK_WAL_AND_SORT_BUDGET', 'EXACT_JOB_AUTHORIZATION',
+                                   'OFFLINE_WRITER_EXCLUSION', 'FULL_ROW_FINGERPRINT'],
+                'authorized': False,
+            })
         for idx in table['indexes']:
             if (idx.get('status') != 'MEASURED' or idx['am'] != 'btree'
                     or not all(idx[k] for k in ('valid', 'ready', 'live'))
@@ -86,4 +118,5 @@ def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,
             })
     result['candidates'].sort(key=lambda x: x['internal_unused_page_bytes'], reverse=True)
     result['heap_review'].sort(key=lambda x: x['internal_approx_free_bytes'], reverse=True)
+    result['heap_candidates'].sort(key=lambda x: x['internal_approx_free_bytes'], reverse=True)
     return result
