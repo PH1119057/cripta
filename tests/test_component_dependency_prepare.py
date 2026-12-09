@@ -2017,3 +2017,116 @@ def test_schema_runner_rejects_actor_delta_and_failed_journal_before_sql(monkeyp
     with pytest.raises(OSError):
         stage._run_ws_schema_program(old, new, "apply", record=Mock(side_effect=OSError))
     run.assert_not_called()
+
+
+def _switch_hooks():
+    trace = []
+
+    def step(name):
+        return lambda *args: trace.append((name, *args))
+
+    def schema(operation):
+        trace.append(("schema", operation))
+        return "digest"
+
+    def accept(new):
+        trace.append(("accept", new))
+        return {"runtime_liveness_verified": True, "runtime_behavior_verified": False}
+
+    def record(phase, **fields):
+        trace.append(("record", phase))
+
+    return trace, dict(
+        record=record, verify_admission=step("admission"), stop=step("stop"),
+        verify_stopped=step("stopped"), schema=schema, select=step("select"),
+        reload=step("reload"), start=step("start"), accept=accept,
+        reconcile=step("reconcile"),
+    )
+
+
+def test_successor_activation_selects_only_after_committed_schema():
+    trace, hooks = _switch_hooks()
+    assert stage._switch_prepared_successor(**hooks) == (
+        "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    )
+    assert trace.index(("record", "SUCCESSOR_STOP_INTENT")) < trace.index(("stop",))
+    assert trace.index(("stopped",)) < trace.index(("schema", "apply"))
+    assert trace.index(("schema", "check_target")) < trace.index(("select", True))
+    assert trace.index(("select", True)) < trace.index(("start",))
+    assert trace[-1] == ("record", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    assert ("schema", "reverse") not in trace
+
+
+def test_successor_unknown_sql_never_restarts_or_replays():
+    trace, hooks = _switch_hooks()
+    original = hooks["schema"]
+
+    def uncertain(operation):
+        original(operation)
+        if operation == "apply":
+            raise RuntimeError("SUCCESSOR_SQL_OUTCOME_UNKNOWN")
+
+    hooks["schema"] = uncertain
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RECONCILIATION_REQUIRED"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.count(("schema", "apply")) == 1
+    assert ("schema", "reverse") not in trace
+    assert ("start",) not in trace
+    assert ("select", True) not in trace
+    assert trace[-1] == ("record", "SUCCESSOR_RECONCILIATION_REQUIRED")
+
+
+def test_successor_failed_candidate_rolls_back_known_schema_and_binding():
+    trace, hooks = _switch_hooks()
+    original = hooks["accept"]
+
+    def fail_candidate(new):
+        evidence = original(new)
+        if new:
+            raise RuntimeError("candidate failed")
+        return evidence
+
+    hooks["accept"] = fail_candidate
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.index(("reconcile",)) < trace.index(("select", False))
+    assert trace.index(("select", False)) < trace.index(("schema", "reverse"))
+    assert trace.count(("schema", "check_prior")) == 2
+    assert trace.index(("schema", "reverse")) < trace.index(("accept", False))
+    assert trace[-1] == ("record", "SUCCESSOR_ROLLBACK_VERIFIED")
+
+
+def test_successor_unavailable_journal_prevents_mutation():
+    trace, hooks = _switch_hooks()
+
+    def no_journal(phase, **fields):
+        raise stage._BindJournalUnavailable("no journal")
+
+    hooks["record"] = no_journal
+    with pytest.raises(stage._BindJournalUnavailable):
+        stage._switch_prepared_successor(**hooks)
+    assert ("stop",) not in trace and ("schema", "apply") not in trace
+
+
+def test_successor_runtime_observation_is_not_recovery_acceptance(monkeypatch):
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    row = {
+        "release": "a" * 40, "file_mtime_ms": 100000,
+        "evidence": {
+            "status": "OBSERVE_ONLY", "release": "a" * 40,
+            "units": {"entry": {"dispatch": False}},
+            "technical_heartbeat_max_age_seconds": 60,
+            "sub_ws_liveness": {"max_age_seconds": 60, "activation_authority": False},
+            "sub_ws_technical": {"state": "BLOCKED", "reason": "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"},
+        },
+    }
+    args = dict(release="a" * 40, expected_units={"entry"}, started=99.0,
+                previous=0, new=True)
+    assert stage._successor_observation(row, **args) == 100000
+    for patch in ({"technical_heartbeat_max_age_seconds": 61},
+                  {"sub_ws_liveness": {"max_age_seconds": 60, "activation_authority": True}},
+                  {"units": {"entry": {"dispatch": True}}},
+                  {"sub_ws_technical": {"state": "RECOVERED", "gate_change": True}}):
+        bad = {**row, "evidence": {**row["evidence"], **patch}}
+        with pytest.raises(RuntimeError, match="SUCCESSOR_OBSERVATION"):
+            stage._successor_observation(bad, **args)

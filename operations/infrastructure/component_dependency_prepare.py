@@ -2927,6 +2927,391 @@ def prepare_sealed_successor(
         os.close(fd)
 
 
+
+def _sealed_successor_files(root: Path, files: dict[str, bytes]) -> None:
+    from component_release_host import _protected
+
+    _protected(root, directory=True)
+    gid = grp.getgrnam("cripta").gr_gid
+    paths = {root / name: data for name, data in files.items()}
+    directories = {parent for path in paths for parent in path.parents
+                   if parent != root and parent.is_relative_to(root)}
+    _need(set(root.rglob("*")) == set(paths) | directories, "SUCCESSOR_ARTIFACT_SET")
+    for directory in directories | {root}:
+        info = _protected(directory, directory=True)
+        _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750,
+              "SUCCESSOR_DIRECTORY_MODE")
+    for path, data in paths.items():
+        info = _protected(path)
+        _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o440
+              and path.read_bytes() == data, "SUCCESSOR_ARTIFACT_DRIFT")
+
+
+def _successor_observation(
+    row: dict[str, Any], *, release: str, expected_units: set[str],
+    started: float, previous: int, new: bool,
+) -> int:
+    stamp = row.get("file_mtime_ms")
+    evidence = row.get("evidence")
+    _need(type(stamp) is int and stamp >= int(started * 1000) - 1000
+          and stamp >= previous and 0 <= time.time() - stamp / 1000 <= 25
+          and isinstance(evidence, dict) and evidence.get("status") == "OBSERVE_ONLY"
+          and evidence.get("release") == row.get("release") == release,
+          "SUCCESSOR_OBSERVATION_IDENTITY")
+    units = evidence.get("units")
+    _need(isinstance(units, dict) and set(units) == expected_units
+          and all(isinstance(u, dict) and u.get("dispatch") is False
+                  for u in units.values()), "SUCCESSOR_OBSERVATION_DISPATCH")
+    technical = evidence.get("sub_ws_technical")
+    _need(isinstance(technical, dict)
+          and technical.get("state") in ("BLOCKED", "NO_LATCH", "RECOVERED")
+          and all(technical.get(k, False) is False for k in (
+              "exchange_mutation", "gate_change", "owner_arm_change",
+          )), "SUCCESSOR_OBSERVATION_SCOPE")
+    if new:
+        liveness = evidence.get("sub_ws_liveness")
+        _need(evidence.get("technical_heartbeat_max_age_seconds") == 60
+              and isinstance(liveness, dict) and liveness.get("max_age_seconds") == 60
+              and liveness.get("activation_authority") is False,
+              "SUCCESSOR_OBSERVATION_CONTRACT")
+    return int(stamp)
+
+
+def _switch_prepared_successor(
+    *, record: Callable[..., None], verify_admission: Callable[[], None],
+    stop: Callable[[], None], verify_stopped: Callable[[], None],
+    schema: Callable[[str], str], select: Callable[[bool], None],
+    reload: Callable[[], None], start: Callable[[], None],
+    accept: Callable[[bool], dict[str, Any]], reconcile: Callable[[], None],
+) -> str:
+    """Switch one sealed owner and one reviewed schema delta, under one lock.
+
+    The caller owns the immutable backup and journal. Unknown SQL outcome or
+    unavailable journal is not a rollback permit. Reconcile physical unit/job
+    state before rolling back a known transition. Never replay a request.
+    """
+    verify_admission()
+    schema("check_prior")
+    stop_attempted = False
+    schema_mutation_attempted = False
+    schema_committed = False
+    binding_attempted = False
+    try:
+        record("SUCCESSOR_STOP_INTENT")
+        stop_attempted = True
+        stop()
+        verify_stopped()
+        schema_mutation_attempted = True
+        schema("apply")
+        schema_committed = True
+        schema("check_target")
+        record("SUCCESSOR_BINDING_INTENT")
+        binding_attempted = True
+        select(True)
+        record("SUCCESSOR_RELOAD_INTENT")
+        reload()
+        record("SUCCESSOR_START_INTENT")
+        start()
+        evidence = accept(True)
+        # Liveness/loaded identity is NOT the account recovery acceptance.
+        record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence=evidence,
+               runtime_behavior_verified=False)
+        return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    except _BindJournalUnavailable:
+        raise
+    except Exception as exc:
+        record("SUCCESSOR_FORWARD_FAILED", reason=type(exc).__name__)
+        if not stop_attempted:
+            raise
+        if schema_mutation_attempted and not schema_committed:
+            record("SUCCESSOR_RECONCILIATION_REQUIRED", reason="SCHEMA_OUTCOME_UNKNOWN")
+            raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED") from exc
+        # This callback proves no pending manager job and exact known unit bytes.
+        reconcile()
+        if schema_committed:
+            schema("check_target")
+        else:
+            schema("check_prior")
+        record("SUCCESSOR_ROLLBACK_STOP_INTENT")
+        stop()
+        verify_stopped()
+        if binding_attempted:
+            record("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+            select(False)
+        if schema_committed:
+            schema("reverse")
+            schema("check_prior")
+        record("SUCCESSOR_ROLLBACK_RELOAD_INTENT")
+        reload()
+        record("SUCCESSOR_ROLLBACK_START_INTENT")
+        start()
+        evidence = accept(False)
+        record("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence)
+        raise RuntimeError("SUCCESSOR_ROLLED_BACK") from exc
+
+
+def activate_sealed_successor(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path,
+    backup_root: Path, lock_path: Path,
+) -> str:
+    """Activate a receipt-bound sealed successor without a global cutover.
+
+    Preparation and activation have different reviewed selectors. This path
+    never creates a candidate, writes a recovery journal or clears a latch.
+    """
+    from component_release_host import (
+        _ctl, _fresh_backup, _neighbors, _protected, _record, _syncdir, _write,
+    )
+
+    _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
+    for directory in (state_root, backup_root):
+        _protected(directory, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def reviewed_check() -> None:
+            source_check()
+            _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+                  "SUCCESSOR_ACTIVATION_REQUEST_DRIFT")
+
+        reviewed_check()
+        selection, prepared = _selected_successor_preparation(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+        plan = _successor_request(prepared)
+        old_owner = _OWNERS[plan["component"]]
+        dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
+        baseline, commit = plan["baseline_commit"], plan["source_commit"]
+        old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
+        _protected(old_root, directory=True)
+        old_manifest_path = old_root / "COMPONENT_MANIFEST.json"
+        _protected(old_manifest_path)
+        prior_manifest = old_manifest_path.read_bytes()
+        template = git_bytes("show", baseline + ":" + old_owner.prior_fixture)
+        prior_unit = owner_binding(old_owner, template, old_root, dependency)
+        owner, root, files, candidate_unit = sealed_successor_plan(
+            prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+        )
+        _sealed_successor_files(old_root, {
+            "COMPONENT_MANIFEST.json": prior_manifest,
+            **{name: git_bytes("show", baseline + ":" + name)
+               for name in (old_owner.entry, *old_owner.local_sources)},
+        })
+        _sealed_successor_files(root, files)
+        receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+        _protected(receipt_path)
+        receipt = receipt_path.read_bytes()
+        _need(0 < len(receipt) <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
+        receipt_pid = json.loads(receipt)["prior_pid"]
+        _verify_successor_prepared_receipt(
+            selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+            candidate_unit=candidate_unit, prior_pid=receipt_pid,
+        )
+        old_sql = git_bytes("show", baseline + ":" + _WS_SQL_PATH)
+        new_sql = git_bytes("show", commit + ":" + _WS_SQL_PATH)
+        up, down = ws_recovery_schema_successor(old_sql, new_sql)
+        key = dep.digest(raw)
+        journal = state_root / ("successor-activation-" + key + ".jsonl")
+        backup = backup_root / ("successor-activation-" + key)
+        # No activation is replayed after an interruption. An accepted selected
+        # generation is independently read back; all other states need reconcile.
+        if journal.exists():
+            _protected(journal)
+            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            _need(events[-1]["phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+                  "SUCCESSOR_RECONCILIATION_REQUIRED")
+            _protected(backup, directory=True)
+            for name, data in (("prior.service", prior_unit),
+                               ("candidate.service", candidate_unit),
+                               ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                               ("preparation.json", receipt), ("forward.sql", up),
+                               ("reverse.sql", down)):
+                _protected(backup / name)
+                _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
+            current = _binding_unit(owner)
+            pid = int(current["MainPID"])
+            _need(pid > 0 and current["ActiveState"] == "active"
+                  and current["SubState"] == "running" and current["NeedDaemonReload"] == "no"
+                  and current["NRestarts"] == "0"
+                  and _unit_file(owner.unit_path) == candidate_unit,
+                  "SUCCESSOR_SELECTED_RUNTIME_DRIFT")
+            proc = Path("/proc") / str(pid)
+            _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                        root / owner.script_name, owner.argv)
+                  and (proc / "cwd").resolve() == root, "SUCCESSOR_SELECTED_LOADED_DRIFT")
+            dep.verify_loaded(dependency, pid)
+            _run_ws_schema_program(old_sql, new_sql, "check_target",
+                                   record=lambda phase, **kw: None)
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+
+        initial = _binding_unit(old_owner)
+        pid = int(initial["MainPID"])
+        _need(pid == receipt_pid and initial["ActiveState"] == "active"
+              and initial["SubState"] == "running" and initial["NeedDaemonReload"] == "no"
+              and initial["NRestarts"] == "0"
+              and initial["FragmentPath"] == str(old_owner.unit_path)
+              and _unit_file(old_owner.unit_path) == prior_unit,
+              "SUCCESSOR_PRIOR_PROCESS_DRIFT")
+        proc = Path("/proc") / str(pid)
+        _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                    old_root / old_owner.script_name, old_owner.argv)
+              and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
+        dep.verify_loaded(dependency, pid)
+        _binding_import(old_owner, dependency / dep._LAUNCHER,
+                        old_root / old_owner.script_name, dependency)
+        _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
+        prior_status = _next_monitor_status(old_owner)
+        release = prior_status.get("release")
+        evidence = prior_status.get("evidence")
+        _need(isinstance(release, str) and re.fullmatch(r"[a-f0-9]{40}", release) is not None
+              and isinstance(evidence, dict) and isinstance(evidence.get("units"), dict)
+              and len(evidence["units"]) == 10, "SUCCESSOR_PRIOR_OBSERVATION")
+        expected_units = set(evidence["units"])
+        _successor_observation(prior_status, release=release, expected_units=expected_units,
+                               started=time.time() - 25, previous=0, new=False)
+        for mode in ("-w", "-x"):
+            check = subprocess.run(
+                ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/test", mode,
+                 str(_RECOVERY_JOURNAL.parent)], capture_output=True, check=False, timeout=10,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            )
+            _need(check.returncode == 0, "SUCCESSOR_STATE_WRITER_PREFLIGHT")
+        fresh = _fresh_backup()
+        neighbors = _neighbors(_TRADING_SUB, (owner.unit,))
+        backup.mkdir(mode=0o700)
+        _syncdir(backup_root)
+        for name, data in (
+            ("prior.service", prior_unit), ("candidate.service", candidate_unit),
+            ("manifest.json", files["COMPONENT_MANIFEST.json"]), ("preparation.json", receipt),
+            ("forward.sql", up), ("reverse.sql", down),
+            ("backup.json", dep.canonical(fresh)), ("neighbors.json", dep.canonical(neighbors)),
+            ("prior_observation.json", dep.canonical(prior_status)),
+        ):
+            _write(backup / name, data, 0, 0o600)
+        _syncdir(backup)
+        _write(journal, dep.canonical({
+            "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
+            "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
+            "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
+            "prior_pid": pid, "backup": str(backup),
+        }) + b"\n", 0, 0o600)
+        _syncdir(state_root)
+
+        def record(phase: str, **kw: object) -> None:
+            try:
+                _record(journal, phase, **kw)
+            except Exception as exc:
+                raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
+        def check_neighbors() -> None:
+            _need(_neighbors(_TRADING_SUB, (owner.unit,)) == neighbors,
+                  "SUCCESSOR_NEIGHBOR_DRIFT")
+
+        def reconcile() -> None:
+            current = _binding_unit(owner)
+            _need(current["ActiveState"] in ("active", "inactive", "failed")
+                  and _unit_file(owner.unit_path) in (prior_unit, candidate_unit)
+                  and not any(owner.unit in line.split()
+                              for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+                  "SUCCESSOR_RECONCILIATION_REQUIRED")
+
+        def admission() -> None:
+            reviewed_check()
+            reconcile()
+            _need(_binding_unit(old_owner) == initial
+                  and _unit_file(old_owner.unit_path) == prior_unit,
+                  "SUCCESSOR_ADMISSION_DRIFT")
+            dep.verify_loaded(dependency, pid)
+            check_neighbors()
+
+        def stopped() -> None:
+            reconcile()
+            current = _binding_unit(owner)
+            _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
+                  "SUCCESSOR_STOP_UNVERIFIED")
+
+        def select(new: bool) -> None:
+            stopped()
+            desired, expected = ((candidate_unit, prior_unit) if new
+                                 else (prior_unit, candidate_unit))
+            actual = _unit_file(owner.unit_path)
+            if not new and actual == desired:
+                return  # Already proven predecessor binding; no second write.
+            _binding_replace(owner, expected, desired)
+
+        def schema(operation: str) -> str:
+            if operation in ("apply", "reverse"):
+                stopped()
+                if operation == "apply":
+                    reviewed_check()
+                    check_neighbors()
+            return _run_ws_schema_program(old_sql, new_sql, operation, record=record)
+
+        def accept(new: bool) -> dict[str, Any]:
+            expected = candidate_unit if new else prior_unit
+            selected_root = root if new else old_root
+            selected_owner = owner if new else old_owner
+            started = time.time() - 1
+            deadline = time.monotonic() + 120
+            window: float | None = None
+            selected_pid = 0
+            last, samples = 0, 0
+            while time.monotonic() < deadline:
+                time.sleep(2)
+                current = _binding_unit(selected_owner)
+                _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+                      and current["FragmentPath"] == str(selected_owner.unit_path)
+                      and _unit_file(selected_owner.unit_path) == expected,
+                      "SUCCESSOR_RUNTIME_DRIFT")
+                if current["ActiveState"] != "active" or current["SubState"] != "running":
+                    continue
+                observed = int(current["MainPID"])
+                _need(observed > 0 and selected_pid in (0, observed), "SUCCESSOR_PID_DRIFT")
+                selected_pid = observed
+                process = Path("/proc") / str(observed)
+                _need(_loaded_entry_matches((process / "cmdline").read_bytes(),
+                                            selected_root / selected_owner.script_name,
+                                            selected_owner.argv)
+                      and (process / "cwd").resolve() == selected_root,
+                      "SUCCESSOR_RUNTIME_LOADED")
+                dep.verify_loaded(dependency, observed)
+                check_neighbors()
+                try:
+                    stamp = _successor_observation(
+                        _next_monitor_status(selected_owner), release=release,
+                        expected_units=expected_units, started=started, previous=last, new=new,
+                    )
+                except RuntimeError:
+                    window, samples = None, 0
+                    continue
+                if stamp > last:
+                    samples += 1
+                    last = stamp
+                now = time.monotonic()
+                if window is None:
+                    window = now
+                if now - window >= 30 and samples >= 3:
+                    return {"pid": observed, "samples": samples, "seconds": now - window,
+                            "source_commit": commit if new else baseline,
+                            "runtime_liveness_verified": True,
+                            "runtime_behavior_verified": False}
+            raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
+
+        return _switch_prepared_successor(
+            record=record, verify_admission=admission, stop=lambda: _ctl("stop", owner.unit),
+            verify_stopped=stopped, schema=schema, select=select,
+            reload=lambda: _ctl("daemon-reload"), start=lambda: _ctl("start", owner.unit),
+            accept=accept, reconcile=reconcile,
+        )
+    finally:
+        os.close(fd)
+
+
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path) -> str:
@@ -2943,6 +3328,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         return prepare_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root, lock_path=lock_path,
+        )
+    if isinstance(selection, dict) and selection.get("operation") == "ACTIVATE_SEALED_SUCCESSOR":
+        return activate_sealed_successor(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root,
+            backup_root=backup_root, lock_path=lock_path,
         )
     members = _binding_members(raw)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
