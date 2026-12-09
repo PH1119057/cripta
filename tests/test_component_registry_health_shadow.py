@@ -146,11 +146,14 @@ def test_initial_graph_admits_only_exact_health_disposition(tmp_path):
         ("verified_status_commit", COHORT), ("activation_authority", True),
     ):
         with pytest.raises(backfill.BackfillBlocked, match="HEALTH_SHADOW"):
-            backfill.build_initial_plan(**kwargs, health_shadow=({**rows[0], field: value}, rows[1]))
+            backfill.build_initial_plan(
+                **kwargs, health_shadow=({**rows[0], field: value}, rows[1]),
+            )
     for bad in (rows[:1], rows + (rows[0],),
                 (rows[0], {**rows[1], "verified_status_commit": EXIT.source_commit}),
                 (rows[0], {**rows[1], "legacy_ready": False}),
-                (rows[0], {**rows[1], "status_observed_at": (NOW-timedelta(seconds=6)).isoformat()})):
+                (rows[0], {**rows[1], "status_observed_at":
+                           (NOW-timedelta(seconds=6)).isoformat()})):
         with pytest.raises(backfill.BackfillBlocked, match="HEALTH_SHADOW"):
             backfill.build_initial_plan(**kwargs, health_shadow=bad)
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
