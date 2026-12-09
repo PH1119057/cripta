@@ -105,7 +105,16 @@ def service_password(unit: str, role: str) -> str:
     Actual LoadCredential binding and database authentication must be
     provisioned and admitted by the release controller before deployment.
     """
-    _need(role in ("cripta_registry_entry_main", "cripta_registry_entry_sub"), "SECRET_ROLE")
+    allowed = {
+        "cripta_registry_entry_main": {"cripta-universal-entry-consumer.service"},
+        "cripta_registry_entry_sub": {
+            "cripta-universal-entry-consumer@ta-853ac5fcd58185697396d33cd57459fa.service",
+        },
+        "cripta_registry_gateway": {
+            "cripta-dashboard.service", "cripta-gateway-prearm@evidence.service",
+        },
+    }
+    _need(unit in allowed.get(role, set()), "SECRET_ROLE")
     directory = Path("/run/credentials") / unit
     _need(os.environ.get("CREDENTIALS_DIRECTORY") == str(directory), "SECRET_SCOPE")
     cgroup = Path("/proc/self/cgroup").read_text()
