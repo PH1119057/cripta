@@ -329,3 +329,145 @@ def test_postgres_nowait_retry_releases_partial_locks(monkeypatch):
                 blocker.execute("ROLLBACK")
             for name in (a, b):
                 conn.execute(sql.SQL("DROP TABLE {}").format(name))
+
+
+def test_postgres_mode_reference_gin_proof(capsys):
+    """Test-only proposal: no production DDL, no changed retention classification."""
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    from time import monotonic
+    import json
+
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_MODE_INDEX_PROOF"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database(), current_user, "
+                            "current_setting('server_version_num')::int").fetchone()[:2] == (
+            "cripta", "postgres")
+        version = conn.execute("SHOW server_version_num").fetchone()[0]
+        assert 160000 <= int(version) < 170000
+        # Private test objects exist only in this disposable CI transaction.
+        conn.execute("SET LOCAL statement_timeout='90s'")
+        conn.execute("SET LOCAL lock_timeout='3s'")
+        conn.execute("SET LOCAL jit=off")
+        conn.execute("CREATE SCHEMA retention_mode_index_fixture")
+        conn.execute("""
+            CREATE FUNCTION retention_mode_index_fixture.exact_ref_values(refs jsonb)
+            RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+            SET search_path=pg_catalog AS $func$
+              SELECT ARRAY(SELECT v.value
+                           FROM pg_catalog.jsonb_each_text(refs) v
+                           WHERE v.value IS NOT NULL
+                           ORDER BY v.key COLLATE "C")
+            $func$
+        """)
+        fn = "retention_mode_index_fixture.exact_ref_values"
+        table = "retention_mode_index_fixture.parents"
+        conn.execute(f"""CREATE TABLE {table} (
+            id bigint PRIMARY KEY, refs jsonb NOT NULL
+            CHECK (jsonb_typeof(refs)='object'), padding text NOT NULL)""")
+        # Approximate reference cardinality, not a copy of production rows.
+        def insert_batch(start, end):
+            conn.execute(f"""
+                INSERT INTO {table}
+                SELECT n, jsonb_build_object('LTC', 'mode-'||md5(n::text),
+                    'wrong_key', 'mode-'||md5((n+1000000)::text),
+                    'third', 'mode-'||md5((n+2000000)::text)),
+                    repeat('x',512)
+                FROM generate_series(%s,%s) n
+            """, (start, end))
+
+        insert_batch(1, 300000)
+        fixture = [
+            {"arbitrary": "keep", "duplicate": "keep", "null": None},
+            {"number": 42, "bool": True, "array": [1, 2], "object": {"x": 3}},
+            {"escaped": 'a"b', "empty": "", "literal_null": "null"},
+            {},
+        ]
+        for i, obj in enumerate(fixture):
+            conn.execute(f"INSERT INTO {table} VALUES (%s,%s::jsonb,'')",
+                         (-i-1, json.dumps(obj)))
+        conn.execute(f"ANALYZE {table}")
+        wanted = ["keep", "42", "true", "[1, 2]", '{"x": 3}', 'a"b',
+                  "", "null", "absent", None]
+        wanted.extend(row[0] for row in conn.execute(
+            "SELECT 'mode-'||md5(n::text) FROM generate_series(100,123) n"
+        ).fetchall())
+        old = f"""SELECT DISTINCT v.value FROM {table} g
+            CROSS JOIN LATERAL jsonb_each_text(g.refs) v
+            WHERE v.value=ANY(%s::text[]) ORDER BY 1"""
+        new = f"""SELECT DISTINCT v.value FROM {table} g
+            CROSS JOIN LATERAL jsonb_each_text(g.refs) v
+            WHERE {fn}(g.refs) && %s::text[]
+            AND v.value=ANY(%s::text[]) ORDER BY 1"""
+
+        def measured(sql, args):
+            start = monotonic()
+            result = conn.execute(sql, args).fetchall()
+            return result, monotonic()-start
+
+        original, old_s = measured(old, (wanted,))
+        assert len(original) == 32
+        assert ("absent",) not in original and (None,) not in original
+
+        start = monotonic()
+        insert_batch(300001, 310000)
+        plain_insert = monotonic()-start
+        start = monotonic()
+        conn.execute(f"CREATE INDEX mode_refs_gin ON {table} USING gin ({fn}(refs))")
+        build_s = monotonic()-start
+        conn.execute(f"ANALYZE {table}")
+        indexed, new_s = measured(new, (wanted, wanted))
+        assert indexed == original
+        explain = conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+new,
+                               (wanted, wanted)).fetchone()[0][0]
+
+        def uses_index(node):
+            return (node.get("Index Name") == "mode_refs_gin"
+                    or any(uses_index(p) for p in node.get("Plans", [])))
+
+        assert uses_index(explain["Plan"])
+        start = monotonic()
+        insert_batch(310001, 320000)
+        indexed_insert = monotonic()-start
+        # Real indexed writes and rollbacks must not create false negatives.
+        conn.execute(f"INSERT INTO {table} VALUES (-10,'{{\"x\":\"new_ref\"}}','')")
+        extra = wanted+["new_ref"]
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        assert ("new_ref",) in conn.execute(new, (extra, extra)).fetchall()
+        conn.execute(f"UPDATE {table} SET refs='{{\"x\":\"replacement\"}}' WHERE id=-10")
+        extra.append("replacement")
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        assert ("new_ref",) not in conn.execute(new, (extra, extra)).fetchall()
+        assert ("replacement",) in conn.execute(new, (extra, extra)).fetchall()
+        with pytest.raises(RuntimeError, match="ROLLBACK_PARENT"), conn.transaction():
+            conn.execute(f"DELETE FROM {table} WHERE id=-10")
+            assert ("replacement",) not in conn.execute(new, (extra, extra)).fetchall()
+            raise RuntimeError("ROLLBACK_PARENT")
+        assert ("replacement",) in conn.execute(new, (extra, extra)).fetchall()
+        conn.execute(f"DELETE FROM {table} WHERE id=-10")
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        index_bytes, heap_bytes = conn.execute(
+            "SELECT pg_relation_size('retention_mode_index_fixture.mode_refs_gin'),"
+            "pg_relation_size('retention_mode_index_fixture.parents')"
+        ).fetchone()
+        with capsys.disabled():
+            print("MODE_GIN_PROOF", json.dumps({
+                "server_version": version, "synthetic_parents": 320004,
+                "matches": len(original), "full_scan_seconds": round(old_s, 6),
+                "indexed_seconds": round(new_s, 6), "index_build_seconds": round(build_s, 6),
+                "plain_insert_10000_seconds": round(plain_insert, 6),
+                "indexed_insert_10000_seconds": round(indexed_insert, 6),
+                "heap_bytes": heap_bytes, "index_bytes": index_bytes,
+                "index_used": True, "exact_equal": True,
+            }), flush=True)
+        raise RuntimeError("ROLLBACK_MODE_INDEX_PROOF")
