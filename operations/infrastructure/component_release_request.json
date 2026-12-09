@@ -1,16 +1,10 @@
 {
   "schema_version": 6,
-  "operation": "BIND_SEALED_DEPENDENCY_GATEWAY",
-  "component": "GATEWAY",
-  "source_commit": "1e032a3c050a6757df4f2e3ace714c47b5289c0a",
-  "prior_commit": "a0a9eca0b68fd62c63fe2fae72674cd5052cab1a",
-  "cohort": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+  "operation": "PREPARE_SEALED_SUCCESSOR",
+  "component": "RUNTIME_RECOVERY_SUPERVISOR",
+  "source_commit": "3b92e968d4038e21c85bfdcaffcf0b10a4547974",
+  "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "source_sha256": "f0564e05dad161c41ce2836f9e97ca734baea0ebfc3163a2bdab57e94aff1a98",
-  "manifest_sha256": "0f85263a13c8bc883b0b2b13ba482e51b1f0d068d587c6cb19152dc453c979e4",
-  "prior_unit_sha256": "8f860fae2a543a14fe0fd70e16605f9dc6ae0fc78483d154abdd8437d0625c5b",
-  "prior_prearm_unit_sha256": "d26ccfe2a4198f9499f5542a551824412e44b40a2bdb9540f5afb9f432ba2201",
-  "prior_operator_sha256": "60cd5df291c1af2b84fe591b8a15b3f5ee610f432625713613f1185c9f90734c",
-  "prior_deploy_sha256": "1d9d5c978f176e72fca068eaa10d77073d2b603bacb08afd9378ad396f04aa6c",
-  "restart_python_sha256": "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
+  "prior_manifest_sha256": "077dbf57dc65db9d685eca44005d885047e4c45889ab815f6e7a12705566d190",
+  "prior_unit_sha256": "f722e26dd933df5c7efa2975e43f933f36a5f16462f9f567229d019e52b7f114"
 }

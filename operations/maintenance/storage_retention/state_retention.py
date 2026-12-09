@@ -38,6 +38,59 @@ CAPACITY_TRIGGER_FUNCTION = (
     "END;\n$function$\n"
 )
 
+# The consumer accepts only the exact reviewed additive CORE migration #1045.
+# This fixed helper is also the dependency required by the scoped table dump
+# when restoring into the isolated archive validation cluster.
+MODE_REF_FUNCTION_BODY = (
+    'SELECT ARRAY(SELECT v.value FROM pg_catalog.jsonb_each_text(refs) AS v '
+    'WHERE v.value IS NOT NULL ORDER BY v.key COLLATE "C")'
+)
+MODE_REF_FUNCTION_DDL = (
+    "CREATE FUNCTION runtime.position_mode_ref_values_v1(refs jsonb) "
+    "RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE "
+    "SET search_path = pg_catalog AS $body$"+MODE_REF_FUNCTION_BODY+"$body$"
+)
+MODE_REF_INDEX_DEF = (
+    "CREATE INDEX ix_account_state_generations_mode_ref_values_v1 "
+    "ON runtime.account_state_generations USING gin "
+    "(runtime.position_mode_ref_values_v1(position_mode_refs))"
+)
+MODE_REF_INDEX_SQL = f"""
+    WITH objects AS (
+        SELECT to_regprocedure('runtime.position_mode_ref_values_v1(jsonb)') AS fn,
+               to_regclass('runtime.ix_account_state_generations_mode_ref_values_v1') AS idx,
+               to_regclass('runtime.account_state_generations') AS target
+    )
+    SELECT CASE WHEN fn IS NULL AND idx IS NULL THEN 'ABSENT'
+        WHEN EXISTS (
+            SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid=p.prolang
+             WHERE p.oid=fn AND pg_get_userbyid(p.proowner)='postgres'
+               AND p.prokind='f' AND l.lanname='sql'
+               AND p.prorettype='text[]'::regtype AND NOT p.proretset
+               AND p.proargnames=ARRAY['refs']::text[]
+               AND p.provolatile='i' AND p.proparallel='s' AND p.proisstrict
+               AND NOT p.prosecdef AND NOT p.proleakproof
+               AND p.proconfig=ARRAY['search_path=pg_catalog']::text[]
+               AND p.proacl IS NULL
+               AND p.prosrc=$body${MODE_REF_FUNCTION_BODY}$body$
+        ) AND EXISTS (
+            SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+             WHERE i.indexrelid=idx AND i.indrelid=target AND NOT i.indisunique
+               AND pg_get_userbyid(c.relowner)='postgres'
+               AND i.indisvalid AND i.indisready AND i.indislive
+               AND pg_get_indexdef(i.indexrelid)=$definition${MODE_REF_INDEX_DEF}$definition$
+        ) AND EXISTS (
+            SELECT 1 FROM pg_attribute WHERE attrelid=target
+              AND attname='position_mode_refs' AND NOT attisdropped
+              AND atttypid='jsonb'::regtype AND attnotnull
+        ) AND EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conrelid=target
+              AND contype='c' AND convalidated
+              AND pg_get_constraintdef(oid)=
+                  'CHECK ((jsonb_typeof(position_mode_refs) = ''object''::text))'
+        ) THEN 'EXACT' ELSE 'DRIFT' END FROM objects
+"""
+
 
 @dataclass(frozen=True)
 class Spec:
@@ -167,7 +220,14 @@ def parameters(family: str, cutoff: datetime, before: datetime, limit: int,
     return params
 
 
-def page_sql(family: str, *, keyset: bool = False) -> str:
+def mode_reference_index(connection: Any) -> bool:
+    row = connection.execute(MODE_REF_INDEX_SQL).fetchone()
+    require(row in (("ABSENT",), ("EXACT",)), "STATE_RETENTION_MODE_INDEX_DRIFT")
+    return row == ("EXACT",)
+
+
+def page_sql(family: str, *, keyset: bool = False, indexed_mode: bool = False) -> str:
+    require(not indexed_mode or family == "mode", "STATE_RETENTION_MODE_INDEX_SCOPE")
     spec = SPECS[family]
     pins = " UNION ".join(
         f"SELECT {column} AS id FROM {table} WHERE {column} IS NOT NULL"
@@ -192,13 +252,19 @@ def page_sql(family: str, *, keyset: bool = False) -> str:
     if family == "mode":
         # Still-retained parent generations own their exact mode proof IDs.
         # Scan once per bounded page, not once for every candidate.
-        # Production may time out until superseded parents have been retired.
-        # Never replace this with a guessed time window or treat timeout as empty.
+        # The expression-index overlap is a necessary prefilter, not a
+        # replacement for the exact original equality. All parent keys and
+        # identities remain covered, including parents without proven identity.
         pins += """
           UNION SELECT v.value FROM runtime.account_state_generations g
             CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
             JOIN page p ON p.position_mode_state_ref=v.value
         """
+        if indexed_mode:
+            pins += """
+            WHERE runtime.position_mode_ref_values_v1(g.position_mode_refs)
+                  && ARRAY(SELECT position_mode_state_ref FROM page)
+            """
     columns = ("trading_account_id", "account_connector_id", *spec.scope_columns)
     scope_columns = ",".join(columns)
     scope_join = " AND ".join(f"l.{col} IS NOT DISTINCT FROM x.{col}" for col in columns)
@@ -249,7 +315,9 @@ def make_batch(connection: Any, family: str, *, cutoff: datetime, before: dateti
                limit: int, instrument: str | None = None,
                before_id: str | None = None) -> tuple[Batch, list[tuple]]:
     params = parameters(family, cutoff, before, limit, instrument, before_id)
-    rows = connection.execute(page_sql(family, keyset=before_id is not None), params).fetchall()
+    indexed_mode = family == "mode" and mode_reference_index(connection)
+    rows = connection.execute(page_sql(
+        family, keyset=before_id is not None, indexed_mode=indexed_mode), params).fetchall()
     require(len(rows) <= limit and len({r[0] for r in rows}) == len(rows),
             "STATE_RETENTION_PAGE_DRIFT")
     # Preserve both page boundaries; do not delete the latest tied timestamp

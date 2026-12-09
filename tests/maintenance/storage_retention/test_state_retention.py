@@ -79,7 +79,8 @@ def test_postgres_parent_and_direct_pin_selection():
                      "generation_id text PRIMARY KEY,started_at timestamptz,"
                      "completed_at timestamptz,account_ref text,state text,reason text,"
                      "error text,positions_count int,active_orders_count int,"
-                     "position_mode_refs jsonb," + common + ")")
+                     "position_mode_refs jsonb NOT NULL "
+                     "CHECK(jsonb_typeof(position_mode_refs)='object')," + common + ")")
         conn.execute("CREATE TABLE dispatcher_v2.trading_capacity_snapshots("
                      "capacity_snapshot_id text PRIMARY KEY,observed_at timestamptz,"
                      "created_at timestamptz,source_account_ref text,data_quality text,"
@@ -206,6 +207,34 @@ def test_postgres_parent_and_direct_pin_selection():
                 generations[4], generations[3], generations[2], generations[1],
             ]
             raise RuntimeError("ROLLBACK_GENERATION_TIE")
+        # Test the complete Mode query and existing locked-delete path,
+        # not just the isolated array lookup. Neither missing nor malformed
+        # index dependencies may silently omit a protected reference.
+        mode_params = M.parameters("mode", cutoff, cutoff, 100, "LTCUSDT")
+        assert not M.mode_reference_index(conn)
+        old_mode = conn.execute(M.page_sql("mode"), mode_params).fetchall()
+        conn.execute(M.MODE_REF_FUNCTION_DDL)
+        with pytest.raises(RuntimeError, match="STATE_RETENTION_MODE_INDEX_DRIFT"):
+            M.mode_reference_index(conn)
+        conn.execute(M.MODE_REF_INDEX_DEF)
+        assert M.mode_reference_index(conn)
+        assert conn.execute(M.page_sql("mode", indexed_mode=True),
+                            mode_params).fetchall() == old_mode
+        with pytest.raises(RuntimeError, match="ROLLBACK_LEGACY_PARENT"), conn.transaction():
+            at = datetime.fromtimestamp(300, UTC)
+            conn.execute(
+                "INSERT INTO runtime.account_state_generations VALUES("
+                "%s,%s,%s,'OTHER','FAILED','legacy','',0,0,%s::jsonb,"
+                "NULL,NULL,'LEGACY_UNKNOWN')",
+                ('legacy-parent', at, at, '{"UNRELATED_KEY":"m2"}'))
+            legacy = conn.execute(M.page_sql("mode"), mode_params).fetchall()
+            assert conn.execute(M.page_sql("mode", indexed_mode=True),
+                                mode_params).fetchall() == legacy
+            assert next(r[3] for r in legacy if r[0] == "m2") is False
+            batch, _ = M.make_batch(conn, "mode", cutoff=cutoff, before=cutoff,
+                                    limit=100, instrument="LTCUSDT")
+            assert "m2" not in batch.candidate_ids
+            raise RuntimeError("ROLLBACK_LEGACY_PARENT")
         for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):
@@ -329,3 +358,291 @@ def test_postgres_nowait_retry_releases_partial_locks(monkeypatch):
                 blocker.execute("ROLLBACK")
             for name in (a, b):
                 conn.execute(sql.SQL("DROP TABLE {}").format(name))
+
+
+def test_postgres_mode_reference_gin_proof(capsys):
+    """Test-only proposal: no production DDL, no changed retention classification."""
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import json
+    from time import monotonic
+
+    import psycopg
+
+    with (
+        psycopg.connect(dsn, autocommit=True) as conn,
+        pytest.raises(RuntimeError, match="ROLLBACK_MODE_INDEX_PROOF"),
+        conn.transaction(),
+    ):
+        assert conn.execute("SELECT current_database(), current_user, "
+                            "current_setting('server_version_num')::int").fetchone()[:2] == (
+            "cripta", "postgres")
+        version = conn.execute("SHOW server_version_num").fetchone()[0]
+        assert 160000 <= int(version) < 170000
+        # Private test objects exist only in this disposable CI transaction.
+        conn.execute("SET LOCAL statement_timeout='90s'")
+        conn.execute("SET LOCAL lock_timeout='3s'")
+        conn.execute("SET LOCAL jit=off")
+        conn.execute("CREATE SCHEMA retention_mode_index_fixture")
+        conn.execute("""
+            CREATE FUNCTION retention_mode_index_fixture.exact_ref_values(refs jsonb)
+            RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+            SET search_path=pg_catalog AS $func$
+              SELECT ARRAY(SELECT v.value
+                           FROM pg_catalog.jsonb_each_text(refs) v
+                           WHERE v.value IS NOT NULL
+                           ORDER BY v.key COLLATE "C")
+            $func$
+        """)
+        fn = "retention_mode_index_fixture.exact_ref_values"
+        table = "retention_mode_index_fixture.parents"
+        conn.execute(f"""CREATE TABLE {table} (
+            id bigint PRIMARY KEY, refs jsonb NOT NULL
+            CHECK (jsonb_typeof(refs)='object'), padding text NOT NULL)""")
+        # Approximate reference cardinality, not a copy of production rows.
+        def insert_batch(start, end):
+            conn.execute(f"""
+                INSERT INTO {table}
+                SELECT n, jsonb_build_object('LTC', 'mode-'||md5(n::text),
+                    'wrong_key', 'mode-'||md5((n+1000000)::text),
+                    'third', 'mode-'||md5((n+2000000)::text)),
+                    repeat('x',512)
+                FROM generate_series(%s,%s) n
+            """, (start, end))
+
+        def generation_batch(start, end):
+            # Production's COLLECTING -> COMPLETE shape: insert an empty object,
+            # then publish the exact refs by UPDATE in a separate statement.
+            conn.execute(f"""
+                INSERT INTO {table}
+                SELECT n, '{{}}'::jsonb, repeat('x',512)
+                FROM generate_series(%s,%s) n
+            """, (start, end))
+            conn.execute(f"""
+                UPDATE {table}
+                   SET refs=jsonb_build_object('LTC', 'mode-'||md5(id::text),
+                       'wrong_key', 'mode-'||md5((id+1000000)::text),
+                       'third', 'mode-'||md5((id+2000000)::text))
+                 WHERE id BETWEEN %s AND %s
+            """, (start, end))
+
+        insert_batch(1, 300000)
+        fixture = [
+            {"arbitrary": "keep", "duplicate": "keep", "null": None},
+            {"number": 42, "bool": True, "array": [1, 2], "object": {"x": 3}},
+            {"escaped": 'a"b', "empty": "", "literal_null": "null"},
+            {},
+        ]
+        for i, obj in enumerate(fixture):
+            conn.execute(f"INSERT INTO {table} VALUES (%s,%s::jsonb,'')",
+                         (-i-1, json.dumps(obj)))
+        conn.execute(f"ANALYZE {table}")
+        wanted = ["keep", "42", "true", "[1, 2]", '{"x": 3}', 'a"b',
+                  "", "null", "absent", None]
+        wanted.extend(row[0] for row in conn.execute(
+            "SELECT 'mode-'||md5(n::text) FROM generate_series(100,123) n"
+        ).fetchall())
+        old = f"""SELECT DISTINCT v.value FROM {table} g
+            CROSS JOIN LATERAL jsonb_each_text(g.refs) v
+            WHERE v.value=ANY(%s::text[]) ORDER BY 1"""
+        new = f"""SELECT DISTINCT v.value FROM {table} g
+            CROSS JOIN LATERAL jsonb_each_text(g.refs) v
+            WHERE {fn}(g.refs) && %s::text[]
+            AND v.value=ANY(%s::text[]) ORDER BY 1"""
+
+        def measured(sql, args):
+            start = monotonic()
+            result = conn.execute(sql, args).fetchall()
+            return result, monotonic()-start
+
+        original, old_s = measured(old, (wanted,))
+        assert len(original) == 32
+        assert ("absent",) not in original and (None,) not in original
+
+        start = monotonic()
+        generation_batch(300001, 310000)
+        plain_insert = monotonic()-start
+        start = monotonic()
+        conn.execute(f"CREATE INDEX mode_refs_gin ON {table} USING gin ({fn}(refs))")
+        build_s = monotonic()-start
+        conn.execute(f"ANALYZE {table}")
+        indexed, new_s = measured(new, (wanted, wanted))
+        assert indexed == original
+        explain = conn.execute("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+new,
+                               (wanted, wanted)).fetchone()[0][0]
+
+        def uses_index(node):
+            return (node.get("Index Name") == "mode_refs_gin"
+                    or any(uses_index(p) for p in node.get("Plans", [])))
+
+        assert uses_index(explain["Plan"])
+        start = monotonic()
+        generation_batch(310001, 320000)
+        indexed_insert = monotonic()-start
+        post_write_rows, post_write_s = measured(new, (wanted, wanted))
+        assert post_write_rows == original
+        # Real indexed writes and rollbacks must not create false negatives.
+        conn.execute(f"INSERT INTO {table} VALUES (-10,'{{\"x\":\"new_ref\"}}','')")
+        extra = wanted+["new_ref"]
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        assert ("new_ref",) in conn.execute(new, (extra, extra)).fetchall()
+        conn.execute(f"UPDATE {table} SET refs='{{\"x\":\"replacement\"}}' WHERE id=-10")
+        extra.append("replacement")
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        assert ("new_ref",) not in conn.execute(new, (extra, extra)).fetchall()
+        assert ("replacement",) in conn.execute(new, (extra, extra)).fetchall()
+        with pytest.raises(RuntimeError, match="ROLLBACK_PARENT"), conn.transaction():
+            conn.execute(f"DELETE FROM {table} WHERE id=-10")
+            assert ("replacement",) not in conn.execute(new, (extra, extra)).fetchall()
+            raise RuntimeError("ROLLBACK_PARENT")
+        assert ("replacement",) in conn.execute(new, (extra, extra)).fetchall()
+        conn.execute(f"DELETE FROM {table} WHERE id=-10")
+        assert conn.execute(new, (extra, extra)).fetchall() == conn.execute(
+            old, (extra,)).fetchall()
+        index_bytes, heap_bytes = conn.execute(
+            "SELECT pg_relation_size('retention_mode_index_fixture.mode_refs_gin'),"
+            "pg_relation_size('retention_mode_index_fixture.parents')"
+        ).fetchone()
+        with capsys.disabled():
+            print("MODE_GIN_PROOF", json.dumps({
+                "server_version": version, "synthetic_parents": 320004,
+                "matches": len(original), "full_scan_seconds": round(old_s, 6),
+                "indexed_seconds": round(new_s, 6), "index_build_seconds": round(build_s, 6),
+                "plain_begin_complete_10000_seconds": round(plain_insert, 6),
+                "indexed_begin_complete_10000_seconds": round(indexed_insert, 6),
+                "indexed_after_write_seconds": round(post_write_s, 6),
+                "heap_bytes": heap_bytes, "index_bytes": index_bytes,
+                "index_used": True, "exact_equal": True,
+            }), flush=True)
+        raise RuntimeError("ROLLBACK_MODE_INDEX_PROOF")
+
+
+def test_postgres_mode_index_concurrent_build_and_rollback(capsys):
+    """Actual online index lifecycle with a non-owner fixture writer."""
+    dsn = os.environ.get("CRIPTA_RETENTION_INTEGRATION_DSN")
+    if not dsn:
+        pytest.skip("disposable PostgreSQL CI required")
+    assert os.environ.get("GITHUB_ACTIONS") == "true"
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from time import monotonic, sleep
+
+    import psycopg
+
+    schema = "retention_mode_online_fixture"
+    table = schema+".parents"
+    fn = schema+".exact_ref_values"
+    index = schema+".mode_refs_gin"
+    role = "retention_mode_ci_writer"
+    with (
+        psycopg.connect(dsn, autocommit=True) as admin,
+        psycopg.connect(dsn, autocommit=True) as writer,
+        psycopg.connect(dsn, autocommit=True) as observer,
+    ):
+        assert admin.execute("SELECT current_database(),current_user").fetchone() == (
+            "cripta", "postgres")
+        assert 160000 <= int(admin.execute("SHOW server_version_num").fetchone()[0]) < 170000
+        admin.execute("CREATE SCHEMA "+schema)
+        admin.execute("CREATE ROLE "+role+" NOLOGIN NOSUPERUSER")
+        try:
+            admin.execute(f"""
+                CREATE TABLE {table}(id bigint PRIMARY KEY, refs jsonb NOT NULL
+                    CHECK(jsonb_typeof(refs)='object'))
+            """)
+            admin.execute(f"""
+                CREATE FUNCTION {fn}(refs jsonb)
+                RETURNS text[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+                SET search_path=pg_catalog AS $func$
+                    SELECT ARRAY(SELECT v.value FROM pg_catalog.jsonb_each_text(refs) v
+                                 WHERE v.value IS NOT NULL ORDER BY v.key COLLATE "C")
+                $func$
+            """)
+            admin.execute(f"GRANT USAGE ON SCHEMA {schema} TO {role}")
+            admin.execute(f"GRANT SELECT,INSERT,UPDATE ON {table} TO {role}")
+            admin.execute(f"INSERT INTO {table} SELECT n,jsonb_build_object('x',md5(n::text)) "
+                          "FROM generate_series(1,10000) n")
+            writer.execute("SET ROLE "+role)
+            assert writer.execute("SELECT current_user").fetchone() == (role,)
+            assert writer.execute(f"SELECT has_table_privilege(current_user,'{table}',"
+                                  "'DELETE')").fetchone() == (False,)
+            writer.execute("SET statement_timeout='10s'")
+            writer.execute("BEGIN")
+            writer.execute(f"INSERT INTO {table} VALUES(10001,'{{}}')")
+            # Index builds must not require a stop of ordinary writers.
+            def build():
+                with psycopg.connect(dsn, autocommit=True) as builder:
+                    builder.execute("SET application_name='retention_mode_ci_builder'")
+                    builder.execute("SET statement_timeout='25s'")
+                    builder.execute("SET lock_timeout='15s'")
+                    builder.execute(
+                        f"CREATE INDEX CONCURRENTLY mode_refs_gin ON {table} "
+                        f"USING gin ({fn}(refs))")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(build)
+                try:
+                    deadline = monotonic()+8
+                    while monotonic()<deadline:
+                        progress = observer.execute(
+                            "SELECT EXISTS(SELECT 1 FROM pg_stat_progress_create_index "
+                            "WHERE relid=%s::regclass)", (table,)).fetchone()[0]
+                        if progress:
+                            break
+                        if future.done():
+                            future.result()
+                            raise AssertionError("build did not overlap writer")
+                        sleep(.05)
+                    else:
+                        raise AssertionError("concurrent build not observed")
+                    # Writer is still in its original transaction. A completing
+                    # UPDATE must work while the concurrent index build waits.
+                    start = monotonic()
+                    writer.execute(f"UPDATE {table} SET refs=jsonb_build_object("
+                                   "'arbitrary_key','during_build') WHERE id=10001")
+                    writer.execute("COMMIT")
+                    writer_s = monotonic()-start
+                finally:
+                    if writer.info.transaction_status != 0:
+                        writer.execute("ROLLBACK")
+                future.result(timeout=30)
+            assert admin.execute(
+                "SELECT indisvalid,indisready,indislive FROM pg_index "
+                "WHERE indexrelid=%s::regclass", (index,)).fetchone() == (True,True,True)
+            writer.execute(f"INSERT INTO {table} VALUES(10002,'{{}}')")
+            writer.execute(f"UPDATE {table} SET refs=jsonb_build_object('x','after_build') "
+                           "WHERE id=10002")
+            # Execute exactly as non-owner after migration.
+            rows = writer.execute(f"SELECT id FROM {table} WHERE {fn}(refs) "
+                                  "&& ARRAY['during_build','after_build'] ORDER BY id").fetchall()
+            assert rows == [(10001,), (10002,)]
+            before = admin.execute(f"SELECT count(*) FROM {table}").fetchone()
+            admin.execute("SET lock_timeout='3s'")
+            admin.execute("SET statement_timeout='25s'")
+            admin.execute("DROP INDEX CONCURRENTLY "+index)
+            assert admin.execute("SELECT to_regclass(%s)", (index,)).fetchone() == (None,)
+            admin.execute("DROP FUNCTION "+fn+"(jsonb)")
+            assert admin.execute(f"SELECT count(*) FROM {table}").fetchone() == before
+            writer.execute(f"INSERT INTO {table} VALUES(10003,'{{}}')")
+            writer.execute(f"UPDATE {table} SET refs=jsonb_build_object('x','after_rollback') "
+                           "WHERE id=10003")
+            assert admin.execute(f"SELECT refs FROM {table} WHERE id=10003").fetchone() == (
+                {"x":"after_rollback"},)
+            with capsys.disabled():
+                print("MODE_GIN_ONLINE_PROOF", json.dumps({
+                    "concurrent_create": True, "writer_during_build": True,
+                    "writer_complete_commit_seconds": round(writer_s,6),
+                    "index_valid_ready_live": True, "restricted_writer": True,
+                    "concurrent_drop": True, "rows_preserved": before[0],
+                    "writer_after_rollback": True,
+                }), flush=True)
+        finally:
+            if writer.info.transaction_status != 0:
+                writer.execute("ROLLBACK")
+            writer.execute("RESET ROLE")
+            admin.execute(f"DROP TABLE IF EXISTS {table}")
+            admin.execute(f"DROP FUNCTION IF EXISTS {fn}(jsonb)")
+            admin.execute("DROP SCHEMA "+schema)
+            admin.execute("DROP ROLE "+role)
