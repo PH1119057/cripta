@@ -183,6 +183,7 @@ def unpack_payload(raw: bytes) -> dict[str, dict]:
 def read_pack(path: Path) -> dict[str, dict]:
     match = PACK_NAME.fullmatch(path.name)
     need(match is not None and not path.is_symlink(), 'ROLLING_PACK_NAME')
+    assert match is not None
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         st = os.fstat(stream.fileno())

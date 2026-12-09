@@ -87,14 +87,16 @@ def lifecycle_review(archive_root: Path, ledger_root: Path) -> dict:
                 fd = os.open('rolling.dump', flags, dir_fd=dfd)
                 try:
                     size = archive_evidence.file_identity(fd)[2]
-                    sha = archive_evidence.hash_fd(fd)
+                    # Inventory is advisory and runs under the host lock.
+                    # A separate retirement proof must hash the full dump.
+                    sha = proof['archive_sha256']
                     archive_evidence.validate_rolling_restore(proof, sha, size)
                 finally:
                     os.close(fd)
             finally:
                 os.close(dfd)
             items.append({'directory': str(path), 'archive_sha256': sha, 'bytes': size,
-                          'references': refs.get(sha, 0),
+                          'references': refs.get(sha, 0), 'dump_hash_status': 'NOT_RECHECKED',
                           'status': ('PROTECTED_REFERENCE' if refs.get(sha, 0)
                                      else 'RETIREMENT_REVIEW_REQUIRED'),
                           'authorized': False})

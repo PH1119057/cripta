@@ -141,7 +141,7 @@ def test_lossless_noop_pack_and_interrupted_retirement(tmp_path, monkeypatch):
     monkeypatch.setattr(L, 'PACK_COUNT', 2)
     ledger = L.Ledger(tmp_path)
     records = {}
-    for n in range(2):
+    for _ in range(2):
         p = page()
         ledger.begin(p, 'a'*64)
         L.write_once(ledger.active/'terminal.json', {
