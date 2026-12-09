@@ -790,3 +790,32 @@ def test_observer_recovery_rejects_unreviewed_prior_policy(mutation):
         runtime.observer_recovery_successor_binding(
             mutation(_observer_recovery_prior_unit(baseline, digest)), baseline, target, digest,
         )
+
+def test_observer_recovery_manager_requires_atomic_policy_readback():
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    old = _observer_recovery_prior_unit(baseline, digest)
+    new = runtime.observer_recovery_successor_binding(old, baseline, target, digest)
+    fields = {
+        "RestartPreventExitStatus": "42 44", "Restart": "on-failure",
+        "RestartUSec": "5s", "StartLimitIntervalUSec": "5min", "StartLimitBurst": "3",
+        "NeedDaemonReload": "no", "DropInPaths": "",
+    }
+    for line in new.decode().splitlines():
+        if line.startswith("WorkingDirectory="):
+            fields["WorkingDirectory"] = line.split("=", 1)[1]
+        if line.startswith("ExecStart="):
+            cmd = line.split("=", 1)[1]
+            fields["ExecStart"] = (
+                "{ path=" + cmd.split(" ", 1)[0] + " ; argv[]=" + cmd
+                + " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0"
+                + " ; code=(null) ; status=0/0 }"
+            )
+    assert runtime.observer_recovery_manager_matches(fields, new)
+    assert not runtime.observer_recovery_manager_matches(fields, old)
+    for key, value in (
+        ("RestartPreventExitStatus", "42"), ("Restart", "always"),
+        ("StartLimitBurst", "999"), ("StartLimitIntervalUSec", "0"),
+        ("NeedDaemonReload", "yes"), ("DropInPaths", "/unreviewed.conf"),
+        ("RestartUSec", "0"), ("WorkingDirectory", "/wrong"),
+    ):
+        assert not runtime.observer_recovery_manager_matches({**fields, key: value}, new)
