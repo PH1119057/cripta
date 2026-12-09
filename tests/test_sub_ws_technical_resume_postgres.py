@@ -302,8 +302,26 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
             (signature,),
         ).fetchone()
 
+    # Test-only fixture: _db() admits exactly cripta_integration, and the
+    # enclosing SERIALIZABLE transaction is always rolled back. First prove
+    # the enabled-gate rejection, then establish the disarmed test case.
+    assert disposable.execute("SELECT current_database()").fetchone() == (
+        "cripta_integration",
+    )
+    disposable.execute("UPDATE control.execution_gates SET enabled=1 WHERE mode='mainnet'")
+    with (
+        pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FINANCIAL_STATE"),
+        disposable.transaction(),
+    ):
+        disposable.execute(down)
+    disposable.execute("UPDATE control.execution_gates SET enabled=0 WHERE mode='mainnet'")
+    assert disposable.execute(
+        """SELECT (SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled),
+                  (SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
+                  (SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE')"""
+    ).fetchone() == (0, 0, 0)
     initial = snapshot()
-    assert initial is not None
+    assert initial is not None and initial[-1] == 0
     # CI bootstrap has the current migration already installed. Prove a
     # complete down/up roundtrip and preservation of existing rows and OID.
     disposable.execute(down)
