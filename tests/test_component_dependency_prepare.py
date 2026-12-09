@@ -2208,3 +2208,62 @@ def test_exact_old_pre_mutation_client_failure_has_one_reviewed_repair_path(tmp_
         stage._successor_pre_mutation_retry(
             events, **args, git_bytes=Mock(side_effect=[b"", b"same", b"same"]),
         )
+
+
+
+def test_ws_identity_diagnostic_never_executes_sql(monkeypatch):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\t00000000000000c0\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    monkeypatch.setattr(stage.pwd, "getpwnam", lambda _name: Mock(pw_uid=106))
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 1, b"", b"runuser: cannot set groups: Operation not permitted",
+    ))
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    row = stage._ws_actor_identity_diagnostic()
+    assert row["result"] == "RUNUSER_SETGROUPS_FAILED"
+    assert run.call_args.args[0] == [
+        "/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/id", "-u",
+    ]
+    assert "input" not in run.call_args.kwargs
+    assert run.call_count == 1
+    run.reset_mock()
+    run.return_value = subprocess.CompletedProcess([], 0, b"106\n", b"")
+    assert stage._ws_actor_identity_diagnostic()["result"] == "POSTGRES_UID_PROVEN"
+    monkeypatch.setattr(stage.Path, "read_text", lambda _self: (
+        "CapEff:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\n"
+    ))
+    run.reset_mock()
+    assert stage._ws_actor_identity_diagnostic()["result"] == (
+        "CONTROLLER_ACTOR_CAPABILITY_MISSING"
+    )
+    run.assert_not_called()
+
+
+def test_ws_denied_identity_diagnostic_matches_only_pre_mutation_denial(tmp_path):
+    backup = tmp_path / "retry-1"
+    params = dict(request_sha="a"*64, prepare_sha="b"*64, manifest_sha="c"*64,
+                  prior_pid=123, backup=backup, retry_of="d"*64, check_sha="e"*64)
+    events = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": params["request_sha"],
+         "prepare_request_sha256": params["prepare_sha"],
+         "manifest_sha256": params["manifest_sha"],
+         "prior_pid": 123, "backup": str(backup),
+         "prior_read_failure_journal_sha256": params["retry_of"]},
+        {"phase": "SCHEMA_READ_INTENT", "actor": "postgres", "operation": "check_prior",
+         "sql_sha256": params["check_sha"]},
+        {"phase": "SCHEMA_READ_FAILED", "operation": "check_prior",
+         "sql_sha256": params["check_sha"],
+         "returncode": 1, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"},
+    ]
+    assert stage._ws_denied_identity_diagnostic_allowed(events, **params)
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        [*events, {"phase": "SUCCESSOR_STOP_INTENT"}], **params,
+    )
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        [*events[:2], {**events[2], "operation": "apply"}], **params,
+    )
+    assert not stage._ws_denied_identity_diagnostic_allowed(
+        events, **{**params, "prior_pid": 124},
+    )

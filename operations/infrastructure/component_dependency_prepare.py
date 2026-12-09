@@ -3140,6 +3140,86 @@ def _successor_pre_mutation_retry(
     return True
 
 
+def _ws_actor_identity_diagnostic() -> dict[str, Any]:
+    """Diagnose identity only, within the controller's actual sandbox.
+
+    Never execute psql with SQL, open a database connection, retry a denied
+    schema program, change policy, or use a different actor/transport.
+    """
+    status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines()
+                  if ":" in line)
+    effective = int(status["CapEff"].strip(), 16)
+    evidence: dict[str, Any] = {
+        "controller_euid": os.geteuid(),
+        "cap_setgid": bool(effective & (1 << 6)),
+        "cap_setuid": bool(effective & (1 << 7)),
+        "no_new_privs": int(status["NoNewPrivs"].strip()),
+        "seccomp": int(status["Seccomp"].strip()),
+    }
+    if os.geteuid() != 0 or not evidence["cap_setuid"] or not evidence["cap_setgid"]:
+        return {**evidence, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING"}
+    expected = str(pwd.getpwnam("postgres").pw_uid).encode("ascii")
+    # This is an independent identity query, not a replay of the rejected SQL.
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/id", "-u"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=10,
+            cwd="/", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                          "PGCONNECT_TIMEOUT": "5"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {**evidence, "result": "IDENTITY_PROBE_FAILED",
+                "exception": type(exc).__name__,
+                "errno": getattr(exc, "errno", None)}
+    evidence["returncode"] = result.returncode
+    if result.returncode == 0:
+        return {**evidence, "result": (
+            "POSTGRES_UID_PROVEN" if result.stdout.strip() == expected
+            else "POSTGRES_UID_MISMATCH"
+        )}
+    error = (result.stderr or b"").decode("utf-8", errors="replace").lower()
+    for needle, reason in (
+        ("cannot set groups", "RUNUSER_SETGROUPS_FAILED"),
+        ("cannot set group id", "RUNUSER_SETGID_FAILED"),
+        ("cannot set user id", "RUNUSER_SETUID_FAILED"),
+        ("cannot set uid", "RUNUSER_SETUID_FAILED"),
+        ("cannot set gid", "RUNUSER_SETGID_FAILED"),
+        ("cannot open session", "RUNUSER_PAM_SESSION_FAILED"),
+        ("failed to execute", "RUNUSER_EXEC_FAILED"),
+        ("authentication failure", "RUNUSER_PAM_AUTH_FAILED"),
+        ("permission denied", "RUNUSER_PERMISSION_DENIED"),
+        ("operation not permitted", "RUNUSER_OPERATION_NOT_PERMITTED"),
+    ):
+        if needle in error:
+            return {**evidence, "result": reason}
+    return {**evidence, "result": "RUNUSER_FAILURE_UNCLASSIFIED"}
+
+
+def _ws_denied_identity_diagnostic_allowed(
+    events: list[dict[str, Any]], *, request_sha: str, prepare_sha: str,
+    manifest_sha: str, prior_pid: int, backup: Path, retry_of: str | None,
+    check_sha: str,
+) -> bool:
+    if retry_of is None or [event.get("phase") for event in events] != [
+        "SUCCESSOR_ADMISSION", "SCHEMA_READ_INTENT", "SCHEMA_READ_FAILED",
+    ]:
+        return False
+    admission, intent, failure = events
+    return (
+        admission.get("request_sha256") == request_sha
+        and admission.get("prepare_request_sha256") == prepare_sha
+        and admission.get("manifest_sha256") == manifest_sha
+        and admission.get("prior_pid") == prior_pid
+        and admission.get("backup") == str(backup)
+        and admission.get("prior_read_failure_journal_sha256") == retry_of
+        and intent.get("actor") == "postgres"
+        and intent.get("operation") == failure.get("operation") == "check_prior"
+        and intent.get("sql_sha256") == failure.get("sql_sha256") == check_sha
+        and failure.get("returncode") == 1
+        and failure.get("reason") == "SCHEMA_ACTOR_OR_POLICY_DENIED"
+    )
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -3243,7 +3323,48 @@ def activate_sealed_successor(
         if journal.exists():
             _protected(journal)
             _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
-            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            denied_bytes = journal.read_bytes()
+            events = [json.loads(line) for line in denied_bytes.splitlines()]
+            if retry_of is not None and _ws_denied_identity_diagnostic_allowed(
+                events, request_sha=key, prepare_sha=dep.digest(prepared),
+                manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+                prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
+                check_sha=dep.digest(
+                    b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                    b"SET TRANSACTION READ ONLY;\n"
+                    + _ws_schema_programs(old_sql, new_sql)["check_prior"]
+                ),
+            ):
+                # Only read-only evidence after an explicit denial. This branch
+                # always stops below; no SQL or unit selection is reachable.
+                current = _binding_unit(old_owner)
+                _need(int(current["MainPID"]) == receipt_pid
+                      and current["ActiveState"] == "active"
+                      and current["SubState"] == "running"
+                      and _unit_file(old_owner.unit_path) == prior_unit,
+                      "SUCCESSOR_DIAGNOSTIC_PRIOR_DRIFT")
+                reviewed_check()
+                diagnostic = state_root / (
+                    "successor-actor-diagnostic-" + dep.digest(denied_bytes) + ".json"
+                )
+                if not diagnostic.exists():
+                    # Record a one-shot intent before even the identity probe.
+                    intent_path = diagnostic.with_suffix(".intent")
+                    _need(not os.path.lexists(intent_path), "SUCCESSOR_DIAGNOSTIC_ALREADY_ATTEMPTED")
+                    _write(intent_path, dep.canonical({
+                        "reviewed_main": reviewed_main, "denial_sha256": dep.digest(denied_bytes),
+                        "operation": "IDENTITY_ONLY", "sql_executed": False,
+                    }), 0, 0o600)
+                    _syncdir(state_root)
+                    result = _ws_actor_identity_diagnostic()
+                    _write(diagnostic, dep.canonical({
+                        **result, "reviewed_main": reviewed_main,
+                        "denial_sha256": dep.digest(denied_bytes),
+                        "sql_executed": False, "activation_authority": False,
+                    }), 0, 0o600)
+                    _syncdir(state_root)
+                _protected(diagnostic)
+                print("SUCCESSOR_ACTOR_DIAGNOSTIC=" + diagnostic.read_text(), flush=True)
             _need(events[-1]["phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
                   "SUCCESSOR_RECONCILIATION_REQUIRED")
             _protected(backup, directory=True)
