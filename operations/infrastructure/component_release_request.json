@@ -2,7 +2,7 @@
   "schema_version": 6,
   "operation": "PREPARE_SEALED_SUCCESSOR",
   "component": "RUNTIME_RECOVERY_SUPERVISOR",
-  "source_commit": "3b92e968d4038e21c85bfdcaffcf0b10a4547974",
+  "source_commit": "4c22d06e1eb92d632e8e124c14f1ee39740170e4",
   "baseline_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
   "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
   "prior_manifest_sha256": "077dbf57dc65db9d685eca44005d885047e4c45889ab815f6e7a12705566d190",
