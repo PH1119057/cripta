@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
+from bybit_workbench.component_compatibility_registry import ActiveSelection
 from bybit_workbench.p90_component_contracts import PRIVATE_ACCOUNT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
