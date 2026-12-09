@@ -376,3 +376,53 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
     ):
         disposable.execute(up)
     assert snapshot() == initial
+
+
+def test_retention_resume_generation_column_grant_and_rollback(
+    disposable: psycopg.Connection,
+) -> None:
+    """Exact production column ACL, on isolated CI PostgreSQL only."""
+    assert disposable.execute("SELECT current_database()").fetchone() == (
+        "cripta_integration",
+    )
+    table = "runtime.account_ws_technical_resume_events"
+    root = Path(__file__).resolve().parents[1] / "operations/sql"
+    name = "20261209_resume_generation_read_642.sql"
+
+    def program(path: Path) -> str:
+        source = path.read_text(encoding="utf-8")
+        # The original bytes were also exercised in isolated cripta PG16.
+        # This existing lifecycle fixture uses a different database name.
+        guard = "current_database() <> 'cripta'"
+        assert source.count(guard) == 2
+        return source.replace(guard, "current_database() <> 'cripta_integration'")
+
+    apply = program(root / name)
+    rollback = program(root / "rollback" / name)
+    # Production has no table-wide grants. Model that exact prior ACL in
+    # the rollback-only transaction, without changing the shared fixture.
+    disposable.execute(f"REVOKE ALL ON {table} FROM PUBLIC, cripta")
+    disposable.execute(
+        f"INSERT INTO {table}(trading_account_id,account_connector_id,release_commit,"
+        "generation_id,reconnect_event_id,blocked_at,proof_observed_at) "
+        "VALUES(%s,%s,%s,'retention-pinned',1,clock_timestamp(),clock_timestamp())",
+        (SUB, SUB_CONNECTOR, RELEASE),
+    )
+    initial = disposable.execute(f"SELECT * FROM {table} ORDER BY event_id").fetchall()
+    disposable.execute(apply)
+    disposable.execute("SET LOCAL ROLE cripta")
+    assert disposable.execute(
+        f"SELECT generation_id FROM {table} WHERE generation_id='retention-pinned'"
+    ).fetchall() == [("retention-pinned",)]
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), disposable.transaction():
+        disposable.execute(f"SELECT release_commit FROM {table}")
+    with pytest.raises(psycopg.errors.InsufficientPrivilege), disposable.transaction():
+        disposable.execute(f"DELETE FROM {table}")
+    disposable.execute("RESET ROLE")
+    with pytest.raises(psycopg.errors.RaiseException, match="ACL_DRIFT"), disposable.transaction():
+        disposable.execute(apply)
+    disposable.execute(rollback)
+    assert not disposable.execute(
+        "SELECT has_column_privilege('cripta',%s,'generation_id','SELECT')", (table,)
+    ).fetchone()[0]
+    assert disposable.execute(f"SELECT * FROM {table} ORDER BY event_id").fetchall() == initial
