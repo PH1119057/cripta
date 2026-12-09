@@ -339,6 +339,53 @@ def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str)
     return result
 
 
+def observer_recovery_successor_binding(
+    old: bytes, baseline: str, commit: str, dependency_digest: str,
+) -> bytes:
+    """Keep the sealed dependency and change source + recovery policy together.
+
+    Prior bytes are attested against the accepted binding receipt by the
+    caller. Reverse only the two exact dependency substitutions so the
+    existing immutable-root builder can prove every path and marker.
+    """
+    prior = component_release_root("ENTRY_OBSERVER", baseline)
+    _need(baseline != commit and re.fullmatch(r"[a-f0-9]{64}", dependency_digest)
+          is not None, "OBSERVER_RECOVERY_SUCCESSOR_SCOPE")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = prior / "operations/monitoring/universal_entry_shadow.py"
+    sealed_cmd = f"ExecStart={bundle / 'usr/bin/python'} -B -S -P {entry}\n".encode()
+    legacy_cmd = f"ExecStart={prior / '.venv/bin/python'} -B {entry}\n".encode()
+    legacy_path = f"Environment=PYTHONPATH={prior}/src:{prior}\n".encode()
+    sealed_path = legacy_path[:-1] + f":{bundle / 'usr/lib/python3.12/site-packages'}\n".encode()
+    lines = old.splitlines()
+    policy = {
+        b"Restart=": b"Restart=on-failure",
+        b"RestartPreventExitStatus=": b"RestartPreventExitStatus=42",
+        b"RestartSec=": b"RestartSec=5",
+        b"StartLimitIntervalSec=": b"StartLimitIntervalSec=300",
+        b"StartLimitBurst=": b"StartLimitBurst=3",
+    }
+    _need(len(old) <= 16384 and old.count(sealed_cmd) == old.count(sealed_path) == 1
+          and all([line for line in lines if line.startswith(key)] == [value]
+                  for key, value in policy.items()), "OBSERVER_RECOVERY_PRIOR_POLICY")
+    legacy = old.replace(sealed_cmd, legacy_cmd, 1).replace(sealed_path, legacy_path, 1)
+    _need(observer_dependency_binding(legacy, baseline, dependency_digest) == old,
+          "OBSERVER_RECOVERY_PRIOR_DEPENDENCY")
+    successor = full_unit_successor("ENTRY_OBSERVER", legacy, baseline, commit)
+    sealed = observer_dependency_binding(successor, commit, dependency_digest)
+    old_policy = b"RestartPreventExitStatus=42\n"
+    new_policy = b"RestartPreventExitStatus=42 44\n"
+    _need(sealed.count(old_policy) == 1, "OBSERVER_RECOVERY_POLICY_LINE")
+    result = sealed.replace(old_policy, new_policy, 1)
+    old_comment = b"# window. Terminal fail-closed exit 42 remains explicitly non-restartable."
+    new_comment = b"# window. Unknown 42 and known non-recoverable 44 are non-restartable."
+    _need(result.count(old_comment) == 1, "OBSERVER_RECOVERY_POLICY_COMMENT")
+    result = result.replace(old_comment, new_comment, 1)
+    _need(result.replace(new_policy, old_policy, 1).replace(new_comment, old_comment, 1)
+          == sealed, "OBSERVER_RECOVERY_POLICY_DELTA")
+    return result
+
+
 def gateway_dependency_binding(old: bytes, baseline: str, commit: str,
                                dependency_digest: str) -> bytes:
     prior = component_release_root("GATEWAY", baseline)
@@ -892,6 +939,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         stopped_check: Callable[[], None] | None = None,
         dependency_digest: str | None = None,
         before_stop_check: Callable[[], None] | None = None,
+        observer_recovery: bool = False,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
@@ -899,7 +947,15 @@ class FullUnitComponentBindings(SystemdComponentBindings):
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
         self._gateway_dependency = component == "GATEWAY" and dependency_digest is not None
-        self._observer_dependency = component == "ENTRY_OBSERVER" and dependency_digest is not None
+        self._observer_dependency = (
+            component == "ENTRY_OBSERVER" and dependency_digest is not None and not observer_recovery
+        )
+        _need(not observer_recovery or (
+            component == "ENTRY_OBSERVER" and prior_commit is not None and prior_commit != commit
+            and previous_running is False and dependency_digest is not None
+            and scope_check is not None and signed_check is None
+            and stopped_check is None and before_stop_check is None
+        ), "OBSERVER_RECOVERY_SUCCESSOR_PROOF")
         if self._gateway_dependency:
             _need(prior_commit is not None and prior_commit != commit and previous_running is True
                   and stopped_check is not None and scope_check is not None
@@ -915,6 +971,10 @@ class FullUnitComponentBindings(SystemdComponentBindings):
             assert prior_commit is not None and dependency_digest is not None
             _need(new == gateway_dependency_binding(old, prior_commit, commit, dependency_digest)
                   and before_stop_check is not None, "GATEWAY_DEPENDENCY_UNIT_DELTA")
+        elif observer_recovery:
+            assert prior_commit is not None and dependency_digest is not None
+            _need(new == observer_recovery_successor_binding(old, prior_commit, commit, dependency_digest),
+                  "OBSERVER_RECOVERY_UNIT_DELTA")
         elif dependency_digest is not None:
             _need(component in ("MARKET_SOURCE", "ENTRY_OBSERVER") and prior_commit == commit,
                   "NATIVE_DEPENDENCY_SCOPE")

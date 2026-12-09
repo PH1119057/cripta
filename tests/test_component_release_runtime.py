@@ -747,3 +747,46 @@ def test_scoped_rollback_is_distinct_from_unavailable_candidate_function():
     assert journal[-2:] == ["ROLLBACK_SCOPE_VERIFIED", "COMPONENT_ROLLBACK_VERIFIED"]
     assert runtime.verified_rollback_receipt(journal)
     assert not runtime.retryable_verified_rollback(journal)
+
+def _observer_recovery_prior_unit(baseline, digest):
+    # Reuse the exact historical template and first-adoption transformation.
+    import importlib
+    from pathlib import Path
+
+    first = importlib.import_module("component_release_observer_865")
+    fixture = Path(__file__).parent / "fixtures/observer_legacy_unit_865.service"
+    pinned = first.build_unit(fixture.read_bytes())
+    pinned = runtime.full_unit_successor("ENTRY_OBSERVER", pinned, first.PAYLOAD, baseline)
+    return runtime.observer_dependency_binding(pinned, baseline, digest)
+
+
+def test_observer_recovery_successor_changes_source_and_policy_together():
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    prior = _observer_recovery_prior_unit(baseline, digest)
+    new = runtime.observer_recovery_successor_binding(prior, baseline, target, digest)
+    assert baseline.encode() not in new
+    assert new.count(digest.encode()) == prior.count(digest.encode()) == 2
+    assert b"RestartPreventExitStatus=42 44\n" in new
+    assert b"RestartSec=5\n" in new and b"StartLimitBurst=3\n" in new
+    assert b".venv/bin/python" not in new
+    assert new.replace(target.encode(), baseline.encode()).replace(
+        b"RestartPreventExitStatus=42 44\n", b"RestartPreventExitStatus=42\n",
+    ).replace(
+        b"# window. Unknown 42 and known non-recoverable 44 are non-restartable.",
+        b"# window. Terminal fail-closed exit 42 remains explicitly non-restartable.",
+    ) == prior
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda raw: raw.replace(b"RestartSec=5", b"RestartSec=0"),
+    lambda raw: raw.replace(b"StartLimitBurst=3", b"StartLimitBurst=999"),
+    lambda raw: raw.replace(b"RestartPreventExitStatus=42\n", b"RestartPreventExitStatus=42 44\n"),
+    lambda raw: raw + b"RestartPreventExitStatus=0\n",
+    lambda raw: raw.replace(b" -B -S -P ", b" -B "),
+])
+def test_observer_recovery_rejects_unreviewed_prior_policy(mutation):
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="OBSERVER_RECOVERY"):
+        runtime.observer_recovery_successor_binding(
+            mutation(_observer_recovery_prior_unit(baseline, digest)), baseline, target, digest,
+        )
