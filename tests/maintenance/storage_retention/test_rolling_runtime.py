@@ -189,3 +189,59 @@ def test_generation_refinement_rejects_wrong_wire_cursor(monkeypatch):
     with pytest.raises(RuntimeError, match='ROLLING_WIRE_SCOPE'):
         R.read_scope_page(Path('/unused'), scope, scope.first(now), now, b'audit')
     assert len(calls) == 2
+
+
+def _schedule_policy():
+    from dataclasses import replace
+
+    generation = _refinement_scope()
+    capacity = replace(generation, family='capacity', limit=32)
+    reconciliation = replace(generation, family='reconciliation')
+    mode = tuple(replace(generation, family='mode', instrument=f'COIN{i}USDT')
+                 for i in range(20))
+    return SimpleNamespace(sha256='a'*64, scopes=(generation, capacity, *mode, reconciliation))
+
+
+def test_family_fair_schedule_and_restart():
+    from collections import Counter
+    import json
+
+    policy = _schedule_policy()
+    state = {}
+    selected = []
+    for _ in range(80):
+        scope, state = R.next_scope(policy, json.loads(json.dumps(state)))
+        selected.append(scope)
+    assert Counter(s.family for s in selected) == dict.fromkeys(
+        ('generation', 'capacity', 'mode', 'reconciliation'), 20)
+    assert len({s.key for s in selected if s.family == 'mode'}) == 20
+    assert len({s.family for s in selected[:4]}) == 4
+    scope, _ = R.next_scope(policy, state)
+    assert scope == selected[0]
+
+
+def test_family_schedule_accepts_legacy_checkpoint_and_policy_change():
+    policy = _schedule_policy()
+    legacy = {'policy_sha256': policy.sha256, 'scope': 'mode-COIN7USDT'}
+    scope, state = R.next_scope(policy, legacy)
+    assert scope.family == 'reconciliation'
+    for _ in range(3):
+        scope, state = R.next_scope(policy, state)
+    assert scope.key == 'mode-COIN8USDT'
+    scope, state = R.next_scope(policy, {**state, 'policy_sha256': 'b'*64})
+    assert scope.family == 'generation'
+    assert state['family_scopes'] == {'generation': 'generation'}
+
+
+def test_family_schedule_preserves_single_family_rotation_and_rejects_drift():
+    policy = _schedule_policy()
+    modes = tuple(s for s in policy.scopes if s.family == 'mode')
+    policy = SimpleNamespace(sha256=policy.sha256, scopes=modes)
+    scope, state = R.next_scope(policy, {})
+    assert scope == modes[0]
+    scope, state = R.next_scope(policy, state)
+    assert scope == modes[1]
+    with pytest.raises(RuntimeError, match='FAMILY_DRIFT'):
+        R.next_scope(policy, {**state, 'family_scopes': {'mode': 'capacity'}})
+    with pytest.raises(RuntimeError, match='SCOPE_DRIFT'):
+        R.next_scope(policy, {**state, 'scope': 'generation'})
