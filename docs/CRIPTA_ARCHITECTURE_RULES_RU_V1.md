@@ -1,6 +1,6 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.18
+**Версия:** 3.19
 **Дата:** 2026-12-09
 **Статус:** верхний канонический архитектурный контракт
 
@@ -2134,6 +2134,29 @@ unbounded days of second-level data or multiple redundant physical views.
 | MAYAK/Dispatcher full JSON | Child→parent FK-aware <=24h retention; event-pinned records kept until independently safe |
 | Historical market_minutes | Retain exact current approved P90 horizons and necessary seeds; older raw/compact facts expire unless explicitly necessary for live causal/recovery |
 | Old account/capacity/reconciliation/supervisor generations | Retain latest signed state per account plus complete linked position/order/Exit/fault/financial evidence; retire superseded unpinned generations only after referential and independent audit checks |
+
+**OWNER DECISION 2026-12-09 21:01 Almaty (#642) — Reconciliation historical fence.**
+Для `runtime.reconciliation_runs` допускается единый существующий
+проверяемый historical-fence contract вместо дублирующего безусловного
+временного pin на точную legacy CLOSED-запись с отсутствующим `closed_at`.
+Это не новая TTL и не исправление исторической позиции. Только для
+независимо аттестованного exact-batch retention path: повторно проверить
+защищённый audit терминальной signed MAIN/SUB flat boundary, current proven
+account/connector scopes, весь исходный интервал страницы строго после
+границы, неизменный полный хеш конкретной legacy-строки и полный inventory
+прямых ссылок с сохранением всех связанных доказательств. Исключение относится
+только к этой строке из temporal predicate `position_ownership`; все прочие
+строки, включая unknown/open, все остальные temporal sources, NULL semantics,
+page boundaries, exception/recovery neighbors и latest successful evidence
+остаются защищёнными. Не присваивать legacy account или `closed_at`, не удалять
+саму строку и связанные записи. Reader и sealed executor используют один
+проверяемый контракт; transaction-local proof повторяется под существующим
+полным набором pin-owner locks до DELETE и после него до COMMIT, с тем же
+exact receipt/digest. Без этого bound gate действует исходный консервативный
+screen. Неизвестный результат, drift или отсутствующее evidence блокируют
+удаление; archive/restore, signed freshness, financial, consumer, exact KEEP,
+actor/authorization и durable reconciliation gates не меняются. Source/CI,
+installation и реальные подтверждённые удаления — отдельные состояния.
 
 **Before/after capability.** BEFORE: legacy observation, historical
 strategy/report/research tables remain physically queryable. AFTER: their
