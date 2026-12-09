@@ -254,7 +254,7 @@ def page_sql(family: str, *, keyset: bool = False, indexed_mode: bool = False) -
         # Scan once per bounded page, not once for every candidate.
         # The expression-index overlap is a necessary prefilter, not a
         # replacement for the exact original equality. All parent keys and
-        # identities remain covered, including LEGACY_UNKNOWN.
+        # identities remain covered, including parents without proven identity.
         pins += """
           UNION SELECT v.value FROM runtime.account_state_generations g
             CROSS JOIN LATERAL jsonb_each_text(g.position_mode_refs) v
