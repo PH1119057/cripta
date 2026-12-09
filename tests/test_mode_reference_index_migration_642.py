@@ -153,7 +153,8 @@ class ModeMigrationTests(unittest.TestCase):
                 sql.assert_not_called()
 
     def test_disk_stop_marks_outcome_unknown_and_stops_only_own_group(self):
-        with (patch.object(rail.subprocess, "Popen") as spawn,
+        with (patch.object(rail, "actor_admission"),
+              patch.object(rail.subprocess, "Popen") as spawn,
               patch.object(rail, "free_bytes", return_value=rail.GIB - 1),
               patch.object(rail.os, "killpg") as kill,
               self.assertRaisesRegex(rail.Blocked, "OUTCOME_UNKNOWN_RECONCILE_NO_RETRY")):
@@ -164,6 +165,23 @@ class ModeMigrationTests(unittest.TestCase):
             rail.mutation_sql(b"UP", timeout=1200)
             kill.assert_called_once_with(12345, rail.signal.SIGTERM)
             spawn.assert_called_once()
+
+    def test_actor_admission_checks_actual_capabilities_and_fixed_uid(self):
+        status = "CapEff: 000000c0\nCapPrm: 000000c0\nCapBnd: 000000c0\n"
+        with (patch.object(rail.os, "geteuid", return_value=0),
+              patch.object(rail.Path, "read_text", return_value=status) as read,
+              patch.object(rail.subprocess, "run") as run):
+            run.return_value = subprocess.CompletedProcess([], 0, b"106\n", b"")
+            rail.actor_admission()
+            run.assert_called_once()
+            read.return_value = status.replace("CapEff: 000000c0", "CapEff: 00000040")
+            with self.assertRaisesRegex(rail.Blocked, "MODE_MIGRATION_ACTOR_CAPABILITY"):
+                rail.actor_admission()
+            run.assert_called_once()
+            read.return_value = status
+            run.return_value = subprocess.CompletedProcess([], 0, b"107\n", b"")
+            with self.assertRaisesRegex(rail.Blocked, "MODE_MIGRATION_ACTOR_UID"):
+                rail.actor_admission()
 
     def test_reader_source_compiles_and_is_read_only(self):
         compile(rail.READER_CODE, "<reader>", "exec")
