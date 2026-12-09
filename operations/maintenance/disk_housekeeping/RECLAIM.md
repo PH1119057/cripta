@@ -2,7 +2,8 @@
 
 This independent read-only diagnostic runs as the exact postgres Unix/database
 actor. It reads only eight fixed catalog targets in two bounded groups, with
-a 35-second query budget, bounded lock/statement timeouts, a protected
+35-second market and 45-second native_private group budgets, the unchanged
+12-second individual statement cap, bounded lock timeouts, a protected
 maintenance_diagnostics pgstattuple extension and no state writes. It emits
 JSON to stdout; never grant the monitor generic postgres or extension access.
 

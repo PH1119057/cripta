@@ -107,3 +107,29 @@ def test_pg16_physical_diagnostics():
         assert report['local_financial']['signed'] is False
         assert report['local_financial']['counts']['mainnet'] == 0
         assert conn.execute("SHOW transaction_read_only").fetchone() == ('on',)
+
+
+def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
+    from unittest.mock import Mock, call
+
+    now = [100.0]
+    monkeypatch.setattr(diag.time, 'monotonic', lambda: now[0])
+    assert diag.GROUP_BUDGET_SECONDS == {'market': 35, 'native_private': 45}
+    assert sum(diag.GROUP_BUDGET_SECONDS.values()) == 80
+    conn = Mock()
+    reader = diag.Reader(conn, seconds=diag.GROUP_BUDGET_SECONDS['native_private'])
+    reader.execute('SELECT 1')
+    assert conn.execute.call_args_list == [
+        call("SELECT set_config('statement_timeout',%s,false)", ('12000',)),
+        call('SELECT 1', ()),
+    ]
+    now[0] = 136.0
+    reader.execute('SELECT 2')
+    assert conn.execute.call_args_list[-2:] == [
+        call("SELECT set_config('statement_timeout',%s,false)", ('9000',)),
+        call('SELECT 2', ()),
+    ]
+    now[0] = 145.0
+    with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
+        reader.execute('SELECT 3')
+    assert conn.execute.call_count == 4

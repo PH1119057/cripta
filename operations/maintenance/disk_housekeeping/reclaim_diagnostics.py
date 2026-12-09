@@ -26,6 +26,7 @@ GROUPS = {
 }
 MAX_INDEXES = 16
 BUDGET_SECONDS = 35
+GROUP_BUDGET_SECONDS = {'market': BUDGET_SECONDS, 'native_private': 45}
 QUERY_TIMEOUT_MS = 12000
 GIB = 1024**3
 
@@ -121,7 +122,7 @@ def collect(conn: Any, group: str, *, expected_role: str = 'postgres',
     if (identity is None or identity[:4] != ('cripta', expected_role, expected_role, 'on')
             or not 160000 <= identity[4] < 170000 or identity[5]):
         raise RuntimeError('PG_READ_ONLY_IDENTITY_MISMATCH')
-    reader = Reader(conn)
+    reader = Reader(conn, seconds=GROUP_BUDGET_SECONDS[group])
     ext = reader.execute(
         "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid=e.extnamespace "
         "WHERE e.extname='pgstattuple'"
