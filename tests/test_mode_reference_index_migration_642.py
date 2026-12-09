@@ -131,7 +131,8 @@ class ModeMigrationTests(unittest.TestCase):
 
     def test_continuity_requires_advancing_generation_and_unchanged_units(self):
         before = {"identities": {"MAIN": "a", "SUB": "b"}, "units": {"writer": 1},
-                  "generations": {"MAIN": {"id": "old", "completed_at": "2026-12-09T10:00:00+00:00"}}}
+                  "generations": {
+                      "MAIN": {"id": "old", "completed_at": "2026-12-09T10:00:00+00:00"}}}
         after = {**before, "generations": {
             "MAIN": {"id": "new", "completed_at": "2026-12-09T10:00:01+00:00"}}}
         rail.continuity(before, after, advanced=True)
