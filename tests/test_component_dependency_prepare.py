@@ -2130,3 +2130,28 @@ def test_successor_runtime_observation_is_not_recovery_acceptance(monkeypatch):
         bad = {**row, "evidence": {**row["evidence"], **patch}}
         with pytest.raises(RuntimeError, match="SUCCESSOR_OBSERVATION"):
             stage._successor_observation(bad, **args)
+
+
+
+def test_successor_writer_admission_uses_runtime_namespace_not_controller_write(tmp_path):
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o750)
+    directory.chmod(0o750)
+    journal = directory / "ws_technical.json"
+    journal.write_bytes(b'{"phase":"PENDING"}')
+    journal.chmod(0o644)
+    fields = {"User": "cripta", "Group": "cripta", "ProtectSystem": "strict",
+              "ReadWritePaths": str(directory)}
+    assert stage._successor_writer_state(
+        fields, journal=journal, uid=os.geteuid(), gid=os.getegid(),
+    ) == journal.read_bytes()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STATE_WRITER_SCOPE"):
+        stage._successor_writer_state(
+            {**fields, "ReadWritePaths": str(directory) + " /etc"},
+            journal=journal, uid=os.geteuid(), gid=os.getegid(),
+        )
+    journal.chmod(0o666)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STATE_JOURNAL"):
+        stage._successor_writer_state(
+            fields, journal=journal, uid=os.geteuid(), gid=os.getegid(),
+        )

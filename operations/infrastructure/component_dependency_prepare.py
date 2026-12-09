@@ -3050,6 +3050,35 @@ def _switch_prepared_successor(
         raise RuntimeError("SUCCESSOR_ROLLED_BACK") from exc
 
 
+def _successor_writer_state(
+    unit_fields: dict[str, str], *, journal: Path, uid: int, gid: int,
+) -> bytes:
+    """Verify the existing writer's own namespace contract, not controller -w.
+
+    The controller intentionally has a read-only view of this runtime state.
+    Do not grant it write access merely to perform an admission check.
+    """
+    directory = journal.parent
+    _need(unit_fields == {
+        "User": "cripta", "Group": "cripta", "ProtectSystem": "strict",
+        "ReadWritePaths": str(directory),
+    }, "SUCCESSOR_STATE_WRITER_SCOPE")
+    info = directory.lstat()
+    _need(directory.resolve() == directory and stat.S_ISDIR(info.st_mode)
+          and info.st_uid == uid and info.st_gid == gid
+          and stat.S_IMODE(info.st_mode) == 0o750, "SUCCESSOR_STATE_DIRECTORY")
+    fd = os.open(journal, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        _need(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_gid == gid
+              and info.st_nlink == 1 and not info.st_mode & 0o022
+              and 0 < info.st_size <= 4096, "SUCCESSOR_STATE_JOURNAL")
+        data = stream.read(4097)
+    _need(len(data) == info.st_size and isinstance(json.loads(data), dict),
+          "SUCCESSOR_STATE_JOURNAL")
+    return data
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -3061,7 +3090,7 @@ def activate_sealed_successor(
     never creates a candidate, writes a recovery journal or clears a latch.
     """
     from component_release_host import (
-        _ctl, _fresh_backup, _neighbors, _protected, _record, _syncdir, _write,
+        _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _record, _syncdir, _write,
     )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
@@ -3174,15 +3203,26 @@ def activate_sealed_successor(
         expected_units = set(evidence["units"])
         _successor_observation(prior_status, release=release, expected_units=expected_units,
                                started=time.time() - 25, previous=0, new=False)
-        for mode in ("-w", "-x"):
-            check = subprocess.run(
-                ["/usr/sbin/runuser", "-u", "cripta", "--", "/usr/bin/test", mode,
-                 str(_RECOVERY_JOURNAL.parent)], capture_output=True, check=False, timeout=10,
-                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-            )
-            _need(check.returncode == 0, "SUCCESSOR_STATE_WRITER_PREFLIGHT")
+        writer_fields = dict(line.split("=", 1) for line in _ctl(
+            "show", owner.unit, "-p", "User", "-p", "Group",
+            "-p", "ProtectSystem", "-p", "ReadWritePaths",
+        ).splitlines() if "=" in line)
+        original_journal = _successor_writer_state(
+            writer_fields, journal=_RECOVERY_JOURNAL, uid=pwd.getpwnam("cripta").pw_uid,
+            gid=grp.getgrnam("cripta").gr_gid,
+        )
+        _need(dep.digest(original_journal) == prior_status["journal_sha256"],
+              "SUCCESSOR_STATE_JOURNAL_DRIFT")
         fresh = _fresh_backup()
-        neighbors = _neighbors(_TRADING_SUB, (owner.unit,))
+
+        def snapshot_neighbors() -> dict[str, Any]:
+            return {
+                "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+                "component_cohort": {unit: _neighbor_unit(unit)
+                                     for unit in _next_monitor_neighbors(owner)},
+            }
+
+        neighbors = snapshot_neighbors()
         backup.mkdir(mode=0o700)
         _syncdir(backup_root)
         for name, data in (
@@ -3191,6 +3231,7 @@ def activate_sealed_successor(
             ("forward.sql", up), ("reverse.sql", down),
             ("backup.json", dep.canonical(fresh)), ("neighbors.json", dep.canonical(neighbors)),
             ("prior_observation.json", dep.canonical(prior_status)),
+            ("prior_recovery_journal.json", original_journal),
         ):
             _write(backup / name, data, 0, 0o600)
         _syncdir(backup)
@@ -3209,8 +3250,7 @@ def activate_sealed_successor(
                 raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
 
         def check_neighbors() -> None:
-            _need(_neighbors(_TRADING_SUB, (owner.unit,)) == neighbors,
-                  "SUCCESSOR_NEIGHBOR_DRIFT")
+            _need(snapshot_neighbors() == neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
 
         def reconcile() -> None:
             current = _binding_unit(owner)
@@ -3219,6 +3259,11 @@ def activate_sealed_successor(
                   and not any(owner.unit in line.split()
                               for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
                   "SUCCESSOR_RECONCILIATION_REQUIRED")
+            # The candidate can reconcile/clear a technical latch independently.
+            # Do not automatically reverse a schema/binding across an unknown
+            # changed runtime journal. Preserve the original backup and reconcile.
+            _need(_RECOVERY_JOURNAL.read_bytes() == original_journal,
+                  "SUCCESSOR_RECOVERY_JOURNAL_CHANGED_RECONCILE")
 
         def admission() -> None:
             reviewed_check()
