@@ -90,6 +90,28 @@ def _page(connection: Any, batch: Batch) -> list[Row]:
         PAGE_SQL, (batch.before_id, batch.page_limit)).fetchall()]
 
 
+def _bound_historical_gate(connection: Any, batch: Batch, gate: Gate) -> bool:
+    """Recognize only the sealed exact receipt/verifier pair.
+
+    Other Gate providers retain the conservative screen. BoundVerifier
+    rechecks the original page, audit-bound scopes, exact legacy row and
+    direct references, and every other temporal pin on every phase.
+    Its locked phase acquires all existing pin-owner locks before the proof.
+    """
+    from .bound_gate import BoundVerifier
+    from .gate_receipt import ExactBatchGate
+
+    if type(gate) is not ExactBatchGate:
+        return False
+    verifier = gate.verifier
+    need(type(verifier) is BoundVerifier
+         and gate.table == verifier.table == "runtime.reconciliation_runs"
+         and verifier.connection is connection
+         and verifier.batch == batch and gate.plan == verifier.plan,
+         "RECONCILIATION_HISTORICAL_GATE_SCOPE")
+    return True
+
+
 def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
     """One transaction, no automatic retry. Never called by the review CLI.
 
@@ -110,6 +132,7 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
          and type(batch.cutoff_ms) is int and batch.cutoff_ms > 0
          and 0 < len(batch.candidate_ids) <= batch.page_limit,
          "INVALID_BATCH")
+    historical = _bound_historical_gate(connection, batch, gate)
     # May perform independent checks before taking any DB write lock.
     gate.verify(batch, phase="before")
     with connection.transaction():
@@ -136,8 +159,11 @@ def apply_verified(connection: Any, batch: Batch, gate: Gate) -> int:
         current = prepare(rows, before_id=batch.before_id,
                           page_limit=batch.page_limit, cutoff_ms=batch.cutoff_ms)
         need(current == batch, "EXACT_BATCH_DRIFT")
-        need(not temporal_pins(connection, rows), "TEMPORAL_EVIDENCE_PIN")
-        # External pin/consumer evidence must still match the locked batch.
+        if not historical:
+            need(not temporal_pins(connection, rows), "TEMPORAL_EVIDENCE_PIN")
+        # The exact bound gate performs the mandatory historical pin proof
+        # on the original page, under every existing pin-owner lock.
+        # No DELETE or attempt record precedes this check.
         gate.verify(batch, phase="locked")
         gate.record_attempt(batch)
         deleted = connection.execute(

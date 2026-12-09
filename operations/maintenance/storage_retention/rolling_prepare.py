@@ -14,7 +14,6 @@ from typing import Any
 from . import archive_evidence, db_evidence, historical_fence, rolling_plan
 from .archive_match import row_id
 from .gate_receipt import HEX, batch_digest, digest, need
-from .reconciliation_temporal import temporal_pins
 
 
 @dataclass(frozen=True)
@@ -69,10 +68,8 @@ def read_page(connection: Any, cursor: rolling_plan.Cursor, *, audit: bytes,
         page, rows = rolling_plan.inspect_snapshot(connection, cursor)
         if page.plan is None:
             return ReadPage(page, (), None, 'KEEP_PAGE')
-        if cursor.family == 'reconciliation' and temporal_pins(connection, rows):
-            # Existing reconciliation executor is stricter than historical
-            # fence review; never prepare a batch it must reject.
-            return ReadPage(page, (), None, 'PINNED_KEEP')
+        # The exact historical fence now also covers reconciliation (#642).
+        # db_evidence.check verifies the original page and every other pin.
         now = datetime.now(UTC)
         routes = db_evidence.routes(connection, now)
         fence = historical_fence.from_audit(audit, audit_sha, routes)
