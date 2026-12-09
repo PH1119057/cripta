@@ -316,6 +316,7 @@ def verify_shadow_dispositions(
     reviewed_lanes: frozenset[tuple[str, str]],
     r06_equality: tuple[Mapping[str, Any], ...],
     health_shadow: tuple[Mapping[str, Any], ...] = (),
+    account_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> None:
     """Allow only independently proved historical equality false negatives.
 
@@ -337,6 +338,9 @@ def verify_shadow_dispositions(
     owner_health = tuple(row for row in health_shadow if row not in entry_health)
     verify_entry_health_shadow(plan, legacy, reviewed_lanes, entry_health)
     observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, owner_health)
+    from component_registry_account_shadow import verify_private_account_shadow
+
+    verify_private_account_shadow(plan, legacy, reviewed_lanes, account_shadow)
     main = "p90l90_legacy_main_ltc_inj"
     sub = "p90l90_legacy_sub_dot_arb_apt"
     scope = {"ENTRY_MAIN": {main}, "ENTRY_SUB": {sub}, "GATEWAY": {main, sub}}
@@ -491,6 +495,7 @@ def build_initial_plan(
     r06_equality: tuple[Mapping[str, Any], ...] = (),
     market_shadow: tuple[Mapping[str, Any], ...] = (),
     health_shadow: tuple[Mapping[str, Any], ...] = (),
+    account_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -511,7 +516,8 @@ def build_initial_plan(
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
     )
-    verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow)
+    verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow,
+                               account_shadow)
     verify_market_shadow_evidence(plan, reviewed_lanes, market_shadow)
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
@@ -1113,6 +1119,7 @@ class InitialContractEvidence:
     r06_equality: tuple[Mapping[str, Any], ...] = ()
     market_shadow: tuple[Mapping[str, Any], ...] = ()
     health_shadow: tuple[Mapping[str, Any], ...] = ()
+    account_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -1206,6 +1213,7 @@ def activate_initial_registry(
         required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
         legacy=evidence.legacy, r06_equality=evidence.r06_equality,
         market_shadow=evidence.market_shadow, health_shadow=evidence.health_shadow,
+        account_shadow=evidence.account_shadow,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -1215,7 +1223,7 @@ def activate_initial_registry(
         legacy=tuple((c, lane, evidence.legacy[(c, lane)])
                      for c, lane in sorted(evidence.reviewed_lanes)),
         r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,
-        health_shadow=evidence.health_shadow,
+        health_shadow=evidence.health_shadow, account_shadow=evidence.account_shadow,
     )
     source_check()
     if observed.candidate is None:
