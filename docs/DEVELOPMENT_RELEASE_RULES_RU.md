@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.33 · 2026-12-09
+**Версия:** 2.34 · 2026-12-09
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -476,17 +476,46 @@ fresh activation до импорта/backup admission/остановки слу�
 машиночитаемое evidence, не raw stderr/credentials. Это необходимая, но
 не достаточная проверка: identity и DB grants остаются отдельными gates.
 
-Отсутствие capability — факт effective-actor boundary, а не доказательство
-того, какая политика его сформировала. Не возвращать capability, не
-ослаблять `NoNewPrivileges` / sandbox / PAM / ACL и не выбирать другой
-actor/transport ради обхода denial. Не считать отсутствие изменения
-данных разрешением переисполнить отклонённый SQL: действуют §19.5–19.6,
-durable journal и reconciliation gate. Новый migration contract, если
-необходим, требует самостоятельного подтверждения governing security
-policy, exact actor/path и approved release; этот раздел не выдаёт
-полномочий и не снимает ранее записанный отказ. Existing #511 historical
-evidence — MAP §1.4; ARCH §54.1.1, SQL, financial/LIVE и ownership
-инварианты остаются неизменными.
+Отсутствие capability — факт effective-actor boundary, а не само по себе
+доказательство политики, которая его сформировала. Не возвращать
+capability и не менять actor/transport ради обхода denial. Действуют
+§19.5–19.6, durable journal и reconciliation gate.
+
+**OWNER DECISION 2026-12-09 20:31 Almaty, #511 — исправление контракта
+management actor.** В systemd 255.4 upstream `src/core/exec-invoke.c`
+ветка `keep_seccomp_privileges` после `enforce_user()` при явном
+`User=root` снимает `CAP_SETUID` из effective/permitted, если capability
+не объявлена ambient. Это соответствует actual host evidence MAP §1.4,
+не является отказом PostgreSQL ACL и требует проверки на изолированном
+systemd стенде и после установки. Владелец явно одобрил узкую коррекцию
+существующего permanent management actor: точный reviewed unit
+`cripta-release-controller.service` может сохранять только необходимый
+`CAP_SETUID` через `AmbientCapabilities=CAP_SETUID` при прежнем
+`User=root`, `Group=root`, `NoNewPrivileges=yes` и неизменных прочих
+директивах. Это capability процесса, а не ограниченный ядром выбор UID;
+его использование по-прежнему ограничено reviewed фиксированными
+management procedures. Не добавлять другие ambient capabilities,
+не расширять bounding set, sandbox paths, sudo/PAM, DB grants или
+полномочия runtime/trading.
+
+Действующий запечатанный management installer v3 не принимает такой
+unit delta. Сначала отдельное проверенное административное обновление
+существующего launcher через approved root-sealed staged generation,
+тот же lock, проверку Git/CI, exact prior/target bytes, backup,
+атомарную promotion, readback и rollback. Старые поколения и receipts
+сохраняются; допускается только точно утверждённый unit delta, не
+произвольное изменение security contract. Source merge сам по себе не
+разрешает запуск нового installer и не доказывает его installation.
+
+После установки обязательны actual same-process capability/UID proof
+и подтверждение неизменности остальных protective properties.
+Historical rejected SQL journal сохраняется без редактирования; новая
+admission требует отдельного точного reviewed binding к отказу, actual
+новой management identity, доказательства отсутствия предыдущей
+mutation, fresh backup, source/lock/actor/DB read-only gates. Не
+считать эту запись разрешением на blind retry или снятие reconciliation
+fence. ARCH §54.1.1, SQL, financial/LIVE и ownership инварианты неизменны.
+Issue #511 остаётся OPEN до реальной активации и проверок.
 
 Строго различать три источника доказательств:
 

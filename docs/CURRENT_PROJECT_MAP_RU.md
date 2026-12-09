@@ -1,6 +1,6 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.52
+**Версия:** 12.53
 **Дата:** 2026-12-09
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
@@ -316,10 +316,27 @@ on reviewed main `eb047103eebbf0e387976b6a3c987b483ef08b56`:
 CONTROLLER_ACTOR_CAPABILITY_MISSING, sql_executed=false,
 activation_authority=false. See Issue #511 comment 7554496130.
 Existing retry journal remains fenced; schema and prior Supervisor
-unchanged. Stage 4 remains BLOCKED, not DEPLOYED. DEV §13.1 owns
-admission policy; actual governing security policy and a permitted
-migration rail require evidence, not a wider grant. Recheck live state
-before any future operation.
+unchanged. Stage 4 remains BLOCKED, not DEPLOYED.
+
+Subsequent causal finding, same date: installed systemd
+255.4-1ubuntu8.18; upstream v255.4 `src/core/exec-invoke.c` line 4914
+calls `drop_capability(CAP_SETUID)` after explicit UID enforcement in
+the keep-seccomp-privileges branch when the capability is absent from
+ambient set. Unit explicitly uses User=root and seccomp-triggering
+hardening; actual systemd-journald PID244 (NoNewPrivs=1, Seccomp=2,
+User unset) retains CAP_SETUID. This is a strong source/host match,
+not proof of the exact Ubuntu-patched executable's control flow.
+Installed management launcher schema3 bootstrap commit
+48d8cbe1288661e7c1eff23554d3244987a81c14, current sealed management
+commit afe897a6d40ddafdf38facaed2472ae4ae449d5b, unit SHA256
+d37fabb215d771403bc6de0277c1937dac93d58c2e92b55ebee6ed250fb7ee48.
+Its existing _update_scope permits only the previous exact timeout
+and address-family unit changes. No general capability exclusion
+in PID1; no evidence of PostgreSQL privilege rejection. Owner
+approved exact management repair, #511 comment 7556512223.
+DEV §13.1 owns the new narrow contract; proposed unit, new launcher,
+actual installation and migration remain NOT VERIFIED.
+Recheck live state before any future operation.
 
 ### Source checkout
 
