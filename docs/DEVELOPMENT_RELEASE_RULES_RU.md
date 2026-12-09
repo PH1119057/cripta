@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.33 · 2026-12-09
+**Версия:** 2.32 · 2026-12-06
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -460,33 +460,6 @@ REQUIRED_OWNER_APPROVAL / RELEASE_GATE
 - **DDL, migration, schema repair, historical backfill** — только approved migration actor и DB role (обычно system/DB `postgres`), с проверкой actual rights/tool rail, backup и migration approval. Не выполнять работу мигратора от runtime `cripta`, а также не приписывать Unix `postgres` автоматически статус DB superuser: это разные сущности.
 - **Runtime Consumer/Service, Entry/Exit, application DML** — только их штатный effective actor/DB role (обычно `cripta`) с exact canonical SQL GRANT и actual DB verification. `SELECT`, `INSERT` и `UPDATE` разрешены только там и тем субъектам, где они явно предусмотрены контрактом и доказаны; `UPDATE` для штатной source-session записи нельзя молча запрещать общим утверждением «runtime only SELECT». Исторический backfill не становится runtime DML.
 - **Проверка прав** — read-only `pg_catalog`/`information_schema`, `has_table_privilege`, owner, GRANT и `current_user` с exact approved connection; отдельно smoke мигратора и отдельно Consumer согласно операциям, а не один чужой успешный smoke.
-
-**Actual migration actor admission — OWNER DIRECTION 2026-12-09 (#511).**
-Проверка Unix actor должна выполняться внутри фактического защищённого
-процесса permanent Release Controller, а не переносить PASS внешнего
-`sudo -u postgres` или root shell. Для существующего migration path
-`runuser -u postgres` требуется root UID и фактическое наличие
-`CAP_SETUID` / `CAP_SETGID` в effective, permitted и bounding наборах
-(`/proc/self/status`), затем fixed identity-only probe ожидаемого UID,
-затем отдельная read-only проверка DB actor/schema. `User=root` и
-unit `CapabilityBoundingSet` не являются доказательством effective authority.
-При отсутствии capability или невозможности проверить status блокировать
-fresh activation до импорта/backup admission/остановки службы; повторно
-проверять capability перед каждым SQL intent. Сохранять только безопасное
-машиночитаемое evidence, не raw stderr/credentials. Это необходимая, но
-не достаточная проверка: identity и DB grants остаются отдельными gates.
-
-Отсутствие capability — факт effective-actor boundary, а не доказательство
-того, какая политика его сформировала. Не возвращать capability, не
-ослаблять `NoNewPrivileges` / sandbox / PAM / ACL и не выбирать другой
-actor/transport ради обхода denial. Не считать отсутствие изменения
-данных разрешением переисполнить отклонённый SQL: действуют §19.5–19.6,
-durable journal и reconciliation gate. Новый migration contract, если
-необходим, требует самостоятельного подтверждения governing security
-policy, exact actor/path и approved release; этот раздел не выдаёт
-полномочий и не снимает ранее записанный отказ. Existing #511 historical
-evidence — MAP §1.4; ARCH §54.1.1, SQL, financial/LIVE и ownership
-инварианты остаются неизменными.
 
 Строго различать три источника доказательств:
 
