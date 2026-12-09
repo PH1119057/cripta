@@ -107,7 +107,7 @@ def test_initial_graph_admits_only_exact_health_disposition(tmp_path):
 
     members = tuple(
         backfill.PhysicalMember(
-            r.component_id, r.source_commit, r.artifact_digest, r.dependency_digest,
+            r.component_id, r.source_commit, r.artifact_digest, r.dependency_closure_digest,
             NOW, "e"*64, (backfill.ProcessIdentity(r.component_id, i+100, "1000"),),
         )
         for i, r in enumerate((CONSUMER, OBSERVER, EXIT))
