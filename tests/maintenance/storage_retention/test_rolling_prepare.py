@@ -86,3 +86,47 @@ def test_snapshot_requires_readonly():
     conn = SimpleNamespace(info=SimpleNamespace(transaction_status=0))
     with pytest.raises(RuntimeError, match='SNAPSHOT_REQUIRED'):
         P.inspect_snapshot(conn, P.Cursor.first('generation', AT, 10))
+
+
+@pytest.mark.parametrize("failure", [None, "PG_TEMPORAL_PIN", "HISTORICAL_LEGACY_ROW_DRIFT"])
+def test_reconciliation_reader_uses_exact_historical_proof(monkeypatch, failure):
+    from contextlib import nullcontext
+
+    table = "runtime.reconciliation_runs"
+    cursor = P.Cursor.first("reconciliation", AT, 3)
+    plan = prepare(table, ("id",), [b"1\n", b"2\n", b"3\n"], ("2",))
+    p = P.Page(cursor, table, SimpleNamespace(), plan, None, 3, "REVIEW_CANDIDATE")
+    rows = [object(), object(), object()]
+    conn, fence = object(), object()
+    routes = {"MAIN": ("a", "ca", "uid-a"), "SUB": ("b", "cb", "uid-b")}
+    identity = {"MAIN": "a"*64, "SUB": "b"*64}
+    evidence = DatabaseEvidence({}, identity, "c"*64)
+    calls = []
+
+    def check(connection, **kwargs):
+        assert connection is conn
+        assert kwargs["rows"] is rows and kwargs["fence"] is fence
+        assert kwargs["legacy_id"] == "legacy" and kwargs["legacy_sha"] == "d"*64
+        assert kwargs["delete_ids"] == ("2",)
+        calls.append(True)
+        if failure:
+            raise RuntimeError(failure)
+        return evidence
+
+    monkeypatch.setattr(P, "reader_snapshot", lambda *a: nullcontext())
+    monkeypatch.setattr(P, "inspect_snapshot", lambda *a: (p, rows))
+    monkeypatch.setattr(R.db_evidence, "routes", lambda *a: routes)
+    monkeypatch.setattr(R.historical_fence, "from_audit", lambda *a: fence)
+    monkeypatch.setattr(R.db_evidence, "check", check)
+    monkeypatch.setattr(R.db_evidence, "identity_digests", lambda *a: identity)
+    monkeypatch.setattr(R.db_evidence, "copy_rows", lambda *a: (("id",), [b"2\n"]))
+    kwargs = dict(audit=b"audit", audit_sha="e"*64, legacy_id="legacy", legacy_sha="d"*64)
+    if failure == "HISTORICAL_LEGACY_ROW_DRIFT":
+        with pytest.raises(RuntimeError, match=failure):
+            R.read_page(conn, cursor, **kwargs)
+    else:
+        read = R.read_page(conn, cursor, **kwargs)
+        assert read.disposition == ("PINNED_KEEP" if failure else "REVIEW_CANDIDATE")
+        assert read.evidence == (None if failure else evidence)
+        assert read.selected == (() if failure else (b"2\n",))
+    assert calls == [True]
