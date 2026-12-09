@@ -167,3 +167,107 @@ def test_initial_graph_admits_only_exact_health_disposition(tmp_path):
     assert backfill.digest(raw) == key
     assert json.loads(raw)["health_shadow"] == list(rows)
     assert store.pending() is None and store.active() is None
+
+def entry_fixture(monkeypatch):
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import ENTRY_HEALTH
+
+    consumers = {
+        "GATEWAY": ComponentRelease("GATEWAY", "gateway", "e"*40, "e"*64, "b"*64),
+        "LIFECYCLE_SUPERVISOR": CONSUMER,
+    }
+    providers = {name: ComponentRelease(name, name, COHORT, "f"*64, "b"*64)
+                 for name in health._ENTRY_ROUTES}
+    releases = {**consumers, **providers}
+    plan = build_plan(
+        generation_id="entry-health", previous_generation=None,
+        selected=tuple(ActiveSelection("entry-health", r, "entry-health", r)
+                       for r in releases.values()),
+        provided=tuple(ENTRY_HEALTH.provides(r) for r in providers.values()),
+        required=tuple(ENTRY_HEALTH.requires(c, "entry-" + route[0] + "-health", name)
+                       for c in consumers.values() for name, route in health._ENTRY_ROUTES.items()),
+        installed_at={name: NOW for name in releases},
+    )
+    # Synthetic reader bytes exercise the fixed-blob verification boundary;
+    # actual historical reader bytes must be supplied by the controller.
+    raw = {name: name.encode("ascii") for name in consumers}
+    monkeypatch.setattr(health, "_ENTRY_READER_BLOBS",
+                        {name: health._blob(data) for name, data in raw.items()})
+    data = {account: (account, connector, COHORT, "READY", "ok", NOW)
+            for _, account, connector in health._ENTRY_ROUTES.values()}
+
+    class Result:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def fetchone(self):
+            return self.rows[0]
+
+        def fetchall(self):
+            return self.rows
+
+    class DB:
+        read_only = True
+
+        def execute(self, sql, params=()):
+            if sql == "SHOW transaction_isolation":
+                return Result([("repeatable read",)])
+            if sql == "SHOW transaction_read_only":
+                return Result([("on" if self.read_only else "off",)])
+            assert sql.lstrip().startswith("SELECT") and "FOR UPDATE" not in sql
+            return Result([data[params[0]]] if params[0] in data else [])
+
+    db = DB()
+    args = dict(consumers=consumers, providers=providers,
+                receipts={name: dict(plan.receipts)[name] for name in consumers},
+                installed_readers=raw, reviewed_readers=raw,
+                verified_legacy_cohorts={name: COHORT for name in consumers}, observed_at=NOW)
+    return db, data, plan, args
+
+
+def test_entry_health_four_lanes_and_initial_admission(monkeypatch):
+    import component_registry_backfill as backfill
+
+    db, _, plan, args = entry_fixture(monkeypatch)
+    rows = health.attest_entry_account_health(db, **args)
+    scope = health.entry_health_lanes()
+    assert len(rows) == 4 and {(row["consumer"], row["lane"]) for row in rows} == scope
+    legacy = {key: "COMPATIBLE" for key in scope}
+    backfill.verify_shadow_dispositions(plan, legacy, scope, (), rows)
+    for bad in (rows[:3], rows + rows[:1],
+                ({**rows[0], "activation_authority": True}, *rows[1:]),
+                ({**rows[0], "receipt_sha256": "0"*64}, *rows[1:]),
+                ({**rows[0], "health_row": {**rows[0]["health_row"],
+                                            "detail_sha256": "0"*64}}, *rows[1:])):
+        with pytest.raises(health.HealthShadowBlocked, match="ENTRY_ACCOUNT"):
+            backfill.verify_shadow_dispositions(plan, legacy, scope, (), bad)
+
+
+@pytest.mark.parametrize(("index", "value", "code"), [
+    (0, "wrong-account", "IDENTITY"),
+    (1, "wrong-connector", "CONNECTOR"),
+    (2, "9"*40, "IDENTITY"),
+    (3, "BLOCKED", "IDENTITY"),
+    (5, NOW - timedelta(seconds=9), "FRESHNESS"),
+    (5, NOW + timedelta(seconds=1), "FRESHNESS"),
+])
+def test_entry_health_rejects_bad_actual_row(monkeypatch, index, value, code):
+    db, data, _, args = entry_fixture(monkeypatch)
+    account = health._ENTRY_ROUTES["ENTRY_MAIN"][1]
+    row = list(data[account])
+    row[index] = value
+    data[account] = tuple(row)
+    with pytest.raises(health.HealthShadowBlocked, match=code):
+        health.attest_entry_account_health(db, **args)
+
+
+def test_entry_health_requires_verified_source_and_read_only(monkeypatch):
+    db, _, _, args = entry_fixture(monkeypatch)
+    changed = {**args["installed_readers"], "GATEWAY": b"wrong"}
+    with pytest.raises(health.HealthShadowBlocked, match="READER_IDENTITY"):
+        health.attest_entry_account_health(db, **{**args, "installed_readers": changed})
+    db.read_only = False
+    with pytest.raises(health.HealthShadowBlocked, match="ATOMIC_READ_ONLY"):
+        health.attest_entry_account_health(db, **args)

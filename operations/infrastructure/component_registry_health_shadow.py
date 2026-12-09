@@ -21,7 +21,7 @@ from bybit_workbench.component_compatibility_registry import (
     ResolutionState,
     resolve_receipt_input,
 )
-from bybit_workbench.p90_component_contracts import EXIT_STATUS, OBSERVER_STATUS
+from bybit_workbench.p90_component_contracts import ENTRY_HEALTH, EXIT_STATUS, OBSERVER_STATUS
 
 _LEGACY_BLOB = "3c22371764f48f680ec3420e6e59b8a5e457d2c8"
 _OBSERVER_PATH = "/var/lib/cripta/universal_entry_observer/status.json"
@@ -164,3 +164,188 @@ def attest_lifecycle_owner_health(
             "evidence_kind": kind, "trading_effect": "NONE", "activation_authority": False,
         })
     return tuple(rows)
+
+# The fixed initial-migration account scope is the same as technical PREARM.
+# These blobs identify the reviewed historical consumer predicates, not the
+# current source head or the consumer's entire executable closure.
+_ENTRY_READER_BLOBS = {
+    "GATEWAY": "09b390e26bcd5a2faffca84ac34ff9a57a22ba33",
+    "LIFECYCLE_SUPERVISOR": "5751c2c7451affb00621fd483f8b982b0f32a91d",
+}
+_ENTRY_ROUTES = {
+    "ENTRY_MAIN": ("main", "ta-2122c81ecff14f3b85b102db605212f7",
+                   "ac-ed73de20410548d6841aeafa5f196f70"),
+    "ENTRY_SUB": ("sub", "ta-853ac5fcd58185697396d33cd57459fa",
+                  "ac-ec57819f875f1bfd929a382d6dc8a125"),
+}
+ENTRY_HEALTH_KIND = "ENTRY_ACCOUNT_HEALTH_PARITY"
+
+
+def entry_health_lanes() -> frozenset[tuple[str, str]]:
+    return frozenset((consumer, "entry-" + route[0] + "-health")
+                     for consumer in _ENTRY_READER_BLOBS for route in _ENTRY_ROUTES.values())
+
+
+def _entry_health_positive(
+    row: Mapping[str, Any], *, provider: ComponentRelease,
+    checked_at: datetime, cohort: str,
+) -> None:
+    """Positive intersection of the historical Gateway/Lifecycle predicates.
+
+    Lifecycle's historical age check has only a lower bound. Gateway also
+    requires exact connector and nonfuture timestamp. Require both here.
+    No evaluation or execution of the ARM guard (which can write incidents).
+    This initial backfill does not dispose of an Entry-health cohort mismatch.
+    """
+    _, account, connector = _ENTRY_ROUTES[provider.component_id]
+    _need(row.get("trading_account_id") == account
+          and row.get("account_connector_id") == connector
+          and row.get("release_commit") == provider.source_commit == cohort
+          and row.get("state") == "READY", "ENTRY_ACCOUNT_IDENTITY_OR_STATE")
+    try:
+        observed = datetime.fromisoformat(row["observed_at"])
+        _need(checked_at.utcoffset() is not None and observed.utcoffset() is not None
+              and 0 <= (checked_at - observed).total_seconds() <= 8, "ENTRY_ACCOUNT_FRESHNESS")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_ENTRY_ACCOUNT_CLOCK") from exc
+
+
+def attest_entry_account_health(
+    connection: Any, *, consumers: Mapping[str, ComponentRelease],
+    providers: Mapping[str, ComponentRelease], receipts: Mapping[str, bytes],
+    installed_readers: Mapping[str, bytes], reviewed_readers: Mapping[str, bytes],
+    verified_legacy_cohorts: Mapping[str, str], observed_at: datetime,
+) -> tuple[dict[str, Any], ...]:
+    """Fixed four-lane positive shadow on one read-only PostgreSQL snapshot.
+
+    The controller independently proves the actual loaded artifacts, reader
+    bytes and historical financial cohorts before calling this function.
+    Health is neither signed account proof nor financial authorization.
+    """
+    _need(set(consumers) == set(receipts) == set(installed_readers) ==
+          set(reviewed_readers) == set(verified_legacy_cohorts) == set(_ENTRY_READER_BLOBS)
+          and set(providers) == set(_ENTRY_ROUTES)
+          and all(name == release.component_id for name, release in
+                  (*consumers.items(), *providers.items())), "ENTRY_ACCOUNT_SCOPE")
+    _need(connection.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
+          and connection.execute("SHOW transaction_read_only").fetchone() == ("on",),
+          "ENTRY_ACCOUNT_ATOMIC_READ_ONLY")
+    for name, blob in _ENTRY_READER_BLOBS.items():
+        _need(installed_readers[name] == reviewed_readers[name]
+              and _blob(installed_readers[name]) == blob, "ENTRY_ACCOUNT_READER_IDENTITY")
+        _need(_SHA.fullmatch(verified_legacy_cohorts[name]) is not None,
+              "ENTRY_ACCOUNT_COHORT")
+    selected = {}
+    generation = None
+    for consumer_id, consumer in consumers.items():
+        raw = receipts[consumer_id]
+        body = json.loads(raw)
+        _need(isinstance(body, dict) and _canonical(body) == raw, "ENTRY_ACCOUNT_RECEIPT")
+        for provider_id, provider in providers.items():
+            lane = "entry-" + _ENTRY_ROUTES[provider_id][0] + "-health"
+            decision = resolve_receipt_input(
+                receipt=body, consumer=consumer,
+                requirement=ENTRY_HEALTH.requires(consumer, lane, provider_id),
+            )
+            _need(decision.state == ResolutionState.COMPATIBLE and decision.provider == provider
+                  and (generation is None or generation == decision.generation_id),
+                  "ENTRY_ACCOUNT_SELECTED_PROVIDER")
+            generation = decision.generation_id
+            selected[(consumer_id, provider_id)] = lane
+
+    evidence = []
+    for provider_id, provider in sorted(providers.items()):
+        _, account, connector = _ENTRY_ROUTES[provider_id]
+        rows = connection.execute(
+            """SELECT trading_account_id,account_connector_id,release_commit,state,detail,observed_at
+                 FROM runtime.entry_consumer_health WHERE trading_account_id=%s""",
+            (account,),
+        ).fetchall()
+        _need(len(rows) == 1 and len(rows[0]) == 6, "ENTRY_ACCOUNT_ROW")
+        actual_account, actual_connector, commit, state, detail, timestamp = rows[0]
+        _need(isinstance(timestamp, datetime) and timestamp.utcoffset() is not None,
+              "ENTRY_ACCOUNT_CLOCK")
+        row = {
+            "trading_account_id": actual_account, "account_connector_id": actual_connector,
+            "release_commit": commit, "state": state, "observed_at": timestamp.isoformat(),
+            "detail_sha256": hashlib.sha256(str(detail).encode("utf-8")).hexdigest(),
+        }
+        _need(actual_connector == connector, "ENTRY_ACCOUNT_CONNECTOR")
+        for consumer_id, consumer in sorted(consumers.items()):
+            cohort = verified_legacy_cohorts[consumer_id]
+            _entry_health_positive(row, provider=provider, checked_at=observed_at, cohort=cohort)
+            evidence.append({
+                "consumer": consumer_id, "lane": selected[(consumer_id, provider_id)],
+                "contract_id": ENTRY_HEALTH.contract_id, "generation_id": generation,
+                "consumer_release": asdict(consumer), "provider_release": asdict(provider),
+                "receipt_sha256": hashlib.sha256(receipts[consumer_id]).hexdigest(),
+                "reader_blob": _ENTRY_READER_BLOBS[consumer_id], "legacy_cohort": cohort,
+                "checked_at": observed_at.isoformat(), "health_row": row,
+                "legacy_ready": True, "directed_ready": True, "trading_effect": "NONE",
+                "activation_authority": False, "evidence_kind": ENTRY_HEALTH_KIND,
+            })
+    return tuple(evidence)
+
+
+def verify_entry_health_shadow(
+    plan: Any, legacy: Mapping[tuple[str, str], str],
+    reviewed_lanes: frozenset[tuple[str, str]],
+    evidence: tuple[Mapping[str, Any], ...],
+) -> None:
+    """Admission readback: all four fixed lanes, exact receipt and same rows."""
+    from component_registry_receipts import parse
+
+    scope = entry_health_lanes() & reviewed_lanes
+    _need(not scope or scope == entry_health_lanes(), "ENTRY_ACCOUNT_SCOPE")
+    members = parse(plan.index)["members"]
+    receipts = dict(plan.receipts)
+    seen = set()
+    snapshots: dict[str, Mapping[str, Any]] = {}
+    common = None
+    for proof in evidence:
+        consumer_id, lane = proof.get("consumer"), proof.get("lane")
+        _need(isinstance(consumer_id, str) and isinstance(lane, str), "ENTRY_ACCOUNT_SCOPE")
+        key = (consumer_id, lane)
+        _need(key in scope and key not in seen, "ENTRY_ACCOUNT_SCOPE")
+        provider_id = next(name for name, route in _ENTRY_ROUTES.items()
+                           if lane == "entry-" + route[0] + "-health")
+        consumer = ComponentRelease(**members[consumer_id]["release"])
+        provider = ComponentRelease(**members[provider_id]["release"])
+        raw = receipts[consumer_id]
+        decision = resolve_receipt_input(
+            receipt=parse(raw), consumer=consumer,
+            requirement=ENTRY_HEALTH.requires(consumer, lane, provider_id),
+        )
+        _need(proof.get("evidence_kind") == ENTRY_HEALTH_KIND
+              and proof.get("generation_id") == decision.generation_id == plan.generation_id
+              and decision.state == ResolutionState.COMPATIBLE and decision.provider == provider
+              and proof.get("consumer_release") == asdict(consumer)
+              and proof.get("provider_release") == asdict(provider)
+              and proof.get("contract_id") == ENTRY_HEALTH.contract_id
+              and proof.get("receipt_sha256") == members[consumer_id]["receipt_digest"]
+              and proof.get("receipt_sha256") == hashlib.sha256(raw).hexdigest()
+              and proof.get("reader_blob") == _ENTRY_READER_BLOBS[consumer_id],
+              "ENTRY_ACCOUNT_EVIDENCE_IDENTITY")
+        _need(legacy[key] == "COMPATIBLE" and proof.get("legacy_ready") is True
+              and proof.get("directed_ready") is True and proof.get("trading_effect") == "NONE"
+              and proof.get("activation_authority") is False, "ENTRY_ACCOUNT_VERDICT")
+        row, cohort = proof.get("health_row"), proof.get("legacy_cohort")
+        _need(isinstance(row, Mapping) and isinstance(cohort, str)
+              and _SHA.fullmatch(cohort) is not None, "ENTRY_ACCOUNT_EVIDENCE_ROW")
+        assert isinstance(row, Mapping) and isinstance(cohort, str)
+        detail_digest = row.get("detail_sha256")
+        _need(set(row) == {"trading_account_id", "account_connector_id", "release_commit",
+                          "state", "observed_at", "detail_sha256"}
+              and isinstance(detail_digest, str)
+              and re.fullmatch(r"[0-9a-f]{64}", detail_digest) is not None,
+              "ENTRY_ACCOUNT_EVIDENCE_ROW")
+        try:
+            checked = datetime.fromisoformat(proof["checked_at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HealthShadowBlocked("HEALTH_SHADOW_ENTRY_ACCOUNT_CLOCK") from exc
+        _entry_health_positive(row, provider=provider, checked_at=checked, cohort=cohort)
+        _need(common is None or common == checked, "ENTRY_ACCOUNT_SNAPSHOT_SPLIT")
+        common = checked
+        _need(snapshots.setdefault(provider_id, row) == row, "ENTRY_ACCOUNT_SNAPSHOT_SPLIT")
+        seen.add(key)
+    _need(seen == scope, "ENTRY_ACCOUNT_COVERAGE")

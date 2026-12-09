@@ -328,7 +328,15 @@ def verify_shadow_dispositions(
     mismatches = set(compare_shadow(plan, legacy, reviewed_lanes))
     index = parse(plan.index)
     receipts = dict(plan.receipts)
-    observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, health_shadow)
+    # The two existing owner-status lanes retain their original proof.
+    # Account-health is a separate fixed four-lane parity group, not a waiver.
+    from component_registry_health_shadow import ENTRY_HEALTH_KIND, verify_entry_health_shadow
+
+    entry_health = tuple(row for row in health_shadow
+                         if isinstance(row, Mapping) and row.get("evidence_kind") == ENTRY_HEALTH_KIND)
+    owner_health = tuple(row for row in health_shadow if row not in entry_health)
+    verify_entry_health_shadow(plan, legacy, reviewed_lanes, entry_health)
+    observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, owner_health)
     main = "p90l90_legacy_main_ltc_inj"
     sub = "p90l90_legacy_sub_dot_arb_apt"
     scope = {"ENTRY_MAIN": {main}, "ENTRY_SUB": {sub}, "GATEWAY": {main, sub}}
