@@ -1239,7 +1239,10 @@ def _account_position_sample(row: dict[str, Any], *, started: float, previous: i
 
 def _next_import_code(owner: BindingOwner) -> str:
     """Import only: guard project module origin and never invoke a worker loop."""
-    _need(_NEXT_OWNERS.get(owner.component) == owner, "BIND_NEXT_OWNER_SCOPE")
+    registered = _NEXT_OWNERS.get(owner.component)
+    _need(registered == owner or (registered is not None
+          and owner.component in _SUCCESSOR_ADDITIONAL_SOURCES
+          and _successor_owner(registered) == owner), "BIND_NEXT_OWNER_SCOPE")
     exports = {
         "JOB_INTAKE": ("main", "accept"),
         "JOB_RUNNER": ("main", "next_job", "execute"),
@@ -2503,6 +2506,319 @@ def _binding_batch_receipt(state_root: Path, raw: bytes, results: list[dict[str,
     _need(path.read_bytes() == data, "BIND_BATCH_RECEIPT_DRIFT")
 
 
+# Source successors reuse the sealed dependency and exact existing owner binding.
+# This preparation path cannot start/stop a service or apply SQL. Register each
+# owner's reviewed additional import closure explicitly; never copy an arbitrary
+# path supplied in a release request.
+_SUCCESSOR_ADDITIONAL_SOURCES = {
+    "RUNTIME_RECOVERY_SUPERVISOR": (
+        "src/bybit_workbench/universal_exit/p90l90_real_flat_account.py",
+        "src/bybit_workbench/private_ws_epoch.py",
+        "src/bybit_workbench/private_ws_subscriptions.py",
+    ),
+}
+
+
+def _successor_owner(owner: BindingOwner) -> BindingOwner:
+    _need(_NEXT_OWNERS.get(owner.component) == owner
+          and owner.component in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_OWNER")
+    return replace(owner, local_sources=tuple(sorted(
+        set(owner.local_sources) | set(_SUCCESSOR_ADDITIONAL_SOURCES[owner.component])
+    )))
+
+
+def _successor_request(raw: bytes) -> dict[str, Any]:
+    row = json.loads(raw)
+    fields = {"source_commit": 40, "baseline_commit": 40,
+              "dependency_digest": 64, "prior_manifest_sha256": 64,
+              "prior_unit_sha256": 64}
+    _need(len(raw) <= 4096 and isinstance(row, dict)
+          and set(row) == {"schema_version", "operation", "component", *fields}
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
+          and isinstance(row["component"], str)
+          and row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES,
+          "SUCCESSOR_REQUEST")
+    for key, length in fields.items():
+        _need(isinstance(row[key], str)
+              and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "SUCCESSOR_IDENTITY")
+    _need(row["source_commit"] != row["baseline_commit"], "SUCCESSOR_SAME_SOURCE")
+    return row
+
+
+def sealed_successor_plan(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
+    """Derive a new immutable closure from the proven predecessor and Git.
+
+    This is pure admission, not a claim that candidate behavior or SQL passed.
+    Keep the legacy runtime/cohort and the sealed interpreter unchanged.
+    """
+    plan = _successor_request(raw)
+    owner = _OWNERS[plan["component"]]
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    _need(dependency == _COMPONENTS / "dependencies" / plan["dependency_digest"],
+          "SUCCESSOR_DEPENDENCY")
+    prior_root = _COMPONENTS / owner.root_name / "releases" / baseline
+    root = prior_root.parent / commit
+    old = json.loads(prior_manifest)
+    _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"]
+          and old.get("schema") == 1 and old.get("component") == owner.component
+          and old.get("source_commit") == baseline
+          and old.get("dependency_digest") == dependency.name
+          and old.get("entrypoint") == str(prior_root / owner.script_name)
+          and old.get("unit_sha256") == plan["prior_unit_sha256"]
+          and set(old.get("local_sources", {})) == set(owner.local_sources),
+          "SUCCESSOR_PRIOR_MANIFEST")
+    prior_entry = git_bytes("show", baseline + ":" + owner.entry)
+    _need(dep.digest(prior_entry) == old.get("source_sha256"),
+          "SUCCESSOR_PRIOR_ENTRY")
+    for name in owner.local_sources:
+        _need(dep.digest(git_bytes("show", baseline + ":" + name))
+              == old["local_sources"][name], "SUCCESSOR_PRIOR_SOURCE")
+    template = git_bytes("show", baseline + ":" + owner.prior_fixture)
+    _need(dep.digest(template) == old.get("prior_unit_sha256")
+          and owner_binding(owner, template, prior_root, dependency) == prior_unit
+          and git_bytes("show", commit + ":" + owner.prior_fixture) == template,
+          "SUCCESSOR_UNIT_CONTRACT")
+    candidate_owner = _successor_owner(owner)
+    files = {name: git_bytes("show", commit + ":" + name)
+             for name in (owner.entry, *candidate_owner.local_sources)}
+    _need(all(files.values()), "SUCCESSOR_EMPTY_SOURCE")
+    candidate_unit = owner_binding(candidate_owner, template, root, dependency)
+    changed = sorted(name for name, data in files.items()
+                     if name not in old["local_sources"] or
+                     old["local_sources"][name] != dep.digest(data))
+    # The executable is not part of local_sources; compare it separately.
+    if files[owner.entry] == prior_entry:
+        changed.remove(owner.entry)
+    _need(bool(changed), "SUCCESSOR_NO_EXECUTABLE_DELTA")
+    files["COMPONENT_MANIFEST.json"] = dep.canonical({
+        "schema": 1, "component": owner.component, "source_commit": commit,
+        "baseline_commit": baseline, "entrypoint": str(root / owner.script_name),
+        "source_sha256": dep.digest(files[owner.entry]),
+        "dependency_digest": dependency.name, "unit_sha256": dep.digest(candidate_unit),
+        "prior_unit_sha256": plan["prior_unit_sha256"],
+        "prior_manifest_sha256": plan["prior_manifest_sha256"],
+        "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
+        "local_sources": {name: dep.digest(files[name])
+                          for name in candidate_owner.local_sources},
+    })
+    return candidate_owner, root, files, candidate_unit
+
+
+# A scoped schema successor is derived from the *reviewed* predecessor and
+# target SQL rather than replaying the whole historical migration. The
+# transaction is supplied by the migration actor; this planner executes no SQL.
+_WS_SQL_PATH = "operations/sql/20261104_sub_ws_technical_resume.sql"
+_WS_SQL_OLD_TTL = "       AND observed_at >= clock_timestamp() - interval '8 seconds'"
+_WS_SQL_NEW_TTL = (
+    "       -- Technical heartbeat only; signed generation/proof stays 15s.\n"
+    "       AND observed_at >= clock_timestamp() - interval '60 seconds'"
+)
+_WS_SQL_GRANT = """-- #511: the existing definer joins the slot table even on a signed FLAT
+-- account. Grant exactly the referenced columns to its NOLOGIN owner;
+-- no new access for runtime cripta and no table-wide SELECT/UPDATE/DELETE.
+GRANT SELECT (
+    exchange_position_slot_claim_id, trading_account_id, identity_status,
+    strategy_position_id, claim_state, exchange_position_key
+) ON runtime.exchange_position_slot_claims
+TO cripta_account_entry_safety_recovery;
+"""
+_WS_SQL_FUNCTION = (
+    "control.clear_sub_ws_transient_latch(text,text,text,text,text,"
+    "bigint,timestamptz,timestamptz)"
+)
+_WS_SQL_COLUMNS = (
+    "exchange_position_slot_claim_id", "trading_account_id", "identity_status",
+    "strategy_position_id", "claim_state", "exchange_position_key",
+)
+
+
+def _ws_sql_guard(body: str, *, granted: bool) -> str:
+    _need("$ws_expected$" not in body and "$ws_guard$" not in body,
+          "SUCCESSOR_SQL_DELIMITER")
+    columns = ",".join("'" + c + "'" for c in _WS_SQL_COLUMNS)
+    expected = "TRUE" if granted else "FALSE"
+    return f"""
+DO $ws_guard$
+DECLARE f pg_catalog.pg_proc%ROWTYPE;
+BEGIN
+  IF session_user <> 'postgres' OR current_user <> 'postgres'
+     OR current_setting('transaction_isolation') <> 'serializable'
+     OR current_setting('server_version_num')::int NOT BETWEEN 160000 AND 169999
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_ACTOR';
+  END IF;
+  SELECT * INTO f FROM pg_catalog.pg_proc
+    WHERE oid=to_regprocedure('{_WS_SQL_FUNCTION}');
+  IF NOT FOUND OR pg_get_userbyid(f.proowner) <> 'cripta_account_entry_safety_recovery'
+     OR NOT f.prosecdef OR f.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']
+     OR f.prosrc IS DISTINCT FROM $ws_expected${body}$ws_expected$
+     OR NOT EXISTS (SELECT 1 FROM pg_roles WHERE oid=f.proowner AND NOT rolcanlogin)
+     OR NOT has_function_privilege('cripta',f.oid,'EXECUTE')
+     OR EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl,acldefault('f',f.proowner))) a
+          WHERE a.grantee NOT IN (f.proowner, (SELECT oid FROM pg_roles WHERE rolname='cripta'))
+             OR a.privilege_type <> 'EXECUTE' OR (a.grantee <> f.proowner AND a.is_grantable))
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FUNCTION_DRIFT';
+  END IF;
+  IF has_table_privilege('cripta_account_entry_safety_recovery',
+                         'runtime.exchange_position_slot_claims','SELECT')
+     OR has_table_privilege('cripta_account_entry_safety_recovery',
+                            'runtime.exchange_position_slot_claims','UPDATE,DELETE')
+     OR has_table_privilege('cripta','runtime.account_entry_safety_blocks','DELETE')
+     OR EXISTS (SELECT 1 FROM unnest(ARRAY[{columns}]) AS cols(c)
+          WHERE has_column_privilege('cripta_account_entry_safety_recovery',
+                    'runtime.exchange_position_slot_claims',c,'SELECT')
+                    IS DISTINCT FROM {expected})
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_ACL_DRIFT';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM control.execution_gates
+                   WHERE mode='mainnet' AND enabled=0)
+     OR EXISTS (SELECT 1 FROM strategy_entry.execution_permissions WHERE enabled=true)
+     OR EXISTS (SELECT 1 FROM control.live_arm_sessions WHERE state='ACTIVE')
+     OR EXISTS (SELECT 1 FROM control.account_live_arm_sessions WHERE state='ACTIVE')
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FINANCIAL_STATE';
+  END IF;
+END;
+$ws_guard$;
+"""
+
+
+def ws_recovery_schema_successor(prior: bytes, target: bytes) -> tuple[bytes, bytes]:
+    """Exact additive forward/reverse DDL, never the original migration batch.
+
+    Refuse drift in any other SQL statement, or any change to the signed
+    evidence TTL, protection predicate, owner/connector scope or latch logic.
+    Caller must use the existing exclusive release lock, fresh verified
+    backup, postgres actor and durable transaction/rollback evidence.
+    """
+    old = prior.decode("utf-8")
+    new = target.decode("utf-8")
+    marker = "GRANT INSERT ON runtime.account_ws_technical_resume_events\n"
+    _need(old.count(_WS_SQL_OLD_TTL) == old.count(marker) == 1
+          and _WS_SQL_GRANT not in old
+          and new == old.replace(_WS_SQL_OLD_TTL, _WS_SQL_NEW_TTL, 1).replace(
+              marker, _WS_SQL_GRANT + marker, 1), "SUCCESSOR_SQL_DELTA")
+    start = "CREATE OR REPLACE FUNCTION control.clear_sub_ws_transient_latch("
+    def function_and_body(source: str) -> tuple[str, str]:
+        _need(source.count(start) == source.count("AS $resume$") == 1
+              and source.count("$resume$;") == 1, "SUCCESSOR_SQL_FUNCTION")
+        function = start + source.split(start, 1)[1].split("$resume$;", 1)[0] + "$resume$;\n"
+        return function, function.split("AS $resume$", 1)[1].split("$resume$;", 1)[0]
+    old_function, old_body = function_and_body(old)
+    new_function, new_body = function_and_body(new)
+    revoke = _WS_SQL_GRANT[_WS_SQL_GRANT.index("GRANT SELECT"):].replace(
+        "GRANT SELECT", "REVOKE SELECT", 1,
+    ).replace("TO cripta_account_entry_safety_recovery;", "FROM cripta_account_entry_safety_recovery;")
+    prefix = "SET LOCAL lock_timeout = '3s';\nSET LOCAL statement_timeout = '20s';\n"
+    up = (prefix + _ws_sql_guard(old_body, granted=False) + _WS_SQL_GRANT
+          + new_function + _ws_sql_guard(new_body, granted=True))
+    down = (prefix + _ws_sql_guard(new_body, granted=True) + old_function
+            + revoke + _ws_sql_guard(old_body, granted=False))
+    return up.encode(), down.encode()
+
+
+def prepare_sealed_successor(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, lock_path: Path,
+) -> str:
+    """Seal and import-probe a successor without changing any live binding."""
+    from component_release_host import _dir, _protected, _syncdir, _write
+
+    plan = _successor_request(raw)
+    _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        source_check()
+        _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+              "SUCCESSOR_REQUEST_DRIFT")
+        dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
+        old_owner = _OWNERS[plan["component"]]
+        old_root = _COMPONENTS / old_owner.root_name / "releases" / plan["baseline_commit"]
+        _protected(old_root, directory=True)
+        old_manifest_path = old_root / "COMPONENT_MANIFEST.json"
+        _protected(old_manifest_path)
+        prior_manifest = old_manifest_path.read_bytes()
+        prior_unit = _unit_file(old_owner.unit_path)
+        owner, root, files, candidate_unit = sealed_successor_plan(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+        )
+        for name in (old_owner.entry, *old_owner.local_sources):
+            path = old_root / name
+            _protected(path)
+            _need(path.read_bytes() == git_bytes("show", plan["baseline_commit"] + ":" + name),
+                  "SUCCESSOR_INSTALLED_SOURCE")
+        initial = _binding_unit(old_owner)
+        pid = int(initial["MainPID"])
+        _need(pid > 0 and initial["ActiveState"] == "active"
+              and initial["SubState"] == "running" and initial["NeedDaemonReload"] == "no"
+              and initial["NRestarts"] == "0"
+              and initial["FragmentPath"] == str(old_owner.unit_path),
+              "SUCCESSOR_PRIOR_PROCESS")
+        proc = Path("/proc") / str(pid)
+        _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                    old_root / old_owner.script_name, old_owner.argv)
+              and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
+        dep.verify_loaded(dependency, pid)
+        gid = grp.getgrnam("cripta").gr_gid
+        for directory in (root.parent.parent, root.parent, root):
+            _dir(directory, gid)
+        paths = {root / name: data for name, data in files.items()}
+        directories = {parent for path in paths for parent in path.parents
+                       if parent != root and parent.is_relative_to(root)}
+        for directory in sorted(directories, key=lambda path: len(path.parts)):
+            _dir(directory, gid)
+        for path, data in paths.items():
+            if not path.exists():
+                _write(path, data, gid)
+            info = _protected(path)
+            _need(path.read_bytes() == data and info.st_gid == gid
+                  and stat.S_IMODE(info.st_mode) == 0o440, "SUCCESSOR_ARTIFACT_DRIFT")
+        _need(set(root.rglob("*")) == set(paths) | directories, "SUCCESSOR_ARTIFACT_SET")
+        for directory in sorted(directories, key=lambda path: -len(path.parts)):
+            _syncdir(directory)
+        _syncdir(root)
+        _binding_import(old_owner, dependency / dep._LAUNCHER,
+                        old_root / old_owner.script_name, dependency)
+        _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
+        source_check()
+        _need(_binding_unit(old_owner) == initial
+              and _unit_file(old_owner.unit_path) == prior_unit,
+              "SUCCESSOR_PRIOR_DRIFT")
+        dep.verify_loaded(dependency, pid)
+        receipt = dep.canonical({
+            "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(raw),
+            "component": owner.component, "source_commit": plan["source_commit"],
+            "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
+            "candidate_unit_sha256": dep.digest(candidate_unit),
+            "prior_pid": pid, "prior_manifest_sha256": plan["prior_manifest_sha256"],
+            "dependency_digest": dependency.name, "activation_authority": False,
+            "sql_applied": False, "runtime_behavior_verified": False,
+        })
+        path = state_root / ("successor-" + dep.digest(raw) + ".json")
+        if not path.exists():
+            _write(path, receipt, 0, 0o600)
+            _syncdir(state_root)
+        _protected(path)
+        _need(path.read_bytes() == receipt, "SUCCESSOR_RECEIPT_DRIFT")
+        return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+    finally:
+        os.close(fd)
+
+
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path) -> str:
@@ -2514,6 +2830,12 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
     """
     from component_release_host import _protected
 
+    selection = json.loads(raw)
+    if isinstance(selection, dict) and selection.get("operation") == "PREPARE_SEALED_SUCCESSOR":
+        return prepare_sealed_successor(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, lock_path=lock_path,
+        )
     members = _binding_members(raw)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
     _protected(state_root, directory=True)
