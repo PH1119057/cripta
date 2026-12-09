@@ -159,6 +159,7 @@ def test_initial_graph_admits_only_exact_health_disposition(tmp_path):
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
     key = store.record_initial_shadow(
         plan.index, inventory_sha256=backfill.inventory_digest(members),
+        physical_inventory=backfill.inventory_snapshot(members),
         legacy=tuple((c, lane, legacy[(c, lane)]) for c, lane in sorted(lanes)),
         r06_equality=(), health_shadow=rows,
     )

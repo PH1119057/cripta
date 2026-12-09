@@ -373,22 +373,34 @@ def test_initial_r06_only_exact_proven_equality_disposition_is_admitted():
 
 def test_initial_shadow_audit_preserves_distinct_observations(tmp_path):
     import os
+    from dataclasses import asdict, replace
 
     from component_registry_receipts import ReceiptDirectory, index_bytes
 
     store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
-    index = index_bytes("initial-audit", {"ENTRY_MAIN": {}})
-    kwargs = dict(inventory_sha256="a"*64, legacy=(("ENTRY_MAIN", "r06-checkpoint", "COMPATIBLE"),),
-                  r06_equality=())
+    observed = member()
+    index = index_bytes("initial-audit", {
+        "ENTRY_MAIN": {"release": asdict(observed.release()), "receipt_digest": "d"*64},
+    })
+    inventory = (observed,)
+    kwargs = dict(inventory_sha256=backfill.inventory_digest(inventory),
+                  physical_inventory=backfill.inventory_snapshot(inventory),
+                  legacy=(("ENTRY_MAIN", "r06-checkpoint", "COMPATIBLE"),), r06_equality=())
     first = store.record_initial_shadow(index, **kwargs)
     assert store.record_initial_shadow(index, **kwargs) == first
-    second = store.record_initial_shadow(index, **{**kwargs, "inventory_sha256": "b"*64})
+    changed = (replace(observed, processes=(replace(observed.processes[0], n_restarts=1),)),)
+    second = store.record_initial_shadow(index, **{
+        **kwargs, "inventory_sha256": backfill.inventory_digest(changed),
+        "physical_inventory": backfill.inventory_snapshot(changed),
+    })
     assert first != second
-    for key in (first, second):
+    for count, key in enumerate((first, second)):
         path = tmp_path / ("initial-shadow-" + key + ".json")
         raw = path.read_bytes()
         assert backfill.digest(raw) == key
-        assert json.loads(raw)["index_digest"] == backfill.digest(index)
+        audit = json.loads(raw)
+        assert audit["index_digest"] == backfill.digest(index)
+        assert audit["physical_inventory"][0]["processes"][0]["n_restarts"] == count
         assert path.stat().st_mode & 0o777 == 0o400
     assert store.pending() is None and store.active() is None
 

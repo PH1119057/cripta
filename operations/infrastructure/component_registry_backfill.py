@@ -144,7 +144,7 @@ def select_bindings(
     return selected
 
 
-def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
+def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str, Any], ...]:
     need(bool(inventory) and len({m.component for m in inventory}) == len(inventory),
          "COMPONENT_SCOPE")
     processes = [p for m in inventory for p in m.processes]
@@ -154,10 +154,22 @@ def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
          and all(type(p.pid) is int and p.pid > 0 and p.start_ticks.isdigit()
                  and type(p.n_restarts) is int and p.n_restarts >= 0
                  for p in processes), "PROCESS_SCOPE")
-    return digest(_canonical([
+    need(all(
+        (m.selection_kind == "DEPENDENCY_BIND_ACCEPTED" and m.selection_journal_sha256 is None)
+        or (m.component == "RUNTIME_RECOVERY_SUPERVISOR"
+            and m.selection_kind == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+            and isinstance(m.selection_journal_sha256, str)
+            and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
+        for m in inventory
+    ), "SELECTION_PROVENANCE")
+    return tuple(
         {**asdict(m), "accepted_at": m.accepted_at.isoformat()}
         for m in sorted(inventory, key=lambda m: m.component)
-    ]))
+    )
+
+
+def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
+    return digest(_canonical(inventory_snapshot(inventory)))
 
 
 def physical_index(plan: Any, inventory: tuple[PhysicalMember, ...]) -> bytes:
@@ -1179,6 +1191,7 @@ def activate_initial_registry(
     source_check()
     store.record_initial_shadow(
         plan.index, inventory_sha256=evidence.inventory_sha256,
+        physical_inventory=inventory_snapshot(before),
         legacy=tuple((c, lane, evidence.legacy[(c, lane)])
                      for c, lane in sorted(evidence.reviewed_lanes)),
         r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,

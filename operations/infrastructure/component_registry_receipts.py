@@ -319,6 +319,7 @@ class ReceiptDirectory(_ReceiptFiles):
 
     def record_initial_shadow(
         self, index: bytes, *, inventory_sha256: str,
+        physical_inventory: tuple[Mapping[str, Any], ...],
         legacy: tuple[tuple[str, str, str], ...],
         r06_equality: tuple[Mapping[str, Any], ...],
         market_shadow: tuple[Mapping[str, Any], ...] = (),
@@ -336,12 +337,23 @@ class ReceiptDirectory(_ReceiptFiles):
         need(isinstance(inventory_sha256, str) and len(inventory_sha256) == 64
              and all(c in "0123456789abcdef" for c in inventory_sha256),
              "INITIAL_SHADOW_INVENTORY")
+        need(bool(physical_inventory) and digest(canonical(physical_inventory)) == inventory_sha256
+             and len(physical_inventory) == len(value["members"])
+             and {row.get("component") for row in physical_inventory} == set(value["members"]),
+             "INITIAL_SHADOW_PHYSICAL_INVENTORY")
+        for row in physical_inventory:
+            release = value["members"][row["component"]]["release"]
+            need(row.get("source_commit") == release["source_commit"]
+                 and row.get("artifact_digest") == release["artifact_digest"]
+                 and row.get("dependency_digest") == release["dependency_closure_digest"],
+                 "INITIAL_SHADOW_PHYSICAL_RELEASE")
         need(bool(legacy) and len({(r[0], r[1]) for r in legacy}) == len(legacy)
              and all(len(r) == 3 and r[0] in value["members"] for r in legacy),
              "INITIAL_SHADOW_LANES")
         raw = canonical({
             "schema": 1, "generation_id": value["generation_id"],
             "index_digest": digest(index), "inventory_sha256": inventory_sha256,
+            "physical_inventory": physical_inventory,
             "legacy": legacy, "r06_equality": r06_equality, "market_shadow": market_shadow,
             "health_shadow": health_shadow, "activation_authority": False,
         })
