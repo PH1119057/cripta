@@ -30,6 +30,12 @@ class FixtureGate:
 
     def acquire_pin_locks(self, connection, batch):
         assert connection.info.transaction_status == 2
+        if batch.family == "generation":
+            assert connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid() "
+                "AND relation='runtime.account_ws_technical_resume_events'::regclass "
+                "AND mode='ShareLock' AND granted)"
+            ).fetchone() == (True,)
 
     def lock_retry_deadline(self, batch):
         return None
@@ -64,7 +70,7 @@ def test_postgres_parent_and_direct_pin_selection():
             conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
         # Existing CI fixture tables are restored by rollback.
         refs: dict[str, dict[str, str]] = {}
-        for name, column in M.CAPACITY_REFERENCES + M.MODE_REFERENCES:
+        for name, column in M.GENERATION_REFERENCES + M.MODE_REFERENCES:
             refs.setdefault(name, {})[column] = "text"
         for name, column in M.GENERATION_JSON_REFERENCES:
             refs.setdefault(name, {})[column] = "jsonb"
@@ -235,6 +241,15 @@ def test_postgres_parent_and_direct_pin_selection():
                                     limit=100, instrument="LTCUSDT")
             assert "m2" not in batch.candidate_ids
             raise RuntimeError("ROLLBACK_LEGACY_PARENT")
+        # A durable SUB technical resume receipt is an exact generation pin,
+        # even without a foreign key or a current account position.
+        with pytest.raises(RuntimeError, match="ROLLBACK_RESUME_PIN"), conn.transaction():
+            conn.execute("INSERT INTO runtime.account_ws_technical_resume_events(generation_id) "
+                         "VALUES(%s)", (generations[2],))
+            batch, rows = M.make_batch(conn, "generation", cutoff=cutoff,
+                                       before=cutoff, limit=100, instrument=None)
+            assert len(rows) == 6 and not batch.candidate_ids
+            raise RuntimeError("ROLLBACK_RESUME_PIN")
         for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):
