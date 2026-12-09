@@ -111,6 +111,9 @@ CAPACITY_REFERENCES = (
     ("strategy_entry.entry_decisions", "capacity_snapshot_id"),
     ("analytics.counterfactual_candidates", "capacity_snapshot_id"),
 )
+GENERATION_REFERENCES = CAPACITY_REFERENCES + (
+    ("runtime.account_ws_technical_resume_events", "generation_id"),
+)
 MODE_REFERENCES = (
     ("runtime.exchange_position_slot_claims", "position_mode_state_ref"),
     ("runtime.position_ownership", "position_mode_state_ref"),
@@ -151,7 +154,7 @@ SPECS = {
         "AND x.positions_count=0 AND x.active_orders_count=0 "
         "AND x.generation_id ~ '^acctgen-[0-9a-f]{32}$'",
         "y.account_ref=x.account_ref AND y.state='COMPLETE'",
-        "x.account_ref='BYBIT:UNIFIED'", CAPACITY_REFERENCES, ("account_ref",),
+        "x.account_ref='BYBIT:UNIFIED'", GENERATION_REFERENCES, ("account_ref",),
     ),
     "capacity": Spec(
         "dispatcher_v2.trading_capacity_snapshots", "capacity_snapshot_id", "observed_at",
