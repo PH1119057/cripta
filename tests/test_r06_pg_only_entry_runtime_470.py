@@ -359,19 +359,19 @@ def test_runtime_current_source_loss_or_zero_active_gap_is_recoverable():
     ) == 43
     assert mod._worker_exit_status(
         mod.R06PublishedEntryBlocked("R06_SOURCE_EPOCH_AMBIGUOUS")
-    ) == 42
+    ) == 44
     assert mod._worker_exit_status(
         mod.R06FreshCutoverBlocked("R06_START_PUBLICATION_STALE_OR_CHANGED")
-    ) == 42
+    ) == 44
 
 
-def test_observer_systemd_recovery_is_finite_and_terminal_42_stays_blocked():
+def test_observer_systemd_recovery_is_finite_and_terminal_42_44_stay_blocked():
     unit = (
         Path(__file__).resolve().parents[1]
         / "operations/systemd/cripta-universal-entry-observer.service"
     ).read_text(encoding="utf-8")
     assert "Restart=on-failure" in unit
-    assert "RestartPreventExitStatus=42" in unit
+    assert "RestartPreventExitStatus=42 44" in unit
     assert "StartLimitIntervalSec=300" in unit
     assert "StartLimitBurst=3" in unit
 
@@ -578,7 +578,7 @@ def test_worker_retries_conflict_with_fresh_proof_only_before_commit(monkeypatch
             write_status=lambda **state: statuses.append(state),
         )
     if phase in ("after_commit", "expired"):
-        assert result.value.code == 42
+        assert result.value.code == 44
         assert calls.count("retry") == 0
         assert statuses[-1]["reason"].endswith("R06_PG_SERIALIZATION_CONFLICT")
         assert "private DB detail" not in statuses[-1]["reason"]
@@ -850,3 +850,69 @@ def test_epoch_failure_origin_does_not_serialize_exception_message():
             "function": "<module>", "line": 1,
         }
         assert "SECRET_VALUE_DO_NOT_LOG" not in repr(frames)
+
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("R06_DISPATCH_PIN_WAIT_EXPIRED", 43),
+    ("R06_PUBLICATION_AGE_WAIT_EXPIRED", 43),
+    ("R06_NEW_5M_BOOTSTRAP_TIMEOUT", 43),
+    ("R06_SOURCE_EPOCH_RECOVERY_BUDGET_EXHAUSTED", 44),
+    ("R06_SOURCE_EPOCH_AMBIGUOUS", 44),
+    ("R06_DISPATCH_PIN_IDENTITY_INVALID", 44),
+    ("R06_ENTRY_ATOMIC_CAUSAL_STATE_CAS_FAILED", 44),
+    ("R06_PG_ONLY_DECISION_OWNER_ALREADY_RUNNING", 44),
+    ("R06_FINANCIAL_OR_CROSS_PLAN_EFFECT_FORBIDDEN", 44),
+    ("not a typed reason", 42),
+])
+def test_worker_failure_classification(reason, expected):
+    assert mod._worker_exit_status(mod.R06PublishedEntryBlocked(reason)) == expected
+    # Exception text alone cannot grant a restart or impersonate a proof.
+    assert mod._worker_exit_status(RuntimeError(reason)) == 42
+
+
+@pytest.mark.parametrize("error", [
+    mod.psycopg.errors.SerializationFailure,
+    mod.psycopg.errors.DeadlockDetected,
+])
+def test_database_restart_requires_confirmed_rollback(error):
+    exc = error("private database detail")
+    assert mod._worker_exit_status(exc) == 44
+    assert mod._worker_exit_status(exc, rollback_proven=True) == 43
+
+
+def test_database_connect_restart_only_before_owner():
+    exc = mod.psycopg.errors.ConnectionFailure("private database detail")
+    assert mod._worker_exit_status(exc, before_owner=True) == 43
+    assert mod._worker_exit_status(exc, rollback_proven=True) == 44
+    assert mod._worker_exit_status(mod.psycopg.OperationalError("unknown")) == 42
+
+
+def test_worker_journal_retains_reason_without_raw_error_text(capsys):
+    rows = []
+    exc = mod.R06PublishedEntryBlocked("R06_DISPATCH_PIN_WAIT_EXPIRED:private detail")
+    with pytest.raises(SystemExit) as result:
+        mod._terminate_worker(
+            exc, stage="PROCESS_PUBLICATION", write_status=lambda **s: rows.append(s),
+        )
+    assert result.value.code == 43
+    output = capsys.readouterr().out
+    assert "R06_WORKER_FAILURE " in output
+    assert "R06_DISPATCH_PIN_WAIT_EXPIRED" in output
+    assert "private detail" not in output
+    assert rows[0]["sensor_status"]["recovery_disposition"] == "BOUNDED_RESTART"
+    assert rows[0]["sensor_status"]["financial_ready"] is False
+
+
+def test_status_write_failure_cannot_restart_unknown_owner_state(capsys):
+    def refuse(**_state):
+        raise PermissionError(13, "private path")
+
+    with pytest.raises(SystemExit) as result:
+        mod._terminate_worker(
+            mod.R06PublishedEntryBlocked("R06_PUBLICATION_AGE_WAIT_EXPIRED"),
+            stage="SOURCE_PIN", write_status=refuse,
+        )
+    assert result.value.code == 44
+    output = capsys.readouterr().out
+    assert "R06_WORKER_STATUS_WRITE_FAILED" in output
+    assert "R06_PUBLICATION_AGE_WAIT_EXPIRED" in output
+    assert "private path" not in output

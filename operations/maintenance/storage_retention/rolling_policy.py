@@ -40,8 +40,8 @@ class Scope:
         return rolling_plan.Cursor.first(self.family, cutoff, self.limit, self.instrument)
 
     def page_limits(self) -> tuple[int, ...]:
-        """The sealed limit is the maximum; only bounded generation refinements."""
-        if self.family != 'generation':
+        """The sealed limit is the maximum; only bounded generation and mode refinements."""
+        if self.family not in ('generation', 'mode'):
             return (self.limit,)
         return (self.limit, *(n for n in (128, 32) if n < self.limit))
 
