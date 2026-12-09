@@ -317,6 +317,7 @@ def verify_shadow_dispositions(
     r06_equality: tuple[Mapping[str, Any], ...],
     health_shadow: tuple[Mapping[str, Any], ...] = (),
     account_shadow: tuple[Mapping[str, Any], ...] = (),
+    baseline_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> None:
     """Allow only independently proved historical equality false negatives.
 
@@ -404,6 +405,9 @@ def verify_shadow_dispositions(
          "R06_DISPOSITION_COVERAGE")
     observed.update((component, "r06-checkpoint") for component in covered)
     need(mismatches == observed, "SHADOW_DIVERGENCE")
+    from component_registry_r06_shadow import verify_baseline_shadow
+
+    verify_baseline_shadow(plan, legacy, reviewed_lanes, baseline_shadow, r06_equality)
 
 
 def verify_market_shadow_evidence(
@@ -496,6 +500,7 @@ def build_initial_plan(
     market_shadow: tuple[Mapping[str, Any], ...] = (),
     health_shadow: tuple[Mapping[str, Any], ...] = (),
     account_shadow: tuple[Mapping[str, Any], ...] = (),
+    baseline_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -517,7 +522,7 @@ def build_initial_plan(
         installed_at={member.component: member.accepted_at for member in inventory},
     )
     verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow,
-                               account_shadow)
+                               account_shadow, baseline_shadow)
     verify_market_shadow_evidence(plan, reviewed_lanes, market_shadow)
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
@@ -1120,6 +1125,7 @@ class InitialContractEvidence:
     market_shadow: tuple[Mapping[str, Any], ...] = ()
     health_shadow: tuple[Mapping[str, Any], ...] = ()
     account_shadow: tuple[Mapping[str, Any], ...] = ()
+    baseline_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -1213,7 +1219,7 @@ def activate_initial_registry(
         required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
         legacy=evidence.legacy, r06_equality=evidence.r06_equality,
         market_shadow=evidence.market_shadow, health_shadow=evidence.health_shadow,
-        account_shadow=evidence.account_shadow,
+        account_shadow=evidence.account_shadow, baseline_shadow=evidence.baseline_shadow,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -1224,6 +1230,7 @@ def activate_initial_registry(
                      for c, lane in sorted(evidence.reviewed_lanes)),
         r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,
         health_shadow=evidence.health_shadow, account_shadow=evidence.account_shadow,
+        baseline_shadow=evidence.baseline_shadow,
     )
     source_check()
     if observed.candidate is None:

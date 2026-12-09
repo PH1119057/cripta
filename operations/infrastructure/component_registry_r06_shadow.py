@@ -207,3 +207,280 @@ def attest_initial_r06_batch(
     if points[MAIN_ID][0] != points[SUB_ID][0]:
         raise LegacyEqualityProofBlocked("R06_BATCH_SESSION_SPLIT")
     return tuple(proofs)
+
+# The baseline protocol is distinct from its current financial readiness.
+# The historical Entry/Gateway module has an unchanged route and baseline
+# predicate; only the R06 input adapter changes in this migration.
+_BASELINE_BLOB = "62c7fb38556f04f2df8727beaa62099946b45b6d"
+_BASELINE_ROUTES = {
+    MAIN_ID: ("ENTRY_MAIN", "entry-main-baseline", "ta-2122c81ecff14f3b85b102db605212f7"),
+    SUB_ID: ("ENTRY_SUB", "entry-sub-baseline", "ta-853ac5fcd58185697396d33cd57459fa"),
+}
+_BASELINE_NOT_CURRENT = "R06_FINANCIAL_DISARMED_BASELINE_NOT_CURRENT"
+
+
+def _baseline_need(ok: bool, code: str) -> None:
+    if not ok:
+        raise LegacyEqualityProofBlocked("BASELINE_SHADOW_" + code)
+
+
+def _baseline_source(source: bytes, current: bytes) -> str:
+    """Verify exact historical reader and writer semantics, no execution of writer."""
+    blob = hashlib.sha1(b"blob " + str(len(source)).encode("ascii") + b"\0" + source).hexdigest()
+    _baseline_need(blob == _BASELINE_BLOB, "SOURCE_IDENTITY")
+
+    def function(raw: bytes, name: str) -> str:
+        text = raw.decode("utf-8")
+        nodes = [n for n in ast.parse(text).body
+                 if isinstance(n, ast.FunctionDef) and n.name == name and not n.decorator_list]
+        _baseline_need(len(nodes) == 1, "FUNCTION_IDENTITY")
+        segment = ast.get_source_segment(text, nodes[0])
+        assert segment is not None
+        return segment
+
+    for name in ("_route_bundle", "_gate_enabled", "require_disarmed_baseline",
+                 "sync_disarmed_baseline"):
+        old, new = function(source, name), function(current, name)
+        if name in ("require_disarmed_baseline", "sync_disarmed_baseline"):
+            new = new.replace(
+                "    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,\n",
+                "",
+            ).replace(
+                "    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint\n",
+                "",
+            ).replace(" = checkpoint(\n", " = _r06_checkpoint(\n")
+        _baseline_need(ast.dump(ast.parse(old)) == ast.dump(ast.parse(new)), "PREDICATE_DRIFT")
+    return function(source, "require_disarmed_baseline")
+
+
+def baseline_lanes() -> frozenset[tuple[str, str]]:
+    return frozenset(("GATEWAY", route[1]) for route in _BASELINE_ROUTES.values())
+
+
+def _baseline_point(raw: Any) -> tuple[str, int, int, int]:
+    import re
+
+    _baseline_need(isinstance(raw, (tuple, list)) and len(raw) == 4
+                   and isinstance(raw[0], str) and re.fullmatch(r"[a-f0-9]{32}", raw[0]) is not None
+                   and all(type(n) is int and n >= 0 for n in raw[1:]) and raw[3] > 0, "POINT")
+    return raw[0], raw[1], raw[2], raw[3]
+
+
+def _baseline_provider(plan: Any, strategy: str) -> tuple[ComponentRelease, ComponentRelease, bytes]:
+    from component_registry_receipts import digest, parse
+
+    from bybit_workbench.component_compatibility_registry import (
+        ResolutionState,
+        resolve_receipt_input,
+    )
+    from bybit_workbench.p90_component_contracts import ENTRY_BASELINE
+
+    component, lane, _ = _BASELINE_ROUTES[strategy]
+    members = parse(plan.index)["members"]
+    consumer = ComponentRelease(**members["GATEWAY"]["release"])
+    provider = ComponentRelease(**members[component]["release"])
+    raw = dict(plan.receipts)["GATEWAY"]
+    decision = resolve_receipt_input(
+        receipt=parse(raw), consumer=consumer,
+        requirement=ENTRY_BASELINE.requires(consumer, lane, component),
+    )
+    _baseline_need(decision.state == ResolutionState.COMPATIBLE and decision.provider == provider
+                   and decision.generation_id == plan.generation_id
+                   and digest(raw) == members["GATEWAY"]["receipt_digest"], "PROVIDER")
+    return consumer, provider, raw
+
+
+def _baseline_ready(row: Mapping[str, Any], point: tuple[str, int, int, int]) -> bool:
+    previous = _baseline_point(row["checkpoint"])
+    _baseline_need(previous == point or (
+        (previous[0] != point[0] and previous[3] < point[3]) or
+        (previous[0] == point[0] and previous[1:3] < point[1:3] and previous[3] <= point[3])
+    ), "FUTURE_OR_CONFLICT")
+    return previous == point
+
+
+def attest_gateway_baseline_shadow(
+    connection: Any, *, plan: Any, installed_readers: Mapping[str, bytes],
+    reviewed_readers: Mapping[str, bytes], verified_gateway_cohort: str,
+    observed_at: Any,
+) -> tuple[dict[str, Any], ...]:
+    """Compare the unchanged baseline predicate after independently proving R06.
+
+    Historical legacy R06 equality rejection is a separate lane. Its
+    counterfactual current source input is used ONLY here to isolate the
+    baseline predicate. Stale baseline remains NOT_CURRENT in both readers.
+    No baseline write, permission, ARM, Exchange call or readiness waiver.
+    """
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from bybit_workbench.universal_entry import r06_financial_promotion as promotion
+
+    _baseline_need(set(installed_readers) == set(reviewed_readers) ==
+                   {"GATEWAY", "ENTRY_MAIN", "ENTRY_SUB"}, "SCOPE")
+    _baseline_need(all(installed_readers[k] == reviewed_readers[k] ==
+                       installed_readers["GATEWAY"] for k in installed_readers), "SOURCE_IDENTITY")
+    current_path = Path(promotion.__file__)
+    segment = _baseline_source(installed_readers["GATEWAY"], current_path.read_bytes())
+    _baseline_need(connection.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
+                   and connection.execute("SHOW transaction_read_only").fetchone() == ("on",),
+                   "ATOMIC_READ_ONLY")
+    _baseline_need(observed_at.utcoffset() is not None, "CLOCK")
+
+    # Fixed negative readiness is admissible as compatibility evidence ONLY
+    # for the disarmed initial migration, never as operational PREARM proof.
+    gate = connection.execute(
+        "SELECT enabled FROM control.execution_gates WHERE mode='mainnet'"
+    ).fetchone()
+    arms = connection.execute(
+        "SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'"
+    ).fetchone()
+    permissions = connection.execute(
+        "SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true"
+    ).fetchone()
+    disarmed = gate is not None and gate[0] == 0 and arms == (0,) and permissions == (0,)
+    result = []
+    for strategy, (component, lane, account) in _BASELINE_ROUTES.items():
+        consumer, provider, raw = _baseline_provider(plan, strategy)
+        _baseline_need(provider.source_commit == verified_gateway_cohort, "LEGACY_COHORT")
+        directed = DirectedCheckpointInput(consumer, json.loads(raw))
+        route = promotion._route_bundle(connection, trading_account_id=account, now=observed_at)
+        _baseline_need(route is not None, "ACCOUNT_ROUTE")
+        assert route is not None
+        bundle, binding = route
+        _baseline_need(bundle.card.strategy_id == strategy and binding.trading_account_id == account,
+                       "ACCOUNT_ROUTE")
+        proof = attest_entry_r06_legacy_equality(
+            connection, bundle=bundle, directed=directed,
+            installed_source=installed_readers["GATEWAY"],
+            reviewed_source=reviewed_readers["GATEWAY"],
+            verified_gateway_cohort=verified_gateway_cohort,
+        )
+        point = _baseline_point(proof["directed_checkpoint"])
+        rows = connection.execute(
+            """SELECT strategy_activation_id,strategy_execution_binding_id,
+                      source_session_id,frame_number,frame_index,last_publication_id,
+                      consumer_release_commit,state,updated_at
+                 FROM strategy_entry.p90_r06_financial_promotion_checkpoints
+                WHERE trading_account_id=%s AND strategy_id=%s AND strategy_version=%s""",
+            (account, strategy, bundle.card.strategy_version),
+        ).fetchall()
+        _baseline_need(len(rows) == 1 and len(rows[0]) == 9, "ROW")
+        a, b, session, frame, index, pub, writer, state, updated = rows[0]
+        _baseline_need(a == bundle.activation.activation_id
+                       and b == binding.strategy_execution_binding_id
+                       and writer == provider.source_commit and state == "DISARMED_BASELINE"
+                       and isinstance(updated, datetime) and updated.utcoffset() is not None
+                       and updated <= observed_at, "ROW_IDENTITY")
+        row = {"activation": a, "binding": b, "checkpoint": [session, frame, index, pub],
+               "writer": writer, "state": state, "updated_at": updated.isoformat()}
+        ready = _baseline_ready(row, point)
+        _baseline_need(ready or disarmed, "STALE_WHILE_ARMED")
+
+        def checkpoint(db: Any, *, bundle: Any, loaded_release_commit: str,
+                       lock: bool) -> tuple[str, int, int, int]:
+            _baseline_need(not lock and bundle.card.strategy_id == strategy
+                           and loaded_release_commit == provider.source_commit, "READ_SCOPE")
+            actual = read_directed_checkpoint(db, bundle=bundle, directed=directed,
+                                              lock=False, gateway=True)
+            _baseline_need(actual == point, "SNAPSHOT_SPLIT")
+            return actual
+
+        # Historical baseline SELECT only, with the already proven
+        # counterfactual upstream checkpoint. No historical module executed.
+        namespace: dict[str, Any] = {
+            "Any": Any, "datetime": datetime, "UTC": UTC,
+            "_route_bundle": promotion._route_bundle, "_r06_checkpoint": checkpoint,
+            "R06FinancialPromotionBlocked": promotion.R06FinancialPromotionBlocked,
+        }
+        exec(compile(segment, "<reviewed-baseline-predicate>", "exec"), namespace)
+        kwargs = dict(trading_account_id=account, loaded_release_commit=provider.source_commit,
+                      now=observed_at)
+        outcomes = []
+        for reader, extra in ((namespace["require_disarmed_baseline"], {}),
+                              (promotion.require_disarmed_baseline, {"checkpoint_reader": checkpoint})):
+            try:
+                value = reader(connection, **kwargs, **extra)
+                outcomes.append(("READY", value))
+            except promotion.R06FinancialPromotionBlocked as exc:
+                outcomes.append((str(exc), None))
+        _baseline_need(outcomes[0] == outcomes[1]
+                       and outcomes[0][0] == ("READY" if ready else _BASELINE_NOT_CURRENT),
+                       "READINESS_PARITY")
+        result.append({
+            "evidence_kind": "GATEWAY_BASELINE_PREDICATE_PARITY", "consumer": "GATEWAY",
+            "lane": lane, "strategy_id": strategy, "account": account,
+            "generation_id": plan.generation_id, "consumer_release": asdict(consumer),
+            "provider_release": asdict(provider), "receipt_sha256": hashlib.sha256(raw).hexdigest(),
+            "historical_blob": _BASELINE_BLOB, "checked_at": observed_at.isoformat(),
+            "current_checkpoint": list(point), "baseline": row,
+            "legacy_r06_reason": proof["legacy_reason"],
+            "legacy_baseline_result": outcomes[0][0], "directed_baseline_result": outcomes[1][0],
+            "baseline_ready": ready, "disarmed": disarmed,
+            "trading_effect": "NONE", "activation_authority": False,
+        })
+    return tuple(result)
+
+
+def verify_baseline_shadow(
+    plan: Any, legacy: Mapping[tuple[str, str], str], reviewed_lanes: frozenset[tuple[str, str]],
+    evidence: tuple[Mapping[str, Any], ...], r06_equality: tuple[Mapping[str, Any], ...],
+) -> None:
+    """Bind the two predicate comparisons to the already validated R06 evidence."""
+    from datetime import datetime
+
+    scope = baseline_lanes() & reviewed_lanes
+    _baseline_need(not scope or scope == baseline_lanes(), "SCOPE")
+    seen = set()
+    checked = None
+    for proof in evidence:
+        _baseline_need(isinstance(proof, Mapping), "EVIDENCE_FORMAT")
+        strategy = proof.get("strategy_id")
+        _baseline_need(isinstance(strategy, str) and strategy in _BASELINE_ROUTES, "STRATEGY")
+        assert isinstance(strategy, str)
+        _, lane, account = _BASELINE_ROUTES[strategy]
+        key = ("GATEWAY", lane)
+        _baseline_need(key in scope and key not in seen and proof.get("lane") == lane
+                       and proof.get("consumer") == "GATEWAY" and proof.get("account") == account,
+                       "SCOPE")
+        consumer, provider, raw = _baseline_provider(plan, strategy)
+        _baseline_need(proof.get("evidence_kind") == "GATEWAY_BASELINE_PREDICATE_PARITY"
+                       and proof.get("generation_id") == plan.generation_id
+                       and proof.get("consumer_release") == asdict(consumer)
+                       and proof.get("provider_release") == asdict(provider)
+                       and proof.get("receipt_sha256") == hashlib.sha256(raw).hexdigest()
+                       and proof.get("historical_blob") == _BASELINE_BLOB
+                       and proof.get("activation_authority") is False
+                       and proof.get("trading_effect") == "NONE"
+                       and legacy[key] == "COMPATIBLE", "EVIDENCE_IDENTITY")
+        matches = [r for r in r06_equality if r.get("consumer") == "GATEWAY"
+                   and r.get("strategy_id") == strategy]
+        _baseline_need(len(matches) == 1, "R06_EVIDENCE")
+        point = _baseline_point(proof["current_checkpoint"])
+        _baseline_need(point == _baseline_point(matches[0]["directed_checkpoint"])
+                       and matches[0]["receipt_sha256"] == proof["receipt_sha256"]
+                       and matches[0]["legacy_loaded_commit"] == provider.source_commit
+                       and proof.get("legacy_r06_reason") == matches[0]["legacy_reason"] ==
+                       "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT", "R06_EVIDENCE")
+        row = proof.get("baseline")
+        _baseline_need(isinstance(row, Mapping)
+                       and set(row) == {"activation", "binding", "checkpoint", "writer", "state", "updated_at"}
+                       and all(isinstance(row.get(k), str) and bool(row[k]) for k in ("activation", "binding"))
+                       and row.get("writer") == provider.source_commit
+                       and row.get("state") == "DISARMED_BASELINE", "ROW_IDENTITY")
+        assert isinstance(row, Mapping)
+        try:
+            now = datetime.fromisoformat(proof["checked_at"])
+            updated = datetime.fromisoformat(row["updated_at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise LegacyEqualityProofBlocked("BASELINE_SHADOW_CLOCK") from exc
+        _baseline_need(now.utcoffset() is not None and updated.utcoffset() is not None
+                       and updated <= now and (checked is None or now == checked), "CLOCK")
+        checked = now
+        ready = _baseline_ready(row, point)
+        _baseline_need(proof.get("baseline_ready") is ready
+                       and (ready or proof.get("disarmed") is True)
+                       and proof.get("legacy_baseline_result") == proof.get("directed_baseline_result")
+                       == ("READY" if ready else _BASELINE_NOT_CURRENT), "READINESS_PARITY")
+        seen.add(key)
+    _baseline_need(seen == scope, "COVERAGE")

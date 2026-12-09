@@ -563,3 +563,112 @@ def test_entry_runtime_rejects_unverified_private_account_lane(component, strate
     assert adapter(db, bundle=bundle(strategy), loaded_release_commit=ENTRY, lock=True) == (
         SESSION, 100, 2, 45,
     )
+
+def _baseline_fixture(monkeypatch, *, ready=False, armed=False):
+    import hashlib
+
+    import component_registry_r06_shadow as shadow
+
+    from bybit_workbench.p90_component_contracts import ENTRY_BASELINE
+
+    cohort = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+    releases = {r.component_id: r for r in (
+        release("ENTRY_OBSERVER", OBSERVER), release("ENTRY_MAIN", cohort),
+        release("ENTRY_SUB", cohort), release("GATEWAY"),
+    )}
+    gateway = releases["GATEWAY"]
+    plan = build_plan(
+        generation_id=G, previous_generation=None,
+        selected=tuple(ActiveSelection(G, r, G, r) for r in releases.values()),
+        provided=(R06_CHECKPOINT.provides(releases["ENTRY_OBSERVER"]),
+                  *(ENTRY_BASELINE.provides(releases[c]) for c in ("ENTRY_MAIN", "ENTRY_SUB"))),
+        required=(r06_checkpoint_requirement(gateway),
+                  ENTRY_BASELINE.requires(gateway, "entry-main-baseline", "ENTRY_MAIN"),
+                  ENTRY_BASELINE.requires(gateway, "entry-sub-baseline", "ENTRY_SUB")),
+        installed_at={name: datetime(2026, 12, 10, tzinfo=UTC) for name in releases},
+    )
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    source = Path(promotion.__file__).read_text()
+    old = source.replace(
+        "    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,\n", "",
+    ).replace(
+        "    checkpoint = checkpoint_reader if checkpoint_reader is not None else _r06_checkpoint\n",
+        "",
+    ).replace(" = checkpoint(\n", " = _r06_checkpoint(\n")
+    # Restore only the historical equality SELECT used by the shadow fixture.
+    import ast
+
+    tree = ast.parse(old)
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_r06_checkpoint")
+    old = old.replace(ast.get_source_segment(old, node), _legacy_equality_source().decode().strip())
+    raw = old.encode()
+    monkeypatch.setattr(shadow, "_BASELINE_BLOB",
+                        hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest())
+    routes = {}
+    for strategy, (_, _, account) in shadow._BASELINE_ROUTES.items():
+        b = bundle(strategy)
+        b.activation = SimpleNamespace(activation_id="activation-" + strategy)
+        binding = SimpleNamespace(strategy_execution_binding_id="binding-" + strategy,
+                                  trading_account_id=account)
+        routes[account] = (b, binding)
+    monkeypatch.setattr(promotion, "_route_bundle",
+                        lambda db, *, trading_account_id, now: routes[trading_account_id])
+
+    class BaselineDB(DB):
+        def execute(self, sql, params=()):
+            if "control.execution_gates" in sql:
+                return Result([(int(armed),)])
+            if "control.live_arm_sessions" in sql or "strategy_entry.execution_permissions" in sql:
+                return Result([(int(armed),)])
+            if "p90_r06_financial_promotion_checkpoints" in sql:
+                account = params[0]
+                b, binding = routes[account]
+                point = self.row[:4] if ready else ("0"*32, 5, 0, 4)
+                return Result([(b.activation.activation_id, binding.strategy_execution_binding_id,
+                                *point, cohort, "DISARMED_BASELINE", now)])
+            return super().execute(sql, params)
+
+    db = BaselineDB()
+    readers = {name: raw for name in ("GATEWAY", "ENTRY_MAIN", "ENTRY_SUB")}
+    kwargs = dict(plan=plan, installed_readers=readers, reviewed_readers=readers,
+                  verified_gateway_cohort=cohort, observed_at=now)
+    return db, kwargs, routes
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_gateway_baseline_shadow_preserves_readiness_and_binds_r06(monkeypatch, ready):
+    import component_registry_r06_shadow as shadow
+
+    db, kwargs, routes = _baseline_fixture(monkeypatch, ready=ready)
+    rows = shadow.attest_gateway_baseline_shadow(db, **kwargs)
+    assert len(rows) == 2 and all(row["baseline_ready"] is ready for row in rows)
+    plan = kwargs["plan"]
+    release = ComponentRelease(**json.loads(plan.index)["members"]["GATEWAY"]["release"])
+    directed = DirectedCheckpointInput(release, json.loads(dict(plan.receipts)["GATEWAY"]))
+    r06 = tuple(shadow.attest_entry_r06_legacy_equality(
+        db, bundle=b, directed=directed,
+        installed_source=kwargs["installed_readers"]["GATEWAY"],
+        reviewed_source=kwargs["reviewed_readers"]["GATEWAY"],
+        verified_gateway_cohort=kwargs["verified_gateway_cohort"],
+    ) for b, _ in routes.values())
+    scope = shadow.baseline_lanes()
+    legacy = {key: "COMPATIBLE" for key in scope}
+    shadow.verify_baseline_shadow(plan, legacy, scope, rows, r06)
+    for bad in (rows[:1], rows + rows[:1],
+                ({**rows[0], "baseline_ready": not ready}, rows[1]),
+                ({**rows[0], "receipt_sha256": "0"*64}, rows[1]),
+                ({**rows[0], "current_checkpoint": ["0"*32, 5, 0, 4]}, rows[1])):
+        with pytest.raises(shadow.LegacyEqualityProofBlocked, match="BASELINE_SHADOW"):
+            shadow.verify_baseline_shadow(plan, legacy, scope, bad, r06)
+    assert all(q.startswith("SHOW ") or q.lstrip().startswith("SELECT") for q in db.queries)
+
+
+def test_gateway_baseline_stale_cannot_admit_armed_migration(monkeypatch):
+    import component_registry_r06_shadow as shadow
+
+    db, kwargs, _ = _baseline_fixture(monkeypatch, armed=True)
+    with pytest.raises(shadow.LegacyEqualityProofBlocked, match="STALE_WHILE_ARMED"):
+        shadow.attest_gateway_baseline_shadow(db, **kwargs)
+    db.read_only = False
+    with pytest.raises(shadow.LegacyEqualityProofBlocked, match="ATOMIC_READ_ONLY"):
+        shadow.attest_gateway_baseline_shadow(db, **kwargs)
