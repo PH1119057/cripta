@@ -29,8 +29,8 @@ from bybit_workbench.live_arm_readiness import (
     scope_for_check,
 )
 from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
-from bybit_workbench.p90_registry_gateway_input import GatewayInputs
 from bybit_workbench.p90_r06_directed_input import DirectedCheckpointBlocked
+from bybit_workbench.p90_registry_gateway_input import GatewayInputs
 from bybit_workbench.p90l90_real_arm_control import (
     p90l90_real_v3_contexts_and_routes,
 )
@@ -664,7 +664,9 @@ def prepare_p90l90_real_v3_prearm_evidence(
         health_checked_at = datetime.now(UTC)
         expected_health_commit = (
             release_commit if gateway_inputs is None else
-            registry_guard(lambda: gateway_inputs.entry_provider(strategy_id)).source_commit
+            registry_guard(lambda strategy_id=strategy_id: gateway_inputs.entry_provider(
+                strategy_id,
+            )).source_commit
         )
         _require(
             str(health_connector) == str(connector_id)
@@ -899,9 +901,11 @@ def prepare_p90l90_real_v3_prearm_evidence(
                 )
             else:
                 financial_promotion_baselines[strategy_id] = registry_guard(
-                    lambda: gateway_inputs.read_baseline(
-                        connection, strategy_id=strategy_id,
-                        trading_account_id=str(account_id), now=current,
+                    lambda strategy_id=strategy_id, account_id=account_id: (
+                        gateway_inputs.read_baseline(
+                            connection, strategy_id=strategy_id,
+                            trading_account_id=str(account_id), now=current,
+                        )
                     )
                 )
         except R06FinancialPromotionBlocked as exc:

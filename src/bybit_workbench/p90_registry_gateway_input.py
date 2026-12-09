@@ -15,7 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from .component_compatibility_registry import ComponentRelease, ResolutionState
-from .component_registry_runtime import RuntimeReceiptReader, RuntimeRegistryBlocked, RuntimeSelection
+from .component_registry_runtime import (
+    RuntimeReceiptReader,
+    RuntimeRegistryBlocked,
+    RuntimeSelection,
+)
 from .gateway_component_manifest import RELEASES, verify_manifest
 from .gateway_dependency_binding import verify_interpreter
 from .p90_component_contracts import declared_requirements
