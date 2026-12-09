@@ -5,6 +5,8 @@ All sources here are fakes: no Bybit, production SQL, systemd, gate or ARM.
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -458,3 +460,101 @@ def test_technical_heartbeat_diagnostic_records_age_without_authority(
     assert result["age_seconds"] == age
     assert result["max_age_seconds"] == 60
     assert result["activation_authority"] is False
+
+
+
+def _legacy_fixture(monkeypatch, tmp_path):
+    blocked = datetime.fromisoformat("2026-12-09T07:51:59.270085+00:00")
+    now = blocked + timedelta(hours=1)
+    release = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+    journal = {
+        "release": release, "blocked_at": blocked.isoformat(), "attempts": 2,
+        "phase": "PENDING", "reason": "CONTROL_REQUEST_UNCERTAIN",
+    }
+    state = tmp_path / "ws_technical.json"
+    original = json.dumps(journal, sort_keys=True).encode()
+    state.write_bytes(original)
+    receipt = {**adapter._LEGACY_REJECTION,
+               "journal_sha256": hashlib.sha256(original).hexdigest()}
+    monkeypatch.setattr(adapter, "STATE", state)
+    monkeypatch.setattr(adapter, "_LEGACY_REJECTION", receipt)
+    monkeypatch.setattr(adapter, "_pending_clear_not_committed", lambda _epoch: True)
+    return blocked, now, release, state, original
+
+
+def test_exact_legacy_pending_reconciliation_is_one_shot_and_preserves_original(
+    monkeypatch, tmp_path,
+):
+    blocked, now, release, state, original = _legacy_fixture(monkeypatch, tmp_path)
+    assert adapter._reconcile_reviewed_legacy_pending(
+        blocked_at=blocked, release=release, now=now,
+    )
+    archived = list(tmp_path.glob("ws_technical.legacy-*.json"))
+    assert len(archived) == 1
+    audit = json.loads(archived[0].read_bytes())
+    assert bytes.fromhex(audit["original_hex"]) == original
+    assert audit["additional_attempts"] == 1
+    journal = adapter._journal(blocked, release)
+    assert journal["attempts"] == 1 and journal["phase"] == "RETRY_WAIT"
+    assert journal["transient_retries_used"] == 1
+    assert datetime.fromisoformat(journal["retry_not_before"]) == now + timedelta(seconds=60)
+    # Even restoration of the original state cannot re-consume the receipt.
+    state.write_bytes(original)
+    assert not adapter._reconcile_reviewed_legacy_pending(
+        blocked_at=blocked, release=release, now=now,
+    )
+    assert state.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", ["hash", "epoch", "release", "rollback", "acl", "cooldown"])
+def test_legacy_pending_reconciliation_refuses_unproven_inputs(monkeypatch, tmp_path, failure):
+    blocked, now, release, state, original = _legacy_fixture(monkeypatch, tmp_path)
+    if failure == "hash":
+        state.write_bytes(original + b" ")
+    elif failure == "epoch":
+        blocked += timedelta(seconds=1)
+    elif failure == "release":
+        release = "a" * 40
+    elif failure == "rollback":
+        monkeypatch.setattr(adapter, "_pending_clear_not_committed", lambda _epoch: False)
+    elif failure == "acl":
+        monkeypatch.setattr(adapter, "_control_acl_ready", lambda: False)
+    elif failure == "cooldown":
+        now = datetime.fromisoformat(adapter._LEGACY_REJECTION["rejected_at"][-1])
+    before = state.read_bytes()
+    assert not adapter._reconcile_reviewed_legacy_pending(
+        blocked_at=blocked, release=release, now=now,
+    )
+    assert state.read_bytes() == before
+    assert not list(tmp_path.glob("ws_technical.legacy-*.json"))
+
+
+def test_legacy_archive_fences_interrupted_journal_write(monkeypatch, tmp_path):
+    blocked, now, release, state, original = _legacy_fixture(monkeypatch, tmp_path)
+    def fail(**_kwargs):
+        raise OSError("interrupted")
+    monkeypatch.setattr(adapter, "_save", fail)
+    with pytest.raises(OSError, match="interrupted"):
+        adapter._reconcile_reviewed_legacy_pending(
+            blocked_at=blocked, release=release, now=now,
+        )
+    assert state.read_bytes() == original
+    assert not adapter._reconcile_reviewed_legacy_pending(
+        blocked_at=blocked, release=release, now=now,
+    )
+
+
+def test_exhausted_pending_other_epoch_never_receives_legacy_retry(monkeypatch):
+    now, blocked, event = _sample()
+    monkeypatch.setattr(adapter, "_release", lambda: "a" * 40)
+    monkeypatch.setattr(adapter, "_latch_and_reconnect", lambda: (
+        (blocked, "PRIVATE_ACCOUNT_WS_RECOVERY_UNPROVEN"), (3, event),
+    ))
+    monkeypatch.setattr(adapter, "_journal", lambda *_args: {
+        "attempts": 2, "phase": "PENDING", "reason": "CONTROL_REQUEST_UNCERTAIN",
+        "transient_retries_used": 1,
+    })
+    monkeypatch.setattr(adapter, "_pending_clear_not_committed", lambda _epoch: True)
+    monkeypatch.setattr(adapter, "P90PrivateProofClient",
+                        lambda **kw: pytest.fail("no signed proof after exhaustion"))
+    assert adapter.run_once(now=now)["reason"] == "RECOVERY_ATTEMPT_BUDGET_EXHAUSTED"
