@@ -1434,6 +1434,7 @@ def _run_pg_only_cycle(
                 time.sleep(0.15)
                 continue
             stage = "PROCESS_PUBLICATION"
+            dispatch_started = time.monotonic()
             try:
                 _require_publication_wait_budget(publication_wait_deadline)
                 signals, blocked = _process_publication(

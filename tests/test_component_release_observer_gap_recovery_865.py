@@ -29,7 +29,7 @@ def test_exact_unit_scope():
     previous = importlib.import_module("component_release_observer_dispatch_expiry_865")
     closed = importlib.import_module("component_release_observer_closed_ref_recovery_865")
     first = importlib.import_module("component_release_observer_865")
-    unit = (ROOT / "operations/systemd/cripta-universal-entry-observer.service").read_bytes()
+    unit = (ROOT / "tests/fixtures/observer_legacy_unit_865.service").read_bytes()
     old = previous.build_unit(closed.build_unit(first.build_unit(unit)))
     assert ctl._hash(old) == ctl.OLD_UNIT_SHA
     assert ctl.build_unit(old) == old.replace(ctl.PREVIOUS.encode(), ctl.PAYLOAD.encode())

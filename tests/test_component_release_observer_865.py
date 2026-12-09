@@ -22,7 +22,7 @@ bundle = importlib.import_module("component_release_bundle")
 
 
 def old_unit() -> bytes:
-    return (ROOT / "operations/systemd/cripta-universal-entry-observer.service").read_bytes()
+    return (ROOT / "tests/fixtures/observer_legacy_unit_865.service").read_bytes()
 
 
 def test_exact_component_unit_and_closure() -> None:

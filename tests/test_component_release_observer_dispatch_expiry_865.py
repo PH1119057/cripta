@@ -24,7 +24,7 @@ controller = importlib.import_module("component_release_observer_dispatch_expiry
 
 def old_unit() -> bytes:
     return closed_ref.build_unit(old_controller.build_unit(
-        (ROOT / "operations/systemd/cripta-universal-entry-observer.service").read_bytes(),
+        (ROOT / "tests/fixtures/observer_legacy_unit_865.service").read_bytes(),
     ))
 
 

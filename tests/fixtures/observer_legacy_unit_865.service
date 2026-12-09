@@ -1,0 +1,43 @@
+[Unit]
+Description=Cripta Universal Entry multi-Strategy production observer
+After=network-online.target postgresql.service
+Wants=network-online.target
+# R06 current-source loss exits 43 and may restart only within this finite
+# window. Terminal fail-closed exit 42 remains explicitly non-restartable.
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=cripta
+Group=cripta
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/etc/cripta/release.env
+Environment=PYTHONPATH=/srv/cripta/runtime/current/src:/srv/cripta/runtime/current/.venv/lib/python3.12/site-packages:/srv/cripta/runtime/current
+WorkingDirectory=/srv/cripta/runtime/current
+Environment=CRIPTA_U5_RUNTIME_MODE=MULTI_STRATEGY_OBSERVER
+# Cutover: journal is owned by independent native MarketSource. Observer is reader.
+Environment=CRIPTA_NATIVE_SOURCE_EXTERNAL=ENABLED
+# R03 exclusive candle writer moves to credential-free native MarketSource.
+# Observer retains existing Strategy read/evaluation path until R06; it may
+# verify but never INSERT a closed candle when this explicit gate is enabled.
+Environment=CRIPTA_R03_NATIVE_CANDLE_READER=ENABLED
+Environment=CRIPTA_TRADING_ACCOUNT_ID=ta-2122c81ecff14f3b85b102db605212f7
+Environment=CRIPTA_U5_FACT_SOURCE_ID=BYBIT_PUBLIC_REST_CURRENT_OI_30S_V1
+Environment=CRIPTA_U5_OI_SAMPLE_SECONDS=30
+Environment=CRIPTA_UNIVERSAL_ENTRY_OBSERVER_STATE_ROOT=/var/lib/cripta/universal_entry_observer
+EnvironmentFile=/etc/cripta/universal_entry_observer.env
+ExecStart=/srv/cripta/runtime/current/.venv/bin/python /srv/cripta/runtime/current/operations/monitoring/universal_entry_shadow.py
+Restart=on-failure
+RestartPreventExitStatus=42
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0027
+ReadOnlyPaths=/srv/cripta/runtime/current
+ReadWritePaths=/var/lib/cripta/universal_entry_observer
+
+[Install]
+WantedBy=multi-user.target
