@@ -1773,3 +1773,101 @@ def test_native_import_origin_is_exact_not_any_system_path(tmp_path, monkeypatch
     psycopg.__file__ = str(site / "foreign/psycopg/__init__.py")
     with pytest.raises(AssertionError):
         exec(prefix, {})
+
+
+def test_sealed_successor_derives_exact_prior_and_candidate_closure():
+    owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
+    dependency = stage._COMPONENTS / "dependencies" / ("d" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    old_unit = stage.owner_binding(owner, template, old_root, dependency)
+    prior = {name: (repo / name).read_bytes()
+             for name in (owner.entry, *owner.local_sources)}
+    target = dict(prior)
+    target[owner.entry] += b"\n# successor\n"
+    for name in stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component]:
+        target[name] = (repo / name).read_bytes()
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": owner.component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.entry), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(prior[owner.entry]),
+        "unit_sha256": stage.dep.digest(old_unit),
+        "prior_unit_sha256": stage.dep.digest(template),
+        "local_sources": {name: stage.dep.digest(prior[name])
+                          for name in owner.local_sources},
+    })
+    request = {
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": owner.component, "source_commit": commit, "baseline_commit": baseline,
+        "dependency_digest": dependency.name,
+        "prior_manifest_sha256": stage.dep.digest(manifest),
+        "prior_unit_sha256": stage.dep.digest(old_unit),
+    }
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1:] in (("--is-ancestor", baseline, commit),
+                                ("--is-ancestor", commit, main))
+            return b""
+        ref, name = args[1].split(":", 1)
+        if name == owner.prior_fixture:
+            return template
+        return (prior if ref == baseline else target)[name]
+
+    def plan(value, old=manifest, unit=old_unit):
+        return stage.sealed_successor_plan(
+            stage.dep.canonical(value), reviewed_main=main, git_bytes=git,
+            prior_manifest=old, prior_unit=unit, dependency=dependency,
+        )
+
+    candidate_owner, root, files, unit = plan(request)
+    assert len(candidate_owner.local_sources) == 131
+    assert root == old_root.parent / commit
+    assert set(files) == set(target) | {"COMPONENT_MANIFEST.json"}
+    assert unit != old_unit and str(old_root).encode() not in unit
+    assert b"CRIPTA_RUNTIME_RECOVERY_MODE=SUB_WS_TECHNICAL" in unit
+    assert str(dependency).encode() in unit
+    candidate = json.loads(files["COMPONENT_MANIFEST.json"])
+    assert candidate["baseline_commit"] == baseline
+    assert candidate["rollback"] == "SEALED_PREDECESSOR"
+    assert set(candidate["changed_sources"]) == {
+        owner.entry, *stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component],
+    }
+    for bad in ({"component": "EXIT"}, {"source_commit": baseline},
+                {"prior_unit_sha256": "e" * 64}, {"path": "/etc/shadow"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR"):
+            plan({**request, **bad})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(request, old=manifest + b" ")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(request, unit=old_unit + b" ")
+    prior[owner.local_sources[0]] += b"\n# drift"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_SOURCE"):
+        plan(request)
+
+
+def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
+    owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
+    from dataclasses import replace
+
+    successor = replace(owner, local_sources=tuple(sorted(
+        set(owner.local_sources) | set(stage._SUCCESSOR_ADDITIONAL_SOURCES[owner.component])
+    )))
+    repo = Path(__file__).resolve().parents[1]
+    for name in (successor.entry, *successor.local_sources):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((repo / name).read_bytes())
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        (str(tmp_path / "operations/monitoring"), str(tmp_path / "src"))
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", "-c", stage._next_import_code(successor),
+         str(tmp_path / successor.entry), str(tmp_path / "src")],
+        env=env, cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "BIND_IMPORT_PASS"
