@@ -13,9 +13,11 @@ import importlib
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,6 +90,8 @@ SELECT json_build_object(
     'permissions',(SELECT count(*) FROM strategy_entry.execution_permissions WHERE enabled=true),
     'arms',(SELECT count(*) FROM control.live_arm_sessions WHERE state='ACTIVE'),
     'account_arms',(SELECT count(*) FROM control.account_live_arm_sessions WHERE state='ACTIVE'),
+    'queued',(SELECT count(*) FROM runtime.trade_commands WHERE state='queued'),
+    'running',(SELECT count(*) FROM runtime.trade_commands WHERE state='running'),
     'grants',ARRAY[has_table_privilege('cripta',c.oid,'SELECT'),
         has_table_privilege('cripta',c.oid,'INSERT'),
         has_table_privilege('cripta',c.oid,'UPDATE'),
@@ -278,6 +282,7 @@ def validate(proof: dict, *, allow_interrupted: bool = False) -> str:
         "local": True, "recovery": False, "pgdata": str(PGDATA), "port": 5432,
         "superuser": True, "owner": "postgres", "kind": "r", "schema_ok": True,
         "gate": 0, "permissions": 0, "arms": 0, "account_arms": 0,
+        "queued": 0, "running": 0,
         "grants": [True, True, True, False],
     }.items()) and 160000 <= proof.get("version", 0) < 170000,
             "DB_ACTOR_SCHEMA_OR_FINANCIAL_STATE_UNVERIFIED")
@@ -518,27 +523,124 @@ def signed_admission(before: dict):
     return ad, signed, after
 
 
+def mutation_sql(data: bytes, *, timeout: int) -> None:
+    """One fixed DDL invocation, bounded by disk, time and local gate readback.
+
+    On interruption the database may still be unwinding. Never infer that
+    the SQL rolled back, and never retry automatically.
+    """
+    opts = "-c maintenance_work_mem=64MB -c max_parallel_maintenance_workers=0"
+    proc = subprocess.Popen(
+        PSQL, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        cwd="/", env={**ENV, "PGOPTIONS": opts}, start_new_session=True)
+    deadline = time.monotonic() + timeout
+    monitor_at = time.monotonic()
+    pending: bytes | None = data
+    try:
+        while True:
+            try:
+                proc.communicate(input=pending, timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                pending = None
+            require(time.monotonic() < deadline and free_bytes() >= GIB,
+                    "MODE_BUILD_DISK_OR_DEADLINE")
+            if time.monotonic() >= monitor_at:
+                validate(probe(), allow_interrupted=True)
+                monitor_at = time.monotonic() + 15
+        require(proc.returncode == 0, "MODE_SQL_REJECTED")
+    except BaseException as exc:
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5)
+            except ProcessLookupError:
+                pass
+        raise Blocked("MODE_MUTATION_OUTCOME_UNKNOWN_RECONCILE_NO_RETRY") from exc
+
+
+def wait_writers(before: dict) -> dict:
+    deadline = time.monotonic() + 60
+    while True:
+        after = writers()
+        continuity(before, after, advanced=False)
+        try:
+            continuity(before, after, advanced=True)
+            return after
+        except Blocked as exc:
+            if str(exc) != "MODE_WRITER_ADVANCE_NOT_VERIFIED" or time.monotonic() >= deadline:
+                raise
+        time.sleep(2)
+
+
 def execute(mode: str, up: bytes, down: bytes) -> dict:
-    # The exact approved signed/writer admission binding has not yet been
-    # attested. Keep both mutation modes fail-closed in this source draft;
-    # never install/register this transitional check-only candidate as apply rail.
-    require(mode == "--check", "PRODUCTION_MUTATION_ADMISSION_NOT_BOUND")
     consumer()
     before = probe()
-    state = validate(before, allow_interrupted=True)
-    if state != "ABSENT":
+    state = validate(before, allow_interrupted=mode != "--apply")
+    if mode == "--check" and state != "ABSENT":
         return {"state": state, "db": before, "runtime_behavior_verified": False,
                 "mutation_admitted": False}
-    headroom = budget(before, free_bytes())
-    checkpoint = backup()
-    restore = affected_restore()
+    if mode == "--apply":
+        require(state == "ABSENT", "MODE_ALREADY_APPLIED_CHECK_ONLY")
+    if mode == "--rollback" and state == "ABSENT":
+        return {"state": "ROLLBACK_OBJECTS_ABSENT", "db": before,
+                "runtime_behavior_verified": False}
+    if mode != "--check":
+        quiet_consumer()
+        require(before["index_builds"] == before["long_xacts"] == 0,
+                "MODE_CONCURRENT_TRANSACTION_OR_BUILD")
+    if mode != "--rollback":
+        headroom = budget(before, free_bytes())
+        checkpoint = backup()
+        restore = affected_restore()
+    else:
+        # The installed consumer supports the exact absent-object fallback.
+        # It must be quiescent, with no active attempt or reader of the index,
+        # until the rollback's absent-object postcondition has been proven.
+        headroom = checkpoint = restore = None
+    initial = writers()
+    ad, signed, baseline = signed_admission(initial)
     after = probe()
-    require(validate(after) == "ABSENT", "MODE_REFERENCE_STATE_CHANGED")
-    headroom = budget(after, free_bytes())
-    return {"state": "CHECK_ONLY", "db": after, "budget": headroom,
-            "backup": checkpoint, "affected_restore": restore,
-            "candidate": CANDIDATE, "runtime_behavior_verified": False,
-            "mutation_admitted": False}
+    require(validate(after, allow_interrupted=mode == "--rollback") == state,
+            "MODE_REFERENCE_STATE_CHANGED")
+    require(after["fn_oid"] == before["fn_oid"] and after["idx_oid"] == before["idx_oid"],
+            "MODE_REFERENCE_IDENTITY_CHANGED")
+    if mode != "--rollback":
+        headroom = budget(after, free_bytes())
+    else:
+        require(after["index_builds"] == after["long_xacts"] == 0,
+                "MODE_CONCURRENT_TRANSACTION_OR_BUILD")
+    if mode != "--check":
+        quiet_consumer()
+    ad.validate_signed(signed, datetime.now(UTC), baseline["identities"])
+    report = {"db": after, "budget": headroom, "backup": checkpoint,
+              "affected_restore": restore, "candidate": CANDIDATE,
+              "signed_observed_at": signed["observed_at"],
+              "runtime_behavior_verified": False}
+    if mode == "--check":
+        return {**report, "state": "CHECK_ONLY", "mutation_admitted": False}
+    mutation_sql(up if mode == "--apply" else down,
+                 timeout=1200 if mode == "--apply" else 380)
+    # SQL may already be committed. Post-proof failure is distinct from
+    # SQL failure, and must never lead to automatic retry or rollback.
+    try:
+        final = probe()
+        expected = "EXACT" if mode == "--apply" else "ABSENT"
+        require(validate(final) == expected, "MODE_POSTCONDITION_UNVERIFIED")
+        quiet_consumer()
+        latest = wait_writers(baseline)
+        _, signed_after, latest = signed_admission(latest)
+        continuity(baseline, latest, advanced=True)
+        return {**report, "db": final,
+                "state": "INDEX_VALID_READY_LIVE" if mode == "--apply"
+                else "ROLLBACK_OBJECTS_ABSENT",
+                "writer_progress_verified": True,
+                "signed_after_observed_at": signed_after["observed_at"]}
+    except Exception as exc:
+        raise Blocked("MODE_SQL_COMPLETED_POSTPROOF_FAILED_RECONCILE") from exc
 
 
 def main() -> int:
@@ -546,10 +648,14 @@ def main() -> int:
         mode = parse_mode(sys.argv[1:])
         verify_installed()
         up, down = source_bytes()
-        report = execute(mode, up, down)
+        if mode == "--check":
+            report = execute(mode, up, down)
+        else:
+            with release_lock():
+                report = execute(mode, up, down)
         print(json.dumps(report, sort_keys=True))
         return 0
-    except (Blocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    except (RuntimeError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         code = str(exc) if isinstance(exc, Blocked) else type(exc).__name__
         print(json.dumps({"state": "BLOCKED_OR_UNKNOWN", "reason": code,
                           "runtime_behavior_verified": False}), file=sys.stderr)
