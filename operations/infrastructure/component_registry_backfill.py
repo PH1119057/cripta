@@ -329,18 +329,20 @@ def verify_shadow_dispositions(
     index = parse(plan.index)
     receipts = dict(plan.receipts)
     observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, health_shadow)
-    scope = {
-        "ENTRY_MAIN": "p90l90_legacy_main_ltc_inj",
-        "ENTRY_SUB": "p90l90_legacy_sub_dot_arb_apt",
-    }
+    main = "p90l90_legacy_main_ltc_inj"
+    sub = "p90l90_legacy_sub_dot_arb_apt"
+    scope = {"ENTRY_MAIN": {main}, "ENTRY_SUB": {sub}, "GATEWAY": {main, sub}}
+    covered: dict[str, set[str]] = {}
     for proof in r06_equality:
         need(isinstance(proof, Mapping), "R06_DISPOSITION_FORMAT")
         component = proof.get("consumer")
         need(isinstance(component, str) and component in scope, "R06_DISPOSITION_SCOPE")
         lane = (component, "r06-checkpoint")
-        need(lane in mismatches and lane not in observed, "R06_DISPOSITION_SCOPE")
-        need(proof.get("strategy_id") == scope[component]
-             and proof.get("evidence_kind") == "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY"
+        strategy = proof.get("strategy_id")
+        need(lane in mismatches and isinstance(strategy, str)
+             and strategy in scope[component]
+             and strategy not in covered.get(component, set()), "R06_DISPOSITION_SCOPE")
+        need(proof.get("evidence_kind") == "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY"
              and proof.get("legacy_state") == legacy[lane] == "BLOCKED_INPUT_CONTRACT"
              and proof.get("legacy_reason") == "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
              and proof.get("legacy_checkpoint") is None
@@ -355,7 +357,10 @@ def verify_shadow_dispositions(
         need(proof.get("generation_id") == plan.generation_id
              and proof.get("consumer_release") == member["release"]
              and proof.get("provider_release") == provider["release"]
-             and member["release"]["source_commit"] != provider["release"]["source_commit"]
+             and proof.get("legacy_loaded_commit") == (
+                 "8bd45e9874d6ce811d7261ee152fc2c43729e1b9" if component == "GATEWAY"
+                 else member["release"]["source_commit"])
+             and proof.get("legacy_loaded_commit") != provider["release"]["source_commit"]
              and proof.get("receipt_sha256") == member["receipt_digest"]
              and digest(receipts[component]) == member["receipt_digest"],
              "R06_DISPOSITION_IDENTITY")
@@ -378,7 +383,10 @@ def verify_shadow_dispositions(
              and proof.get("installed_source_sha256") ==
              "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178",
              "R06_DISPOSITION_HISTORICAL_SOURCE")
-        observed.add(lane)
+        covered.setdefault(component, set()).add(strategy)
+    need(all(strategies == scope[component] for component, strategies in covered.items()),
+         "R06_DISPOSITION_COVERAGE")
+    observed.update((component, "r06-checkpoint") for component in covered)
     need(mismatches == observed, "SHADOW_DIVERGENCE")
 
 

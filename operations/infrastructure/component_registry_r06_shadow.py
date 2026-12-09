@@ -19,7 +19,7 @@ def compare_r06_checkpoint(
     connection: Any, *, bundle: Any, loaded_release_commit: str,
     directed: DirectedCheckpointInput,
     legacy_reader: Callable[..., tuple[str, int, int, int]],
-    legacy_blocked: type[Exception],
+    legacy_blocked: type[Exception], gateway: bool = False,
 ) -> dict[str, Any]:
     if (connection.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
             or connection.execute("SHOW transaction_read_only").fetchone() != ("on",)):
@@ -35,7 +35,7 @@ def compare_r06_checkpoint(
         legacy_reason = str(exc)
     try:
         candidate = read_directed_checkpoint(
-            connection, bundle=bundle, lock=False, directed=directed,
+            connection, bundle=bundle, lock=False, directed=directed, gateway=gateway,
         )
     except DirectedCheckpointBlocked as exc:
         directed_reason = str(exc)
@@ -61,7 +61,7 @@ class LegacyEqualityProofBlocked(RuntimeError):
 
 def attest_entry_r06_legacy_equality(
     connection: Any, *, bundle: Any, directed: DirectedCheckpointInput,
-    installed_source: bytes, reviewed_source: bytes,
+    installed_source: bytes, reviewed_source: bytes, verified_gateway_cohort: str | None = None,
 ) -> dict[str, Any]:
     """Prove the exact historical Entry reader's false negative, in shadow only.
 
@@ -71,8 +71,18 @@ def attest_entry_r06_legacy_equality(
     call is a read-only counterfactual, not a change of loaded identity or a
     runtime fallback. This evidence is not an activation permission.
     """
-    if directed.consumer.component_id not in {"ENTRY_MAIN", "ENTRY_SUB"}:
-        raise LegacyEqualityProofBlocked("R06_EQUALITY_CONSUMER_SCOPE")
+    gateway = directed.consumer.component_id == "GATEWAY"
+    if gateway:
+        # Fixed historical global status/financial cohort, independently read
+        # from the attested loaded Gateway process, NOT its executable hash.
+        if verified_gateway_cohort != "8bd45e9874d6ce811d7261ee152fc2c43729e1b9":
+            raise LegacyEqualityProofBlocked("R06_EQUALITY_GATEWAY_COHORT")
+        legacy_commit = verified_gateway_cohort
+    else:
+        if (directed.consumer.component_id not in {"ENTRY_MAIN", "ENTRY_SUB"}
+                or verified_gateway_cohort is not None):
+            raise LegacyEqualityProofBlocked("R06_EQUALITY_CONSUMER_SCOPE")
+        legacy_commit = directed.consumer.source_commit
     if (not installed_source or installed_source != reviewed_source
             or len(installed_source) > 1024 * 1024):
         raise LegacyEqualityProofBlocked("R06_EQUALITY_SOURCE_IDENTITY")
@@ -97,13 +107,13 @@ def attest_entry_r06_legacy_equality(
     }
     exec(compile(segment, "<reviewed-r06-equality-reader>", "exec"), namespace)
     legacy_reader = namespace["_r06_checkpoint"]
-    provider = directed.provider(strategy_id=bundle.card.strategy_id, gateway=False)
-    if provider.source_commit == directed.consumer.source_commit:
+    provider = directed.provider(strategy_id=bundle.card.strategy_id, gateway=gateway)
+    if provider.source_commit == legacy_commit:
         raise LegacyEqualityProofBlocked("R06_EQUALITY_NO_IDENTITY_DRIFT")
     comparison = compare_r06_checkpoint(
-        connection, bundle=bundle, loaded_release_commit=directed.consumer.source_commit,
+        connection, bundle=bundle, loaded_release_commit=legacy_commit,
         directed=directed, legacy_reader=legacy_reader,
-        legacy_blocked=LegacyEqualityProofBlocked,
+        legacy_blocked=LegacyEqualityProofBlocked, gateway=gateway,
     )
     if (comparison["legacy_reason"] != "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
             or comparison["directed_state"] != "COMPATIBLE"):
@@ -128,4 +138,5 @@ def attest_entry_r06_legacy_equality(
         "legacy_reader_sha256": _LEGACY_EQUALITY_READER_SHA256,
         "installed_source_sha256": hashlib.sha256(installed_source).hexdigest(),
         "counterfactual_checkpoint": counterfactual,
+        "legacy_loaded_commit": legacy_commit,
     }

@@ -415,3 +415,23 @@ def test_equality_proof_requires_reviewed_exact_reader_and_read_only_snapshot():
     # Other top-level module bytes are not executed by this read-only probe.
     not_executed = b'raise AssertionError("module must not execute")\n\n' + source
     assert prove(DB(), not_executed, not_executed)["activation_authority"] is False
+
+
+@pytest.mark.parametrize("strategy", [MAIN_ID, SUB_ID])
+def test_gateway_equality_proof_uses_verified_legacy_cohort_not_executable(strategy):
+    from component_registry_r06_shadow import (
+        LegacyEqualityProofBlocked,
+        attest_entry_r06_legacy_equality,
+    )
+
+    source = _legacy_equality_source()
+    directed = selection("GATEWAY")
+    args = dict(bundle=bundle(strategy), directed=directed,
+                installed_source=source, reviewed_source=source)
+    cohort = "8bd45e9874d6ce811d7261ee152fc2c43729e1b9"
+    result = attest_entry_r06_legacy_equality(DB(), **args, verified_gateway_cohort=cohort)
+    assert result["legacy_loaded_commit"] == cohort != directed.consumer.source_commit
+    assert result["counterfactual_checkpoint"] == result["directed_checkpoint"]
+    for wrong in (None, ENTRY, OBSERVER):
+        with pytest.raises(LegacyEqualityProofBlocked, match="GATEWAY_COHORT"):
+            attest_entry_r06_legacy_equality(DB(), **args, verified_gateway_cohort=wrong)

@@ -340,6 +340,7 @@ def test_initial_r06_only_exact_proven_equality_disposition_is_admitted():
         "directed_checkpoint": point, "counterfactual_checkpoint": point,
         "parity": False, "activation_authority": False, "trading_effect": "NONE",
         "consumer_release": asdict(cv), "provider_release": asdict(ov), "generation_id": g,
+        "legacy_loaded_commit": cv.source_commit,
         "receipt_sha256": backfill.digest(dict(plan.receipts)["ENTRY_MAIN"]),
         "legacy_reader_sha256": (
             "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
@@ -560,3 +561,52 @@ def test_successor_history_keeps_selection_distinct_from_behavior(tmp_path):
         changed[index].update(change)
         with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_" + code):
             read(changed)
+
+
+def test_gateway_r06_disposition_requires_both_exact_strategy_proofs():
+    from dataclasses import asdict, replace
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
+
+    consumer = member("GATEWAY", 100)
+    observer = replace(member("ENTRY_OBSERVER", 101), source_commit="f"*40)
+    cv, ov = consumer.release(), observer.release()
+    g = "initial-gateway"
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (cv, ov)),
+        provided=(R06_CHECKPOINT.provides(ov),), required=(r06_checkpoint_requirement(cv),),
+        installed_at={m.component: m.accepted_at for m in (consumer, observer)},
+    )
+    lane = ("GATEWAY", "r06-checkpoint")
+    point = ("a"*32, 100, 0, 45)
+    common = {
+        "consumer": "GATEWAY", "evidence_kind": "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY",
+        "legacy_loaded_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+        "legacy_state": "BLOCKED_INPUT_CONTRACT",
+        "legacy_reason": "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT",
+        "legacy_checkpoint": None, "directed_state": "COMPATIBLE", "directed_reason": None,
+        "directed_checkpoint": point, "counterfactual_checkpoint": point,
+        "parity": False, "activation_authority": False, "trading_effect": "NONE",
+        "consumer_release": asdict(cv), "provider_release": asdict(ov), "generation_id": g,
+        "receipt_sha256": backfill.digest(dict(plan.receipts)["GATEWAY"]),
+        "legacy_reader_sha256": (
+            "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+        ),
+        "installed_source_sha256": (
+            "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178"
+        ),
+    }
+    rows = tuple({**common, "strategy_id": strategy} for strategy in (
+        "p90l90_legacy_main_ltc_inj", "p90l90_legacy_sub_dot_arb_apt",
+    ))
+    legacy = {lane: "BLOCKED_INPUT_CONTRACT"}
+    backfill.verify_shadow_dispositions(plan, legacy, frozenset({lane}), rows)
+    for bad in (rows[:1], rows + rows[:1], (
+            rows[0], {**rows[1], "legacy_loaded_commit": cv.source_commit},
+    )):
+        with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION"):
+            backfill.verify_shadow_dispositions(plan, legacy, frozenset({lane}), bad)
