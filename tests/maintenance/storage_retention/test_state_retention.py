@@ -173,6 +173,39 @@ def test_postgres_parent_and_direct_pin_selection():
                 before, before_id = rows[-1][1], rows[-1][0]
             assert found == ["c6", "c5", "c8", "c7", "c4", "c3", "c2", "c1"]
             raise RuntimeError("ROLLBACK_TIE_FIXTURE")
+        # Generation keyset uses the same exact predicate with an additional
+        # necessary time bound for the existing account/started index.
+        # Compare complete rows (including candidate flags) to the original
+        # query at every page, and cross a timestamp tie on a page boundary.
+        with pytest.raises(RuntimeError, match="ROLLBACK_GENERATION_TIE"), conn.transaction():
+            extra = {i: f"acctgen-{i:032x}" for i in (7, 8)}
+            at = datetime.fromtimestamp(400, UTC)
+            for key in extra.values():
+                conn.execute(
+                    "INSERT INTO runtime.account_state_generations VALUES("
+                    "%s,%s,%s,'BYBIT:UNIFIED','COMPLETE','periodic','',0,0,%s::jsonb,"
+                    "'a','c','PROVEN')", (key, at, at, '{"LTCUSDT":"m3"}'))
+            before, before_id = cutoff, None
+            found = []
+            for _ in range(3):
+                query = M.page_sql("generation", keyset=before_id is not None)
+                baseline = query.replace("x.started_at<=%(before)s AND ", "", 1)
+                if before_id is not None:
+                    assert baseline != query
+                args = M.parameters("generation", cutoff, before, 3, None, before_id)
+                assert conn.execute(query, args).fetchall() == conn.execute(
+                    baseline, args).fetchall()
+                batch, rows = M.make_batch(
+                    conn, "generation", cutoff=cutoff, before=before,
+                    limit=3, before_id=before_id)
+                assert batch.before_id == before_id
+                found.extend(row[0] for row in rows)
+                before, before_id = rows[-1][1], rows[-1][0]
+            assert found == [
+                generations[6], generations[5], extra[8], extra[7],
+                generations[4], generations[3], generations[2], generations[1],
+            ]
+            raise RuntimeError("ROLLBACK_GENERATION_TIE")
         for family, expected in (("generation", (generations[2],)),
                                  ("capacity", ("c2", "c4", "c5")),
                                  ("mode", ("m2", "m5"))):
