@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.51
-**Дата:** 2026-12-04
+**Версия:** 12.52
+**Дата:** 2026-12-09
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -295,6 +295,31 @@ sentinelx
 ```
 
 Credential/key/SSH details в этот snapshot не входят.
+
+### Release Controller migration actor — CHECKED HERE 2026-12-09 (#511)
+
+Actual diagnostic on robot, 14:35 UTC: permanent
+`cripta-release-controller.service`, UID/GID 0, effective/permitted
+`000001fff7fcff7f`, bounding `000001fff7fcffff`, NoNewPrivs=1,
+Seccomp=2. `CAP_SETGID=true`, `CAP_SETUID=false` in effective/permitted,
+although bounding permits it. PID1 full capability sets; Python3.12
+has no security.capability xattr. Unit has no drop-in, no explicit
+CAP_SETUID removal in checked source or manager configuration; exact
+source of the effective/permitted restriction remains NOT ESTABLISHED.
+Historical `runuser` failures happened before SQL mutation/stop intent;
+PAM optional keyinit warning corroborates actor problem, but does not
+prove policy origin. External postgres peer read-only smoke PASS does
+not attest controller authority.
+
+Diagnostic receipt `successor-actor-diagnostic-784aa755c013928971187656f4790948bf060f4b3a776cbcc60ca803b7cb45a9.json`
+on reviewed main `eb047103eebbf0e387976b6a3c987b483ef08b56`:
+CONTROLLER_ACTOR_CAPABILITY_MISSING, sql_executed=false,
+activation_authority=false. See Issue #511 comment 7554496130.
+Existing retry journal remains fenced; schema and prior Supervisor
+unchanged. Stage 4 remains BLOCKED, not DEPLOYED. DEV §13.1 owns
+admission policy; actual governing security policy and a permitted
+migration rail require evidence, not a wider grant. Recheck live state
+before any future operation.
 
 ### Source checkout
 
