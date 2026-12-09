@@ -60,6 +60,7 @@ from bybit_workbench.p90l90_real_staged_arm import (
     finalize_p90l90_real_v3,
     stage_p90l90_real_v3,
 )
+from bybit_workbench.p90_registry_gateway_input import GatewayInputs
 from bybit_workbench.p90l90_real_prearm_evidence import (
     P90PrearmEvidenceBlocked,
     prepare_p90l90_real_v3_prearm_evidence,
@@ -5856,6 +5857,7 @@ def _u6_p90_real_v3_prearm_evidence(
             connection,
             release_commit=LOADED_RELEASE_COMMIT,
             now=datetime.now(UTC),
+            gateway_inputs=GatewayInputs.production("cripta-dashboard.service"),
         )
     _u6_json(handler, 200, result)
 
@@ -5960,6 +5962,7 @@ def _wait_p90_real_v3_technical_evidence(
                     release_commit=LOADED_RELEASE_COMMIT,
                     now=datetime.now(UTC),
                     progress_report=progress_report,
+                    gateway_inputs=GatewayInputs.production("cripta-dashboard.service"),
                     private_proof_timeout_seconds=min(
                         P90_REAL_READINESS_PRIVATE_ATTEMPT_SECONDS,
                         max(0.25, remaining),

@@ -10,6 +10,7 @@ import grp
 import hashlib
 import json
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ class GatewayInputs:
         return baseline
 
     def read_baseline(
-        self, connection: Any, *, strategy_id: str, trading_account_id: str, now: Any,
+        self, connection: Any, *, strategy_id: str, trading_account_id: str, now: datetime,
     ) -> dict[str, object]:
         selected = self._current()
         provider = self.entry_provider(strategy_id)

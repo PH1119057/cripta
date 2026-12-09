@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
 # isort: off
+from bybit_workbench.p90_registry_gateway_input import GatewayInputs  # noqa: E402
 from bybit_workbench.p90l90_real_arm_control import (  # noqa: E402
     prearm_p90l90_real_v3,
 )
@@ -209,6 +210,7 @@ def main() -> None:
                 connection,
                 release_commit=commit,
                 now=datetime.now(UTC),
+                gateway_inputs=GatewayInputs.production("cripta-gateway-prearm@evidence.service"),
             )
             print(
                 "P90_REAL_V3_PREARM_EVIDENCE=PASS "
