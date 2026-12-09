@@ -31,10 +31,13 @@ class _Connection:
 
 def test_readiness_retries_only_transport_transient_private_ipc(monkeypatch):
     calls = 0
+    inputs = object()
+    monkeypatch.setattr(app.GatewayInputs, "production", lambda _unit: inputs)
 
     def evidence(*_args, **kwargs):
         nonlocal calls
         calls += 1
+        assert kwargs["gateway_inputs"] is inputs
         assert (
             kwargs["private_proof_timeout_seconds"]
             == app.P90_ACCOUNT_PROOF_TIMEOUT_SECONDS
@@ -55,10 +58,13 @@ def test_readiness_retries_only_transport_transient_private_ipc(monkeypatch):
 
 def test_readiness_does_not_retry_identity_or_scope_private_ipc(monkeypatch):
     calls = 0
+    inputs = object()
+    monkeypatch.setattr(app.GatewayInputs, "production", lambda _unit: inputs)
 
     def evidence(*_args, **_kwargs):
         nonlocal calls
         calls += 1
+        assert kwargs["gateway_inputs"] is inputs
         raise P90PrivateIpcUnverified("P90_PRIVATE_IPC_PEER_NOT_VERIFIED")
 
     monkeypatch.setattr(app.psycopg, "connect", lambda *_args, **_kwargs: _Connection())

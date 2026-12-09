@@ -13,6 +13,8 @@ from operations.dashboard import app
 
 
 def test_timeout_retains_the_exact_last_readiness_blocker(monkeypatch):
+    inputs = object()
+    monkeypatch.setattr(app.GatewayInputs, 'production', lambda _unit: inputs)
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(app.time, 'monotonic', lambda: clock.now)
     monkeypatch.setattr(app.time, 'sleep', lambda seconds: setattr(clock, 'now', clock.now+seconds))
@@ -21,6 +23,7 @@ def test_timeout_retains_the_exact_last_readiness_blocker(monkeypatch):
         def __exit__(self, *_args): return False
     monkeypatch.setattr(app.psycopg, 'connect', lambda *_a, **_kw: DB())
     def blocked(*_args, **_kw):
+        assert _kw['gateway_inputs'] is inputs
         raise app.P90PrearmEvidenceBlocked('MAIN_EXACT_PROTECTION_BLOCKER')
     monkeypatch.setattr(app, 'prepare_p90l90_real_v3_prearm_evidence', blocked)
     with pytest.raises(app.P90PrearmEvidenceBlocked, match='MAIN_EXACT_PROTECTION_BLOCKER'):
