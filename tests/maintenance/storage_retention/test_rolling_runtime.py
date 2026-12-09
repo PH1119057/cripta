@@ -203,8 +203,8 @@ def _schedule_policy():
 
 
 def test_family_fair_schedule_and_restart():
-    from collections import Counter
     import json
+    from collections import Counter
 
     policy = _schedule_policy()
     state = {}
