@@ -14,6 +14,7 @@ from operations.maintenance.storage_retention.gate_receipt import (
     batch_digest,
     digest,
     record_attempt,
+    signed_lock_window,
     validate,
 )
 
@@ -71,6 +72,25 @@ def test_exact_scope_and_staleness():
         validate(receipt, **dict(args, batch=Batch((2,))))
     with pytest.raises(RuntimeError):
         validate(receipt, **dict(args, now=args['now']+timedelta(seconds=16)))
+
+
+def test_signed_lock_window_uses_oldest_timestamp_and_reserve():
+    receipt, args = fixture()
+    now = args['now']
+    assert signed_lock_window(receipt, now) == 4.0
+    receipt['signed_proof']['signed']['MAIN']['observed_at'] = (
+        now-timedelta(seconds=9)).isoformat()
+    assert signed_lock_window(receipt, now) == 3.0
+    receipt['signed_proof']['recovery_snapshot']['observed_at'] = (
+        now-timedelta(seconds=11)).isoformat()
+    assert signed_lock_window(receipt, now) == 1.0
+    receipt['issued_at'] = (now-timedelta(seconds=12)).isoformat()
+    assert signed_lock_window(receipt, now) == 0.0
+    receipt['issued_at'] = (now-timedelta(seconds=16)).isoformat()
+    with pytest.raises(RuntimeError, match='GATE_LOCK_WINDOW_STALE'):
+        signed_lock_window(receipt, now)
+    with pytest.raises(RuntimeError):
+        validate(receipt, **args)
 
 
 def test_signed_pair_mandatory():
