@@ -322,6 +322,7 @@ class ReceiptDirectory(_ReceiptFiles):
         legacy: tuple[tuple[str, str, str], ...],
         r06_equality: tuple[Mapping[str, Any], ...],
         market_shadow: tuple[Mapping[str, Any], ...] = (),
+        health_shadow: tuple[Mapping[str, Any], ...] = (),
     ) -> str:
         """Immutable controller audit of independently admitted initial shadow.
 
@@ -342,7 +343,7 @@ class ReceiptDirectory(_ReceiptFiles):
             "schema": 1, "generation_id": value["generation_id"],
             "index_digest": digest(index), "inventory_sha256": inventory_sha256,
             "legacy": legacy, "r06_equality": r06_equality, "market_shadow": market_shadow,
-            "activation_authority": False,
+            "health_shadow": health_shadow, "activation_authority": False,
         })
         key = digest(raw)
         self._write("initial-shadow-" + key + ".json", raw, immutable=True)

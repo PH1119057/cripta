@@ -94,3 +94,72 @@ def test_shadow_rejects_unreviewed_reader_and_wrong_provider():
         health.attest_lifecycle_owner_health(**{**kwargs, "providers": providers})
     with pytest.raises(health.HealthShadowBlocked, match="LEGACY_BINDING"):
         health.attest_lifecycle_owner_health(**{**kwargs, "verified_exit_cohort": "0"*40})
+
+
+def test_initial_graph_admits_only_exact_health_disposition(tmp_path):
+    import os
+
+    import component_registry_backfill as backfill
+    from component_registry_receipts import ReceiptDirectory
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    members = tuple(
+        backfill.PhysicalMember(
+            r.component_id, r.source_commit, r.artifact_digest, r.dependency_digest,
+            NOW, "e"*64, (backfill.ProcessIdentity(r.component_id, i+100, "1000"),),
+        )
+        for i, r in enumerate((CONSUMER, OBSERVER, EXIT))
+    )
+    releases = {m.component: m.release() for m in members}
+    consumer = releases["LIFECYCLE_SUPERVISOR"]
+    providers = {name: releases[name] for name in ("ENTRY_OBSERVER", "EXIT")}
+    specs = (("observer-status", OBSERVER_STATUS, "ENTRY_OBSERVER"),
+             ("exit-status", EXIT_STATUS, "EXIT"))
+    provided = tuple(spec.provides(providers[name]) for _, spec, name in specs)
+    required = tuple(spec.requires(consumer, lane, name) for lane, spec, name in specs)
+    g = "health-initial"
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in releases.values()),
+        provided=provided, required=required,
+        installed_at={m.component: m.accepted_at for m in members},
+    )
+    rows = health.attest_lifecycle_owner_health(**{
+        **fixture(), "consumer": consumer, "providers": providers,
+        "receipt": dict(plan.receipts)[consumer.component_id],
+    })
+    lanes = frozenset((consumer.component_id, lane) for lane, _, _ in specs)
+    legacy = {(consumer.component_id, "observer-status"): "BLOCKED_INPUT_CONTRACT",
+              (consumer.component_id, "exit-status"): "COMPATIBLE"}
+    kwargs = dict(generation_id=g, inventory=members, provided=provided,
+                  required=required, reviewed_lanes=lanes, legacy=legacy)
+    with pytest.raises(backfill.BackfillBlocked, match="HEALTH_SHADOW_COVERAGE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, health_shadow=rows) == plan
+    for field, value in (
+        ("generation_id", "other"), ("receipt_sha256", "0"*64),
+        ("reader_sha256", "0"*64), ("provider_release", asdict(consumer)),
+        ("legacy_detail", "OTHER"), ("legacy_ready", True),
+        ("status_observed_at", (NOW-timedelta(seconds=16)).isoformat()),
+        ("verified_status_commit", COHORT), ("activation_authority", True),
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="HEALTH_SHADOW"):
+            backfill.build_initial_plan(**kwargs, health_shadow=({**rows[0], field: value}, rows[1]))
+    for bad in (rows[:1], rows + (rows[0],),
+                (rows[0], {**rows[1], "verified_status_commit": EXIT.source_commit}),
+                (rows[0], {**rows[1], "legacy_ready": False}),
+                (rows[0], {**rows[1], "status_observed_at": (NOW-timedelta(seconds=6)).isoformat()})):
+        with pytest.raises(backfill.BackfillBlocked, match="HEALTH_SHADOW"):
+            backfill.build_initial_plan(**kwargs, health_shadow=bad)
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    key = store.record_initial_shadow(
+        plan.index, inventory_sha256=backfill.inventory_digest(members),
+        legacy=tuple((c, lane, legacy[(c, lane)]) for c, lane in sorted(lanes)),
+        r06_equality=(), health_shadow=rows,
+    )
+    raw = (tmp_path / ("initial-shadow-" + key + ".json")).read_bytes()
+    assert backfill.digest(raw) == key
+    assert json.loads(raw)["health_shadow"] == list(rows)
+    assert store.pending() is None and store.active() is None

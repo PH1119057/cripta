@@ -197,12 +197,111 @@ def compare_shadow(
     return tuple(sorted(key for key in reviewed_lanes if decisions[key] != legacy[key]))
 
 
+def verify_health_shadow_evidence(
+    plan: Any, legacy: Mapping[tuple[str, str], str],
+    reviewed_lanes: frozenset[tuple[str, str]],
+    evidence: tuple[Mapping[str, Any], ...],
+) -> set[tuple[str, str]]:
+    """Admit only the fixed Lifecycle two-lane, byte-proved health shadow.
+
+    A legacy status cohort is not the provider executable. This disposition
+    neither authorizes a restart nor proves signed Exit continuity.
+    """
+    from component_registry_receipts import parse
+
+    from bybit_workbench.p90_component_contracts import EXIT_STATUS, OBSERVER_STATUS
+
+    consumer = "LIFECYCLE_SUPERVISOR"
+    fixed = {
+        (consumer, "observer-status"): ("ENTRY_OBSERVER", OBSERVER_STATUS, 15),
+        (consumer, "exit-status"): ("EXIT", EXIT_STATUS, 5),
+    }
+    scope = set(fixed) & reviewed_lanes
+    need(not scope or scope == set(fixed), "HEALTH_SHADOW_SCOPE")
+    members = parse(plan.index)["members"]
+    receipts = dict(plan.receipts)
+    seen: set[tuple[str, str]] = set()
+    differences: set[tuple[str, str]] = set()
+    common: tuple[str, datetime] | None = None
+    for row in evidence:
+        need(isinstance(row, Mapping), "HEALTH_SHADOW_FORMAT")
+        lane = row.get("lane")
+        need(isinstance(lane, str), "HEALTH_SHADOW_SCOPE")
+        key = (consumer, lane)
+        need(row.get("consumer") == consumer and key in scope and key not in seen,
+             "HEALTH_SHADOW_SCOPE")
+        provider_id, spec, ttl = fixed[key]
+        member, provider = members.get(consumer), members.get(provider_id)
+        need(member is not None and provider is not None, "HEALTH_SHADOW_MEMBER")
+        need(row.get("generation_id") == plan.generation_id
+             and row.get("consumer_release") == member["release"]
+             and row.get("provider_release") == provider["release"]
+             and row.get("receipt_sha256") == member["receipt_digest"]
+             and digest(receipts[consumer]) == member["receipt_digest"]
+             and row.get("contract_id") == spec.contract_id
+             and row.get("reader_sha256") ==
+             "99d9069acda5b3a175a125b1b07813757ba2f716be8244d5de6416eda962eb4a"
+             and isinstance(row.get("status_sha256"), str)
+             and _DIGEST.fullmatch(row["status_sha256"]) is not None
+             and row.get("activation_authority") is False
+             and row.get("trading_effect") == "NONE", "HEALTH_SHADOW_IDENTITY")
+        selected = [d for d in parse(receipts[consumer])["resolutions"]
+                    if d["requirement"]["requirement_id"] == lane]
+        need(len(selected) == 1 and selected[0]["state"] == "COMPATIBLE"
+             and selected[0]["provider"] == provider["release"]
+             and selected[0]["requirement"]["contract_id"] == spec.contract_id
+             and selected[0]["requirement"]["provider_component_id"] == provider_id,
+             "HEALTH_SHADOW_CONTRACT")
+        cohort = row.get("legacy_cohort")
+        need(isinstance(cohort, str) and _SHA.fullmatch(cohort) is not None,
+             "HEALTH_SHADOW_COHORT")
+        try:
+            checked = datetime.fromisoformat(row["checked_at"])
+            status_at = datetime.fromisoformat(row["status_observed_at"])
+            need(checked.utcoffset() is not None and status_at.utcoffset() is not None
+                 and 0 <= (checked - status_at).total_seconds() <= ttl,
+                 "HEALTH_SHADOW_FRESHNESS")
+        except (KeyError, ValueError, TypeError) as exc:
+            raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_HEALTH_SHADOW_CLOCK") from exc
+        point = (cohort, checked)
+        need(common is None or common == point, "HEALTH_SHADOW_SNAPSHOT_SPLIT")
+        common = point
+        need(row.get("directed_ready") is True, "HEALTH_SHADOW_VERDICT")
+        if lane == "observer-status":
+            writer = provider["release"]["source_commit"]
+            legacy_ready = cohort == writer
+            detail = row.get("legacy_detail")
+            need(row.get("evidence_kind") == "OBSERVER_SELECTED_SOURCE_ONLY"
+                 and row.get("verified_status_commit") == writer
+                 and row.get("directed_detail") == "READY"
+                 and row.get("legacy_ready") is legacy_ready
+                 and legacy[key] == ("COMPATIBLE" if legacy_ready else "BLOCKED_INPUT_CONTRACT")
+                 and isinstance(detail, str)
+                 and (detail == "READY" if legacy_ready else
+                      detail.startswith("OBSERVER_NOT_READY:R06_PG_NO_ORDER_SOURCE_ONLY:")),
+                 "HEALTH_SHADOW_OBSERVER_VERDICT")
+            if not legacy_ready:
+                differences.add(key)
+        else:
+            need(row.get("evidence_kind") == "EXIT_VERIFIED_LEGACY_STATUS_BINDING"
+                 and row.get("verified_status_commit") == cohort
+                 and row.get("legacy_ready") is True and legacy[key] == "COMPATIBLE"
+                 and row.get("legacy_detail") == row.get("directed_detail")
+                 and row.get("directed_detail") in {
+                     "P90_R06_EXIT_OWNER_READY_FLAT", "P90_R06_EXIT_OWNER_RUNNING",
+                 }, "HEALTH_SHADOW_EXIT_VERDICT")
+        seen.add(key)
+    need(seen == scope, "HEALTH_SHADOW_COVERAGE")
+    return differences
+
+
 def verify_shadow_dispositions(
     plan: Any, legacy: Mapping[tuple[str, str], str],
     reviewed_lanes: frozenset[tuple[str, str]],
     r06_equality: tuple[Mapping[str, Any], ...],
+    health_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> None:
-    """Allow only independently proved removal of the historical R06 equality check.
+    """Allow only independently proved historical equality false negatives.
 
     Evidence is supplied by the trusted endpoint attestor, not a release request.
     Bind the narrow disposition to the exact full candidate receipt. No generic
@@ -213,7 +312,7 @@ def verify_shadow_dispositions(
     mismatches = set(compare_shadow(plan, legacy, reviewed_lanes))
     index = parse(plan.index)
     receipts = dict(plan.receipts)
-    observed = set()
+    observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, health_shadow)
     scope = {
         "ENTRY_MAIN": "p90l90_legacy_main_ltc_inj",
         "ENTRY_SUB": "p90l90_legacy_sub_dot_arb_apt",
@@ -355,6 +454,7 @@ def build_initial_plan(
     reviewed_lanes: frozenset[tuple[str, str]], legacy: Mapping[tuple[str, str], str],
     r06_equality: tuple[Mapping[str, Any], ...] = (),
     market_shadow: tuple[Mapping[str, Any], ...] = (),
+    health_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -375,7 +475,7 @@ def build_initial_plan(
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
     )
-    verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality)
+    verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow)
     verify_market_shadow_evidence(plan, reviewed_lanes, market_shadow)
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
@@ -768,6 +868,7 @@ class InitialContractEvidence:
     legacy: Mapping[tuple[str, str], str]
     r06_equality: tuple[Mapping[str, Any], ...] = ()
     market_shadow: tuple[Mapping[str, Any], ...] = ()
+    health_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -860,7 +961,7 @@ def activate_initial_registry(
         generation_id=generation_id, inventory=before, provided=evidence.provided,
         required=evidence.required, reviewed_lanes=evidence.reviewed_lanes,
         legacy=evidence.legacy, r06_equality=evidence.r06_equality,
-        market_shadow=evidence.market_shadow,
+        market_shadow=evidence.market_shadow, health_shadow=evidence.health_shadow,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -869,6 +970,7 @@ def activate_initial_registry(
         legacy=tuple((c, lane, evidence.legacy[(c, lane)])
                      for c, lane in sorted(evidence.reviewed_lanes)),
         r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,
+        health_shadow=evidence.health_shadow,
     )
     source_check()
     if observed.candidate is None:
