@@ -1893,3 +1893,127 @@ def test_ws_schema_successor_preserves_every_other_statement():
                 new + "\\nDROP TABLE runtime.position_ownership;"):
         with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
             stage.ws_recovery_schema_successor(old.encode(), bad.encode())
+
+
+
+def _activation_fixture():
+    prepared = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "RUNTIME_RECOVERY_SUPERVISOR", "source_commit": "b" * 40,
+        "baseline_commit": "a" * 40, "dependency_digest": "d" * 64,
+        "prior_manifest_sha256": "e" * 64, "prior_unit_sha256": "f" * 64,
+    })
+    receipt = stage._successor_prepared_receipt(
+        prepared, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+    )
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "RUNTIME_RECOVERY_SUPERVISOR", "prepare_commit": "c" * 40,
+        "prepare_request_sha256": stage.dep.digest(prepared),
+        "prepare_receipt_sha256": stage.dep.digest(receipt),
+    }
+    return selection, prepared, receipt
+
+
+def test_activation_selector_and_preparation_receipt_are_exact():
+    selection, prepared, receipt = _activation_fixture()
+    git = Mock(side_effect=[b"", prepared])
+    parsed, request_bytes = stage._selected_successor_preparation(
+        stage.dep.canonical(selection), reviewed_main="1" * 40, git_bytes=git,
+    )
+    assert parsed == selection and request_bytes == prepared
+    assert git.call_args_list[0].args == (
+        "merge-base", "--is-ancestor", selection["prepare_commit"], "1" * 40,
+    )
+    for bad in ({"component": "ENTRY_SUB"}, {"prepare_commit": "main"},
+                {"prepare_receipt_sha256": "../receipt"}, {"path": "/etc"},
+                {"schema_version": True}, {"operation": "PREPARE_SEALED_SUCCESSOR"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
+            stage._successor_activation_request(stage.dep.canonical({**selection, **bad}))
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=b"manifest", candidate_unit=b"unit",
+        prior_pid=123,
+    )
+    for manifest, unit, pid in ((b"other", b"unit", 123), (b"manifest", b"other", 123),
+                                (b"manifest", b"unit", 124)):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_RECEIPT_DRIFT"):
+            stage._verify_successor_prepared_receipt(
+                selection, prepared, receipt, manifest=manifest, candidate_unit=unit,
+                prior_pid=pid,
+            )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
+        stage._selected_successor_preparation(
+            stage.dep.canonical({**selection, "prepare_request_sha256": "0" * 64}),
+            reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
+        )
+
+
+def _schema_fixture():
+    root = Path(__file__).resolve().parents[1]
+    new = (root / stage._WS_SQL_PATH).read_text(encoding="utf-8")
+    old = new.replace(stage._WS_SQL_GRANT, "", 1).replace(
+        stage._WS_SQL_NEW_TTL, stage._WS_SQL_OLD_TTL, 1,
+    )
+    return old.encode(), new.encode()
+
+
+@pytest.mark.parametrize("operation", ["check_prior", "check_target", "apply", "reverse"])
+def test_schema_runner_fixed_actor_transaction_and_intent(monkeypatch, operation):
+    old, new = _schema_fixture()
+    run = Mock(return_value=subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    digest = stage._run_ws_schema_program(old, new, operation, record=record)
+    args, kwargs = run.call_args
+    assert args[0][:5] == ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/psql"]
+    assert "--single-transaction" in args[0] and "ON_ERROR_STOP=1" in args[0]
+    assert kwargs["input"].startswith(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
+    assert digest == stage.dep.digest(kwargs["input"])
+    assert record.call_count == 2
+    if operation.startswith("check_"):
+        assert b"SET TRANSACTION READ ONLY" in kwargs["input"]
+        assert b"CREATE OR REPLACE FUNCTION" not in kwargs["input"]
+        assert b"GRANT SELECT (" not in kwargs["input"]
+        assert record.call_args_list[0].args == ("SCHEMA_READ_INTENT",)
+        assert record.call_args_list[1].args == ("SCHEMA_READ_VERIFIED",)
+    else:
+        assert b"SET TRANSACTION READ ONLY" not in kwargs["input"]
+        assert record.call_args_list[0].args == ("SCHEMA_MUTATION_INTENT",)
+        assert record.call_args_list[1].args == ("SCHEMA_TRANSACTION_COMMITTED",)
+        assert b"interval '15 seconds'" in kwargs["input"]
+
+
+@pytest.mark.parametrize("failure", [
+    subprocess.TimeoutExpired("psql", 45), OSError("transport"),
+    subprocess.CompletedProcess([], 2), subprocess.CompletedProcess([], 3),
+])
+def test_schema_mutation_uncertain_is_never_retried(monkeypatch, failure):
+    old, new = _schema_fixture()
+    run = (Mock(side_effect=failure) if isinstance(failure, Exception)
+           else Mock(return_value=failure))
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_OUTCOME_UNKNOWN"):
+        stage._run_ws_schema_program(old, new, "apply", record=record)
+    assert run.call_count == 1
+    assert record.call_args_list[0].args == ("SCHEMA_MUTATION_INTENT",)
+    assert record.call_args_list[-1].args == ("SCHEMA_OUTCOME_UNKNOWN",)
+
+
+def test_schema_runner_rejects_actor_delta_and_failed_journal_before_sql(monkeypatch):
+    old, new = _schema_fixture()
+    run = Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 107)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_ROOT_ACTOR"):
+        stage._run_ws_schema_program(old, new, "apply", record=Mock())
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+        stage._run_ws_schema_program(old, new + b"\nDROP TABLE x;", "apply", record=Mock())
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_OPERATION"):
+        stage._run_ws_schema_program(old, new, "arbitrary", record=Mock())
+    with pytest.raises(OSError):
+        stage._run_ws_schema_program(old, new, "apply", record=Mock(side_effect=OSError))
+    run.assert_not_called()

@@ -2693,7 +2693,7 @@ $ws_guard$;
 """
 
 
-def ws_recovery_schema_successor(prior: bytes, target: bytes) -> tuple[bytes, bytes]:
+def _ws_schema_programs(prior: bytes, target: bytes) -> dict[str, bytes]:
     """Exact additive forward/reverse DDL, never the original migration batch.
 
     Refuse drift in any other SQL statement, or any change to the signed
@@ -2724,7 +2724,120 @@ def ws_recovery_schema_successor(prior: bytes, target: bytes) -> tuple[bytes, by
           + new_function + _ws_sql_guard(new_body, granted=True))
     down = (prefix + _ws_sql_guard(new_body, granted=True) + old_function
             + revoke + _ws_sql_guard(old_body, granted=False))
-    return up.encode(), down.encode()
+    return {
+        "apply": up.encode(), "reverse": down.encode(),
+        "check_prior": (prefix + _ws_sql_guard(old_body, granted=False)).encode(),
+        "check_target": (prefix + _ws_sql_guard(new_body, granted=True)).encode(),
+    }
+
+
+def ws_recovery_schema_successor(prior: bytes, target: bytes) -> tuple[bytes, bytes]:
+    programs = _ws_schema_programs(prior, target)
+    return programs["apply"], programs["reverse"]
+
+
+def _successor_activation_request(raw: bytes) -> dict[str, Any]:
+    """Only a reviewed exact preparation request and immutable receipt are selectable."""
+    row = json.loads(raw)
+    fields = {"prepare_commit": 40, "prepare_request_sha256": 64,
+              "prepare_receipt_sha256": 64}
+    _need(len(raw) <= 4096 and isinstance(row, dict)
+          and set(row) == {"schema_version", "operation", "component", *fields}
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
+          and isinstance(row["component"], str)
+          and row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES,
+          "SUCCESSOR_ACTIVATION_REQUEST")
+    for key, length in fields.items():
+        _need(isinstance(row[key], str)
+              and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "SUCCESSOR_ACTIVATION_IDENTITY")
+    return row
+
+
+def _selected_successor_preparation(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> tuple[dict[str, Any], bytes]:
+    selection = _successor_activation_request(raw)
+    commit = selection["prepare_commit"]
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    prepared = git_bytes("show", commit + ":" + _REQUEST)
+    plan = _successor_request(prepared)
+    _need(dep.digest(prepared) == selection["prepare_request_sha256"]
+          and plan["component"] == selection["component"], "SUCCESSOR_PREPARATION_DRIFT")
+    return selection, prepared
+
+
+def _successor_prepared_receipt(
+    prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
+) -> bytes:
+    plan = _successor_request(prepared)
+    _need(type(prior_pid) is int and prior_pid > 0, "SUCCESSOR_PRIOR_PID")
+    return dep.canonical({
+        "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(prepared),
+        "component": plan["component"], "source_commit": plan["source_commit"],
+        "manifest_sha256": dep.digest(manifest),
+        "candidate_unit_sha256": dep.digest(candidate_unit),
+        "prior_pid": prior_pid, "prior_manifest_sha256": plan["prior_manifest_sha256"],
+        "dependency_digest": plan["dependency_digest"], "activation_authority": False,
+        "sql_applied": False, "runtime_behavior_verified": False,
+    })
+
+
+def _verify_successor_prepared_receipt(
+    selection: dict[str, Any], prepared: bytes, receipt: bytes, *,
+    manifest: bytes, candidate_unit: bytes, prior_pid: int,
+) -> None:
+    _need(dep.digest(receipt) == selection["prepare_receipt_sha256"]
+          and receipt == _successor_prepared_receipt(
+              prepared, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
+          ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
+
+
+def _run_ws_schema_program(
+    prior: bytes, target: bytes, operation: str, *,
+    record: Callable[..., None],
+) -> str:
+    """Run only a reviewed, derived SQL program under the actual migration actor.
+
+    A failed or lost psql response is not evidence of rollback. Mutation intents
+    are recorded before execution; only an observed successful transaction is
+    recorded as committed. The caller must own the release lock, fresh backup,
+    service quiescence and independent state readback. No retry is performed here.
+    """
+    _need(os.geteuid() == 0, "SUCCESSOR_SQL_ROOT_ACTOR")
+    programs = _ws_schema_programs(prior, target)
+    _need(operation in programs, "SUCCESSOR_SQL_OPERATION")
+    is_read = operation in ("check_prior", "check_target")
+    prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+    if is_read:
+        prefix += b"SET TRANSACTION READ ONLY;\n"
+    sql = prefix + programs[operation]
+    digest = dep.digest(sql)
+    record("SCHEMA_READ_INTENT" if is_read else "SCHEMA_MUTATION_INTENT",
+           operation=operation, sql_sha256=digest, actor="postgres")
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "postgres", "--", "/usr/bin/psql",
+             "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432",
+             "-U", "postgres", "-d", "cripta", "-v", "ON_ERROR_STOP=1",
+             "--single-transaction", "--file=-"],
+            input=sql, capture_output=True, check=False, timeout=45,
+            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        record("SCHEMA_READ_FAILED" if is_read else "SCHEMA_OUTCOME_UNKNOWN",
+               operation=operation, sql_sha256=digest, reason=type(exc).__name__)
+        raise RuntimeError("SUCCESSOR_SQL_READ_FAILED" if is_read
+                           else "SUCCESSOR_SQL_OUTCOME_UNKNOWN") from None
+    if result.returncode != 0:
+        record("SCHEMA_READ_FAILED" if is_read else "SCHEMA_OUTCOME_UNKNOWN",
+               operation=operation, sql_sha256=digest, returncode=result.returncode)
+        raise RuntimeError("SUCCESSOR_SQL_READ_FAILED" if is_read
+                           else "SUCCESSOR_SQL_OUTCOME_UNKNOWN")
+    record("SCHEMA_READ_VERIFIED" if is_read else "SCHEMA_TRANSACTION_COMMITTED",
+           operation=operation, sql_sha256=digest, actor="postgres")
+    return digest
 
 
 def prepare_sealed_successor(
@@ -2799,15 +2912,10 @@ def prepare_sealed_successor(
               and _unit_file(old_owner.unit_path) == prior_unit,
               "SUCCESSOR_PRIOR_DRIFT")
         dep.verify_loaded(dependency, pid)
-        receipt = dep.canonical({
-            "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(raw),
-            "component": owner.component, "source_commit": plan["source_commit"],
-            "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
-            "candidate_unit_sha256": dep.digest(candidate_unit),
-            "prior_pid": pid, "prior_manifest_sha256": plan["prior_manifest_sha256"],
-            "dependency_digest": dependency.name, "activation_authority": False,
-            "sql_applied": False, "runtime_behavior_verified": False,
-        })
+        receipt = _successor_prepared_receipt(
+            raw, manifest=files["COMPONENT_MANIFEST.json"],
+            candidate_unit=candidate_unit, prior_pid=pid,
+        )
         path = state_root / ("successor-" + dep.digest(raw) + ".json")
         if not path.exists():
             _write(path, receipt, 0, 0o600)
