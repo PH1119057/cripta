@@ -287,7 +287,10 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
         _WS_SQL_NEW_TTL, _WS_SQL_OLD_TTL, 1,
     )
     up, down = ws_recovery_schema_successor(predecessor.encode(), target.encode())
-    signature = "control.clear_sub_ws_transient_latch(text,text,text,text,text,bigint,timestamptz,timestamptz)"
+    signature = (
+        "control.clear_sub_ws_transient_latch(text,text,text,text,text,"
+        "bigint,timestamptz,timestamptz)"
+    )
 
     def snapshot():
         return disposable.execute(
@@ -309,7 +312,9 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
     assert _WS_SQL_OLD_TTL in old[4]
     disposable.execute(up)
     assert snapshot() == initial
-    with pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"):
-        with disposable.transaction():
-            disposable.execute(up)
+    with (
+        pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"),
+        disposable.transaction(),
+    ):
+        disposable.execute(up)
     assert snapshot() == initial
