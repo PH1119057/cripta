@@ -182,7 +182,7 @@ def _stop_exact_test_cluster_after_child_timeout() -> str:
         return "STOPPED_AND_VERIFIED"
 
 
-def _run_candidate(candidate: Path, sha: str, run_id: str):
+def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool = False):
     python = candidate / ".venv/bin/python"
     lock = candidate / "operations/runtime/runtime_requirements.lock"
     if not lock.is_file() or lock.is_symlink():
@@ -190,7 +190,7 @@ def _run_candidate(candidate: Path, sha: str, run_id: str):
     print("CANDIDATE_VENV=BUILDING", flush=True)
     _checked(
         ["/usr/bin/python3", "-m", "venv", "--system-site-packages",
-         str(candidate / ".venv")],
+         *(["--clear"] if rebuild_venv else []), str(candidate / ".venv")],
         timeout=100,
     )
     _checked(
@@ -320,7 +320,71 @@ def _require_stopped_test_cluster() -> None:
         raise CandidateBlocked("CANDIDATE_TEST_CLUSTER_NOT_STOPPED")
 
 
-def run(sha: str, reviewed_main: str | None = None) -> int:
+def _legacy_receipt(candidate: Path, sha: str, receipt_sha256: str) -> Path:
+    """Select one exact old PASS for a NEW full rehearsal, never attest old log."""
+    if re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_IDENTITY")
+    _path_owned(candidate)
+    runs = _PARENT / "runs"
+    _path_owned(runs)
+    matches = []
+    for path in sorted(runs.glob("*.json")):
+        st = path.lstat()
+        if (path.resolve() != path or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.geteuid() or st.st_size > 65536):
+            continue
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+            continue
+        doc = json.loads(raw)
+        expected = {"id", "expected_commit", "started_utc", "finished_utc", "state",
+                    "mode", "prod_symlink_changed", "prod_services_changed",
+                    "prod_db_changed", "exchange_mutation", "candidate_root", "preflight_log"}
+        if (set(doc) != expected or doc["state"] != "PASS"
+                or doc["expected_commit"] != sha or doc["candidate_root"] != str(candidate)
+                or doc["mode"] != "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL"
+                or doc["id"] != path.stem or doc["preflight_log"] != str(path.with_suffix(
+                    ".preflight.log"))
+                or any(doc[k] is not False for k in (
+                    "prod_symlink_changed", "prod_services_changed",
+                    "prod_db_changed", "exchange_mutation"))):
+            raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_STATE")
+        matches.append(path)
+    if len(matches) != 1:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_MISSING_OR_AMBIGUOUS")
+    return matches[0]
+
+
+def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
+    """Reject extra importable source, symlinks and foreign files before reuse."""
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "-z", sha, "--", *_FILES], timeout=20,
+    )
+    expected = {candidate / item.split(b"\t", 1)[1].decode()
+                for item in raw.split(b"\0") if item}
+    marker = candidate / "INSTALLED_COMMIT"
+    expected.add(marker)
+    directories = {parent for path in expected for parent in path.parents
+                   if parent != candidate and parent.is_relative_to(candidate)}
+    actual = set()
+    for path in candidate.rglob("*"):
+        rel = path.relative_to(candidate)
+        if rel.parts[0] == ".venv":
+            continue
+        info = path.lstat()
+        if (path.resolve() != path or info.st_uid != os.geteuid()
+                or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+            raise CandidateBlocked("CANDIDATE_EXISTING_FILE_IDENTITY")
+        actual.add(path)
+    if actual != expected | directories or marker.read_text().strip() != sha:
+        raise CandidateBlocked("CANDIDATE_EXISTING_FILE_SET")
+    venv = candidate / ".venv"
+    _path_owned(venv)
+    _verify_rehearsed_source_bytes(repo, candidate, sha)
+
+
+def run(sha: str, reviewed_main: str | None = None, *,
+        runner_commit: str | None = None, existing_receipt: str | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -336,6 +400,9 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
+        if (runner_commit is None) != (existing_receipt is None) or (
+                runner_commit is not None and reviewed_main is not None):
+            raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
         repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
         if repo.resolve() != repo or not repo.is_dir():
             raise CandidateBlocked("WORKTREE_INVALID")
@@ -343,7 +410,7 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
         dirty = _checked(
             ["git", "-C", str(repo), "status", "--porcelain=v1"], timeout=20,
         )
-        expected_head = sha if reviewed_main is None else reviewed_main
+        expected_head = runner_commit or (sha if reviewed_main is None else reviewed_main)
         if not _SHA.fullmatch(expected_head) or head != expected_head or dirty:
             raise CandidateBlocked("WORKTREE_SHA_OR_CLEAN_MISMATCH")
         if reviewed_main is not None:
@@ -353,6 +420,12 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
                       sha, reviewed_main], timeout=20)
             manifest["reviewed_main"] = reviewed_main
             manifest["mode"] = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+        if runner_commit is not None:
+            _checked(["git", "-C", str(repo), "merge-base", "--is-ancestor",
+                      sha, runner_commit], timeout=20)
+            manifest["runner_commit"] = runner_commit
+            manifest["prior_receipt_sha256"] = existing_receipt
+            manifest["mode"] = "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL"
         manifest["github_tree_inventory_sha256"] = _inventory_digest(repo, sha)
         _path_owned(_PARENT.parent)
         _path_owned(_PARENT, create=True)
@@ -364,18 +437,24 @@ def run(sha: str, reviewed_main: str | None = None) -> int:
             except BlockingIOError as exc:
                 raise CandidateBlocked("CANDIDATE_BUILD_CONCURRENT") from exc
             candidate = _PARENT / sha
-            if candidate.exists() or candidate.is_symlink():
-                raise CandidateBlocked("CANDIDATE_ALREADY_EXISTS_RECONCILE")
-            _path_owned(candidate, create=True)
-            print("CANDIDATE_ARCHIVE=START exact_sha=" + sha, flush=True)
-            _archive(candidate, sha, repo)
-            _verify_archive(candidate, sha, repo)
-            marker = candidate / "INSTALLED_COMMIT"
-            marker.write_text(sha + "\n")
-            _seal_archive_file(marker, executable=False)
+            if existing_receipt is None:
+                if candidate.exists() or candidate.is_symlink():
+                    raise CandidateBlocked("CANDIDATE_ALREADY_EXISTS_RECONCILE")
+                _path_owned(candidate, create=True)
+                print("CANDIDATE_ARCHIVE=START exact_sha=" + sha, flush=True)
+                _archive(candidate, sha, repo)
+                _verify_archive(candidate, sha, repo)
+                marker = candidate / "INSTALLED_COMMIT"
+                marker.write_text(sha + "\n")
+                _seal_archive_file(marker, executable=False)
+            else:
+                _legacy_receipt(candidate, sha, existing_receipt)
+                _require_stopped_test_cluster()
+                _verify_existing_archive(repo, candidate, sha)
+                print("CANDIDATE_EXISTING_ARCHIVE=VERIFIED_FRESH_TESTS_REQUIRED", flush=True)
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
-            _run_candidate(candidate, sha, run_id)
+            _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None)
             _require_stopped_test_cluster()
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
@@ -415,8 +494,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--expected-commit", required=True)
     parser.add_argument("--reviewed-main")
+    parser.add_argument("--runner-commit")
+    parser.add_argument("--existing-receipt")
     options = parser.parse_args(argv)
-    return run(options.expected_commit, options.reviewed_main)
+    return run(options.expected_commit, options.reviewed_main,
+               runner_commit=options.runner_commit, existing_receipt=options.existing_receipt)
 
 
 if __name__ == "__main__":

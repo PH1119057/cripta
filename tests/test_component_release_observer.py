@@ -1071,3 +1071,47 @@ def test_sealed_recovery_plan_preserves_exact_closure(monkeypatch):
     next_files["src/bybit_workbench/universal_entry/engine.py"] = b"unexpected Engine"
     with pytest.raises(RuntimeError, match="OBSERVER_RECOVERY_SOURCE_BYTES"):
         observer.plan_sealed_recovery_successor(**kw)
+
+def test_sealed_adoption_launcher_preserves_guarded_transaction(monkeypatch):
+    root = observer.component_release_root("ENTRY_OBSERVER", "a"*40)
+    dependency = Path("/srv/cripta/components/dependencies") / ("b"*64)
+    plan = {"schema_version": 4, "payload": root.name}
+    initial = {"rows": [{"strategy_id": "MAIN"}, {"strategy_id": "SUB"}]}
+    calls = []
+
+    def run(command, **kw):
+        calls.append(command)
+        return SimpleNamespace(returncode=0, stderr="ADOPTION_CHILD_STARTED\n",
+                               stdout=json.dumps({"state": "OBSERVER_SUCCESSOR_ADOPTED",
+                                                  "target": root.name}))
+
+    monkeypatch.setattr(observer.subprocess, "run", run)
+    observer._adopt_successor(root, plan, initial, dependency=dependency)
+    command = calls[0]
+    at = command.index(str(dependency / "usr/bin/python"))
+    assert command[at+1:at+5] == ["-B", "-S", "-P", "-c"]
+    program = command[at+5]
+    compile(program, "<sealed-adoption>", "exec")
+    assert "guarded_adoption_transaction(c" in program
+    assert "_require_safe_existing_checkpoint_bridge(c)" in program
+    assert "bridge_checkpoint_release(c" in program
+    assert json.loads(command[at+6])["schema_version"] == 4
+    assert json.loads(command[at+7]) == initial["rows"]
+    assert command[-2:] == [str(root), str(dependency / "usr/lib/python3.12/site-packages")]
+    assert ".venv/bin/python" not in " ".join(command[:at+5])
+    for wrong in ({"schema_version": 2}, {"payload": "c"*40}):
+        with pytest.raises(RuntimeError, match="OBSERVER_SEALED_ADOPTION_SCOPE"):
+            observer._adopt_successor(root, {**plan, **wrong}, initial, dependency=dependency)
+
+
+def test_fresh_existing_rehearsal_anchor_requires_runner_ancestry():
+    receipt = {"mode": "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL",
+               "runner_commit": "b"*40, "prior_receipt_sha256": "d"*64}
+    calls = []
+    observer._rehearsal_reviewed_anchor(receipt, "a"*40, "c"*40,
+                                        lambda *args: calls.append(args))
+    assert calls == [("merge-base", "--is-ancestor", "b"*40, "c"*40),
+                     ("merge-base", "--is-ancestor", "a"*40, "b"*40)]
+    with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REHEARSAL_PRIOR"):
+        observer._rehearsal_reviewed_anchor({**receipt, "prior_receipt_sha256": "bad"},
+                                            "a"*40, "c"*40, lambda *args: None)

@@ -947,6 +947,12 @@ def _rehearsal_reviewed_anchor(
         # the payload's inclusion independently, never manufacture a receipt.
         _need("reviewed_main" not in receipt, "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
         reviewed = payload
+    elif mode == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
+        reviewed = receipt.get("runner_commit")
+        _need("reviewed_main" not in receipt
+              and isinstance(receipt.get("prior_receipt_sha256"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", receipt["prior_receipt_sha256"]) is not None,
+              "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
     else:
         _need(mode == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
               "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
@@ -994,6 +1000,8 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
     _need(runs.resolve() == runs and runs.stat().st_uid == 107,
           "OBSERVER_SUCCESSOR_REHEARSAL_DIRECTORY")
     matches = []
+    legacy: set[str] = set()
+    referenced: set[str] = set()
     for path in sorted(runs.glob("*.json"))[-100:]:
         info = path.lstat()
         if (path.resolve() != path or info.st_uid != 107 or not stat.S_ISREG(info.st_mode)
@@ -1003,6 +1011,27 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         receipt = json.loads(raw)
         if receipt.get("expected_commit") != plan["payload"] or receipt.get("state") != "PASS":
             continue
+        # An old successful run without a seal is not admission evidence.
+        # Only a new full run bound to its exact bytes may supersede it.
+        if set(receipt) == {
+            "id", "expected_commit", "started_utc", "finished_utc", "state", "mode",
+            "prod_symlink_changed", "prod_services_changed", "prod_db_changed",
+            "exchange_mutation", "candidate_root", "preflight_log",
+        } and receipt.get("mode") == "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL":
+            _need(receipt.get("candidate_root") == str(candidate)
+                  and receipt.get("id") == path.stem
+                  and receipt.get("preflight_log") == str(path.with_suffix(".preflight.log"))
+                  and all(receipt.get(k) is False for k in (
+                      "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+                      "exchange_mutation",
+                  )), "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
+            legacy.add(_hash(raw))
+            continue
+        if receipt.get("mode") == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
+            prior = receipt.get("prior_receipt_sha256")
+            _need(isinstance(prior, str) and prior in legacy,
+                  "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
+            referenced.add(prior)
         _need(receipt.get("github_tree_inventory_sha256") == inventory
               and receipt.get("candidate_root") == str(parent / plan["payload"])
               and receipt.get("test_cluster_stopped") is True
@@ -1024,7 +1053,8 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
             b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         )), "OBSERVER_SUCCESSOR_REHEARSAL_LEVELS")
         matches.append(_hash(raw))
-    _need(len(matches) == 1, "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
+    _need(len(matches) == 1 and legacy == referenced,
+          "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
     return matches[0]
 
 
@@ -1381,10 +1411,45 @@ def _adoption_failure(returncode: int, stderr: str) -> str:
     return "OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=" + str(returncode) + ":" + detail
 
 
-def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) -> None:
+def _sealed_adoption_program() -> str:
+    """Same transaction body, with an explicit immutable root instead of sys.prefix."""
+    token = "root=Path(sys.prefix).parent"
+    _need(_ADOPTION.count(token) == 1, "OBSERVER_SEALED_ADOPTION_BODY")
+    replacement = (
+        "root=Path(sys.argv[3])\n    "
+        "assert root.resolve()==root and Path(sys.argv[4]).resolve()==Path(sys.argv[4])\n    "
+        "assert sys.flags.no_site and sys.flags.safe_path and sys.dont_write_bytecode\n    "
+        "assert Path(psycopg.__file__).resolve().is_relative_to(Path(sys.argv[4]))"
+    )
+    return _ADOPTION.replace(token, replacement, 1)
+
+
+def _adopt_successor(
+    root: Path, plan: dict[str, Any], initial: dict[str, Any], *,
+    dependency: Path | None = None,
+) -> None:
     # Same systemd actor launch as the existing _cripta_read management rail.
     # The child needs only immutable filesystem reads and local PostgreSQL IPC;
     # all financial, identity and transaction gates remain in _ADOPTION_BODY.
+    if dependency is None:
+        python = root / ".venv/bin/python"
+        paths = str(root / "src") + ":" + str(root)
+        flags = ["-B"]
+        program = _ADOPTION
+        extra: list[str] = []
+    else:
+        # Sealed recovery must use the guarded source-epoch transaction.
+        _need(plan.get("schema_version") == 4 and plan.get("payload") == root.name
+              and re.fullmatch(r"[a-f0-9]{64}", dependency.name) is not None
+              and dependency == Path("/srv/cripta/components/dependencies") / dependency.name
+              and root == component_release_root("ENTRY_OBSERVER", root.name),
+              "OBSERVER_SEALED_ADOPTION_SCOPE")
+        python = dependency / "usr/bin/python"
+        site = dependency / "usr/lib/python3.12/site-packages"
+        paths = str(root / "src") + ":" + str(root) + ":" + str(site)
+        flags = ["-B", "-S", "-P"]
+        program = _sealed_adoption_program()
+        extra = [str(root), str(site)]
     try:
         result = subprocess.run([
             "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
@@ -1399,9 +1464,10 @@ def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) 
             "--property=WorkingDirectory=/", "--property=TimeoutStartSec=110",
             "--property=TimeoutStopSec=5",
             "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "PYTHONPATH=" + str(root / "src") + ":" + str(root),
-            str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
+            "PYTHONPATH=" + paths,
+            str(python), *flags, "-c", program,
             json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
+            *extra,
         ], capture_output=True, text=True, timeout=120, env=_ENV)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
