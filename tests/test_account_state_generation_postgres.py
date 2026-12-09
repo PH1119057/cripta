@@ -164,6 +164,18 @@ def test_mode_reference_index_exact_migration_and_rollback() -> None:
     root = Path(__file__).resolve().parents[1]
     migration = root / "operations/sql/20261209_mode_reference_lookup_index.sql"
     rollback = root / "operations/sql/rollback/20261209_mode_reference_lookup_index.sql"
+    # Keep the extended budget strictly scoped to the online index build.
+    forward_sql = migration.read_text(encoding="utf-8")
+    assert "SET lock_timeout = '3s';" in forward_sql
+    assert forward_sql.count("SET statement_timeout = '120s';") == 2
+    assert forward_sql.count("SET statement_timeout = '900s';") == 1
+    assert (
+        "SET statement_timeout = '900s';\n"
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_account_state_generations_mode_ref_values_v1\n"
+        "    ON runtime.account_state_generations\n"
+        "    USING gin (runtime.position_mode_ref_values_v1(position_mode_refs));\n"
+        "SET statement_timeout = '120s';"
+    ) in forward_sql
     dsn = make_conninfo(DSN, dbname="cripta")
     table = "runtime.account_state_generations"
     idx = "runtime.ix_account_state_generations_mode_ref_values_v1"
