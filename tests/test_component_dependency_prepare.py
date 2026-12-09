@@ -2318,3 +2318,57 @@ def test_schema_capability_preflight_accepts_complete_actual_sets(monkeypatch):
         "CapEff:\tc0\nCapPrm:\tc0\nCapBnd:\tc0\nNoNewPrivs:\t1\nSeccomp:\t2\n"
     ))
     stage._require_ws_migration_capabilities()
+
+
+def test_exact_actor_repair_receipt_is_not_generic_denial_override(monkeypatch):
+    denied = b"reviewed historical read-only denial"
+    marker = {
+        "schema_version": 2, "management_controller_commit": "a"*40,
+        "sealing": {"result": "PASS"},
+        "effective_systemd": {"AmbientCapabilities": ["cap_setuid"], "NoNewPrivileges": "yes"},
+    }
+    marker["seal_sha256"] = stage.dep.digest(stage.dep.canonical(marker))
+    proof = {**stage._WS_ACTOR_REPAIR, "denial_sha256": stage.dep.digest(denied),
+             "management_commit": "a"*40, "management_seal": marker["seal_sha256"]}
+    monkeypatch.setattr(stage, "_WS_ACTOR_REPAIR", proof)
+    diagnostic = {
+        "activation_authority": False, "cap_setgid": True, "cap_setuid": False,
+        "controller_euid": 0, "denial_sha256": proof["denial_sha256"],
+        "no_new_privs": 1, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING",
+        "reviewed_main": "eb047103eebbf0e387976b6a3c987b483ef08b56",
+        "seccomp": 2, "sql_executed": False,
+    }
+    assert stage._ws_actor_repair_receipt(denied, diagnostic, marker) == proof
+    with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_DENIAL_IDENTITY"):
+        stage._ws_actor_repair_receipt(denied + b"changed", diagnostic, marker)
+    for delta in ({"sql_executed": True}, {"cap_setuid": True},
+                  {"activation_authority": True}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_DIAGNOSTIC_IDENTITY"):
+            stage._ws_actor_repair_receipt(denied, {**diagnostic, **delta}, marker)
+    for delta in ({"seal_sha256": "0"*64}, {"management_controller_commit": "b"*40},
+                  {"effective_systemd": {"NoNewPrivileges": "no"}}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_MANAGEMENT_ATTESTATION"):
+            stage._ws_actor_repair_receipt(denied, diagnostic, {**marker, **delta})
+
+
+def test_repaired_loaded_management_unit_keeps_exact_protections():
+    row = {
+        "User": "root", "Group": "root", "ProtectSystem": "strict",
+        "NoNewPrivileges": "yes", "PrivateDevices": "yes", "PrivateTmp": "yes",
+        "ProtectHome": "yes", "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes",
+        "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+        "AmbientCapabilities": "cap_setuid", "NeedDaemonReload": "no",
+        "FragmentPath": str(stage._WS_MANAGEMENT_UNIT), "DropInPaths": "",
+        "MainPID": "123", "ActiveState": "activating", "ReadWritePaths": "/a /b",
+        "RestrictAddressFamilies": "AF_UNIX AF_INET",
+    }
+    marker = {"effective_systemd": {"ReadWritePaths": ["/a", "/b"],
+                                  "RestrictAddressFamilies": ["AF_INET", "AF_UNIX"]}}
+    stage._ws_actor_repair_loaded_unit(row, marker, pid=123)
+    for delta in ({"MainPID": "124"}, {"NoNewPrivileges": "no"},
+                  {"AmbientCapabilities": "cap_setuid cap_sys_admin"},
+                  {"DropInPaths": "/tmp/override"}, {"NeedDaemonReload": "yes"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_MANAGEMENT_UNIT"):
+            stage._ws_actor_repair_loaded_unit({**row, **delta}, marker, pid=123)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_SANDBOX_DRIFT"):
+        stage._ws_actor_repair_loaded_unit({**row, "ReadWritePaths": "/"}, marker, pid=123)

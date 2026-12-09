@@ -3252,6 +3252,123 @@ def _ws_denied_identity_diagnostic_allowed(
     )
 
 
+# Owner-approved, exact historical pre-mutation denial reconciliation.
+# Issue #511 decision 2026-12-09, installed management receipt independently
+# verified after the V4 promotion. This is NOT an arbitrary denial override.
+_WS_ACTOR_REPAIR = {
+    "denial_sha256": "784aa755c013928971187656f4790948bf060f4b3a776cbcc60ca803b7cb45a9",
+    "first_failure_sha256": "4b502d81345a56bb5f3ecadd7de256490acb8e153e221bcbdda3adc9eb854541",
+    "request_sha256": "97f4c6a3ca4179114d94b7ee62aca9c0283abc63465b006a392ad73059f2b58f",
+    "management_commit": "4998d7d151361c320210766f620eb7204a25684b",
+    "management_seal": "53ee305e3113a84acf83baaba5c6b9c56ae0af682aac73840d84c7055da8ad64",
+    "unit_sha256": "6bb1385e2f73c432099d1720c1a50f6e577d4dd3a5326bf45447e20d06bf1646",
+    "recovery_journal_sha256": "90766af813fde315d9c5ee16a7b439edec5c3f3b8e8aa0cd46b87b9d1b4b783c",
+}
+_WS_MANAGEMENT_MARKER = Path("/var/lib/cripta/release/MANAGEMENT_CONTROLLER_DEPLOY.json")
+_WS_MANAGEMENT_UNIT = Path("/etc/systemd/system/cripta-release-controller.service")
+
+
+def _ws_actor_repair_receipt(
+    denied: bytes, diagnostic: dict[str, Any], marker: dict[str, Any],
+) -> dict[str, str]:
+    proof = _WS_ACTOR_REPAIR
+    _need(dep.digest(denied) == proof["denial_sha256"], "SUCCESSOR_REPAIR_DENIAL_IDENTITY")
+    _need(diagnostic == {
+        "activation_authority": False, "cap_setgid": True, "cap_setuid": False,
+        "controller_euid": 0, "denial_sha256": proof["denial_sha256"],
+        "no_new_privs": 1, "result": "CONTROLLER_ACTOR_CAPABILITY_MISSING",
+        "reviewed_main": "eb047103eebbf0e387976b6a3c987b483ef08b56",
+        "seccomp": 2, "sql_executed": False,
+    }, "SUCCESSOR_REPAIR_DIAGNOSTIC_IDENTITY")
+    body = {k: v for k, v in marker.items() if k != "seal_sha256"}
+    _need(marker.get("schema_version") == 2
+          and marker.get("seal_sha256") == proof["management_seal"] == dep.digest(
+              dep.canonical(body)
+          )
+          and marker.get("management_controller_commit") == proof["management_commit"]
+          and marker.get("sealing", {}).get("result") == "PASS"
+          and marker.get("effective_systemd", {}).get("AmbientCapabilities") == ["cap_setuid"]
+          and marker.get("effective_systemd", {}).get("NoNewPrivileges") == "yes",
+          "SUCCESSOR_REPAIR_MANAGEMENT_ATTESTATION")
+    return dict(proof)
+
+
+def _ws_actor_repair_loaded_unit(
+    row: dict[str, str], marker: dict[str, Any], *, pid: int,
+) -> None:
+    protected = {
+        "User": "root", "Group": "root", "ProtectSystem": "strict",
+        "NoNewPrivileges": "yes", "PrivateDevices": "yes", "PrivateTmp": "yes",
+        "ProtectHome": "yes", "ProtectKernelTunables": "yes", "ProtectKernelModules": "yes",
+        "ProtectControlGroups": "yes", "RestrictSUIDSGID": "yes", "LockPersonality": "yes",
+        "AmbientCapabilities": "cap_setuid", "NeedDaemonReload": "no",
+        "FragmentPath": str(_WS_MANAGEMENT_UNIT), "DropInPaths": "",
+        "MainPID": str(pid), "ActiveState": "activating",
+    }
+    _need(all(row.get(k) == v for k, v in protected.items()),
+          "SUCCESSOR_REPAIR_LOADED_MANAGEMENT_UNIT")
+    effective = marker["effective_systemd"]
+    rw = [v[1:] if v == "-/srv/cripta/components" else v
+          for v in row.get("ReadWritePaths", "").split()]
+    _need(sorted(rw) == effective["ReadWritePaths"]
+          and sorted(row.get("RestrictAddressFamilies", "").split())
+              == effective["RestrictAddressFamilies"],
+          "SUCCESSOR_REPAIR_LOADED_SANDBOX_DRIFT")
+
+
+def _ws_actor_repair_evidence(
+    denied: bytes, *, state_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes], ctl: Callable[..., str],
+) -> dict[str, str]:
+    from component_release_host import _protected
+
+    diagnostic = state_root / ("successor-actor-diagnostic-" + dep.digest(denied) + ".json")
+    _protected(diagnostic)
+    info = _protected(_WS_MANAGEMENT_MARKER)
+    _need(stat.S_IMODE(info.st_mode) == 0o640, "SUCCESSOR_REPAIR_MARKER_MODE")
+    marker = json.loads(_WS_MANAGEMENT_MARKER.read_bytes())
+    proof = _ws_actor_repair_receipt(denied, json.loads(diagnostic.read_bytes()), marker)
+    commit = proof["management_commit"]
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    _need(git_bytes("rev-parse", commit + "^{tree}").decode().strip()
+          == marker["source_tree"], "SUCCESSOR_REPAIR_MANAGEMENT_TREE")
+    installed = Path("/usr/local/libexec/cripta-release-controller")
+    closure = {
+        "operations/infrastructure/cripta-release-controller":
+            (installed / "cripta-release-controller", 0o755),
+        "operations/infrastructure/release_controller_gate.py":
+            (installed / "release_controller_gate.py", 0o644),
+        "operations/infrastructure/release_controller_github.py":
+            (installed / "release_controller_github.py", 0o644),
+        "operations/systemd/cripta-release-controller.service": (_WS_MANAGEMENT_UNIT, 0o644),
+    }
+    _need(set(marker["objects"]) == set(closure), "SUCCESSOR_REPAIR_CLOSURE_SET")
+    for source, (path, mode) in closure.items():
+        info = _protected(path)
+        raw = path.read_bytes()
+        meta = marker["objects"][source]
+        _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == mode
+              and meta["installed_path"] == str(path)
+              and meta["source_commit"] == commit
+              and meta["installed_sha256"] == dep.digest(raw)
+              and raw == git_bytes("show", commit + ":" + source),
+              "SUCCESSOR_REPAIR_CLOSURE_DRIFT")
+        if path == _WS_MANAGEMENT_UNIT:
+            _need(dep.digest(raw) == proof["unit_sha256"], "SUCCESSOR_REPAIR_UNIT_IDENTITY")
+    fields = (
+        "User", "Group", "ProtectSystem", "NoNewPrivileges", "PrivateDevices",
+        "PrivateTmp", "ProtectHome", "ProtectKernelTunables", "ProtectKernelModules",
+        "ProtectControlGroups", "RestrictSUIDSGID", "LockPersonality", "AmbientCapabilities",
+        "NeedDaemonReload", "FragmentPath", "DropInPaths", "MainPID", "ActiveState",
+        "ReadWritePaths", "RestrictAddressFamilies",
+    )
+    row = dict(line.split("=", 1) for line in ctl(
+        "show", "cripta-release-controller.service", *["--property=" + k for k in fields],
+    ).splitlines() if "=" in line)
+    _ws_actor_repair_loaded_unit(row, marker, pid=os.getpid())
+    return proof
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -3350,6 +3467,44 @@ def activate_sealed_successor(
                 retry_of = dep.digest(original)
                 journal = state_root / ("successor-activation-" + key + ".retry-1.jsonl")
                 backup = backup_root / ("successor-activation-" + key + ".retry-1")
+        # A new, owner-approved management contract is now independently
+        # attested on the actual host. Admit only the exact historical
+        # pre-mutation denial into a new single-attempt journal. Never edit or
+        # remove either old journal or admit any different rejected operation.
+        actor_repair: dict[str, str] | None = None
+        if retry_of is not None and journal.exists():
+            _protected(journal)
+            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+            denied = journal.read_bytes()
+            if dep.digest(denied) == _WS_ACTOR_REPAIR["denial_sha256"]:
+                events = [json.loads(line) for line in denied.splitlines()]
+                _need(retry_of == _WS_ACTOR_REPAIR["first_failure_sha256"]
+                      and key == _WS_ACTOR_REPAIR["request_sha256"]
+                      and _ws_denied_identity_diagnostic_allowed(
+                          events, request_sha=key, prepare_sha=dep.digest(prepared),
+                          manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+                          prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
+                          check_sha=check_sha,
+                      ), "SUCCESSOR_REPAIR_PREMUTATION_EVIDENCE")
+                _protected(backup, directory=True)
+                for name, data in (("prior.service", prior_unit),
+                                   ("candidate.service", candidate_unit),
+                                   ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                                   ("preparation.json", receipt), ("forward.sql", up),
+                                   ("reverse.sql", down)):
+                    _protected(backup / name)
+                    _need((backup / name).read_bytes() == data,
+                          "SUCCESSOR_REPAIR_PRIOR_CHECKPOINT_DRIFT")
+                _protected(backup / "prior_recovery_journal.json")
+                _need(dep.digest((backup / "prior_recovery_journal.json").read_bytes())
+                      == _WS_ACTOR_REPAIR["recovery_journal_sha256"],
+                      "SUCCESSOR_REPAIR_PRIOR_RECOVERY_DRIFT")
+                actor_repair = _ws_actor_repair_evidence(
+                    denied, state_root=state_root, reviewed_main=reviewed_main,
+                    git_bytes=git_bytes, ctl=_ctl,
+                )
+                journal = state_root / ("successor-activation-" + key + ".actor-repair-1.jsonl")
+                backup = backup_root / ("successor-activation-" + key + ".actor-repair-1")
         # Never repeat an uncertain or failed mutation. A selected generation
         # may only be read back, not executed a second time.
         if journal.exists():
@@ -3357,7 +3512,7 @@ def activate_sealed_successor(
             _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
             denied_bytes = journal.read_bytes()
             events = [json.loads(line) for line in denied_bytes.splitlines()]
-            if retry_of is not None and _ws_denied_identity_diagnostic_allowed(
+            if actor_repair is None and retry_of is not None and _ws_denied_identity_diagnostic_allowed(
                 events, request_sha=key, prepare_sha=dep.digest(prepared),
                 manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
                 prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
@@ -3432,6 +3587,10 @@ def activate_sealed_successor(
         }).decode("ascii"), flush=True)
         _need(identity["result"] == "POSTGRES_UID_PROVEN",
               "SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT_FAILED")
+        if actor_repair is not None:
+            _need(identity.get("no_new_privs") == 1 and identity.get("seccomp") == 2
+                  and _ws_migration_capabilities_proven(identity),
+                  "SUCCESSOR_REPAIR_ACTUAL_ACTOR_OR_SANDBOX")
         initial = _binding_unit(old_owner)
         pid = int(initial["MainPID"])
         _need(pid == receipt_pid and initial["ActiveState"] == "active"
@@ -3467,6 +3626,9 @@ def activate_sealed_successor(
         )
         _need(dep.digest(original_journal) == prior_status["journal_sha256"],
               "SUCCESSOR_STATE_JOURNAL_DRIFT")
+        if actor_repair is not None:
+            _need(dep.digest(original_journal) == actor_repair["recovery_journal_sha256"],
+                  "SUCCESSOR_REPAIR_RECOVERY_EPOCH_DRIFT")
         fresh = _fresh_backup()
 
         def snapshot_neighbors() -> dict[str, Any]:
@@ -3488,6 +3650,11 @@ def activate_sealed_successor(
             ("prior_recovery_journal.json", original_journal),
         ):
             _write(backup / name, data, 0, 0o600)
+        if actor_repair is not None:
+            _write(backup / "migration_actor_repair.json", dep.canonical({
+                **actor_repair, "actual_identity": identity, "reviewed_main": reviewed_main,
+                "sql_executed": False, "activation_authority": False,
+            }), 0, 0o600)
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
@@ -3495,6 +3662,9 @@ def activate_sealed_successor(
             "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
             "prior_pid": pid, "backup": str(backup),
             **({"prior_read_failure_journal_sha256": retry_of} if retry_of else {}),
+            **({"prior_actor_denial_sha256": actor_repair["denial_sha256"],
+                "management_receipt_seal_sha256": actor_repair["management_seal"]}
+               if actor_repair else {}),
         }) + b"\n", 0, 0o600)
         _syncdir(state_root)
 
