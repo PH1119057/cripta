@@ -236,13 +236,16 @@ class CandidateGraphTests(unittest.TestCase):
         self.assertIn("RELEASE_CANDIDATE_GIT_VERIFY=PASS", builder)
         self.assertLess(
             builder.index("_verify_archive(candidate, sha, repo)"),
-            builder.index("_run_candidate(candidate, sha, run_id)"),
+            builder.index("_run_candidate(candidate, sha, run_id, rebuild_venv="),
         )
         self.assertIn('"--require-hashes"', builder)
         self.assertIn('"merge-base", "--is-ancestor"', builder)
         verify = "_verify_rehearsed_source_bytes(repo, candidate, sha)"
-        run = builder.index("_run_candidate(candidate, sha, run_id)")
-        self.assertEqual(builder.count(verify), 2)
+        run = builder.index("_run_candidate(candidate, sha, run_id, rebuild_venv=")
+        self.assertEqual(builder.count(verify), 3)
+        self.assertIn("_legacy_receipt(candidate, sha, existing_receipt)", builder)
+        self.assertIn("_verify_existing_archive(repo, candidate, sha)", builder)
+        self.assertIn('["--clear"] if rebuild_venv else []', builder)
         self.assertLess(builder.index(verify), run)
         self.assertLess(run, builder.rindex(verify))
         self.assertIn("_require_stopped_test_cluster()", builder)

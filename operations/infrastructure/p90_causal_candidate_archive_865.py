@@ -379,6 +379,18 @@ def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
     if actual != expected | directories or marker.read_text().strip() != sha:
         raise CandidateBlocked("CANDIDATE_EXISTING_FILE_SET")
     venv = candidate / ".venv"
+    # The historical runner created the disposable venv with group write.
+    # Do not execute any of its contents. Revoke group access on the exact
+    # owned directory before rebuilding it with python -m venv --clear.
+    fd = os.open(venv, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid != os.geteuid() or venv.resolve() != venv
+                or not stat.S_ISDIR(info.st_mode)):
+            raise CandidateBlocked("CANDIDATE_EXISTING_VENV_IDENTITY")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     _path_owned(venv)
     _verify_rehearsed_source_bytes(repo, candidate, sha)
 
