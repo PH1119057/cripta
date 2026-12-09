@@ -570,7 +570,7 @@ def recovery_selection(
     The accepted historical actor-repair rail supplies immutable identity, not
     a generic permission to accept another operation or a failed transition.
     """
-    need(0 < len(body) <= 1024 * 1024 and body.endswith(b"\\n"), "SUCCESSOR_JOURNAL_BOUNDS")
+    need(0 < len(body) <= 1024 * 1024 and body.endswith(b"\n"), "SUCCESSOR_JOURNAL_BOUNDS")
     rows = [json.loads(line) for line in body.splitlines()]
     need(all(isinstance(row, dict) for row in rows)
          and tuple(row.get("phase") for row in rows) == _RECOVERY_PHASES,
@@ -605,9 +605,9 @@ def recovery_selection(
     new = git_bytes("show", plan["source_commit"] + ":" + stage._WS_SQL_PATH)
     programs = stage._ws_schema_programs(old, new)
     for index, operation in ((1, "check_prior"), (4, "apply"), (6, "check_target")):
-        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\\n"
+        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
         if operation != "apply":
-            prefix += b"SET TRANSACTION READ ONLY;\\n"
+            prefix += b"SET TRANSACTION READ ONLY;\n"
         sql_sha = digest(prefix + programs[operation])
         need(all(row.get("actor") == "postgres" and row.get("operation") == operation
                  and row.get("sql_sha256") == sql_sha for row in rows[index:index+2]),
@@ -1008,10 +1008,14 @@ def collect_inventory(
             identity = (root.name, next(iter(matches)))
             need(expected.get(component, identity) == identity, "GROUP_IDENTITY")
             expected[component] = identity
-    successor = _recovery_history(stage, state_root, backup_root, expected, reviewed_main, git_bytes)
+    successor = _recovery_history(
+        stage, state_root, backup_root, expected, reviewed_main, git_bytes,
+    )
     historical = dict(expected)
     if successor is not None:
-        historical[_RECOVERY] = (successor.plan["baseline_commit"], successor.plan["dependency_digest"])
+        historical[_RECOVERY] = (
+            successor.plan["baseline_commit"], successor.plan["dependency_digest"],
+        )
     receipts = _history(stage, state_root, historical, reviewed_main, git_bytes)
     bundles = {key: stage._verify_binding_dependency(state_root, key)
                for key in sorted({dep for _, dep in expected.values()})}

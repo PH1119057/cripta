@@ -512,9 +512,9 @@ def test_successor_history_keeps_selection_distinct_from_behavior(tmp_path):
         management_receipt_seal_sha256=proof["management_seal"],
     )
     for index, operation in ((1, "check_prior"), (4, "apply"), (6, "check_target")):
-        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\\n"
+        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
         if operation != "apply":
-            prefix += b"SET TRANSACTION READ ONLY;\\n"
+            prefix += b"SET TRANSACTION READ ONLY;\n"
         for row in rows[index:index+2]:
             row.update(actor="postgres", operation=operation,
                        sql_sha256=backfill.digest(prefix + programs[operation]))
@@ -524,7 +524,7 @@ def test_successor_history_keeps_selection_distinct_from_behavior(tmp_path):
     })
 
     def read(events, expected=(sha, dep)):
-        body = b"\\n".join(json.dumps(row).encode() for row in events) + b"\\n"
+        body = b"\n".join(json.dumps(row).encode() for row in events) + b"\n"
         return backfill.recovery_selection(
             stage, body, expected=expected, reviewed_main=main, git_bytes=git,
             backup_root=tmp_path,
