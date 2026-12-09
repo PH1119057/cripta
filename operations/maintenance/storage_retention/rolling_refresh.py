@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import archive_evidence, rolling_archive, rolling_ledger, rolling_policy
-from .gate_receipt import need
+from .gate_receipt import HEX, need
 
 
 def archive_usage(root: Path) -> int:
@@ -35,7 +35,12 @@ def archive_usage(root: Path) -> int:
 def due(policy: rolling_policy.Policy, now: datetime, previous: dict) -> bool:
     if policy.refresh is None:
         return False
-    if previous.get('policy_sha256') == policy.sha256:
+    # The physical archive publisher and its protected ledger are shared
+    # across installed releases. A policy rebind is not a new attempt budget.
+    if previous:
+        previous_sha = previous.get('policy_sha256')
+        need(isinstance(previous_sha, str) and HEX.fullmatch(previous_sha) is not None,
+             'ROLLING_REFRESH_CHECKPOINT_IDENTITY')
         before = datetime.fromisoformat(previous['attempted_at'])
         need(before.utcoffset() is not None and before <= now, 'ROLLING_REFRESH_CLOCK')
         if (now-before).total_seconds() < policy.refresh.interval_seconds:
