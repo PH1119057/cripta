@@ -9,6 +9,7 @@ The isolated PostgreSQL integration test exercises the real SQL operation.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -75,8 +76,8 @@ class HeapGate(Protocol):
     def verify_quiesced(self, target: HeapTarget) -> None:
         """Require externally held writer/reader exclusion until after() returns."""
 
-    def record_attempt(self, target: HeapTarget) -> None:
-        """Persist exact intent before physical DDL."""
+    def record_attempt(self, target: HeapTarget, baseline: dict[str, Any]) -> None:
+        """Durably persist exact pre-DDL identity, contract and row fingerprints."""
 
     def after(self, target: HeapTarget, evidence: dict[str, Any]) -> None:
         """Verify independent restore/preservation, disk and service recovery evidence."""
@@ -334,6 +335,66 @@ def inbound_fingerprints(conn: Any, target: HeapTarget) -> list[dict[str, Any]]:
     return result
 
 
+def heap_baseline(target: HeapTarget, state: dict[str, Any], proof: tuple[int, str],
+                  linked: list[dict[str, Any]]) -> dict[str, Any]:
+    """Serializable exact pre-DDL evidence, including unaffected linked rows."""
+    encoded = json.dumps(heap_contract(state), sort_keys=True, separators=(',', ':'),
+                         ensure_ascii=True).encode('ascii')
+    return {
+        'relation': target.relation, 'table_oid': target.table_oid,
+        'relfilenode': state['table_node'], 'relation_bytes': state['total_bytes'],
+        'database_bytes': state['database_bytes'], 'catalog_sha256': hashlib.sha256(encoded).hexdigest(),
+        'row_count': proof[0], 'row_sha256': proof[1], 'linked_tables': linked,
+    }
+
+
+def observe_heap_attempt(conn: Any, target: HeapTarget, baseline: dict[str, Any], *,
+                         expected_role: str = 'postgres') -> dict[str, Any]:
+    """Independent, read-only reconciliation. Never retries DDL or releases a fence.
+
+    Caller must hold the reviewed external exclusion and verify service,
+    signed account, archive and filesystem evidence independently.
+    """
+    need(target.relation in HEAP_REWRITE_RELATIONS and conn.autocommit
+         and conn.info.transaction_status == 0, 'HEAP_RECONCILE_CONNECTION')
+    need((baseline['relation'], baseline['table_oid'], baseline['relfilenode'],
+          baseline['relation_bytes']) == (target.relation, target.table_oid,
+                                          target.relfilenode, target.current_bytes),
+         'HEAP_RECONCILE_TARGET')
+    with conn.transaction():
+        conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        for key, value in (('statement_timeout', '20s'), ('lock_timeout', '1s'),
+                           ('row_security', 'off'), ('search_path', 'pg_catalog')):
+            conn.execute('SELECT set_config(%s,%s,true)', (key, value))
+        identity = conn.execute(
+            "SELECT current_database(),current_user,session_user,"
+            "current_setting('transaction_read_only'),"
+            "current_setting('server_version_num')::int,pg_is_in_recovery()"
+        ).fetchone()
+        need(identity is not None and identity[:4] == ('cripta', expected_role,
+                                                        expected_role, 'on')
+             and 160000 <= identity[4] < 170000 and not identity[5],
+             'HEAP_RECONCILE_ACTOR')
+        need(conn.execute('SELECT pg_try_advisory_xact_lock(%s)', (LOCK_KEY,)).fetchone()
+             == (True,), 'HEAP_RECONCILE_LOCKED')
+        state = heap_snapshot(conn, target)
+        proof = heap_fingerprint(conn, target, state['pk'])
+        linked = inbound_fingerprints(conn, target)
+        actual = heap_baseline(target, state, proof, linked)
+        matches = all(baseline[key] == actual[key] for key in (
+            'relation', 'table_oid', 'catalog_sha256', 'row_count', 'row_sha256', 'linked_tables'))
+        if not matches:
+            status = 'PRESERVATION_DIVERGED'
+        elif actual['relfilenode'] != baseline['relfilenode']:
+            status = 'REWRITE_IDENTITY_OBSERVED'
+        elif actual['relation_bytes'] == baseline['relation_bytes']:
+            status = 'ORIGINAL_IDENTITY_OBSERVED'
+        else:
+            status = 'PHYSICAL_IDENTITY_AMBIGUOUS'
+        return {'status': status, 'actual': actual, 'retry_authorized': False,
+                'physical_reclaim_verified': False}
+
+
 def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGate, *,
                      expected_role: str = 'postgres') -> dict[str, Any]:
     """Offline physical-only rewrite; no DELETE, automatic retry or online fallback.
@@ -393,7 +454,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
             '(SELECT count(*) FROM pg_stat_progress_cluster)').fetchone() == (0,),
             'COMPETING_PHYSICAL_JOB')
         gate.verify_quiesced(target)
-        gate.record_attempt(target)
+        gate.record_attempt(target, heap_baseline(target, fresh, proof, linked_before))
         attempted = True
         conn.execute(sql.SQL('VACUUM (FULL, ANALYZE) {}').format(
             sql.Identifier(*target.relation.split('.'))))

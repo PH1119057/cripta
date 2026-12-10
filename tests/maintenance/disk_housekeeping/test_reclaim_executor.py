@@ -84,6 +84,14 @@ class FixtureHeapGate(FixtureGate):
     def __init__(self, *, mutate_after=None, **kwargs):
         super().__init__(**kwargs)
         self.mutate_after = mutate_after
+        self.baseline = None
+
+    def record_attempt(self, target, baseline):
+        super().record_attempt(target)
+        self.baseline = baseline
+        assert baseline['table_oid'] == target.table_oid
+        assert baseline['relfilenode'] == target.relfilenode
+        assert len(baseline['catalog_sha256']) == 64
 
     def verify_quiesced(self, target):
         self.calls.append('quiesced')
@@ -177,3 +185,13 @@ def test_pg16_offline_heap_rewrite_primitive(scenario):
         child_after = conn.execute(
             'SELECT * FROM analytics.fixture_source_child ORDER BY id,kind').fetchall()
         assert (child_after == child_before) == (scenario != 'linked_changed')
+        if gate.baseline is not None:
+            target = engine.HeapTarget(relation, oid, node, size)
+            observation = engine.observe_heap_attempt(
+                conn, target, gate.baseline, expected_role='cripta')
+            assert observation['retry_authorized'] is False
+            assert observation['physical_reclaim_verified'] is False
+            assert observation['status'] == (
+                'PRESERVATION_DIVERGED' if scenario == 'linked_changed'
+                else 'REWRITE_IDENTITY_OBSERVED')
+
