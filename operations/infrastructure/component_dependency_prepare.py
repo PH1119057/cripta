@@ -2487,12 +2487,13 @@ def _sealed_successor_unit_replace(
     """
     registered = _OWNERS.get(owner.component)
     _need(registered is not None
-          and owner.component not in _TRADING_ENTRY_OWNERS
           and owner.component not in _RESEARCH_OWNERS, "SUCCESSOR_UNIT_OWNER")
     assert registered is not None
     candidate_owner = (_successor_owner(registered)
                        if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else registered)
-    _need(owner in (registered, candidate_owner), "SUCCESSOR_UNIT_OWNER")
+    _need(owner in (registered, candidate_owner)
+          or (owner.component in _TRADING_ENTRY_OWNERS and _file_successor_owner_matches(owner)),
+          "SUCCESSOR_UNIT_OWNER")
     _need(expected != desired and bool(expected) and bool(desired), "SUCCESSOR_UNIT_DELTA")
     if registered.prior_fragment:
         _need(expected != template and desired != template
@@ -2594,8 +2595,8 @@ def _successor_owner(owner: BindingOwner) -> BindingOwner:
 
 def _successor_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
-    if isinstance(row, dict) and _ordinary_successor_admission_owner(row.get("component")):
-        return _ordinary_successor_request(raw)
+    if isinstance(row, dict) and _file_successor_admission_owner(row.get("component")):
+        return _file_successor_request(raw)
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
@@ -2617,6 +2618,19 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     return row
 
 
+def _entry_successor_sources(
+    owner: BindingOwner, commit: str, git_bytes: Callable[..., bytes],
+) -> tuple[BindingOwner, dict[str, bytes]]:
+    from component_release_host import archive_files
+
+    _need(_TRADING_ENTRY_OWNERS.get(owner.component) == owner,
+          "SUCCESSOR_ENTRY_OWNER")
+    sources = archive_files(git_bytes("archive", "--format=tar", commit, "--", "src"))
+    _need(all(name.startswith("src/") for name in sources)
+          and "src/bybit_workbench/__init__.py" in sources, "SUCCESSOR_ENTRY_SOURCE_CLOSURE")
+    return replace(owner, local_sources=tuple(sorted(sources))), sources
+
+
 def _ordinary_successor_predecessor(
     plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
     prior_manifest: bytes, dependency: Path,
@@ -2628,7 +2642,6 @@ def _ordinary_successor_predecessor(
     """
     component = plan.get("component")
     _need(isinstance(component, str) and component in _OWNERS
-          and component not in _TRADING_ENTRY_OWNERS
           and component not in _RESEARCH_OWNERS, "SUCCESSOR_ORDINARY_OWNER")
     owner = _OWNERS[component]
     for name, size in (("baseline_commit", 40), ("source_commit", 40),
@@ -2646,12 +2659,16 @@ def _ordinary_successor_predecessor(
           "SUCCESSOR_DEPENDENCY")
     prior_root = _COMPONENTS / owner.root_name / "releases" / baseline
     old = json.loads(prior_manifest)
-    _need(isinstance(old, dict), "SUCCESSOR_PRIOR_MANIFEST")
+    _need(isinstance(old, dict) and old.get("component") == owner.component,
+          "SUCCESSOR_PRIOR_MANIFEST")
     local = old.get("local_sources", {})
     candidate_owner = (_successor_owner(owner)
                        if component in _SUCCESSOR_ADDITIONAL_SOURCES else owner)
     repeated = old.get("rollback") == "SEALED_PREDECESSOR"
     prior_owner = candidate_owner if repeated else owner
+    entry_sources: dict[str, bytes] | None = None
+    if component in _TRADING_ENTRY_OWNERS:
+        prior_owner, entry_sources = _entry_successor_sources(owner, baseline, git_bytes)
     _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
           and type(old.get("schema")) is int and old["schema"] == 1
           and old.get("component") == owner.component
@@ -2667,8 +2684,9 @@ def _ordinary_successor_predecessor(
               "SUCCESSOR_PRIOR_LINEAGE")
     prior_entry = git_bytes("show", baseline + ":" + owner.entry)
     _need(dep.digest(prior_entry) == old.get("source_sha256"), "SUCCESSOR_PRIOR_ENTRY")
-    sources = {name: git_bytes("show", baseline + ":" + name)
-               for name in prior_owner.local_sources}
+    sources = (entry_sources if entry_sources is not None else
+               {name: git_bytes("show", baseline + ":" + name)
+                for name in prior_owner.local_sources})
     _need(all(dep.digest(data) == local[name] for name, data in sources.items())
           and owner.script_name not in sources, "SUCCESSOR_PRIOR_SOURCE")
     # The management unit fixture belongs to the reviewed controller, not
@@ -2680,6 +2698,8 @@ def _ordinary_successor_predecessor(
           and dep.digest(unit) == plan["prior_unit_sha256"], "SUCCESSOR_UNIT_CONTRACT")
     return prior_owner, prior_root, {
         owner.script_name: prior_entry, **sources, "COMPONENT_MANIFEST.json": prior_manifest,
+        **({"INSTALLED_COMMIT": (baseline + "\n").encode("ascii")}
+           if component in _TRADING_ENTRY_OWNERS else {}),
     }, unit
 
 
@@ -2703,14 +2723,20 @@ def _ordinary_successor_source_plan(
                        if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else owner)
     template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     entry = git_bytes("show", commit + ":" + owner.entry)
-    sources = {name: git_bytes("show", commit + ":" + name)
-               for name in candidate_owner.local_sources}
-    _need(bool(entry) and all(sources.values())
+    is_entry = owner.component in _TRADING_ENTRY_OWNERS
+    if is_entry:
+        candidate_owner, sources = _entry_successor_sources(owner, commit, git_bytes)
+    else:
+        sources = {name: git_bytes("show", commit + ":" + name)
+                   for name in candidate_owner.local_sources}
+    _need(bool(entry) and (is_entry or all(sources.values()))
           and owner.script_name not in sources, "SUCCESSOR_EMPTY_SOURCE")
     files = {owner.script_name: entry, **sources}
+    if is_entry:
+        files["INSTALLED_COMMIT"] = (commit + "\n").encode("ascii")
     candidate_unit = owner_binding(candidate_owner, template, root, dependency)
-    changed = sorted(name for name, data in sources.items()
-                     if local.get(name) != dep.digest(data))
+    changed = sorted({name for name, data in sources.items()
+                      if local.get(name) != dep.digest(data)} | (set(local) - set(sources)))
     if entry != prior_entry:
         changed = sorted([owner.entry, *changed])
     _need(bool(changed), "SUCCESSOR_NO_EXECUTABLE_DELTA")
@@ -2734,7 +2760,7 @@ def sealed_successor_plan(
     """Derive a fixed ordinary or recovery successor without host mutation."""
     plan = _successor_request(raw)
     _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
-          or _ordinary_successor_admission_owner(plan["component"]), "SUCCESSOR_OWNER")
+          or _file_successor_admission_owner(plan["component"]), "SUCCESSOR_OWNER")
     return _ordinary_successor_source_plan(
         plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
         prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
@@ -2877,7 +2903,7 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and isinstance(row["component"], str)
           and (row["component"] in ("ENTRY_OBSERVER", "EXIT")
                or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
-               or _ordinary_successor_admission_owner(row["component"])),
+               or _file_successor_admission_owner(row["component"])),
           "SUCCESSOR_ACTIVATION_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -3191,7 +3217,7 @@ def prepare_sealed_successor(
         _need(prior_root == old_root and expected_unit == prior_unit,
               "SUCCESSOR_PREDECESSOR_DRIFT")
         _sealed_successor_files(old_root, prior_files)
-        if _ordinary_successor_admission_owner(plan["component"]):
+        if _file_successor_admission_owner(plan["component"]):
             _need(backup_root is not None, "SUCCESSOR_ORDINARY_BACKUP_ROOT")
             assert backup_root is not None
             _ordinary_successor_prior_acceptance(
@@ -3923,7 +3949,7 @@ def activate_sealed_successor(
             selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=receipt_pid,
         )
-        if _ordinary_successor_admission_owner(plan["component"]):
+        if _file_successor_admission_owner(plan["component"]):
             # The permanent controller must supply the compatibility proof,
             # not a request-provided flag or an unverified registry default.
             _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
@@ -3935,6 +3961,7 @@ def activate_sealed_successor(
                 prior_pid=receipt_pid, dependency=dependency, reviewed_main=reviewed_main,
                 git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
                 backup_root=backup_root, compatibility_check=ordinary_compatibility,
+                prior_owner=prior_owner,
             )
         _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_SCHEMA_OWNER")
         old_sql = git_bytes("show", baseline + ":" + _WS_SQL_PATH)
@@ -5714,7 +5741,7 @@ def _capture_binding_behavior(
         # Only a sealed ordinary transaction can resume from its original
         # baseline. Never replace pre-cutover history by a fresh candidate read.
         _need(sealed_prior_root is not None
-              and _ordinary_successor_admission_owner(owner.component),
+              and _file_successor_admission_owner(owner.component),
               "BIND_BEHAVIOR_RESUME_OWNER")
 
         def saved(name: str) -> dict[str, Any]:
@@ -5722,7 +5749,13 @@ def _capture_binding_behavior(
             _need(isinstance(row, dict), "BIND_BEHAVIOR_BASELINE")
             return row
 
-        if owner.component == "HEALTH_MONITOR":
+        if owner.component in _TRADING_ENTRY_OWNERS:
+            entry_before = saved("entry_health_baseline.json")
+            entry_connector = entry_before["account_connector_id"]
+            _need(entry_before.get("trading_account_id") == entry_account
+                  and entry_before.get("release_commit") == sealed_prior_root.name,
+                  "BIND_ENTRY_HEALTH_IDENTITY")
+        elif owner.component == "HEALTH_MONITOR":
             health_before = saved("health_baseline.json")
         elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
             correlator_before = saved("correlator_baseline.json")
@@ -5756,9 +5789,11 @@ def _capture_binding_behavior(
         elif owner.component in _TRADING_ENTRY_OWNERS:
             entry_before = _entry_db(dependency, entry_account)
             entry_connector = entry_before.get("account_connector_id", "")
+            prior_commit = sealed_prior_root.name if sealed_prior_root is not None else commit
             _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
-                                 commit=commit, started=time.time() - 10, previous=0)
-            _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
+                                 commit=prior_commit, started=time.time() - 10, previous=0)
+            _entry_loaded(owner, prior_pid, legacy, prior_commit, entry_connector,
+                          dependency=dependency if sealed_prior_root is not None else None)
         elif owner.component in _RESEARCH_OWNERS:
             _research_idle_sample(owner, prior_pid, research_idle)
         elif owner.component in _NEXT_MONITORS:
@@ -5925,7 +5960,8 @@ def _capture_binding_behavior(
                     row = _entry_db(dependency, entry_account)
                     value = _entry_health_sample(
                         row, account=entry_account, connector=entry_connector,
-                        commit=commit, started=started, previous=count,
+                        commit=(sealed_prior_root.name if not new and sealed_prior_root is not None
+                                else commit), started=started, previous=count,
                     )
                 elif owner.component in _RESEARCH_OWNERS:
                     row = {}
@@ -6055,8 +6091,32 @@ def _ordinary_successor_admission_owner(component: object) -> bool:
             and component not in _SUCCESSOR_ADDITIONAL_SOURCES)
 
 
+def _file_successor_admission_owner(component: object) -> bool:
+    return (_ordinary_successor_admission_owner(component)
+            or (isinstance(component, str) and component in _TRADING_ENTRY_OWNERS))
+
+
+def _file_successor_owner_matches(owner: BindingOwner) -> bool:
+    registered = _OWNERS.get(owner.component)
+    if registered is None:
+        return False
+    if owner.component in _TRADING_ENTRY_OWNERS:
+        return (owner == replace(registered, local_sources=owner.local_sources)
+                and tuple(sorted(set(owner.local_sources))) == owner.local_sources
+                and all(name.startswith("src/") for name in owner.local_sources)
+                and "src/bybit_workbench/__init__.py" in owner.local_sources)
+    return owner == registered
+
+
 def _ordinary_successor_request(raw: bytes) -> dict[str, Any]:
-    """Typed ordinary request; no arbitrary target, path or behavior adapter."""
+    row = _file_successor_request(raw)
+    _need(_ordinary_successor_admission_owner(row["component"]),
+          "SUCCESSOR_ORDINARY_REQUEST")
+    return row
+
+
+def _file_successor_request(raw: bytes) -> dict[str, Any]:
+    """Typed fixed file-package request; no arbitrary target, path or adapter."""
     row = json.loads(raw)
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
@@ -6066,7 +6126,7 @@ def _ordinary_successor_request(raw: bytes) -> dict[str, Any]:
           and set(row) == {"schema_version", "operation", "component", *fields}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
-          and _ordinary_successor_admission_owner(row["component"]),
+          and _file_successor_admission_owner(row["component"]),
           "SUCCESSOR_ORDINARY_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -6088,7 +6148,7 @@ def _ordinary_successor_prior_acceptance(
     from component_release_host import _protected
 
     main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
-    _need(_ordinary_successor_admission_owner(plan["component"])
+    _need(_file_successor_admission_owner(plan["component"])
           and re.fullmatch(r"[a-f0-9]{40}", main) is not None
           and re.fullmatch(r"[a-f0-9]{64}", key) is not None
           and dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
@@ -6126,7 +6186,7 @@ def _ordinary_successor_prior_acceptance(
         prepared = git_bytes("show", prepare_commit + ":" + _REQUEST)
         _need(dep.digest(prepared) == selection["prepare_request_sha256"],
               "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
-        old = _ordinary_successor_request(prepared)
+        old = _file_successor_request(prepared)
         prefix, phase = "successor-activation-", "SUCCESSOR_ADMISSION"
     _need(old["component"] == plan["component"]
           and old["source_commit"] == plan["baseline_commit"]
@@ -6206,11 +6266,8 @@ def _ordinary_successor_behavior(
     The outer release transaction still owns admission, durable backup,
     compatibility, reconciliation and the physical stop/switch/start gate.
     """
-    registered = _OWNERS.get(owner.component)
-    _need(registered == owner and owner.component not in _TRADING_ENTRY_OWNERS
-          and owner.component not in _RESEARCH_OWNERS
-          and owner.component not in _SUCCESSOR_ADDITIONAL_SOURCES,
-          "SUCCESSOR_BEHAVIOR_OWNER")
+    _need(_file_successor_admission_owner(owner.component)
+          and _file_successor_owner_matches(owner), "SUCCESSOR_BEHAVIOR_OWNER")
     _need(old_root == _COMPONENTS / owner.root_name / "releases" / baseline
           and root == old_root.parent / commit and root != old_root,
           "SUCCESSOR_BEHAVIOR_ROOT")
@@ -6227,15 +6284,18 @@ def _ordinary_successor_behavior(
         selected_root, selected_unit, selected_commit = (
             (root, candidate_unit, commit) if new else (old_root, prior_unit, baseline)
         )
+        def runtime() -> int:
+            pid = _ordinary_successor_live(owner, selected_root, dependency, selected_unit, template)
+            if pid and owner.component in _TRADING_ENTRY_OWNERS:
+                _entry_loaded(owner, pid, selected_root, selected_commit,
+                              behavior.entry_connector, dependency=dependency)
+            return pid
+
         evidence = behavior.accept(
-            new, time.time() if started_at is None else started_at, lambda: _ordinary_successor_live(
-                owner, selected_root, dependency, selected_unit, template,
-            ), check_neighbors,
+            new, time.time() if started_at is None else started_at, runtime, check_neighbors,
         )
         _need(type(evidence.get("pid")) is int and evidence["pid"] > 0
-              and _ordinary_successor_live(
-                  owner, selected_root, dependency, selected_unit, template,
-              ) == evidence["pid"], "SUCCESSOR_BEHAVIOR_PID_DRIFT")
+              and runtime() == evidence["pid"], "SUCCESSOR_BEHAVIOR_PID_DRIFT")
         check_neighbors()
         # These are the existing per-owner technical acceptance predicates.
         # NOT_EXERCISED financial/position/event scenarios remain in evidence.
@@ -6254,8 +6314,9 @@ def _ordinary_successor_activate_locked(
     prior_unit: bytes, candidate_unit: bytes, prior_pid: int, dependency: Path,
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, compatibility_check: Callable[[str, str, str], None],
+    prior_owner: BindingOwner | None = None,
 ) -> str:
-    """Ordinary successor transaction under the existing controller lock.
+    """Fixed file-package successor transaction under the existing controller lock.
 
     The caller has verified the typed reviewed selection and preparation
     receipt. No schema adapter is selected and no free-form service exists.
@@ -6265,8 +6326,8 @@ def _ordinary_successor_activate_locked(
     from component_release_host import _ctl, _neighbor_unit, _neighbors, _protected
     from component_release_host import _record, _syncdir, _write
 
-    _need(_ordinary_successor_admission_owner(owner.component)
-          and _OWNERS[owner.component] == owner and plan["component"] == owner.component,
+    _need(_file_successor_admission_owner(owner.component)
+          and _file_successor_owner_matches(owner) and plan["component"] == owner.component,
           "SUCCESSOR_ORDINARY_OWNER")
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
     _need(old_root == _COMPONENTS / owner.root_name / "releases" / baseline
@@ -6450,7 +6511,11 @@ def _ordinary_successor_activate_locked(
     _need(manager_idle() and _ordinary_successor_live(
         owner, old_root, dependency, prior_unit, template,
     ) == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS_DRIFT")
-    _binding_import(owner, dependency / dep._LAUNCHER, old_root / owner.script_name, dependency)
+    predecessor = prior_owner if prior_owner is not None else owner
+    _need(predecessor.component == owner.component and _file_successor_owner_matches(predecessor),
+          "SUCCESSOR_PREDECESSOR_OWNER")
+    _binding_import(predecessor, dependency / dep._LAUNCHER,
+                    old_root / predecessor.script_name, dependency)
     _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
     neighbors = snapshot_neighbors()
 

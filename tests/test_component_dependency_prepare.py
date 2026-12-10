@@ -2280,11 +2280,90 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
     assert json.loads(newer_files["COMPONENT_MANIFEST.json"])["changed_sources"] == [owner.entry]
     with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
         plan(first, second, new_manifest, candidate + b" ")
-    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_OWNER"):
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
         plan(baseline, first, manifest, unit, component="ENTRY_MAIN")
     trees[second] = target
     with pytest.raises(RuntimeError, match="SUCCESSOR_NO_EXECUTABLE_DELTA"):
         plan(first, second, new_manifest, candidate)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_successor_uses_full_independent_archive_and_commit_marker(component):
+    import io
+    import tarfile
+
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, first, second, main = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+    dependency = stage._COMPONENTS / "dependencies" / ("e" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    prior = {"src/bybit_workbench/__init__.py": b"",
+             "src/bybit_workbench/old.py": b"old"}
+    target = {"src/bybit_workbench/__init__.py": b"",
+              "src/bybit_workbench/new.py": b"new"}
+    again = {**target, "src/bybit_workbench/new.py": b"newer"}
+    trees = {baseline: prior, first: target, second: again}
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "archive":
+            assert args[1] == "--format=tar" and args[3:] == ("--", "src")
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                for name, data in trees[args[2]].items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+        ref, name = args[1].split(":", 1)
+        if name == owner.prior_fixture:
+            assert ref == main
+            return template
+        assert name == owner.entry and ref in trees
+        return b"entry script"
+
+    prior_unit = stage.owner_binding(owner, template, old_root, dependency)
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.script_name), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(b"entry script"),
+        "unit_sha256": stage.dep.digest(prior_unit), "prior_unit_sha256": stage.dep.digest(template),
+        "rollback": "CURRENT_SYSTEM_RESTART",
+        "local_sources": {name: stage.dep.digest(data) for name, data in prior.items()},
+    })
+
+    def plan(old, new, previous, unit):
+        request = stage.dep.canonical({
+            "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": component,
+            "baseline_commit": old, "source_commit": new, "dependency_digest": dependency.name,
+            "prior_manifest_sha256": stage.dep.digest(previous),
+            "prior_unit_sha256": stage.dep.digest(unit),
+            "prior_binding_main": main, "prior_binding_request_sha256": "f" * 64,
+        })
+        return stage.sealed_successor_plan(
+            request, reviewed_main=main, git_bytes=git,
+            prior_manifest=previous, prior_unit=unit, dependency=dependency,
+        )
+
+    selected, root, files, unit = plan(baseline, first, manifest, prior_unit)
+    assert selected.local_sources == tuple(sorted(target))
+    assert root == old_root.parent / first
+    assert set(files) == {*target, owner.entry, "COMPONENT_MANIFEST.json", "INSTALLED_COMMIT"}
+    assert files["INSTALLED_COMMIT"] == (first + "\n").encode()
+    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == [
+        "src/bybit_workbench/new.py", "src/bybit_workbench/old.py",
+    ]
+    assert b"CRIPTA_RELEASE_COMMIT=" + first.encode() in unit
+    assert (b"BindsTo=cripta-private-runtime@%i.service" in unit) == (component == "ENTRY_SUB")
+    _, new_root, new_files, new_unit = plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
+    assert new_root == old_root.parent / second
+    assert new_files["INSTALLED_COMMIT"] == (second + "\n").encode()
+    assert b"CRIPTA_RELEASE_COMMIT=" + second.encode() in new_unit
+    trees[first] = {**target, "src/bybit_workbench/foreign.py": b"unexpected"}
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
 
 
 def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
