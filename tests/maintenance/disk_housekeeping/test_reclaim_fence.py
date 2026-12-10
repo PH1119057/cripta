@@ -55,3 +55,43 @@ def test_native_fence_blocks_independent_starts_and_recovers(monkeypatch):
             path.unlink(missing_ok=True)
             fragment.unlink(missing_ok=True)
             F.command('daemon-reload')
+
+
+
+@pytest.mark.skipif(os.environ.get('CRIPTA_NATIVE_RESTORE_CI') != '1',
+                    reason='isolated native systemd CI only')
+def test_native_fence_drains_oneshot_and_restores_timer(monkeypatch):
+    assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() == 0
+    service = 'cripta-reclaim-ci-drain.service'
+    timer = 'cripta-reclaim-ci-drain.timer'
+    fragments = [Path('/etc/systemd/system')/unit for unit in (service, timer)]
+    assert not any(p.exists() for p in fragments)
+    fragments[0].write_text('[Service]\nType=oneshot\nExecStart=/usr/bin/sleep 2\n')
+    fragments[1].write_text('[Timer]\nOnActiveSec=60s\nUnit='+service+'\n')
+    with tempfile.TemporaryDirectory(prefix='cripta-drain-ci-', dir='/run') as directory:
+        monkeypatch.setattr(F, 'ROOT', Path(directory))
+        monkeypatch.setattr(F, 'ALLOWED', frozenset({service, timer}))
+        monkeypatch.setattr(F, 'REQUIRED', frozenset({service, timer}))
+        a = admission()
+        review = {'relation': a.target.relation, 'release': a.release,
+                  'stop_order': [service, timer], 'dependency_review_sha256': 'a'*64}
+        a = replace(a, consumer_review_sha256=B.digest(review))
+        try:
+            F.command('daemon-reload')
+            F.command('start', timer)
+            F.command('start', '--no-block', service)
+            assert F.states((service,))[service]['ActiveState'] == 'activating'
+            w = F.Window(a, review)
+            w.enter()
+            assert F.quiet(F.states((service,))[service])
+            assert F.quiet(F.states((timer,))[timer])
+            proof = w.recover()
+            assert proof['after'][timer]['ActiveState'] == 'active'
+            assert proof['after'][service]['ActiveState'] == 'inactive'
+        finally:
+            subprocess.run(['/usr/bin/systemctl', 'stop', timer, service],
+                           check=False, timeout=15)
+            for unit, fragment in zip((service, timer), fragments, strict=True):
+                (F.RUN/(unit+'.d')/F.NAME).unlink(missing_ok=True)
+                fragment.unlink(missing_ok=True)
+            F.command('daemon-reload')

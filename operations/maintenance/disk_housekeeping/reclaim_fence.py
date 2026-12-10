@@ -27,7 +27,8 @@ SUB = 'ta-853ac5fcd58185697396d33cd57459fa'
 # Closed candidate set, not an independently reviewed consumer classification.
 # Private Runtime stays outside it: signed proof needs both credential actors.
 ALLOWED = frozenset({
-    'cripta-dashboard.service', 'cripta-real-service-broker.service',
+    'cripta-dashboard.service', 'cripta-gateway-prearm@evidence.service',
+    'cripta-real-service-broker.service',
     'cripta-runtime-recovery-supervisor.service', 'cripta-health-monitor.service',
     'cripta-job-intake.service', 'cripta-job-runner.service',
     'cripta-native-public-trade-source.service', 'cripta-universal-entry-observer.service',
@@ -48,12 +49,14 @@ ALLOWED = frozenset({
     'cripta-mayak-v2-report.service', 'cripta-mayak-v2-weekly-report.service',
 })
 REQUIRED = frozenset({
-    'cripta-dashboard.service', 'cripta-real-service-broker.service',
+    'cripta-dashboard.service', 'cripta-gateway-prearm@evidence.service',
+    'cripta-real-service-broker.service',
     'cripta-runtime-recovery-supervisor.service',
     'cripta-native-public-trade-source.service', 'cripta-universal-entry-observer.service',
     'cripta-universal-entry-consumer.service',
     f'cripta-universal-entry-consumer@{SUB}.service',
-    'cripta-universal-exit-consumer.service',
+    'cripta-universal-exit-consumer.service', 'cripta-universal-exit-shadow.service',
+    'cripta-position-supervisor.service', 'cripta-opportunity-tracker.service',
     'cripta-market-hot-retention.timer', 'cripta-market-hot-retention.service',
     'cripta-state-retention.timer', 'cripta-state-retention.service',
     'cripta-backup.timer', 'cripta-backup.service',
