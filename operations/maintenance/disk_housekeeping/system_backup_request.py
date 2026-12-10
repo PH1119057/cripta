@@ -23,6 +23,9 @@ PENDING = 'rehearsal.request.json'
 CLAIM = 'rehearsal.claim.json'
 START = 'rehearsal.start.json'
 LIMIT = 128 * 1024
+BOUNDED_METHOD = 'BOUNDED_DATA_SSD_ATTEMPT'
+PHYSICAL_METHOD = 'CONSERVATIVE_PHYSICAL_SOURCE_BOUND'
+MIN_GUARD_MARGIN = 1024**3
 BUDGET = ('candidate_bytes', 'scratch_data_bytes', 'scratch_wal_bytes',
           'scratch_temp_bytes', 'margin_bytes')
 
@@ -81,8 +84,8 @@ def peak(plan: dict) -> int:
 
 
 def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
-                 previous_archive_bytes: int, now: datetime | None = None) -> None:
-    """Independently check the reviewed conservative bound; never infer a peak."""
+                 previous_archive_bytes: int, now: datetime | None = None) -> str:
+    """Validate a reviewed physical bound or explicitly bounded trial, not a measured peak."""
     budget = plan['budget']
     B.need(sha(evidence) == budget['evidence_sha256'], 'BACKUP_BUDGET_EVIDENCE_DIGEST')
     proof = json.loads(evidence)
@@ -92,7 +95,7 @@ def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
         'BACKUP_BUDGET_EVIDENCE_SCHEMA')
     B.need(type(proof['schema_version']) is int and proof['schema_version'] == 1
            and proof['release'] == plan['release'] and proof['request_id'] == plan['request_id']
-           and proof['method'] == 'CONSERVATIVE_PHYSICAL_SOURCE_BOUND'
+           and proof['method'] in (PHYSICAL_METHOD, BOUNDED_METHOD)
            and proof['budget'] == {key: budget[key] for key in BUDGET}
            and proof['reserve_bytes'] == plan['reserve_bytes'],
            'BACKUP_BUDGET_EVIDENCE_IDENTITY')
@@ -100,16 +103,24 @@ def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
     now = now or datetime.now(UTC)
     B.need(observed.utcoffset() == timedelta(0) and timedelta(0) <= now-observed
            <= timedelta(minutes=15), 'BACKUP_BUDGET_EVIDENCE_STALE')
-    # Physical source bytes are a deliberately conservative admission floor,
-    # not a prediction of the much smaller post-restore heap/index footprint.
-    # Never accept a caller's arbitrary small request as proven capacity.
+    # Both methods must match fresh source and archive measurements. Only the
+    # physical-bound method assumes all allocated source bytes will be rebuilt.
+    # A bounded trial has a live stop threshold and may fail; its budget is not
+    # a claim of sufficient restore capacity.
     B.need(type(proof['source_database_bytes']) is int
            and type(proof['largest_previous_archive_bytes']) is int
            and 0 < database_bytes <= proof['source_database_bytes']
-           <= budget['source_database_bytes'] <= budget['scratch_data_bytes']
+           <= budget['source_database_bytes']
            and 0 < previous_archive_bytes <= proof['largest_previous_archive_bytes']
            and budget['candidate_bytes'] >= proof['largest_previous_archive_bytes']
            + 2*B.MAX_CONFIG_BYTES, 'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')
+    if proof['method'] == PHYSICAL_METHOD:
+        B.need(budget['scratch_data_bytes'] >= budget['source_database_bytes'],
+               'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')
+    else:
+        B.need(budget['margin_bytes'] >= MIN_GUARD_MARGIN,
+               'BACKUP_BOUNDED_GUARD_MARGIN')
+    return str(proof['method'])
 
 
 def present(path: Path) -> bool:
@@ -152,13 +163,22 @@ def claim(root: Path, raw: bytes, plan: dict) -> None:
     sync_dir(root)
 
 
-def complete(root: Path, raw: bytes, plan: dict, *, receipt: str) -> None:
+def finish_claim(root: Path, raw: bytes, plan: dict, status: str, **fields: Any) -> None:
     B.need(read_private(root/CLAIM) == raw
            and read_private(root/START) == start_marker(raw, plan),
            'BACKUP_REQUEST_CLAIM_DRIFT')
-    result(root, plan, raw, 'DATABASE_RESTORE_VERIFIED', restore_receipt=receipt,
-           rotation_authorized=False)
+    result(root, plan, raw, status, rotation_authorized=False, **fields)
     # If interrupted here, an outstanding marker is reconciled, not re-executed.
     (root/START).unlink()
     (root/CLAIM).unlink()
     sync_dir(root)
+
+
+def complete(root: Path, raw: bytes, plan: dict, *, receipt: str) -> None:
+    finish_claim(root, raw, plan, 'DATABASE_RESTORE_VERIFIED', restore_receipt=receipt)
+
+
+def bounded_failure(root: Path, raw: bytes, plan: dict) -> None:
+    # Caller must independently prove stopped scratch and unchanged generations.
+    finish_claim(root, raw, plan, 'FAILED_BOUNDED_SPACE',
+                 restore_status='NOT_VERIFIED', protected_generations='UNCHANGED')
