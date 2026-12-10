@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from ..storage_retention.gate_receipt import validate_signed
+from . import audit, reclaim_cycle, reclaim_diagnostics
 from . import reclaim_executor as E
 from . import reclaim_space as S
 from . import system_backup_native as N
@@ -303,3 +304,26 @@ class BoundGate:
 
     # No terminal journal receipt here: the actual service restoration and
     # independent filesystem/runtime acceptance are owned by the coordinator.
+
+
+
+def execute_exact_heap(gate: BoundGate, read_conn: Any, monitor_sample: dict,
+                       cfg: dict, policy: dict) -> dict:
+    """Trusted worker entry: refresh diagnostics and execute exactly one target.
+
+    The independent read-only connection must be a PostgreSQL peer session.
+    The installed coordinator supplies the held fence and protected providers.
+    No periodic report, caller-supplied target substitution, restore launch,
+    generic SQL command or automatic retry is accepted here.
+    """
+    E.need(read_conn is not gate.conn, 'HEAP_DIAGNOSTIC_CONNECTION_REQUIRED')
+    gate.admission.validate(now=datetime.now(UTC))
+    gate.providers.verify_authorization(gate.admission)
+    gate.providers.verify_fence(gate.admission)
+    cfg_policy = reclaim_cycle.validate_policy(policy)
+    signal = reclaim_cycle.request(monitor_sample, cfg, audit.filesystem('/'), datetime.now(UTC))
+    report = reclaim_diagnostics.collect(read_conn, 'market', expected_role=gate.expected_role)
+    selection = reclaim_cycle.select_exact_heap(
+        report, cfg, cfg_policy, signal, gate.admission.target, now=datetime.now(UTC))
+    return reclaim_cycle.execute_heap_selected(
+        gate.conn, selection, LIMITS, gate, expected_role=gate.expected_role)

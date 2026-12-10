@@ -239,3 +239,40 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
             conn.execute('DROP TABLE IF EXISTS heap_binding_fixture.bound_child')
             conn.execute('DROP TABLE heap_binding_fixture.market_publications')
             conn.execute('DROP SCHEMA heap_binding_fixture')
+
+
+
+def test_exact_worker_collects_fresh_before_dispatch(monkeypatch):
+    a = admission()
+    read_conn, write_conn = object(), object()
+    events = []
+    providers = FixtureProviders(None)
+    gate = B.BoundGate(a, providers, write_conn, None, screen(), expected_role='cripta')
+    cfg = B.audit.load_settings()
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    monkeypatch.setattr(B.audit, 'filesystem', lambda _: {})
+    monkeypatch.setattr(B.reclaim_cycle, 'request', lambda *args: {'requested': True})
+
+    def collect(conn, group, *, expected_role):
+        assert conn is read_conn and group == 'market' and expected_role == 'cripta'
+        events.append('fresh')
+        return {'group': 'market'}
+
+    def select(report, cfg, policy, signal, target, *, now):
+        assert report['group'] == 'market' and target == a.target
+        events.append('select')
+        return {'status': 'HEAP_GATE_PROVIDER_REQUIRED'}
+
+    def execute(conn, selection, limits, bound, *, expected_role):
+        assert conn is write_conn and bound is gate and limits == B.LIMITS
+        events.append('dispatch')
+        return {'fixture': True}
+
+    monkeypatch.setattr(B.reclaim_diagnostics, 'collect', collect)
+    monkeypatch.setattr(B.reclaim_cycle, 'select_exact_heap', select)
+    monkeypatch.setattr(B.reclaim_cycle, 'execute_heap_selected', execute)
+    assert B.execute_exact_heap(gate, read_conn, {}, cfg, policy) == {'fixture': True}
+    assert events == ['fresh', 'select', 'dispatch']
+    with pytest.raises(E.ReclaimBlocked, match='DIAGNOSTIC_CONNECTION'):
+        B.execute_exact_heap(gate, write_conn, {}, cfg, policy)
