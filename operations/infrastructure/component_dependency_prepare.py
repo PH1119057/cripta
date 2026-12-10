@@ -2617,7 +2617,9 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
-    special = isinstance(row, dict) and row.get("component") in ("ENTRY_OBSERVER", "EXIT")
+    special = isinstance(row, dict) and row.get("component") in (
+        "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE",
+    )
     if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
     _need(len(raw) <= 4096 and isinstance(row, dict)
@@ -2918,7 +2920,7 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and (row["component"] in ("ENTRY_OBSERVER", "EXIT")
+          and (row["component"] in ("ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE")
                or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
                or _file_successor_admission_owner(row["component"])),
           "SUCCESSOR_ACTIVATION_REQUEST")
@@ -3212,6 +3214,14 @@ def prepare_sealed_successor(
             _need(backup_root is not None, "SUCCESSOR_EXIT_BACKUP_ROOT")
             assert backup_root is not None
             return _prepare_exit_successor_locked(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            )
+        if plan["component"] == "MARKET_SOURCE":
+            _need(backup_root is not None, "SUCCESSOR_NATIVE_BACKUP_ROOT")
+            assert backup_root is not None
+            return _prepare_native_successor_locked(
                 raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
@@ -3940,6 +3950,12 @@ def activate_sealed_successor(
             ))
         if plan["component"] == "EXIT":
             return _activate_exit_successor_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            )
+        if plan["component"] == "MARKET_SOURCE":
+            return _activate_native_successor_locked(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
@@ -4780,14 +4796,18 @@ def _native_gap(row: dict[str, Any], before: dict[str, Any], *, commit: str,
 
 def _native_successor(
     row: dict[str, Any], terminal: dict[str, Any], *, commit: str, now: float,
+    prior_commit: str | None = None,
 ) -> dict[str, Any]:
-    """A same-source restart creates a new epoch, not synthetic continuity.
+    """A source transition creates a new epoch, not synthetic continuity.
 
     Compare against the durable stopped snapshot, not a pre-stop cursor that
     could have advanced while systemd was shutting down. Use the same check
     when restarting the old binding after a failed candidate.
     """
-    preserved = _native_gap(row, terminal, commit=commit, require_stopped=False)
+    preserved = _native_gap(
+        row, terminal, commit=prior_commit if prior_commit is not None else commit,
+        require_stopped=False,
+    )
     _need(preserved == terminal, "BIND_NATIVE_TERMINAL_HISTORY_DRIFT")
     current = _native_sample(row, commit=commit, now=now)
     ended = _native_time(row["previous"]["ended"])
@@ -4803,7 +4823,7 @@ def _native_successor(
 
 def _native_stability_sample(
     row: dict[str, Any], terminal: dict[str, Any], previous: dict[str, Any], *,
-    terminal_ended: str, commit: str, now: float,
+    terminal_ended: str, commit: str, now: float, prior_commit: str | None = None,
 ) -> dict[str, Any]:
     """After strict successor admission, retain the durable old publication proof.
 
@@ -4814,7 +4834,8 @@ def _native_stability_sample(
     """
     old = row.get("previous")
     _need(isinstance(old, dict) and old.get("session") == terminal["session"]
-          and old.get("commit") == commit and old.get("state") == "GAP"
+          and old.get("commit") == (prior_commit if prior_commit is not None else commit)
+          and old.get("state") == "GAP"
           and _native_time(old["opened"]) == terminal["opened"]
           and _native_time(old["last"]) == terminal["last"]
           and old.get("ended") == terminal_ended
@@ -4985,36 +5006,41 @@ def _native_import_parity(root: Path, dependency: Path, commit: str) -> None:
     cfg = (root / ".venv/pyvenv.cfg").read_text().splitlines()
     _need([line for line in cfg if line.startswith("include-system-site-packages")] ==
           ["include-system-site-packages = true"], "BIND_NATIVE_PRIOR_VENV_MODE")
-    results = []
-    for candidate in (False, True):
-        site = (dependency / "usr/lib/python3.12/site-packages" if candidate
-                else Path("/usr/lib/python3/dist-packages"))
-        python = dependency / dep._LAUNCHER if candidate else root / ".venv/bin/python"
-        paths = [str(root / "src"), str(root)]
-        if candidate:
-            paths.append(str(site))
-        result = subprocess.run([
-            "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
-            "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
-            "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
-            "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
-            "--property=PrivateNetwork=yes", "--property=TimeoutStartSec=25",
-            "--property=WorkingDirectory=" + str(root), "/usr/bin/env",
-            "PYTHONPATH=" + ":".join(paths), "PYTHONNOUSERSITE=1",
-            "CRIPTA_RELEASE_COMMIT=" + commit, str(python), "-B",
-            *(["-S", "-P"] if candidate else []), "-c", _NATIVE_IMPORT,
-            str(root), str(site),
-        ], capture_output=True, text=True, timeout=30,
-           env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
-        stage = "CANDIDATE" if candidate else "PRIOR"
-        _need(result.returncode == 0 and len(result.stdout) <= 8192,
-              "BIND_NATIVE_IMPORT_" + stage)
-        row = json.loads(result.stdout)
-        _need(isinstance(row, dict) and set(row) == {"python", "pq", "psycopg", "websocket"}
-              and row["python"][:2] == [3, 12] and type(row["pq"]) is int
-              and row["pq"] > 0, "BIND_NATIVE_IMPORT_RESULT")
-        results.append(row)
-    _need(results[0] == results[1], "BIND_NATIVE_IMPORT_ABI_PARITY")
+    _need(_native_import_snapshot(root, dependency, commit, candidate=False) ==
+          _native_import_snapshot(root, dependency, commit, candidate=True),
+          "BIND_NATIVE_IMPORT_ABI_PARITY")
+
+
+def _native_import_snapshot(
+    root: Path, dependency: Path, commit: str, *, candidate: bool,
+) -> dict[str, Any]:
+    site = (dependency / "usr/lib/python3.12/site-packages" if candidate
+            else Path("/usr/lib/python3/dist-packages"))
+    python = dependency / dep._LAUNCHER if candidate else root / ".venv/bin/python"
+    paths = [str(root / "src"), str(root)]
+    if candidate:
+        paths.append(str(site))
+    result = subprocess.run([
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--property=Type=oneshot", "--property=User=cripta", "--property=Group=cripta",
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+        "--property=PrivateNetwork=yes", "--property=TimeoutStartSec=25",
+        "--property=WorkingDirectory=" + str(root), "/usr/bin/env",
+        "PYTHONPATH=" + ":".join(paths), "PYTHONNOUSERSITE=1",
+        "CRIPTA_RELEASE_COMMIT=" + commit, str(python), "-B",
+        *(["-S", "-P"] if candidate else []), "-c", _NATIVE_IMPORT,
+        str(root), str(site),
+    ], capture_output=True, text=True, timeout=30,
+       env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    stage = "CANDIDATE" if candidate else "PRIOR"
+    _need(result.returncode == 0 and len(result.stdout) <= 8192,
+          "BIND_NATIVE_IMPORT_" + stage)
+    row = json.loads(result.stdout)
+    _need(isinstance(row, dict) and set(row) == {"python", "pq", "psycopg", "websocket"}
+          and row["python"][:2] == [3, 12] and type(row["pq"]) is int
+          and row["pq"] > 0, "BIND_NATIVE_IMPORT_RESULT")
+    return row
 
 
 def _native_loaded(root: Path, dependency: Path, commit: str, *, candidate: bool,
@@ -5110,12 +5136,254 @@ def _native_retry_checkpoint(
     return dep.digest(journal_raw)
 
 
+
+_NATIVE_SOURCE_ROOTS = (
+    "src", "operations/monitoring", "operations/runtime/runtime_requirements.lock",
+    "operations/systemd/cripta-native-public-trade-source.service",
+)
+_NATIVE_SUCCESSOR_SCHEMA = "MARKET_SOURCE_SEALED_SUCCESSOR_V1"
+
+
+@dataclass(frozen=True)
+class _NativeSuccessor:
+    prior_root: Path
+    root: Path
+    prior_manifest: bytes
+    manifest: bytes
+    prior_unit: bytes
+    candidate_unit: bytes
+    files: dict[str, bytes]
+    verify_prior: Callable[[], None]
+
+
+def _native_source_archive(commit: str, git_bytes: Callable[..., bytes]) -> dict[str, bytes]:
+    from component_release_host import archive_files
+
+    files = archive_files(git_bytes("archive", "--format=tar", commit, "--", *_NATIVE_SOURCE_ROOTS))
+    _need(all(p.startswith(("src/", "operations/monitoring/")) or p in _NATIVE_SOURCE_ROOTS[2:]
+              for p in files) and set(_NATIVE_SOURCE_ROOTS[2:]) <= set(files)
+          and _NATIVE_ENTRY in files and "src/bybit_workbench/__init__.py" in files,
+          "SUCCESSOR_NATIVE_SOURCE_CLOSURE")
+    return files
+
+
+def _native_successor_files(
+    plan: dict[str, Any], prior_manifest: bytes, prior_unit: bytes,
+    *, dependency: Path, git_bytes: Callable[..., bytes], prior_sources: dict[str, bytes],
+) -> tuple[dict[str, bytes], bytes]:
+    from component_release_runtime import market_source_sealed_successor_binding
+
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    candidate = market_source_sealed_successor_binding(
+        prior_unit, baseline, commit, dependency.name,
+    )
+    sources = _native_source_archive(commit, git_bytes)
+    _need(all(prior_sources.get(name) == sources[name] for name in _NATIVE_SOURCE_ROOTS[2:]),
+          "SUCCESSOR_NATIVE_DEPENDENCY_OR_UNIT_CHANGE")
+    changed = sorted(name for name in set(sources) | set(prior_sources)
+                     if sources.get(name) != prior_sources.get(name))
+    _need(bool(changed), "SUCCESSOR_NO_EXECUTABLE_DELTA")
+    files = {**sources, "INSTALLED_COMMIT": (commit + "\n").encode("ascii"),
+             "pinned-market-source.service": candidate}
+    files[_NATIVE_MANIFEST] = dep.canonical({
+        "schema": _NATIVE_SUCCESSOR_SCHEMA, "component": "MARKET_SOURCE",
+        "source_commit": commit, "baseline_commit": baseline,
+        "dependency_digest": dependency.name, "prior_manifest_sha256": dep.digest(prior_manifest),
+        "prior_unit_sha256": dep.digest(prior_unit), "candidate_unit_sha256": dep.digest(candidate),
+        "files": {name: dep.digest(data) for name, data in files.items()},
+        "changed_sources": changed,
+    })
+    return files, candidate
+
+
+def _native_successor_inputs(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> _NativeSuccessor:
+    """Attest prior accepted mixed or sealed source without relabelling its bytes."""
+    import component_release_host as host
+    from component_release_runtime import market_source_dependency_binding
+
+    _need(plan["component"] == "MARKET_SOURCE", "SUCCESSOR_NATIVE_SCOPE")
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    _need(dependency == _COMPONENTS / "dependencies" / plan["dependency_digest"],
+          "SUCCESSOR_NATIVE_DEPENDENCY")
+    prior_root = _COMPONENTS / "market_source" / "releases" / baseline
+    root = prior_root.parent / commit
+    host._protected(prior_root, directory=True)
+    host._protected(prior_root / _NATIVE_MANIFEST)
+    prior_manifest = (prior_root / _NATIVE_MANIFEST).read_bytes()
+    _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"],
+          "SUCCESSOR_NATIVE_PRIOR_MANIFEST")
+    meta = json.loads(prior_manifest)
+    prior_raw = git_bytes("show", main + ":" + _REQUEST)
+    repeated = meta.get("schema") == _NATIVE_SUCCESSOR_SCHEMA
+    if repeated:
+        selection, prepared = _selected_successor_preparation(
+            prior_raw, reviewed_main=main, git_bytes=git_bytes,
+        )
+        old = _successor_request(prepared)
+        _need(dep.digest(prior_raw) == key, "SUCCESSOR_NATIVE_PRIOR_REQUEST")
+        prefix = "successor-activation-"
+    else:
+        members = [r for r in _binding_members(prior_raw) if dep.digest(r) == key]
+        _need(len(members) == 1, "SUCCESSOR_NATIVE_PRIOR_REQUEST")
+        old = parse_binding_request(members[0])
+        prefix = "dependency-bind-"
+    _need(old["component"] == "MARKET_SOURCE" and old["source_commit"] == baseline
+          and old["dependency_digest"] == dependency.name, "SUCCESSOR_NATIVE_PRIOR_SCOPE")
+    journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
+    host._protected(journal)
+    _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_NATIVE_JOURNAL")
+    journal_raw = journal.read_bytes()
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    _need(journal_raw.endswith(b"\n") and len(events) >= 2
+          and events[0].get("phase") == "ADMISSION"
+          and events[0].get("request_sha256") == key
+          and events[0].get("reviewed_main") == main
+          and events[-1].get("phase") == "COMPONENT_RUNTIME_ACCEPTED"
+          and events[-1].get("source_commit") == baseline
+          and events[-1].get("dependency_digest") == dependency.name
+          and events[-1].get("neighbors_unchanged") is True, "SUCCESSOR_NATIVE_PRIOR_ACCEPTANCE")
+    host._protected(backup, directory=True)
+    for name in ("manifest.json", "prior.service", "candidate.service"):
+        host._protected(backup / name)
+    proof = (backup / "manifest.json").read_bytes()
+    proof_meta = json.loads(proof)
+    prior_unit = (backup / "candidate.service").read_bytes()
+    _need(dep.digest(proof) == events[0].get("manifest_sha256")
+          and proof_meta.get("artifact_sha256") == dep.digest(prior_manifest)
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+          "SUCCESSOR_NATIVE_PRIOR_CHECKPOINT")
+    previous_bindings = {name: (backup / name).read_bytes()
+                         for name in ("prior.service", "candidate.service")}
+    if repeated:
+        host._protected(backup / "preparation.json")
+        previous_bindings["preparation.json"] = (backup / "preparation.json").read_bytes()
+        _verify_successor_prepared_receipt(
+            selection, prepared, previous_bindings["preparation.json"], manifest=prior_manifest,
+            candidate_unit=prior_unit,
+            prior_pid=json.loads(previous_bindings["preparation.json"])["prior_pid"],
+        )
+        prior_sources = _native_source_archive(baseline, git_bytes)
+        prior_files = {**prior_sources, "INSTALLED_COMMIT": (baseline + "\n").encode("ascii"),
+                       "pinned-market-source.service": prior_unit}
+        _need(meta.get("component") == "MARKET_SOURCE" and meta.get("source_commit") == baseline
+              and meta.get("dependency_digest") == dependency.name
+              and meta.get("candidate_unit_sha256") == dep.digest(prior_unit)
+              and meta.get("files") == {p: dep.digest(data) for p, data in prior_files.items()},
+              "SUCCESSOR_NATIVE_PRIOR_SOURCE")
+        prior_files[_NATIVE_MANIFEST] = prior_manifest
+
+        def artifact_check() -> None:
+            _sealed_successor_files(prior_root, prior_files)
+    else:
+        artifact, legacy = _native_artifact(prior_root, old)
+        _need(artifact == prior_manifest
+              and market_source_dependency_binding(legacy, baseline, dependency.name)
+              == prior_unit, "SUCCESSOR_NATIVE_PRIOR_SOURCE")
+        prior_sources = {
+            p.relative_to(prior_root).as_posix(): p.read_bytes()
+            for prefix in _NATIVE_SOURCE_ROOTS[:2]
+            for p in (prior_root / prefix).rglob("*") if p.is_file()
+        }
+        prior_sources.update({p: (prior_root / p).read_bytes() for p in _NATIVE_SOURCE_ROOTS[2:]})
+
+        def artifact_check() -> None:
+            _need(_native_artifact(prior_root, old) == (artifact, legacy),
+                  "SUCCESSOR_NATIVE_PRIOR_ARTIFACT_DRIFT")
+
+    def verify_prior() -> None:
+        _need(journal.read_bytes() == journal_raw, "SUCCESSOR_NATIVE_PRIOR_JOURNAL_DRIFT")
+        host._verify_rollback_checkpoint(backup, proof, previous_bindings)
+        artifact_check()
+
+    verify_prior()
+    files, candidate = _native_successor_files(
+        plan, prior_manifest, prior_unit, dependency=dependency, git_bytes=git_bytes,
+        prior_sources=prior_sources,
+    )
+    return _NativeSuccessor(
+        prior_root, root, prior_manifest, files[_NATIVE_MANIFEST],
+        prior_unit, candidate, files, verify_prior,
+    )
+
+
+def _prepare_native_successor_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    plan = _successor_request(raw)
+    package = _native_successor_inputs(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    source_check()
+    _need(_unit_file(Path("/etc/systemd/system") / _NATIVE_UNIT) == package.prior_unit,
+          "SUCCESSOR_NATIVE_PRIOR_UNIT")
+    prior = _native_loaded(package.prior_root, dependency, plan["baseline_commit"], candidate=True)
+    initial = _native_sample(
+        _native_db(dependency), commit=plan["baseline_commit"], now=time.time(),
+    )
+    _stage_sealed_successor_files(package.root, package.files)
+    _need(_native_import_snapshot(package.prior_root, dependency, plan["baseline_commit"],
+                                  candidate=True) ==
+          _native_import_snapshot(package.root, dependency, plan["source_commit"], candidate=True),
+          "SUCCESSOR_NATIVE_IMPORT_PARITY")
+    source_check()
+    package.verify_prior()
+    _need(_native_loaded(package.prior_root, dependency, plan["baseline_commit"], candidate=True)
+          == prior and _unit_file(Path("/etc/systemd/system") / _NATIVE_UNIT) == package.prior_unit,
+          "SUCCESSOR_NATIVE_PRIOR_DRIFT")
+    _native_progress(initial, _native_sample(
+        _native_db(dependency), commit=plan["baseline_commit"], now=time.time(),
+    ))
+    return _persist_successor_preparation(
+        state_root, raw, manifest=package.manifest, candidate_unit=package.candidate_unit,
+        prior_pid=prior["pid"],
+    )
+
+
+def _activate_native_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    from component_release_host import _protected
+
+    plan = _successor_request(prepared)
+    package = _native_successor_inputs(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    _sealed_successor_files(package.root, package.files)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    _protected(receipt_path)
+    receipt = receipt_path.read_bytes()
+    _need(0 < len(receipt) <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
+    pid = json.loads(receipt)["prior_pid"]
+    _verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=package.manifest,
+        candidate_unit=package.candidate_unit, prior_pid=pid,
+    )
+    return _bind_native_dependency_locked(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        dependency=dependency, successor=package, prepared_receipt=receipt, prepared_pid=pid,
+    )
+
+
 def _bind_native_dependency_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
-    dependency: Path,
+    dependency: Path, successor: _NativeSuccessor | None = None,
+    prepared_receipt: bytes | None = None, prepared_pid: int | None = None,
 ) -> str:
-    """Same source, one locked permanent actuator, explicit terminal source epochs."""
+    """One locked actuator for first binding and repeated sealed source transitions."""
     import component_release_host as host
     from component_release_runtime import (
         FullUnitComponentBindings, _JournalUnavailable, market_source_dependency_binding,
@@ -5123,22 +5391,47 @@ def _bind_native_dependency_locked(
     )
     from observer_signed_stability_865 import ReleaseTiming
 
-    plan = parse_binding_request(raw)
-    commit = plan["source_commit"]
     source_check()
-    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
-    root = _COMPONENTS / "market_source" / "releases" / commit
-    for parent in (Path("/srv"), Path("/srv/cripta"), _COMPONENTS,
-                   root.parent.parent, root.parent, root):
-        host._protected(parent, directory=True)
-    artifact, prior = _native_artifact(root, plan)
-    _need(git_bytes("show", commit + ":" + _NATIVE_ENTRY) == (root / _NATIVE_ENTRY).read_bytes(),
-          "BIND_NATIVE_GIT_ENTRY")
-    candidate = market_source_dependency_binding(prior, commit, dependency.name)
+    if successor is None:
+        plan = parse_binding_request(raw)
+        commit = baseline = plan["source_commit"]
+        git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+        root = _COMPONENTS / "market_source" / "releases" / commit
+        for parent in (Path("/srv"), Path("/srv/cripta"), _COMPONENTS,
+                       root.parent.parent, root.parent, root):
+            host._protected(parent, directory=True)
+        artifact, prior = _native_artifact(root, plan)
+        _need(git_bytes("show", commit + ":" + _NATIVE_ENTRY)
+              == (root / _NATIVE_ENTRY).read_bytes(), "BIND_NATIVE_GIT_ENTRY")
+        candidate = market_source_dependency_binding(prior, commit, dependency.name)
+        prior_root = root
+        prefix = "dependency-bind-"
+    else:
+        root, prior_root = successor.root, successor.prior_root
+        commit, baseline = root.name, prior_root.name
+        artifact, prior = successor.manifest, successor.prior_unit
+        candidate = successor.candidate_unit
+        _need(prepared_receipt is not None and type(prepared_pid) is int and prepared_pid > 0,
+              "SUCCESSOR_NATIVE_PREPARATION")
+        prefix = "successor-activation-"
+
+    def verify_artifacts() -> None:
+        if successor is None:
+            _need(_native_artifact(root, plan) == (artifact, prior), "BIND_NATIVE_ARTIFACT_DRIFT")
+        else:
+            successor.verify_prior()
+            _sealed_successor_files(root, successor.files)
+
+    def loaded_binding(new: bool, *, pid: int | None = None) -> dict[str, Any]:
+        return _native_loaded(
+            root if new else prior_root, dependency, commit if new else baseline,
+            candidate=new or successor is not None, predecessor_pid=pid,
+        )
+
     owner = BindingOwner("MARKET_SOURCE", _NATIVE_UNIT, "market_source", _NATIVE_ENTRY, "", None)
     key = dep.digest(raw)
-    journal = state_root / ("dependency-bind-" + key + ".jsonl")
-    backup = backup_root / ("dependency-bind-" + key)
+    journal = state_root / (prefix + key + ".jsonl")
+    backup = backup_root / (prefix + key)
     timing = ReleaseTiming()
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
@@ -5146,6 +5439,22 @@ def _bind_native_dependency_locked(
         _need(bool(events) and events[0]["request_sha256"] == key
               and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
               "BIND_NATIVE_RECONCILIATION_REQUIRED")
+        if successor is not None:
+            verify_artifacts()
+            host._protected(backup, directory=True)
+            host._protected(backup / "manifest.json")
+            proof = (backup / "manifest.json").read_bytes()
+            _need(dep.digest(proof) == events[0].get("manifest_sha256")
+                  and json.loads(proof).get("artifact_sha256") == dep.digest(artifact)
+                  and events[-1].get("source_commit") == commit
+                  and events[-1].get("dependency_digest") == dependency.name
+                  and events[-1].get("neighbors_unchanged") is True,
+                  "SUCCESSOR_NATIVE_ACCEPTED_RECEIPT")
+            assert prepared_receipt is not None
+            host._verify_rollback_checkpoint(backup, proof, {
+                "prior.service": prior, "candidate.service": candidate,
+                "preparation.json": prepared_receipt,
+            })
         _need(_unit_file(owner.unit_path) == candidate, "BIND_NATIVE_ACCEPTED_BINDING")
         _native_loaded(root, dependency, commit, candidate=True)
         _native_retention_restored()
@@ -5153,25 +5462,40 @@ def _bind_native_dependency_locked(
         return "COMPONENT_ALREADY_ACCEPTED"
 
     _need(_unit_file(owner.unit_path) == prior, "BIND_NATIVE_PRIOR_BINDING")
-    retry_journal = _native_retry_checkpoint(
-        plan, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
-        backup_root=backup_root, prior=prior, candidate=candidate,
-    )
-    _native_import_parity(root, dependency, commit)
+    verify_artifacts()
+    if successor is None:
+        retry_journal = _native_retry_checkpoint(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+            backup_root=backup_root, prior=prior, candidate=candidate,
+        )
+        _native_import_parity(root, dependency, commit)
+    else:
+        retry_journal = None
+        _need(_native_import_snapshot(prior_root, dependency, baseline, candidate=True) ==
+              _native_import_snapshot(root, dependency, commit, candidate=True),
+              "SUCCESSOR_NATIVE_IMPORT_PARITY")
     _native_retention_restored()
     pid = int(host._unit(_NATIVE_UNIT)["MainPID"])
-    identity = _native_loaded(root, dependency, commit, candidate=False, predecessor_pid=pid)
-    initial = _native_sample(_native_db(dependency), commit=commit, now=time.time())
+    _need(successor is None or pid == prepared_pid, "SUCCESSOR_NATIVE_PREPARED_PID_DRIFT")
+    identity = loaded_binding(False, pid=pid)
+    initial = _native_sample(_native_db(dependency), commit=baseline, now=time.time())
     neighbors = {unit: host._neighbor_unit(unit) for unit in _next_monitor_neighbors(owner)}
     backup.mkdir(mode=0o700)
     host._syncdir(backup_root)
     bindings = {"prior.service": prior, "candidate.service": candidate}
+    if successor is not None:
+        assert prepared_receipt is not None
+        bindings["preparation.json"] = prepared_receipt
     proof = dep.canonical({
         "request_sha256": key, "reviewed_main": reviewed_main, "source_commit": commit,
         "artifact_sha256": dep.digest(artifact), "dependency_digest": dependency.name,
         "prior_process": identity, "prior_epoch": initial, "neighbors": neighbors,
         "retry_journal_sha256": retry_journal,
         "timing": timing.receipt(), "migrations": "NONE",
+        **({"prior_manifest_sha256": dep.digest(successor.prior_manifest),
+            "prior_commit": baseline, "bindings_sha256": {
+                name: dep.digest(data) for name, data in bindings.items()
+            }} if successor is not None else {}),
     })
     for name, data in {**bindings, "manifest.json": proof}.items():
         host._write(backup / name, data, 0, 0o600)
@@ -5196,9 +5520,8 @@ def _bind_native_dependency_locked(
     def preflight() -> object:
         source_check()
         host._verify_rollback_checkpoint(backup, proof, bindings)
-        _need(_native_artifact(root, plan) == (artifact, prior), "BIND_NATIVE_ARTIFACT_DRIFT")
-        _need(_native_loaded(root, dependency, commit, candidate=False,
-                            predecessor_pid=pid) == identity, "BIND_NATIVE_PRIOR_PROCESS_DRIFT")
+        verify_artifacts()
+        _need(loaded_binding(False, pid=pid) == identity, "BIND_NATIVE_PRIOR_PROCESS_DRIFT")
         neighbors_check(neighbors)
         return neighbors
 
@@ -5208,13 +5531,14 @@ def _bind_native_dependency_locked(
     first: dict[str, Any] | None = None
     current: dict[str, Any] | None = None
     stop_attempted = False
+    stopped_commit = baseline
 
     def check_loaded(unit: str, new: bool) -> None:
         _need(unit == _NATIVE_UNIT, "BIND_NATIVE_UNIT_SCOPE")
-        _native_loaded(root, dependency, commit, candidate=new, predecessor_pid=pid)
+        loaded_binding(new, pid=pid)
 
     def before_stop() -> None:
-        nonlocal before, terminal, terminal_ended, first, current, stop_attempted
+        nonlocal before, terminal, terminal_ended, first, current, stop_attempted, stopped_commit
         fields = host._unit(_NATIVE_UNIT)
         _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds)
         if fields["ActiveState"] in ("inactive", "failed"):
@@ -5224,7 +5548,8 @@ def _bind_native_dependency_locked(
         disk = _unit_file(owner.unit_path)
         _need(disk in (prior, candidate), "BIND_NATIVE_STOP_BINDING")
         check_loaded(_NATIVE_UNIT, disk == candidate)
-        before = _native_sample(_native_db(dependency), commit=commit, now=time.time())
+        stopped_commit = commit if disk == candidate else baseline
+        before = _native_sample(_native_db(dependency), commit=stopped_commit, now=time.time())
         if not stop_attempted:
             _native_progress(initial, before)
         terminal = first = current = None
@@ -5239,7 +5564,7 @@ def _bind_native_dependency_locked(
         _, timer, job = _native_retention_read()
         _native_retention_drained(timer, job)
         row = _native_db(dependency, before["session"])
-        proof_epoch = _native_gap(row, before, commit=commit, require_stopped=True)
+        proof_epoch = _native_gap(row, before, commit=stopped_commit, require_stopped=True)
         ended = row["previous"]["ended"]
         if terminal is None:
             record("NATIVE_TERMINAL_GAP_PROVEN", epoch=proof_epoch, ended=ended)
@@ -5251,10 +5576,13 @@ def _bind_native_dependency_locked(
     def scope_check() -> None:
         nonlocal first, current
         _native_retention_restored()
+        disk = _unit_file(owner.unit_path)
+        _need(disk in (prior, candidate), "BIND_NATIVE_SCOPE_BINDING")
+        active_commit = commit if disk == candidate else baseline
         if terminal is None:
             _need(not stop_attempted, "BIND_NATIVE_TERMINAL_MISSING")
             _native_progress(initial, _native_sample(
-                _native_db(dependency), commit=commit, now=time.time(),
+                _native_db(dependency), commit=baseline, now=time.time(),
             ))
             return
         if first is not None:
@@ -5263,7 +5591,8 @@ def _bind_native_dependency_locked(
                 current = _native_stability_sample(
                     _native_db(dependency, terminal["session"],
                                previous_publication_id=terminal["publication"]["id"]),
-                    terminal, current, terminal_ended=terminal_ended, commit=commit, now=time.time(),
+                    terminal, current, terminal_ended=terminal_ended, commit=active_commit,
+                    prior_commit=stopped_commit, now=time.time(),
                 )
             except RuntimeError as exc:
                 code = str(exc)
@@ -5276,8 +5605,10 @@ def _bind_native_dependency_locked(
         pending_codes: set[str] = set()
         while time.monotonic() < deadline:
             try:
-                first = _native_successor(_native_db(dependency, terminal["session"]),
-                                          terminal, commit=commit, now=time.time())
+                first = _native_successor(
+                    _native_db(dependency, terminal["session"]), terminal,
+                    commit=active_commit, prior_commit=stopped_commit, now=time.time(),
+                )
                 current = first
                 record("NATIVE_SUCCESSOR_PROVEN", epoch=first)
                 return
@@ -5321,8 +5652,7 @@ def _bind_native_dependency_locked(
             if not stop_attempted:
                 try:
                     _need(_unit_file(owner.unit_path) == prior
-                          and _native_loaded(root, dependency, commit, candidate=False,
-                                             predecessor_pid=pid) == identity,
+                          and loaded_binding(False, pid=pid) == identity,
                           "BIND_NATIVE_PRESTOP_PROCESS_DRIFT")
                     _, timer, _ = _native_retention_read()
                     if timer["ActiveState"] == "inactive":
@@ -5339,11 +5669,12 @@ def _bind_native_dependency_locked(
             return super().reconcile()
 
     actuator = NativeDependencyBindings(
-        component="MARKET_SOURCE", commit=commit, prior_commit=commit,
+        component="MARKET_SOURCE", commit=commit, prior_commit=baseline,
         old=prior, new=candidate, previous_running=True, preflight=preflight,
         loaded_check=check_loaded, signed_check=None, neighbor_check=neighbors_check,
         scope_check=scope_check, stopped_check=stopped,
         dependency_digest=dependency.name, before_stop_check=before_stop,
+        sealed_successor=successor is not None,
     )
 
     def accept() -> None:

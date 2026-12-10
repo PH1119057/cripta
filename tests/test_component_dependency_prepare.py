@@ -1769,6 +1769,19 @@ def test_native_successor_requires_new_epoch_and_exact_stopped_history():
         cursor[4] = new["active"]["last"]
     result = stage._native_successor(new, terminal, commit=commit, now=now)
     assert result["session"] == "2" * 32
+    changed = copy.deepcopy(new)
+    changed["active"]["commit"] = changed["publication"]["commit"] = "b" * 40
+    assert stage._native_successor(
+        changed, terminal, commit="b" * 40, prior_commit=commit, now=now,
+    )["publication"]["commit"] == "b" * 40
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_TERMINAL_GAP"):
+        stage._native_successor(changed, terminal, commit="b" * 40, now=now)
+    assert stage._native_stability_sample(
+        changed, terminal, stage._native_successor(
+            changed, terminal, commit="b" * 40, prior_commit=commit, now=now,
+        ), terminal_ended=new["previous"]["ended"], commit="b" * 40,
+        prior_commit=commit, now=now,
+    )["session"] == "2" * 32
     assert result["publication"]["id"] == 124
     for patch in (
         {"active": {**new["active"], "session": terminal["session"]}},
@@ -1987,6 +2000,47 @@ def _native_request_fixture():
         "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
     }
     return (json.dumps(row, indent=2) + "\n").encode()
+
+
+def test_native_successor_source_archive_retains_abi_and_selected_unit(monkeypatch):
+    from component_release_runtime import market_source_dependency_binding
+
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    root = stage._COMPONENTS / "market_source" / "releases" / baseline
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    legacy = (
+        "[Service]\nUser=cripta\nGroup=cripta\n"
+        "EnvironmentFile=/etc/cripta/release.env\n"
+        f"Environment=PYTHONPATH={root}/src:{root}\n"
+        f"WorkingDirectory={root}\n"
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={baseline} "
+        f"{root}/.venv/bin/python {root}/{stage._NATIVE_ENTRY}\n"
+        f"ReadOnlyPaths={root}\n"
+    ).encode()
+    old_unit = market_source_dependency_binding(legacy, baseline, digest)
+    old_sources = {
+        stage._NATIVE_ENTRY: b"old source", "src/bybit_workbench/__init__.py": b"",
+        **dict.fromkeys(stage._NATIVE_SOURCE_ROOTS[2:], b"unchanged"),
+    }
+    new_sources = {**old_sources, stage._NATIVE_ENTRY: b"new source"}
+    monkeypatch.setattr(stage, "_native_source_archive", lambda *a: new_sources)
+    plan = {"baseline_commit": baseline, "source_commit": commit}
+    files, unit = stage._native_successor_files(
+        plan, b"mixed prior manifest", old_unit, dependency=dependency,
+        git_bytes=lambda *a: b"", prior_sources=old_sources,
+    )
+    manifest = json.loads(files[stage._NATIVE_MANIFEST])
+    assert manifest["changed_sources"] == [stage._NATIVE_ENTRY]
+    assert manifest["prior_manifest_sha256"] == stage.dep.digest(b"mixed prior manifest")
+    assert files["INSTALLED_COMMIT"] == (commit + "\n").encode()
+    assert str(root).encode() not in unit and str(dependency).encode() in unit
+    assert set(manifest["files"]) == set(files) - {stage._NATIVE_MANIFEST}
+    new_sources[stage._NATIVE_SOURCE_ROOTS[2]] = b"changed dependency"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NATIVE_DEPENDENCY_OR_UNIT_CHANGE"):
+        stage._native_successor_files(
+            plan, b"mixed prior manifest", old_unit, dependency=dependency,
+            git_bytes=lambda *a: b"", prior_sources=old_sources,
+        )
 
 
 def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
