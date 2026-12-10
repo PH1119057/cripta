@@ -1,5 +1,6 @@
 import hashlib
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -231,3 +232,67 @@ def test_first_migration_rollback_restores_legacy_without_starting_stopped_timer
     assert adapter.service_file.read_bytes() == adapter.policy.legacy_unit
     assert not manager.active and ('start', adapter.policy.timer) not in manager.calls
     assert not rail.current.exists() and not rail.fence.exists()
+
+def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch):
+    from operations.maintenance.disk_housekeeping import system_backup_binding as H
+
+    root = tmp_path/'maintenance'
+    units = tmp_path/'units'
+    runtime = tmp_path/'runtime'
+    stage = tmp_path/'stage'
+    archive = tmp_path/'legacy'
+    for path in (root, units, runtime, stage, archive):
+        path.mkdir()
+    component = root/H.COMPONENT
+    monkeypatch.setattr(H, 'FENCE', component/'deployment.pending')
+    monkeypatch.setattr(H, 'CURRENT', component/'current')
+    legacy_script = (Path(H.__file__).parent/H.LEGACY_SCRIPT).read_bytes()
+    for path, files in (
+        (units, {H.SERVICE: H.LEGACY_SERVICE, H.TIMER: H.LEGACY_TIMER}),
+        (archive, {H.SERVICE: H.LEGACY_SERVICE, H.TIMER: H.LEGACY_TIMER,
+                   H.LEGACY_SCRIPT: legacy_script}),
+        (stage, {H.SERVICE: H.selected_unit(), H.TIMER: H.LEGACY_TIMER,
+                 H.LEGACY_SCRIPT: legacy_script, 'execution_guard.py': b'fixture guard'}),
+    ):
+        for name, data in files.items():
+            (path/name).write_bytes(data)
+
+    class BackupManager(FakeManager):
+        def show(self, unit, props):
+            if props == ('ActiveState', 'MainPID', 'ControlPID', 'Job'):
+                return {'ActiveState': self.service_state, 'MainPID': '0',
+                        'ControlPID': '0', 'Job': ''}
+            if props == ('ActiveState', 'Job', 'NextElapseUSecRealtime'):
+                due = (datetime.now(UTC)+timedelta(hours=1)).strftime('%a %Y-%m-%d %H:%M:%S UTC')
+                return {'ActiveState': 'active' if self.active else 'inactive',
+                        'Job': '', 'NextElapseUSecRealtime': due}
+            data = super().show(unit, props)
+            if unit == H.SERVICE:
+                data.update(UnitFileState='static', ProtectSystem='no', NoNewPrivileges='no')
+            else:
+                data['UnitFileState'] = 'enabled'
+            return data
+
+    policy = H.policy(stage)
+    manager = BackupManager(units, runtime, policy)
+    adapter = H.BackupTimerAdapter(stage, units, runtime, manager)
+    rail = Rail(root, H.COMPONENT, adapter)
+
+    def manifest(path, commit):
+        return {'commit': commit, 'files': {p.name: {
+            'sha256': hashlib.sha256(p.read_bytes()).hexdigest(), 'mode': 0o444,
+            'uid': os.geteuid(), 'gid': os.getegid()} for p in path.iterdir()}}
+
+    state = rail.install(stage, manifest(stage, 'a'*40),
+                         initial_archive=(archive, manifest(archive, 'b'*40)))
+    assert state['installed'] == 'a'*40 and state['loaded'] is None
+    assert (units/H.SERVICE).read_bytes() == H.selected_unit()
+    assert (units/H.TIMER).read_bytes() == H.LEGACY_TIMER and manager.active
+    assert not rail.fence.exists()
+    assert all(call == ('daemon-reload',) or call[1] == H.TIMER for call in manager.calls)
+    state = rail.rollback()
+    assert state['last_outcome'] == 'INITIAL_BASELINE_RESTORED'
+    assert (units/H.SERVICE).read_bytes() == H.LEGACY_SERVICE
+    assert (units/H.TIMER).read_bytes() == H.LEGACY_TIMER and manager.active
+    assert not rail.fence.exists() and not rail.current.exists()
+    assert all(call == ('daemon-reload',) or call[1] == H.TIMER for call in manager.calls)

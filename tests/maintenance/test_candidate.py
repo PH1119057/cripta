@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 
@@ -238,3 +239,20 @@ def test_missing_new_library_blocks_candidate(evidence, tmp_path):
     with pytest.raises(ReleaseBlocked, match='GIT_PAYLOAD_INCOMPLETE'):
         prepare(evidence.__getitem__, SPEC, COMMIT, PR, RUNS, tmp_path / 'candidate')
     assert not (tmp_path / 'candidate').exists()
+
+def test_nested_payload_keeps_exact_git_provenance(evidence, tmp_path):
+    nested = replace(SPEC, files=tuple((p, 'package/'+name) for p, name in SPEC.files))
+    stage = tmp_path/'nested'
+    result = prepare(evidence.__getitem__, nested, COMMIT, PR, RUNS, stage)
+    assert set(result.manifest['files']) == {name for _, name in nested.files} | {
+        'SOURCE_PROOF.json'}
+    assert all((stage/name).is_file() for _, name in nested.files)
+
+
+@pytest.mark.parametrize('bad', ['../escape', '/escape', 'x//y', 'x/../y', 'SOURCE_PROOF.json/x'])
+def test_nested_payload_rejects_unsafe_paths(evidence, tmp_path, bad):
+    spec = replace(SPEC, files=((SPEC.files[0][0], bad), *SPEC.files[1:]))
+    stage = tmp_path/'invalid'
+    with pytest.raises(ReleaseBlocked, match='INVALID_COMPONENT_PAYLOAD'):
+        prepare(evidence.__getitem__, spec, COMMIT, PR, RUNS, stage)
+    assert not stage.exists()

@@ -1,0 +1,18 @@
+[Unit]
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/system_backup/deployment.pending
+Description=Cripta project, PostgreSQL and configuration backup
+After=postgresql.service data-cripta.mount
+Requires=data-cripta.mount
+
+[Service]
+ExecCondition=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/system_backup/current/execution_guard.py /usr/local/libexec/cripta-maintenance/system_backup/deployment.pending
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -I -S -B /usr/local/libexec/cripta-maintenance/system_backup/current/operations/maintenance/disk_housekeeping/system_backup_job.py
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+PrivateTmp=true
+ProtectHome=true
+ReadWritePaths=/data/cripta/backups
+

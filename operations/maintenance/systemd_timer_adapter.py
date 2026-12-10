@@ -133,6 +133,12 @@ class SystemdTimerAdapter:
         self.drop_file = self.drop_dir / '90-maintenance-fence.conf'
         self.drop_bytes = f'[Unit]\nConditionPathExists=!{policy.fence}\n'.encode()
 
+    def _service_file_states(self) -> tuple[str, ...]:
+        return ('enabled', 'disabled')
+
+    def _service_security(self, service: dict[str, str]) -> bool:
+        return service['ProtectSystem'] == 'strict' and service['NoNewPrivileges'] == 'yes'
+
     def _show(self, *, fenced_timer: bool = False) -> tuple[dict[str, str], dict[str, str]]:
         p = self.policy
         service = self.transport.show(p.service, SERVICE)
@@ -148,9 +154,11 @@ class SystemdTimerAdapter:
             need(values['Id'] == unit and values['LoadState'] == 'loaded'
                  and values['FragmentPath'] == str(path) and values['DropInPaths'] == drop
                  and values['NeedDaemonReload'] == 'no'
-                 and values['UnitFileState'] in ('enabled', 'disabled'), 'SYSTEMD_UNIT_SCOPE_MISMATCH')
+                 and values['UnitFileState'] in (self._service_file_states()
+                     if values is service else ('enabled', 'disabled')),
+                 'SYSTEMD_UNIT_SCOPE_MISMATCH')
         need(service['Type'] == 'oneshot' and service['User'] == p.actor and service['Group'] == p.group
-             and service['ProtectSystem'] == 'strict' and service['NoNewPrivileges'] == 'yes'
+             and self._service_security(service)
              and all(not service[key] for key in ('ExecStartPre', 'ExecStartPost', 'ExecStop',
                                                    'ExecStopPost', 'Environment', 'EnvironmentFiles')),
              'SYSTEMD_ACTOR_OR_EXEC_CONTRACT_MISMATCH')
