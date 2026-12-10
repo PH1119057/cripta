@@ -281,8 +281,9 @@ class BoundGate:
 
     def monitor(self, target: E.HeapTarget) -> None:
         self._identity(target)
-        self.providers.sample_fence(self.admission)
         E.need(self.space is not None, 'HEAP_BOUND_SPACE_REQUIRED')
+        self.space.check()
+        self.providers.sample_fence(self.admission)
         self.space.check()
 
     def after(self, target: E.HeapTarget, evidence: dict[str, Any]) -> None:

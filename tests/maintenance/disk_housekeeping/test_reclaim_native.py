@@ -6,12 +6,8 @@ import pytest
 
 from operations.maintenance.disk_housekeeping import reclaim_executor as E
 from operations.maintenance.disk_housekeeping import reclaim_native as N
-from tests.maintenance.disk_housekeeping.test_reclaim_binding import (
-    FixtureProviders,
-    admission,
-    baseline,
-    screen,
-)
+from operations.maintenance.disk_housekeeping.reclaim_journal import Journal
+from test_reclaim_binding import FixtureProviders, admission, baseline, screen
 
 
 def test_native_unit_is_fixed_and_postgres_only():
@@ -31,8 +27,6 @@ def test_broker_root_journal_and_reject_other_target(tmp_path):
     a = admission()
     root = tmp_path/'journal'
     root.mkdir(mode=0o700)
-    from operations.maintenance.disk_housekeeping.reclaim_journal import Journal
-
     with Journal(root).locked() as journal:
         b = N.RootBroker(a, screen(), FixtureProviders(None), journal)
         assert b.handle({'seq': 1, 'action': 'pending', 'value': None})['value'] == []
@@ -44,10 +38,15 @@ def test_broker_root_journal_and_reject_other_target(tmp_path):
             b.handle({'seq': 2, 'action': 'begin', 'value': {
                 **data, 'baseline': {**baseline(), 'table_oid': 999}}})
         assert not journal.pending()
-        b.handle({'seq': 3, 'action': 'begin', 'value': data})
+        with pytest.raises(E.ReclaimBlocked, match='REQUIRED_PROOFS'):
+            b.handle({'seq': 3, 'action': 'begin', 'value': data})
+        assert not journal.pending()
+        for seq, action in enumerate(('authorization', 'fence', 'archive', 'budget', 'signed'), 4):
+            b.handle({'seq': seq, 'action': action, 'value': None})
+        b.handle({'seq': 9, 'action': 'begin', 'value': data})
         assert journal.pending() == (a.request_id,)
         with pytest.raises(E.ReclaimBlocked, match='ACTION_PHASE'):
-            b.handle({'seq': 4, 'action': 'begin', 'value': data})
+            b.handle({'seq': 10, 'action': 'begin', 'value': data})
         assert journal.pending() == (a.request_id,)
 
 

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
@@ -83,7 +84,8 @@ class Peer:
         E.need(action in ACTIONS, 'HEAP_NATIVE_ACTION')
         self.seq += 1
         send(self.writer, {'seq': self.seq, 'action': action, 'value': value})
-        reply = receive(self.reader, min(self.deadline, time.monotonic()+45))
+        limit = 1.0 if action == 'sample' else 45.0
+        reply = receive(self.reader, min(self.deadline, time.monotonic()+limit))
         E.need(set(reply) == {'seq', 'ok', 'value'} and reply['seq'] == self.seq
                and reply['ok'] is True, 'HEAP_NATIVE_ROOT_GATE')
         return reply['value']
@@ -141,6 +143,9 @@ class RootBroker:
         self.providers, self.journal = providers, journal
         self.seq = 0
         self.attempted = False
+        self.proof: dict | None = None
+        self.budget: B.PeakReview | None = None
+        self.signed: dict | None = None
         self.result: dict | None = None
 
     def handle(self, msg: dict) -> dict:
@@ -153,21 +158,26 @@ class RootBroker:
         p = self.providers
         result: Any = None
         if action == 'authorization' and value is None:
-            a.validate(now=B.datetime.now(B.UTC))
+            a.validate(now=datetime.now(UTC))
             p.verify_authorization(a)
         elif action == 'archive' and value is None and not self.attempted:
             result = p.verify_archive(a)
             E.need(B.digest(result) == a.archive_proof_sha256, 'HEAP_NATIVE_ARCHIVE')
+            self.proof = result
         elif action == 'budget' and value is None and not self.attempted:
-            result = asdict(p.verify_budget(a, self.screen))
+            E.need(self.proof is not None, 'HEAP_NATIVE_ARCHIVE_FIRST')
+            self.budget = p.verify_budget(a, self.screen)
+            self.budget.check(self.screen, self.proof['scratch_rewrite'], a)
+            result = asdict(self.budget)
         elif action == 'fence' and value is None:
             p.verify_fence(a)
         elif action == 'sample' and value is None:
             p.sample_fence(a)
         elif action == 'signed' and value is None:
             result = p.signed_read(a)
-            B.validate_signed(result, B.datetime.now(B.UTC),
+            B.validate_signed(result, datetime.now(UTC),
                               {'MAIN': a.main_identity, 'SUB': a.sub_identity})
+            self.signed = result
         elif action == 'pending' and value is None:
             result = list(self.journal.pending())
         elif action == 'begin' and not self.attempted:
@@ -179,6 +189,11 @@ class RootBroker:
             E.need((original['relation'], original['table_oid'], original['relfilenode'],
                     original['relation_bytes']) == (a.target.relation, a.target.table_oid,
                     a.target.relfilenode, a.target.current_bytes), 'HEAP_NATIVE_INTENT_TARGET')
+            E.need(self.proof is not None and self.budget is not None and self.signed is not None,
+                   'HEAP_NATIVE_REQUIRED_PROOFS')
+            B.validate_signed(self.signed, datetime.now(UTC),
+                              {'MAIN': a.main_identity, 'SUB': a.sub_identity})
+            a.validate(now=datetime.now(UTC))
             p.verify_authorization(a)
             p.verify_fence(a)
             self.journal.begin(a.request_id, a.release, a.sha256, original)
