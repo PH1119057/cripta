@@ -15,10 +15,7 @@ from bybit_workbench.component_compatibility_registry import (
     ResolutionState,
     resolve_receipt_input,
 )
-from bybit_workbench.market_data import entry_publication_reader as reader
 from bybit_workbench.p90_component_contracts import MARKET_PUBLICATION
-from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
-from operations.monitoring import r06_entry_publication_shadow_probe as scope
 
 OBSERVER_MARKET_KIND = "R06_OBSERVER_MARKET_PIN_PARITY"
 LANE = ("ENTRY_OBSERVER", "market-publication")
@@ -121,6 +118,10 @@ def attest_observer_market_input(
     reviewed_sources: Mapping[str, bytes], observed_at: datetime, source_checkout: Path,
 ) -> dict[str, Any]:
     """The caller independently attests the actual provider/consumer artifacts."""
+    from bybit_workbench.market_data import entry_publication_reader as reader
+    from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
+    from operations.monitoring import r06_entry_publication_shadow_probe as scope
+
     identity = _identity(consumer, provider, receipt)
     _need(observed_at.utcoffset() == timedelta(0), "CLOCK")
     _need(set(installed_sources) == set(reviewed_sources) == set(_SOURCE_BLOBS)

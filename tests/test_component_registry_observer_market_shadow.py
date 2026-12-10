@@ -10,6 +10,10 @@ from unittest.mock import Mock
 
 import pytest
 
+from bybit_workbench.market_data import entry_publication_reader as reader
+from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
+from operations.monitoring import r06_entry_publication_shadow_probe as scope
+
 from bybit_workbench.component_compatibility_registry import ActiveSelection
 from bybit_workbench.market_data.entry_publication_reader import (
     EntryPublicationPin,
@@ -59,10 +63,10 @@ def setup(monkeypatch):
         return result
 
     db.execute.side_effect = query
-    monkeypatch.setattr(shadow.scope, "verify_current_entry_plan_scope",
+    monkeypatch.setattr(scope, "verify_current_entry_plan_scope",
                         Mock(return_value=shadow._SYMBOLS))
     compat = Mock(return_value=frozenset({provider.source_commit}))
-    monkeypatch.setattr(shadow.source, "verify_native_producer_code_compatibility", compat)
+    monkeypatch.setattr(source, "verify_native_producer_code_compatibility", compat)
     pin = EntryPublicationPin(
         42, "a"*32, provider.source_commit, NOW,
         {s: {"frame_number": 10, "frame_index": 0, "exchange_sequence": 7, "exec_id": s}
@@ -70,7 +74,7 @@ def setup(monkeypatch):
         {s: {"5": NOW.isoformat(), "15": NOW.isoformat()} for s in shadow._SYMBOLS},
     )
     read_pin = Mock(return_value=pin)
-    monkeypatch.setattr(shadow.reader, "read_entry_publication_pin", read_pin)
+    monkeypatch.setattr(reader, "read_entry_publication_pin", read_pin)
     blobs = {path: (ROOT / path).read_bytes() for path in shadow._SOURCE_BLOBS}
     args = dict(connection=db, consumer=consumer, provider=provider,
                 receipt=dict(plan.receipts)[consumer.component_id],

@@ -14,10 +14,6 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
-from bybit_workbench.account_state_generation import (
-    AccountStateGenerationUnavailable,
-    current_complete_account_state_generation,
-)
 from bybit_workbench.component_compatibility_registry import (
     ComponentRelease,
     ResolutionState,
@@ -77,6 +73,11 @@ def _read_account(connection: Any, component: str) -> dict[str, Any]:
     The historical mode timestamp is evidence, not a new independent TTL
     veto. The ordinary generation-backed admission remains authoritative.
     """
+    from bybit_workbench.account_state_generation import (
+        AccountStateGenerationUnavailable,
+        current_complete_account_state_generation,
+    )
+
     account, connector, symbols = _ROUTES[component]
     try:
         generation = current_complete_account_state_generation(
@@ -179,6 +180,7 @@ def attest_private_account_generation(
     import inspect
 
     from bybit_workbench import account_state_generation as reader
+    from bybit_workbench.account_state_generation import current_complete_account_state_generation
 
     source = inspect.getsourcefile(reader)
     _need(source is not None, "LOADED_READER")

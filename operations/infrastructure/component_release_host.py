@@ -1338,6 +1338,70 @@ def _collect_registry_inventory(
     )
 
 
+def _load_registry_shadow_verifiers(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    """Fixed controller-only verification closure, loaded from exact Git bytes.
+
+    No runtime package search, filesystem creation or child process is needed.
+    Evidence collection remains a separate trusted, least-privilege actor;
+    this loader does not run a database/Exchange/IPC probe or activate a graph.
+    """
+    import types
+
+    closure = Path(__file__).resolve().parent
+    _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None
+          and closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "REGISTRY_SHADOW_CLOSURE")
+    _protected(closure, directory=True)
+    info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _need(all(name in sys.modules for name in (
+        "bybit_workbench.component_compatibility_registry",
+        "component_registry_writer", "component_registry_receipts", "component_registry_backfill",
+    )), "REGISTRY_SHADOW_PREREQUISITE")
+    catalogue = "bybit_workbench.p90_component_contracts"
+    paths = (
+        (catalogue, "src/bybit_workbench/p90_component_contracts.py"),
+        *((name, "operations/infrastructure/" + name + ".py") for name in (
+            "component_registry_health_shadow",
+            "component_registry_account_shadow",
+            "component_registry_r06_shadow",
+            "component_registry_observer_market_shadow",
+            "component_registry_private_proof_shadow",
+            "component_registry_private_proof_endpoint",
+        )),
+    )
+    _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
+    source_check()
+    verified = []
+    for name, path in paths:
+        data = git_bytes("show", reviewed_main + ":" + path)
+        _need(0 < len(data) <= 1024 * 1024, "REGISTRY_SHADOW_MODULE_BOUNDS")
+        origin = "<reviewed:" + reviewed_main + ":" + path + ">"
+        verified.append((name, origin, compile(data, origin, "exec")))
+    source_check()
+    loaded = []
+    try:
+        for name, origin, code in verified:
+            _need(name not in sys.modules, "REGISTRY_SHADOW_PREEXISTING")
+            module = types.ModuleType(name)
+            module.__file__ = origin
+            module.__package__ = name.rpartition(".")[0]
+            sys.modules[name] = module
+            loaded.append(name)
+            exec(code, module.__dict__)
+        source_check()
+        return sys.modules[catalogue]
+    except BaseException:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+        raise
+
+
 def _activate_initial_registry(
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
@@ -1358,21 +1422,9 @@ def _activate_initial_registry(
     adapter = _load_registry_writer(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
-    # Load exact reviewed catalogue inside the same protected controller closure.
-    # A trusted attestor still has to prove each endpoint; it cannot omit lanes.
-    import types
-
-    name = "bybit_workbench.p90_component_contracts"
-    raw = git_bytes("show", reviewed_main + ":src/bybit_workbench/p90_component_contracts.py")
-    _need(name not in sys.modules and 0 < len(raw) <= 1024*1024, "REGISTRY_CATALOGUE")
-    module = types.ModuleType(name)
-    module.__file__ = "<verified-p90-contract-catalogue>"
-    sys.modules[name] = module
-    try:
-        exec(compile(raw, module.__file__, "exec"), module.__dict__)
-    except BaseException:
-        sys.modules.pop(name, None)
-        raise
+    module = _load_registry_shadow_verifiers(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
 
     def checked_attestation(inventory: Any) -> Any:
         evidence = attest(inventory)

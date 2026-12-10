@@ -899,3 +899,146 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
         os.close(fd)
         for name in names:
             sys.modules.pop(name, None)
+
+
+@pytest.fixture
+def registry_shadow_closure(tmp_path, monkeypatch):
+    """Use actual Git candidate files, not stand-in verifier implementations."""
+    import os
+    from types import SimpleNamespace
+
+    from bybit_workbench import component_compatibility_registry  # noqa: F401
+
+    root = Path(host.__file__).resolve().parents[2]
+    state = tmp_path / "state"
+    state.mkdir()
+    closure = state / "component-verified-test"
+    closure.mkdir()
+    lock = tmp_path / "release.lock"
+    lock.touch()
+    main = "a" * 40
+    names = (
+        "bybit_workbench.p90_component_contracts",
+        "component_registry_health_shadow",
+        "component_registry_account_shadow",
+        "component_registry_r06_shadow",
+        "component_registry_observer_market_shadow",
+        "component_registry_private_proof_shadow",
+        "component_registry_private_proof_endpoint",
+    )
+    previous = {name: sys.modules.pop(name, None) for name in names}
+    for name in ("component_registry_writer", "component_registry_receipts",
+                 "component_registry_backfill"):
+        importlib.import_module(name)
+    monkeypatch.setattr(host, "__file__", str(closure / "component_release_host.py"))
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: SimpleNamespace(
+        st_dev=path.stat().st_dev, st_ino=path.stat().st_ino,
+    ))
+    monkeypatch.setattr(host, "_write", lambda *a, **kw: pytest.fail("unexpected write"))
+    monkeypatch.setattr(host.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected child"))
+    reads = []
+    checks = []
+
+    def git(action, spec):
+        assert action == "show" and spec.startswith(main + ":")
+        path = spec.split(":", 1)[1]
+        reads.append(path)
+        return (root / path).read_bytes()
+
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        yield SimpleNamespace(
+            main=main, git=git, check=lambda: checks.append("source"),
+            state=state, closure=closure, lock=lock, fd=fd, names=names,
+            reads=reads, checks=checks,
+        )
+    finally:
+        os.close(fd)
+        for name, module in previous.items():
+            sys.modules.pop(name, None)
+            if module is not None:
+                sys.modules[name] = module
+
+
+def test_registry_shadow_closure_loads_verifiers_without_runtime_imports(
+    registry_shadow_closure, monkeypatch,
+):
+    import builtins
+
+    f = registry_shadow_closure
+    original = builtins.__import__
+
+    def guarded(name, *args, **kwargs):
+        if name.startswith(("bybit_workbench.", "operations.")):
+            assert name in (
+                "bybit_workbench.component_compatibility_registry",
+                "bybit_workbench.p90_component_contracts",
+            ), name
+        assert name != "bybit_workbench"
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", guarded)
+    catalogue = host._load_registry_shadow_verifiers(
+        f.main, f.git, f.check, f.state, f.lock, f.fd,
+    )
+    assert catalogue is sys.modules[f.names[0]]
+    assert len(f.reads) == len(f.names) == 7
+    assert len(set(f.reads)) == 7
+    assert f.checks == ["source"] * 3
+    assert all(sys.modules[name].__file__.startswith("<reviewed:" + f.main + ":")
+               for name in f.names)
+    assert not list(f.closure.iterdir())
+    with pytest.raises(RuntimeError, match="REGISTRY_SHADOW_PREEXISTING"):
+        host._load_registry_shadow_verifiers(
+            f.main, f.git, f.check, f.state, f.lock, f.fd,
+        )
+
+
+@pytest.mark.parametrize("fault", ["missing", "compile", "execution", "source-drift"])
+def test_registry_shadow_closure_fails_before_or_rolls_back_imports(
+    registry_shadow_closure, fault,
+):
+    f = registry_shadow_closure
+
+    def git(action, spec):
+        raw = f.git(action, spec)
+        if spec.endswith("component_registry_private_proof_endpoint.py"):
+            if fault == "missing":
+                return b""
+            if fault == "compile":
+                return b"def broken("
+            if fault == "execution":
+                return b"raise RuntimeError('fixture execution failure')"
+        return raw
+
+    def check():
+        f.check()
+        if fault == "source-drift" and len(f.checks) == 3:
+            raise RuntimeError("fixture source drift")
+
+    with pytest.raises((RuntimeError, SyntaxError)):
+        host._load_registry_shadow_verifiers(
+            f.main, git, check, f.state, f.lock, f.fd,
+        )
+    assert not any(name in sys.modules for name in f.names)
+    assert not list(f.closure.iterdir())
+
+
+def test_registry_shadow_closure_rejects_foreign_lock(
+    registry_shadow_closure, tmp_path,
+):
+    import os
+
+    f = registry_shadow_closure
+    other = tmp_path / "foreign.lock"
+    other.touch()
+    fd = os.open(other, os.O_RDWR)
+    try:
+        with pytest.raises(RuntimeError, match="REGISTRY_LOCK_IDENTITY"):
+            host._load_registry_shadow_verifiers(
+                f.main, f.git, f.check, f.state, f.lock, fd,
+            )
+        assert not f.reads
+    finally:
+        os.close(fd)

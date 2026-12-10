@@ -6,15 +6,16 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bybit_workbench.component_compatibility_registry import ComponentRelease
-from bybit_workbench.p90_r06_directed_input import (
-    DirectedCheckpointBlocked,
-    DirectedCheckpointInput,
-    read_directed_checkpoint,
-)
-from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
+if TYPE_CHECKING:
+    from bybit_workbench.p90_r06_directed_input import DirectedCheckpointInput
+
+# Fixed historical route IDs for initial receipt verification; the live reader
+# separately checks its actual Strategy bundle against this scope.
+MAIN_ID = "p90l90_legacy_main_ltc_inj"
+SUB_ID = "p90l90_legacy_sub_dot_arb_apt"
 
 
 def compare_r06_checkpoint(
@@ -23,6 +24,11 @@ def compare_r06_checkpoint(
     legacy_reader: Callable[..., tuple[str, int, int, int]],
     legacy_blocked: type[Exception], gateway: bool = False,
 ) -> dict[str, Any]:
+    from bybit_workbench.p90_r06_directed_input import (
+        DirectedCheckpointBlocked,
+        read_directed_checkpoint,
+    )
+
     if (connection.execute("SHOW transaction_isolation").fetchone() != ("repeatable read",)
             or connection.execute("SHOW transaction_read_only").fetchone() != ("on",)):
         raise RuntimeError("R06_SHADOW_REQUIRES_ATOMIC_READ_ONLY")
@@ -156,6 +162,8 @@ def attest_initial_r06_batch(
     the Gateway's observed legacy cohort. The draft plan is not an activation.
     """
     from component_registry_receipts import digest, parse
+
+    from bybit_workbench.p90_r06_directed_input import DirectedCheckpointInput
 
     consumers = {"ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"}
     if (set(releases) != consumers | {"ENTRY_OBSERVER"}
@@ -314,6 +322,10 @@ def attest_gateway_baseline_shadow(
     from datetime import UTC, datetime
     from pathlib import Path
 
+    from bybit_workbench.p90_r06_directed_input import (
+        DirectedCheckpointInput,
+        read_directed_checkpoint,
+    )
     from bybit_workbench.universal_entry import r06_financial_promotion as promotion
 
     _baseline_need(set(installed_readers) == set(reviewed_readers) ==
