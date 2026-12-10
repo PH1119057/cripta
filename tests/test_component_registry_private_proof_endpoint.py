@@ -48,7 +48,7 @@ def fixture(monkeypatch, tmp_path, names, hardened):
     pid = 100
     proc = tmp_path / "proc"
     unix_rows = ["Num RefCount Protocol Flags Type St Inode Path"]
-    for i, (unit, account) in enumerate(endpoint._ROUTES.items(), 1):
+    for i, account in enumerate(endpoint._ROUTES.values(), 1):
         unix_rows.append(f"0: 00000002 00000000 00010000 0001 01 {i} "
                          f"@cripta-p90-private-v1-{account}")
     for i, (name, owned_units) in enumerate(units, 1):
