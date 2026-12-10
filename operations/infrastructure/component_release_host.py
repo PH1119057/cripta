@@ -1374,6 +1374,7 @@ def _load_registry_shadow_verifiers(
             "component_registry_private_proof_shadow",
             "component_registry_private_proof_endpoint",
             "component_registry_private_proof_collector",
+            "component_registry_remaining_sources",
         )),
     )
     _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")

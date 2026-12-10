@@ -532,6 +532,8 @@ def build_initial_plan(
     from bybit_workbench.component_compatibility_registry import ActiveSelection
     from component_registry_writer import build_plan
 
+    from component_registry_remaining_sources import require_endpoint_attestation
+
     inventory_digest(inventory)
     releases = tuple(member.release() for member in inventory)
     plan = build_plan(
@@ -541,6 +543,8 @@ def build_initial_plan(
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
     )
+    # A declared COMPATIBLE resolution is not an executable endpoint proof.
+    require_endpoint_attestation(reviewed_lanes)
     verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow,
                                account_shadow, baseline_shadow, private_proof_shadow, inventory)
     from component_registry_observer_market_shadow import (

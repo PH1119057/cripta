@@ -926,6 +926,7 @@ def registry_shadow_closure(tmp_path, monkeypatch):
         "component_registry_private_proof_shadow",
         "component_registry_private_proof_endpoint",
         "component_registry_private_proof_collector",
+        "component_registry_remaining_sources",
     )
     previous = {name: sys.modules.pop(name, None) for name in names}
     for name in ("component_registry_writer", "component_registry_receipts",
@@ -984,8 +985,8 @@ def test_registry_shadow_closure_loads_verifiers_without_runtime_imports(
         f.main, f.git, f.check, f.state, f.lock, f.fd,
     )
     assert catalogue is sys.modules[f.names[0]]
-    assert len(f.reads) == len(f.names) == 8
-    assert len(set(f.reads)) == 8
+    assert len(f.reads) == len(f.names) == 9
+    assert len(set(f.reads)) == 9
     assert f.checks == ["source"] * 3
     assert all(sys.modules[name].__file__.startswith("<reviewed:" + f.main + ":")
                for name in f.names)
