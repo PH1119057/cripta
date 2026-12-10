@@ -129,9 +129,18 @@ def test_pg16_native_scratch_restore(monkeypatch):
         print(f'Native fixture child exit={exc.returncode}')
         if exc.stderr:
             print(exc.stderr.decode(errors='replace')[-4000:])
-        if target.server is not None:
+        for unit in (N.PARENT, target.server):
+            if unit is None:
+                continue
+            state = subprocess.run(
+                ['/usr/bin/systemctl', 'show', unit, '-p', 'LoadState', '-p', 'ActiveState',
+                 '-p', 'SubState', '-p', 'Result', '-p', 'After', '-p', 'Requires',
+                 '-p', 'BindsTo', '-p', 'RequiresMountsFor'],
+                capture_output=True, check=False, timeout=10,
+            )
+            print(f'{unit}: {state.stdout.decode(errors="replace")[-8000:]}')
             journal = subprocess.run(
-                ['/usr/bin/journalctl', '--unit='+target.server, '--no-pager',
+                ['/usr/bin/journalctl', '--unit='+unit, '--no-pager',
                  '--lines=80', '--output=short-monotonic'],
                 capture_output=True, check=False, timeout=10,
             )
@@ -144,3 +153,26 @@ def test_pg16_native_scratch_restore(monkeypatch):
         assert not (data/'postmaster.pid').exists()
         assert not (scratch/'data/postmaster.pid').exists()
         shutil.rmtree(base)
+
+
+def test_stop_collected_native_unit(monkeypatch, tmp_path):
+    target = N.NativeTarget(tmp_path, 0, B.MIN_RESERVE)
+    target.server = 'cripta-backup-restore-'+'a'*32+'.service'
+    replies = iter((subprocess.CompletedProcess([], 5, b'', b'not loaded'),
+                    subprocess.CompletedProcess([], 0,
+                        b'LoadState=not-found\nActiveState=inactive\nMainPID=0\n', b'')))
+    monkeypatch.setattr(N.subprocess, 'run', lambda *args, **kwargs: next(replies))
+    target.stop()
+    assert target.server is None
+
+
+def test_stop_unknown_native_unit_remains_fenced(monkeypatch, tmp_path):
+    target = N.NativeTarget(tmp_path, 0, B.MIN_RESERVE)
+    target.server = 'cripta-backup-restore-'+'b'*32+'.service'
+    replies = iter((subprocess.CompletedProcess([], 5, b'', b'not loaded'),
+                    subprocess.CompletedProcess([], 0,
+                        b'LoadState=loaded\nActiveState=active\nMainPID=42\n', b'')))
+    monkeypatch.setattr(N.subprocess, 'run', lambda *args, **kwargs: next(replies))
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_STOP_UNKNOWN'):
+        target.stop()
+    assert target.server is not None

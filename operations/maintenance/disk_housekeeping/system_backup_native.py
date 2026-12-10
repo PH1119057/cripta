@@ -64,7 +64,7 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
              'InaccessiblePaths=-/run/postgresql -/var/lib/postgresql -/etc/postgresql '
              '-/etc/cripta -/srv/cripta -/data/cripta/backups',
              'ReadWritePaths='+str(scratch), 'WorkingDirectory='+str(scratch),
-             'PartOf='+PARENT, 'BindsTo='+PARENT, 'KillMode=control-group',
+             'PartOf='+PARENT, 'BindsTo='+PARENT, 'After='+PARENT, 'KillMode=control-group',
              'TimeoutStopSec=30s', 'RuntimeMaxSec='+str(seconds)+'s')
     if not wait:
         props += ('KillSignal=SIGINT',)
@@ -148,8 +148,21 @@ class NativeTarget:
 
     def stop(self):
         if self.server is not None:
-            subprocess.run(['/usr/bin/systemctl', 'stop', self.server], check=True,
-                           timeout=45, capture_output=True)
+            stopped = subprocess.run(['/usr/bin/systemctl', 'stop', self.server],
+                                     check=False, timeout=45, capture_output=True)
+            if stopped.returncode != 0:
+                # --collect may unload a failed-to-start transient service.
+                # Accept absence only after the manager proves it and no PID file remains.
+                state = subprocess.run(
+                    ['/usr/bin/systemctl', 'show', self.server, '-p', 'LoadState',
+                     '-p', 'ActiveState', '-p', 'MainPID'],
+                    check=False, timeout=15, capture_output=True,
+                )
+                fields = dict(line.split('=', 1) for line in
+                              state.stdout.decode().splitlines() if '=' in line)
+                B.need(stopped.returncode == 5 and fields == {
+                    'LoadState': 'not-found', 'ActiveState': 'inactive', 'MainPID': '0',
+                }, 'BACKUP_RESTORE_STOP_UNKNOWN')
         B.need(not (self.scratch/'data/postmaster.pid').exists(), 'BACKUP_RESTORE_STOP_UNKNOWN')
         self.server = None
 
