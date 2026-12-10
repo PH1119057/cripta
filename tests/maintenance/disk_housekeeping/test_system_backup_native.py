@@ -293,3 +293,15 @@ def test_space_guard_uses_fresh_available(monkeypatch, tmp_path):
     monkeypatch.setattr(B, 'available', lambda _: 13999)
     with pytest.raises(RuntimeError, match='BACKUP_PEAK_HEADROOM'):
         N.SpaceGuard(tmp_path, peak=11000, reserve=3000, margin=1000)
+
+
+def test_expired_restore_deadline_distinct_from_disk_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(N.time, 'monotonic', lambda: 100.0)
+    monkeypatch.setattr(B, 'available', lambda _: B.MIN_RESERVE+1)
+    target = N.NativeTarget(tmp_path, 99.0, B.MIN_RESERVE)
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_DEADLINE'):
+        target.check()
+    target.deadline = 110.0
+    monkeypatch.setattr(B, 'available', lambda _: B.MIN_RESERVE-1)
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_FREE_RESERVE'):
+        target.check()

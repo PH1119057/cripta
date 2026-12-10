@@ -133,8 +133,8 @@ class NativeTarget:
             B.need(B.directory_matches(self.scratch.parent, parent_fd)
                    and B.directory_matches(self.scratch, child_fd), 'BACKUP_SCRATCH_DRIFT')
         remaining = int(self.deadline-time.monotonic())
-        B.need(remaining > 0 and B.available(self.scratch) >= self.reserve,
-               'BACKUP_RESTORE_BUDGET')
+        B.need(remaining > 0, 'BACKUP_RESTORE_DEADLINE')
+        B.need(B.available(self.scratch) >= self.reserve, 'BACKUP_RESTORE_FREE_RESERVE')
         return remaining
 
     def args(self, tool: str, *args: str) -> list[str]:
@@ -151,7 +151,10 @@ class NativeTarget:
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 yield proc
-                B.need(proc.wait(timeout=15) == 0, 'BACKUP_RESTORE_CHILD_FAILED')
+                code = proc.wait(timeout=15)
+                if code != 0:
+                    self.check()
+                    raise RuntimeError('BACKUP_RESTORE_CHILD_FAILED')
             finally:
                 if proc.poll() is None:
                     if native:
@@ -270,9 +273,13 @@ class NativeTarget:
                                '--set=ON_ERROR_STOP=1', '--single-transaction'), stdin=stream)
 
     def restore(self, dump: Path) -> None:
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('pg_restore')
         with B.open_regular(dump) as stream:
             self.run(self.args('pg_restore', '--dbname=postgres', '--create',
                                '--exit-on-error'), stdin=stream)
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('catalog_validation')
 
     def query(self, sql: str) -> bytes:
         return self.run(self.psql('cripta', sql))
@@ -282,6 +289,8 @@ class NativeTarget:
             return self.run([str(B.PG/'pg_restore'), '--list'], native=False, stdin=stream)
 
     def dump_rows(self, dump: Path, table: tuple[str, str]):
+        if self.space_guard is not None and self.space_guard.stage != 'table_validation':
+            self.space_guard.checkpoint('table_validation')
         schema, name = R.names(*table)
         with B.open_regular(dump) as stream:
             yield from self.stream([str(B.PG/'pg_restore'), '--data-only', '--schema='+schema,
@@ -291,6 +300,8 @@ class NativeTarget:
         return self.stream(self.psql('cripta', sql), native=True)
 
     def restart(self) -> None:
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('restart_validation')
         self.stop()
         self.start()
 

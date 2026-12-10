@@ -69,8 +69,7 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
                and isinstance(reuse['previous_request_id'], str)
                and re.fullmatch(r'[0-9a-f]{32}', reuse['previous_request_id']) is not None
                and reuse['previous_request_id'] != value['request_id'], 'BACKUP_REUSE_IDENTITY')
-    B.need(type(value['schema_version']) is int
-           and value['release'] == commit
+    B.need(value['release'] == commit
            and isinstance(value['request_id'], str)
            and re.fullmatch(r'[0-9a-f]{32}', value['request_id']) is not None,
            'BACKUP_REQUEST_IDENTITY')
@@ -91,7 +90,8 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
            and isinstance(budget['evidence_sha256'], str)
            and re.fullmatch(r'[0-9a-f]{64}', budget['evidence_sha256']) is not None
            and type(value['reserve_bytes']) is int and value['reserve_bytes'] >= B.MIN_RESERVE
-           and type(value['max_seconds']) is int and 60 <= value['max_seconds'] <= B.MAX_REHEARSAL_SECONDS,
+           and type(value['max_seconds']) is int
+           and 60 <= value['max_seconds'] <= B.MAX_REHEARSAL_SECONDS,
            'BACKUP_REQUEST_BUDGET')
     return value
 
