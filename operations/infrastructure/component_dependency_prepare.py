@@ -2585,18 +2585,14 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     return row
 
 
-def _ordinary_successor_source_plan(
+def _ordinary_successor_predecessor(
     plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
-    prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+    prior_manifest: bytes, dependency: Path,
 ) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
-    """Pure common source plan for fixed ordinary sealed owners.
+    """Derive exact installed file layout and prior unit from reviewed Git.
 
-    Validate the actual predecessor closure against its exact Git bytes,
-    including a previous successor rather than only the first legacy bind.
-    The caller must still attest the protected artifact, accepted journal,
-    process, import closure, compatibility and rollback. No new request
-    selector or activation authority is supplied by this function.
-    Entry and the multi-file/special adapters have distinct closure contracts.
+    Pure verification; no selector or activation authority. The caller
+    must independently attest protected files and the loaded process.
     """
     component = plan.get("component")
     _need(isinstance(component, str) and component in _OWNERS
@@ -2617,7 +2613,6 @@ def _ordinary_successor_source_plan(
     _need(dependency == _COMPONENTS / "dependencies" / plan["dependency_digest"],
           "SUCCESSOR_DEPENDENCY")
     prior_root = _COMPONENTS / owner.root_name / "releases" / baseline
-    root = prior_root.parent / commit
     old = json.loads(prior_manifest)
     _need(isinstance(old, dict), "SUCCESSOR_PRIOR_MANIFEST")
     local = old.get("local_sources", {})
@@ -2626,7 +2621,6 @@ def _ordinary_successor_source_plan(
     repeated = old.get("rollback") == "SEALED_PREDECESSOR"
     prior_owner = candidate_owner if repeated else owner
     _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
-          and dep.digest(prior_unit) == plan["prior_unit_sha256"]
           and type(old.get("schema")) is int and old["schema"] == 1
           and old.get("component") == owner.component
           and old.get("source_commit") == baseline
@@ -2641,16 +2635,41 @@ def _ordinary_successor_source_plan(
               "SUCCESSOR_PRIOR_LINEAGE")
     prior_entry = git_bytes("show", baseline + ":" + owner.entry)
     _need(dep.digest(prior_entry) == old.get("source_sha256"), "SUCCESSOR_PRIOR_ENTRY")
-    for name in prior_owner.local_sources:
-        _need(dep.digest(git_bytes("show", baseline + ":" + name))
-              == local[name], "SUCCESSOR_PRIOR_SOURCE")
+    sources = {name: git_bytes("show", baseline + ":" + name)
+               for name in prior_owner.local_sources}
+    _need(all(dep.digest(data) == local[name] for name, data in sources.items())
+          and owner.script_name not in sources, "SUCCESSOR_PRIOR_SOURCE")
     # The management unit fixture belongs to the reviewed controller, not
     # the independently pinned executable source. Initial binding fixtures
     # may have been added after the installed worker's source commit.
     template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
+    unit = owner_binding(prior_owner, template, prior_root, dependency)
     _need((repeated or dep.digest(template) == old.get("prior_unit_sha256"))
-          and owner_binding(prior_owner, template, prior_root, dependency) == prior_unit,
-          "SUCCESSOR_UNIT_CONTRACT")
+          and dep.digest(unit) == plan["prior_unit_sha256"], "SUCCESSOR_UNIT_CONTRACT")
+    return prior_owner, prior_root, {
+        owner.script_name: prior_entry, **sources, "COMPONENT_MANIFEST.json": prior_manifest,
+    }, unit
+
+
+def _ordinary_successor_source_plan(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
+    """Pure common source plan; no new selector or activation authority."""
+    _need(dep.digest(prior_unit) == plan.get("prior_unit_sha256"), "SUCCESSOR_PRIOR_MANIFEST")
+    prior_owner, prior_root, prior_files, expected_unit = _ordinary_successor_predecessor(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, dependency=dependency,
+    )
+    _need(prior_unit == expected_unit, "SUCCESSOR_UNIT_CONTRACT")
+    owner = _OWNERS[prior_owner.component]
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    root = prior_root.parent / commit
+    local = json.loads(prior_manifest).get("local_sources", {})
+    prior_entry = prior_files[owner.script_name]
+    candidate_owner = (_successor_owner(owner)
+                       if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else owner)
+    template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     entry = git_bytes("show", commit + ":" + owner.entry)
     sources = {name: git_bytes("show", commit + ":" + name)
                for name in candidate_owner.local_sources}
@@ -3135,11 +3154,13 @@ def prepare_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
         )
-        for name in (old_owner.entry, *old_owner.local_sources):
-            path = old_root / name
-            _protected(path)
-            _need(path.read_bytes() == git_bytes("show", plan["baseline_commit"] + ":" + name),
-                  "SUCCESSOR_INSTALLED_SOURCE")
+        prior_owner, prior_root, prior_files, expected_unit = _ordinary_successor_predecessor(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, dependency=dependency,
+        )
+        _need(prior_root == old_root and expected_unit == prior_unit,
+              "SUCCESSOR_PREDECESSOR_DRIFT")
+        _sealed_successor_files(old_root, prior_files)
         initial = _binding_unit(old_owner)
         pid = int(initial["MainPID"])
         _need(pid > 0 and initial["ActiveState"] == "active"
@@ -3153,8 +3174,8 @@ def prepare_sealed_successor(
               and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
         dep.verify_loaded(dependency, pid)
         _stage_sealed_successor_files(root, files)
-        _binding_import(old_owner, dependency / dep._LAUNCHER,
-                        old_root / old_owner.script_name, dependency)
+        _binding_import(prior_owner, dependency / dep._LAUNCHER,
+                        old_root / prior_owner.script_name, dependency)
         _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
         source_check()
         _need(_binding_unit(old_owner) == initial
@@ -3841,17 +3862,16 @@ def activate_sealed_successor(
         old_manifest_path = old_root / "COMPONENT_MANIFEST.json"
         _protected(old_manifest_path)
         prior_manifest = old_manifest_path.read_bytes()
-        template = git_bytes("show", baseline + ":" + old_owner.prior_fixture)
-        prior_unit = owner_binding(old_owner, template, old_root, dependency)
+        prior_owner, prior_root, prior_files, prior_unit = _ordinary_successor_predecessor(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, dependency=dependency,
+        )
+        _need(prior_root == old_root, "SUCCESSOR_PREDECESSOR_DRIFT")
         owner, root, files, candidate_unit = sealed_successor_plan(
             prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
         )
-        _sealed_successor_files(old_root, {
-            "COMPONENT_MANIFEST.json": prior_manifest,
-            **{name: git_bytes("show", baseline + ":" + name)
-               for name in (old_owner.entry, *old_owner.local_sources)},
-        })
+        _sealed_successor_files(old_root, prior_files)
         _sealed_successor_files(root, files)
         receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
         _protected(receipt_path)
@@ -4036,8 +4056,8 @@ def activate_sealed_successor(
                                     old_root / old_owner.script_name, old_owner.argv)
               and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
         dep.verify_loaded(dependency, pid)
-        _binding_import(old_owner, dependency / dep._LAUNCHER,
-                        old_root / old_owner.script_name, dependency)
+        _binding_import(prior_owner, dependency / dep._LAUNCHER,
+                        old_root / prior_owner.script_name, dependency)
         _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
         prior_status = _next_monitor_status(old_owner)
         release = prior_status.get("release")

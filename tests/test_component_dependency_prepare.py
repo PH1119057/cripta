@@ -1921,6 +1921,27 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
             prior_unit=old_unit, dependency=dependency,
         )
 
+    def predecessor(old_commit, new_commit, old_manifest, old_unit):
+        return stage._ordinary_successor_predecessor(
+            {
+                "component": component, "baseline_commit": old_commit,
+                "source_commit": new_commit, "dependency_digest": dependency.name,
+                "prior_manifest_sha256": stage.dep.digest(old_manifest),
+                "prior_unit_sha256": stage.dep.digest(old_unit),
+            },
+            reviewed_main=main, git_bytes=git, prior_manifest=old_manifest,
+            dependency=dependency,
+        )
+
+    prior_owner, prior_root, prior_files, prior_unit = predecessor(
+        baseline, first, manifest, unit,
+    )
+    assert prior_owner == owner and prior_root == old_root and prior_unit == unit
+    assert set(prior_files) == {owner.script_name, *owner.local_sources, "COMPONENT_MANIFEST.json"}
+    assert prior_files[owner.script_name] == prior[owner.entry]
+    if not owner.nested_entry:
+        assert owner.entry not in prior_files
+
     selected, root, files, candidate = plan(baseline, first, manifest, unit)
     assert root == old_root.parent / first
     assert set(files) == {owner.script_name, *selected.local_sources, "COMPONENT_MANIFEST.json"}
@@ -1928,6 +1949,11 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
     assert str(old_root).encode() not in candidate
     new_manifest = files["COMPONENT_MANIFEST.json"]
     assert json.loads(new_manifest)["source_commit"] == first
+    repeated_owner, repeated_root, repeated_files, repeated_unit = predecessor(
+        first, second, new_manifest, candidate,
+    )
+    assert repeated_owner == selected and repeated_root == root
+    assert repeated_files == files and repeated_unit == candidate
     _, newer_root, newer_files, newer_unit = plan(first, second, new_manifest, candidate)
     assert newer_root == old_root.parent / second
     assert newer_files[owner.script_name] == again[owner.entry]
