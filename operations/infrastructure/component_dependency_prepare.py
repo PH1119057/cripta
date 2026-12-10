@@ -1926,6 +1926,23 @@ def _entry_health_sample(row: dict[str, Any], *, account: str, connector: str,
     return value
 
 
+def _entry_successor_health(
+    owner: BindingOwner, root: Path, dependency: Path, pid: int, *,
+    expected_connector: str | None = None,
+) -> str:
+    """Fresh account-local technical proof; never financial readiness or ARM."""
+    _need(owner.component in _TRADING_ENTRY_OWNERS, "SUCCESSOR_ENTRY_OWNER")
+    account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
+    row = _entry_db(dependency, account)
+    connector = row.get("account_connector_id", "")
+    _need(expected_connector is None or connector == expected_connector,
+          "SUCCESSOR_ENTRY_CONNECTOR_DRIFT")
+    _entry_health_sample(row, account=account, connector=connector, commit=root.name,
+                         started=time.time() - 10, previous=0)
+    _entry_loaded(owner, pid, root, root.name, connector, dependency=dependency)
+    return connector
+
+
 def _entry_loaded(owner: BindingOwner, pid: int, root: Path, commit: str,
                   connector: str, *, dependency: Path | None) -> None:
     from component_release_host import _loaded
@@ -3239,6 +3256,8 @@ def prepare_sealed_successor(
                                     old_root / old_owner.script_name, old_owner.argv)
               and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
         dep.verify_loaded(dependency, pid)
+        connector = (_entry_successor_health(prior_owner, old_root, dependency, pid)
+                     if old_owner.component in _TRADING_ENTRY_OWNERS else None)
         _stage_sealed_successor_files(root, files)
         _binding_import(prior_owner, dependency / dep._LAUNCHER,
                         old_root / prior_owner.script_name, dependency)
@@ -3248,6 +3267,9 @@ def prepare_sealed_successor(
               and _unit_file(old_owner.unit_path) == prior_unit,
               "SUCCESSOR_PRIOR_DRIFT")
         dep.verify_loaded(dependency, pid)
+        if connector is not None:
+            _entry_successor_health(prior_owner, old_root, dependency, pid,
+                                    expected_connector=connector)
         return _persist_successor_preparation(
             state_root, raw, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=pid,
@@ -6425,19 +6447,25 @@ def _ordinary_successor_activate_locked(
         verify_checkpoint()
         last = events[-1]
         _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
-        if last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED":
+        if last.get("phase") in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_ROLLBACK_VERIFIED"):
+            accepted = last["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+            selected_root, selected_unit, selected_commit = (
+                (root, candidate_unit, commit) if accepted else (old_root, prior_unit, baseline)
+            )
             evidence = last.get("evidence", {})
             _need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True
                   and evidence.get("neighbors_unchanged") is True
-                  and evidence.get("source_commit") == commit
+                  and evidence.get("source_commit") == selected_commit
                   and evidence.get("dependency_digest") == dependency.name,
                   "SUCCESSOR_ACCEPTED_RECEIPT")
-            _need(_ordinary_successor_live(owner, root, dependency, candidate_unit, template) > 0,
-                  "SUCCESSOR_ACCEPTED_RUNTIME_DRIFT")
-            return "COMPONENT_ALREADY_ACCEPTED"
-        if last.get("phase") == "SUCCESSOR_ROLLBACK_VERIFIED":
-            _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template) > 0,
-                  "SUCCESSOR_ROLLBACK_RUNTIME_DRIFT")
+            pid = _ordinary_successor_live(owner, selected_root, dependency, selected_unit, template)
+            _need(pid > 0, "SUCCESSOR_ACCEPTED_RUNTIME_DRIFT")
+            if owner.component in _TRADING_ENTRY_OWNERS:
+                health = json.loads(baseline_files["entry_health_baseline.json"])
+                _entry_successor_health(owner, selected_root, dependency, pid,
+                                        expected_connector=health["account_connector_id"])
+            if accepted:
+                return "COMPONENT_ALREADY_ACCEPTED"
             raise RuntimeError("SUCCESSOR_ROLLED_BACK")
         # A recorded start may have completed before the controller crashed.
         # Reconcile only the running, exact selected generation. No start,

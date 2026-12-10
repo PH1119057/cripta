@@ -505,8 +505,16 @@ def test_shared_binding_behavior_requires_runtime_and_neighbor_proof(monkeypatch
     assert neighbors.call_count == 1
 
 
-def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monkeypatch):
-    owner = stage._OWNERS["UNIVERSAL_EXIT_SHADOW"]
+@pytest.mark.parametrize("component", ["UNIVERSAL_EXIT_SHADOW", "ENTRY_MAIN", "ENTRY_SUB"])
+def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monkeypatch, component):
+    from dataclasses import replace
+
+    owner = stage._OWNERS[component]
+    is_entry = component in stage._TRADING_ENTRY_OWNERS
+    if is_entry:
+        owner = replace(owner, local_sources=("src/bybit_workbench/__init__.py",))
+    entry_loaded = Mock()
+    monkeypatch.setattr(stage, "_entry_loaded", entry_loaded)
     baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
     old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
     root = old_root.parent / commit
@@ -521,7 +529,7 @@ def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monke
                 "open_position_processing": "NOT_CLAIMED_HERE"}
 
     capture = Mock(return_value=stage._BindingBehavior(
-        {}, "", "", None, {"baseline.json": b"baseline"}, behavior_accept,
+        {}, "", "ac-" + "f" * 32, None, {"baseline.json": b"baseline"}, behavior_accept,
     ))
     monkeypatch.setattr(stage, "_ordinary_successor_live", live)
     monkeypatch.setattr(stage, "_capture_binding_behavior", capture)
@@ -538,9 +546,47 @@ def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monke
         old_root, root, root, old_root, old_root,
     ]
     assert neighbors.call_count == 4
+    if is_entry:
+        assert [(call.args[2], call.args[3]) for call in entry_loaded.call_args_list] == [
+            (root, commit), (root, commit), (old_root, baseline), (old_root, baseline),
+        ]
+        assert all(call.args[4] == "ac-" + "f" * 32
+                   and call.kwargs["dependency"] == dependency
+                   for call in entry_loaded.call_args_list)
+    else:
+        entry_loaded.assert_not_called()
     live.return_value = 100
     with pytest.raises(AssertionError):
         accept(True)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_successor_health_keeps_exact_account_connector_and_generation(
+    monkeypatch, tmp_path, component,
+):
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    account = stage._TRADING_SUB if component == "ENTRY_SUB" else stage._TRADING_MAIN
+    other = stage._TRADING_MAIN if component == "ENTRY_SUB" else stage._TRADING_SUB
+    root = tmp_path / ("a" * 40)
+    connector = "ac-" + "c" * 32
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    health = {"trading_account_id": account, "account_connector_id": connector,
+              "release_commit": root.name, "state": "BLOCKED", "detail": "NOT_READY",
+              "observed": 99.0, "updated": 99.5}
+    db = Mock(return_value=health)
+    loaded = Mock()
+    monkeypatch.setattr(stage, "_entry_db", db)
+    monkeypatch.setattr(stage, "_entry_loaded", loaded)
+    assert stage._entry_successor_health(owner, root, tmp_path, 99) == connector
+    db.assert_called_once_with(tmp_path, account)
+    loaded.assert_called_once_with(owner, 99, root, root.name, connector, dependency=tmp_path)
+    for drift in ({"trading_account_id": other}, {"release_commit": "b" * 40},
+                  {"observed": 70.0}, {"account_connector_id": "ac-" + "d" * 32}):
+        db.return_value = {**health, **drift}
+        with pytest.raises(RuntimeError, match="(?:BIND_ENTRY_HEALTH|SUCCESSOR_ENTRY_CONNECTOR)"):
+            stage._entry_successor_health(owner, root, tmp_path, 99,
+                                          expected_connector=connector)
+    assert loaded.call_count == 1
 
 
 def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monkeypatch):
