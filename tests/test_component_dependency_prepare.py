@@ -1903,7 +1903,11 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
             assert args[1] == "--is-ancestor"
             return b""
         ref, name = args[1].split(":", 1)
-        return template if name == owner.prior_fixture else trees[ref][name]
+        if name == owner.prior_fixture:
+            # Installed source may predate the management fixture entirely.
+            assert ref == main
+            return template
+        return trees[ref][name]
 
     def plan(old_commit, new_commit, old_manifest, old_unit, **changes):
         return stage._ordinary_successor_source_plan(

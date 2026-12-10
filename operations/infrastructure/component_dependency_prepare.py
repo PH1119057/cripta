@@ -2644,10 +2644,12 @@ def _ordinary_successor_source_plan(
     for name in prior_owner.local_sources:
         _need(dep.digest(git_bytes("show", baseline + ":" + name))
               == local[name], "SUCCESSOR_PRIOR_SOURCE")
-    template = git_bytes("show", baseline + ":" + owner.prior_fixture)
+    # The management unit fixture belongs to the reviewed controller, not
+    # the independently pinned executable source. Initial binding fixtures
+    # may have been added after the installed worker's source commit.
+    template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     _need((repeated or dep.digest(template) == old.get("prior_unit_sha256"))
-          and owner_binding(prior_owner, template, prior_root, dependency) == prior_unit
-          and git_bytes("show", commit + ":" + owner.prior_fixture) == template,
+          and owner_binding(prior_owner, template, prior_root, dependency) == prior_unit,
           "SUCCESSOR_UNIT_CONTRACT")
     entry = git_bytes("show", commit + ":" + owner.entry)
     sources = {name: git_bytes("show", commit + ":" + name)
