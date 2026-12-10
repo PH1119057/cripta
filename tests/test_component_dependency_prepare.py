@@ -505,6 +505,44 @@ def test_shared_binding_behavior_requires_runtime_and_neighbor_proof(monkeypatch
     assert neighbors.call_count == 1
 
 
+def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monkeypatch):
+    owner = stage._OWNERS["UNIVERSAL_EXIT_SHADOW"]
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    root = old_root.parent / commit
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    live = Mock(return_value=99)
+    neighbors = Mock()
+
+    def behavior_accept(new, started, runtime, check_neighbors):
+        assert runtime() == 99
+        check_neighbors()
+        return {"pid": 99, "samples": 3, "seconds": 30,
+                "open_position_processing": "NOT_CLAIMED_HERE"}
+
+    capture = Mock(return_value=stage._BindingBehavior(
+        {}, "", "", None, {"baseline.json": b"baseline"}, behavior_accept,
+    ))
+    monkeypatch.setattr(stage, "_ordinary_successor_live", live)
+    monkeypatch.setattr(stage, "_capture_binding_behavior", capture)
+    files, accept = stage._ordinary_successor_behavior(
+        owner, old_root=old_root, root=root, dependency=dependency,
+        prior_pid=99, prior_unit=b"prior", candidate_unit=b"candidate",
+        template=b"legacy", commit=commit, baseline=baseline, check_neighbors=neighbors,
+    )
+    assert files == {"baseline.json": b"baseline"}
+    assert capture.call_args.kwargs["sealed_prior_root"] == old_root
+    assert accept(True)["source_commit"] == commit
+    assert accept(False)["source_commit"] == baseline
+    assert [call.args[1] for call in live.call_args_list] == [
+        old_root, root, root, old_root, old_root,
+    ]
+    assert neighbors.call_count == 4
+    live.return_value = 100
+    with pytest.raises(AssertionError):
+        accept(True)
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",

@@ -5972,6 +5972,76 @@ def _capture_binding_behavior(
     )
 
 
+
+def _ordinary_successor_live(
+    owner: BindingOwner, root: Path, dependency: Path, expected: bytes, template: bytes,
+) -> int:
+    """Independently verify the selected sealed owner, not a legacy runtime."""
+    current = _binding_unit(owner)
+    _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+          and current["FragmentPath"] == str(owner.unit_path)
+          and _unit_bytes(owner, template) == expected, "SUCCESSOR_RUNTIME_DRIFT")
+    if current["ActiveState"] != "active" or current["SubState"] != "running":
+        return 0
+    pid = int(current["MainPID"])
+    _need(pid > 0, "SUCCESSOR_PID_DRIFT")
+    proc = Path("/proc") / str(pid)
+    _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                root / owner.script_name, owner.argv)
+          and (proc / "cwd").resolve() == root, "SUCCESSOR_RUNTIME_LOADED")
+    dep.verify_loaded(dependency, pid)
+    return pid
+
+
+def _ordinary_successor_behavior(
+    owner: BindingOwner, *, old_root: Path, root: Path, dependency: Path,
+    prior_pid: int, prior_unit: bytes, candidate_unit: bytes, template: bytes,
+    commit: str, baseline: str, check_neighbors: Callable[[], None],
+) -> tuple[dict[str, bytes], Callable[[bool], dict[str, Any]]]:
+    """Bind the existing behavioral adapter to the two immutable generations.
+
+    No schema mutation, no legacy rollback and no general owner selection.
+    The outer release transaction still owns admission, durable backup,
+    compatibility, reconciliation and the physical stop/switch/start gate.
+    """
+    registered = _OWNERS.get(owner.component)
+    _need(registered == owner and owner.component not in _TRADING_ENTRY_OWNERS
+          and owner.component not in _RESEARCH_OWNERS
+          and owner.component not in _SUCCESSOR_ADDITIONAL_SOURCES,
+          "SUCCESSOR_BEHAVIOR_OWNER")
+    _need(old_root == _COMPONENTS / owner.root_name / "releases" / baseline
+          and root == old_root.parent / commit and root != old_root,
+          "SUCCESSOR_BEHAVIOR_ROOT")
+    _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template)
+          == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS")
+    behavior = _capture_binding_behavior(
+        owner, dependency=dependency, prior_pid=prior_pid, root=root,
+        legacy=old_root, commit=commit, plan={}, sealed_prior_root=old_root,
+    )
+
+    def accept(new: bool) -> dict[str, Any]:
+        selected_root, selected_unit, selected_commit = (
+            (root, candidate_unit, commit) if new else (old_root, prior_unit, baseline)
+        )
+        evidence = behavior.accept(
+            new, time.time(), lambda: _ordinary_successor_live(
+                owner, selected_root, dependency, selected_unit, template,
+            ), check_neighbors,
+        )
+        _need(type(evidence.get("pid")) is int and evidence["pid"] > 0
+              and _ordinary_successor_live(
+                  owner, selected_root, dependency, selected_unit, template,
+              ) == evidence["pid"], "SUCCESSOR_BEHAVIOR_PID_DRIFT")
+        check_neighbors()
+        # These are the existing per-owner technical acceptance predicates.
+        # NOT_EXERCISED financial/position/event scenarios remain in evidence.
+        return {**evidence, "source_commit": selected_commit,
+                "dependency_digest": dependency.name,
+                "runtime_behavior_verified": True, "neighbors_unchanged": True}
+
+    return behavior.baseline_files, accept
+
+
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                             source_check: Callable[[], None], state_root: Path,
                             backup_root: Path, dependency: Path) -> str:
