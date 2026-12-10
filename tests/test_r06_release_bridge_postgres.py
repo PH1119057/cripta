@@ -454,3 +454,87 @@ def test_real_pg_confirmed_seed_first_second_and_future_rows(db):
                   'WHERE timeframe=%s AND closed_at=%s', ('5', at-timedelta(minutes=5)))
     with pytest.raises(RuntimeError, match='GAP'):
         read_pinned_closed_seed(runtime, pin=pin, symbol='LTCUSDT', required_counts={'5': 2})
+
+
+@pytest.mark.parametrize("fail_second_bridge", (False, True))
+def test_sealed_missing_predecessor_and_dual_bridge_share_one_pg_transaction(
+    db, monkeypatch, tmp_path, fail_second_bridge,
+):
+    """Actual PG16 rollback of registration+bridge; fixture models legacy registrar."""
+    import ast
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    import component_release_observer as adapter
+
+    admin, runtime, _ = db
+    old = "a"*40
+    root = tmp_path / TARGET
+    root.mkdir()
+    (tmp_path / old).mkdir()
+    admin.execute("UPDATE strategy_entry.p90_scoped_native_consumer_checkpoints "
+                  "SET consumer_release_commit=%s", (old,))
+    admin.execute("CREATE TABLE strategy_entry.test_release_attestations "
+                  "(release text PRIMARY KEY, digest text NOT NULL)")
+    admin.execute("INSERT INTO strategy_entry.test_release_attestations VALUES (%s,%s)",
+                  (PRODUCER, adapter.retained.DIGEST))
+    admin.execute("GRANT SELECT,INSERT ON strategy_entry.test_release_attestations TO cripta")
+
+    def registered(connection):
+        return frozenset(r[0] for r in connection.execute(
+            "SELECT release FROM strategy_entry.test_release_attestations"
+        ).fetchall())
+
+    def inspect(connection, *, loaded_commit, **_kw):
+        approved = registered(connection)
+        assert loaded_commit in approved
+        return SimpleNamespace(approved_producers=approved)
+
+    def register(connection, *, loaded_commit, current_root, **_kw):
+        assert current_root.name == loaded_commit
+        assert connection.execute("SHOW transaction_isolation").fetchone() == ("serializable",)
+        connection.execute("INSERT INTO strategy_entry.test_release_attestations VALUES (%s,%s)",
+                           (loaded_commit, adapter.retained.DIGEST))
+
+    # Execute the exact generated child's predecessor-registration function,
+    # while substituting fixture attestations (not a claim of full legacy replay).
+    node = next(n for n in ast.parse(adapter._ADOPTION_BODY).body
+                if isinstance(n, ast.FunctionDef) and n.name == "_register_missing_predecessor")
+    namespace = {
+        "sys": SimpleNamespace(flags=SimpleNamespace(no_site=True, safe_path=True)),
+        "Path": Path, "consumer_contract_digest": lambda _: adapter.retained.DIGEST,
+        "inspect_real_source_identity": inspect, "register_real_source_compatibility": register,
+    }
+    exec(compile(ast.Module(body=[node], type_ignores=[]), "<sealed-predecessor>", "exec"),
+         namespace)
+    recover = namespace["_register_missing_predecessor"]
+    plan = {"schema_version": 4, "register_missing_prior": True, "baseline": old,
+            "payload": TARGET, "producer": PRODUCER, "digest": adapter.retained.DIGEST}
+    cursors = [{"consumer_release_commit": old}, {"consumer_release_commit": old}]
+    monkeypatch.setattr(mod, "_approved_release_set",
+                        lambda connection, **_kw: registered(connection))
+    before = snapshot(runtime)
+
+    if fail_second_bridge:
+        admin.execute("ALTER TABLE strategy_entry.p90_r06_checkpoint_release_bridges "
+                      "ADD CHECK(strategy_id <> 'p90l90_legacy_sub_dot_arb_apt')")
+
+    def operation():
+        with runtime.transaction():
+            runtime.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ WRITE")
+            recover(runtime, plan, root, (), "epoch", cursors)
+            register(runtime, loaded_commit=TARGET, current_root=root)
+            adopt(runtime)
+
+    if fail_second_bridge:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            operation()
+        assert registered(runtime) == frozenset({PRODUCER})
+        assert releases(runtime) == [(old,)]
+        assert audit_count(runtime) == (0,)
+    else:
+        operation()
+        assert registered(runtime) == frozenset({PRODUCER, old, TARGET})
+        assert releases(runtime) == [(TARGET,)]
+        assert audit_count(runtime) == (2,)
+    assert snapshot(runtime) == before
