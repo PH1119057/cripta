@@ -376,3 +376,148 @@ def test_reuse_budget_excludes_already_allocated_archive_but_not_reserve():
     with pytest.raises(RuntimeError, match='BACKUP_BUDGET_EVIDENCE_IDENTITY'):
         Q.check_budget(value, evidence, database_bytes=1000,
                        previous_archive_bytes=1000, now=NOW)
+
+
+
+def test_file_start_is_short_durable_and_single_attempt(job_fixture, monkeypatch):
+    root, dest, data, calls = job_fixture
+    digest = Q.sha(data)
+    identity = {'release': COMMIT, 'database_request_id': 'b'*32,
+                'database_request_sha256': digest, 'candidate': '.candidate-20261210T051747Z',
+                'database_receipt_sha256': 'a'*64, 'candidate_receipt_sha256': 'd'*64}
+    terminal = root/'history'/('file-rehearsal-'+'b'*32+'.json')
+    monkeypatch.setattr(J, 'file_state', lambda *_: (identity, terminal))
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *_: None)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+    result = J.start_files(dest, digest)
+    assert result['status'] == 'FILE_RESTORE_START_REQUESTED'
+    assert (root/J.FILE_START).exists() and not (root/J.FILE_CLAIM).exists()
+    assert calls == [('start', '--no-block', J.N.PARENT)]
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_REHEARSAL_PENDING'):
+        J.start_files(dest, digest)
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_REHEARSAL_PENDING'):
+        J.controls(dest, 'authorize', digest)
+
+    def restore(*args, **kwargs):
+        assert (root/J.FILE_CLAIM).exists() and not (root/J.FILE_START).exists()
+        return {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED', 'receipt': 'files-fixture.json',
+                'receipt_sha256': 'e'*64, 'rotation_authorized': False,
+                'full_server_restore': False}
+
+    monkeypatch.setattr(J, 'file_rehearsal', restore)
+    assert J.dispatch(dest)['status'] == 'ARCHIVE_FILE_RESTORE_VERIFIED'
+    assert json.loads(terminal.read_bytes())['receipt_sha256'] == 'e'*64
+    assert not any((root/n).exists() for n in (J.FILE_START, J.FILE_CLAIM))
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_REQUEST_ALREADY_CONSUMED'):
+        J.start_files(dest, digest)
+
+
+def test_file_worker_failure_fences_next_start(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    digest = Q.sha(data)
+    identity = {'release': COMMIT, 'database_request_sha256': digest}
+    terminal = root/'history'/'fixture.json'
+    monkeypatch.setattr(J, 'file_state', lambda *_: (identity, terminal))
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *_: None)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+    J.start_files(dest, digest)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('FIXTURE_FILE_FAILURE')
+
+    monkeypatch.setattr(J, 'file_rehearsal', fail)
+    with pytest.raises(RuntimeError, match='FIXTURE_FILE_FAILURE'):
+        J.dispatch(dest)
+    assert (root/J.FILE_CLAIM).exists() and not terminal.exists()
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_CLAIM_RECONCILIATION_REQUIRED'):
+        J.dispatch(dest)
+
+
+def test_expired_file_intent_does_not_run(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    digest = Q.sha(data)
+    identity = {'release': COMMIT, 'database_request_sha256': digest}
+    terminal = root/'history'/'fixture.json'
+    monkeypatch.setattr(J, 'file_state', lambda *_: (identity, terminal))
+    (root/J.FILE_START).write_bytes(raw({**identity,
+        'not_after_utc': (datetime.now(UTC)-timedelta(seconds=1)).isoformat()}))
+    monkeypatch.setattr(J, 'file_rehearsal', lambda *a, **k: pytest.fail('unexpected restore'))
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_REQUEST_EXPIRED'):
+        J.dispatch(dest)
+    assert (root/J.FILE_START).exists() and not (root/J.FILE_CLAIM).exists()
+
+
+
+def heap_plan(now=NOW):
+    return {'schema_version': 1, 'release': COMMIT, 'request_id': 'd'*32,
+            'relation': J.N.HEAP_RELATION,
+            'not_after_utc': (now+timedelta(minutes=5)).isoformat()}
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('schema_version', True), ('release', 'd'*40), ('relation', 'runtime.position_mode_states'),
+    ('request_id', '../escape'), ('not_after_utc', '2026-12-09T00:00:00+00:00'),
+])
+def test_heap_request_exact_scope(field, bad):
+    value = heap_plan()
+    value[field] = bad
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_REQUEST'):
+        J.heap_request(raw(value), COMMIT, now=NOW)
+
+
+def test_scoped_dump_excludes_data_not_schema():
+    scope = (('evidence', 'child'), ('evidence', 'parent'))
+    inventory = (*scope, ('evidence', 'unrelated'))
+    assert J.N.scoped_dump_args(inventory, scope) == ['--exclude-table-data=evidence.unrelated']
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_INVENTORY'):
+        J.N.scoped_dump_args(inventory, (('other', 'missing'),))
+
+
+def test_heap_proof_claim_and_terminal(job_fixture, monkeypatch):
+    root, dest, _, calls = job_fixture
+    cfg = root/'heap-config'
+    data = raw(heap_plan(datetime.now(UTC)))
+    cfg.write_bytes(data)
+    monkeypatch.setattr(J, 'HEAP_CONFIG', cfg)
+    monkeypatch.setattr(B, 'ROOT', root)
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *_: None)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+    assert J.start_heap_proof(dest, Q.sha(data))['status'] == 'SCOPED_HEAP_START_REQUESTED'
+    assert calls == [('start', '--no-block', J.N.PARENT)]
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_PENDING'):
+        J.start_heap_proof(dest, Q.sha(data))
+
+    def run(*args, **kwargs):
+        assert (root/J.HEAP_CLAIM).read_bytes() == data
+        assert not (root/J.HEAP_START).exists()
+        return {'status': 'SCOPED_HEAP_RESTORE_VERIFIED',
+                'physical_reclaim_authorized': False, 'rotation_authorized': False,
+                'full_database_restore': False, 'full_server_restore': False}
+
+    monkeypatch.setattr(J.N, 'scoped_heap_proof', run)
+    assert J.dispatch(dest)['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
+    assert not (root/J.HEAP_CLAIM).exists()
+    proof = json.loads(next((root/'history').iterdir()).read_bytes())
+    assert proof['request_sha256'] == Q.sha(data)
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_CONSUMED'):
+        J.start_heap_proof(dest, Q.sha(data))
+
+
+def test_heap_failure_preserves_claim(job_fixture, monkeypatch):
+    root, dest, _, _ = job_fixture
+    cfg = root/'heap-config'
+    data = raw(heap_plan(datetime.now(UTC)))
+    cfg.write_bytes(data)
+    monkeypatch.setattr(J, 'HEAP_CONFIG', cfg)
+    monkeypatch.setattr(B, 'ROOT', root)
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *_: None)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+    J.start_heap_proof(dest, Q.sha(data))
+    def fail(*args, **kwargs):
+        raise RuntimeError('FIXTURE_SCOPE_FAILURE')
+    monkeypatch.setattr(J.N, 'scoped_heap_proof', fail)
+    with pytest.raises(RuntimeError, match='FIXTURE_SCOPE_FAILURE'):
+        J.dispatch(dest)
+    assert (root/J.HEAP_CLAIM).exists()
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_RECONCILIATION_REQUIRED'):
+        J.dispatch(dest)
