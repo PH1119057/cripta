@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from component_release_runtime import (
     FullUnitComponentBindings,
     _JournalUnavailable,
     gateway_dependency_binding,
+    gateway_sealed_successor_binding,
     transition_component,
 )
 
@@ -112,43 +114,67 @@ def tree(root: Path, gid: int) -> tuple[str, int]:
 
 def prepare_artifact(plan: dict[str, Any], old: Path, root: Path, dependency: Path,
                      historical: bytes, git_bytes: Callable[..., bytes],
-                     main: str) -> tuple[bytes, dict[str, Any]]:
+                     main: str, *, repeated: bool = False,
+                     allow_stage: bool = True) -> tuple[bytes, dict[str, Any]]:
     gid = grp.getgrnam("cripta").gr_gid
     for path in (old.parent.parent, old.parent, old):
         host._protected(path, directory=True)
     prior = unseal(read_file(old / _MANIFEST, gid, 0o440, plan["manifest_sha256"]))
     history = unseal(historical)
-    need(prior["schema"] == "CRIPTA_GATEWAY_COMPONENT_V1"
-         and prior["source_commit"] == old.name and prior["global_cohort"] == plan["cohort"]
-         and "dependency_digest" not in prior and history["component_commit"] == old.name
-         and history["manifest_sha256"] == plan["manifest_sha256"]
-         and history["schema"] == "CRIPTA_GATEWAY_DEPLOY_V2"
-         and dep.digest(historical) == plan["prior_deploy_sha256"], "PRIOR_MANIFEST")
-    need(tree(old, gid) == (prior["tree_sha256"], prior["tree_entries"]), "PRIOR_TREE")
-    need(dep._file_digest(old / ".venv/bin/python") == plan["restart_python_sha256"]
-         == dep._file_digest(dependency / dep._PYTHON), "RESTART_PYTHON")
-    git_bytes("merge-base", "--is-ancestor", old.name, root.name)
-    git_bytes("merge-base", "--is-ancestor", root.name, main)
-    changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z",
-                            old.name, root.name, "--").decode().split("\0")) - {""}
-    need(changed == _DELTA, "SOURCE_DELTA")
-    inventory = prior["source_files"]
-    need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
-         and inventory.get(_ENTRY) == plan["source_sha256"] and _HELPER not in inventory,
-         "SOURCE_INVENTORY")
-    before = host.archive_files(git_bytes("archive", "--format=tar", old.name,
-                                          "--", *sorted(inventory)))
-    files = host.archive_files(git_bytes("archive", "--format=tar", root.name,
-                                         "--", *sorted(set(inventory) | {_HELPER})))
-    need(set(before) == set(inventory) and set(files) == set(inventory) | {_HELPER},
-         "SOURCE_SET")
-    need({p for p in before if before[p] != files[p]} == _DELTA - {_HELPER},
-         "RETAINED_SOURCE_DELTA")
-    for name, data in before.items():
-        need(dep.digest(data) == inventory[name] and (old / name).read_bytes() == data,
-             "PRIOR_SOURCE_BYTES")
-    for name in _DELTA:
-        need(git_bytes("show", main + ":" + name) == files[name], "REVIEWED_SOURCE_BYTES")
+    if repeated:
+        need(prior["schema"] == "CRIPTA_GATEWAY_COMPONENT_V1"
+             and prior["source_commit"] == old.name and prior["global_cohort"] == plan["cohort"]
+             and prior["dependency_digest"] == dependency.name
+             and prior["python_sha256"] == dep._file_digest(dependency / dep._PYTHON)
+             and history["schema"] == "CRIPTA_GATEWAY_DEPLOY_V2"
+             and history["component_commit"] == prior["prior_component_commit"]
+             and history["manifest_sha256"] == prior["retained_manifest_sha256"]
+             and dep.digest(historical) == prior["retained_deploy_sha256"],
+             "SUCCESSOR_PRIOR_MANIFEST")
+        need(tree(old, gid) == (prior["tree_sha256"], prior["tree_entries"]), "PRIOR_TREE")
+        git_bytes("merge-base", "--is-ancestor", old.name, root.name)
+        git_bytes("merge-base", "--is-ancestor", root.name, main)
+        inventory = prior["source_files"]
+        before = gateway_source_archive(old.name, git_bytes)
+        files = gateway_source_archive(root.name, git_bytes)
+        need(inventory == {name: dep.digest(data) for name, data in before.items()}
+             and all((old / name).read_bytes() == data for name, data in before.items()),
+             "SUCCESSOR_PRIOR_SOURCE")
+        need(all(before[name] == files[name] for name in (_DASH_TEMPLATE, _PREARM_TEMPLATE)),
+             "SUCCESSOR_TEMPLATE_CHANGE")
+        need(before != files, "SUCCESSOR_NO_EXECUTABLE_DELTA")
+    else:
+        need(prior["schema"] == "CRIPTA_GATEWAY_COMPONENT_V1"
+             and prior["source_commit"] == old.name and prior["global_cohort"] == plan["cohort"]
+             and "dependency_digest" not in prior and history["component_commit"] == old.name
+             and history["manifest_sha256"] == plan["manifest_sha256"]
+             and history["schema"] == "CRIPTA_GATEWAY_DEPLOY_V2"
+             and dep.digest(historical) == plan["prior_deploy_sha256"], "PRIOR_MANIFEST")
+        need(tree(old, gid) == (prior["tree_sha256"], prior["tree_entries"]), "PRIOR_TREE")
+        need(dep._file_digest(old / ".venv/bin/python") == plan["restart_python_sha256"]
+             == dep._file_digest(dependency / dep._PYTHON), "RESTART_PYTHON")
+        git_bytes("merge-base", "--is-ancestor", old.name, root.name)
+        git_bytes("merge-base", "--is-ancestor", root.name, main)
+        changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z",
+                                old.name, root.name, "--").decode().split("\0")) - {""}
+        need(changed == _DELTA, "SOURCE_DELTA")
+        inventory = prior["source_files"]
+        need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
+             and inventory.get(_ENTRY) == plan["source_sha256"] and _HELPER not in inventory,
+             "SOURCE_INVENTORY")
+        before = host.archive_files(git_bytes("archive", "--format=tar", old.name,
+                                              "--", *sorted(inventory)))
+        files = host.archive_files(git_bytes("archive", "--format=tar", root.name,
+                                             "--", *sorted(set(inventory) | {_HELPER})))
+        need(set(before) == set(inventory) and set(files) == set(inventory) | {_HELPER},
+             "SOURCE_SET")
+        need({p for p in before if before[p] != files[p]} == _DELTA - {_HELPER},
+             "RETAINED_SOURCE_DELTA")
+        for name, data in before.items():
+            need(dep.digest(data) == inventory[name] and (old / name).read_bytes() == data,
+                 "PRIOR_SOURCE_BYTES")
+        for name in _DELTA:
+            need(git_bytes("show", main + ":" + name) == files[name], "REVIEWED_SOURCE_BYTES")
     files[_RETAINED] = historical
     expected = set(files)
     dirs = {Path(p).parent for p in files}
@@ -159,6 +185,7 @@ def prepare_artifact(plan: dict[str, Any], old: Path, root: Path, dependency: Pa
     need(not os.path.lexists(pending), "PENDING_RECONCILE")
     staged = not root.exists()
     if staged:
+        need(allow_stage, "SUCCESSOR_PACKAGE_NOT_PREPARED")
         need(not os.path.lexists(root), "ROOT_SYMLINK")
         pending.mkdir(mode=0o700)
         os.chown(pending, 0, gid)
@@ -188,8 +215,11 @@ def prepare_artifact(plan: dict[str, Any], old: Path, root: Path, dependency: Pa
         }, "tree_sha256": tree_sha, "tree_entries": entries,
         "dependency_origin": str(dependency), "dependency_fingerprint": dependency.name,
         "python_sha256": plan["restart_python_sha256"], "dependency_digest": dependency.name,
-        "prior_component_commit": old.name, "retained_manifest_sha256": plan["manifest_sha256"],
-        "retained_deploy_sha256": plan["prior_deploy_sha256"],
+        "prior_component_commit": prior["prior_component_commit"] if repeated else old.name,
+        "retained_manifest_sha256": (prior["retained_manifest_sha256"]
+                                     if repeated else plan["manifest_sha256"]),
+        "retained_deploy_sha256": (prior["retained_deploy_sha256"]
+                                   if repeated else plan["prior_deploy_sha256"]),
     }
     manifest = seal(meta)
     if staged:
@@ -398,38 +428,135 @@ def replace(path: Path, prior: bytes, candidate: bytes, *, gid: int, mode: int) 
     need(read_file(path, gid, mode) == candidate, "AUXILIARY_READBACK")
 
 
-def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
-                source_check: Callable[[], None], state_root: Path, backup_root: Path,
-                dependency: Path) -> str:
-    plan = stage.parse_binding_request(raw)
-    need(plan["component"] == "GATEWAY", "SCOPE")
-    gid = grp.getgrnam("cripta").gr_gid
+
+_GATEWAY_SOURCE_ROOTS = (
+    "src", "operations/dashboard", _PREARM,
+    "operations/infrastructure/component_release_plan.py",
+    "operations/infrastructure/gateway_component_deploy_865.py",
+    _WRAPPER, _DASH_TEMPLATE, _PREARM_TEMPLATE,
+)
+
+
+def gateway_source_archive(commit: str, git_bytes: Callable[..., bytes]) -> dict[str, bytes]:
+    files = host.archive_files(git_bytes("archive", "--format=tar", commit,
+                                         "--", *_GATEWAY_SOURCE_ROOTS))
+    need(set(_GATEWAY_SOURCE_ROOTS[2:]) <= set(files)
+         and {_ENTRY, _HELPER, _VERIFIER} <= set(files)
+         and all(name.startswith(("src/", "operations/dashboard/"))
+                 or name in _GATEWAY_SOURCE_ROOTS[2:] for name in files), "SUCCESSOR_SOURCE_SET")
+    return files
+
+
+def sealed_prearm_successor(old: bytes, prior: Path, root: Path, dependency: Path) -> bytes:
+    cmd = (f"ExecStart={dependency}/usr/bin/python -B -S -P {prior}/{_WRAPPER} %i\n").encode()
+    legacy = b"ExecStart=/usr/local/libexec/cripta-gateway-prearm %i\n"
+    need(old.count(cmd) == 1 and root != prior, "SUCCESSOR_PREARM_COMMAND")
+    original = old.replace(cmd, legacy, 1)
+    temporary = original.replace(os.fsencode(prior), os.fsencode(root))
+    need(prearm_binding(temporary, root, prior, dependency) == old, "SUCCESSOR_PREARM_PRIOR")
+    return prearm_binding(original, prior, root, dependency)
+
+
+@dataclass(frozen=True)
+class GatewaySuccessor:
+    plan: dict[str, Any]
+    old: Path
+    root: Path
+    manifest: bytes
+    prior_meta: dict[str, Any]
+    bindings: dict[str, bytes]
+    verify_prior: Callable[[], None]
+
+
+def successor_inputs(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, dependency: Path, allow_stage: bool,
+) -> GatewaySuccessor:
+    request = stage._successor_request(raw)
+    need(request["component"] == "GATEWAY" and request["dependency_digest"] == dependency.name,
+         "SUCCESSOR_SCOPE")
+    baseline, commit = request["baseline_commit"], request["source_commit"]
+    main, key = request["prior_binding_main"], request["prior_binding_request_sha256"]
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
     releases = stage._COMPONENTS / "gateway/releases"
-    old, root = releases / plan["prior_commit"], releases / plan["source_commit"]
-    key = dep.digest(raw)
-    journal = state_root / ("dependency-bind-" + key + ".jsonl")
-    backup = backup_root / ("dependency-bind-" + key)
-    source_check()
-    replay = journal.exists()
-    if replay:
-        host._protected(journal)
-        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-        need(bool(events) and events[0]["request_sha256"] == key
-             and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
-        historical = read_file(backup / "prior.deploy", 0, 0o600, plan["prior_deploy_sha256"])
+    old, root = releases / baseline, releases / commit
+    gid = grp.getgrnam("cripta").gr_gid
+    prior_manifest = read_file(old / _MANIFEST, gid, 0o440, request["prior_manifest_sha256"])
+    meta = unseal(prior_manifest)
+    reviewed = git_bytes("show", main + ":" + stage._REQUEST)
+    if json.loads(reviewed).get("operation") == "ACTIVATE_SEALED_SUCCESSOR":
+        selection, previous = stage._selected_successor_preparation(
+            reviewed, reviewed_main=main, git_bytes=git_bytes,
+        )
+        prior_plan = stage._successor_request(previous)
+        need(dep.digest(reviewed) == key, "SUCCESSOR_PRIOR_REQUEST")
+        prefix = "successor-activation-"
     else:
-        historical = read_file(_MARKER, gid, 0o640, plan["prior_deploy_sha256"])
-    manifest, prior_meta = prepare_artifact(plan, old, root, dependency,
-                                            historical, git_bytes, reviewed_main)
-    prior = (old / _DASH_TEMPLATE).read_bytes().replace(b"@GATEWAY_ROOT@", os.fsencode(old))
-    prior_prearm = (old / _PREARM_TEMPLATE).read_bytes().replace(
-        b"@GATEWAY_ROOT@", os.fsencode(old))
-    need(dep.digest(prior) == plan["prior_unit_sha256"]
-         and dep.digest(prior_prearm) == plan["prior_prearm_unit_sha256"]
-         and read_file(_OLD_OPERATOR, 0, 0o755, plan["prior_operator_sha256"])
-             == (old / _WRAPPER).read_bytes(), "PRIOR_BINDINGS")
-    candidate = gateway_dependency_binding(prior, old.name, root.name, dependency.name)
-    candidate_prearm = prearm_binding(prior_prearm, old, root, dependency)
+        members = [r for r in stage._binding_members(reviewed) if dep.digest(r) == key]
+        need(len(members) == 1, "SUCCESSOR_PRIOR_REQUEST")
+        prior_plan = stage.parse_binding_request(members[0])
+        prefix = "dependency-bind-"
+    need(prior_plan["component"] == "GATEWAY" and prior_plan["source_commit"] == baseline
+         and prior_plan["dependency_digest"] == dependency.name, "SUCCESSOR_PRIOR_SCOPE")
+    journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
+    host._protected(journal)
+    need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_JOURNAL")
+    journal_raw = journal.read_bytes()
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need(journal_raw.endswith(b"\n") and len(events) >= 2
+         and events[0].get("phase") == "ADMISSION"
+         and events[0].get("request_sha256") == key and events[0].get("reviewed_main") == main
+         and events[-1].get("phase") == "COMPONENT_RUNTIME_ACCEPTED"
+         and events[-1].get("source_commit") == baseline
+         and events[-1].get("dependency_digest") == dependency.name
+         and any(e.get("phase") == "GATEWAY_DEPENDENCY_STABILITY_PROVEN" for e in events),
+         "SUCCESSOR_PRIOR_ACCEPTANCE")
+    host._protected(backup, directory=True)
+    proof = read_file(backup / "manifest.json", 0, 0o600, events[0]["manifest_sha256"])
+    need(json.loads(proof)["manifest_sha256"] == dep.digest(prior_manifest),
+         "SUCCESSOR_PRIOR_MANIFEST")
+    old_bindings = {name: read_file(backup / name, 0, 0o600) for name in (
+        "prior.service", "candidate.service", "prior.prearm", "candidate.prearm",
+        "prior.deploy", "candidate.deploy",
+    )}
+    prior = old_bindings["candidate.service"]
+    prior_prearm = old_bindings["candidate.prearm"]
+    prior_deploy = old_bindings["candidate.deploy"]
+    prior_marker = unseal(prior_deploy)
+    need(dep.digest(prior) == request["prior_unit_sha256"]
+         and prior_marker["schema"] == "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3"
+         and prior_marker["component_commit"] == baseline
+         and prior_marker["manifest_sha256"] == dep.digest(prior_manifest)
+         and prior_marker["dashboard_unit_sha256"] == dep.digest(prior)
+         and prior_marker["prearm_unit_sha256"] == dep.digest(prior_prearm)
+         and prior_marker["dependency_digest"] == dependency.name, "SUCCESSOR_PRIOR_BINDING")
+    if prefix == "successor-activation-":
+        receipt = read_file(backup / "preparation.json", 0, 0o600)
+        old_bindings["preparation.json"] = receipt
+        stage._verify_successor_prepared_receipt(
+            selection, previous, receipt, manifest=prior_manifest, candidate_unit=prior,
+            prior_pid=json.loads(receipt)["prior_pid"],
+        )
+    historical = read_file(old / _RETAINED, gid, 0o440, meta["retained_deploy_sha256"])
+    plan = {"component": "GATEWAY", "source_commit": commit, "prior_commit": baseline,
+            "cohort": meta["global_cohort"], "manifest_sha256": dep.digest(prior_manifest),
+            "restart_python_sha256": meta["python_sha256"]}
+
+    def verify_prior() -> None:
+        need(journal.read_bytes() == journal_raw
+             and read_file(old / _MANIFEST, gid, 0o440) == prior_manifest
+             and read_file(old / _RETAINED, gid, 0o440) == historical
+             and tree(old, gid) == (meta["tree_sha256"], meta["tree_entries"]),
+             "SUCCESSOR_PRIOR_DRIFT")
+        host._verify_rollback_checkpoint(backup, proof, old_bindings)
+
+    verify_prior()
+    manifest, _ = prepare_artifact(
+        plan, old, root, dependency, historical, git_bytes, reviewed_main,
+        repeated=True, allow_stage=allow_stage,
+    )
+    candidate = gateway_sealed_successor_binding(prior, baseline, commit, dependency.name)
+    candidate_prearm = sealed_prearm_successor(prior_prearm, old, root, dependency)
     marker = seal({"schema": "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3",
         "component_commit": root.name, "loaded_path": str(root),
         "manifest_sha256": dep.digest(manifest), "global_cohort": plan["cohort"],
@@ -437,6 +564,136 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         "dashboard_unit_sha256": dep.digest(candidate),
         "prearm_unit_sha256": dep.digest(candidate_prearm),
         "dependency_digest": dependency.name, "retained_deploy_sha256": dep.digest(historical)})
+    return GatewaySuccessor(plan, old, root, manifest, meta, {
+        "prior.service": prior, "candidate.service": candidate,
+        "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
+        "prior.deploy": prior_deploy, "candidate.deploy": marker,
+    }, verify_prior)
+
+
+def prepare_successor_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    source_check()
+    package = successor_inputs(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, dependency=dependency, allow_stage=True,
+    )
+    plan, old, root, bindings = package.plan, package.old, package.root, package.bindings
+    gid = grp.getgrnam("cripta").gr_gid
+
+    def read_prior() -> dict[str, Any]:
+        need(stage._unit_file(_OWNER.unit_path) == bindings["prior.service"]
+             and read_file(_PREARM_UNIT, 0, 0o644) == bindings["prior.prearm"]
+             and read_file(_MARKER, gid, 0o640) == bindings["prior.deploy"], "SUCCESSOR_PRIOR_LIVE")
+        prearm_state()
+        return loaded(plan, old, dependency, old_python=package.prior_meta["python_sha256"])
+
+    prior = read_prior()
+    need(probe(old, dependency, _IMPORT, plan["cohort"], isolated=True)
+         == probe(root, dependency, _IMPORT, plan["cohort"], isolated=True), "IMPORT_ABI_PARITY")
+    probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="prepared")
+    source_check()
+    package.verify_prior()
+    need(read_prior() == prior, "SUCCESSOR_PRIOR_DRIFT")
+    return stage._persist_successor_preparation(
+        state_root, raw, manifest=package.manifest, candidate_unit=bindings["candidate.service"],
+        prior_pid=prior["pid"],
+    )
+
+
+def activate_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+    compatibility_check: Callable[[str, str, str], None],
+) -> str:
+    package = successor_inputs(
+        prepared, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, dependency=dependency, allow_stage=False,
+    )
+    receipt = read_file(state_root / ("successor-" + dep.digest(prepared) + ".json"), 0, 0o600)
+    pid = json.loads(receipt)["prior_pid"]
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=package.manifest,
+        candidate_unit=package.bindings["candidate.service"], prior_pid=pid,
+    )
+    return bind_locked(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+        successor=package, preparation=receipt, prepared_pid=pid,
+        compatibility_check=compatibility_check,
+    )
+
+
+def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+                source_check: Callable[[], None], state_root: Path, backup_root: Path,
+                dependency: Path, successor: GatewaySuccessor | None = None,
+                preparation: bytes | None = None, prepared_pid: int | None = None,
+                compatibility_check: Callable[[str, str, str], None] | None = None) -> str:
+    plan = stage.parse_binding_request(raw) if successor is None else successor.plan
+    need(plan["component"] == "GATEWAY", "SCOPE")
+    gid = grp.getgrnam("cripta").gr_gid
+    releases = stage._COMPONENTS / "gateway/releases"
+    old, root = releases / plan["prior_commit"], releases / plan["source_commit"]
+    key = dep.digest(raw)
+    prefix = "dependency-bind-" if successor is None else "successor-activation-"
+    journal = state_root / (prefix + key + ".jsonl")
+    backup = backup_root / (prefix + key)
+    source_check()
+    replay = journal.exists()
+    prior_dependency = None if successor is None else dependency
+    if successor is not None:
+        need(preparation is not None and prepared_pid is not None
+             and compatibility_check is not None, "SUCCESSOR_ADMISSION_REQUIRED")
+        assert compatibility_check is not None
+        compatibility_check("GATEWAY", old.name, root.name)
+        successor.verify_prior()
+        manifest, prior_meta = successor.manifest, successor.prior_meta
+        bindings = successor.bindings
+        prior, candidate = bindings["prior.service"], bindings["candidate.service"]
+        prior_prearm, candidate_prearm = bindings["prior.prearm"], bindings["candidate.prearm"]
+        historical, marker = bindings["prior.deploy"], bindings["candidate.deploy"]
+        if replay:
+            host._protected(journal)
+            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            need(bool(events) and events[0]["request_sha256"] == key
+                 and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
+            proof = read_file(backup / "manifest.json", 0, 0o600, events[0]["manifest_sha256"])
+            need(json.loads(proof)["manifest_sha256"] == dep.digest(manifest)
+                 and events[-1]["source_commit"] == root.name
+                 and events[-1]["dependency_digest"] == dependency.name, "SUCCESSOR_RECEIPT")
+            assert preparation is not None
+            host._verify_rollback_checkpoint(backup, proof, {**bindings,
+                                             "preparation.json": preparation})
+    else:
+        if replay:
+            host._protected(journal)
+            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+            need(bool(events) and events[0]["request_sha256"] == key
+                 and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
+            historical = read_file(backup / "prior.deploy", 0, 0o600, plan["prior_deploy_sha256"])
+        else:
+            historical = read_file(_MARKER, gid, 0o640, plan["prior_deploy_sha256"])
+        manifest, prior_meta = prepare_artifact(plan, old, root, dependency,
+                                                historical, git_bytes, reviewed_main)
+        prior = (old / _DASH_TEMPLATE).read_bytes().replace(b"@GATEWAY_ROOT@", os.fsencode(old))
+        prior_prearm = (old / _PREARM_TEMPLATE).read_bytes().replace(
+            b"@GATEWAY_ROOT@", os.fsencode(old))
+        need(dep.digest(prior) == plan["prior_unit_sha256"]
+             and dep.digest(prior_prearm) == plan["prior_prearm_unit_sha256"]
+             and read_file(_OLD_OPERATOR, 0, 0o755, plan["prior_operator_sha256"])
+                 == (old / _WRAPPER).read_bytes(), "PRIOR_BINDINGS")
+        candidate = gateway_dependency_binding(prior, old.name, root.name, dependency.name)
+        candidate_prearm = prearm_binding(prior_prearm, old, root, dependency)
+        marker = seal({"schema": "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3",
+            "component_commit": root.name, "loaded_path": str(root),
+            "manifest_sha256": dep.digest(manifest), "global_cohort": plan["cohort"],
+            "operator_sha256": dep._file_digest(root / _WRAPPER),
+            "dashboard_unit_sha256": dep.digest(candidate),
+            "prearm_unit_sha256": dep.digest(candidate_prearm),
+            "dependency_digest": dependency.name, "retained_deploy_sha256": dep.digest(historical)})
     prior_python = prior_meta["python_sha256"]
     if replay:
         need(stage._unit_file(_OWNER.unit_path) == candidate
@@ -448,12 +705,13 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         return "COMPONENT_ALREADY_ACCEPTED"
     need(stage._unit_file(_OWNER.unit_path) == prior
          and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_UNIT")
-    initial = loaded(plan, old, None, old_python=prior_python)
-    prior_imports = probe(old, None, _IMPORT, plan["cohort"], isolated=True)
+    initial = loaded(plan, old, prior_dependency, old_python=prior_python)
+    need(successor is None or initial["pid"] == prepared_pid, "SUCCESSOR_PREPARED_PID_DRIFT")
+    prior_imports = probe(old, prior_dependency, _IMPORT, plan["cohort"], isolated=True)
     candidate_imports = probe(root, dependency, _IMPORT, plan["cohort"], isolated=True)
     need(prior_imports == candidate_imports, "IMPORT_ABI_PARITY")
     probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="prepared")
-    probe(old, None, _DB, plan["cohort"], isolated=False, mode="read_model")
+    probe(old, prior_dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
     probe(root, dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
     prior_http = http_sample()
     prearm = prearm_state()
@@ -463,6 +721,9 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     bindings = {"prior.service": prior, "candidate.service": candidate,
                 "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
                 "prior.deploy": historical, "candidate.deploy": marker}
+    if successor is not None:
+        assert preparation is not None
+        bindings["preparation.json"] = preparation
     proof = dep.canonical({"request_sha256": key, "reviewed_main": reviewed_main,
         "prior_process": initial, "source_commit": root.name, "dependency_digest": dependency.name,
         "manifest_sha256": dep.digest(manifest), "imports": prior_imports,
@@ -488,7 +749,12 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     def preflight() -> object:
         source_check()
         host._verify_rollback_checkpoint(backup, proof, bindings)
-        need(loaded(plan, old, None, old_python=prior_python) == initial, "PRIOR_PROCESS_DRIFT")
+        if successor is not None:
+            assert compatibility_check is not None
+            compatibility_check("GATEWAY", old.name, root.name)
+            successor.verify_prior()
+        need(loaded(plan, old, prior_dependency, old_python=prior_python) == initial,
+             "PRIOR_PROCESS_DRIFT")
         need(read_file(_MARKER, gid, 0o640) == historical
              and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_AUXILIARY")
         neighbor_check(neighbors)
@@ -501,7 +767,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         nonlocal selected
         need(unit == _UNIT, "UNIT_SCOPE")
         loaded(plan, root if candidate_mode else old,
-               dependency if candidate_mode else None, old_python=prior_python)
+               dependency if candidate_mode else prior_dependency, old_python=prior_python)
         selected = candidate_mode
 
     def stopped() -> None:
@@ -527,8 +793,9 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.5)
-        if selected:
-            probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="loaded")
+        if selected or successor is not None:
+            probe(root if selected else old, dependency, _SELF, plan["cohort"],
+                  isolated=True, mode="loaded")
 
     class GatewayDependencyBindings(FullUnitComponentBindings):
         def _await_started(self, unit, check):
@@ -548,7 +815,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
 
         def reconcile(self) -> bool:
             if not stop_attempted:
-                need(loaded(plan, old, None, old_python=prior_python) == initial,
+                need(loaded(plan, old, prior_dependency, old_python=prior_python) == initial,
                      "PRESTOP_PROCESS_DRIFT")
                 neighbor_check(neighbors)
                 record("GATEWAY_PRESTOP_ABORT_PRIOR_UNCHANGED")
@@ -575,7 +842,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         old=prior, new=candidate, previous_running=True, preflight=preflight,
         loaded_check=check_loaded, signed_check=None, neighbor_check=neighbor_check,
         scope_check=scope_check, stopped_check=stopped, dependency_digest=dependency.name,
-        before_stop_check=before_stop,
+        before_stop_check=before_stop, sealed_successor=successor is not None,
     )
 
     def accept() -> None:

@@ -2618,7 +2618,7 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
     special = isinstance(row, dict) and row.get("component") in (
-        "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE",
+        "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY",
     )
     if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
@@ -2920,7 +2920,7 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and (row["component"] in ("ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE")
+          and (row["component"] in ("ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY")
                or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
                or _file_successor_admission_owner(row["component"])),
           "SUCCESSOR_ACTIVATION_REQUEST")
@@ -3218,6 +3218,14 @@ def prepare_sealed_successor(
                 source_check=source_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
             )
+        if plan["component"] == "GATEWAY":
+            _need(backup_root is not None, "SUCCESSOR_GATEWAY_BACKUP_ROOT")
+            assert backup_root is not None
+            adapter = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
+            return str(adapter.prepare_successor_locked(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+                state_root=state_root, backup_root=backup_root, dependency=dependency,
+            ))
         if plan["component"] == "MARKET_SOURCE":
             _need(backup_root is not None, "SUCCESSOR_NATIVE_BACKUP_ROOT")
             assert backup_root is not None
@@ -3954,6 +3962,15 @@ def activate_sealed_successor(
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
             )
+        if plan["component"] == "GATEWAY":
+            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+            assert ordinary_compatibility is not None
+            adapter = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
+            return str(adapter.activate_successor_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency, compatibility_check=ordinary_compatibility,
+            ))
         if plan["component"] == "MARKET_SOURCE":
             return _activate_native_successor_locked(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,

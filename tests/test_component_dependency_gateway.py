@@ -103,3 +103,14 @@ def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
         gateway_sealed_successor_binding(
             prior + b"ExecStart=/bin/false\n", PRIOR.name, NEW.name, BUNDLE.name,
         )
+
+def test_gateway_repeated_prearm_binding_keeps_fixed_wrapper():
+    template = (ROOT / adapter._PREARM_TEMPLATE).read_bytes()
+    prior = unit_bytes(template, PRIOR, BUNDLE, dashboard=False)
+    candidate = adapter.sealed_prearm_successor(prior, PRIOR, NEW, BUNDLE)
+    assert candidate == unit_bytes(template, NEW, BUNDLE, dashboard=False)
+    assert adapter.sealed_prearm_successor(candidate, NEW, PRIOR, BUNDLE) == prior
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PREARM|PREARM_UNIT_SCOPE"):
+        adapter.sealed_prearm_successor(prior + b"ExecStart=/bin/false\n", PRIOR, NEW, BUNDLE)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PREARM"):
+        adapter.sealed_prearm_successor(prior, PRIOR, NEW, BUNDLE.with_name("e" * 64))
