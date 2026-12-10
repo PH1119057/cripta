@@ -151,8 +151,11 @@ def test_pg16_native_scratch_restore(monkeypatch):
         assert terminal['full_server_restore'] is False
         assert terminal['tables'] == proof['tables']
         assert not any(scratch_root.iterdir())
-        assert B.verify_recorded_candidate(backups/terminal['generation'], names)['files'] == terminal['archive']
-        assert sorted(d.name for d in backups.glob('20*')) == ['20261208T000000Z', '20261209T000000Z']
+        recorded = B.verify_recorded_candidate(backups/terminal['generation'], names)
+        assert recorded['files'] == terminal['archive']
+        assert sorted(d.name for d in backups.glob('20*')) == [
+            '20261208T000000Z', '20261209T000000Z',
+        ]
         assert all((d/'protected').read_bytes() == b'old generation' for d in backups.glob('20*'))
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
@@ -231,7 +234,8 @@ def test_native_init_requires_actual_pgdata(monkeypatch, tmp_path):
 
 def test_inventory_preflight_before_capture(monkeypatch, tmp_path):
     names = sorted(B.REQUIRED | {'etc/cripta/credentials/bybit-sub-fixture.cred'})
-    monkeypatch.setattr(N, 'source_identity', lambda: pytest.fail('source queried before inventory'))
+    monkeypatch.setattr(N, 'source_identity',
+                        lambda: pytest.fail('source queried before inventory'))
     with pytest.raises(FileNotFoundError):
         N._execute_rehearsal(
             names, deadline=0, reserve=B.MIN_RESERVE, config_root=tmp_path,
