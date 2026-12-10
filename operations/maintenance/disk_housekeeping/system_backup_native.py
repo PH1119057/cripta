@@ -534,9 +534,7 @@ HEAP_PEAK = 2*1024**3
 HEAP_SECONDS = 1800
 
 
-def heap_source_scope() -> tuple[tuple[str, str], ...]:
-    """Fixed scope; a changed FK closure or excessive size blocks the trial."""
-    query = """WITH RECURSIVE seed(oid) AS (
+HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
         SELECT 'analytics.market_publications'::regclass::oid
         UNION SELECT conrelid FROM pg_constraint
         WHERE contype='f' AND confrelid='analytics.market_publications'::regclass
@@ -552,7 +550,11 @@ def heap_source_scope() -> tuple[tuple[str, str], ...]:
             SELECT 1 FROM pg_inherits h WHERE h.inhrelid=t.oid OR h.inhparent=t.oid)))
         FROM closure c JOIN pg_class t ON t.oid=c.oid
         JOIN pg_namespace n ON n.oid=t.relnamespace"""
-    proof = json.loads(source_query(query))
+
+
+def heap_source_scope() -> tuple[tuple[str, str], ...]:
+    """Fixed scope; a changed FK closure or excessive size blocks the trial."""
+    proof = json.loads(source_query(HEAP_SCOPE_SQL))
     B.need(tuple(tuple(x) for x in proof['tables']) == HEAP_SCOPE
            and proof['ordinary'] is True
            and type(proof['physical_bytes']) is int
@@ -620,3 +622,94 @@ def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
     return {**proof, 'relation': HEAP_RELATION, 'archive_directory': archive.name,
             'archive': files, 'scratch_cleanup': 'PASS',
             'data_ssd_samples': guard.evidence(), 'verified_at': datetime.now(UTC).isoformat()}
+
+
+def verify_heap_archive(request_id: str, release: str, request_sha256: str, *,
+                        deadline: float) -> dict:
+    """Rehash protected terminal evidence. Does not approve a physical rewrite."""
+    from . import system_backup_request as Q
+
+    B.need(os.geteuid() == os.getegid() == 0, 'SCOPED_HEAP_ARCHIVE_ACTOR')
+    B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None
+           and re.fullmatch(r'[0-9a-f]{40}', release) is not None
+           and re.fullmatch(r'[0-9a-f]{64}', request_sha256) is not None,
+           'SCOPED_HEAP_PROOF_IDENTITY')
+    history = LOCK.parent/'system_backup/history'
+    terminal = history/('heap-proof-'+request_id+'.json')
+    raw = Q.read_private(terminal)
+    proof = json.loads(raw)
+    B.need(proof['request_id'] == request_id and proof['release'] == release
+           and proof['request_sha256'] == request_sha256
+           and proof['relation'] == HEAP_RELATION
+           and proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
+           and proof['restart'] == proof['scratch_cleanup'] == 'PASS'
+           and all(proof[key] is False for key in (
+               'production_write', 'rotation_authorized', 'full_database_restore',
+               'full_server_restore', 'physical_reclaim_authorized'))
+           and set(proof['tables']) == {'.'.join(x) for x in HEAP_SCOPE},
+           'SCOPED_HEAP_PROOF_IDENTITY')
+    archive = B.ROOT/('.heap-proof-'+request_id)
+    B.need(proof['archive_directory'] == archive.name
+           and set(proof['archive']) == {'cripta.pgdump', 'globals.sql'},
+           'SCOPED_HEAP_ARCHIVE_SCOPE')
+    with B.pinned_directory(B.ROOT) as root_fd, B.pinned_directory(archive) as fd:
+        st = os.fstat(fd)
+        B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700
+               and st.st_dev == os.fstat(root_fd).st_dev != Path('/').stat().st_dev,
+               'SCOPED_HEAP_ARCHIVE_IDENTITY')
+        private = B.fd_path(fd)
+        B.need({x.name for x in private.iterdir()} == set(proof['archive'])
+               and {name: B.file_receipt(private/name, deadline=deadline)
+                    for name in proof['archive']} == proof['archive']
+               and B.directory_matches(archive, fd)
+               and B.directory_matches(B.ROOT, root_fd)
+               and Q.read_private(terminal) == raw, 'SCOPED_HEAP_ARCHIVE_DRIFT')
+    return proof
+
+
+def compare_current_heap(conn, proof: dict, *, deadline: float,
+                         expected_role: str = 'postgres') -> dict:
+    """Single fresh repeatable-read snapshot of the entire fixed FK closure.
+
+    This is evidence only: the caller still needs an independently held
+    quiescence fence, signed account proof, budget, rollback and durable intent.
+    """
+    B.need(conn.autocommit and conn.info.transaction_status == 0,
+           'SCOPED_HEAP_LIVE_CONNECTION')
+    B.need(proof['relation'] == HEAP_RELATION
+           and proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
+           and proof['physical_reclaim_authorized'] is False,
+           'SCOPED_HEAP_PROOF_IDENTITY')
+    with conn.transaction():
+        conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        for key, val in (('timezone', 'UTC'), ('datestyle', 'ISO,YMD'),
+                         ('intervalstyle', 'postgres'), ('extra_float_digits', '3'),
+                         ('bytea_output', 'hex'), ('client_encoding', 'UTF8'),
+                         ('statement_timeout', '20s'), ('lock_timeout', '1s'),
+                         ('idle_in_transaction_session_timeout', '30s')):
+            conn.execute('SELECT set_config(%s,%s,true)', (key, val))
+        identity = conn.execute(
+            "SELECT current_user,session_user,current_database(),"
+            "current_setting('server_version_num')::int,pg_is_in_recovery()"
+        ).fetchone()
+        B.need(identity[:3] == (expected_role, expected_role, 'cripta')
+               and 160000 <= identity[3] < 170000 and identity[4] is False,
+               'SCOPED_HEAP_LIVE_ACTOR')
+        closure = conn.execute(HEAP_SCOPE_SQL).fetchone()[0]
+        B.need(tuple(tuple(x) for x in closure['tables']) == HEAP_SCOPE
+               and closure['ordinary'] is True
+               and 0 < closure['physical_bytes'] <= 1024**3,
+               'SCOPED_HEAP_SOURCE_DRIFT')
+        inventory = tuple(tuple(x) for x in conn.execute(R.TABLE_SQL).fetchone()[0])
+        B.need(inventory == tuple(sorted(set(inventory)))
+               and set(HEAP_SCOPE) <= set(inventory)
+               and len(inventory) == proof['schema_table_count'],
+               'SCOPED_HEAP_INVENTORY_DRIFT')
+        for key, query in (('catalog_sha256', R.CATALOG_SQL), ('roles_sha256', R.ROLE_SQL)):
+            value = conn.execute(query).fetchone()[0]
+            B.need(R.json_sha(json.dumps(value).encode()) == proof[key],
+                   'SCOPED_HEAP_CATALOG_DRIFT')
+        actual = R.live_scope_fingerprints(conn, HEAP_SCOPE, deadline=deadline,
+                                           max_bytes=1024**3)
+        return R.scope_comparison(proof['tables'], actual)
+
