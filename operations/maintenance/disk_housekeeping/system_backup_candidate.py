@@ -360,3 +360,122 @@ def prepare_candidate(root: Path, config_root: Path, required: list[str],
         finally:
             os.close(fd)
     return candidate
+
+
+
+def restore_file_tree(archive_path: Path, target: Path, *, roots: tuple[str, ...],
+                      required: tuple[str, ...], check: Callable[[], None]) -> dict:
+    """Reconstruct and read back an archive in an empty private disposable tree.
+
+    Never execute restored code or follow archive links. Link creation is deferred
+    until all regular files are restored. Only these three tar member types are
+    admitted. This proves archive bytes and Unix metadata, not server boot.
+    """
+    need(target.resolve(strict=True) == target and not any(target.iterdir())
+         and stat.S_IMODE(target.stat().st_mode) == 0o700
+         and target.stat().st_uid == os.geteuid(), 'BACKUP_FILE_RESTORE_TARGET')
+    kinds: dict[str, str] = {}
+    directories = []
+    links = []
+    tree = hashlib.sha256()
+    counts = {'files': 0, 'directories': 0, 'symlinks': 0, 'bytes': 0}
+
+    def metadata(path: Path, member: tarfile.TarInfo, *, link: bool = False) -> None:
+        os.chown(path, member.uid, member.gid, follow_symlinks=False)
+        if not link:
+            os.chmod(path, member.mode & 0o7777)
+        os.utime(path, (member.mtime, member.mtime), follow_symlinks=False)
+        st = path.lstat()
+        need(st.st_uid == member.uid and st.st_gid == member.gid
+             and (link or stat.S_IMODE(st.st_mode) == member.mode & 0o7777)
+             and abs(st.st_mtime-member.mtime) <= 0.000002,
+             'BACKUP_FILE_RESTORE_METADATA')
+
+    def account(member: tarfile.TarInfo, kind: str, digest: str = '') -> None:
+        tree.update(json.dumps([member.name, kind, member.uid, member.gid,
+                                member.mode & 0o7777, member.mtime,
+                                member.size, digest], ensure_ascii=True,
+                               separators=(',', ':')).encode()+b'\n')
+
+    with tarfile.open(archive_path, 'r|gz') as archive:
+        for member in archive:
+            check()
+            name = member.name
+            relative = Path(name)
+            need(name and name == relative.as_posix() and not relative.is_absolute()
+                 and '..' not in relative.parts and '\x00' not in name
+                 and any(name == prefix or name.startswith(prefix+'/') for prefix in roots)
+                 and name not in kinds and len(kinds) < 500000,
+                 'BACKUP_FILE_RESTORE_MEMBER_PATH')
+            need(all(kinds.get(parent.as_posix(), 'directory') == 'directory'
+                     for parent in relative.parents if parent != Path('.')),
+                 'BACKUP_FILE_RESTORE_NON_DIRECTORY_PARENT')
+            path = target/relative
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if member.isdir():
+                need(not path.is_symlink() and (not path.exists() or path.is_dir()),
+                     'BACKUP_FILE_RESTORE_DIRECTORY_COLLISION')
+                path.mkdir(exist_ok=True, mode=0o700)
+                kinds[name] = 'directory'
+                directories.append((path, member))
+                counts['directories'] += 1
+            elif member.isfile():
+                need(not path.exists() and not path.is_symlink(),
+                     'BACKUP_FILE_RESTORE_FILE_COLLISION')
+                stream = archive.extractfile(member)
+                need(stream is not None, 'BACKUP_FILE_RESTORE_READ')
+                assert stream is not None
+                source = hashlib.sha256()
+                size = 0
+                with stream, path.open('xb') as out:
+                    os.fchmod(out.fileno(), 0o600)
+                    while block := stream.read(1024**2):
+                        check()
+                        source.update(block)
+                        size += len(block)
+                        out.write(block)
+                need(size == member.size, 'BACKUP_FILE_RESTORE_SIZE')
+                metadata(path, member)
+                restored = hashlib.sha256()
+                with open_regular(path) as inp:
+                    while block := inp.read(1024**2):
+                        check()
+                        restored.update(block)
+                need(restored.digest() == source.digest()
+                     and path.stat().st_size == size, 'BACKUP_FILE_RESTORE_HASH')
+                kinds[name] = 'file'
+                counts['files'] += 1
+                counts['bytes'] += size
+                account(member, 'file', restored.hexdigest())
+            elif member.issym():
+                need(not path.exists() and not path.is_symlink()
+                     and member.linkname and '\x00' not in member.linkname,
+                     'BACKUP_FILE_RESTORE_LINK_COLLISION')
+                kinds[name] = 'symlink'
+                links.append((path, member))
+                counts['symlinks'] += 1
+            else:
+                raise RuntimeError('BACKUP_FILE_RESTORE_UNSUPPORTED_TYPE')
+
+    need(set(required) <= set(kinds) and counts['files'] > 0,
+         'BACKUP_FILE_RESTORE_COVERAGE')
+    # Check all link paths again; an implicit directory may have appeared
+    # before its explicit member. No link is followed, including absolute links.
+    for path, member in links:
+        check()
+        need(not path.exists() and not path.is_symlink()
+             and all(kinds.get(p.relative_to(target).as_posix(), 'directory') == 'directory'
+                     for p in path.parents if p != target and p.is_relative_to(target)),
+             'BACKUP_FILE_RESTORE_LINK_PARENT')
+        os.symlink(member.linkname, path)
+        metadata(path, member, link=True)
+        need(path.is_symlink() and os.readlink(path) == member.linkname,
+             'BACKUP_FILE_RESTORE_LINK_READBACK')
+        account(member, 'symlink', hashlib.sha256(os.fsencode(member.linkname)).hexdigest())
+    for path, member in sorted(directories, key=lambda pair: len(pair[0].parts), reverse=True):
+        check()
+        need(path.is_dir() and not path.is_symlink(), 'BACKUP_FILE_RESTORE_DIRECTORY')
+        metadata(path, member)
+        account(member, 'directory')
+    return {**counts, 'tree_sha256': tree.hexdigest(), 'metadata': 'PASS',
+            'content_readback': 'PASS', 'links_followed': False}

@@ -1,8 +1,9 @@
 """Sealed dispatcher for the existing backup.service; no arbitrary command input.
 
-Absent a request, exec the byte-identical sealed legacy daily script. A separate
-root-reviewed request and explicit start marker authorize one non-publishing
-rehearsal. Failure or lost outcome never falls through to legacy rotation.
+A root-reviewed request and explicit start marker authorize one non-publishing
+rehearsal. The legacy script is retained for provenance, not executed: its
+checksum-only rotation is not restore-verified. Until a tested publication
+rail is enabled, a scheduled invocation without a request fails closed.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -283,14 +285,101 @@ def dispatch(dest: Path) -> dict:
                 Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
                 return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
                         'rotation_authorized': False, 'full_server_restore': False}
-    # Only the ordinary routine or an expired unstarted request reaches here.
-    os.execve('/usr/bin/bash', ['/usr/bin/bash', str(dest/LEGACY)], dict(os.environ))
-    raise RuntimeError('BACKUP_LEGACY_EXEC_RETURNED')
+    # Preserve the previous generations. The old script can publish and
+    # delete a backup solely on checksum/TOC success. Do not run it until
+    # an independently restore-tested replacement publication rail exists.
+    raise RuntimeError('BACKUP_AUTOMATIC_PUBLICATION_NOT_READY')
+
+
+def file_rehearsal(dest: Path, digest: str) -> dict:
+    """One exact completed database rehearsal; no source or canonical mutation."""
+    with N.backup_interlock():
+        commit = installed(dest)
+        idle(Systemctl())
+        B.need(not any(Q.present(COMPONENT/name) for name in (Q.PENDING, Q.START, Q.CLAIM)),
+               'BACKUP_REHEARSAL_PENDING')
+        raw = Q.read_private(Q.CONFIG)
+        B.need(Q.sha(raw) == digest, 'BACKUP_REVIEW_DIGEST_MISMATCH')
+        plan = Q.parse(raw, json.loads(raw)['release'], live=False)
+        terminal = json.loads(Q.read_private(Q.result_path(COMPONENT, plan)))
+        B.need(terminal['status'] == 'DATABASE_RESTORE_VERIFIED'
+               and terminal['request_id'] == plan['request_id']
+               and terminal['request_sha256'] == digest
+               and terminal['release'] == plan['release']
+               and terminal['rotation_authorized'] is False,
+               'BACKUP_FILE_RESTORE_TERMINAL')
+        name = terminal['restore_receipt']
+        B.need(isinstance(name, str) and name.startswith('restore-') and name.endswith('.json')
+               and B.STAMP.fullmatch(name[8:-5]) is not None,
+               'BACKUP_FILE_RESTORE_RECEIPT_PATH')
+        stamp = name[8:-5]
+        receipt_raw = Q.read_private(B.ROOT/name)
+        receipt = json.loads(receipt_raw)
+        candidate = B.ROOT/('.candidate-'+stamp)
+        B.need(receipt['status'] == 'DATABASE_RESTORE_VERIFIED'
+               and receipt['generation'] == candidate.name
+               and receipt['restart'] == receipt['scratch_cleanup'] == 'PASS'
+               and receipt['rotation_authorized'] is False
+               and receipt['production_write'] is False
+               and receipt['full_server_restore'] is False,
+               'BACKUP_FILE_RESTORE_DATABASE_PROOF')
+        verified = B.verify_recorded_candidate(candidate, plan['configuration_paths'])
+        B.need(verified['files'] == receipt['archive'], 'BACKUP_FILE_RESTORE_ARCHIVE_DRIFT')
+        output = B.ROOT/('files-'+stamp+'.json')
+        B.need(not Q.present(output), 'BACKUP_FILE_RESTORE_ALREADY_RECORDED')
+        peak, reserve, margin = 4*1024**3, B.MIN_RESERVE, 1024**3
+        N._filesystem_preflight(peak, reserve)
+        guard = N.SpaceGuard(B.ROOT, peak, reserve, margin)
+        deadline = time.monotonic()+1800
+        def check() -> None:
+            B.need(time.monotonic() < deadline, 'BACKUP_FILE_RESTORE_DEADLINE')
+            guard.check()
+        guard.checkpoint('file_restore')
+        with tempfile.TemporaryDirectory(prefix='files-', dir=N.SCRATCH) as folder:
+            target = Path(folder)
+            with B.pinned_directory(target) as fd:
+                project = target/'project'
+                config = target/'configuration'
+                project.mkdir(mode=0o700)
+                config.mkdir(mode=0o700)
+                project_proof = B.restore_file_tree(
+                    candidate/'project.tar.gz', project,
+                    roots=('srv/cripta', 'srv/cripta-share/reports'),
+                    required=('srv/cripta/runtime/current', 'srv/cripta/components',
+                              'srv/cripta/source_checkout', 'srv/cripta-share/reports'),
+                    check=check)
+                config_proof = B.restore_file_tree(
+                    candidate/'configuration.tar.gz', config,
+                    roots=('etc', 'var/lib/cripta/dispatcher_v2'),
+                    required=tuple(plan['configuration_paths']), check=check)
+                B.need(config_proof['files'] == len(plan['configuration_paths'])
+                       and config_proof['symlinks'] == 0,
+                       'BACKUP_FILE_RESTORE_CONFIG_COVERAGE')
+                B.need(B.directory_matches(target, fd), 'BACKUP_FILE_RESTORE_TARGET_DRIFT')
+        B.need(not any(N.SCRATCH.iterdir()), 'BACKUP_FILE_RESTORE_CLEANUP')
+        B.need(B.verify_recorded_candidate(candidate, plan['configuration_paths']) == verified
+               and Q.read_private(B.ROOT/name) == receipt_raw
+               and installed(dest) == commit, 'BACKUP_FILE_RESTORE_ARCHIVE_DRIFT')
+        proof = {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED',
+                 'release': commit, 'request_id': plan['request_id'],
+                 'request_sha256': digest, 'generation': candidate.name,
+                 'database_receipt_sha256': Q.sha(receipt_raw),
+                 'archive': verified['files'], 'project': project_proof,
+                 'configuration': config_proof, 'scratch_cleanup': 'PASS',
+                 'data_ssd_samples': guard.evidence(), 'rotation_authorized': False,
+                 'full_server_restore': False, 'restored_code_executed': False,
+                 'verified_at': datetime.now(UTC).isoformat()}
+        Q.exclusive(output, (json.dumps(proof, sort_keys=True)+'\n').encode())
+        return {'status': proof['status'], 'receipt': output.name,
+                'receipt_sha256': Q.sha(Q.read_private(output)),
+                'project': project_proof, 'configuration': config_proof,
+                'scratch_cleanup': 'PASS', 'rotation_authorized': False,
+                'full_server_restore': False}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('action', choices=('review', 'authorize', 'start', 'cancel'), nargs='?')
+    parser.add_argument('action', choices=('review', 'authorize', 'start', 'cancel', 'verify-files'), nargs='?')
     parser.add_argument('request_sha256', nargs='?')
     args = parser.parse_args()
     try:
@@ -302,7 +391,9 @@ def main() -> int:
             B.need(isinstance(args.request_sha256, str)
                    and re.fullmatch(r'[0-9a-f]{64}', args.request_sha256) is not None,
                    'BACKUP_REQUEST_DIGEST')
-            value = controls(dest, args.action, args.request_sha256)
+            value = (file_rehearsal(dest, args.request_sha256)
+                     if args.action == 'verify-files'
+                     else controls(dest, args.action, args.request_sha256))
         print(json.dumps(value, sort_keys=True))
         return 0
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:

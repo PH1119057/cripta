@@ -175,17 +175,13 @@ def test_complete_removes_claim_only_after_terminal_receipt(job_fixture, monkeyp
         J.controls(dest, 'authorize', digest)
 
 
-def test_default_legacy_only_without_request(job_fixture, monkeypatch):
+def test_default_blocks_unverified_legacy_rotation(job_fixture):
     root, dest, _, _ = job_fixture
-    calls = []
-    monkeypatch.setattr(J.os, 'execve', lambda *a: calls.append(a[:2]))
-    with pytest.raises(RuntimeError, match='BACKUP_LEGACY_EXEC_RETURNED'):
+    with pytest.raises(RuntimeError, match='BACKUP_AUTOMATIC_PUBLICATION_NOT_READY'):
         J.dispatch(dest)
-    assert calls == [('/usr/bin/bash', ['/usr/bin/bash', str(dest/J.LEGACY)])]
     (root/Q.START).write_bytes(b'incomplete')
     with pytest.raises(FileNotFoundError):
         J.dispatch(dest)
-    assert len(calls) == 1
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason='native root fixture')
@@ -288,11 +284,8 @@ def test_known_space_abort_keeps_old_backups_and_allows_next_timer(job_fixture, 
     assert terminal['restore_status'] == 'NOT_VERIFIED'
     assert terminal['rotation_authorized'] is False
     assert not any((root/name).exists() for name in (Q.PENDING, Q.START, Q.CLAIM))
-    calls = []
-    monkeypatch.setattr(J.os, 'execve', lambda *args: calls.append(args[0]))
-    with pytest.raises(RuntimeError, match='BACKUP_LEGACY_EXEC_RETURNED'):
+    with pytest.raises(RuntimeError, match='BACKUP_AUTOMATIC_PUBLICATION_NOT_READY'):
         J.dispatch(dest)
-    assert calls == ['/usr/bin/bash']
 
 
 def test_space_abort_with_unknown_scratch_retains_claim(job_fixture, monkeypatch):
