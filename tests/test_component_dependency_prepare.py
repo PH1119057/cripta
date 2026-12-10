@@ -2043,6 +2043,48 @@ def test_native_successor_source_archive_retains_abi_and_selected_unit(monkeypat
         )
 
 
+def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    prior = stage._private_sealed_bindings(baseline, dependency)
+    candidate = stage._private_sealed_bindings(commit, dependency)
+    units = stage._private_units()
+    assert set(prior) == set(candidate) == set(units)
+    assert all(commit.encode() in value and baseline.encode() not in value
+               for value in candidate.values())
+    assert b"--sub-account=" + stage._TRADING_SUB.encode() in candidate[units[1]]
+    assert b"--sub-account=" not in candidate[units[0]]
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "PRIVATE_RUNTIME", "baseline_commit": baseline, "source_commit": commit,
+        "dependency_digest": digest, "prior_manifest_sha256": "d" * 64,
+        "prior_unit_sha256": stage.dep.digest(stage._private_pair_bytes(prior)),
+        "prior_binding_main": "e" * 40, "prior_binding_request_sha256": "f" * 64,
+    })
+    pids = {units[0]: 100, units[1]: 200}
+    receipt = stage._successor_prepared_receipt(
+        request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+        prior_pid=100, prior_pids=pids,
+    )
+    assert json.loads(receipt)["prior_pids"] == pids
+    selection = {"prepare_receipt_sha256": stage.dep.digest(receipt)}
+    stage._verify_successor_prepared_receipt(
+        selection, request, receipt, manifest=b"manifest",
+        candidate_unit=stage._private_pair_bytes(candidate), prior_pid=100, prior_pids=pids,
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_RECEIPT_DRIFT"):
+        stage._verify_successor_prepared_receipt(
+            selection, request, receipt, manifest=b"manifest",
+            candidate_unit=stage._private_pair_bytes(candidate),
+            prior_pid=100, prior_pids={**pids, units[1]: 201},
+        )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_PRIOR_PIDS"):
+        stage._successor_prepared_receipt(
+            request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+            prior_pid=100, prior_pids={units[0]: 100},
+        )
+
+
 def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
     prior_raw = _native_request_fixture()
     key = stage.dep.digest(prior_raw)

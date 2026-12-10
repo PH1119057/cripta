@@ -2618,7 +2618,7 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
     special = isinstance(row, dict) and row.get("component") in (
-        "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY",
+        "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY", "PRIVATE_RUNTIME",
     )
     if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
@@ -2920,7 +2920,9 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and (row["component"] in ("ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY")
+          and (row["component"] in (
+               "ENTRY_OBSERVER", "EXIT", "MARKET_SOURCE", "GATEWAY", "PRIVATE_RUNTIME",
+               )
                or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
                or _file_successor_admission_owner(row["component"])),
           "SUCCESSOR_ACTIVATION_REQUEST")
@@ -2946,16 +2948,25 @@ def _selected_successor_preparation(
 
 def _successor_prepared_receipt(
     prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
+    prior_pids: dict[str, int] | None = None,
 ) -> bytes:
     plan = _successor_request(prepared)
     _need(type(prior_pid) is int and (prior_pid == 0 if plan["component"] == "ENTRY_OBSERVER"
                                      else prior_pid > 0), "SUCCESSOR_PRIOR_PID")
+    if plan["component"] == "PRIVATE_RUNTIME":
+        _need(isinstance(prior_pids, dict) and set(prior_pids) == set(_private_units())
+              and all(type(pid) is int and pid > 0 for pid in prior_pids.values())
+              and prior_pids[_private_units()[0]] == prior_pid
+              and len(set(prior_pids.values())) == 2, "SUCCESSOR_PRIVATE_PRIOR_PIDS")
+    else:
+        _need(prior_pids is None, "SUCCESSOR_PRIOR_PID_SCOPE")
     return dep.canonical({
         "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(prepared),
         "component": plan["component"], "source_commit": plan["source_commit"],
         "manifest_sha256": dep.digest(manifest),
         "candidate_unit_sha256": dep.digest(candidate_unit),
         "prior_pid": prior_pid, "prior_manifest_sha256": plan["prior_manifest_sha256"],
+        **({"prior_pids": prior_pids} if prior_pids is not None else {}),
         "dependency_digest": plan["dependency_digest"], "activation_authority": False,
         "sql_applied": False, "runtime_behavior_verified": False,
     })
@@ -2964,10 +2975,12 @@ def _successor_prepared_receipt(
 def _verify_successor_prepared_receipt(
     selection: dict[str, Any], prepared: bytes, receipt: bytes, *,
     manifest: bytes, candidate_unit: bytes, prior_pid: int,
+    prior_pids: dict[str, int] | None = None,
 ) -> None:
     _need(dep.digest(receipt) == selection["prepare_receipt_sha256"]
           and receipt == _successor_prepared_receipt(
               prepared, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
+              prior_pids=prior_pids,
           ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
 
 
@@ -3067,11 +3080,13 @@ def _stage_sealed_successor_files(root: Path, files: dict[str, bytes]) -> None:
 
 def _persist_successor_preparation(
     state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
+    prior_pids: dict[str, int] | None = None,
 ) -> str:
     from component_release_host import _protected, _syncdir, _write
 
     receipt = _successor_prepared_receipt(
         raw, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
+        prior_pids=prior_pids,
     )
     path = state_root / ("successor-" + dep.digest(raw) + ".json")
     if not path.exists():
@@ -3217,6 +3232,13 @@ def prepare_sealed_successor(
                 raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
+            )
+        if plan["component"] == "PRIVATE_RUNTIME":
+            _need(backup_root is not None, "SUCCESSOR_PRIVATE_BACKUP_ROOT")
+            assert backup_root is not None
+            return _prepare_private_successor_locked(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+                state_root=state_root, backup_root=backup_root, dependency=dependency,
             )
         if plan["component"] == "GATEWAY":
             _need(backup_root is not None, "SUCCESSOR_GATEWAY_BACKUP_ROOT")
@@ -3961,6 +3983,14 @@ def activate_sealed_successor(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
+            )
+        if plan["component"] == "PRIVATE_RUNTIME":
+            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+            assert ordinary_compatibility is not None
+            return _activate_private_successor_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency, compatibility_check=ordinary_compatibility,
             )
         if plan["component"] == "GATEWAY":
             _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
@@ -5800,10 +5830,333 @@ def _private_dependency_loaded(unit: str, root: Path, commit: str,
     return identity
 
 
+
+_PRIVATE_SUCCESSOR_SCHEMA = "PRIVATE_RUNTIME_SEALED_SUCCESSOR_V1"
+
+
+def _private_units() -> tuple[str, str]:
+    return "cripta-private-runtime.service", "cripta-private-runtime@" + _TRADING_SUB + ".service"
+
+
+def _private_sealed_bindings(commit: str, dependency: Path) -> dict[str, bytes]:
+    from component_release_runtime import pinned_binding
+
+    return {unit: trading_dependency_binding(
+        component="PRIVATE_RUNTIME", unit=unit, sub=_TRADING_SUB,
+        prior=pinned_binding("PRIVATE_RUNTIME", unit, commit),
+        source_commit=commit, dependency_digest=dependency.name,
+    ) for unit in _private_units()}
+
+
+def _private_pair_bytes(bindings: dict[str, bytes]) -> bytes:
+    _need(set(bindings) == set(_private_units()), "SUCCESSOR_PRIVATE_UNIT_SET")
+    return dep.canonical({unit: dep.digest(raw) for unit, raw in bindings.items()})
+
+
+def _private_source_archive(commit: str, git_bytes: Callable[..., bytes]) -> dict[str, bytes]:
+    from component_release_host import _PRIVATE_FILES, archive_files
+
+    files = archive_files(git_bytes("archive", "--format=tar", commit, "--", *_PRIVATE_FILES))
+    _need(set(_PRIVATE_FILES[1:]) <= set(files)
+          and "src/bybit_workbench/__init__.py" in files
+          and all(p.startswith("src/") or p in _PRIVATE_FILES[1:] for p in files),
+          "SUCCESSOR_PRIVATE_SOURCE_SET")
+    return files
+
+
+@dataclass(frozen=True)
+class _PrivateSuccessor:
+    old: Path
+    root: Path
+    manifest: bytes
+    prior_manifest: bytes
+    files: dict[str, bytes]
+    previous: dict[str, bytes]
+    candidate: dict[str, bytes]
+    verify_prior: Callable[[], None]
+
+
+def _private_successor_files(
+    plan: dict[str, Any], prior_files: dict[str, bytes], prior_manifest: bytes,
+    dependency: Path, git_bytes: Callable[..., bytes],
+) -> tuple[dict[str, bytes], dict[str, bytes]]:
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    root = _COMPONENTS / "private_runtime" / "releases" / commit
+    sources = _private_source_archive(commit, git_bytes)
+    unchanged = ("operations/runtime/runtime_requirements.lock", "pyproject.toml", "uv.lock")
+    _need(all(sources[name] == prior_files.get(name) for name in unchanged),
+          "SUCCESSOR_PRIVATE_DEPENDENCY_CHANGE")
+    prior_sources = {p: data for p, data in prior_files.items()
+                     if p not in ("release.env", "INSTALLED_COMMIT", "COMPONENT_MANIFEST.json")
+                     and not p.startswith("signed-client/")}
+    _need(prior_sources != sources, "SUCCESSOR_NO_EXECUTABLE_DELTA")
+    client = {p: data for p, data in prior_files.items() if p.startswith("signed-client/")}
+    _need(bool(client), "SUCCESSOR_PRIVATE_SIGNED_CLIENT")
+    files = {**sources, **client}
+    paths = ":".join(str(root / p) for p in (
+        "src", "operations/connectivity", "research/server/connectivity",
+    ))
+    files["release.env"] = (
+        "CRIPTA_RELEASE_COMMIT=" + commit + "\nPYTHONPATH=" + paths + "\n"
+    ).encode("ascii")
+    files["INSTALLED_COMMIT"] = (commit + "\n").encode("ascii")
+    bindings = _private_sealed_bindings(commit, dependency)
+    files["COMPONENT_MANIFEST.json"] = dep.canonical({
+        "schema": _PRIVATE_SUCCESSOR_SCHEMA, "component": "PRIVATE_RUNTIME",
+        "payload_commit": commit, "baseline_commit": baseline,
+        "dependency_digest": dependency.name, "prior_manifest_sha256": dep.digest(prior_manifest),
+        "unit_sha256": dep.digest(_private_pair_bytes(bindings)),
+        "files": {name: dep.digest(data) for name, data in files.items()},
+        "signed_client": {name: dep.digest(data) for name, data in client.items()},
+        "changed_sources": sorted(p for p in set(sources) | set(prior_sources)
+                                  if sources.get(p) != prior_sources.get(p)),
+    })
+    return files, bindings
+
+
+def _private_successor_inputs(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> _PrivateSuccessor:
+    import component_release_host as host
+
+    _need(plan["component"] == "PRIVATE_RUNTIME"
+          and dependency.name == plan["dependency_digest"], "SUCCESSOR_PRIVATE_SCOPE")
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    old = _COMPONENTS / "private_runtime" / "releases" / baseline
+    root = old.parent / commit
+    host._protected(old, directory=True)
+    host._protected(old / "COMPONENT_MANIFEST.json")
+    prior_manifest = (old / "COMPONENT_MANIFEST.json").read_bytes()
+    _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"],
+          "SUCCESSOR_PRIVATE_PRIOR_MANIFEST")
+    meta = json.loads(prior_manifest)
+    reviewed = git_bytes("show", main + ":" + _REQUEST)
+    repeated = meta.get("schema") == _PRIVATE_SUCCESSOR_SCHEMA
+    if repeated:
+        selection, prepared = _selected_successor_preparation(
+            reviewed, reviewed_main=main, git_bytes=git_bytes,
+        )
+        old_plan = _successor_request(prepared)
+        _need(dep.digest(reviewed) == key, "SUCCESSOR_PRIVATE_PRIOR_REQUEST")
+        prefix = "successor-activation-"
+    else:
+        members = [r for r in _binding_members(reviewed) if dep.digest(r) == key]
+        _need(len(members) == 1, "SUCCESSOR_PRIVATE_PRIOR_REQUEST")
+        old_plan = parse_binding_request(members[0])
+        prefix = "dependency-bind-"
+    _need(old_plan["component"] == "PRIVATE_RUNTIME" and old_plan["source_commit"] == baseline
+          and old_plan["dependency_digest"] == dependency.name, "SUCCESSOR_PRIVATE_PRIOR_SCOPE")
+    journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
+    host._protected(journal)
+    _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_PRIVATE_JOURNAL")
+    journal_raw = journal.read_bytes()
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    _need(journal_raw.endswith(b"\n") and len(events) >= 2
+          and events[0].get("phase") == "ADMISSION"
+          and events[0].get("request_sha256") == key
+          and events[0].get("reviewed_main") == main
+          and events[-1].get("phase") == "COMPONENT_RUNTIME_ACCEPTED"
+          and events[-1].get("source_commit") == baseline
+          and events[-1].get("dependency_digest") == dependency.name
+          and events[-1].get("neighbors_unchanged") is True, "SUCCESSOR_PRIVATE_PRIOR_ACCEPTANCE")
+    host._protected(backup, directory=True)
+    host._protected(backup / "manifest.json")
+    proof = (backup / "manifest.json").read_bytes()
+    _need(dep.digest(proof) == events[0].get("manifest_sha256")
+          and json.loads(proof).get("source_manifest_sha256") == dep.digest(prior_manifest),
+          "SUCCESSOR_PRIVATE_PRIOR_CHECKPOINT")
+    previous = _private_sealed_bindings(baseline, dependency)
+    _need(dep.digest(_private_pair_bytes(previous)) == plan["prior_unit_sha256"],
+          "SUCCESSOR_PRIVATE_PRIOR_UNIT")
+    bindings = {}
+    for unit, expected in previous.items():
+        for suffix in (".prior", ".candidate"):
+            name = unit + suffix
+            host._protected(backup / name)
+            bindings[name] = (backup / name).read_bytes()
+        _need(bindings[unit + ".candidate"] == expected, "SUCCESSOR_PRIVATE_PRIOR_BINDING")
+    if repeated:
+        host._protected(backup / "preparation.json")
+        receipt = (backup / "preparation.json").read_bytes()
+        bindings["preparation.json"] = receipt
+        pids = json.loads(receipt)["prior_pids"]
+        _verify_successor_prepared_receipt(
+            selection, prepared, receipt, manifest=prior_manifest,
+            candidate_unit=_private_pair_bytes(previous), prior_pid=pids[_private_units()[0]],
+            prior_pids=pids,
+        )
+        prior_files = _private_source_archive(baseline, git_bytes)
+        for name, digest in meta["signed_client"].items():
+            _need(name.startswith("signed-client/") and ".." not in Path(name).parts,
+                  "SUCCESSOR_PRIVATE_CLIENT_SCOPE")
+            host._protected(old / name)
+            data = (old / name).read_bytes()
+            _need(dep.digest(data) == digest, "SUCCESSOR_PRIVATE_CLIENT_DRIFT")
+            prior_files[name] = data
+        for name in ("release.env", "INSTALLED_COMMIT"):
+            host._protected(old / name)
+            prior_files[name] = (old / name).read_bytes()
+        _need(meta.get("payload_commit") == baseline and meta.get("component") == "PRIVATE_RUNTIME"
+              and meta.get("dependency_digest") == dependency.name
+              and meta.get("unit_sha256") == dep.digest(_private_pair_bytes(previous))
+              and meta.get("files") == {p: dep.digest(data) for p, data in prior_files.items()}
+              and prior_files["INSTALLED_COMMIT"] == (baseline + "\n").encode("ascii"),
+              "SUCCESSOR_PRIVATE_PRIOR_SOURCE")
+        prior_files["COMPONENT_MANIFEST.json"] = prior_manifest
+
+        def artifact_check() -> None:
+            _sealed_successor_files(old, prior_files)
+    else:
+        prior_main = old_plan["prior_request_main"]
+        git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
+        prior_raw = host._private_request_at(prior_main, git_bytes)
+        prior_plan = host.parse_request(prior_raw)
+        _need(dep.digest(prior_raw) == old_plan["prior_request_sha256"]
+              and prior_plan["payload"] == baseline and prior_plan["sub_account"] == _TRADING_SUB,
+              "SUCCESSOR_PRIVATE_ORIGINAL_REQUEST")
+        prior_files = host._candidate_files(
+            prior_plan, prior_plan.get("helper_commit", prior_main), git_bytes, old,
+        )
+
+        def artifact_check() -> None:
+            host._verify_artifact(old, prior_files, prior_plan["dependency_fingerprint"],
+                                  prior_manifest)
+
+    def verify_prior() -> None:
+        _need(journal.read_bytes() == journal_raw, "SUCCESSOR_PRIVATE_PRIOR_JOURNAL_DRIFT")
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        artifact_check()
+
+    verify_prior()
+    files, candidate = _private_successor_files(plan, prior_files, prior_manifest,
+                                                 dependency, git_bytes)
+    return _PrivateSuccessor(old, root, files["COMPONENT_MANIFEST.json"], prior_manifest,
+                             files, previous, candidate, verify_prior)
+
+
+def _private_selected_entry(
+    dependency: Path, account: str, connector: str, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> str:
+    from component_release_host import _protected, _unit
+
+    _need(account == _TRADING_SUB, "SUCCESSOR_PRIVATE_DEPENDENT_SCOPE")
+    owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    row = _entry_db(dependency, account)
+    commit = row.get("release_commit")
+    _need(isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}", commit) is not None,
+          "SUCCESSOR_PRIVATE_DEPENDENT_COMMIT")
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    root = _COMPONENTS / owner.root_name / "releases" / commit
+    _protected(root / "COMPONENT_MANIFEST.json")
+    manifest = (root / "COMPONENT_MANIFEST.json").read_bytes()
+    meta = json.loads(manifest)
+    selected, files = _entry_successor_sources(owner, commit, git_bytes)
+    entry = git_bytes("show", commit + ":" + owner.entry)
+    unit = owner_binding(
+        selected, git_bytes("show", reviewed_main + ":" + owner.prior_fixture), root, dependency,
+    )
+    _need(meta.get("component") == owner.component and meta.get("source_commit") == commit
+          and meta.get("dependency_digest") == dependency.name
+          and meta.get("source_sha256") == dep.digest(entry)
+          and meta.get("unit_sha256") == dep.digest(unit)
+          and meta.get("local_sources") == {p: dep.digest(data) for p, data in files.items()}
+          and _unit_file(owner.unit_path) == unit, "SUCCESSOR_PRIVATE_DEPENDENT_ARTIFACT")
+    _sealed_successor_files(root, {**files, owner.entry: entry,
+                                  "COMPONENT_MANIFEST.json": manifest,
+                                  "INSTALLED_COMMIT": (commit + "\n").encode("ascii")})
+    pid = int(_unit(owner.unit)["MainPID"])
+    _need(pid > 0, "SUCCESSOR_PRIVATE_DEPENDENT_PROCESS")
+    _entry_successor_health(owner, root, dependency, pid, expected_connector=connector)
+    return commit
+
+
+def _prepare_private_successor_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    import component_release_host as host
+    from component_release_runtime import SystemdComponentBindings
+
+    plan = _successor_request(raw)
+    package = _private_successor_inputs(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    marker = package.old.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+
+    def read_prior() -> dict[str, int]:
+        host._protected(marker)
+        _need(marker.read_bytes() == (package.old.name + "\n").encode("ascii"),
+              "SUCCESSOR_PRIVATE_MARKER")
+        pids = {}
+        for unit, binding in package.previous.items():
+            _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit)) == binding,
+                  "SUCCESSOR_PRIVATE_PRIOR_UNIT")
+            pids[unit] = _private_dependency_loaded(
+                unit, package.old, package.old.name, dependency, candidate=True,
+            )["pid"]
+        return pids
+
+    source_check()
+    before = read_prior()
+    _stage_sealed_successor_files(package.root, package.files)
+    _private_dependency_import(package.old, dependency)
+    _private_dependency_import(package.root, dependency)
+    source_check()
+    package.verify_prior()
+    _need(read_prior() == before, "SUCCESSOR_PRIVATE_PRIOR_DRIFT")
+    return _persist_successor_preparation(
+        state_root, raw, manifest=package.manifest,
+        candidate_unit=_private_pair_bytes(package.candidate),
+        prior_pid=before[_private_units()[0]], prior_pids=before,
+    )
+
+
+def _activate_private_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+    compatibility_check: Callable[[str, str, str], None],
+) -> str:
+    from component_release_host import _protected
+
+    plan = _successor_request(prepared)
+    package = _private_successor_inputs(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    _sealed_successor_files(package.root, package.files)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    _protected(receipt_path)
+    receipt = receipt_path.read_bytes()
+    _need(0 < len(receipt) <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
+    pids = json.loads(receipt)["prior_pids"]
+    _verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=package.manifest,
+        candidate_unit=_private_pair_bytes(package.candidate),
+        prior_pid=pids[_private_units()[0]], prior_pids=pids,
+    )
+    return _bind_private_dependency_locked(
+        raw, entry_sub_raw=b"", reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        dependency=dependency, successor=package, preparation=receipt, prepared_pids=pids,
+        compatibility_check=compatibility_check,
+    )
+
+
 def _bind_private_dependency_locked(
     raw: bytes, *, entry_sub_raw: bytes, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, dependency: Path,
+    successor: _PrivateSuccessor | None = None, preparation: bytes | None = None,
+    prepared_pids: dict[str, int] | None = None,
+    compatibility_check: Callable[[str, str, str], None] | None = None,
 ) -> str:
     """Use the already accepted Private artifact and permanent component actuator.
 
@@ -5816,62 +6169,91 @@ def _bind_private_dependency_locked(
         SystemdComponentBindings, UnitBinding, transition_component,
     )
 
-    plan = parse_binding_request(raw)
     source_check()
-    commit = plan["source_commit"]
-    prior_main = plan["prior_request_main"]
-    for ref in (commit, prior_main):
-        git_bytes("merge-base", "--is-ancestor", ref, reviewed_main)
-    prior_raw = host._private_request_at(prior_main, git_bytes)
-    prior_plan = host.parse_request(prior_raw)
-    _need(dep.digest(prior_raw) == plan["prior_request_sha256"]
-          and prior_plan["payload"] == commit and prior_plan["sub_account"] == _TRADING_SUB,
-          "BIND_PRIVATE_PREDECESSOR_REQUEST")
-    prior_journal = state_root / ("component-" + dep.digest(prior_raw) + ".jsonl")
-    host._protected(prior_journal)
-    old_events = [json.loads(line) for line in prior_journal.read_bytes().splitlines()]
-    _need(bool(old_events) and old_events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
-          and old_events[-1]["reviewed_main"] == prior_main
-          and old_events[-1]["installed"] == commit
-          and old_events[0]["request_sha256"] == dep.digest(prior_raw),
-          "BIND_PRIVATE_PREDECESSOR_RECEIPT")
-    root = _COMPONENTS / "private_runtime" / "releases" / commit
-    manifest = (root / "COMPONENT_MANIFEST.json").read_bytes()
-    _need(dep.digest(manifest) == old_events[-1]["artifact_sha256"],
-          "BIND_PRIVATE_PREDECESSOR_MANIFEST")
-    files = host._candidate_files(prior_plan, prior_plan.get("helper_commit", prior_main),
-                                  git_bytes, root)
-    host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
-    marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
-    host._protected(marker)
-    _need(marker.read_bytes() == (commit + "\n").encode("ascii")
-          and dep.digest(files[_TRADING_PRIVATE]) == plan["source_sha256"]
-          and dep._file_digest(root / ".venv/bin/python") ==
-              dep._file_digest(dependency / dep._PYTHON), "BIND_PRIVATE_SOURCE")
-    units = ("cripta-private-runtime.service",
-             "cripta-private-runtime@" + _TRADING_SUB + ".service")
+    units = _private_units()
     entry_owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
     dependent = entry_owner.unit
-    entry_plan = parse_binding_request(entry_sub_raw)
-    entry_commit = entry_plan["source_commit"]
-    entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
-    entry_journal = state_root / ("dependency-bind-" + dep.digest(entry_sub_raw) + ".jsonl")
-    host._protected(entry_journal)
-    entry_events = [json.loads(line) for line in entry_journal.read_bytes().splitlines()]
-    _need(dep.digest(entry_sub_raw) == plan["entry_sub_request_sha256"]
-          and entry_plan["component"] == "ENTRY_SUB" and bool(entry_events)
-          and entry_events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
-          and entry_events[-1]["source_commit"] == entry_commit
-          and entry_events[-1]["dependency_digest"] == dependency.name,
-          "BIND_PRIVATE_DEPENDENT_ACCEPTANCE")
-    key = dep.digest(raw)
-    journal = state_root / ("dependency-bind-" + key + ".jsonl")
-    backup = backup_root / ("dependency-bind-" + key)
-    previous = {unit: host.pinned_binding("PRIVATE_RUNTIME", unit, commit) for unit in units}
-    candidate = {unit: trading_dependency_binding(
-        component="PRIVATE_RUNTIME", unit=unit, sub=_TRADING_SUB, prior=previous[unit],
-        source_commit=commit, dependency_digest=dependency.name,
-    ) for unit in units}
+    if successor is None:
+        plan = parse_binding_request(raw)
+        commit = plan["source_commit"]
+        prior_main = plan["prior_request_main"]
+        for ref in (commit, prior_main):
+            git_bytes("merge-base", "--is-ancestor", ref, reviewed_main)
+        prior_raw = host._private_request_at(prior_main, git_bytes)
+        prior_plan = host.parse_request(prior_raw)
+        _need(dep.digest(prior_raw) == plan["prior_request_sha256"]
+              and prior_plan["payload"] == commit and prior_plan["sub_account"] == _TRADING_SUB,
+              "BIND_PRIVATE_PREDECESSOR_REQUEST")
+        prior_journal = state_root / ("component-" + dep.digest(prior_raw) + ".jsonl")
+        host._protected(prior_journal)
+        old_events = [json.loads(line) for line in prior_journal.read_bytes().splitlines()]
+        _need(bool(old_events) and old_events[-1]["phase"] == "COMPONENT_RELEASE_COMMITTED"
+              and old_events[-1]["reviewed_main"] == prior_main
+              and old_events[-1]["installed"] == commit
+              and old_events[0]["request_sha256"] == dep.digest(prior_raw),
+              "BIND_PRIVATE_PREDECESSOR_RECEIPT")
+        root = _COMPONENTS / "private_runtime" / "releases" / commit
+        manifest = (root / "COMPONENT_MANIFEST.json").read_bytes()
+        _need(dep.digest(manifest) == old_events[-1]["artifact_sha256"],
+              "BIND_PRIVATE_PREDECESSOR_MANIFEST")
+        files = host._candidate_files(prior_plan, prior_plan.get("helper_commit", prior_main),
+                                      git_bytes, root)
+        host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+        marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+        host._protected(marker)
+        _need(marker.read_bytes() == (commit + "\n").encode("ascii")
+              and dep.digest(files[_TRADING_PRIVATE]) == plan["source_sha256"]
+              and dep._file_digest(root / ".venv/bin/python") ==
+                  dep._file_digest(dependency / dep._PYTHON), "BIND_PRIVATE_SOURCE")
+        units = ("cripta-private-runtime.service",
+                 "cripta-private-runtime@" + _TRADING_SUB + ".service")
+        entry_owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+        dependent = entry_owner.unit
+        entry_plan = parse_binding_request(entry_sub_raw)
+        entry_commit = entry_plan["source_commit"]
+        entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
+        entry_journal = state_root / ("dependency-bind-" + dep.digest(entry_sub_raw) + ".jsonl")
+        host._protected(entry_journal)
+        entry_events = [json.loads(line) for line in entry_journal.read_bytes().splitlines()]
+        _need(dep.digest(entry_sub_raw) == plan["entry_sub_request_sha256"]
+              and entry_plan["component"] == "ENTRY_SUB" and bool(entry_events)
+              and entry_events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+              and entry_events[-1]["source_commit"] == entry_commit
+              and entry_events[-1]["dependency_digest"] == dependency.name,
+              "BIND_PRIVATE_DEPENDENT_ACCEPTANCE")
+        key = dep.digest(raw)
+        journal = state_root / ("dependency-bind-" + key + ".jsonl")
+        backup = backup_root / ("dependency-bind-" + key)
+        previous = {unit: host.pinned_binding("PRIVATE_RUNTIME", unit, commit) for unit in units}
+        candidate = {unit: trading_dependency_binding(
+            component="PRIVATE_RUNTIME", unit=unit, sub=_TRADING_SUB, prior=previous[unit],
+            source_commit=commit, dependency_digest=dependency.name,
+        ) for unit in units}
+
+        baseline = commit
+        prior_root = root
+    else:
+        _need(preparation is not None and prepared_pids is not None
+              and compatibility_check is not None, "SUCCESSOR_PRIVATE_ADMISSION")
+        assert compatibility_check is not None
+        prior_root, root = successor.old, successor.root
+        baseline, commit = prior_root.name, root.name
+        manifest = successor.manifest
+        marker = root.parent.parent / "COMPONENT_INSTALLED_COMMIT"
+        compatibility_check("PRIVATE_RUNTIME", baseline, commit)
+        successor.verify_prior()
+        _sealed_successor_files(root, successor.files)
+        key = dep.digest(raw)
+        journal = state_root / ("successor-activation-" + key + ".jsonl")
+        backup = backup_root / ("successor-activation-" + key)
+        previous, candidate = successor.previous, successor.candidate
+        # Only the physical SUB restart edge is a required downstream check.
+        health = _entry_db(dependency, _TRADING_SUB)
+        entry_commit = _private_selected_entry(
+            dependency, _TRADING_SUB, health["account_connector_id"],
+            reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+        entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
     timing = host._release_timing(reviewed_main, git_bytes, "PRIVATE_RUNTIME")
 
     def dependent_identity(unit: str) -> str:
@@ -5883,9 +6265,8 @@ def _bind_private_dependency_locked(
         boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines()
                     if line.startswith("btime "))
         observed = {}
-        for component, (account, connector) in zip(
-            ("ENTRY_MAIN", "ENTRY_SUB"), accounts, strict=True,
-        ):
+        selected = tuple(zip(("ENTRY_MAIN", "ENTRY_SUB"), accounts, strict=True))
+        for component, (account, connector) in (selected if successor is None else selected[1:]):
             owner = _TRADING_ENTRY_OWNERS[component]
             entry_path = _COMPONENTS / owner.root_name / "releases" / entry_commit
             identity = host._loaded(owner.unit, entry_path, _TRADING_ENTRY, commit=entry_commit)
@@ -5905,6 +6286,23 @@ def _bind_private_dependency_locked(
         _need(bool(events) and events[0]["request_sha256"] == key
               and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
               "BIND_PRIVATE_RECONCILIATION_REQUIRED")
+        if successor is not None:
+            host._protected(backup / "manifest.json")
+            proof = (backup / "manifest.json").read_bytes()
+            _need(dep.digest(proof) == events[0].get("manifest_sha256")
+                  and json.loads(proof)["source_manifest_sha256"] == dep.digest(manifest)
+                  and events[-1].get("source_commit") == commit
+                  and events[-1].get("dependency_digest") == dependency.name
+                  and events[-1].get("neighbors_unchanged") is True,
+                  "SUCCESSOR_PRIVATE_ACCEPTED_RECEIPT")
+            assert preparation is not None
+            binding_files = {unit + ".prior": previous[unit] for unit in units}
+            binding_files.update({unit + ".candidate": candidate[unit] for unit in units})
+            binding_files["preparation.json"] = preparation
+            host._verify_rollback_checkpoint(backup, proof, binding_files)
+            host._protected(marker)
+            _need(marker.read_bytes() == (commit + "\n").encode("ascii"),
+                  "SUCCESSOR_PRIVATE_ACCEPTED_MARKER")
         for unit in units:
             _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
                   == candidate[unit], "BIND_PRIVATE_ACCEPTED_BINDING")
@@ -5913,8 +6311,19 @@ def _bind_private_dependency_locked(
         current_health(accounts)
         return "COMPONENT_ALREADY_ACCEPTED"
 
-    host._accepted_private_root(prior_raw, prior_plan, old_events, reviewed_main, git_bytes, units)
-    host._candidate_import(root)
+    if successor is None:
+        host._accepted_private_root(
+            prior_raw, prior_plan, old_events, reviewed_main, git_bytes, units,
+        )
+        host._candidate_import(root)
+    else:
+        host._protected(marker)
+        _need(marker.read_bytes() == (baseline + "\n").encode("ascii"),
+              "SUCCESSOR_PRIVATE_MARKER")
+        _need({unit: _private_dependency_loaded(
+            unit, prior_root, baseline, dependency, candidate=True,
+        )["pid"] for unit in units} == prepared_pids, "SUCCESSOR_PRIVATE_PREPARED_PID_DRIFT")
+        _private_dependency_import(prior_root, dependency)
     _private_dependency_import(root, dependency)
     accounts = host._wait_private_technical(_TRADING_SUB, timing)
     _need(accounts[0][0] == _TRADING_MAIN and accounts[1][0] == _TRADING_SUB,
@@ -5930,10 +6339,18 @@ def _bind_private_dependency_locked(
     host._syncdir(backup_root)
     bindings = {unit + ".prior": previous[unit] for unit in units}
     bindings.update({unit + ".candidate": candidate[unit] for unit in units})
+    if successor is not None:
+        assert preparation is not None
+        bindings["preparation.json"] = preparation
     proof = dep.canonical({
         "request_sha256": key, "reviewed_main": reviewed_main,
         "source_commit": commit, "source_manifest_sha256": dep.digest(manifest),
-        "prior_journal_sha256": dep.digest(prior_journal.read_bytes()),
+        "prior_journal_sha256": (dep.digest(prior_journal.read_bytes())
+                                 if successor is None else None),
+        **({"prior_manifest_sha256": dep.digest(successor.prior_manifest),
+            "prior_commit": baseline, "dependent_commit": entry_commit,
+            "bindings_sha256": {name: dep.digest(data) for name, data in bindings.items()}}
+           if successor is not None else {}),
         "dependency_digest": dependency.name, "neighbors": neighbors,
         "dependent_identity": before_dependent, "accounts": accounts,
         "migrations": "NONE", "timing": timing.receipt(),
@@ -5955,7 +6372,15 @@ def _bind_private_dependency_locked(
     def preflight() -> object:
         source_check()
         host._verify_rollback_checkpoint(backup, proof, bindings)
-        host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+        if successor is None:
+            host._verify_artifact(root, files, prior_plan["dependency_fingerprint"], manifest)
+        else:
+            assert compatibility_check is not None
+            compatibility_check("PRIVATE_RUNTIME", baseline, commit)
+            successor.verify_prior()
+            _sealed_successor_files(root, successor.files)
+            _need(marker.read_bytes() == (baseline + "\n").encode("ascii"),
+                  "SUCCESSOR_PRIVATE_MARKER")
         _need(dependent_identity(dependent) == before_dependent,
               "BIND_PRIVATE_DEPENDENT_DRIFT")
         neighbors_check(neighbors)
@@ -5997,7 +6422,10 @@ def _bind_private_dependency_locked(
         raise RuntimeError("BIND_PRIVATE_DEPENDENT_HEALTH_TIMEOUT")
 
     def check_loaded(unit: str, new: bool) -> None:
-        _private_dependency_loaded(unit, root, commit, dependency, candidate=new)
+        _private_dependency_loaded(
+            unit, root if new else prior_root, commit if new else baseline,
+            dependency, candidate=new or successor is not None,
+        )
 
     actuator = PrivateDependencyBindings(
         component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
@@ -6053,6 +6481,14 @@ def _bind_private_dependency_locked(
         raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
 
     def record(phase: str) -> None:
+        if phase == "COMPONENT_RUNTIME_ACCEPTED" and successor is not None:
+            # Marker update belongs to the accepted pair, never a half-switch.
+            # transition_component treats a failed journal callback as unknown,
+            # not as authorization to perform another physical switch.
+            host._record(journal, "PRIVATE_MARKER_SWITCH_INTENT", previous=baseline,
+                         installed=commit)
+            host._advance_component_marker(marker, baseline, commit, grp.getgrnam("cripta").gr_gid)
+            host._record(journal, "PRIVATE_MARKER_SWITCH_VERIFIED", installed=commit)
         host._record(journal, phase, **(
             {"dependency_digest": dependency.name, "source_commit": commit,
              "units": units, "neighbors_unchanged": True}
