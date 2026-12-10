@@ -3076,3 +3076,52 @@ def test_controller_passes_compatibility_gate_without_request_control(monkeypatc
         lock_path=tmp_path / "lock", compatibility_check=proof,
     )
     assert adapter.bind_dependency.call_args.kwargs["compatibility_check"] is proof
+
+
+def test_status_request_covers_all_fixed_owners_but_no_arbitrary_scope():
+    owners = stage.registered_component_scope()
+    for component in owners:
+        raw = stage.dep.canonical({
+            "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+            "component": component, "request_commit": "a" * 40, "request_sha256": "b" * 64,
+        })
+        assert stage._component_status_request(raw)["component"] == component
+    for extra in ({"component": "UNKNOWN"}, {"path": "/etc/shadow"}, {"request_commit": "../"}):
+        with pytest.raises(RuntimeError, match="COMPONENT_STATUS_REQUEST"):
+            stage._component_status_request(stage.dep.canonical({
+                **json.loads(raw), **extra,
+            }))
+
+
+def test_status_is_observation_not_activation(tmp_path, monkeypatch):
+    component = "BYBIT_LATENCY"
+    plan = {
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+        "component": component, "source_commit": "c" * 40,
+        "source_sha256": "d" * 64, "dependency_digest": "e" * 64,
+    }
+    reviewed = stage.dep.canonical(plan)
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": "a" * 40,
+        "request_sha256": stage.dep.digest(reviewed),
+    })
+    unit = stage.registered_component_scope()[component][1][0]
+    monkeypatch.setattr(stage, "_COMPONENTS", tmp_path / "components")
+    monkeypatch.setattr(host, "_unit", Mock(return_value={
+        "Id": unit, "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "NRestarts": "0",
+    }))
+    ctl = Mock(return_value="")
+    monkeypatch.setattr(host, "_ctl", ctl)
+    git = Mock(side_effect=[request, b"", reviewed])
+    result = stage._component_status_locked(
+        request, reviewed_main="f" * 40, git_bytes=git,
+        state_root=tmp_path, backup_root=tmp_path, source_check=Mock(),
+    )
+    assert result["recorded_phase"] == "NOT_STARTED"
+    assert result["runtime_behavior"] == "NOT_CHECKED_HERE"
+    assert result["activation_authority"] is False
+    assert result["units"][unit]["pid"] == 0
+    ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+    assert not list(tmp_path.iterdir())

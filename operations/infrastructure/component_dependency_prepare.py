@@ -4404,6 +4404,160 @@ def activate_sealed_successor(
         os.close(fd)
 
 
+def _component_status_request(raw: bytes) -> dict[str, Any]:
+    row = json.loads(raw)
+    fields = {"schema_version", "operation", "component", "request_commit", "request_sha256"}
+    _need(len(raw) <= 4096 and isinstance(row, dict) and set(row) == fields
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "STATUS_SEALED_COMPONENT"
+          and isinstance(row["component"], str)
+          and row["component"] in registered_component_scope(), "COMPONENT_STATUS_REQUEST")
+    for key, size in (("request_commit", 40), ("request_sha256", 64)):
+        _need(isinstance(row[key], str)
+              and re.fullmatch("[a-f0-9]{" + str(size) + "}", row[key]) is not None,
+              "COMPONENT_STATUS_REQUEST_IDENTITY")
+    return row
+
+
+def _component_status_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, source_check: Callable[[], None],
+) -> dict[str, Any]:
+    """Observation only. A historical acceptance is never a new readiness proof."""
+    from component_release_host import _ctl, _protected, _unit
+
+    request = _component_status_request(raw)
+    component = request["component"]
+    revision, key = request["request_commit"], request["request_sha256"]
+    source_check()
+    _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+          "COMPONENT_STATUS_SOURCE_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", revision, reviewed_main)
+    prior = git_bytes("show", revision + ":" + _REQUEST)
+    operation = json.loads(prior).get("operation")
+    if operation == "ACTIVATE_SEALED_SUCCESSOR":
+        _need(dep.digest(prior) == key, "COMPONENT_STATUS_REQUEST_DIGEST")
+        _, prepared = _selected_successor_preparation(
+            prior, reviewed_main=revision, git_bytes=git_bytes,
+        )
+        plan = _successor_request(prepared)
+        prefix = "successor-activation-"
+    elif operation == "PREPARE_SEALED_SUCCESSOR":
+        _need(dep.digest(prior) == key, "COMPONENT_STATUS_REQUEST_DIGEST")
+        plan = _successor_request(prior)
+        prefix = "successor-prepare-"
+    else:
+        members = [part for part in _binding_members(prior) if dep.digest(part) == key]
+        _need(len(members) == 1, "COMPONENT_STATUS_REQUEST_DIGEST")
+        plan = parse_binding_request(members[0])
+        prefix = "dependency-bind-"
+    _need(plan["component"] == component, "COMPONENT_STATUS_OWNER")
+    root_name, units = registered_component_scope()[component]
+    root = _COMPONENTS / root_name / "releases" / plan["source_commit"]
+    manifest_name = {
+        "MARKET_SOURCE": _NATIVE_MANIFEST,
+        "GATEWAY": "GATEWAY_COMPONENT_MANIFEST.json",
+    }.get(component, "COMPONENT_MANIFEST.json")
+    manifest_path = root / manifest_name
+    manifest_sha = None
+    if os.path.lexists(manifest_path):
+        _protected(root, directory=True)
+        _protected(manifest_path)
+        _need(manifest_path.stat().st_size <= 8 * 1024 * 1024,
+              "COMPONENT_STATUS_MANIFEST_BOUNDS")
+        manifest_sha = dep.digest(manifest_path.read_bytes())
+    phase = "NOT_STARTED"
+    journal_sha = None
+    backup_present = False
+    if prefix == "successor-prepare-":
+        receipt = state_root / ("successor-" + key + ".json")
+        if os.path.lexists(receipt):
+            _protected(receipt)
+            _need(0 < receipt.stat().st_size <= 4096, "COMPONENT_STATUS_RECEIPT_BOUNDS")
+            data = receipt.read_bytes()
+            row = json.loads(data)
+            _need(row.get("state") == "SEALED_SUCCESSOR_PREPARED"
+                  and row.get("request_sha256") == key
+                  and row.get("component") == component
+                  and row.get("source_commit") == plan["source_commit"]
+                  and row.get("manifest_sha256") == manifest_sha, "COMPONENT_STATUS_RECEIPT")
+            phase, journal_sha = row["state"], dep.digest(data)
+    else:
+        journal = state_root / (prefix + key + ".jsonl")
+        backup = backup_root / (prefix + key)
+        if os.path.lexists(journal):
+            _protected(journal)
+            _need(0 < journal.stat().st_size <= 8 * 1024 * 1024,
+                  "COMPONENT_STATUS_JOURNAL_BOUNDS")
+            data = journal.read_bytes()
+            rows = [json.loads(line) for line in data.splitlines()]
+            _need(data.endswith(b"\n") and bool(rows)
+                  and all(isinstance(row, dict) for row in rows)
+                  and rows[0].get("request_sha256") == key
+                  and rows[0].get("reviewed_main") == revision
+                  and isinstance(rows[-1].get("phase"), str),
+                  "COMPONENT_STATUS_JOURNAL")
+            phase, journal_sha = rows[-1]["phase"], dep.digest(data)
+            if os.path.lexists(backup):
+                _protected(backup, directory=True)
+                backup_present = True
+    # Do not disclose raw ExecStart, environment, account or journal payloads.
+    observed = {}
+    for unit in units:
+        state = _unit(unit)
+        pid = int(state["MainPID"])
+        running = state["ActiveState"] == "active" and state["SubState"] == "running"
+        root_matches = False
+        if running and pid > 0:
+            try:
+                root_matches = (Path("/proc") / str(pid) / "cwd").resolve(strict=True) == root
+            except OSError:
+                root_matches = False
+        _need(_unit(unit) == state, "COMPONENT_STATUS_PROCESS_DRIFT")
+        observed[unit] = {
+            "active_state": state["ActiveState"], "sub_state": state["SubState"],
+            "pid": pid, "restarts": int(state["NRestarts"]),
+            "requested_root_matches": root_matches,
+        }
+    pending = any(set(line.split()) & set(units)
+                  for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
+    source_check()
+    return {
+        "component": component, "source_commit": plan["source_commit"],
+        "request_commit": revision, "request_sha256": key,
+        "manifest_sha256": manifest_sha, "journal_sha256": journal_sha,
+        "recorded_phase": phase, "backup_present": backup_present,
+        "manager_job_pending": pending, "units": observed,
+        "runtime_behavior": "NOT_CHECKED_HERE", "activation_authority": False,
+    }
+
+
+def component_status(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    lock_path: Path,
+) -> str:
+    from component_release_host import _protected
+
+    _component_status_request(raw)
+    _need(os.geteuid() == 0, "COMPONENT_STATUS_ACTOR")
+    _protected(state_root, directory=True)
+    _protected(backup_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        row = _component_status_locked(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+        )
+        print("COMPONENT_STATUS=" + dep.canonical(row).decode("ascii"))
+        return "COMPONENT_STATUS_OBSERVED"
+    finally:
+        os.close(fd)
+
+
+
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path,
@@ -4417,6 +4571,11 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
     from component_release_host import _protected
 
     selection = json.loads(raw)
+    if isinstance(selection, dict) and selection.get("operation") == "STATUS_SEALED_COMPONENT":
+        return component_status(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+            state_root=state_root, backup_root=backup_root, lock_path=lock_path,
+        )
     if isinstance(selection, dict) and selection.get("operation") == "PREPARE_SEALED_SUCCESSOR":
         return prepare_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
