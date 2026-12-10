@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from operations.maintenance.disk_housekeeping import system_backup_candidate as B
+from operations.maintenance.disk_housekeeping import system_backup_restore as R
 
 STAMP = '20261210T000000Z'
 SUB = 'etc/cripta/credentials/bybit-sub-fixture.cred'
@@ -191,31 +192,64 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     candidate = B.prepare_candidate(root, config, names, capture, stamp=STAMP)
     receipt = B.verify_recorded_candidate(candidate, names)
     assert receipt['rotation_authorized'] is False
-    assert query(target, bootstrap, 'postgres',
-                 "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'backup_fixture_%'") == b'0'
-    # A fresh cluster must use the original bootstrap identity: PG16 records
-    # GRANTED BY and a different bootstrap cannot reproduce that grantor.
-    # Reconcile precisely the single CREATE for the already-existing role;
-    # preserve every ALTER, membership, grantor and other statement unchanged.
-    def bootstrap_identity(container):
-        row = query(container, bootstrap, 'postgres',
-                    "SELECT oid,rolname,rolsuper FROM pg_roles WHERE oid=10")
-        oid, name, superuser = row.decode().split('|')
-        return int(oid), name, superuser == 't'
+    class ContainerTarget:
+        def identity(self):
+            row = query(target, bootstrap, 'postgres',
+                        "SELECT oid,rolname,rolsuper FROM pg_roles WHERE oid=10")
+            oid, name, superuser = row.decode().split('|')
+            return int(oid), name, superuser == 't'
 
-    target_roles = int(query(target, bootstrap, 'postgres',
+        def fresh_role_count(self):
+            return int(query(target, bootstrap, 'postgres',
                              "SELECT count(*) FROM pg_roles WHERE oid>=16384"))
-    globals_raw = (candidate/'globals.sql').read_bytes()
-    restore_globals = B.globals_for_fresh_restore(
-        globals_raw, source_bootstrap=bootstrap_identity(source),
-        target_bootstrap=bootstrap_identity(target), target_user_role_count=target_roles,
+
+        def globals(self, payload):
+            docker(target, 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
+                   '--single-transaction', '-U', bootstrap, '-d', 'postgres',
+                   payload=payload)
+
+        def restore(self, dump):
+            docker(target, 'pg_restore', '--exit-on-error', '--create',
+                   '-U', bootstrap, '-d', 'postgres', payload=dump.read_bytes())
+
+        def query(self, sql):
+            return query(target, bootstrap, db, sql)
+
+        def dump_list(self, dump):
+            return docker(source, 'pg_restore', '--list', payload=dump.read_bytes())
+
+        def dump_rows(self, dump, table):
+            return docker(source, 'pg_restore', '--data-only', '--schema='+table[0],
+                          '--table='+table[1], '--file=-',
+                          payload=dump.read_bytes()).splitlines(keepends=True)
+
+        def rows(self, sql):
+            return docker(target, 'psql', '-X', '-qAt', '-v', 'ON_ERROR_STOP=1',
+                          '-U', bootstrap, '-d', db, '-c', sql).splitlines(keepends=True)
+
+        def restart(self):
+            subprocess.run(['docker', 'restart', target], timeout=30, check=True,
+                           capture_output=True)
+            deadline = time.monotonic()+30
+            while True:
+                ready = subprocess.run(
+                    ['docker', 'exec', target, 'pg_isready', '-U', bootstrap, '-d', db],
+                    timeout=5, capture_output=True,
+                )
+                if ready.returncode == 0:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+
+    proof = R.restore_verified(
+        candidate, names, ContainerTarget(), bootstrap=(10, bootstrap, True),
+        source_catalog_sha256=R.json_sha(query(source, bootstrap, db, R.CATALOG_SQL)),
+        source_roles_sha256=R.json_sha(query(source, bootstrap, db, R.ROLE_SQL)),
     )
-    docker(target, 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
-           '--single-transaction', '-U', bootstrap, '-d', 'postgres',
-           payload=restore_globals)
-    query(target, bootstrap, 'postgres', f'CREATE DATABASE {db} OWNER {owner}')
-    docker(target, 'pg_restore', '--exit-on-error', '--single-transaction',
-           '-U', bootstrap, '-d', db, payload=(candidate/'cripta.pgdump').read_bytes())
+    assert proof['status'] == 'DATABASE_RESTORE_VERIFIED'
+    assert proof['tables']['evidence.parent']['rows'] == 2
+    assert proof['tables']['evidence.child']['rows'] == 3
+    assert not proof['rotation_authorized'] and proof['restart'] == 'PASS'
     checks = [
         "SELECT jsonb_agg(to_jsonb(p) ORDER BY id) FROM evidence.parent p",
         "SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM evidence.child c",
@@ -235,19 +269,6 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     expected = [query(source, 'cripta', db, sql) for sql in checks]
     assert expected[-2] == b't|t|f'
     assert expected[-1] == b'backup_fixture_reader|backup_fixture_member|cripta|f|t|t'
-    assert [query(target, bootstrap, db, sql) for sql in checks] == expected
-    subprocess.run(['docker', 'restart', target], timeout=30, check=True,
-                   capture_output=True)
-    deadline = time.monotonic()+30
-    while True:
-        ready = subprocess.run(
-            ['docker', 'exec', target, 'pg_isready', '-U', bootstrap, '-d', db],
-            timeout=5, capture_output=True,
-        )
-        if ready.returncode == 0:
-            break
-        assert time.monotonic() < deadline
-        time.sleep(0.5)
     assert [query(target, bootstrap, db, sql) for sql in checks] == expected
     with tarfile.open(candidate/'configuration.tar.gz', 'r:gz') as archive:
         for name in names:
@@ -282,3 +303,23 @@ def test_globals_restore_reconciles_only_exact_bootstrap_create():
         with pytest.raises(RuntimeError, match='BOOTSTRAP_CREATE_DRIFT'):
             B.globals_for_fresh_restore(invalid, source_bootstrap=bootstrap,
                                         target_bootstrap=bootstrap, target_user_role_count=0)
+
+
+def test_copy_fingerprints_preserve_nulls_duplicates_and_empty():
+    table = ('evidence', 'child')
+    header = b'COPY evidence.child (id, note) FROM stdin;\n'
+    first = b'1\t\\N\n'
+    second = b'2\tvalue\\ttext\n'
+    rows = [first, second, first]
+    columns, proof = R.copy_rows(table, [header, *rows, b'\\.\n'])
+    assert columns == ['id', 'note'] and proof['rows'] == 3
+    assert proof == R.fingerprint(reversed(rows))
+    assert proof != R.fingerprint([first, second])
+    assert R.copy_rows(table, [header, b'\\.\n'])[1]['rows'] == 0
+    with pytest.raises(RuntimeError, match='COPY_INCOMPLETE'):
+        R.copy_rows(table, [header, first])
+    with pytest.raises(RuntimeError, match='COPY_COLUMNS'):
+        R.copy_rows(table, [header, b'1\n', b'\\.\n'])
+    assert R.dump_tables(b'1; 0 123 TABLE DATA evidence child owner\n') == (table,)
+    with pytest.raises(RuntimeError, match='UNSUPPORTED_DATA'):
+        R.dump_tables(b'1; 0 123 MATERIALIZED VIEW DATA evidence child owner\n')
