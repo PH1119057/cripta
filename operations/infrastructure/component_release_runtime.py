@@ -311,6 +311,32 @@ def market_source_dependency_binding(old: bytes, commit: str, dependency_digest:
     return result
 
 
+def market_source_sealed_successor_binding(
+    old: bytes, baseline: str, commit: str, dependency_digest: str,
+) -> bytes:
+    """Repeated source update: keep the exact sealed interpreter and policy."""
+    prior = component_release_root("MARKET_SOURCE", baseline)
+    bundle = dependency_bundle_root(dependency_digest)
+    entry = prior / "operations/monitoring/native_public_trade_source.py"
+    legacy = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={baseline} "
+        f"{prior / '.venv/bin/python'} {entry}\n"
+    ).encode("ascii")
+    sealed = (
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={baseline} "
+        f"PYTHONPATH={prior}/src:{prior}:{bundle / 'usr/lib/python3.12/site-packages'} "
+        f"{bundle / 'usr/bin/python'} -B -S -P {entry}\n"
+    ).encode("ascii")
+    _need(old.count(sealed) == 1, "NATIVE_SEALED_PRIOR_COMMAND")
+    original = old.replace(sealed, legacy, 1)
+    _need(market_source_dependency_binding(original, baseline, dependency_digest) == old,
+          "NATIVE_SEALED_PRIOR_BINDING")
+    return market_source_dependency_binding(
+        full_unit_successor("MARKET_SOURCE", original, baseline, commit),
+        commit, dependency_digest,
+    )
+
+
 def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str) -> bytes:
     """Same sealed Observer source, replace only interpreter and import path."""
     root = component_release_root("ENTRY_OBSERVER", commit)
@@ -434,6 +460,34 @@ def gateway_dependency_binding(old: bytes, baseline: str, commit: str,
         new_env.encode(), old_env.encode()).replace(next_root, prior_root) == old,
         "GATEWAY_DEPENDENCY_UNIT_DELTA")
     return result
+
+
+def gateway_sealed_successor_binding(
+    old: bytes, baseline: str, commit: str, dependency_digest: str,
+) -> bytes:
+    """Render both generations from the same verified historical unit layout."""
+    prior = component_release_root("GATEWAY", baseline)
+    root = component_release_root("GATEWAY", commit)
+    bundle = dependency_bundle_root(dependency_digest)
+    _need(prior != root and len(old) <= 16384, "GATEWAY_SEALED_SCOPE")
+    old_cmd = (
+        f"ExecStart={bundle}/usr/bin/python -B -S -P "
+        f"{prior}/operations/dashboard/app.py\n"
+    ).encode()
+    old_env = (
+        f"Environment=PYTHONPATH={prior}/src:{prior}:"
+        f"{bundle}/usr/lib/python3.12/site-packages\n"
+    ).encode()
+    legacy_cmd = f"ExecStart={prior}/.venv/bin/python -B {prior}/operations/dashboard/app.py\n"
+    legacy_env = f"Environment=PYTHONPATH={prior}/src:{prior}\n"
+    _need(old.count(old_cmd) == old.count(old_env) == 1, "GATEWAY_SEALED_PRIOR_COMMAND")
+    original = old.replace(old_cmd, legacy_cmd.encode()).replace(old_env, legacy_env.encode())
+    # Reconstruct the accepted binding from a different immutable root to
+    # independently validate all occurrences, including the source env.
+    temporary = original.replace(os.fsencode(prior), os.fsencode(root))
+    _need(gateway_dependency_binding(temporary, commit, baseline, dependency_digest) == old,
+          "GATEWAY_SEALED_PRIOR_BINDING")
+    return gateway_dependency_binding(original, baseline, commit, dependency_digest)
 
 
 def dependency_bundle_root(expected: str) -> Path:
@@ -1063,12 +1117,20 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         dependency_digest: str | None = None,
         before_stop_check: Callable[[], None] | None = None,
         observer_recovery: bool = False,
+        sealed_successor: bool = False,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
             _need(prior_commit is not None and previous_running is True
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
+        _need(not sealed_successor or (
+            component in ("MARKET_SOURCE", "GATEWAY") and not observer_recovery
+            and prior_commit is not None and prior_commit != commit
+            and dependency_digest is not None and previous_running is True
+            and stopped_check is not None and scope_check is not None
+            and before_stop_check is not None and signed_check is None
+        ), "SEALED_FULL_UNIT_PROOF_REQUIRED")
         self._gateway_dependency = component == "GATEWAY" and dependency_digest is not None
         self._observer_dependency = (
             component == "ENTRY_OBSERVER" and dependency_digest is not None and not observer_recovery
@@ -1090,7 +1152,14 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         elif component != "MARKET_SOURCE":
             _need(previous_running is False and stopped_check is None, "FULL_UNIT_PRIOR_STATE")
         _need(component != "GATEWAY" or self._gateway_dependency, "GATEWAY_DEPENDENCY_ONLY")
-        if self._gateway_dependency:
+        if sealed_successor:
+            assert prior_commit is not None and dependency_digest is not None
+            successor_builder = (market_source_sealed_successor_binding
+                                 if component == "MARKET_SOURCE"
+                                 else gateway_sealed_successor_binding)
+            _need(new == successor_builder(old, prior_commit, commit, dependency_digest),
+                  "SEALED_FULL_UNIT_DELTA")
+        elif self._gateway_dependency:
             assert prior_commit is not None and dependency_digest is not None
             _need(new == gateway_dependency_binding(old, prior_commit, commit, dependency_digest)
                   and before_stop_check is not None, "GATEWAY_DEPENDENCY_UNIT_DELTA")

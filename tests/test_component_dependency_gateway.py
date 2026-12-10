@@ -14,7 +14,10 @@ from bybit_workbench.gateway_dependency_binding import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 import component_dependency_gateway as adapter  # noqa: E402
-from component_release_runtime import gateway_dependency_binding  # noqa: E402
+from component_release_runtime import (  # noqa: E402
+    gateway_dependency_binding,
+    gateway_sealed_successor_binding,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES = Path("/srv/cripta/components/gateway/releases")
@@ -87,3 +90,16 @@ def test_seal_cannot_be_relabelled():
     row["component_commit"] = "b"*40
     with pytest.raises(RuntimeError, match="GATEWAY_SEAL"):
         adapter.unseal(json.dumps(row).encode())
+
+def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
+    template = (ROOT / adapter._DASH_TEMPLATE).read_bytes()
+    prior = unit_bytes(template, PRIOR, BUNDLE, dashboard=True)
+    candidate = gateway_sealed_successor_binding(prior, PRIOR.name, NEW.name, BUNDLE.name)
+    assert candidate == unit_bytes(template, NEW, BUNDLE, dashboard=True)
+    assert gateway_sealed_successor_binding(candidate, NEW.name, PRIOR.name, BUNDLE.name) == prior
+    with pytest.raises(RuntimeError, match="GATEWAY_SEALED_PRIOR_COMMAND"):
+        gateway_sealed_successor_binding(prior, PRIOR.name, NEW.name, "e" * 64)
+    with pytest.raises(RuntimeError, match="GATEWAY"):
+        gateway_sealed_successor_binding(
+            prior + b"ExecStart=/bin/false\n", PRIOR.name, NEW.name, BUNDLE.name,
+        )
