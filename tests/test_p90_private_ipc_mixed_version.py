@@ -5,18 +5,24 @@ import hashlib
 import socket
 import sys
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from uuid import uuid4
 
 import pytest
+from test_p90l90_real_private_ipc import _scope_for_account
 
 from bybit_workbench.universal_entry.p90l90_real_source_epoch_start import (
     P90RealSignedFlatAccount,
 )
 from bybit_workbench.universal_exit import p90l90_real_flat_account as flat
 from bybit_workbench.universal_exit import p90l90_real_private_ipc as current
+from bybit_workbench.universal_exit.p90l90_real_recovery_account import (
+    P90RealRecoveryAccountUnverified,
+    P90RealSignedRecoveryAccount,
+)
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract AF_UNIX")
 LEGACY_BLOB = "0749dc60de8f7609a2307e1fa55121d9875f618b"
@@ -185,3 +191,115 @@ def test_mixed_client_envelope_matrix(legacy, version, scenario):
         finally:
             worker.join(timeout=5)
         assert not worker.is_alive() and not errors
+
+
+@pytest.mark.parametrize("version", ["legacy", "current"])
+@pytest.mark.parametrize("kind", ["TRADE", "CLOSED", "RECOVERY_POSITION", "RECOVERY"])
+@pytest.mark.parametrize("failure", ["typed", "internal", "foreign", "stale"])
+def test_mixed_position_and_recovery_provider(legacy, version, kind, failure):
+    """Exercise the actual provider's other branches, not a FLAT substitute."""
+    account = "ta-" + uuid4().hex
+    position, cursor, scoped = _scope_for_account(account)
+    connector = scoped.connector_id
+    ready, running = threading.Event(), threading.Event()
+    running.set()
+    calls = []
+    errors = []
+    position_code = "P90_PRIVATE_IPC_POSITION_NOT_CURRENTLY_OPEN"
+    recovery_code = "P90_REAL_RECOVERY_PRIVATE_WS_UNVERIFIED"
+
+    def position_handler(request):
+        assert kind != "RECOVERY" and request["kind"] == kind
+        calls.append(kind)
+        if len(calls) == 2:
+            if failure == "typed":
+                raise current.P90PrivateIpcUnverified(position_code)
+            if failure == "internal":
+                raise RuntimeError("synthetic sensitive position")
+            if failure == "foreign":
+                return replace(scoped, trading_account_id="ta-" + uuid4().hex)
+            return replace(scoped, observed_at=datetime.now(UTC) - timedelta(minutes=1))
+        return replace(scoped, observed_at=datetime.now(UTC))
+
+    def recovery_handler():
+        assert kind == "RECOVERY"
+        calls.append(kind)
+        if len(calls) == 2 and failure == "typed":
+            raise P90RealRecoveryAccountUnverified(recovery_code)
+        if len(calls) == 2 and failure == "internal":
+            raise RuntimeError("synthetic sensitive recovery")
+        result_account = (
+            "ta-" + uuid4().hex if len(calls) == 2 and failure == "foreign" else account
+        )
+        observed = datetime.now(UTC)
+        if len(calls) == 2 and failure == "stale":
+            observed -= timedelta(minutes=1)
+        return P90RealSignedRecoveryAccount(
+            trading_account_id=result_account, signed_uid="12345678",
+            private_generation_id="synthetic-recovery-generation",
+            source_ref="bybit:signed-recovery-linear-usdt:exact-account",
+            observed_at=observed,
+            positions=({
+                "symbol": position.symbol, "side": "Buy", "positionIdx": 0,
+                "size": "0.1", "avgPrice": "100", "stopLoss": "90", "takeProfit": "105",
+                "trailingStop": "0", "markPrice": "101",
+            },),
+            open_orders=0, pending_commands=0,
+        )
+
+    def serve():
+        try:
+            current.serve_private_proof(
+                account=account, connector=connector, handler=position_handler,
+                recovery_handler=recovery_handler, ready=ready.set, running=running.is_set,
+            )
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+
+    worker = threading.Thread(target=serve, daemon=True)
+    worker.start()
+    module = legacy if version == "legacy" else current
+    try:
+        assert ready.wait(3), errors
+        client = module.P90PrivateProofClient(
+            account=account, connector=connector, timeout_seconds=3,
+        )
+
+        def read():
+            if kind == "RECOVERY":
+                return client.read_recovery_account()
+            if kind == "TRADE":
+                return client(position, replace(cursor, traded_at=datetime.now(UTC)))
+            if kind == "CLOSED":
+                return client.for_closed_boundary(position, datetime.now(UTC))
+            return client.for_restart_recovery(position, datetime.now(UTC))
+
+        first = read()
+        assert first.trading_account_id == account
+        if kind == "RECOVERY":
+            assert len(first.positions) == 1
+        else:
+            assert first.exchange_position_key == position.exchange_position_key
+            assert first.strategy_execution_binding_id == position.strategy_execution_binding_id
+        with pytest.raises(module.P90PrivateIpcUnverified) as error:
+            read()
+        if failure == "typed":
+            expected = recovery_code if kind == "RECOVERY" else position_code
+            assert expected in str(error.value)
+        elif failure == "internal":
+            expected = (
+                "P90_REAL_RECOVERY_INTERNAL_ERROR" if kind == "RECOVERY"
+                else "P90_PRIVATE_IPC_POSITION_INTERNAL_UNVERIFIED"
+            )
+            assert expected in str(error.value)
+        elif failure == "foreign":
+            assert "INCOMPLETE_FRAME" in str(error.value)
+        else:
+            assert "STALE" in str(error.value)
+        assert "synthetic sensitive" not in str(error.value)
+        assert read().trading_account_id == account
+        assert calls == [kind, kind, kind]
+    finally:
+        running.clear()
+        worker.join(timeout=4)
+    assert not worker.is_alive() and not errors

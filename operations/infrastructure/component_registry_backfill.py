@@ -355,6 +355,12 @@ def verify_shadow_dispositions(
     from component_registry_account_shadow import verify_private_account_shadow
 
     verify_private_account_shadow(plan, legacy, reviewed_lanes, account_shadow)
+
+    # The catalogue alone cannot attest the installed signed-proof endpoints.
+    # Until the independent endpoint attestor exists, refuse only these lanes.
+    from component_registry_private_proof_shadow import require_private_proof_endpoint_attestation
+
+    require_private_proof_endpoint_attestation(reviewed_lanes)
     main = "p90l90_legacy_main_ltc_inj"
     sub = "p90l90_legacy_sub_dot_arb_apt"
     scope = {"ENTRY_MAIN": {main}, "ENTRY_SUB": {sub}, "GATEWAY": {main, sub}}
