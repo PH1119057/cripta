@@ -55,6 +55,7 @@ def _seed(
     prefix: str,
     *,
     rules: list[dict[str, object]] | None,
+    emergency_field: dict[str, object] | None = None,
 ) -> dict[str, str]:
     strategy_id = f"{prefix}-strategy"
     version = "1"
@@ -88,6 +89,7 @@ def _seed(
         "exit_plan_fingerprint": exit_fp,
         "exit_policy": exit_policy,
         "protection_policy": {},
+        **(emergency_field or {}),
     }
 
     connection.execute(
@@ -455,4 +457,24 @@ def test_loader_preserves_exchange_confirmed_initial_protection_timestamp() -> N
             connection, strategy_position_id=ids["position_id"],
         )
         assert protected.initial_protection_confirmed_at == confirmed
+        connection.rollback()
+
+@pytest.mark.parametrize(
+    "field", [{}, {"emergency_policy": {}},
+              {"emergency_policy": {"enabled": True, "operator_kill": "MAINNET_GATE_OFF"}},
+              {"emergency_policy": None}, {"emergency_policy": []}],
+)
+def test_loader_preserves_stored_emergency_contract_or_rejects_malformed(field) -> None:
+    """Immutable plan JSON owns the policy; historical omission stays empty."""
+    assert DSN is not None
+    prefix = "p5-emergency-" + uuid4().hex[:10]
+    with psycopg.connect(DSN, row_factory=dict_row) as connection:
+        ids = _seed(connection, prefix, rules=[], emergency_field=field)
+        expected = field.get("emergency_policy", {})
+        if isinstance(expected, dict):
+            _, loaded = load_exit_binding(connection, strategy_position_id=ids["position_id"])
+            assert loaded.emergency_policy.to_dict() == expected
+        else:
+            with pytest.raises(RuntimeError, match="ExitPlan.emergency_policy must be an object"):
+                load_exit_binding(connection, strategy_position_id=ids["position_id"])
         connection.rollback()

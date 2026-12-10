@@ -174,6 +174,9 @@ def load_exit_binding(
 
     exit_policy = _mapping(raw_plan.get("exit_policy"), "ExitPlan.exit_policy")
     protection_policy = _mapping(raw_plan.get("protection_policy"), "ExitPlan.protection_policy")
+    # Historical plans may omit this policy. A present malformed value must
+    # never be silently converted to an empty emergency contract.
+    emergency_policy = _mapping(raw_plan.get("emergency_policy", {}), "ExitPlan.emergency_policy")
     plan = ExitPlan(
         strategy_id=position.strategy_id,
         strategy_version=position.strategy_version,
@@ -183,6 +186,7 @@ def load_exit_binding(
         exit_plan_fingerprint=position.exit_plan_fingerprint,
         exit_policy=FrozenPolicy.from_mapping(exit_policy),
         protection_policy=FrozenPolicy.from_mapping(protection_policy),
+        emergency_policy=FrozenPolicy.from_mapping(emergency_policy),
     )
     return position, plan
 

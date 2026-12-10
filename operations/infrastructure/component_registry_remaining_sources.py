@@ -150,7 +150,7 @@ def source_diagnostics(plan, inventory, installed, reviewed):
     return tuple(rows)
 
 
-def collect_source_diagnostics(*, components, git_bytes, source_check, inventory, plan):
+def _read_source_bytes(*, components, git_bytes, source_check, inventory):
     """Read-only, fixed source scope under the existing controller actor."""
     import os
 
@@ -184,4 +184,168 @@ def collect_source_diagnostics(*, components, git_bytes, source_check, inventory
     source_check()
     if inventory_digest(inventory) != before:
         raise RemainingSourceBlocked("REMAINING_SOURCE_INVENTORY_DRIFT")
+    verify_source_bytes(installed, reviewed)
+    return installed, reviewed
+
+def collect_source_diagnostics(*, components, git_bytes, source_check, inventory, plan):
+    installed, reviewed = _read_source_bytes(
+        components=components, git_bytes=git_bytes, source_check=source_check,
+        inventory=inventory,
+    )
     return source_diagnostics(plan, inventory, installed, reviewed)
+
+
+_REPLAY_PATH = "operations/infrastructure/component_registry_remaining_replay.py"
+_REPLAY_MAX = 8 * 1024 * 1024
+_REPLAY_LANES = frozenset(lane for _, lane in _SCOPE)
+
+# A fixed management child, not a runtime entrypoint or user-selected command.
+# No external socket, subprocess or persistent writes are permitted by this
+# Python probe. Its reviewed code uses only synthetic database/transport ports.
+_REPLAY_PROGRAM = """
+import hashlib,json,os,sys,types
+def audit(event,args):
+    if event.startswith('socket.') or event in (
+        'subprocess.Popen','os.system','os.exec','os.posix_spawn','os.fork',
+        'os.forkpty','os.remove','os.rename','os.mkdir','os.rmdir','os.chmod',
+        'os.chown','os.link','os.symlink','os.truncate'):
+        raise RuntimeError('REMAINING_REPLAY_IO_DENIED')
+    if event=='open' and len(args)>2 and isinstance(args[2],int) and (
+        args[2] & (os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND)):
+        raise RuntimeError('REMAINING_REPLAY_WRITE_DENIED')
+sys.addaudithook(audit)
+raw=sys.stdin.buffer.read(8388609)
+if not 0<len(raw)<=8388608: raise RuntimeError('REPLAY_BOUNDS')
+req=json.loads(raw)
+if os.geteuid()!=req['uid'] or os.geteuid()==0 or not __debug__:
+    raise RuntimeError('REPLAY_ACTOR')
+name='component_registry_remaining_replay'
+if name in sys.modules: raise RuntimeError('REPLAY_IMPORT_DRIFT')
+module=types.ModuleType(name)
+module.__file__='<verified-remaining-replay>'
+sys.modules[name]=module
+data=bytes.fromhex(req['module'])
+if not 0<len(data)<=1048576: raise RuntimeError('REPLAY_MODULE_BOUNDS')
+exec(compile(data,module.__file__,'exec'),module.__dict__)
+sources={(c,p):bytes.fromhex(b) for c,p,b in req['sources']}
+if len(sources)!=len(req['sources']): raise RuntimeError('REPLAY_DUPLICATE_SOURCE')
+result=module.replay(sources)
+out={'schema':1,'uid':os.geteuid(),'request_sha256':hashlib.sha256(raw).hexdigest(),
+     'replay':result}
+sys.stdout.buffer.write(json.dumps(out,sort_keys=True,separators=(',',':')).encode('ascii'))
+"""
+
+
+def _canonical(value):
+    import json
+
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def _replay_request(installed, module, uid, nonce):
+    if (set(installed) != source_pairs() or not 0 < len(module) <= 1024 * 1024
+            or uid <= 0 or len(nonce) != 32):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_REQUEST_SCOPE")
+    raw = _canonical({
+        "uid": uid, "nonce": nonce, "module": module.hex(),
+        "sources": [[c, p, b.hex()] for (c, p), b in sorted(installed.items())],
+    })
+    if not 0 < len(raw) <= _REPLAY_MAX:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_REQUEST_BOUNDS")
+    return raw
+
+
+def _replay_result(result, raw, uid):
+    import json
+
+    if result.returncode != 0 or not 0 < len(result.stdout) <= 65536:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_REFUSED")
+    try:
+        row = json.loads(result.stdout)
+    except (ValueError, UnicodeError) as exc:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_FORMAT") from exc
+    if (not isinstance(row, dict) or set(row) != {"schema", "uid", "request_sha256", "replay"}
+            or row["schema"] != 1 or row["uid"] != uid
+            or row["request_sha256"] != hashlib.sha256(raw).hexdigest()
+            or _canonical(row) != result.stdout):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_IDENTITY")
+    outcomes = row["replay"]
+    if (not isinstance(outcomes, dict) or set(outcomes) != _REPLAY_LANES
+            or any(state != "PASS_SYNTHETIC"
+                   and (lane, state) != ("private-position", "BLOCKED_POSITION_PLAN_REPLAY")
+                   for lane, state in outcomes.items())):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_SCOPE")
+    return outcomes
+
+
+def collect_remaining_replay(
+    *, components, reviewed_main, git_bytes, source_check, inventory, plan,
+):
+    """All six actual-source synthetic replays, bound to the initial draft graph.
+
+    This is deliberately not a full endpoint attestor: independent production
+    schema/endpoint evidence and exact candidate C2 still gate registry admission.
+    """
+    import os
+    import pwd
+    import re
+    import secrets
+    import subprocess
+    import sys
+
+    from component_dependency_closure import verify_bundle
+    from component_registry_backfill import inventory_digest
+
+    if (os.geteuid() != 0 or sys.platform != "linux"
+            or re.fullmatch(r"[a-f0-9]{40}", reviewed_main) is None):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_ACTOR")
+    before = inventory_digest(inventory)
+    installed, reviewed = _read_source_bytes(
+        components=components, git_bytes=git_bytes, source_check=source_check,
+        inventory=inventory,
+    )
+    rows = source_diagnostics(plan, inventory, installed, reviewed)
+    member = next(m for m in inventory if m.component == "EXIT")
+    root = components / "exit" / "releases" / member.source_commit
+    dependency = verify_bundle(components / "dependencies", member.dependency_digest)
+    uid = pwd.getpwnam("cripta").pw_uid
+    module = git_bytes("show", reviewed_main + ":" + _REPLAY_PATH)
+    raw = _replay_request(installed, module, uid, secrets.token_hex(16))
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "PYTHONPATH": str(root / "src") + ":"
+           + str(dependency / "usr/lib/python3.12/site-packages")}
+    source_check()
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "cripta", "--", str(dependency / "usr/bin/python"),
+             "-B", "-S", "-P", "-c", _REPLAY_PROGRAM],
+            input=raw, capture_output=True, cwd="/", env=env, timeout=45, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_UNVERIFIED") from exc
+    outcomes = _replay_result(result, raw, uid)
+    after, again = _read_source_bytes(
+        components=components, git_bytes=git_bytes, source_check=source_check,
+        inventory=inventory,
+    )
+    if (after != installed or again != reviewed or inventory_digest(inventory) != before):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_INVENTORY_DRIFT")
+    source_check()
+    return tuple({**row, "synthetic_replay": outcomes[row["lane"]],
+                  "synthetic_replay_kind": "EXACT_INSTALLED_SOURCE_NO_IO",
+                  "signed_exchange_proof": "NOT_CHECKED_HERE"} for row in rows)
+
+
+def require_synthetic_replay(rows):
+    """Do not permit a known replay mismatch to be masked by a legacy verdict."""
+    keys = [(row.get("consumer"), row.get("lane")) for row in rows]
+    if len(keys) != len(_SCOPE) or set(keys) != set(_SCOPE):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_COVERAGE")
+    for row in rows:
+        if row.get("synthetic_replay") != "PASS_SYNTHETIC":
+            raise RemainingSourceBlocked("REMAINING_REPLAY_BLOCKED:" + row["lane"])
+        if (row.get("endpoint_attestation") != "NOT_VERIFIED"
+                or row.get("activation_authority") is not False
+                or row.get("signed_exchange_proof") != "NOT_CHECKED_HERE"):
+            raise RemainingSourceBlocked("REMAINING_REPLAY_AUTHORITY")

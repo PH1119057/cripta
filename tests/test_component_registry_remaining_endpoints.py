@@ -197,6 +197,7 @@ def test_position_provider_reads_real_loader_and_immutable_plan(sub, protected):
             "exit_plan_fingerprint": plan.exit_plan_fingerprint,
             "exit_policy": plan.exit_policy.to_dict(),
             "protection_policy": plan.protection_policy.to_dict(),
+            "emergency_policy": plan.emergency_policy.to_dict(),
         },
     })
 

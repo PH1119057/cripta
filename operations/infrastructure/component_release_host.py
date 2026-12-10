@@ -1441,6 +1441,10 @@ def _activate_initial_registry(
 
         from bybit_workbench.component_compatibility_registry import ActiveSelection
         from component_registry_private_proof_collector import collect_private_proof
+        from component_registry_remaining_sources import (
+            collect_remaining_replay,
+            require_synthetic_replay,
+        )
         from component_registry_writer import build_plan
 
         releases = tuple(member.release() for member in inventory)
@@ -1452,6 +1456,14 @@ def _activate_initial_registry(
             installed_at={member.component: member.accepted_at for member in inventory},
         )
         _need(not evidence.private_proof_shadow, "REGISTRY_PRIVATE_PROOF_EXTERNAL")
+        # Always derive remaining-lane synthetic results from actual installed
+        # bytes; a caller cannot supply a green result. Full attestation is
+        # still checked separately by build_initial_plan before any write.
+        remaining = collect_remaining_replay(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan,
+        )
+        require_synthetic_replay(remaining)
         rows = collect_private_proof(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
