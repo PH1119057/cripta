@@ -88,10 +88,25 @@ class SpaceGuard:
                'BACKUP_PEAK_HEADROOM')
         self.floor = self.initial-peak+margin
         self.minimum = self.initial
+        self.started = time.monotonic()
+        self.last_progress = self.started-20
+        self.stage = 'admission'
+
+    def checkpoint(self, stage: str) -> None:
+        self.stage = stage
+        self.last_progress = time.monotonic()-20
+        self.check()
 
     def check(self) -> None:
         free = B.available(self.path)
         self.minimum = min(self.minimum, free)
+        now = time.monotonic()
+        if now-self.last_progress >= 20 or free < self.floor:
+            print(json.dumps({'event': 'BACKUP_SPACE_SAMPLE', 'stage': self.stage,
+                              'elapsed_seconds': round(now-self.started, 1),
+                              'available_bytes': free, **self.evidence()}, sort_keys=True),
+                  flush=True)
+            self.last_progress = now
         B.need(free >= self.floor, 'BACKUP_GUARDED_SPACE_LIMIT')
 
     def evidence(self) -> dict[str, int]:
@@ -362,13 +377,13 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     preflight_inventory(config_root, required)
     bootstrap, catalog, roles = source_identity()
     if space_guard is not None:
-        space_guard.check()
+        space_guard.checkpoint('candidate_capture')
     candidate = B.prepare_candidate(
         B.ROOT, config_root, required, capture,
         stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
     )
     if space_guard is not None:
-        space_guard.check()
+        space_guard.checkpoint('candidate_verified')
     B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
     scratch = SCRATCH/('b-'+uuid4().hex[:8])
     actor = pwd.getpwnam('postgres')
@@ -393,6 +408,8 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
             target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd),
                                   space_guard=space_guard)
             try:
+                if space_guard is not None:
+                    space_guard.checkpoint('scratch_restore')
                 target.init()
                 proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
                                            source_catalog_sha256=catalog,

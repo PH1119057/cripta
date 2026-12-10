@@ -163,13 +163,22 @@ def claim(root: Path, raw: bytes, plan: dict) -> None:
     sync_dir(root)
 
 
-def complete(root: Path, raw: bytes, plan: dict, *, receipt: str) -> None:
+def finish_claim(root: Path, raw: bytes, plan: dict, status: str, **fields: Any) -> None:
     B.need(read_private(root/CLAIM) == raw
            and read_private(root/START) == start_marker(raw, plan),
            'BACKUP_REQUEST_CLAIM_DRIFT')
-    result(root, plan, raw, 'DATABASE_RESTORE_VERIFIED', restore_receipt=receipt,
-           rotation_authorized=False)
+    result(root, plan, raw, status, rotation_authorized=False, **fields)
     # If interrupted here, an outstanding marker is reconciled, not re-executed.
     (root/START).unlink()
     (root/CLAIM).unlink()
     sync_dir(root)
+
+
+def complete(root: Path, raw: bytes, plan: dict, *, receipt: str) -> None:
+    finish_claim(root, raw, plan, 'DATABASE_RESTORE_VERIFIED', restore_receipt=receipt)
+
+
+def bounded_failure(root: Path, raw: bytes, plan: dict) -> None:
+    # Caller must independently prove stopped scratch and unchanged generations.
+    finish_claim(root, raw, plan, 'FAILED_BOUNDED_SPACE',
+                 restore_status='NOT_VERIFIED', protected_generations='UNCHANGED')

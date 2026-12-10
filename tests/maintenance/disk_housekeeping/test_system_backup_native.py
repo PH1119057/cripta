@@ -139,13 +139,16 @@ def test_pg16_native_scratch_restore(monkeypatch):
             (10, 'postgres', True), R.json_sha(query(R.CATALOG_SQL)),
             R.json_sha(query(R.ROLE_SQL)),
         ))
+        guard = N.SpaceGuard(backups, 1024**3, B.MIN_RESERVE, 256*1024**2)
         receipt = N._execute_rehearsal(
             names, deadline=time.monotonic()+180, reserve=B.MIN_RESERVE,
-            config_root=config, capture=capture,
+            config_root=config, capture=capture, space_guard=guard,
         )
         terminal = json.loads(receipt.read_bytes())
         assert terminal['status'] == 'DATABASE_RESTORE_VERIFIED'
         assert terminal['scratch_cleanup'] == 'PASS'
+        assert terminal['data_ssd_samples'] == guard.evidence()
+        assert terminal['data_ssd_samples']['minimum_sampled_available_bytes'] >= guard.floor
         assert terminal['restart'] == 'PASS'
         assert terminal['rotation_authorized'] is False
         assert terminal['full_server_restore'] is False

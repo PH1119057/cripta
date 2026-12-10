@@ -236,10 +236,23 @@ def dispatch(dest: Path) -> dict:
                 old = old_generations(deadline)
                 remaining = int(deadline-time.monotonic())
                 B.need(remaining >= 60, 'BACKUP_REHEARSAL_DEADLINE')
-                receipt = N._run_locked(
-                    plan['configuration_paths'], peak_bytes=Q.peak(plan),
-                    reserve=plan['reserve_bytes'], max_seconds=remaining,
-                    guard_margin_bytes=plan['budget']['margin_bytes'])
+                try:
+                    receipt = N._run_locked(
+                        plan['configuration_paths'], peak_bytes=Q.peak(plan),
+                        reserve=plan['reserve_bytes'], max_seconds=remaining,
+                        guard_margin_bytes=plan['budget']['margin_bytes'])
+                except RuntimeError as exc:
+                    if str(exc) != 'BACKUP_GUARDED_SPACE_LIMIT':
+                        raise
+                    # A known guarded abort is terminal, not an unknown outcome.
+                    # Never clear its markers if scratch cleanup or old archives
+                    # cannot be independently verified. No retry or rotation.
+                    B.need(N.SCRATCH.resolve(strict=True) == N.SCRATCH
+                           and not any(N.SCRATCH.iterdir()), 'BACKUP_RESTORE_STOP_UNKNOWN')
+                    B.need(old_generations(time.monotonic()+120) == old,
+                           'BACKUP_PROTECTED_GENERATIONS_CHANGED')
+                    Q.bounded_failure(COMPONENT, raw, plan)
+                    raise
                 B.need(old_generations(deadline) == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
                 Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
                 return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,

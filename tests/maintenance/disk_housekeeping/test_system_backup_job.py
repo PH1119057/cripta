@@ -265,3 +265,52 @@ def test_bounded_trial_is_not_physical_peak_proof():
     with pytest.raises(RuntimeError, match='BACKUP_BOUNDED_GUARD_MARGIN'):
         Q.check_budget(value, evidence, database_bytes=1000,
                        previous_archive_bytes=1000, now=NOW)
+
+
+def test_known_space_abort_keeps_old_backups_and_allows_next_timer(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    scratch = root/'scratch'
+    scratch.mkdir()
+    monkeypatch.setattr(J.N, 'SCRATCH', scratch)
+    digest = Q.sha(data)
+    J.controls(dest, 'authorize', digest)
+    J.controls(dest, 'start', digest)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('BACKUP_GUARDED_SPACE_LIMIT')
+
+    monkeypatch.setattr(J.N, '_run_locked', fail)
+    with pytest.raises(RuntimeError, match='BACKUP_GUARDED_SPACE_LIMIT'):
+        J.dispatch(dest)
+    terminal = json.loads(next((root/'history').iterdir()).read_bytes())
+    assert terminal['status'] == 'FAILED_BOUNDED_SPACE'
+    assert terminal['restore_status'] == 'NOT_VERIFIED'
+    assert terminal['rotation_authorized'] is False
+    assert not any((root/name).exists() for name in (Q.PENDING, Q.START, Q.CLAIM))
+    calls = []
+    monkeypatch.setattr(J.os, 'execve', lambda *args: calls.append(args[0]))
+    with pytest.raises(RuntimeError, match='BACKUP_LEGACY_EXEC_RETURNED'):
+        J.dispatch(dest)
+    assert calls == ['/usr/bin/bash']
+
+
+def test_space_abort_with_unknown_scratch_retains_claim(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    scratch = root/'scratch'
+    scratch.mkdir()
+    (scratch/'unknown').touch()
+    monkeypatch.setattr(J.N, 'SCRATCH', scratch)
+    digest = Q.sha(data)
+    J.controls(dest, 'authorize', digest)
+    J.controls(dest, 'start', digest)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('BACKUP_GUARDED_SPACE_LIMIT')
+
+    monkeypatch.setattr(J.N, '_run_locked', fail)
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_STOP_UNKNOWN'):
+        J.dispatch(dest)
+    assert (root/Q.CLAIM).exists() and (root/Q.START).exists()
+    assert not list((root/'history').iterdir())
