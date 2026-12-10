@@ -172,8 +172,10 @@ def prepare(api: ReadAPI, component: Component, commit: str, pr_number: int,
     names = list(mapping.values())
     need(len(mapping) == len(component.files) == len(set(names)) and bool(names)
          and all(p.startswith('operations/maintenance/') for p in mapping)
-         and all(re.fullmatch(r'[A-Za-z0-9_.-]+', n) is not None
-                 and n not in ('.', '..', 'SOURCE_PROOF.json') for n in names),
+         and all(all(re.fullmatch(r'[A-Za-z0-9_.-]+', part) is not None
+                     and part not in ('.', '..', 'SOURCE_PROOF.json')
+                     for part in n.split('/')) for n in names)
+         and not any(a.startswith(b + '/') for a in names for b in names if a != b),
          'INVALID_COMPONENT_PAYLOAD')
     tree, head = verify_commit(api, component, commit, pr_number, runs)
     main = reconcile_main(api, component, commit, tree)
@@ -194,6 +196,7 @@ def prepare(api: ReadAPI, component: Component, commit: str, pr_number: int,
          'UNTRUSTED_STAGE_PARENT')
     stage.mkdir(mode=0o700)
     for name, data in payload.items():
+        (stage / name).parent.mkdir(parents=True, exist_ok=True)
         with (stage / name).open('xb') as out:
             out.write(data)
             out.flush()

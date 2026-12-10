@@ -14,7 +14,8 @@ import stat
 import subprocess
 import tarfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,35 @@ def checked_inventory(paths: list[str]) -> tuple[str, ...]:
 def identity(st: os.stat_result) -> tuple[int, ...]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
             st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+
+
+def directory_matches(path: Path, fd: int) -> bool:
+    try:
+        current = path.lstat()
+        pinned = os.fstat(fd)
+        return (stat.S_ISDIR(current.st_mode) and path.resolve(strict=True) == path
+                and (current.st_dev, current.st_ino) == (pinned.st_dev, pinned.st_ino))
+    except OSError:
+        return False
+
+
+@contextmanager
+def pinned_directory(path: Path) -> Iterator[int]:
+    before = path.lstat()
+    need(stat.S_ISDIR(before.st_mode) and path.resolve(strict=True) == path,
+         'BACKUP_DIRECTORY_IDENTITY')
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        actual = os.fstat(fd)
+        need((actual.st_dev, actual.st_ino) == (before.st_dev, before.st_ino)
+             and directory_matches(path, fd), 'BACKUP_DIRECTORY_DRIFT')
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def fd_path(fd: int) -> Path:
+    return Path('/proc/self/fd')/str(fd)
 
 
 def open_regular(path: Path):
@@ -154,11 +184,13 @@ def run_capture(args: list[str], destination: Path, *, deadline: float,
 
 def production_capture(candidate: Path, *, deadline: float, reserve: int) -> None:
     """Called by an authorized native job, never by the advisory monitor."""
-    need(os.geteuid() == os.getegid() == 0 and candidate.parent == ROOT
+    actual = candidate.resolve(strict=True)
+    need(os.geteuid() == os.getegid() == 0 and candidate.parent == Path('/proc/self/fd')
+         and candidate.name.isdecimal() and actual.parent == ROOT
          and ROOT.resolve(strict=True) == ROOT and ROOT.stat().st_dev != Path('/').stat().st_dev,
          'BACKUP_ACTOR_OR_DATA_DEVICE')
-    need(candidate.name.startswith('.candidate-')
-         and STAMP.fullmatch(candidate.name.removeprefix('.candidate-')) is not None,
+    need(actual.name.startswith('.candidate-')
+         and STAMP.fullmatch(actual.name.removeprefix('.candidate-')) is not None,
          'BACKUP_CANDIDATE_PATH')
     prefix = ['/usr/sbin/runuser', '-u', 'postgres', '--']
     target = ['--host=/var/run/postgresql', '--port=5432', '--username=postgres',
@@ -174,21 +206,26 @@ def production_capture(candidate: Path, *, deadline: float, reserve: int) -> Non
                 candidate/'project.tar.gz', deadline=deadline, reserve=reserve)
 
 
-def file_receipt(path: Path) -> dict[str, Any]:
+def file_receipt(path: Path, *, deadline: float | None = None) -> dict[str, Any]:
     with open_regular(path) as stream:
         before = os.fstat(stream.fileno())
-        need(before.st_size > 0 and stat.S_IMODE(before.st_mode) == 0o600,
+        need(before.st_size > 0 and stat.S_IMODE(before.st_mode) == 0o600
+             and before.st_uid == os.geteuid() and before.st_gid == os.getegid(),
              'BACKUP_FILE_MODE_OR_SIZE')
-        sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        digest = hashlib.sha256()
+        while block := stream.read(1024**2):
+            need(deadline is None or time.monotonic() < deadline, 'BACKUP_RECEIPT_DEADLINE')
+            digest.update(block)
         need(identity(before) == identity(os.fstat(stream.fileno()))
              == identity(path.lstat()), 'BACKUP_FILE_CHANGED')
-    return {'bytes': before.st_size, 'sha256': sha}
+    return {'bytes': before.st_size, 'sha256': digest.hexdigest()}
 
 
-def verify_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
+def _verify_contents(candidate: Path, required: list[str]) -> dict[str, Any]:
     names = checked_inventory(required)
-    need(candidate.resolve(strict=True) == candidate
-         and stat.S_IMODE(candidate.stat().st_mode) == 0o700,
+    info = candidate.stat()
+    need(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+         and info.st_uid == os.geteuid() and info.st_gid == os.getegid(),
          'BACKUP_CANDIDATE_MODE')
     need({p.name for p in candidate.iterdir()} <= set(FILES) | {'candidate.json'},
          'BACKUP_UNEXPECTED_FILE')
@@ -209,23 +246,37 @@ def verify_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
             'rotation_authorized': False}
 
 
-def verify_recorded_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
-    """Reconcile a persisted result without trusting a lost tool response."""
+def verify_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
+    with pinned_directory(candidate) as fd:
+        receipt = _verify_contents(fd_path(fd), required)
+        need(directory_matches(candidate, fd), 'BACKUP_DIRECTORY_DRIFT')
+        return receipt
+
+
+def _verify_recorded(candidate: Path, required: list[str], generation: str) -> dict[str, Any]:
     with open_regular(candidate/'candidate.json') as stream:
         info = os.fstat(stream.fileno())
-        need(stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 128*1024,
+        need(stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 128*1024
+             and info.st_uid == os.geteuid() and info.st_gid == os.getegid(),
              'BACKUP_RECEIPT_IDENTITY')
         receipt = json.load(stream)
         need(identity(info) == identity(os.fstat(stream.fileno())),
              'BACKUP_RECEIPT_CHANGED')
-    actual = verify_candidate(candidate, required)
+    actual = _verify_contents(candidate, required)
     need(isinstance(receipt, dict) and set(receipt) == set(actual) | {
             'schema_version', 'generation', 'verified_at'}
          and receipt['schema_version'] == 1
-         and candidate.name == '.candidate-'+receipt['generation']
+         and generation == '.candidate-'+receipt['generation']
          and all(receipt[k] == value for k, value in actual.items()),
          'BACKUP_RECEIPT_MISMATCH')
     return receipt
+
+
+def verify_recorded_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
+    with pinned_directory(candidate) as fd:
+        result = _verify_recorded(fd_path(fd), required, candidate.name)
+        need(directory_matches(candidate, fd), 'BACKUP_DIRECTORY_DRIFT')
+        return result
 
 
 def globals_for_fresh_restore(raw: bytes, *, source_bootstrap: tuple[int, str, bool],
@@ -264,22 +315,37 @@ def prepare_candidate(root: Path, config_root: Path, required: list[str],
     need(STAMP.fullmatch(stamp) is not None and root.resolve(strict=True) == root,
          'BACKUP_CANDIDATE_IDENTITY')
     candidate = root/('.candidate-'+stamp)
-    candidate.mkdir(mode=0o700)
-    sync_dir(root)
-    capture(candidate)
-    capture_config(config_root, candidate/'configuration.tar.gz', names)
-    for name in FILES:
-        fsync_file(candidate/name)
-    receipt = verify_candidate(candidate, required)
-    receipt.update(schema_version=1, generation=stamp,
-                   verified_at=datetime.now(UTC).isoformat())
-    with (candidate/'candidate.json').open('xb') as out:
-        os.fchmod(out.fileno(), 0o600)
-        out.write(json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()+b'\n')
-        out.flush()
-        os.fsync(out.fileno())
-    sync_dir(candidate)
-    sync_dir(root)
-    need(verify_recorded_candidate(candidate, required) == receipt,
-         'BACKUP_RECEIPT_READBACK')
+    with pinned_directory(root) as root_fd:
+        info = os.fstat(root_fd)
+        need(info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+             and (root != ROOT or stat.S_IMODE(info.st_mode) == 0o700),
+             'BACKUP_ROOT_IDENTITY')
+        os.mkdir(candidate.name, mode=0o700, dir_fd=root_fd)
+        os.fsync(root_fd)
+        fd = os.open(candidate.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                     dir_fd=root_fd)
+        try:
+            os.fchmod(fd, 0o700)
+            need(directory_matches(root, root_fd) and directory_matches(candidate, fd),
+                 'BACKUP_DIRECTORY_DRIFT')
+            anchored = fd_path(fd)
+            capture(anchored)
+            capture_config(config_root, anchored/'configuration.tar.gz', names)
+            for name in FILES:
+                fsync_file(anchored/name)
+            receipt = _verify_contents(anchored, required)
+            receipt.update(schema_version=1, generation=stamp,
+                           verified_at=datetime.now(UTC).isoformat())
+            with (anchored/'candidate.json').open('xb') as out:
+                os.fchmod(out.fileno(), 0o600)
+                out.write(json.dumps(receipt, sort_keys=True, separators=(',', ':')).encode()+b'\n')
+                out.flush()
+                os.fsync(out.fileno())
+            os.fsync(fd)
+            os.fsync(root_fd)
+            need(directory_matches(root, root_fd) and directory_matches(candidate, fd)
+                 and _verify_recorded(anchored, required, candidate.name) == receipt,
+                 'BACKUP_RECEIPT_READBACK')
+        finally:
+            os.close(fd)
     return candidate

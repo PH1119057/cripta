@@ -146,7 +146,18 @@ class Target(Protocol):
 def restore_verified(candidate: Path, required: list[str], target: Target, *,
                      bootstrap: tuple[int, str, bool],
                      source_catalog_sha256: str, source_roles_sha256: str) -> dict:
-    receipt = B.verify_recorded_candidate(candidate, required)
+    with B.pinned_directory(candidate) as fd:
+        proof = _restore_pinned(B.fd_path(fd), candidate.name, required, target,
+                                bootstrap=bootstrap, source_catalog_sha256=source_catalog_sha256,
+                                source_roles_sha256=source_roles_sha256)
+        B.need(B.directory_matches(candidate, fd), 'BACKUP_DIRECTORY_DRIFT')
+        return proof
+
+
+def _restore_pinned(candidate: Path, generation: str, required: list[str], target: Target, *,
+                    bootstrap: tuple[int, str, bool], source_catalog_sha256: str,
+                    source_roles_sha256: str) -> dict:
+    receipt = B._verify_recorded(candidate, required, generation)
     dump = candidate/'cripta.pgdump'
     tables = dump_tables(target.dump_list(dump))
     with B.open_regular(candidate/'globals.sql') as stream:
@@ -176,7 +187,7 @@ def restore_verified(candidate: Path, required: list[str], target: Target, *,
            'BACKUP_RESTORE_RESTART_CATALOG_DRIFT')
     for sql, proof in expected.values():
         B.need(fingerprint(target.rows(sql)) == proof, 'BACKUP_RESTORE_RESTART_ROW_DRIFT')
-    B.need(B.verify_recorded_candidate(candidate, required) == receipt,
+    B.need(B._verify_recorded(candidate, required, generation) == receipt,
            'BACKUP_RESTORE_CANDIDATE_DRIFT')
     return {'status': 'DATABASE_RESTORE_VERIFIED', 'archive': receipt['files'],
             'catalog_sha256': source_catalog_sha256, 'roles_sha256': source_roles_sha256,

@@ -15,12 +15,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v3')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v4')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
     'disk_housekeeping/readiness_binding.py', 'disk_housekeeping/pg_diagnostics_binding.py',
-    'disk_housekeeping/entrypoint.py',
+    'disk_housekeeping/system_backup_binding.py', 'disk_housekeeping/entrypoint.py',
 ))
 
 
@@ -63,12 +63,13 @@ from ..release_transaction import (  # noqa: E402
 )
 from ..systemd_timer_adapter import Systemctl  # noqa: E402
 from . import binding as disk_binding  # noqa: E402
-from . import pg_diagnostics_binding, readiness_binding  # noqa: E402
+from . import pg_diagnostics_binding, readiness_binding, system_backup_binding  # noqa: E402
 from .binding import ROOT  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
 BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding,
-            'disk_reclaim_pg_diagnostics': pg_diagnostics_binding}
+            'disk_reclaim_pg_diagnostics': pg_diagnostics_binding,
+            'system_backup': system_backup_binding}
 
 
 def check_config(config: Path, gid: int) -> None:
@@ -120,13 +121,26 @@ def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
     api = GitHub()
     manager = Systemctl()
     with global_interlock(manager):
+        legacy = (system_backup_binding.legacy_preflight(UNIT_DIR)
+                  if component == 'system_backup' else None)
         with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:
             stage = Path(directory) / 'payload'
             prepared = prepare(api, binding.SPEC, identity(commit), pr, runs, stage)
             proof = json.loads((stage / 'SOURCE_PROOF.json').read_text())
             verify_controller(api, proof['tree'], PACKAGE, CONTROLLER_FILES)
-            adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, manager)
             checked_main(api, prepared.reviewed_main)
+            if component == 'system_backup':
+                assert legacy is not None
+                backup_adapter = system_backup_binding.BackupTimerAdapter(
+                    stage, UNIT_DIR, Path('/run/systemd/system'), manager)
+                # Verify idle service and a safe calendar window before provisioning.
+                backup_adapter.snapshot()
+                system_backup_binding.provision_scratch()
+                archive = Path(directory) / 'legacy'
+                archive_manifest = system_backup_binding.stage_legacy(archive, legacy)
+                return Rail(ROOT, binding.COMPONENT, backup_adapter).install(
+                    stage, prepared.manifest, initial_archive=(archive, archive_manifest))
+            adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, manager)
             # Separate persistent operator config, deliberately not removed by
             # rollback of executable units. No job may start at this stage.
             provision_config(binding.CONFIG, (stage / binding.SETTINGS_FILE).read_bytes())
@@ -141,6 +155,10 @@ def installed_rail(component: str, commit: str) -> Rail:
     protected_directory(UNIT_DIR)
     stage = ROOT / binding.COMPONENT / 'releases' / identity(commit)
     protected_directory(stage)
+    if component == 'system_backup':
+        backup_adapter = system_backup_binding.BackupTimerAdapter(
+            stage, UNIT_DIR, Path('/run/systemd/system'), Systemctl())
+        return Rail(ROOT, binding.COMPONENT, backup_adapter)
     adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, Systemctl())
     rail = Rail(ROOT, binding.COMPONENT, adapter)
     # Read the journal under the lock in the caller before any actuator.
@@ -151,8 +169,13 @@ def operate(component: str, action: str, commit: str) -> dict:
     binding = BINDINGS[component]
     rail = installed_rail(component, commit)
     adapter = rail.adapter
-    need(isinstance(adapter, NewTimerAdapter), 'COMPONENT_ADAPTER_MISMATCH')
-    assert isinstance(adapter, NewTimerAdapter)
+    need(isinstance(adapter, (NewTimerAdapter, system_backup_binding.BackupTimerAdapter)),
+         'COMPONENT_ADAPTER_MISMATCH')
+    assert isinstance(adapter, (NewTimerAdapter, system_backup_binding.BackupTimerAdapter))
+    if component == 'system_backup':
+        need(action in ('recover', 'rollback'), 'BACKUP_TIMER_AUTHORITY_UNCHANGED')
+        # Recovery may restore the original unit; prove its original script still matches.
+        system_backup_binding.legacy_script()
     with global_interlock(adapter.transport):
         if action == 'recover':
             # A pending transaction can refer to the target or its baseline.
@@ -169,6 +192,8 @@ def operate(component: str, action: str, commit: str) -> dict:
                 state = rail._baseline()
                 need(state['installed'] == commit, 'INSTALLED_GENERATION_MISMATCH')
             return rail.rollback()
+        need(isinstance(adapter, NewTimerAdapter), 'COMPONENT_ADAPTER_MISMATCH')
+        assert isinstance(adapter, NewTimerAdapter)
         with rail.locked():
             state = rail._baseline()
             need(state['installed'] == commit, 'INSTALLED_GENERATION_MISMATCH')
@@ -191,6 +216,30 @@ def operate(component: str, action: str, commit: str) -> dict:
                     'loaded_status': 'NOT_EXERCISED'}
 
 
+def backup_control(action: str, commit: str, digest: str) -> dict:
+    rail = installed_rail('system_backup', commit)
+    adapter = rail.adapter
+    assert isinstance(adapter, system_backup_binding.BackupTimerAdapter)
+    with global_interlock(adapter.transport), rail.locked():
+        state = rail._baseline()
+        need(state['installed'] == commit, 'INSTALLED_GENERATION_MISMATCH')
+        dest = rail.releases / commit
+        validate(dest, state['manifest'], installed=True)
+    # The sealed job independently verifies the journal and takes the same
+    # interlocks. Do not hold them across this subprocess.
+    result = subprocess.run(
+        ['/usr/bin/python3', '-I', '-S', '-B', str(dest/system_backup_binding.JOB),
+         action, digest], check=False, capture_output=True, timeout=90,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'},
+    )
+    value = json.loads(result.stdout)
+    if result.returncode != 0:
+        reason = value.get('reason', 'BACKUP_CONTROL_FAILED')
+        need(False, reason if isinstance(reason, str) and reason.isascii()
+             and reason.replace('_', '').isalnum() else 'BACKUP_CONTROL_FAILED')
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument('--component', choices=tuple(BINDINGS), required=True)
@@ -203,6 +252,10 @@ def main() -> int:
     for action in ('recover', 'rollback', 'activate', 'deactivate'):
         cmd = sub.add_parser(action, allow_abbrev=False)
         cmd.add_argument('commit')
+    for action in ('review-backup', 'authorize-backup', 'start-backup', 'cancel-backup'):
+        cmd = sub.add_parser(action, allow_abbrev=False)
+        cmd.add_argument('commit')
+        cmd.add_argument('digest')
     args = parser.parse_args()
     try:
         need(Path(__file__).resolve() == PACKAGE / CONTROLLER_FILES[-1]
@@ -212,6 +265,10 @@ def main() -> int:
             result = install(args.component, args.commit, args.pr, {
                 SCOPE: args.scope, QUALITY: args.quality, RAIL: args.transaction,
                 BINDINGS[args.component].SPEC.workflow: args.disk})
+        elif args.action.endswith('-backup'):
+            need(args.component == 'system_backup', 'BACKUP_COMPONENT_REQUIRED')
+            result = backup_control(args.action.removesuffix('-backup'),
+                                    identity(args.commit), args.digest)
         else:
             result = operate(args.component, args.action, identity(args.commit))
     except (ReleaseBlocked, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
