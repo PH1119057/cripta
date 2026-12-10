@@ -209,6 +209,25 @@ def verify_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
             'rotation_authorized': False}
 
 
+def verify_recorded_candidate(candidate: Path, required: list[str]) -> dict[str, Any]:
+    """Reconcile a persisted result without trusting a lost tool response."""
+    with open_regular(candidate/'candidate.json') as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 128*1024,
+             'BACKUP_RECEIPT_IDENTITY')
+        receipt = json.load(stream)
+        need(identity(info) == identity(os.fstat(stream.fileno())),
+             'BACKUP_RECEIPT_CHANGED')
+    actual = verify_candidate(candidate, required)
+    need(isinstance(receipt, dict) and set(receipt) == set(actual) | {
+            'schema_version', 'generation', 'verified_at'}
+         and receipt['schema_version'] == 1
+         and candidate.name == '.candidate-'+receipt['generation']
+         and all(receipt[k] == value for k, value in actual.items()),
+         'BACKUP_RECEIPT_MISMATCH')
+    return receipt
+
+
 def prepare_candidate(root: Path, config_root: Path, required: list[str],
                       capture: Callable[[Path], None], *, stamp: str) -> Path:
     """Exclusive stage, full readback, durable receipt, no automatic retirement.
@@ -237,4 +256,6 @@ def prepare_candidate(root: Path, config_root: Path, required: list[str],
         os.fsync(out.fileno())
     sync_dir(candidate)
     sync_dir(root)
+    need(verify_recorded_candidate(candidate, required) == receipt,
+         'BACKUP_RECEIPT_READBACK')
     return candidate

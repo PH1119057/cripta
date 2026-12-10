@@ -45,7 +45,7 @@ def test_candidate_preserves_old_backups_and_does_not_authorize_rotation(tmp_pat
     assert receipt['restore_status'] == 'NOT_VERIFIED'
     assert receipt['rotation_authorized'] is False
     assert set(receipt['files']) == set(B.FILES)
-    assert B.verify_candidate(dest, names)['files'] == receipt['files']
+    assert B.verify_recorded_candidate(dest, names) == receipt
     assert dest.name == '.candidate-'+STAMP
     assert len(list(root.glob('20*'))) == 2
     assert all((d/'protected').read_bytes() == b'old generation' for d in root.glob('20*'))
@@ -57,7 +57,8 @@ def test_candidate_preserves_old_backups_and_does_not_authorize_rotation(tmp_pat
 
 
 @pytest.mark.parametrize('missing', [
-    SUB, 'etc/postgresql/16/main/postgresql.conf', 'etc/systemd/system/cripta-state-retention.service',
+    SUB, 'etc/postgresql/16/main/postgresql.conf',
+    'etc/systemd/system/cripta-state-retention.service',
 ])
 def test_missing_required_config_refused_before_capture(tmp_path, missing):
     root, config, names = fixture(tmp_path)
@@ -96,6 +97,8 @@ def test_file_tamper_changes_receipt(tmp_path):
     before = json.loads((dest/'candidate.json').read_bytes())
     (dest/'globals.sql').write_bytes(b'changed')
     assert B.verify_candidate(dest, names)['files'] != before['files']
+    with pytest.raises(RuntimeError, match='BACKUP_RECEIPT_MISMATCH'):
+        B.verify_recorded_candidate(dest, names)
 
 
 def test_inventory_rejects_path_escape_and_unreviewed_roots(tmp_path):
