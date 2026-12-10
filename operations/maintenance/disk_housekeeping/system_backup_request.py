@@ -49,11 +49,27 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
           live: bool = True) -> dict[str, Any]:
     now = now or datetime.now(UTC)
     value = json.loads(raw)
-    B.need(isinstance(value, dict) and set(value) == {
-        'schema_version', 'release', 'request_id', 'not_after_utc', 'configuration_paths',
-        'budget', 'reserve_bytes', 'max_seconds'}, 'BACKUP_REQUEST_SCHEMA')
-    B.need(type(value['schema_version']) is int and value['schema_version'] == 1
-           and value['release'] == commit
+    B.need(isinstance(value, dict), 'BACKUP_REQUEST_SCHEMA')
+    version = value.get('schema_version')
+    fields = {'schema_version', 'release', 'request_id', 'not_after_utc', 'configuration_paths',
+              'budget', 'reserve_bytes', 'max_seconds'}
+    B.need(type(version) is int and version in (1, 2)
+           and set(value) == (fields | {'reuse_candidate'} if version == 2 else fields),
+           'BACKUP_REQUEST_SCHEMA')
+    if version == 2:
+        reuse = value['reuse_candidate']
+        B.need(isinstance(reuse, dict) and set(reuse) == {
+            'generation', 'receipt_sha256', 'previous_request_id', 'previous_request_sha256'},
+            'BACKUP_REUSE_SCHEMA')
+        B.need(isinstance(reuse['generation'], str)
+               and reuse['generation'].startswith('.candidate-')
+               and B.STAMP.fullmatch(reuse['generation'].removeprefix('.candidate-')) is not None
+               and all(isinstance(reuse[k], str) and re.fullmatch(r'[0-9a-f]{64}', reuse[k])
+                       is not None for k in ('receipt_sha256', 'previous_request_sha256'))
+               and isinstance(reuse['previous_request_id'], str)
+               and re.fullmatch(r'[0-9a-f]{32}', reuse['previous_request_id']) is not None
+               and reuse['previous_request_id'] != value['request_id'], 'BACKUP_REUSE_IDENTITY')
+    B.need(value['release'] == commit
            and isinstance(value['request_id'], str)
            and re.fullmatch(r'[0-9a-f]{32}', value['request_id']) is not None,
            'BACKUP_REQUEST_IDENTITY')
@@ -74,7 +90,8 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
            and isinstance(budget['evidence_sha256'], str)
            and re.fullmatch(r'[0-9a-f]{64}', budget['evidence_sha256']) is not None
            and type(value['reserve_bytes']) is int and value['reserve_bytes'] >= B.MIN_RESERVE
-           and type(value['max_seconds']) is int and 60 <= value['max_seconds'] <= 3600,
+           and type(value['max_seconds']) is int
+           and 60 <= value['max_seconds'] <= B.MAX_REHEARSAL_SECONDS,
            'BACKUP_REQUEST_BUDGET')
     return value
 
@@ -89,11 +106,14 @@ def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
     budget = plan['budget']
     B.need(sha(evidence) == budget['evidence_sha256'], 'BACKUP_BUDGET_EVIDENCE_DIGEST')
     proof = json.loads(evidence)
-    B.need(isinstance(proof, dict) and set(proof) == {
-        'schema_version', 'release', 'request_id', 'observed_utc', 'method',
-        'source_database_bytes', 'largest_previous_archive_bytes', 'budget', 'reserve_bytes'},
-        'BACKUP_BUDGET_EVIDENCE_SCHEMA')
-    B.need(type(proof['schema_version']) is int and proof['schema_version'] == 1
+    fields = {'schema_version', 'release', 'request_id', 'observed_utc', 'method',
+              'source_database_bytes', 'largest_previous_archive_bytes', 'budget', 'reserve_bytes'}
+    reuse = plan.get('reuse_candidate')
+    B.need(isinstance(proof, dict)
+           and set(proof) == (fields | {'reuse_candidate'} if reuse is not None else fields),
+           'BACKUP_BUDGET_EVIDENCE_SCHEMA')
+    B.need(type(proof['schema_version']) is int and proof['schema_version'] == plan['schema_version']
+           and proof.get('reuse_candidate') == reuse
            and proof['release'] == plan['release'] and proof['request_id'] == plan['request_id']
            and proof['method'] in (PHYSICAL_METHOD, BOUNDED_METHOD)
            and proof['budget'] == {key: budget[key] for key in BUDGET}
@@ -112,8 +132,10 @@ def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
            and 0 < database_bytes <= proof['source_database_bytes']
            <= budget['source_database_bytes']
            and 0 < previous_archive_bytes <= proof['largest_previous_archive_bytes']
-           and budget['candidate_bytes'] >= proof['largest_previous_archive_bytes']
-           + 2*B.MAX_CONFIG_BYTES, 'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')
+           and budget['candidate_bytes'] >= 2*B.MAX_CONFIG_BYTES
+           + (proof['largest_previous_archive_bytes'] if reuse is None else 0),
+           'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')
+    B.need(reuse is None or proof['method'] == BOUNDED_METHOD, 'BACKUP_REUSE_BUDGET_METHOD')
     if proof['method'] == PHYSICAL_METHOD:
         B.need(budget['scratch_data_bytes'] >= budget['source_database_bytes'],
                'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')

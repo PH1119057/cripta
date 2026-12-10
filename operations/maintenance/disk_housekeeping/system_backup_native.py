@@ -40,7 +40,7 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
                 *, wait: bool) -> list[str]:
     B.need(scratch.parent == SCRATCH and scratch.resolve(strict=True) == scratch
            and re.fullmatch(r'b-[a-z0-9_]{8}', scratch.name) is not None
-           and 1 <= seconds <= 3600, 'BACKUP_NATIVE_SCOPE')
+           and 1 <= seconds <= B.MAX_REHEARSAL_SECONDS, 'BACKUP_NATIVE_SCOPE')
     actor = pwd.getpwnam('postgres')
     st = scratch.lstat()
     B.need(stat.S_ISDIR(st.st_mode) and (st.st_uid, st.st_gid) == (actor.pw_uid, actor.pw_gid)
@@ -133,8 +133,8 @@ class NativeTarget:
             B.need(B.directory_matches(self.scratch.parent, parent_fd)
                    and B.directory_matches(self.scratch, child_fd), 'BACKUP_SCRATCH_DRIFT')
         remaining = int(self.deadline-time.monotonic())
-        B.need(remaining > 0 and B.available(self.scratch) >= self.reserve,
-               'BACKUP_RESTORE_BUDGET')
+        B.need(remaining > 0, 'BACKUP_RESTORE_DEADLINE')
+        B.need(B.available(self.scratch) >= self.reserve, 'BACKUP_RESTORE_FREE_RESERVE')
         return remaining
 
     def args(self, tool: str, *args: str) -> list[str]:
@@ -151,7 +151,10 @@ class NativeTarget:
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
             try:
                 yield proc
-                B.need(proc.wait(timeout=15) == 0, 'BACKUP_RESTORE_CHILD_FAILED')
+                code = proc.wait(timeout=15)
+                if code != 0:
+                    self.check()
+                    raise RuntimeError('BACKUP_RESTORE_CHILD_FAILED')
             finally:
                 if proc.poll() is None:
                     if native:
@@ -270,9 +273,13 @@ class NativeTarget:
                                '--set=ON_ERROR_STOP=1', '--single-transaction'), stdin=stream)
 
     def restore(self, dump: Path) -> None:
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('pg_restore')
         with B.open_regular(dump) as stream:
             self.run(self.args('pg_restore', '--dbname=postgres', '--create',
                                '--exit-on-error'), stdin=stream)
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('catalog_validation')
 
     def query(self, sql: str) -> bytes:
         return self.run(self.psql('cripta', sql))
@@ -282,6 +289,8 @@ class NativeTarget:
             return self.run([str(B.PG/'pg_restore'), '--list'], native=False, stdin=stream)
 
     def dump_rows(self, dump: Path, table: tuple[str, str]):
+        if self.space_guard is not None and self.space_guard.stage != 'table_validation':
+            self.space_guard.checkpoint('table_validation')
         schema, name = R.names(*table)
         with B.open_regular(dump) as stream:
             yield from self.stream([str(B.PG/'pg_restore'), '--data-only', '--schema='+schema,
@@ -291,6 +300,8 @@ class NativeTarget:
         return self.stream(self.psql('cripta', sql), native=True)
 
     def restart(self) -> None:
+        if self.space_guard is not None:
+            self.space_guard.checkpoint('restart_validation')
         self.stop()
         self.start()
 
@@ -372,16 +383,29 @@ def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
 
 def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
                        config_root: Path, capture: Callable[[Path], None],
-                       space_guard: SpaceGuard | None = None) -> Path:
+                       space_guard: SpaceGuard | None = None,
+                       reuse_candidate: Path | None = None) -> Path:
     """Private coordinator; production caller must establish the host gates first."""
     preflight_inventory(config_root, required)
     bootstrap, catalog, roles = source_identity()
-    if space_guard is not None:
-        space_guard.checkpoint('candidate_capture')
-    candidate = B.prepare_candidate(
-        B.ROOT, config_root, required, capture,
-        stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
-    )
+    if reuse_candidate is None:
+        if space_guard is not None:
+            space_guard.checkpoint('candidate_capture')
+        candidate = B.prepare_candidate(
+            B.ROOT, config_root, required, capture,
+            stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+        )
+    else:
+        candidate = reuse_candidate
+        B.need(candidate.parent == B.ROOT and candidate.resolve(strict=True) == candidate
+               and candidate.name.startswith('.candidate-')
+               and B.STAMP.fullmatch(candidate.name.removeprefix('.candidate-')) is not None,
+               'BACKUP_REUSE_CANDIDATE_SCOPE')
+        if space_guard is not None:
+            space_guard.checkpoint('candidate_reuse')
+        # restore_verified rehashes the complete pinned candidate and inventory.
+        # The source catalog/roles still have to match the restored candidate.
+        # No new capture or claim of a current source-data snapshot.
     if space_guard is not None:
         space_guard.checkpoint('candidate_verified')
     B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
@@ -428,7 +452,11 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
             os.close(child_fd)
     # Publish terminal rehearsal evidence only after independently stopped and
     # removed scratch. This is NOT publication of the backup generation.
+    if reuse_candidate is not None:
+        B.need(source_identity() == (bootstrap, catalog, roles),
+               'BACKUP_SOURCE_CATALOG_DRIFT')
     proof['generation'] = candidate.name
+    proof['candidate_origin'] = 'REUSED_VERIFIED_BYTES' if reuse_candidate else 'FRESH_CAPTURE'
     proof['verified_at'] = datetime.now(UTC).isoformat()
     proof['scratch_cleanup'] = 'PASS'
     if space_guard is not None:
@@ -452,13 +480,14 @@ def require_job_scope(*, peak_bytes: int, reserve: int, max_seconds: int) -> Non
     cgroup = Path('/proc/self/cgroup').read_text().splitlines()
     B.need(os.geteuid() == os.getegid() == 0
            and any(line.endswith(':/system.slice/'+PARENT) for line in cgroup)
-           and type(max_seconds) is int and 60 <= max_seconds <= 3600
+           and type(max_seconds) is int and 60 <= max_seconds <= B.MAX_REHEARSAL_SECONDS
            and type(peak_bytes) is int and peak_bytes > 0
            and type(reserve) is int and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
 
 
 def _run_locked(required: list[str], *, peak_bytes: int, reserve: int,
-                max_seconds: int, guard_margin_bytes: int = 0) -> Path:
+                max_seconds: int, guard_margin_bytes: int = 0,
+                reuse_candidate: Path | None = None) -> Path:
     """Private entry under the two existing interlocks and exact parent cgroup."""
     require_job_scope(peak_bytes=peak_bytes, reserve=reserve, max_seconds=max_seconds)
     _filesystem_preflight(peak_bytes, reserve)
@@ -468,7 +497,7 @@ def _run_locked(required: list[str], *, peak_bytes: int, reserve: int,
         required, deadline=deadline, reserve=reserve, config_root=Path('/'),
         capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve,
                                                   space_check=guard.check),
-        space_guard=guard,
+        space_guard=guard, reuse_candidate=reuse_candidate,
     )
 
 

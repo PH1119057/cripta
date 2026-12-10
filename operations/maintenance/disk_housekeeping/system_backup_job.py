@@ -148,7 +148,31 @@ def previous_archive_bytes() -> int:
     return max(sizes)
 
 
+def candidate_for_plan(plan: dict) -> Path | None:
+    reuse = plan.get('reuse_candidate')
+    if reuse is None:
+        return None
+    history = COMPONENT/'history'/('rehearsal-'+reuse['previous_request_id']+'.json')
+    previous = json.loads(Q.read_private(history))
+    B.need(previous.get('request_id') == reuse['previous_request_id']
+           and previous.get('request_sha256') == reuse['previous_request_sha256']
+           and previous.get('status') == 'FAILED_RECONCILED'
+           and previous.get('restore_status') == 'NOT_VERIFIED'
+           and previous.get('rotation_authorized') is False
+           and previous.get('scratch_cleanup') == 'VERIFIED_EMPTY'
+           and previous.get('candidate_generation') == reuse['generation']
+           and previous.get('candidate_receipt_sha256') == reuse['receipt_sha256'],
+           'BACKUP_REUSE_TERMINAL_PROOF')
+    candidate = B.ROOT/reuse['generation']
+    B.need(candidate.resolve(strict=True) == candidate and candidate.parent == B.ROOT,
+           'BACKUP_REUSE_CANDIDATE_SCOPE')
+    B.need(B.file_receipt(candidate/'candidate.json')['sha256'] == reuse['receipt_sha256'],
+           'BACKUP_REUSE_RECEIPT_DRIFT')
+    return candidate
+
+
 def review(plan: dict) -> dict:
+    reused = candidate_for_plan(plan)
     config_bytes = N.preflight_inventory(Path('/'), plan['configuration_paths'])
     actual = int(N.source_query('SELECT pg_database_size(current_database())'))
     previous = previous_archive_bytes()
@@ -161,6 +185,7 @@ def review(plan: dict) -> dict:
             'largest_previous_archive_bytes': previous,
             'available_bytes': B.available(B.ROOT), 'reviewed_peak_bytes': peak,
             'reserve_bytes': plan['reserve_bytes'], 'budget_method': method,
+            'candidate_origin': 'REUSE' if reused is not None else 'FRESH_CAPTURE',
             'conservative_floor_checked': method == Q.PHYSICAL_METHOD,
             'peak_measured': False}
 
@@ -240,7 +265,8 @@ def dispatch(dest: Path) -> dict:
                     receipt = N._run_locked(
                         plan['configuration_paths'], peak_bytes=Q.peak(plan),
                         reserve=plan['reserve_bytes'], max_seconds=remaining,
-                        guard_margin_bytes=plan['budget']['margin_bytes'])
+                        guard_margin_bytes=plan['budget']['margin_bytes'],
+                        reuse_candidate=candidate_for_plan(plan))
                 except RuntimeError as exc:
                     if str(exc) != 'BACKUP_GUARDED_SPACE_LIMIT':
                         raise
