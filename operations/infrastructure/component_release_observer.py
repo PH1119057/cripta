@@ -54,6 +54,8 @@ from component_release_runtime import (
     activate_component_generation,
     component_release_root,
     generation_progress,
+    observer_dependency_binding,
+    observer_recovery_successor_binding,
     prove_automatic_restart,
     read_component_generation,
     resume_component_generation_rollback,
@@ -338,7 +340,8 @@ def _read_probe(root: Path, program: str) -> dict[str, Any]:
 
 
 def _db(root: Path, session: str, *, include_bridges: bool = False,
-        terminal_history: bool = False, rollback_history: bool = False) -> dict[str, Any]:
+        terminal_history: bool = False, rollback_history: bool = False,
+        probe: Callable[[Path, str], dict[str, Any]] | None = None) -> dict[str, Any]:
     program = historical._DB_PROBE.replace("__PINNED_SOURCE_SESSION__", json.dumps(session))
     _need(not (terminal_history and rollback_history), "OBSERVER_TERMINAL_HISTORY_SCOPE")
     if terminal_history or rollback_history:
@@ -373,7 +376,7 @@ def _db(root: Path, session: str, *, include_bridges: bool = False,
     bridge_rows=docs("SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
                      "ORDER BY to_jsonb(b)::text")
     print(json.dumps({"bridge_rows":bridge_rows,"source":''', 1)
-    return _read_probe(root, program)
+    return (probe or _read_probe)(root, program)
 
 
 def _verify_candidate(
@@ -630,7 +633,8 @@ _ADOPTION_RETRY_DELAYS = (0.25, 0.75, 1.5)
 _ADOPTION_SERIALIZATION_FAILURE = re.compile(
     r"COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
     r"(?:TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|CURSOR_COMPARE|EPOCH|"
-    r"BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT):SerializationFailure:40001:NONE"
+    r"BASELINE_COMPATIBILITY|REGISTER_BASELINE|REGISTER|BRIDGE|COMMIT):"
+    r"SerializationFailure:40001:NONE"
 )
 
 
@@ -858,6 +862,82 @@ def _successor_unit(old: bytes, previous: str, payload: str) -> bytes:
     return result
 
 
+_RECOVERY_UNIT_TEMPLATE = "operations/systemd/cripta-universal-entry-observer.service"
+_RECOVERY_SOURCE_DELTA = frozenset({_WORKER, _RECOVERY_UNIT_TEMPLATE})
+
+
+def plan_sealed_recovery_successor(
+    *, baseline: str, payload: str, dependency_digest: str, reviewed_main: str,
+    prior_manifest_sha256: str, prior_bound_unit_sha256: str,
+    manifest: bytes, pinned_unit: bytes, bound_unit: bytes,
+    git_bytes: Callable[..., bytes],
+) -> tuple[dict[str, bytes], bytes]:
+    """Pure recovery package admission, not permission to install or adopt.
+
+    Keep the deployed Observer consumer closure byte-for-byte except for the
+    reviewed worker and restart policy. The dependency binding is the accepted
+    physical unit, not the old manifest's historical unbound pinned unit.
+    No legacy .venv is copied and no runtime fallback is generated.
+    """
+    _need(all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{40}", x)
+              for x in (baseline, payload, reviewed_main)) and baseline != payload
+          and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x)
+                  for x in (dependency_digest, prior_manifest_sha256, prior_bound_unit_sha256)),
+          "OBSERVER_RECOVERY_PLAN_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", baseline, payload)
+    git_bytes("merge-base", "--is-ancestor", payload, reviewed_main)
+    meta = json.loads(manifest)
+    _need(_hash(manifest) == prior_manifest_sha256 and isinstance(meta, dict)
+          and meta.get("component") == "ENTRY_OBSERVER"
+          and meta.get("schema") == "ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2"
+          and meta.get("source_commit") == baseline and meta.get("migrations") == "NONE"
+          and meta.get("unit_sha256") == _hash(pinned_unit)
+          and _hash(bound_unit) == prior_bound_unit_sha256
+          and observer_dependency_binding(pinned_unit, baseline, dependency_digest) == bound_unit,
+          "OBSERVER_RECOVERY_PRIOR_BINDING")
+    inventory = meta.get("source_sha256")
+    _need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
+          and {_ENTRY, *_RECOVERY_SOURCE_DELTA} <= inventory.keys()
+          and all(isinstance(k, str) and Path(k).as_posix() == k
+                  and not Path(k).is_absolute() and ".." not in Path(k).parts
+                  and ".venv" not in Path(k).parts
+                  and isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v)
+                  for k, v in inventory.items()), "OBSERVER_RECOVERY_INVENTORY")
+    delta = set(git_bytes("diff", "--no-renames", "--name-only", baseline, payload, "--")
+                .decode().splitlines())
+    _need(delta == _RECOVERY_SOURCE_DELTA, "OBSERVER_RECOVERY_SOURCE_DELTA")
+    before = archive_files(git_bytes("archive", "--format=tar", baseline, "--", *sorted(inventory)))
+    files = archive_files(git_bytes("archive", "--format=tar", payload, "--", *sorted(inventory)))
+    _need(set(before) == set(files) == set(inventory)
+          and all(_hash(before[k]) == inventory[k] for k in before)
+          and {k for k in files if files[k] != before[k]} == _RECOVERY_SOURCE_DELTA
+          and all(git_bytes("show", reviewed_main + ":" + k) == files[k]
+                  for k in _RECOVERY_SOURCE_DELTA), "OBSERVER_RECOVERY_SOURCE_BYTES")
+    # The reviewed template itself must contain the matching exact policy.
+    template = files[_RECOVERY_UNIT_TEMPLATE].splitlines()
+    _need([line for line in template if line.startswith(b"RestartPreventExitStatus=")]
+          == [b"RestartPreventExitStatus=42 44"], "OBSERVER_RECOVERY_TEMPLATE_POLICY")
+    unit = observer_recovery_successor_binding(bound_unit, baseline, payload, dependency_digest)
+    prepared = {
+        "schema": "ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1",
+        "component": "ENTRY_OBSERVER", "source_commit": payload,
+        "previous_component_commit": baseline, "controller_commit": reviewed_main,
+        "previous_manifest_sha256": prior_manifest_sha256,
+        "previous_pinned_unit_sha256": _hash(pinned_unit),
+        "rollback_unit_sha256": prior_bound_unit_sha256, "unit_sha256": _hash(unit),
+        "dependency_digest": dependency_digest,
+        "dependency_lock_sha256": meta["dependency_lock_sha256"],
+        "producer_commit": meta["producer_commit"], "migrations": "NONE",
+        "source_sha256": {k: _hash(v) for k, v in files.items()},
+    }
+    return {
+        **files, "COMPONENT_MANIFEST.json": _json(prepared) + b"\n",
+        "pinned_observer.service": unit,
+        "INSTALLED_COMMIT": (payload + "\n").encode(),
+        "COMPONENT_INSTALLED_COMMIT": (payload + "\n").encode(),
+    }, unit
+
+
 def _rehearsal_reviewed_anchor(
     receipt: dict[str, Any], payload: str, main: str, git_bytes: Callable[..., bytes],
 ) -> None:
@@ -869,6 +949,12 @@ def _rehearsal_reviewed_anchor(
         # the payload's inclusion independently, never manufacture a receipt.
         _need("reviewed_main" not in receipt, "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
         reviewed = payload
+    elif mode == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
+        reviewed = receipt.get("runner_commit")
+        _need("reviewed_main" not in receipt
+              and isinstance(receipt.get("prior_receipt_sha256"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", receipt["prior_receipt_sha256"]) is not None,
+              "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
     else:
         _need(mode == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
               "OBSERVER_SUCCESSOR_REHEARSAL_STATE")
@@ -916,6 +1002,8 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
     _need(runs.resolve() == runs and runs.stat().st_uid == 107,
           "OBSERVER_SUCCESSOR_REHEARSAL_DIRECTORY")
     matches = []
+    legacy: set[str] = set()
+    referenced: set[str] = set()
     for path in sorted(runs.glob("*.json"))[-100:]:
         info = path.lstat()
         if (path.resolve() != path or info.st_uid != 107 or not stat.S_ISREG(info.st_mode)
@@ -925,6 +1013,27 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         receipt = json.loads(raw)
         if receipt.get("expected_commit") != plan["payload"] or receipt.get("state") != "PASS":
             continue
+        # An old successful run without a seal is not admission evidence.
+        # Only a new full run bound to its exact bytes may supersede it.
+        if set(receipt) == {
+            "id", "expected_commit", "started_utc", "finished_utc", "state", "mode",
+            "prod_symlink_changed", "prod_services_changed", "prod_db_changed",
+            "exchange_mutation", "candidate_root", "preflight_log",
+        } and receipt.get("mode") == "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL":
+            _need(receipt.get("candidate_root") == str(candidate)
+                  and receipt.get("id") == path.stem
+                  and receipt.get("preflight_log") == str(path.with_suffix(".preflight.log"))
+                  and all(receipt.get(k) is False for k in (
+                      "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+                      "exchange_mutation",
+                  )), "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
+            legacy.add(_hash(raw))
+            continue
+        if receipt.get("mode") == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
+            prior = receipt.get("prior_receipt_sha256")
+            _need(isinstance(prior, str) and prior in legacy,
+                  "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
+            referenced.add(prior)
         _need(receipt.get("github_tree_inventory_sha256") == inventory
               and receipt.get("candidate_root") == str(parent / plan["payload"])
               and receipt.get("test_cluster_stopped") is True
@@ -946,7 +1055,8 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
             b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         )), "OBSERVER_SUCCESSOR_REHEARSAL_LEVELS")
         matches.append(_hash(raw))
-    _need(len(matches) == 1, "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
+    _need(len(matches) == 1 and legacy == referenced,
+          "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
     return matches[0]
 
 
@@ -1160,8 +1270,9 @@ def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
 
 def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
                                  previous: str, payload: str, *,
-                                 technical_retained: bool = False) -> None:
-    """Only one append-only attestation + two exact cursor-release bridges."""
+                                 technical_retained: bool = False,
+                                 registered_predecessor: bool = False) -> None:
+    """Only exact same-cohort attestations + two exact cursor-release bridges."""
     allowed = {"rows", "registrations", "history", "bridge_rows"}
     if technical_retained:
         gap.financial_observation(before)
@@ -1173,10 +1284,17 @@ def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
     expected = [{**r, "consumer_release_commit": payload} for r in before["rows"]]
     _need(len(expected) == 2 and all(r["consumer_release_commit"] == previous for r in before["rows"])
           and after["rows"] == expected, "OBSERVER_SUCCESSOR_CURSOR_ADOPTION")
-    new = [r for r in after["registrations"] if r[0] == payload]
-    _need(len(new) == 1 and new[0][1] == retained.DIGEST
-          and [r for r in after["registrations"] if r[0] != payload] == before["registrations"],
-          "OBSERVER_SUCCESSOR_REGISTRATION_DELTA")
+    _need(type(registered_predecessor) is bool and previous != payload,
+          "OBSERVER_SUCCESSOR_REGISTRATION_SCOPE")
+    expected_releases = {previous, payload} if registered_predecessor else {payload}
+    old_releases = {r[0] for r in before["registrations"]}
+    new = [r for r in after["registrations"] if r[0] in expected_releases]
+    _need(not (expected_releases & old_releases)
+          and len(new) == len(expected_releases)
+          and {r[0] for r in new} == expected_releases
+          and all(r[1] == retained.DIGEST for r in new)
+          and [r for r in after["registrations"] if r[0] not in expected_releases]
+          == before["registrations"], "OBSERVER_SUCCESSOR_REGISTRATION_DELTA")
     bridges = [r for r in after["bridge_rows"] if r["consumer_release_commit"] == payload]
     _need(len(bridges) == 2 and [r for r in after["bridge_rows"]
                                if r["consumer_release_commit"] != payload] == before["bridge_rows"],
@@ -1207,6 +1325,27 @@ from operations.monitoring.r06_entry_resume import (
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     consumer_contract_digest,inspect_real_source_identity,register_real_source_compatibility,
 )
+
+def _register_missing_predecessor(c, plan, root, bundles, epoch, before):
+    # Only the independently attested, stopped sealed Observer may need an
+    # omitted predecessor identity. The existing registrar still verifies
+    # origin bytes, plans and all five legacy causal checkpoints. No new
+    # digest, synthetic attestation, or relaxed producer approval is allowed.
+    assert plan["schema_version"]==4 and plan["register_missing_prior"] is True
+    assert sys.flags.no_site and sys.flags.safe_path
+    prior=root.parent/plan["baseline"]
+    assert prior.parent==root.parent and prior.name==plan["baseline"] and prior!=root
+    assert prior.resolve()==prior and prior.is_dir()
+    assert len(before)==2 and all(r["consumer_release_commit"]==prior.name for r in before)
+    assert consumer_contract_digest(prior)==consumer_contract_digest(root)==plan["digest"]
+    identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["producer"],
+                                          bundles=bundles)
+    assert plan["producer"] in identity.approved_producers
+    assert prior.name not in identity.approved_producers
+    assert root.name not in identity.approved_producers
+    register_real_source_compatibility(c,epoch_id=epoch,loaded_commit=prior.name,
+        bundles=bundles,current_root=prior,origin_git_checkout=Path("/srv/cripta/source_checkout"))
+
 stage="INPUT"
 plan=json.loads(sys.argv[1])
 before=json.loads(sys.argv[2])
@@ -1249,6 +1388,11 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         epoch=epochs[0][0]
         stage="BASELINE_COMPATIBILITY"
         bundles=_bundles(c)
+        if plan.get("register_missing_prior",False):
+            assert guarded
+            stage="REGISTER_BASELINE"
+            _register_missing_predecessor(c,plan,root,bundles,epoch,before)
+            stage="BASELINE_COMPATIBILITY"
         identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["baseline"],
                                                bundles=bundles)
         assert plan["baseline"] in identity.approved_producers
@@ -1289,7 +1433,8 @@ _ADOPTION = (
 
 def _adoption_failure(returncode: int, stderr: str) -> str:
     phases = ("IMPORTS|INPUT|IDENTITY|CONNECT|TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|"
-              "CURSOR_COMPARE|EPOCH|BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT|READBACK")
+              "CURSOR_COMPARE|EPOCH|BASELINE_COMPATIBILITY|REGISTER_BASELINE|"
+              "REGISTER|BRIDGE|COMMIT|READBACK")
     pattern = (r"ADOPTION_FAILURE=((?:" + phases + r"):[A-Za-z][A-Za-z0-9_]{0,63}:"
                r"(?:[A-Z0-9]{5}|NONE):(?:(?:R06|P90)_[A-Z0-9_]{3,120}|NONE))")
     matches = [match.group(1) for line in stderr.splitlines()
@@ -1303,10 +1448,47 @@ def _adoption_failure(returncode: int, stderr: str) -> str:
     return "OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=" + str(returncode) + ":" + detail
 
 
-def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) -> None:
+def _sealed_adoption_program() -> str:
+    """Same transaction body, with an explicit immutable root instead of sys.prefix."""
+    token = "root=Path(sys.prefix).parent"
+    _need(_ADOPTION.count(token) == 1, "OBSERVER_SEALED_ADOPTION_BODY")
+    replacement = (
+        "root=Path(sys.argv[3])\n    "
+        "assert root.resolve()==root and Path(sys.argv[4]).resolve()==Path(sys.argv[4])\n    "
+        "assert sys.flags.no_site and sys.flags.safe_path and sys.dont_write_bytecode\n    "
+        "assert Path(psycopg.__file__).resolve().is_relative_to(Path(sys.argv[4]))"
+    )
+    return _ADOPTION.replace(token, replacement, 1)
+
+
+def _adopt_successor(
+    root: Path, plan: dict[str, Any], initial: dict[str, Any], *,
+    dependency: Path | None = None,
+) -> None:
     # Same systemd actor launch as the existing _cripta_read management rail.
     # The child needs only immutable filesystem reads and local PostgreSQL IPC;
     # all financial, identity and transaction gates remain in _ADOPTION_BODY.
+    if dependency is None:
+        _need(not plan.get("register_missing_prior", False), "OBSERVER_SEALED_ADOPTION_SCOPE")
+        python = root / ".venv/bin/python"
+        paths = str(root / "src") + ":" + str(root)
+        flags = ["-B"]
+        program = _ADOPTION
+        extra: list[str] = []
+    else:
+        # Sealed recovery must use the guarded source-epoch transaction.
+        _need(plan.get("schema_version") == 4 and plan.get("payload") == root.name
+              and type(plan.get("register_missing_prior", False)) is bool
+              and re.fullmatch(r"[a-f0-9]{64}", dependency.name) is not None
+              and dependency == Path("/srv/cripta/components/dependencies") / dependency.name
+              and root == component_release_root("ENTRY_OBSERVER", root.name),
+              "OBSERVER_SEALED_ADOPTION_SCOPE")
+        python = dependency / "usr/bin/python"
+        site = dependency / "usr/lib/python3.12/site-packages"
+        paths = str(root / "src") + ":" + str(root) + ":" + str(site)
+        flags = ["-B", "-S", "-P"]
+        program = _sealed_adoption_program()
+        extra = [str(root), str(site)]
     try:
         result = subprocess.run([
             "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
@@ -1321,9 +1503,10 @@ def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) 
             "--property=WorkingDirectory=/", "--property=TimeoutStartSec=110",
             "--property=TimeoutStopSec=5",
             "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "PYTHONPATH=" + str(root / "src") + ":" + str(root),
-            str(root / ".venv/bin/python"), "-B", "-c", _ADOPTION,
+            "PYTHONPATH=" + paths,
+            str(python), *flags, "-c", program,
             json.dumps({**plan, "digest": retained.DIGEST}), json.dumps(initial["rows"]),
+            *extra,
         ], capture_output=True, text=True, timeout=120, env=_ENV)
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
@@ -1340,11 +1523,15 @@ def _adopt_successor(root: Path, plan: dict[str, Any], initial: dict[str, Any]) 
 def _adopt_successor_with_retry(
     root: Path, plan: dict[str, Any], initial: dict[str, Any], *,
     recheck: Callable[[], None], record_retry: Callable[[int, str], None],
+    dependency: Path | None = None,
 ) -> None:
     """Retry a proven aborted transaction, never an uncertain child outcome."""
     for attempt in range(len(_ADOPTION_RETRY_DELAYS) + 1):
         try:
-            _adopt_successor(root, plan, initial)
+            if dependency is None:
+                _adopt_successor(root, plan, initial)
+            else:
+                _adopt_successor(root, plan, initial, dependency=dependency)
             return
         except RuntimeError as exc:
             if (attempt == len(_ADOPTION_RETRY_DELAYS)

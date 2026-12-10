@@ -15,7 +15,8 @@ permissions:
   contents: read
 jobs:
   disk-audit-postgres:
-    runs-on: ubuntu-latest
+    # Native PG16 package and systemd255 match the production generation.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -27,6 +28,17 @@ jobs:
           - 5432:5432
         options: >-
           --health-cmd "pg_isready -U cripta -d cripta"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      restore_postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: cripta
+          POSTGRES_PASSWORD: restore-fixture-only
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U cripta -d postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -60,3 +72,22 @@ jobs:
               c.execute('CREATE EXTENSION pgstattuple')
           PY
           CRIPTA_DISK_AUDIT_EXPECT_EXTENSION=1 python -m pytest -q tests/maintenance/disk_housekeeping -k pg16
+
+      - name: Restore backup candidate into independent disposable PostgreSQL 16
+        env:
+          CRIPTA_BACKUP_FIXTURE_SOURCE: ${{ job.services.postgres.id }}
+          CRIPTA_BACKUP_FIXTURE_DEST: ${{ job.services.restore_postgres.id }}
+        run: python -m pytest -q tests/maintenance/disk_housekeeping/test_system_backup_candidate.py -k pg16_restore
+
+      - name: Verify native isolated system backup restore and restart
+        run: |
+          if ! test -x /usr/lib/postgresql/16/bin/initdb; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends postgresql-16
+          fi
+          sudo -n systemd-run --unit=cripta-backup.service \
+            --wait --pipe --collect --quiet --property=Type=oneshot \
+            --property=TimeoutStartSec=360s --working-directory="$PWD" \
+            --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_NATIVE_RESTORE_CI=1 \
+            "$(command -v python)" -m pytest -q \
+            tests/maintenance/disk_housekeeping/test_system_backup_native.py

@@ -967,3 +967,75 @@ def test_sealed_actuator_proof_has_fixed_root_and_verifiers():
     with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENCY_PROOF"):
         runtime.SealedDependencyProof("c" * 64, Path("/tmp/foreign"),
                                       lambda: None, lambda _: None)
+
+def _observer_recovery_prior_unit(baseline, digest):
+    # Reuse the exact historical template and first-adoption transformation.
+    import importlib
+    from pathlib import Path
+
+    first = importlib.import_module("component_release_observer_865")
+    fixture = Path(__file__).parent / "fixtures/observer_legacy_unit_865.service"
+    pinned = first.build_unit(fixture.read_bytes())
+    pinned = runtime.full_unit_successor("ENTRY_OBSERVER", pinned, first.PAYLOAD, baseline)
+    return runtime.observer_dependency_binding(pinned, baseline, digest)
+
+
+def test_observer_recovery_successor_changes_source_and_policy_together():
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    prior = _observer_recovery_prior_unit(baseline, digest)
+    new = runtime.observer_recovery_successor_binding(prior, baseline, target, digest)
+    assert baseline.encode() not in new
+    assert new.count(digest.encode()) == prior.count(digest.encode()) == 2
+    assert b"RestartPreventExitStatus=42 44\n" in new
+    assert b"RestartSec=5\n" in new and b"StartLimitBurst=3\n" in new
+    assert b".venv/bin/python" not in new
+    assert new.replace(target.encode(), baseline.encode()).replace(
+        b"RestartPreventExitStatus=42 44\n", b"RestartPreventExitStatus=42\n",
+    ).replace(
+        b"# window. Unknown 42 and known non-recoverable 44 are non-restartable.",
+        b"# window. Terminal fail-closed exit 42 remains explicitly non-restartable.",
+    ) == prior
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda raw: raw.replace(b"RestartSec=5", b"RestartSec=0"),
+    lambda raw: raw.replace(b"StartLimitBurst=3", b"StartLimitBurst=999"),
+    lambda raw: raw.replace(b"RestartPreventExitStatus=42\n", b"RestartPreventExitStatus=42 44\n"),
+    lambda raw: raw + b"RestartPreventExitStatus=0\n",
+    lambda raw: raw.replace(b" -B -S -P ", b" -B "),
+])
+def test_observer_recovery_rejects_unreviewed_prior_policy(mutation):
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="OBSERVER_RECOVERY"):
+        runtime.observer_recovery_successor_binding(
+            mutation(_observer_recovery_prior_unit(baseline, digest)), baseline, target, digest,
+        )
+
+def test_observer_recovery_manager_requires_atomic_policy_readback():
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    old = _observer_recovery_prior_unit(baseline, digest)
+    new = runtime.observer_recovery_successor_binding(old, baseline, target, digest)
+    fields = {
+        "RestartPreventExitStatus": "42 44", "Restart": "on-failure",
+        "RestartUSec": "5s", "StartLimitIntervalUSec": "5min", "StartLimitBurst": "3",
+        "NeedDaemonReload": "no", "DropInPaths": "",
+    }
+    for line in new.decode().splitlines():
+        if line.startswith("WorkingDirectory="):
+            fields["WorkingDirectory"] = line.split("=", 1)[1]
+        if line.startswith("ExecStart="):
+            cmd = line.split("=", 1)[1]
+            fields["ExecStart"] = (
+                "{ path=" + cmd.split(" ", 1)[0] + " ; argv[]=" + cmd
+                + " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0"
+                + " ; code=(null) ; status=0/0 }"
+            )
+    assert runtime.observer_recovery_manager_matches(fields, new)
+    assert not runtime.observer_recovery_manager_matches(fields, old)
+    for key, value in (
+        ("RestartPreventExitStatus", "42"), ("Restart", "always"),
+        ("StartLimitBurst", "999"), ("StartLimitIntervalUSec", "0"),
+        ("NeedDaemonReload", "yes"), ("DropInPaths", "/unreviewed.conf"),
+        ("RestartUSec", "0"), ("WorkingDirectory", "/wrong"),
+    ):
+        assert not runtime.observer_recovery_manager_matches({**fields, key: value}, new)

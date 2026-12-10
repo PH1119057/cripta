@@ -140,3 +140,27 @@ def test_refresh_interval_survives_code_only_policy_rebind(status):
         R.due(new, attempted, {**previous, 'policy_sha256': 'invalid'})
     with pytest.raises(RuntimeError, match='REFRESH_CLOCK'):
         R.due(new, attempted - timedelta(seconds=1), previous)
+
+
+def test_archive_reference_inventory_preserves_history_and_receipts(tmp_path, monkeypatch):
+    import json
+
+    from operations.maintenance.storage_retention import rolling_ledger as L
+    from operations.maintenance.storage_retention import rolling_refresh as R
+
+    monkeypatch.setattr(L, 'read_record', lambda p: json.loads(p.read_bytes()))
+    old = tmp_path/('policy-history-'+'a'*64)
+    terminal = tmp_path/('terminal-'+'b'*64)
+    old.mkdir()
+    terminal.mkdir()
+    for path, value in (
+        (tmp_path/'policy.json', {'scopes': [{'archive_sha256': '1'*64}]}),
+        (old/'policy.json', {'scopes': [{'archive_sha256': '2'*64}]}),
+        (old/'archive-current.json', {'archive_sha256': '3'*64}),
+        (terminal/'approval.json', {'archive_sha256': '3'*64}),
+    ):
+        path.write_text(json.dumps(value))
+    assert R.reference_inventory(tmp_path) == {'1'*64: 1, '2'*64: 1, '3'*64: 2}
+    (terminal/'approval.json').write_text(json.dumps({'archive_sha256': 'invalid'}))
+    with pytest.raises(RuntimeError, match='REFERENCE_HASH'):
+        R.reference_inventory(tmp_path)

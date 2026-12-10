@@ -339,6 +339,75 @@ def observer_dependency_binding(old: bytes, commit: str, dependency_digest: str)
     return result
 
 
+def observer_recovery_successor_binding(
+    old: bytes, baseline: str, commit: str, dependency_digest: str,
+) -> bytes:
+    """Keep the sealed dependency and change source + recovery policy together.
+
+    Prior bytes are attested against the accepted binding receipt by the
+    caller. Reverse only the two exact dependency substitutions so the
+    existing immutable-root builder can prove every path and marker.
+    """
+    prior = component_release_root("ENTRY_OBSERVER", baseline)
+    _need(baseline != commit and re.fullmatch(r"[a-f0-9]{64}", dependency_digest)
+          is not None, "OBSERVER_RECOVERY_SUCCESSOR_SCOPE")
+    bundle = _COMPONENT_ROOT / "dependencies" / dependency_digest
+    entry = prior / "operations/monitoring/universal_entry_shadow.py"
+    sealed_cmd = f"ExecStart={bundle / 'usr/bin/python'} -B -S -P {entry}\n".encode()
+    legacy_cmd = f"ExecStart={prior / '.venv/bin/python'} -B {entry}\n".encode()
+    legacy_path = f"Environment=PYTHONPATH={prior}/src:{prior}\n".encode()
+    sealed_path = legacy_path[:-1] + f":{bundle / 'usr/lib/python3.12/site-packages'}\n".encode()
+    lines = old.splitlines()
+    policy = {
+        b"Restart=": b"Restart=on-failure",
+        b"RestartPreventExitStatus=": b"RestartPreventExitStatus=42",
+        b"RestartSec=": b"RestartSec=5",
+        b"StartLimitIntervalSec=": b"StartLimitIntervalSec=300",
+        b"StartLimitBurst=": b"StartLimitBurst=3",
+    }
+    _need(len(old) <= 16384 and old.count(sealed_cmd) == old.count(sealed_path) == 1
+          and all(old.count(key) == 1
+                  and [line for line in lines if line.startswith(key)] == [value]
+                  for key, value in policy.items()), "OBSERVER_RECOVERY_PRIOR_POLICY")
+    legacy = old.replace(sealed_cmd, legacy_cmd, 1).replace(sealed_path, legacy_path, 1)
+    _need(observer_dependency_binding(legacy, baseline, dependency_digest) == old,
+          "OBSERVER_RECOVERY_PRIOR_DEPENDENCY")
+    successor = full_unit_successor("ENTRY_OBSERVER", legacy, baseline, commit)
+    sealed = observer_dependency_binding(successor, commit, dependency_digest)
+    old_policy = b"RestartPreventExitStatus=42\n"
+    new_policy = b"RestartPreventExitStatus=42 44\n"
+    _need(sealed.count(old_policy) == 1, "OBSERVER_RECOVERY_POLICY_LINE")
+    result = sealed.replace(old_policy, new_policy, 1)
+    old_comment = b"# window. Terminal fail-closed exit 42 remains explicitly non-restartable."
+    new_comment = b"# window. Unknown 42 and known non-recoverable 44 are non-restartable."
+    _need(result.count(old_comment) == 1, "OBSERVER_RECOVERY_POLICY_COMMENT")
+    result = result.replace(old_comment, new_comment, 1)
+    _need(result.replace(new_policy, old_policy, 1).replace(new_comment, old_comment, 1)
+          == sealed, "OBSERVER_RECOVERY_POLICY_DELTA")
+    return result
+
+
+def observer_recovery_manager_matches(fields: Mapping[str, str], raw: bytes) -> bool:
+    """Manager readback must attest policy as well as command and immutable root."""
+    lines = raw.splitlines()
+    exits = [line for line in lines if line.startswith(b"RestartPreventExitStatus=")]
+    expected = {
+        b"RestartPreventExitStatus=42": "42",
+        b"RestartPreventExitStatus=42 44": "42 44",
+    }
+    return (
+        len(exits) == 1 and exits[0] in expected
+        and fields.get("RestartPreventExitStatus") == expected[exits[0]]
+        and fields.get("Restart") == "on-failure"
+        and fields.get("RestartUSec") == "5s"
+        and fields.get("StartLimitIntervalUSec") == "5min"
+        and fields.get("StartLimitBurst") == "3"
+        and fields.get("NeedDaemonReload") == "no"
+        and not fields.get("DropInPaths")
+        and _full_unit_manager_matches(fields, raw)
+    )
+
+
 def gateway_dependency_binding(old: bytes, baseline: str, commit: str,
                                dependency_digest: str) -> bytes:
     prior = component_release_root("GATEWAY", baseline)
@@ -993,6 +1062,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         stopped_check: Callable[[], None] | None = None,
         dependency_digest: str | None = None,
         before_stop_check: Callable[[], None] | None = None,
+        observer_recovery: bool = False,
     ) -> None:
         _need(component in _FULL_UNIT_OWNERS, "FULL_UNIT_SCOPE")
         if component == "MARKET_SOURCE":
@@ -1000,7 +1070,15 @@ class FullUnitComponentBindings(SystemdComponentBindings):
                   and stopped_check is not None and scope_check is not None
                   and signed_check is None, "NATIVE_SOURCE_PROOF_REQUIRED")
         self._gateway_dependency = component == "GATEWAY" and dependency_digest is not None
-        self._observer_dependency = component == "ENTRY_OBSERVER" and dependency_digest is not None
+        self._observer_dependency = (
+            component == "ENTRY_OBSERVER" and dependency_digest is not None and not observer_recovery
+        )
+        _need(not observer_recovery or (
+            component == "ENTRY_OBSERVER" and prior_commit is not None and prior_commit != commit
+            and previous_running is False and dependency_digest is not None
+            and scope_check is not None and signed_check is None
+            and stopped_check is None and before_stop_check is None
+        ), "OBSERVER_RECOVERY_SUCCESSOR_PROOF")
         if self._gateway_dependency:
             _need(prior_commit is not None and prior_commit != commit and previous_running is True
                   and stopped_check is not None and scope_check is not None
@@ -1016,6 +1094,10 @@ class FullUnitComponentBindings(SystemdComponentBindings):
             assert prior_commit is not None and dependency_digest is not None
             _need(new == gateway_dependency_binding(old, prior_commit, commit, dependency_digest)
                   and before_stop_check is not None, "GATEWAY_DEPENDENCY_UNIT_DELTA")
+        elif observer_recovery:
+            assert prior_commit is not None and dependency_digest is not None
+            _need(new == observer_recovery_successor_binding(old, prior_commit, commit, dependency_digest),
+                  "OBSERVER_RECOVERY_UNIT_DELTA")
         elif dependency_digest is not None:
             _need(component in ("MARKET_SOURCE", "ENTRY_OBSERVER") and prior_commit == commit,
                   "NATIVE_DEPENDENCY_SCOPE")
@@ -1032,6 +1114,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         # Legacy Observer first adoption still has its reviewed adapter's
         # exact builder. No other component may supply a non-successor unit.
         self._full_unit = _FULL_UNIT_OWNERS[component]
+        self._observer_recovery = observer_recovery
         self._full_candidate = new
         self._stopped_check = stopped_check
         self._before_stop_check = before_stop_check
@@ -1051,6 +1134,43 @@ class FullUnitComponentBindings(SystemdComponentBindings):
         _need(unit == self._full_unit, "FULL_UNIT_SCOPE")
         return _UNIT_ROOT / unit
 
+    def _verify_observer_recovery_manager(self) -> None:
+        if not self._observer_recovery:
+            return
+        binding = self.bindings[0]
+        disk = self._read(self._path(binding.unit))
+        _need(disk is not None and disk in (binding.prior, binding.candidate),
+              "OBSERVER_RECOVERY_MANAGER_DISK")
+        assert disk is not None
+        keys = (
+            "Id", "LoadState", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+            "WorkingDirectory", "ExecStart", "Restart", "RestartPreventExitStatus",
+            "RestartUSec", "StartLimitIntervalUSec", "StartLimitBurst",
+        )
+        args = ["show", binding.unit]
+        for key in keys:
+            args.extend(("-p", key))
+        fields = dict(line.split("=", 1) for line in self._ctl(*args).splitlines()
+                      if "=" in line)
+        _need(set(fields) == set(keys) and fields["Id"] == binding.unit
+              and fields["LoadState"] == "loaded"
+              and fields["FragmentPath"] == str(self._path(binding.unit))
+              and observer_recovery_manager_matches(fields, disk),
+              "OBSERVER_RECOVERY_MANAGER_POLICY")
+        _need(self._read(self._path(binding.unit)) == disk, "OBSERVER_RECOVERY_MANAGER_DRIFT")
+
+    def before(self) -> object:
+        self._verify_observer_recovery_manager()
+        return super().before()
+
+    def reload(self) -> None:
+        super().reload()
+        self._verify_observer_recovery_manager()
+
+    def verify(self, *, candidate: bool) -> None:
+        self._verify_observer_recovery_manager()
+        super().verify(candidate=candidate)
+
     def stop_owned(self) -> None:
         # The same hook applies to forward cutover and rollback. The adapter
         # must persist the exact active epoch before a stop may be issued.
@@ -1065,6 +1185,7 @@ class FullUnitComponentBindings(SystemdComponentBindings):
             self._stopped_check()
 
     def start_owned(self, *, candidate: bool) -> None:
+        self._verify_observer_recovery_manager()
         if self._stopped_check is not None:
             self.prove_stopped()
         super().start_owned(candidate=candidate)

@@ -78,3 +78,102 @@ def test_pg16_concurrent_reindex_primitive(scenario):
             "WHERE oid='runtime.position_mode_states_pkey'::regclass"
         ).fetchone()[0]
         assert (current == index_oid) == (scenario == 'denied')
+
+
+class FixtureHeapGate(FixtureGate):
+    def __init__(self, *, mutate_after=None, **kwargs):
+        super().__init__(**kwargs)
+        self.mutate_after = mutate_after
+
+    def verify_quiesced(self, target):
+        self.calls.append('quiesced')
+        if self.mutate_after and self.calls.count('quiesced') == 3:
+            self.mutate_after()
+
+
+@pytest.mark.parametrize('scenario', [
+    'success', 'denied', 'postcheck_failed', 'linked_changed', 'linked_no_pk',
+])
+def test_pg16_offline_heap_rewrite_primitive(scenario):
+    dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
+    if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
+        pytest.skip('isolated PostgreSQL fixture only')
+    import psycopg
+    relation = 'analytics.public_market_source_seconds'
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute('CREATE SCHEMA IF NOT EXISTS analytics')
+        conn.execute('DROP TABLE IF EXISTS analytics.fixture_source_child')
+        conn.execute('DROP TABLE IF EXISTS analytics.public_market_source_seconds')
+        conn.execute('CREATE TABLE analytics.public_market_source_seconds '
+                     '(id int PRIMARY KEY, payload text NOT NULL CHECK(length(payload)>0))')
+        conn.execute('CREATE INDEX fixture_source_payload_idx '
+                     'ON analytics.public_market_source_seconds(payload)')
+        conn.execute("INSERT INTO analytics.public_market_source_seconds "
+                     "SELECT i, repeat(md5(i::text),16) FROM generate_series(1,4000) i")
+        conn.execute('DELETE FROM analytics.public_market_source_seconds WHERE id<=3900')
+        before = conn.execute('SELECT * FROM analytics.public_market_source_seconds '
+                              'ORDER BY id').fetchall()
+        pk = '' if scenario == 'linked_no_pk' else ', PRIMARY KEY (id, kind)'
+        conn.execute('CREATE TABLE analytics.fixture_source_child (id int, kind int, '
+                     'source_id int REFERENCES analytics.public_market_source_seconds(id), '
+                     'other_id int REFERENCES analytics.public_market_source_seconds(id), '
+                     'payload text'+pk+')')
+        conn.execute("INSERT INTO analytics.fixture_source_child VALUES "
+                     "(1,1,3901,3902,'linked'),(2,1,NULL,NULL,'unlinked')")
+        child_before = conn.execute(
+            'SELECT * FROM analytics.fixture_source_child ORDER BY id,kind').fetchall()
+        oid, node, size = conn.execute(
+            'SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) '
+            'FROM pg_class WHERE oid=%s::regclass', (relation,)).fetchone()
+        selection = {'status': 'HEAP_GATE_PROVIDER_REQUIRED', 'heap_candidate': {
+            'relation': relation, 'table_oid': oid, 'relfilenode': node,
+            'current_bytes': size, 'method': 'VACUUM_FULL_OFFLINE_REVIEW',
+            'screen': 'ADDITIONAL_GATES_REQUIRED', 'authorized': False,
+        }}
+        def mutate_child():
+            conn.execute("UPDATE analytics.fixture_source_child SET payload='changed' WHERE id=1")
+
+        gate = FixtureHeapGate(denied=scenario=='denied', fail_after=scenario=='postcheck_failed',
+                               mutate_after=mutate_child if scenario=='linked_changed' else None)
+        limits = engine.Limits(1000, 30000, 128*1024, 64*1024)
+        if scenario == 'denied':
+            with pytest.raises(engine.ReclaimBlocked, match='FIXTURE_GATE_DENIED'):
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert gate.calls == ['before']
+        elif scenario == 'linked_no_pk':
+            with pytest.raises(engine.ReclaimBlocked, match='HEAP_LINKED_PRIMARY_KEY_REQUIRED'):
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert gate.calls == ['before', 'quiesced']
+        elif scenario == 'linked_changed':
+            with pytest.raises(
+                engine.OutcomeUnknown, match='HEAP_REWRITE_RECONCILIATION_REQUIRED'
+            ) as exc:
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert str(exc.value.__cause__) == 'POST_HEAP_LINKED_PRESERVATION_FAILED'
+            assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced']
+        elif scenario == 'postcheck_failed':
+            with pytest.raises(engine.OutcomeUnknown, match='HEAP_REWRITE_RECONCILIATION_REQUIRED'):
+                cycle.execute_heap_selected(conn, selection, limits, gate, expected_role='cripta')
+            assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced', 'after']
+        else:
+            proof = cycle.execute_heap_selected(
+                conn, selection, limits, gate, expected_role='cripta')
+            assert proof['row_preservation'] and proof['row_count'] == 100
+            assert proof['linked_row_preservation']
+            assert len(proof['linked_tables']) == 1
+            child = proof['linked_tables'][0]
+            assert child['row_count'] == 2 and child['primary_key'] == ['id', 'kind']
+            assert child['relation'] == 'fixture_source_child'
+            assert len(child['row_sha256']) == 64
+            assert proof['catalog_preservation'] and proof['new_relfilenode'] != node
+            assert proof['new_relation_bytes'] < proof['old_relation_bytes']
+            assert proof['physical_filesystem_reclaim_bytes'] is None
+            assert gate.calls == ['before', 'quiesced', 'quiesced', 'record', 'quiesced', 'after']
+        assert conn.execute('SELECT * FROM analytics.public_market_source_seconds '
+                            'ORDER BY id').fetchall() == before
+        after = conn.execute('SELECT relfilenode::bigint FROM pg_class '
+                             'WHERE oid=%s::regclass', (relation,)).fetchone()[0]
+        assert (after == node) == (scenario in ('denied', 'linked_no_pk'))
+        child_after = conn.execute(
+            'SELECT * FROM analytics.fixture_source_child ORDER BY id,kind').fetchall()
+        assert (child_after == child_before) == (scenario != 'linked_changed')

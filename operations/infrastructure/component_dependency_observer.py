@@ -10,7 +10,7 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -646,6 +646,881 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         record(phase_name, **({"dependency_digest": dependency.name, "source_commit": root.name,
                               "neighbors_unchanged": True}
                              if phase_name == "COMPONENT_RUNTIME_ACCEPTED" else {}))
+
+    return transition_component(actuator, record=phase, accept=accept,
+                                exercise_rollback=False, scope_only=True)
+
+def recovery_prior_receipt(
+    plan: dict[str, Any], prior_raw: bytes, *, journal_raw: bytes, backup_raw: bytes,
+    pinned: bytes, bound: bytes, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, Any]:
+    """Re-attest the accepted dependency transition, not an old live PID."""
+    previous = stage.parse_binding_request(prior_raw)
+    key = dep.digest(prior_raw)
+    need(previous["component"] == "ENTRY_OBSERVER"
+         and previous["source_commit"] == plan["baseline_commit"]
+         and previous["dependency_digest"] == plan["dependency_digest"]
+         and previous["manifest_sha256"] == plan["prior_manifest_sha256"]
+         and previous["prior_unit_sha256"] == dep.digest(pinned)
+         and plan["prior_unit_sha256"] == dep.digest(bound)
+         and key == plan["prior_binding_request_sha256"]
+         and observer_dependency_binding(pinned, previous["source_commit"],
+                                         previous["dependency_digest"]) == bound,
+         "RECOVERY_PRIOR_REQUEST")
+    need(0 < len(journal_raw) <= 16 * 1024 * 1024 and 0 < len(backup_raw) <= 4 * 1024 * 1024,
+         "RECOVERY_PRIOR_RECEIPT_BOUNDS")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    proof = json.loads(backup_raw)
+    phases = [event["phase"] for event in events]
+    need(bool(events) and phases[0] == "ADMISSION" and phases.count("ADMISSION") == 1
+         and phases[-1] == "COMPONENT_RUNTIME_ACCEPTED"
+         and phases.count("COMPONENT_RUNTIME_ACCEPTED") == 1
+         and phases.count("OBSERVER_DEPENDENCY_STABILITY_PROVEN") == 1
+         and not any(phase.startswith(("ROLLBACK_", "COMPONENT_FAILURE")) for phase in phases),
+         "RECOVERY_PRIOR_TERMINAL_RECEIPT")
+    accepted = events[-1]
+    stable = events[phases.index("OBSERVER_DEPENDENCY_STABILITY_PROVEN")]
+    need(events[0]["request_sha256"] == key
+         and events[0]["manifest_sha256"] == dep.digest(backup_raw)
+         and events[0]["reviewed_main"] == proof["reviewed_main"]
+         and proof["request_sha256"] == key
+         and proof["source_commit"] == previous["source_commit"]
+         and proof["dependency_digest"] == previous["dependency_digest"]
+         and proof["manifest_sha256"] == previous["manifest_sha256"]
+         and accepted["source_commit"] == previous["source_commit"]
+         and accepted["dependency_digest"] == previous["dependency_digest"]
+         and accepted["neighbors_unchanged"] is True
+         and type(stable["seconds"]) in (int, float) and stable["seconds"] >= 1800
+         and type(stable["samples"]) is int and stable["samples"] > 0
+         and stable["process"]["commit"] == previous["source_commit"]
+         and int(stable["process"]["pid"]) > 0, "RECOVERY_PRIOR_ACCEPTANCE")
+    git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
+    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == prior_raw,
+         "RECOVERY_PRIOR_REVIEWED_REQUEST")
+    return stable["snapshot"]
+
+
+def stopped_recovery_manager(bound: bytes, *, exit_status: str = "42") -> dict[str, str]:
+    from component_release_runtime import observer_recovery_manager_matches
+
+    need(exit_status in ("42", "44"), "RECOVERY_PRIOR_EXIT_SCOPE")
+    keys = ("Id", "LoadState", "ActiveState", "SubState", "MainPID", "ExecMainStatus",
+            "ExecMainCode", "ExecMainPID", "InvocationID", "ExecMainStartTimestamp",
+            "ExecMainExitTimestamp", "ExecMainStartTimestampMonotonic",
+            "ExecMainExitTimestampMonotonic", "Job", "FragmentPath", "DropInPaths", "NeedDaemonReload",
+            "WorkingDirectory", "ExecStart", "Restart", "RestartPreventExitStatus",
+            "RestartUSec", "StartLimitIntervalUSec", "StartLimitBurst")
+    args = ["show", _UNIT]
+    for key in keys:
+        args.extend(("-p", key))
+    fields = dict(line.split("=", 1) for line in host._ctl(*args).splitlines() if "=" in line)
+    need(set(fields) == set(keys) and fields["Id"] == _UNIT
+         and fields["LoadState"] == "loaded" and fields["FragmentPath"] == str(_OWNER.unit_path)
+         and fields["ActiveState"] == fields["SubState"] == "failed"
+         and fields["MainPID"] == "0" and fields["ExecMainStatus"] == exit_status
+         and fields["ExecMainCode"] == "1" and fields["Job"] in ("", "0")
+         and fields["ExecMainPID"].isdigit() and int(fields["ExecMainPID"]) > 0
+         and re.fullmatch(r"[a-f0-9]{32}", fields["InvocationID"]) is not None
+         and fields["InvocationID"] != "0"*32
+         and all(fields[key].isdigit() for key in ("ExecMainStartTimestampMonotonic",
+                                                   "ExecMainExitTimestampMonotonic"))
+         and 0 < int(fields["ExecMainStartTimestampMonotonic"]) <=
+         int(fields["ExecMainExitTimestampMonotonic"])
+         and observer_recovery_manager_matches(fields, bound)
+         and stage._unit_file(_OWNER.unit_path) == bound, "RECOVERY_PRIOR_MANAGER")
+    return fields
+
+
+def _recovery_admission(
+    raw: bytes, *, prepare_main: str, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+    already_adopted: bool = False,
+) -> dict[str, Any]:
+    """Read-only prior/target admission under the existing release lock."""
+    plan = stage._successor_request(raw)
+    need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
+    source_check()
+    git_bytes("merge-base", "--is-ancestor", prepare_main, reviewed_main)
+    need(git_bytes("show", prepare_main + ":" + stage._REQUEST) == raw,
+         "RECOVERY_REQUEST_DRIFT")
+    prior_main = plan["prior_binding_main"]
+    git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
+    prior_raw = git_bytes("show", prior_main + ":" + stage._REQUEST)
+    previous = stage.parse_binding_request(prior_raw)
+    key = plan["prior_binding_request_sha256"]
+    need(dep.digest(prior_raw) == key, "RECOVERY_PRIOR_REQUEST")
+    prior = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
+    root = prior.parent / plan["source_commit"]
+    pinned = artifact(previous, prior, dependency, git_bytes, reviewed_main)
+    bound = stage._unit_file(_OWNER.unit_path)
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    info = host._protected(journal)
+    need(0 < info.st_size <= 16 * 1024 * 1024, "RECOVERY_PRIOR_JOURNAL_BOUNDS")
+    host._protected(backup, directory=True)
+    info = host._protected(backup / "manifest.json")
+    need(0 < info.st_size <= 4 * 1024 * 1024, "RECOVERY_PRIOR_BACKUP_BOUNDS")
+    journal_raw, backup_raw = journal.read_bytes(), (backup / "manifest.json").read_bytes()
+    host._verify_rollback_checkpoint(
+        backup, backup_raw, {"prior.service": pinned, "candidate.service": bound},
+    )
+    accepted = recovery_prior_receipt(
+        plan, prior_raw, journal_raw=journal_raw, backup_raw=backup_raw,
+        pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
+    manager = stopped_recovery_manager(bound, exit_status="44" if already_adopted else "42")
+    initial = run_probe(dependency, prior, _DB)
+    active_rows({**previous, "source_commit": root.name} if already_adopted else previous,
+                initial, now=time.time(), owner=False)
+    if not already_adopted:
+        preserve(accepted, initial)
+    # The retained-adoption route must separately verify the complete saved
+    # adoption and rollback evidence before any metadata or service change.
+    need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    # The controller's fixed reviewed Observer adapter owns source planning
+    # and exact archive rehearsal evidence. No second release controller.
+    adapter = host._load_observer_adapter(reviewed_main, git_bytes, state_root)
+    files, unit = adapter.plan_sealed_recovery_successor(
+        baseline=prior.name, payload=root.name, dependency_digest=dependency.name,
+        reviewed_main=prepare_main, prior_manifest_sha256=plan["prior_manifest_sha256"],
+        prior_bound_unit_sha256=plan["prior_unit_sha256"],
+        manifest=(prior / "COMPONENT_MANIFEST.json").read_bytes(),
+        pinned_unit=pinned, bound_unit=bound, git_bytes=git_bytes,
+    )
+    proof_sha = adapter._successor_rehearsal({"payload": root.name}, reviewed_main, git_bytes)
+    manifest = json.loads(files["COMPONENT_MANIFEST.json"])
+    manifest["candidate_receipt_sha256"] = proof_sha
+    manifest["prior_binding_request_sha256"] = key
+    files["COMPONENT_MANIFEST.json"] = host._json(manifest) + b"\n"
+    need(all(git_bytes("show", reviewed_main + ":" + name) == files[name]
+             for name in adapter._RECOVERY_SOURCE_DELTA), "RECOVERY_REVIEWED_SOURCE_DRIFT")
+    return dict(plan=plan, previous=previous, prior=prior, root=root, pinned=pinned,
+                bound=bound, journal=journal, journal_raw=journal_raw, manager=manager,
+                initial=initial, files=files, unit=unit, adapter=adapter)
+
+
+def _verify_recovery_artifact(
+    root: Path, files: dict[str, bytes], *, directory_mode: int = 0o550,
+) -> None:
+    need(directory_mode in (0o550, 0o750), "RECOVERY_ARTIFACT_MODE_SCOPE")
+    gid = grp.getgrnam("cripta").gr_gid
+    host._protected(root, directory=True)
+    expected = {root / name for name in files}
+    directories = {parent for path in expected for parent in path.parents
+                   if parent != root and parent.is_relative_to(root)}
+    need(set(root.rglob("*")) == expected | directories, "RECOVERY_ARTIFACT_SET")
+    for path in (root, *directories):
+        info = host._protected(path, directory=True)
+        need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == directory_mode,
+             "RECOVERY_ARTIFACT_DIRECTORY")
+    for name, data in files.items():
+        path = root / name
+        info = host._protected(path)
+        need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o440
+             and path.read_bytes() == data, "RECOVERY_ARTIFACT_BYTES")
+
+
+def _seal_recovery_artifact(root: Path, files: dict[str, bytes]) -> None:
+    """Seal only the exact preverified artifact directories; never change file bytes."""
+    _verify_recovery_artifact(root, files, directory_mode=0o750)
+    directories = {p for name in files for p in (root / name).parents
+                   if p.is_relative_to(root)}
+    for path in sorted(directories, key=lambda p: (-len(p.parts), str(p))):
+        info = host._protected(path, directory=True)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            opened = os.fstat(fd)
+            need((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino)
+                 and opened.st_uid == 0 and opened.st_gid == grp.getgrnam("cripta").gr_gid
+                 and stat.S_IMODE(opened.st_mode) == 0o750, "RECOVERY_SEAL_IDENTITY")
+            os.fchmod(fd, 0o550)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    _verify_recovery_artifact(root, files)
+
+
+_ACTOR_PROBE = r'''
+import json,os,socket,sys
+from pathlib import Path
+import psycopg
+def blocked(*args,**kwargs):
+    raise RuntimeError("RECOVERY_ACTOR_PROBE_SIDE_EFFECT")
+socket.socket.connect=blocked
+socket.create_connection=blocked
+psycopg.connect=blocked
+psycopg.Connection.connect=blocked
+root=Path(sys.argv[1])
+assert root.resolve()==root and Path.cwd()==root
+assert os.environ["CRIPTA_RELEASE_COMMIT"]==root.name
+os.environ["CRIPTA_ENTRY_OBSERVER_COMPONENT_ROOT"]=str(root)
+from operations.monitoring.r06_pg_only_entry import _runtime_actor_verified
+assert _runtime_actor_verified()
+print(json.dumps({"actor_identity":"PASS","source_commit":root.name}))
+'''
+
+
+def _recovery_actor_preflight(dependency: Path, root: Path) -> None:
+    # Actual cripta UID, sealed Python, exact cwd/marker/permissions, no DB or
+    # network. The real service invocation/cgroup remains a runtime gate.
+    need(run_probe(dependency, root, _ACTOR_PROBE, isolated=True, args=(str(root),))
+         == {"actor_identity": "PASS", "source_commit": root.name},
+         "RECOVERY_ACTOR_CONTRACT")
+
+
+def prepare_recovery_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Prepare only, without owner adoption, registration or service start."""
+    admitted = _recovery_admission(
+        raw, prepare_main=reviewed_main, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        dependency=dependency,
+    )
+    prior, root = admitted["prior"], admitted["root"]
+    files, unit = admitted["files"], admitted["unit"]
+    bound, journal, journal_raw = admitted["bound"], admitted["journal"], admitted["journal_raw"]
+    manager, initial, previous = admitted["manager"], admitted["initial"], admitted["previous"]
+    gid = grp.getgrnam("cripta").gr_gid
+    for directory in (root.parent.parent, root.parent):
+        host._protected(directory, directory=True)
+    pending = root.with_name(".pending-" + root.name)
+    need(not pending.exists() and not pending.is_symlink(), "RECOVERY_PENDING_STAGE_UNKNOWN")
+    if not root.exists():
+        host._dir(pending, gid)
+        destinations = {pending / name: data for name, data in files.items()}
+        directories = {parent for path in destinations for parent in path.parents
+                       if parent != pending and parent.is_relative_to(pending)}
+        for directory in sorted(directories, key=lambda p: len(p.parts)):
+            host._dir(directory, gid)
+        for path, data in destinations.items():
+            host._write(path, data, gid)
+        for directory in sorted(directories, key=lambda p: -len(p.parts)):
+            host._syncdir(directory)
+        host._syncdir(pending)
+        _seal_recovery_artifact(pending, files)
+        pending.rename(root)
+        host._syncdir(root.parent)
+    _verify_recovery_artifact(root, files)
+    _recovery_actor_preflight(dependency, root)
+    # Compare the exact new executable with the installed sealed ABI, not the
+    # retired local interpreter. The import probe denies network and DB access.
+    versions = {}
+    for line in (root / _LOCK).read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([a-z0-9-]+)==([0-9.]+) --hash=sha256:[a-f0-9]{64}", line)
+        need(match is not None, "RECOVERY_LOCK_FORMAT")
+        assert match is not None
+        name, version = match.groups()
+        need(name not in versions, "RECOVERY_LOCK_DUPLICATE")
+        versions[name] = version
+    need(len(versions) == 9, "RECOVERY_LOCK_CLOSURE")
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    probes = [
+        run_probe(dependency, candidate, _IMPORT, isolated=True,
+                  args=(str(candidate), site, json.dumps(versions, sort_keys=True)))
+        for candidate in (prior, root)
+    ]
+    need(probes[0] == probes[1] and probes[1].get("versions") == versions
+         and probes[1].get("python", [])[:2] == [3, 12]
+         and type(probes[1].get("pq")) is int and probes[1]["pq"] > 0, "RECOVERY_IMPORT_ABI")
+    source_check()
+    need(stopped_recovery_manager(bound) == manager
+         and journal.read_bytes() == journal_raw, "RECOVERY_PRIOR_DRIFT")
+    current = run_probe(dependency, prior, _DB)
+    active_rows(previous, current, now=time.time(), owner=False)
+    need(current["rows"] == initial["rows"] and current["bridges"] == initial["bridges"]
+         and current["registrations"] == initial["registrations"] and current["owners"] == [],
+         "RECOVERY_STOPPED_CHECKPOINT_DRIFT")
+    receipt = stage._successor_prepared_receipt(
+        raw, manifest=files["COMPONENT_MANIFEST.json"], candidate_unit=unit, prior_pid=0,
+    )
+    path = state_root / ("successor-" + dep.digest(raw) + ".json")
+    if not path.exists():
+        host._write(path, receipt, 0, 0o600)
+        host._syncdir(state_root)
+    host._protected(path)
+    need(path.read_bytes() == receipt, "RECOVERY_PREPARE_RECEIPT_DRIFT")
+    return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+_RECOVERABLE_PRIOR_REASONS = {
+    "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_DISPATCH_PIN_WAIT_EXPIRED",
+    "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_PUBLICATION_AGE_WAIT_EXPIRED",
+    "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_NEW_5M_BOOTSTRAP_TIMEOUT",
+}
+
+
+def recovery_stopped_reason(status: dict[str, Any], baseline: str) -> str:
+    """Do not infer a known old RC42 reason from nearby log timestamps."""
+    reason = status.get("reason")
+    sensors = status.get("sensor_status")
+    need(isinstance(reason, str) and reason in _RECOVERABLE_PRIOR_REASONS
+         and status.get("source_commit") == baseline and status.get("state") == "BLOCKED"
+         and status.get("observer_ready") is False and status.get("trading_effect") == "NONE"
+         and status.get("observer_epoch_id") is None
+         and status.get("fact_source_id") == "ms-bybit-mainnet-public-v1"
+         and status.get("active_strategies") == 0
+         and set(status.get("symbols", [])) == _SYMBOLS
+         and isinstance(sensors, dict)
+         and sensors.get("native_pg_delivery_scope") == "R06_BLOCKED_NO_ORDERS",
+         "RECOVERY_TERMINAL_REASON_UNVERIFIED")
+    assert isinstance(reason, str)
+    need(0 <= time.time() - stamp(status["updated_at"]), "RECOVERY_STATUS_CLOCK")
+    return reason
+
+
+def verify_recovery_status_invocation(status: dict[str, Any], manager: dict[str, str]) -> None:
+    """The status must belong to the actual last failed invocation."""
+    try:
+        start = datetime.strptime(manager["ExecMainStartTimestamp"],
+                                  "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+        end = datetime.strptime(manager["ExecMainExitTimestamp"],
+                                "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+    except (KeyError, ValueError) as exc:
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RECOVERY_STATUS_CLOCK") from exc
+    need(0 < start <= stamp(status["updated_at"]) < end + 1,
+         "RECOVERY_STATUS_INVOCATION")
+
+
+_MISSING_PREDECESSOR_FAILURE = (
+    "COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+    "BASELINE_COMPATIBILITY:P90RealSourceCompatibilityUnverified:NONE:"
+    "P90_REAL_SOURCE_COMPATIBILITY_RELEASE_NOT_REGISTERED"
+)
+
+
+def recovery_retry_evidence(
+    journal_raw: bytes, saved_raw: bytes, current_raw: bytes, audit_raw: bytes,
+    *, raw: bytes, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, Any]:
+    """Reconcile exactly one old pre-registration failure, never an unknown commit."""
+    need(0 < len(journal_raw) <= 65536 and 0 < len(saved_raw) <= 4 * 1024 * 1024
+         and 0 < len(audit_raw) <= 16 * 1024 * 1024, "RECOVERY_RETRY_BOUNDS")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need([r.get("phase") for r in events] == ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT"],
+         "RECOVERY_OUTCOME_RECONCILE_FIRST")
+    admission, intent = events
+    saved = json.loads(saved_raw)
+    current = json.loads(current_raw)
+    previous_main = saved["reviewed_main"]
+    need(isinstance(previous_main, str) and re.fullmatch(r"[a-f0-9]{40}", previous_main)
+         is not None and previous_main != reviewed_main
+         and admission == {"phase": "ADMISSION", "request_sha256": dep.digest(raw),
+                           "manifest_sha256": dep.digest(saved_raw),
+                           "reviewed_main": previous_main}
+         and saved["request_sha256"] == dep.digest(raw)
+         and current == {**saved, "reviewed_main": reviewed_main}
+         and intent == {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": intent.get("at"),
+                        "baseline_sha256": dep.digest(dep.canonical(saved["baseline"]))},
+         "RECOVERY_RETRY_BASELINE_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", previous_main, reviewed_main)
+    need(git_bytes("show", previous_main + ":" + stage._REQUEST) == raw
+         and git_bytes("show", reviewed_main + ":" + stage._REQUEST) == raw,
+         "RECOVERY_RETRY_REQUEST_DRIFT")
+    for name in ("component_dependency_observer.py", "component_release_observer.py"):
+        path = ":operations/infrastructure/" + name
+        need(git_bytes("show", previous_main + path)
+             != git_bytes("show", reviewed_main + path), "RECOVERY_RETRY_WITHOUT_REPAIR")
+    at = datetime.fromisoformat(intent["at"])
+    need(at.utcoffset() is not None, "RECOVERY_RETRY_TIME")
+    audit = [json.loads(line) for line in audit_raw.splitlines()]
+    later = [r for r in audit if datetime.fromisoformat(r["time"]) >= at]
+    need(bool(later), "RECOVERY_RETRY_FAILURE_MISSING")
+    failure = later[0]
+    need(failure.get("status") == "BLOCKED_OR_FAILED"
+         and failure.get("reason") == _MISSING_PREDECESSOR_FAILURE
+         and 0 <= (datetime.fromisoformat(failure["time"]) - at).total_seconds() <= 120,
+         "RECOVERY_RETRY_FAILURE_UNVERIFIED")
+    return {"prior_journal_sha256": dep.digest(journal_raw),
+            "manifest_sha256": dep.digest(saved_raw),
+            "baseline_sha256": intent["baseline_sha256"],
+            "failure_sha256": dep.digest(dep.canonical(failure)),
+            "previous_main": previous_main, "reviewed_main": reviewed_main}
+
+
+_ADOPTED_FAILURE_PHASES = (
+    "ADMISSION", "SUCCESSOR_ADOPTION_INTENT", "RECOVERY_ADOPTION_RETRY_RECONCILED",
+    "SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTED", "COMPONENT_PREPARED",
+    "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT",
+    "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+    "COMPONENT_FAILURE_CAUSE:COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+    "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+    "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+    "COMPONENT_ROLLBACK_CAUSE:COMPONENT_TRANSITION_PRIOR_INACTIVE_STATE_DRIFT",
+)
+
+
+def _candidate_actor_failure(manager: dict[str, str], journal_raw: bytes,
+                             events: list[dict[str, Any]], uid: str) -> dict[str, Any]:
+    """Require the exact failed systemd invocation; stale status is insufficient."""
+    need(0 < len(journal_raw) <= 1024 * 1024, "RECOVERY_CANDIDATE_LOG_BOUNDS")
+    matches = []
+    for line in journal_raw.splitlines():
+        row = json.loads(line)
+        message = row.get("MESSAGE")
+        if (row.get("_SYSTEMD_UNIT") == _UNIT
+                and row.get("_SYSTEMD_INVOCATION_ID") == manager["InvocationID"]
+                and row.get("_PID") == manager["ExecMainPID"] and row.get("_UID") == uid
+                and isinstance(message, str) and message.startswith("R06_WORKER_FAILURE ")):
+            matches.append(row)
+    need(len(matches) == 1, "RECOVERY_CANDIDATE_FAILURE_MISSING")
+    row = matches[0]
+    detail = json.loads(row["MESSAGE"].removeprefix("R06_WORKER_FAILURE "))
+    need(detail.get("failure_stage") == "OWNER_IDENTITY"
+         and detail.get("reason_code") == "R06_OLD_ENTRY_SERVICE_EXCLUSIVITY_NOT_PROVEN"
+         and detail.get("exception_type") == "R06PublishedEntryBlocked"
+         and detail.get("exit_status") == 44 and detail.get("financial_ready") is False
+         and detail.get("rollback_proven") is False
+         and detail.get("recovery_disposition") == "KNOWN_BLOCKED"
+         and detail.get("failure_origin") == [
+             {"file": "operations/monitoring/r06_pg_only_entry.py", "function": "run_pg_only",
+              "line": 1066},
+             {"file": "operations/monitoring/r06_pg_only_entry.py",
+              "function": "_require_exclusive_systemd_owner", "line": 955},
+         ], "RECOVERY_CANDIDATE_FAILURE_REASON")
+    start = datetime.strptime(manager["ExecMainStartTimestamp"],
+                              "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+    end = datetime.strptime(manager["ExecMainExitTimestamp"],
+                            "%a %Y-%m-%d %H:%M:%S UTC").replace(tzinfo=UTC).timestamp()
+    at = int(row["__REALTIME_TIMESTAMP"]) / 1_000_000
+    intent = datetime.fromisoformat(events[9]["at"]).timestamp()
+    failed = datetime.fromisoformat(events[11]["at"]).timestamp()
+    need(intent - 1 <= start <= at < end + 1 and at <= failed
+         and end < failed + 1 and manager["ExecMainStatus"] == "44",
+         "RECOVERY_CANDIDATE_FAILURE_TIME")
+    return {"invocation": manager["InvocationID"], "pid": manager["ExecMainPID"],
+            "failure_sha256": dep.digest(dep.canonical(detail)), "journal_at": row["__REALTIME_TIMESTAMP"]}
+
+
+def _read_candidate_actor_failure(manager: dict[str, str]) -> bytes:
+    need(re.fullmatch(r"[a-f0-9]{32}", manager["InvocationID"]) is not None,
+         "RECOVERY_CANDIDATE_INVOCATION")
+    result = subprocess.run(
+        ["/usr/bin/journalctl", "--no-pager", "-o", "json",
+         "_SYSTEMD_INVOCATION_ID=" + manager["InvocationID"]],
+        capture_output=True, timeout=8, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+    )
+    need(result.returncode == 0 and len(result.stdout) <= 1024 * 1024,
+         "RECOVERY_CANDIDATE_JOURNAL")
+    return result.stdout
+
+
+def recovery_adopted_evidence(
+    journal_raw: bytes, saved_raw: bytes, adopted_raw: bytes, current_raw: bytes,
+    audit_raw: bytes, candidate_log: bytes, *, raw: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], uid: str,
+) -> dict[str, Any]:
+    """Only the exact stopped, already-adopted, failed-owner repair may continue.
+
+    No unknown COMMIT, live owner, new checkpoint or different rollback is
+    admitted. All original append-only evidence stays untouched.
+    """
+    need(0 < len(journal_raw) <= 65536 and 0 < len(saved_raw) <= 4 * 1024 * 1024
+         and 0 < len(adopted_raw) <= 4 * 1024 * 1024
+         and 0 < len(audit_raw) <= 16 * 1024 * 1024, "RECOVERY_ADOPTED_BOUNDS")
+    lines = journal_raw.splitlines(keepends=True)
+    events = [json.loads(line) for line in lines]
+    need(tuple(r.get("phase") for r in events) == _ADOPTED_FAILURE_PHASES,
+         "RECOVERY_ADOPTED_OUTCOME_RECONCILE_FIRST")
+    saved, adopted, current = map(json.loads, (saved_raw, adopted_raw, current_raw))
+    attempt_main = events[2]["reviewed_main"]
+    old = recovery_retry_evidence(
+        b"".join(lines[:2]), saved_raw,
+        dep.canonical({**saved, "reviewed_main": attempt_main}), audit_raw,
+        raw=raw, reviewed_main=attempt_main, git_bytes=git_bytes,
+    )
+    need(events[2] == {"phase": "RECOVERY_ADOPTION_RETRY_RECONCILED",
+                       "at": events[2]["at"], **old}
+         and events[3] == {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": events[3]["at"],
+                           "baseline_sha256": old["baseline_sha256"]}
+         and events[4] == {"phase": "SUCCESSOR_ADOPTED", "at": events[4]["at"],
+                           "adopted_sha256": dep.digest(adopted_raw)}
+         and adopted_raw == dep.canonical(adopted), "RECOVERY_ADOPTED_RECEIPT_DRIFT")
+    manager = current["manager"]
+    need(current == {**saved, "reviewed_main": reviewed_main, "baseline": adopted,
+                     "manager": manager}
+         and manager["MainPID"] == "0" and manager["ActiveState"] == manager["SubState"] == "failed"
+         and manager["ExecMainStatus"] == "44" and manager["Job"] in ("", "0")
+         and manager["InvocationID"] != saved["manager"]["InvocationID"]
+         and adopted["owner_count"] == adopted["observer_locks"] == 0
+         and adopted["owner_pids"] == []
+         and all(v == 0 for v in adopted["financial"].values()),
+         "RECOVERY_ADOPTED_STATE_DRIFT")
+    times = [datetime.fromisoformat(e["at"]) for e in events[1:]]
+    need(all(t.utcoffset() is not None for t in times)
+         and times == sorted(times) and reviewed_main != attempt_main,
+         "RECOVERY_ADOPTED_ATTEMPT_TIME")
+    git_bytes("merge-base", "--is-ancestor", attempt_main, reviewed_main)
+    module = ":operations/infrastructure/component_dependency_observer.py"
+    need(git_bytes("show", attempt_main + ":" + stage._REQUEST) == raw
+         and git_bytes("show", reviewed_main + ":" + stage._REQUEST) == raw
+         and git_bytes("show", attempt_main + module) != git_bytes("show", reviewed_main + module),
+         "RECOVERY_ADOPTED_REPAIR_IDENTITY")
+    audit = [json.loads(line) for line in audit_raw.splitlines()]
+    terminal = times[-1]
+    later = [row for row in audit if datetime.fromisoformat(row["time"]) >= terminal]
+    need(bool(later) and later[0].get("status") == "BLOCKED_OR_FAILED"
+         and later[0].get("reason") == "COMPONENT_ROLLBACK_NOT_VERIFIED"
+         and 0 <= (datetime.fromisoformat(later[0]["time"]) - terminal).total_seconds() <= 120,
+         "RECOVERY_ADOPTED_ROLLBACK_AUDIT")
+    failure = _candidate_actor_failure(manager, candidate_log, events, uid)
+    return {"prior_journal_sha256": dep.digest(journal_raw),
+            "manifest_sha256": dep.digest(saved_raw), "adopted_sha256": dep.digest(adopted_raw),
+            "rollback_audit_sha256": dep.digest(dep.canonical(later[0])),
+            "previous_main": attempt_main, "reviewed_main": reviewed_main,
+            "candidate_failure": failure}
+
+
+def activate_recovery_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Adopt both retained cursors once, then switch only the stopped Observer.
+
+    The permanent controller holds the release lock. No repeat of a
+    recorded adoption or uncertain service switch is reachable here.
+    The stopped prior unit is rollback evidence, not a fallback writer.
+    """
+    plan = stage._successor_request(prepared)
+    need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
+    key = dep.digest(raw)
+    journal = state_root / ("observer-recovery-" + key + ".jsonl")
+    backup = backup_root / ("observer-recovery-" + key)
+    source_check()
+    retry = os.path.lexists(journal) or os.path.lexists(backup)
+    need(not retry or (os.path.lexists(journal) and os.path.lexists(backup)),
+         "RECOVERY_OUTCOME_RECONCILE_FIRST")
+    resume = retry and os.path.lexists(backup / "adopted.json")
+    admitted = _recovery_admission(
+        prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
+        git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+        backup_root=backup_root, dependency=dependency, already_adopted=resume,
+    )
+    previous, prior, root = admitted["previous"], admitted["prior"], admitted["root"]
+    bound, unit, files = admitted["bound"], admitted["unit"], admitted["files"]
+    adapter, initial, manager = admitted["adapter"], admitted["initial"], admitted["manager"]
+    _verify_recovery_artifact(root, files, directory_mode=0o750 if resume else 0o550)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    host._protected(receipt_path)
+    receipt = receipt_path.read_bytes()
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=unit, prior_pid=0,
+    )
+    old_status = stage._binding_status(_OWNER)
+    reason = recovery_stopped_reason(old_status, prior.name)
+    if not resume:
+        verify_recovery_status_invocation(old_status, manager)
+    session = initial["source"]["source_session_id"]
+    producer = previous["producer_commit"]
+    candidate_plan = {**previous, "source_commit": root.name}
+    adoption_plan = {"schema_version": 4, "baseline": prior.name, "payload": root.name,
+                     "source_session": session, "producer": producer}
+    timing = ReleaseTiming()
+    reference = host._release_backup("ENTRY_OBSERVER", prior.name,
+                                      prior_manifest_sha256=plan["prior_manifest_sha256"])
+    socket_preflight()
+
+    def read_adoption_db() -> dict[str, Any]:
+        return adapter._db(
+            root, session, include_bridges=True,
+            probe=lambda location, program: run_probe(dependency, location, program),
+        )
+
+    baseline = read_adoption_db()
+    need(baseline["source"] == [session, producer, "ACTIVE"]
+         and baseline["owner_count"] == baseline["observer_locks"] == 0
+         and baseline["owner_pids"] == []
+         and baseline["rows"] == sorted(
+             active_rows(candidate_plan if resume else previous, initial,
+                         now=time.time(), owner=False).values(),
+             key=lambda r: r["strategy_id"],
+         ), "RECOVERY_ADOPTION_BASELINE")
+    # Existing guarded adoption child repeats the full financial gate in
+    # SERIALIZABLE. Do not mistake this read-only check for its authorization.
+    need(all(value == 0 for value in baseline["financial"].values()), "RECOVERY_FINANCIAL_GATE")
+    registrations = {r[0]: r[1] for r in baseline["registrations"]}
+    need(len(registrations) == len(baseline["registrations"])
+         and (root.name in registrations) == resume, "RECOVERY_REGISTRATION_BASELINE")
+    register_missing_prior = prior.name not in registrations
+    if resume:
+        need(not register_missing_prior and registrations[root.name] == adapter.retained.DIGEST
+             and registrations[prior.name] == adapter.retained.DIGEST,
+             "RECOVERY_ADOPTED_COHORT")
+    if register_missing_prior:
+        need(registrations.get(producer) == adapter.retained.DIGEST,
+             "RECOVERY_PREDECESSOR_COHORT")
+    adoption_plan["register_missing_prior"] = register_missing_prior
+    neighbors = {name: host._neighbor_unit(name) for name in stage._next_monitor_neighbors(_OWNER)}
+    neighbors["cripta-gateway-prearm@evidence.service"] = host._neighbor_unit(
+        "cripta-gateway-prearm@evidence.service")
+
+    def neighbor_check(expected: object) -> None:
+        need({name: host._neighbor_unit(name) for name in neighbors} == expected, "NEIGHBOR_DRIFT")
+
+    bindings = {"prior.service": bound, "candidate.service": unit}
+    proof = dep.canonical({"request_sha256": key, "prepared_sha256": dep.digest(prepared),
+                           "reviewed_main": reviewed_main, "receipt_sha256": dep.digest(receipt),
+                           "baseline": baseline, "neighbors": neighbors, "reason": reason,
+                           "manager": manager, "rollback_reference": reference})
+    retry_evidence = None
+    adopted_evidence = None
+    if resume:
+        import pwd
+
+        for path in (journal, backup / "manifest.json", backup / "adopted.json",
+                     state_root / "audit.jsonl"):
+            host._protected(path)
+        host._protected(backup, directory=True)
+        saved = (backup / "manifest.json").read_bytes()
+        adopted_raw = (backup / "adopted.json").read_bytes()
+        saved_proof = json.loads(saved)
+        verify_recovery_status_invocation(old_status, saved_proof["manager"])
+        adapter._validate_successor_adoption(
+            saved_proof["baseline"], json.loads(adopted_raw), prior.name, root.name,
+            technical_retained=True, registered_predecessor=True,
+        )
+        adopted_evidence = recovery_adopted_evidence(
+            journal.read_bytes(), saved, adopted_raw, proof, (state_root / "audit.jsonl").read_bytes(),
+            _read_candidate_actor_failure(manager), raw=raw, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, uid=str(pwd.getpwnam("cripta").pw_uid),
+        )
+        proof = saved
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+    elif retry:
+        need(register_missing_prior and not os.path.lexists(backup / "adopted.json"),
+             "RECOVERY_OUTCOME_RECONCILE_FIRST")
+        host._protected(journal)
+        host._protected(backup, directory=True)
+        host._protected(backup / "manifest.json")
+        audit_path = state_root / "audit.jsonl"
+        host._protected(audit_path)
+        saved = (backup / "manifest.json").read_bytes()
+        retry_evidence = recovery_retry_evidence(
+            journal.read_bytes(), saved, proof, audit_path.read_bytes(),
+            raw=raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+        proof = saved
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+    else:
+        backup.mkdir(mode=0o700)
+        host._syncdir(backup_root)
+        for name, data in {**bindings, "manifest.json": proof, "preparation.json": receipt}.items():
+            host._write(backup / name, data, 0, 0o600)
+        host._syncdir(backup)
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+        host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
+                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main}) + b"\n",
+                    0, 0o600)
+        host._syncdir(state_root)
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def recheck(*, directory_mode: int = 0o550) -> None:
+        source_check()
+        actuator._verify_stop_scope()
+        need(stopped_recovery_manager(bound, exit_status="44" if resume else "42") == manager
+             and stage._binding_status(_OWNER) == old_status, "RECOVERY_PRIOR_DRIFT")
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+        _verify_recovery_artifact(root, files, directory_mode=directory_mode)
+        need(receipt_path.read_bytes() == receipt, "RECOVERY_PREPARATION_DRIFT")
+        neighbor_check(neighbors)
+        need(read_adoption_db() == baseline, "RECOVERY_PREADOPTION_DRIFT")
+        if resume:
+            need((backup / "adopted.json").read_bytes() == dep.canonical(baseline),
+                 "RECOVERY_ADOPTED_RECEIPT_DRIFT")
+
+    # Construct the fixed actuator before adoption. Its stopped-owner and
+    # stop-graph preflight must succeed BEFORE the first append-only write.
+    adopted = baseline
+    last = initial
+    first_adopted = initial
+    started = time.time()
+
+    def preflight() -> object:
+        source_check()
+        _verify_recovery_artifact(root, files)
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+        need(stopped_recovery_manager(bound, exit_status="44" if resume else "42") == manager
+             and read_adoption_db() == adopted, "RECOVERY_STOPPED_ADOPTION_DRIFT")
+        neighbor_check(neighbors)
+        return neighbors
+
+    def check_loaded(name: str, candidate: bool) -> None:
+        need(name == _UNIT and candidate, "RECOVERY_LOADED_SCOPE")
+        loaded(candidate_plan, root, dependency, candidate=True)
+
+    def scope_check() -> None:
+        nonlocal last
+        fields = stage._binding_unit(_OWNER)
+        if stage._unit_file(_OWNER.unit_path) == bound:
+            need(fields["MainPID"] == "0" and read_adoption_db() == adopted,
+                 "RECOVERY_STOPPED_ADOPTION_DRIFT")
+            return
+        need(stage._unit_file(_OWNER.unit_path) == unit, "RECOVERY_CANDIDATE_UNIT")
+        deadline = time.monotonic() + timing.startup_seconds
+        while True:
+            row = run_probe(dependency, root, _DB)
+            try:
+                sample(candidate_plan, row, stage._binding_status(_OWNER),
+                       started=started, now=time.time())
+                identity = loaded(candidate_plan, root, dependency, candidate=True)
+                prove_owner(row["owners"][0], identity["pid"])
+                preserve(last, row)
+                last = row
+                return
+            except RuntimeError as exc:
+                if str(exc) not in {
+                    "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_CHECKPOINT_SET",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_FRESHNESS",
+                } or time.monotonic() >= deadline:
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+
+    class RecoveryBindings(FullUnitComponentBindings):
+        def _verify_service_state(self, name, state, *, candidate, initial=False):
+            if not candidate and state["ActiveState"] == state["SubState"] == "failed":
+                # The stopped prior owner was already failed on admission.
+                # systemd may retain the candidate's exit result after restoring
+                # the old unit; verify the exact old binding and no owner in
+                # verify_rollback_scope, never start the old writer.
+                need(name == _UNIT and state["MainPID"] == "0"
+                     and stage._unit_file(_OWNER.unit_path) == bound, "RECOVERY_PRIOR_PID")
+                return
+            super()._verify_service_state(name, state, candidate=candidate, initial=initial)
+
+        def _await_started(self, name, check):
+            def same_pid():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(name, same_pid)
+
+        def stop_owned(self) -> None:
+            # In rollback, never stop a foreign or ambiguous advisory owner.
+            self._verify_stop_scope()
+            row = run_probe(dependency, root, _DB)
+            retained_baseline(last, row)
+            need(len(row["owners"]) <= 1, "RECOVERY_OWNER_COUNT")
+            if row["owners"]:
+                identity = loaded(candidate_plan, root, dependency, candidate=True)
+                prove_owner(row["owners"][0], identity["pid"])
+            super().stop_owned()
+
+        def start_owned(self, *, candidate: bool) -> None:
+            nonlocal started
+            if candidate:
+                started = time.time()
+            super().start_owned(candidate=candidate)
+
+        def verify_rollback_scope(self) -> None:
+            # Restore exact old stopped binding, retain committed append-only
+            # adoption. Starting the old consumer against new cursors is forbidden.
+            self.prove_stopped()
+            row = run_probe(dependency, root, _DB)
+            need(row["owners"] == [], "RECOVERY_ROLLBACK_OWNER")
+            retained_baseline(last, row)
+            record("RECOVERY_ROLLBACK_ADOPTION_RETAINED",
+                   adopted_sha256=dep.digest(dep.canonical(adopted)))
+
+    actuator = RecoveryBindings(
+        component="ENTRY_OBSERVER", commit=root.name, prior_commit=prior.name,
+        old=bound, new=unit, previous_running=False, preflight=preflight,
+        loaded_check=check_loaded, signed_check=None, neighbor_check=neighbor_check,
+        scope_check=scope_check, dependency_digest=dependency.name, observer_recovery=True,
+    )
+
+    if resume:
+        assert adopted_evidence is not None
+        recheck(directory_mode=0o750)
+        record("RECOVERY_RETAINED_ADOPTION_RECONCILED", **adopted_evidence)
+        record("RECOVERY_DIRECTORY_SEAL_INTENT", source_commit=root.name,
+               manifest_sha256=dep.digest(files["COMPONENT_MANIFEST.json"]))
+        _seal_recovery_artifact(root, files)
+        record("RECOVERY_DIRECTORY_SEALED", source_commit=root.name, directory_mode="0550")
+    _recovery_actor_preflight(dependency, root)
+    recheck()
+    actuator.before()
+    if resume:
+        # The immutable adoption receipt and exact current DB snapshot have
+        # already been reconciled. This branch has no DB-writing child call.
+        record("RECOVERY_ADOPTION_REUSED", adopted_sha256=dep.digest(dep.canonical(adopted)))
+    else:
+        if retry_evidence is not None:
+            record("RECOVERY_ADOPTION_RETRY_RECONCILED", **retry_evidence)
+        # Journal intent precedes the existing guarded atomic registration.
+        record("SUCCESSOR_ADOPTION_INTENT", baseline_sha256=dep.digest(dep.canonical(baseline)))
+        try:
+            adapter._adopt_successor_with_retry(
+                root, adoption_plan, baseline, dependency=dependency, recheck=recheck,
+                record_retry=lambda number, why: record(
+                    "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", retry_number=number, reason=why,
+                ),
+            )
+        except RuntimeError as exc:
+            if str(exc).startswith("COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC="):
+                record("SUCCESSOR_ADOPTION_FAILED", reason=str(exc))
+            raise
+        adopted = read_adoption_db()
+        adapter._validate_successor_adoption(
+            baseline, adopted, prior.name, root.name, technical_retained=True,
+            registered_predecessor=register_missing_prior,
+        )
+        host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
+        host._syncdir(backup)
+        record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(dep.canonical(adopted)))
+    last = run_probe(dependency, root, _DB)
+    current = active_rows(candidate_plan, last, now=time.time(), owner=False)
+    need(list(sorted(current.values(), key=lambda r: r["strategy_id"])) == adopted["rows"],
+         "RECOVERY_ADOPTED_READBACK")
+    first_adopted = last
+
+    def accept() -> None:
+        scope_check()
+        identity = loaded(candidate_plan, root, dependency, candidate=True)
+        start = prev = time.monotonic()
+        samples = 0
+        while time.monotonic() - start < timing.total_seconds:
+            time.sleep(timing.sample_seconds)
+            actuator.verify(candidate=True)
+            neighbor_check(neighbors)
+            need(loaded(candidate_plan, root, dependency, candidate=True) == identity,
+                 "RECOVERY_STABILITY_PROCESS")
+            scope_check()
+            now = time.monotonic()
+            need(now - prev <= timing.max_sample_gap_seconds, "SAMPLE_GAP")
+            prev = now
+            samples += 1
+            if now - start >= timing.stability_seconds:
+                before = keyed(first_adopted["rows"])
+                current_rows = active_rows(candidate_plan, last, now=time.time(), owner=True)
+                need(last["source"]["source_session_id"] == session
+                     and all(current_rows[k]["last_publication_id"] >
+                             before[(session, k)]["last_publication_id"] for k in _SCOPES),
+                     "RECOVERY_NO_PROGRESS")
+                record("OBSERVER_RECOVERY_STABILITY_PROVEN", seconds=now-start, samples=samples,
+                       process=identity, snapshot=last, financial_readiness="NOT_CHECKED_HERE")
+                return
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RECOVERY_STABILITY_TIMEOUT")
+
+    def phase(name: str) -> None:
+        record(name, **({"source_commit": root.name, "dependency_digest": dependency.name,
+                         "neighbors_unchanged": True, "trading_effect": "NONE"}
+                        if name == "COMPONENT_RUNTIME_ACCEPTED" else {}))
 
     return transition_component(actuator, record=phase, accept=accept,
                                 exercise_rollback=False, scope_only=True)

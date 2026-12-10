@@ -106,3 +106,59 @@ def test_unit_observes_real_host_tmp_and_uses_nonoverlapping_tick():
     assert 'StateDirectory=cripta/disk_housekeeping\n' in unit
     assert 'OnUnitInactiveSec=60s\n' in timer
     assert 'deployment.pending' in unit and 'deployment.pending' in timer
+
+
+def test_hourly_history_records_minimum_and_gaps_without_interpolation(state, settings):
+    def collect(config):
+        return {'system_ssd_settings': audit.load_settings(config)}
+    now = datetime(2026, 12, 10, 0, 1, tzinfo=UTC)
+    first = monitor.cycle(state, settings, now=now, measure=measured(79), collect=collect)
+    second = monitor.cycle(state, settings, now=now+timedelta(minutes=1),
+                           measure=measured(81), collect=collect)
+    history = second['sample']['hourly_history']
+    assert len(history['hours']) == 1 and history['hours'][0]['samples'] == 2
+    assert history['hours'][0]['min_free_bytes'] == [3_800_000_000, 800_000_000]
+    assert history['hours'][0]['first_utc'] == first['sample']['utc']
+    later = monitor.cycle(state, settings, now=now+timedelta(hours=3),
+                          measure=measured(70), collect=collect)
+    history = later['sample']['hourly_history']
+    assert len(history['hours']) == 2 and history['missing_hours'] == 2
+    assert history['max_gap_seconds'] == 10740
+    assert history['observed_span_seconds'] == 10800
+    assert history['stability_accepted'] is False
+    assert json.loads((state/'latest.json').read_bytes())['hourly_history'] == history
+
+
+def test_hourly_history_bounded_and_configuration_resets(settings):
+    cfg = audit.load_settings(settings)
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    prior = None
+    for n in range(monitor.HISTORY_HOURS+24):
+        sample = monitor.sample(cfg, now+timedelta(hours=n), prior, measured(75))
+        sample['diagnostics_status'] = 'SUCCESS'
+        sample['hourly_history'] = monitor.hourly_history(sample, prior)
+        prior = sample
+    assert prior is not None
+    history = prior['hourly_history']
+    assert len(history['hours']) == monitor.HISTORY_HOURS
+    assert history['missing_hours'] == 0
+    assert history['observed_span_seconds'] == (monitor.HISTORY_HOURS-1)*3600
+    assert history['stability_accepted'] is False
+    cfg = {**cfg, 'monitoring_interval_seconds': 120}
+    changed = monitor.sample(cfg, now+timedelta(hours=n+1), prior, measured(75))
+    changed['diagnostics_status'] = 'FAILED'
+    history = monitor.hourly_history(changed, prior)
+    assert history['reset_reason'] == 'CONFIGURATION_CHANGED'
+    assert len(history['hours']) == 1
+    assert history['hours'][0]['diagnostics_failed_samples'] == 1
+
+
+def test_hourly_history_does_not_invent_previous_observations(settings):
+    cfg = audit.load_settings(settings)
+    now = datetime(2026, 12, 10, tzinfo=UTC)
+    old = monitor.sample(cfg, now, None, measured(75))
+    sample = monitor.sample(cfg, now+timedelta(hours=2), old, measured(75))
+    sample['diagnostics_status'] = 'SUCCESS'
+    history = monitor.hourly_history(sample, old)
+    assert history['reset_reason'] == 'HISTORY_NOT_PREVIOUSLY_RECORDED'
+    assert len(history['hours']) == 1 and history['observed_span_seconds'] == 0

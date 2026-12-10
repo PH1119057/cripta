@@ -32,6 +32,78 @@ def archive_usage(root: Path) -> int:
     return total
 
 
+def reference_inventory(root: Path) -> dict[str, int]:
+    """Preserve all current/historical archive pins and admitted batch receipts."""
+    from collections import Counter
+
+    refs: Counter[str] = Counter()
+    paths = []
+    for directory in (root, *sorted(root.glob('policy-history-*'))):
+        need(directory.is_dir() and not directory.is_symlink(),
+             'ROLLING_ARCHIVE_HISTORY_DIRECTORY')
+        for name in ('policy.json', 'archive-current.json', 'archive-refresh.json'):
+            path = directory/name
+            if os.path.lexists(path):
+                paths.append(path)
+    # Only pure KEEP/PINNED records are compressed; no approval is packed.
+    paths.extend(sorted(root.glob('terminal-*/approval.json')))
+    for path in paths:
+        value = rolling_ledger.read_record(path)
+        pins = ([x['archive_sha256'] for x in value['scopes']]
+                if path.name == 'policy.json' else
+                [value['archive_sha256']] if 'archive_sha256' in value else [])
+        for sha in pins:
+            need(isinstance(sha, str) and HEX.fullmatch(sha) is not None,
+                 'ROLLING_ARCHIVE_REFERENCE_HASH')
+            refs[sha] += 1
+    return dict(refs)
+
+
+def lifecycle_review(archive_root: Path, ledger_root: Path) -> dict:
+    """Exact retention inventory, not deletion authorization.
+
+    Even an unreferenced dump may contain irreplaceable rows. No old dump is
+    unlinked by renewal; a separately reviewed retirement proof is mandatory.
+    """
+    import json
+
+    refs = reference_inventory(ledger_root)
+    items = []
+    for path in sorted(archive_root.iterdir()):
+        if path.name.startswith('.rolling-642-'):
+            items.append({'directory': str(path), 'status': 'FAILED_STAGE_REVIEW_REQUIRED',
+                          'authorized': False})
+        elif path.name.startswith('rolling_restore_642_'):
+            dfd = archive_evidence.archive_directory(path)
+            try:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open('proof.json', flags, dir_fd=dfd), 'rb') as stream:
+                    identity = archive_evidence.file_identity(stream.fileno())
+                    raw = stream.read(archive_evidence.MAX_PROOF+1)
+                    need(len(raw) <= archive_evidence.MAX_PROOF
+                         and identity == archive_evidence.file_identity(stream.fileno()),
+                         'ROLLING_ARCHIVE_PROOF_DRIFT')
+                proof = json.loads(raw)
+                fd = os.open('rolling.dump', flags, dir_fd=dfd)
+                try:
+                    size = archive_evidence.file_identity(fd)[2]
+                    # Inventory is advisory and runs under the host lock.
+                    # A separate retirement proof must hash the full dump.
+                    sha = proof['archive_sha256']
+                    archive_evidence.validate_rolling_restore(proof, sha, size)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dfd)
+            items.append({'directory': str(path), 'archive_sha256': sha, 'bytes': size,
+                          'references': refs.get(sha, 0), 'dump_hash_status': 'NOT_RECHECKED',
+                          'status': ('PROTECTED_REFERENCE' if refs.get(sha, 0)
+                                     else 'RETIREMENT_REVIEW_REQUIRED'),
+                          'authorized': False})
+    return {'archives': items, 'used_bytes': archive_usage(archive_root),
+            'authorized': False}
+
+
 def due(policy: rolling_policy.Policy, now: datetime, previous: dict) -> bool:
     if policy.refresh is None:
         return False
@@ -72,7 +144,8 @@ def run(path: Path, root: Path, component: Path, host_lock) -> dict | None:
         used = archive_usage(rolling_archive.archive_root())
         if used+settings.maximum_generation_bytes > settings.maximum_total_bytes:
             ledger.checkpoint_refresh({**attempted, 'status': 'ARCHIVE_BUDGET_REACHED'})
-            return {'status': 'ARCHIVE_BUDGET_REACHED', 'authorized': False}
+            return {'status': 'ARCHIVE_BUDGET_REACHED', 'authorized': False,
+                    'lifecycle': lifecycle_review(rolling_archive.archive_root(), root)}
 
     # The systemd service owns its whole process group and is not concurrently
     # installable while active. Only archive preparation is outside host lock.

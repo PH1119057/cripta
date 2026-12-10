@@ -1,8 +1,8 @@
 {
   "schema_version": 6,
   "operation": "ACTIVATE_SEALED_SUCCESSOR",
-  "component": "RUNTIME_RECOVERY_SUPERVISOR",
-  "prepare_commit": "0e9c6b9ced2536b24f13efe56728f22676b426d0",
-  "prepare_request_sha256": "d8cdea0df0e5ac46a818a967a869f542e26654d1e33351bb5023ee28a905d5fb",
-  "prepare_receipt_sha256": "fce3fcb439851f3e04f8de210783f3a8fbeb55c21aad02fef09d993b73afc0dc"
+  "component": "ENTRY_OBSERVER",
+  "prepare_commit": "99fdfc01a21580e4d9b636c747364f8888bbd1e3",
+  "prepare_request_sha256": "1d8d1515573ccfb989cdce211721aa16e8643d2db0e0d75cb0542b8915b83327",
+  "prepare_receipt_sha256": "5dd15db520fadd8a55b79cb2e598d7427a6364e9141a6df8731b852889f067d0"
 }

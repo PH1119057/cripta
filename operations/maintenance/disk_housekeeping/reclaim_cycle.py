@@ -59,7 +59,7 @@ def select(reports: list[dict[str, Any]], cfg: dict[str, Any], policy: dict[str,
         growth_margin_bytes=policy['growth_margin_mib']*MIB,
     ) for report in reports]
     result: dict[str, Any] = {'status': 'DIAGNOSTICS_INCOMPLETE', 'candidate': None,
-                              'plans': plans, 'authorized': False}
+                              'plans': plans, 'heap_candidate': None, 'authorized': False}
     if not signal['requested']:
         result['status'] = 'WATCH_ONLY'
         return result
@@ -69,10 +69,16 @@ def select(reports: list[dict[str, Any]], cfg: dict[str, Any], policy: dict[str,
     if (len(reports) != 2 or {x.get('group') for x in reports} != {'market', 'native_private'}
             or any(x['status'] != 'REVIEW_REQUIRED' for x in plans)):
         return result
+    heap_candidates = [item for plan in plans for item in plan['heap_candidates']
+                       if item['screen'] == 'ADDITIONAL_GATES_REQUIRED']
+    if heap_candidates:
+        result['heap_candidate'] = max(
+            heap_candidates, key=lambda x: x['internal_approx_free_bytes'])
     candidates = [item for plan in plans for item in plan['candidates']
                   if item['screen'] == 'ADDITIONAL_GATES_REQUIRED']
     if not candidates:
-        result['status'] = 'NO_ELIGIBLE_INDEX'
+        result['status'] = ('HEAP_GATE_PROVIDER_REQUIRED' if heap_candidates
+                            else 'NO_ELIGIBLE_INDEX')
         return result
     result['candidate'] = max(candidates, key=lambda x: x['internal_unused_page_bytes'])
     result['status'] = 'GATE_PROVIDER_REQUIRED'
@@ -93,3 +99,18 @@ def execute_selected(conn: Any, selection: dict[str, Any], limits: Any, gate: An
     target = Target(item['relation'], item['table_oid'], item['oid'], item['relfilenode'],
                     item['index_schema'], item['index_name'], item['definition'])
     return reindex_one(conn, target, limits, gate, expected_role=expected_role)
+
+
+def execute_heap_selected(conn: Any, selection: dict[str, Any], limits: Any, gate: Any,
+                          *, expected_role: str = 'postgres') -> dict[str, Any]:
+    """Separate offline heap path; the trusted gate, not selection, authorizes it."""
+    from .reclaim_executor import HeapTarget, ReclaimBlocked, rewrite_heap_one
+
+    item = selection.get('heap_candidate')
+    if (selection.get('status') not in ('HEAP_GATE_PROVIDER_REQUIRED', 'GATE_PROVIDER_REQUIRED')
+            or not item or item.get('method') != 'VACUUM_FULL_OFFLINE_REVIEW'
+            or item.get('screen') != 'ADDITIONAL_GATES_REQUIRED'):
+        raise ReclaimBlocked('NO_ELIGIBLE_FRESH_HEAP_REQUEST')
+    target = HeapTarget(item['relation'], item['table_oid'], item['relfilenode'],
+                        item['current_bytes'])
+    return rewrite_heap_one(conn, target, limits, gate, expected_role=expected_role)

@@ -108,3 +108,328 @@ def test_pending_is_not_duplicate_owner_or_wrong_producer():
         obs.active_rows(plan, {**sample, "source_count": 0, "source": None}, now=0, owner=True)
     with pytest.raises(RuntimeError, match="UPSTREAM$"):
         obs.active_rows(plan, {**sample, "source_count": 2, "source": None}, now=0, owner=True)
+
+def test_observer_recovery_preparation_is_not_activation():
+    plan = dict(schema_version=6, operation="PREPARE_SEALED_SUCCESSOR",
+                component="ENTRY_OBSERVER", source_commit="a"*40, baseline_commit="b"*40,
+                dependency_digest="c"*64, prior_manifest_sha256="d"*64,
+                prior_unit_sha256="e"*64, prior_binding_main="f"*40,
+                prior_binding_request_sha256="1"*64)
+    raw = obs.dep.canonical(plan)
+    assert obs.stage._successor_request(raw) == plan
+    receipt = json.loads(obs.stage._successor_prepared_receipt(
+        raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=0,
+    ))
+    assert receipt["activation_authority"] is False
+    assert receipt["runtime_behavior_verified"] is False
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_PID"):
+        obs.stage._successor_prepared_receipt(
+            raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+        )
+    for key in ("prior_binding_main", "prior_binding_request_sha256"):
+        broken = dict(plan)
+        del broken[key]
+        with pytest.raises(RuntimeError, match="SUCCESSOR_REQUEST"):
+            obs.stage._successor_request(obs.dep.canonical(broken))
+    selection = dict(schema_version=6, operation="ACTIVATE_SEALED_SUCCESSOR",
+                     component="ENTRY_OBSERVER", prepare_commit="a"*40,
+                     prepare_request_sha256="b"*64, prepare_receipt_sha256="c"*64)
+    assert obs.stage._successor_activation_request(obs.dep.canonical(selection)) == selection
+    for key in ("prepare_commit", "prepare_request_sha256", "prepare_receipt_sha256"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_IDENTITY$"):
+            obs.stage._successor_activation_request(obs.dep.canonical(
+                {**selection, key: "bad"}))
+        broken = dict(selection)
+        del broken[key]
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST$"):
+            obs.stage._successor_activation_request(obs.dep.canonical(broken))
+
+
+def test_recovery_prior_reason_is_exact_known_reversible(monkeypatch):
+    monkeypatch.setattr(obs.time, "time", lambda: 1796860800.0)
+    status = {
+        "reason": "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_DISPATCH_PIN_WAIT_EXPIRED",
+        "state": "BLOCKED", "observer_ready": False, "trading_effect": "NONE",
+        "source_commit": "a"*40, "observer_epoch_id": None,
+        "fact_source_id": "ms-bybit-mainnet-public-v1", "active_strategies": 0,
+        "symbols": sorted(obs._SYMBOLS),
+        "sensor_status": {"native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS"},
+        "updated_at": "2026-12-09T00:00:00+00:00",
+    }
+    assert obs.recovery_stopped_reason(status, "a"*40) == status["reason"]
+    for patch in (
+        {"reason": "R06_PG_ONLY_BLOCKED:RuntimeError:R06_UNCLASSIFIED_RUNTIME_EXCEPTION"},
+        {"reason": "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_SOURCE_EPOCH_AMBIGUOUS"},
+        {"observer_ready": True}, {"source_commit": "b"*40},
+        {"sensor_status": {}}, {"trading_effect": "ORDER"},
+    ):
+        with pytest.raises(RuntimeError, match="RECOVERY_TERMINAL_REASON_UNVERIFIED"):
+            obs.recovery_stopped_reason({**status, **patch}, "a"*40)
+
+def test_recovery_status_belongs_to_failed_invocation():
+    manager = {"ExecMainStartTimestamp": "Wed 2026-12-09 08:48:51 UTC",
+               "ExecMainExitTimestamp": "Wed 2026-12-09 20:00:41 UTC"}
+    obs.verify_recovery_status_invocation({"updated_at": "2026-12-09T20:00:40.9+00:00"},
+                                          manager)
+    for at in ("2026-12-08T00:00:00+00:00", "2026-12-09T20:00:42+00:00"):
+        with pytest.raises(RuntimeError, match="RECOVERY_STATUS_INVOCATION"):
+            obs.verify_recovery_status_invocation({"updated_at": at}, manager)
+
+
+def test_recovery_activation_requires_stop_graph_before_adoption():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(obs.activate_recovery_locked))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)]
+    before = next(n.lineno for n in calls if isinstance(n.func.value, ast.Name)
+                  and n.func.value.id == "actuator" and n.func.attr == "before")
+    adopt = next(n.lineno for n in calls if n.func.attr == "_adopt_successor_with_retry")
+    switch = next(n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Name) and n.func.id == "transition_component")
+    assert before < adopt < switch
+
+
+def test_recovery_retry_requires_exact_snapshot_typed_failure_and_repaired_source():
+    raw = b"activation"
+    old_main, main = "a"*40, "b"*40
+    saved = {"reviewed_main": old_main, "request_sha256": obs.dep.digest(raw),
+             "baseline": {"rows": ["both"], "registrations": ["retained"]},
+             "manager": {"MainPID": "0"}, "neighbors": {"source": 123}}
+    saved_raw = obs.dep.canonical(saved)
+    current = {**saved, "reviewed_main": main}
+    admission = {"phase": "ADMISSION", "request_sha256": obs.dep.digest(raw),
+                 "manifest_sha256": obs.dep.digest(saved_raw), "reviewed_main": old_main}
+    intent = {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": "2026-12-10T00:31:15+00:00",
+              "baseline_sha256": obs.dep.digest(obs.dep.canonical(saved["baseline"]))}
+    failure = {"time": "2026-12-10T00:31:18+00:00", "status": "BLOCKED_OR_FAILED",
+               "reason": obs._MISSING_PREDECESSOR_FAILURE}
+    def lines(*rows):
+        return b"".join(obs.dep.canonical(r) + b"\n" for r in rows)
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", old_main, main)
+            return b""
+        if args[1].endswith(":" + obs.stage._REQUEST):
+            return raw
+        return args[1].encode()
+
+    original_events = lines(admission, intent)
+
+    def check(*, events=original_events, state=current, error=failure, ref=main,
+              git_bytes=git):
+        return obs.recovery_retry_evidence(
+            events, saved_raw, obs.dep.canonical(state), lines(error),
+            raw=raw, reviewed_main=ref, git_bytes=git_bytes,
+        )
+
+    result = check()
+    assert result["prior_journal_sha256"] == obs.dep.digest(lines(admission, intent))
+    assert result["failure_sha256"] == obs.dep.digest(obs.dep.canonical(failure))
+    for drift in ({"baseline": {"rows": ["changed"]}}, {"manager": {"MainPID": "5"}},
+                  {"neighbors": {"source": 456}}):
+        with pytest.raises(RuntimeError, match="RECOVERY_RETRY_BASELINE_DRIFT"):
+            check(state={**current, **drift})
+    for extra in ("SUCCESSOR_ADOPTED", "RECOVERY_ADOPTION_RETRY_RECONCILED",
+                  "DEPLOY_STOP_INTENT"):
+        with pytest.raises(RuntimeError, match="RECOVERY_OUTCOME_RECONCILE_FIRST"):
+            check(events=lines(admission, intent, {"phase": extra}))
+    for error in ({**failure, "reason": "UNKNOWN"},
+                  {**failure, "time": "2026-12-10T00:40:18+00:00"}):
+        with pytest.raises(RuntimeError, match="RECOVERY_RETRY_FAILURE_UNVERIFIED"):
+            check(error=error)
+    with pytest.raises(RuntimeError, match="RECOVERY_RETRY_BASELINE_DRIFT"):
+        check(state=saved, ref=old_main)
+    with pytest.raises(RuntimeError, match="RECOVERY_RETRY_WITHOUT_REPAIR"):
+        check(git_bytes=lambda *_: raw)
+
+
+def test_sealed_adoption_readback_allows_only_exact_missing_predecessor():
+    import component_release_observer as adapter
+
+    old, new, provider = "a"*40, "b"*40, "c"*40
+    digest = adapter.retained.DIGEST
+    rows = [{**row(), "strategy_id": scope, "consumer_release_commit": old}
+            for scope in sorted(obs._SCOPES)]
+    before = {"rows": rows, "registrations": [[provider, digest, "existing"]],
+              "history": {"bridges": "old", "checkpoints": "same", "transitions": "same"},
+              "bridge_rows": [], "other": "preserved"}
+    after = {**before, "rows": [{**r, "consumer_release_commit": new} for r in rows],
+             "registrations": [[old, digest, "prior"], [new, digest, "candidate"],
+                               *before["registrations"]],
+             "history": {**before["history"], "bridges": "new"},
+             "bridge_rows": [{**r, "previous_release": old, "consumer_release_commit": new,
+                              "bridged_at": "2026-12-10T00:31:18+00:00"} for r in rows]}
+    adapter._validate_successor_adoption(before, after, old, new, registered_predecessor=True)
+    with pytest.raises(RuntimeError, match="REGISTRATION_DELTA"):
+        adapter._validate_successor_adoption(before, after, old, new)
+    for registrations in (after["registrations"][1:],
+                          [[old, "wrong", "prior"], *after["registrations"][1:]],
+                          [*after["registrations"], ["d"*40, digest, "unrelated"]],
+                          [*after["registrations"], after["registrations"][0]]):
+        with pytest.raises(RuntimeError, match="REGISTRATION_DELTA"):
+            adapter._validate_successor_adoption(
+                before, {**after, "registrations": registrations}, old, new,
+                registered_predecessor=True,
+            )
+    with pytest.raises(RuntimeError, match="CURSOR_ADOPTION"):
+        adapter._validate_successor_adoption(
+            before, {**after, "rows": [{**after["rows"][0], "frame_number": 99},
+                                       after["rows"][1]]}, old, new,
+            registered_predecessor=True,
+        )
+
+
+def test_recovery_seal_matches_runtime_owner_contract(tmp_path, monkeypatch):
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    root = tmp_path / "candidate"
+    nested = root / "operations"
+    nested.mkdir(parents=True)
+    root.chmod(0o750)
+    nested.chmod(0o750)
+    f = nested / "worker.py"
+    f.write_bytes(b"worker")
+    f.chmod(0o440)
+    files = {"operations/worker.py": b"worker"}
+    # Real chmod/readback, synthetic root ownership for unprivileged CI.
+    def protected(path, **_kw):
+        info = path.lstat()
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=os.getgid(),
+                               st_dev=info.st_dev, st_ino=info.st_ino)
+
+    actual_fstat = os.fstat
+
+    def fstat(fd):
+        info = actual_fstat(fd)
+        return SimpleNamespace(st_mode=info.st_mode, st_uid=0, st_gid=os.getgid(),
+                               st_dev=info.st_dev, st_ino=info.st_ino)
+
+    monkeypatch.setattr(obs.host, "_protected", protected)
+    monkeypatch.setattr(obs.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=os.getgid()))
+    monkeypatch.setattr(obs.os, "fstat", fstat)
+    try:
+        with pytest.raises(RuntimeError, match="RECOVERY_ARTIFACT_DIRECTORY"):
+            obs._verify_recovery_artifact(root, files)
+        with pytest.raises(RuntimeError, match="RECOVERY_ARTIFACT_BYTES"):
+            obs._seal_recovery_artifact(root, {"operations/worker.py": b"wrong"})
+        assert stat.S_IMODE(root.stat().st_mode) == 0o750
+        obs._seal_recovery_artifact(root, files)
+        assert stat.S_IMODE(root.stat().st_mode) == stat.S_IMODE(nested.stat().st_mode) == 0o550
+        assert f.read_bytes() == b"worker" and stat.S_IMODE(f.stat().st_mode) == 0o440
+        obs._verify_recovery_artifact(root, files)
+    finally:
+        root.chmod(0o750)
+        nested.chmod(0o750)
+
+
+def test_retained_adoption_evidence_requires_exact_failed_invocation_and_snapshot():
+    from datetime import UTC, datetime, timedelta
+
+    raw = b"same activation"
+    old_main, attempt, main = "a"*40, "b"*40, "c"*40
+    at = datetime(2026, 12, 10, tzinfo=UTC)
+
+    def when(seconds):
+        return (at + timedelta(seconds=seconds)).isoformat()
+
+    manager = {"InvocationID": "1"*32, "ExecMainPID": "123", "ExecMainStatus": "44",
+               "MainPID": "0", "ActiveState": "failed", "SubState": "failed", "Job": "",
+               "ExecMainStartTimestamp": "Thu 2026-12-10 00:00:10 UTC",
+               "ExecMainExitTimestamp": "Thu 2026-12-10 00:00:12 UTC"}
+    saved = {"reviewed_main": old_main, "request_sha256": obs.dep.digest(raw),
+             "baseline": {"rows": ["before"]}, "manager": {"InvocationID": "2"*32},
+             "neighbors": {"source": 99}}
+    adopted = {"rows": ["after"], "owner_count": 0, "observer_locks": 0,
+               "owner_pids": [], "financial": {"mainnet": 0}}
+    saved_raw, adopted_raw = map(obs.dep.canonical, (saved, adopted))
+    current = {**saved, "reviewed_main": main, "baseline": adopted, "manager": manager}
+
+    def lines(*rows):
+        return b"".join(obs.dep.canonical(r) + b"\n" for r in rows)
+
+    audit = [{"time": when(2), "status": "BLOCKED_OR_FAILED",
+              "reason": obs._MISSING_PREDECESSOR_FAILURE},
+             {"time": when(20), "status": "BLOCKED_OR_FAILED",
+              "reason": "COMPONENT_ROLLBACK_NOT_VERIFIED"}]
+    admission = {"phase": "ADMISSION", "request_sha256": obs.dep.digest(raw),
+                 "manifest_sha256": obs.dep.digest(saved_raw), "reviewed_main": old_main}
+    intent = {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": when(1),
+              "baseline_sha256": obs.dep.digest(obs.dep.canonical(saved["baseline"]))}
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert (args[2], args[3]) in ((old_main, attempt), (attempt, main))
+            return b""
+        return raw if args[1].endswith(":" + obs.stage._REQUEST) else args[1].encode()
+
+    retry = obs.recovery_retry_evidence(
+        lines(admission, intent), saved_raw, obs.dep.canonical({**saved, "reviewed_main": attempt}),
+        lines(*audit), raw=raw, reviewed_main=attempt, git_bytes=git,
+    )
+    events = [admission, intent, {"phase": "RECOVERY_ADOPTION_RETRY_RECONCILED",
+                                 "at": when(3), **retry},
+              {**intent, "at": when(4)}, {"phase": "SUCCESSOR_ADOPTED", "at": when(5),
+                                        "adopted_sha256": obs.dep.digest(adopted_raw)}]
+    events += [{"phase": phase, "at": when(i+1)}
+               for i, phase in enumerate(obs._ADOPTED_FAILURE_PHASES[5:], 5)]
+    detail = {"failure_stage": "OWNER_IDENTITY",
+              "reason_code": "R06_OLD_ENTRY_SERVICE_EXCLUSIVITY_NOT_PROVEN",
+              "exception_type": "R06PublishedEntryBlocked", "exit_status": 44,
+              "financial_ready": False, "rollback_proven": False,
+              "recovery_disposition": "KNOWN_BLOCKED",
+              "failure_origin": [
+                  {"file": "operations/monitoring/r06_pg_only_entry.py",
+                   "function": "run_pg_only", "line": 1066},
+                  {"file": "operations/monitoring/r06_pg_only_entry.py",
+                   "function": "_require_exclusive_systemd_owner", "line": 955},
+              ]}
+    message = {"_SYSTEMD_UNIT": obs._UNIT, "_SYSTEMD_INVOCATION_ID": manager["InvocationID"],
+               "_PID": manager["ExecMainPID"], "_UID": "107",
+               "MESSAGE": "R06_WORKER_FAILURE " + json.dumps(detail),
+               "__REALTIME_TIMESTAMP": str(int((at + timedelta(seconds=12)).timestamp()*1_000_000))}
+
+    def check(state=current, journal=None, log=None, receipt=adopted_raw, audit_rows=None):
+        return obs.recovery_adopted_evidence(
+            lines(*(events if journal is None else journal)), saved_raw, receipt,
+            obs.dep.canonical(state), lines(*(audit if audit_rows is None else audit_rows)),
+            lines(message if log is None else log), raw=raw, reviewed_main=main, git_bytes=git,
+            uid="107",
+        )
+
+    assert check()["adopted_sha256"] == obs.dep.digest(adopted_raw)
+    for drift in ({"baseline": {**adopted, "rows": ["changed"]}}, {"neighbors": {"source": 100}},
+                  {"manager": {**manager, "MainPID": "123"}}):
+        with pytest.raises(RuntimeError, match="RECOVERY_ADOPTED_STATE_DRIFT"):
+            check({**current, **drift})
+    with pytest.raises(RuntimeError, match="RECOVERY_ADOPTED_OUTCOME_RECONCILE_FIRST"):
+        check(journal=[*events, {"phase": "RECOVERY_DIRECTORY_SEAL_INTENT"}])
+    with pytest.raises(RuntimeError, match="RECOVERY_CANDIDATE_FAILURE_MISSING"):
+        check(log={**message, "_SYSTEMD_INVOCATION_ID": "3"*32})
+    with pytest.raises(RuntimeError, match="RECOVERY_ADOPTED_RECEIPT_DRIFT"):
+        check(receipt=obs.dep.canonical({**adopted, "rows": []}))
+    with pytest.raises(RuntimeError, match="RECOVERY_ADOPTED_ROLLBACK_AUDIT"):
+        check(audit_rows=audit[:1])
+
+
+def test_retained_adoption_branch_never_replays_registration_or_bridge():
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(obs.activate_recovery_locked))
+    selection = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
+                     and isinstance(node.test, ast.Name) and node.test.id == "resume"
+                     and any(isinstance(n, ast.Constant) and n.value == "RECOVERY_ADOPTION_REUSED"
+                             for item in node.body for n in ast.walk(item)))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "_adopt_successor_with_retry"]
+    assert len(calls) == 1
+    assert any(calls[0] is n for item in selection.orelse for n in ast.walk(item))
+    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("_adopt_successor_with_retry", "_write")
+                   for item in selection.body for n in ast.walk(item))
+    compile(obs._ACTOR_PROBE, "<actor-contract>", "exec")
