@@ -1,0 +1,206 @@
+"""Backup binding and one-attempt authorization; disposable fixtures only."""
+from __future__ import annotations
+
+import json
+import os
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from operations.maintenance.disk_housekeeping import system_backup_binding as H
+from operations.maintenance.disk_housekeeping import system_backup_candidate as B
+from operations.maintenance.disk_housekeeping import system_backup_job as J
+from operations.maintenance.disk_housekeeping import system_backup_request as Q
+from operations.maintenance.release_transaction import ReleaseBlocked
+from operations.maintenance.systemd_timer_adapter import Systemctl, SystemdTimerAdapter
+
+COMMIT = 'a'*40
+NOW = datetime(2026, 12, 10, tzinfo=UTC)
+
+
+def plan(now=NOW):
+    return {
+        'schema_version': 1, 'release': COMMIT, 'request_id': 'b'*32,
+        'not_after_utc': (now+timedelta(minutes=5)).isoformat(),
+        'configuration_paths': sorted(B.REQUIRED | {'etc/cripta/credentials/bybit-sub-fixture.cred'}),
+        'budget': {**dict.fromkeys(Q.BUDGET, 100), 'source_database_bytes': 1000,
+                   'evidence_sha256': 'c'*64},
+        'reserve_bytes': B.MIN_RESERVE, 'max_seconds': 120,
+    }
+
+
+def raw(value):
+    return json.dumps(value, sort_keys=True).encode()
+
+
+def test_fixed_binding_preserves_original_timer_and_legacy_script():
+    root = Path(H.__file__).parent
+    result = H.policy(root)
+    legacy = root.parents[2]/'research/server/backup'
+    assert H.LEGACY_SERVICE == (legacy/H.SERVICE).read_bytes()
+    assert H.LEGACY_TIMER == (legacy/H.TIMER).read_bytes()
+    assert (root/H.LEGACY_SCRIPT).read_bytes() == (legacy/'backup.sh').read_bytes()
+    assert result.actor == 'root' and result.group == ''
+    assert result.timer_unit == H.LEGACY_TIMER
+    assert result.selected_unit == H.selected_unit()
+    assert (root/H.SERVICE).read_bytes() == H.selected_unit()
+
+
+def test_only_fixed_backup_adapter_accepts_legacy_static_contract(tmp_path):
+    stage = Path(H.__file__).parent
+    manager = Systemctl()
+    adapter = H.BackupTimerAdapter(stage, tmp_path, tmp_path, manager)
+    generic = SystemdTimerAdapter(H.policy(stage), tmp_path, tmp_path, manager)
+    assert adapter._service_file_states() == ('static',)
+    assert 'static' not in generic._service_file_states()
+    legacy = {'ProtectSystem': 'no', 'NoNewPrivileges': 'no'}
+    assert adapter._service_security(legacy)
+    assert not generic._service_security(legacy)
+
+
+@pytest.mark.parametrize('field,bad', [
+    ('schema_version', True), ('release', 'd'*40), ('request_id', '../escape'),
+    ('not_after_utc', '2026-12-09T00:00:00+00:00'), ('reserve_bytes', 1),
+    ('max_seconds', 3601),
+])
+def test_invalid_request_cannot_be_authorized(field, bad):
+    value = plan()
+    value[field] = bad
+    with pytest.raises(RuntimeError, match='BACKUP_REQUEST'):
+        Q.parse(raw(value), COMMIT, now=NOW)
+
+
+def test_budget_and_exact_inventory():
+    value = plan()
+    checked = Q.parse(raw(value), COMMIT, now=NOW)
+    assert Q.peak(checked) == 500
+    value['budget']['candidate_bytes'] = True
+    with pytest.raises(RuntimeError, match='BACKUP_REQUEST_BUDGET'):
+        Q.parse(raw(value), COMMIT, now=NOW)
+
+
+@pytest.fixture
+def job_fixture(tmp_path, monkeypatch):
+    root = tmp_path/'component'
+    root.mkdir(mode=0o700)
+    (root/'history').mkdir(mode=0o700)
+    dest = tmp_path/COMMIT
+    dest.mkdir()
+    monkeypatch.setattr(J, 'COMPONENT', root)
+    monkeypatch.setattr(J, 'installed', lambda _: COMMIT)
+    monkeypatch.setattr(J, 'idle', lambda _: None)
+    monkeypatch.setattr(J, 'timer_window', lambda *_: None)
+    monkeypatch.setattr(J, 'review', lambda _: {'status': 'ADMISSION_CHECK', 'authorized': False})
+    monkeypatch.setattr(J.N, 'backup_interlock', nullcontext)
+    monkeypatch.setattr(J.N, 'require_job_scope', lambda **_: None)
+    monkeypatch.setattr(J.os, 'execve', lambda *a: pytest.fail('unexpected legacy rotation'))
+    calls = []
+
+    class Manager:
+        def run(self, *args):
+            calls.append(args)
+
+    monkeypatch.setattr(J, 'Systemctl', Manager)
+    monkeypatch.setattr(Q, 'read_private', lambda path: path.read_bytes())
+    config = tmp_path/'config.json'
+    data = raw(plan(datetime.now(UTC)))
+    config.write_bytes(data)
+    monkeypatch.setattr(Q, 'CONFIG', config)
+    return root, dest, data, calls
+
+
+def test_authorize_and_start_separate_and_no_cancel_after_issue(job_fixture):
+    root, dest, data, calls = job_fixture
+    digest = Q.sha(data)
+    assert J.controls(dest, 'review', digest)['authorized'] is False
+    assert not (root/Q.PENDING).exists() and not calls
+    assert J.controls(dest, 'authorize', digest)['status'] == 'AUTHORIZED_NOT_STARTED'
+    assert (root/Q.PENDING).read_bytes() == data and not calls
+    assert J.controls(dest, 'start', digest)['status'] == 'START_REQUESTED'
+    assert calls == [('start', '--no-block', J.N.PARENT)]
+    with pytest.raises(RuntimeError, match='BACKUP_START_ALREADY_ISSUED'):
+        J.controls(dest, 'start', digest)
+    with pytest.raises(RuntimeError, match='BACKUP_START_OUTCOME_RECONCILIATION_REQUIRED'):
+        J.controls(dest, 'cancel', digest)
+    assert (root/Q.START).exists() and len(calls) == 1
+
+
+def test_cancel_unstarted_is_terminal(job_fixture):
+    root, dest, data, calls = job_fixture
+    digest = Q.sha(data)
+    J.controls(dest, 'authorize', digest)
+    assert J.controls(dest, 'cancel', digest)['status'] == 'CANCELED_UNEXECUTED'
+    assert not (root/Q.PENDING).exists() and not calls
+    with pytest.raises(RuntimeError, match='BACKUP_REQUEST_ALREADY_EXISTS'):
+        J.controls(dest, 'authorize', digest)
+
+
+def test_claim_before_restore_and_failure_never_retries(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    digest = Q.sha(data)
+    J.controls(dest, 'authorize', digest)
+    J.controls(dest, 'start', digest)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+
+    def fail(*args, **kwargs):
+        assert (root/Q.CLAIM).read_bytes() == data
+        assert not (root/Q.PENDING).exists()
+        raise RuntimeError('FIXTURE_RESTORE_FAILED')
+
+    monkeypatch.setattr(J.N, '_run_locked', fail)
+    with pytest.raises(RuntimeError, match='FIXTURE_RESTORE_FAILED'):
+        J.dispatch(dest)
+    with pytest.raises(RuntimeError, match='BACKUP_CLAIM_RECONCILIATION_REQUIRED'):
+        J.dispatch(dest)
+    assert (root/Q.CLAIM).exists() and (root/Q.START).exists()
+
+
+def test_complete_removes_claim_only_after_terminal_receipt(job_fixture, monkeypatch):
+    root, dest, data, _ = job_fixture
+    digest = Q.sha(data)
+    J.controls(dest, 'authorize', digest)
+    J.controls(dest, 'start', digest)
+    monkeypatch.setattr(J, 'old_generations', lambda _: {'old': True})
+    monkeypatch.setattr(J.N, '_run_locked', lambda *a, **k: Path('restore-fixture.json'))
+    result = J.dispatch(dest)
+    assert result['status'] == 'DATABASE_RESTORE_VERIFIED'
+    terminal = json.loads(next((root/'history').iterdir()).read_bytes())
+    assert terminal['request_sha256'] == digest
+    assert terminal['rotation_authorized'] is False
+    assert not any((root/name).exists() for name in (Q.PENDING, Q.START, Q.CLAIM))
+    with pytest.raises(RuntimeError, match='BACKUP_REQUEST_ALREADY_EXISTS'):
+        J.controls(dest, 'authorize', digest)
+
+
+def test_default_legacy_only_without_request(job_fixture, monkeypatch):
+    root, dest, _, _ = job_fixture
+    calls = []
+    monkeypatch.setattr(J.os, 'execve', lambda *a: calls.append(a[:2]))
+    with pytest.raises(RuntimeError, match='BACKUP_LEGACY_EXEC_RETURNED'):
+        J.dispatch(dest)
+    assert calls == [('/usr/bin/bash', ['/usr/bin/bash', str(dest/J.LEGACY)])]
+    (root/Q.START).write_bytes(b'incomplete')
+    with pytest.raises(FileNotFoundError):
+        J.dispatch(dest)
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='native root fixture')
+def test_private_request_exact_metadata(tmp_path):
+    path = tmp_path/'request'
+    Q.exclusive(path, b'fixture')
+    assert Q.read_private(path) == b'fixture'
+    path.chmod(0o644)
+    with pytest.raises(RuntimeError, match='BACKUP_REQUEST_METADATA'):
+        Q.read_private(path)
+
+
+def test_binding_rejects_timer_drift(tmp_path):
+    root = Path(H.__file__).parent
+    for name in (H.SERVICE, H.TIMER, H.LEGACY_SCRIPT):
+        (tmp_path/name).write_bytes((root/name).read_bytes())
+    (tmp_path/H.TIMER).write_bytes(b'other schedule')
+    with pytest.raises(ReleaseBlocked, match='BACKUP_BINDING_DRIFT'):
+        H.policy(tmp_path)

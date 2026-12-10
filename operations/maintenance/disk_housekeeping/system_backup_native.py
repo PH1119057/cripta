@@ -10,6 +10,7 @@ import json
 import os
 import pwd
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -128,10 +129,23 @@ class NativeTarget:
     def stream(self, argv: list[str], *, native: bool, stdin=None):
         with self.process(argv, native=native, stdin=stdin) as proc:
             assert proc.stdout is not None
-            while line := proc.stdout.readline(R.MAX_ROW+1):
-                self.check()
-                B.need(len(line) <= R.MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
-                yield line
+            pending = bytearray()
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    self.check()
+                    if not selector.select(timeout=0.25):
+                        continue
+                    block = os.read(proc.stdout.fileno(), 65536)
+                    if not block:
+                        B.need(not pending, 'BACKUP_RESTORE_ROW_INCOMPLETE')
+                        break
+                    pending.extend(block)
+                    while (end := pending.find(b'\n')) >= 0:
+                        B.need(end+1 <= R.MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
+                        yield bytes(pending[:end+1])
+                        del pending[:end+1]
+                    B.need(len(pending) <= R.MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
 
     def start(self):
         B.need(self.server is None, 'BACKUP_RESTORE_ALREADY_STARTED')
