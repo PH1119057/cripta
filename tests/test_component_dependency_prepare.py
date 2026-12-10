@@ -616,6 +616,123 @@ def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monk
         verify()
 
 
+@pytest.mark.parametrize("failure", [None, "compatibility", "candidate"])
+def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch, failure):
+    owner = stage._OWNERS["BYBIT_LATENCY"]
+    baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
+    components = tmp_path / "components"
+    monkeypatch.setattr(stage, "_COMPONENTS", components)
+    old_root = components / owner.root_name / "releases" / baseline
+    root = old_root.parent / commit
+    dependency = components / "dependencies" / ("d" * 64)
+    state, backups = tmp_path / "state", tmp_path / "backups"
+    state.mkdir()
+    backups.mkdir()
+    prior_unit, candidate_unit = b"prior", b"candidate"
+    raw, prepared, receipt = b"activation", b"preparation", b"receipt"
+    plan = {"component": owner.component, "baseline_commit": baseline, "source_commit": commit}
+    prior_files, files = ({"COMPONENT_MANIFEST.json": b"old"},
+                         {"COMPONENT_MANIFEST.json": b"new"})
+    actual = {"unit": prior_unit, "pid": 99, "active": True}
+    commands = []
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        commands.append(args)
+        if args[0] == "stop":
+            assert args[1:] == (owner.unit,)
+            actual.update(pid=0, active=False)
+        elif args[0] == "start":
+            assert args[1:] == (owner.unit,)
+            actual.update(pid=100, active=True)
+        else:
+            assert args == ("daemon-reload",)
+        return ""
+
+    def fields(selected):
+        assert selected == owner
+        return {"MainPID": str(actual["pid"]),
+                "ActiveState": "active" if actual["active"] else "inactive"}
+
+    def live(selected, selected_root, bundle, expected, template):
+        assert selected == owner and bundle == dependency and template == b"template"
+        assert actual["unit"] == expected
+        assert selected_root == (root if expected == candidate_unit else old_root)
+        return actual["pid"]
+
+    def replace_unit(selected, expected, desired, *, template):
+        assert selected == owner and template == b"template"
+        assert actual["unit"] == expected and not actual["active"]
+        actual["unit"] = desired
+
+    def behavior(*args, **kwargs):
+        def accept(new):
+            kwargs["check_neighbors"]()
+            if new and failure == "candidate":
+                raise RuntimeError("BEHAVIOR_FAILED")
+            assert actual["unit"] == (candidate_unit if new else prior_unit)
+            return {"runtime_behavior_verified": True, "neighbors_unchanged": True,
+                    "source_commit": commit if new else baseline,
+                    "dependency_digest": dependency.name, "pid": actual["pid"]}
+        return {"behavior.json": b"baseline"}, accept
+
+    def compatibility(*args):
+        assert args == (owner.component, baseline, commit)
+        if failure == "compatibility":
+            raise RuntimeError("UPSTREAM_INCOMPATIBLE")
+
+    def record(path, phase, **fields):
+        with path.open("ab") as handle:
+            handle.write(stage.dep.canonical({"phase": phase, **fields}) + b"\n")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_neighbor_unit", lambda unit: {"pid": unit})
+    monkeypatch.setattr(host, "_neighbors", lambda sub, excluded: {"unchanged": True})
+    monkeypatch.setattr(host, "_protected", lambda *a, **kw: None)
+    monkeypatch.setattr(host, "_write", lambda path, data, *_: path.write_bytes(data))
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+    monkeypatch.setattr(host, "_record", record)
+    monkeypatch.setattr(stage, "_binding_unit", fields)
+    monkeypatch.setattr(stage, "_unit_bytes", lambda selected, template: actual["unit"])
+    monkeypatch.setattr(stage, "_ordinary_successor_live", live)
+    monkeypatch.setattr(stage, "_ordinary_successor_prior_acceptance",
+                        lambda *a, **kw: {"mode": "COMPONENT_IMMUTABLE_REFERENCE"})
+    monkeypatch.setattr(stage, "_sealed_successor_files", lambda *a: None)
+    monkeypatch.setattr(stage, "_binding_import", lambda *a: None)
+    monkeypatch.setattr(stage, "_sealed_successor_unit_replace", replace_unit)
+    monkeypatch.setattr(stage, "_ordinary_successor_behavior", behavior)
+
+    def run():
+        return stage._ordinary_successor_activate_locked(
+            raw, prepared, receipt, plan=plan, owner=owner, old_root=old_root,
+            root=root, prior_files=prior_files, files=files, prior_unit=prior_unit,
+            candidate_unit=candidate_unit, prior_pid=99, dependency=dependency,
+            reviewed_main=main, git_bytes=lambda *args: b"template",
+            source_check=lambda: None, state_root=state, backup_root=backups,
+            compatibility_check=compatibility,
+        )
+
+    if failure == "compatibility":
+        with pytest.raises(RuntimeError, match="UPSTREAM_INCOMPATIBLE"):
+            run()
+        assert commands == [] and list(state.iterdir()) == [] and list(backups.iterdir()) == []
+        return
+    if failure == "candidate":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+            run()
+        assert actual["unit"] == prior_unit and actual["active"]
+        assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)] * 2
+    else:
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert actual["unit"] == candidate_unit and actual["active"]
+        assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)]
+        assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert len(commands) == 3
+    journal = next(state.iterdir())
+    assert b"SCHEMA_MUTATION" not in journal.read_bytes()
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",

@@ -2594,6 +2594,8 @@ def _successor_owner(owner: BindingOwner) -> BindingOwner:
 
 def _successor_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
+    if isinstance(row, dict) and _ordinary_successor_admission_owner(row.get("component")):
+        return _ordinary_successor_request(raw)
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
@@ -2729,13 +2731,10 @@ def sealed_successor_plan(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     prior_manifest: bytes, prior_unit: bytes, dependency: Path,
 ) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
-    """Existing recovery request uses the common pure closure planner.
-
-    The recovery selector and its schema-specific actuator remain bounded.
-    Other owners require their reviewed activation adapters before admission.
-    """
+    """Derive a fixed ordinary or recovery successor without host mutation."""
     plan = _successor_request(raw)
-    _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_OWNER")
+    _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
+          or _ordinary_successor_admission_owner(plan["component"]), "SUCCESSOR_OWNER")
     return _ordinary_successor_source_plan(
         plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
         prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
@@ -2877,7 +2876,8 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
           and (row["component"] in ("ENTRY_OBSERVER", "EXIT")
-               or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
+               or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES
+               or _ordinary_successor_admission_owner(row["component"])),
           "SUCCESSOR_ACTIVATION_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -3191,6 +3191,16 @@ def prepare_sealed_successor(
         _need(prior_root == old_root and expected_unit == prior_unit,
               "SUCCESSOR_PREDECESSOR_DRIFT")
         _sealed_successor_files(old_root, prior_files)
+        if _ordinary_successor_admission_owner(plan["component"]):
+            _need(backup_root is not None, "SUCCESSOR_ORDINARY_BACKUP_ROOT")
+            assert backup_root is not None
+            _ordinary_successor_prior_acceptance(
+                plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                state_root=state_root, backup_root=backup_root,
+                prior_manifest=prior_manifest, prior_unit=prior_unit,
+            )
+            template = git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture)
+            _need(_unit_bytes(old_owner, template) == prior_unit, "SUCCESSOR_PRIOR_UNIT")
         initial = _binding_unit(old_owner)
         pid = int(initial["MainPID"])
         _need(pid > 0 and initial["ActiveState"] == "active"
@@ -3843,6 +3853,7 @@ def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
     backup_root: Path, lock_path: Path,
+    ordinary_compatibility: Callable[[str, str, str], None] | None = None,
 ) -> str:
     """Activate a receipt-bound sealed successor without a global cutover.
 
@@ -3912,6 +3923,20 @@ def activate_sealed_successor(
             selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=receipt_pid,
         )
+        if _ordinary_successor_admission_owner(plan["component"]):
+            # The permanent controller must supply the compatibility proof,
+            # not a request-provided flag or an unverified registry default.
+            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+            assert ordinary_compatibility is not None
+            return _ordinary_successor_activate_locked(
+                raw, prepared, receipt, plan=plan, owner=owner, old_root=old_root,
+                root=root, prior_files=prior_files, files=files,
+                prior_unit=prior_unit, candidate_unit=candidate_unit,
+                prior_pid=receipt_pid, dependency=dependency, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
+                backup_root=backup_root, compatibility_check=ordinary_compatibility,
+            )
+        _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_SCHEMA_OWNER")
         old_sql = git_bytes("show", baseline + ":" + _WS_SQL_PATH)
         new_sql = git_bytes("show", commit + ":" + _WS_SQL_PATH)
         up, down = ws_recovery_schema_successor(old_sql, new_sql)
@@ -6167,6 +6192,184 @@ def _ordinary_successor_behavior(
                 "runtime_behavior_verified": True, "neighbors_unchanged": True}
 
     return behavior.baseline_files, accept
+
+
+
+def _ordinary_successor_activate_locked(
+    raw: bytes, prepared: bytes, receipt: bytes, *, plan: dict[str, Any],
+    owner: BindingOwner, old_root: Path, root: Path,
+    prior_files: dict[str, bytes], files: dict[str, bytes],
+    prior_unit: bytes, candidate_unit: bytes, prior_pid: int, dependency: Path,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, compatibility_check: Callable[[str, str, str], None],
+) -> str:
+    """Ordinary successor transaction under the existing controller lock.
+
+    The caller has verified the typed reviewed selection and preparation
+    receipt. No schema adapter is selected and no free-form service exists.
+    The compatibility proof is a controller-owned dependency, never a field
+    in the reviewed request. Unknown journal outcomes are not replayed.
+    """
+    from component_release_host import _ctl, _neighbor_unit, _neighbors, _protected
+    from component_release_host import _record, _syncdir, _write
+
+    _need(_ordinary_successor_admission_owner(owner.component)
+          and _OWNERS[owner.component] == owner and plan["component"] == owner.component,
+          "SUCCESSOR_ORDINARY_OWNER")
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    _need(old_root == _COMPONENTS / owner.root_name / "releases" / baseline
+          and root == old_root.parent / commit and root != old_root,
+          "SUCCESSOR_BEHAVIOR_ROOT")
+    template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
+    reference = _ordinary_successor_prior_acceptance(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root,
+        prior_manifest=prior_files["COMPONENT_MANIFEST.json"], prior_unit=prior_unit,
+    )
+    key = dep.digest(raw)
+    journal = state_root / ("successor-activation-" + key + ".jsonl")
+    backup = backup_root / ("successor-activation-" + key)
+    checkpoint = {
+        "prior.service": prior_unit, "candidate.service": candidate_unit,
+        "prior_manifest.json": prior_files["COMPONENT_MANIFEST.json"],
+        "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
+        "rollback_reference.json": dep.canonical(reference),
+    }
+    header = {
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
+        "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
+        "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
+        "prior_pid": prior_pid, "backup": str(backup),
+    }
+
+    def verify_checkpoint() -> None:
+        _protected(backup, directory=True)
+        for name, data in checkpoint.items():
+            _protected(backup / name)
+            _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
+        _sealed_successor_files(old_root, prior_files)
+        _sealed_successor_files(root, files)
+
+    def manager_idle() -> bool:
+        return not any(owner.unit in line.split()
+                       for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
+
+    source_check()
+    _sealed_successor_files(old_root, prior_files)
+    _sealed_successor_files(root, files)
+    if journal.exists():
+        _protected(journal)
+        _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        _need(bool(events) and all(isinstance(row, dict) for row in events)
+              and all(events[0].get(k) == v for k, v in header.items()),
+              "SUCCESSOR_JOURNAL_IDENTITY")
+        verify_checkpoint()
+        last = events[-1]
+        _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
+        if last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED":
+            evidence = last.get("evidence", {})
+            _need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True
+                  and evidence.get("neighbors_unchanged") is True
+                  and evidence.get("source_commit") == commit
+                  and evidence.get("dependency_digest") == dependency.name,
+                  "SUCCESSOR_ACCEPTED_RECEIPT")
+            _need(_ordinary_successor_live(owner, root, dependency, candidate_unit, template) > 0,
+                  "SUCCESSOR_ACCEPTED_RUNTIME_DRIFT")
+            return "COMPONENT_ALREADY_ACCEPTED"
+        if last.get("phase") == "SUCCESSOR_ROLLBACK_VERIFIED":
+            _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template) > 0,
+                  "SUCCESSOR_ROLLBACK_RUNTIME_DRIFT")
+            raise RuntimeError("SUCCESSOR_ROLLED_BACK")
+        raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED")
+
+    # A source/proof defect must stop BEFORE the first durable mutation intent.
+    compatibility_check(owner.component, baseline, commit)
+    initial = _binding_unit(owner)
+    _need(manager_idle() and _ordinary_successor_live(
+        owner, old_root, dependency, prior_unit, template,
+    ) == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS_DRIFT")
+    _binding_import(owner, dependency / dep._LAUNCHER, old_root / owner.script_name, dependency)
+    _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
+    neighbors_to_preserve = _next_monitor_neighbors(owner)
+    if owner.component == "SAFETY_OBSERVER":
+        neighbors_to_preserve += ("cripta-dns-override.service", "systemd-resolved.service")
+
+    def snapshot_neighbors() -> dict[str, Any]:
+        return {
+            "units": {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve},
+            "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+        }
+
+    neighbors = snapshot_neighbors()
+
+    def check_neighbors() -> None:
+        _need(snapshot_neighbors() == neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
+
+    baseline_files, accept = _ordinary_successor_behavior(
+        owner, old_root=old_root, root=root, dependency=dependency, prior_pid=prior_pid,
+        prior_unit=prior_unit, candidate_unit=candidate_unit, template=template,
+        commit=commit, baseline=baseline, check_neighbors=check_neighbors,
+    )
+    backup.mkdir(mode=0o700)
+    _syncdir(backup_root)
+    checkpoint["neighbors.json"] = dep.canonical(neighbors)
+    checkpoint.update(baseline_files)
+    for name, data in checkpoint.items():
+        _write(backup / name, data, 0, 0o600)
+    _syncdir(backup)
+    _write(journal, dep.canonical(header) + b"\n", 0, 0o600)
+    _syncdir(state_root)
+
+    def record(phase: str, **fields: object) -> None:
+        try:
+            _record(journal, phase, **fields)
+        except Exception as exc:
+            raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
+    def reconcile() -> None:
+        current = _binding_unit(owner)
+        _need(manager_idle() and current["ActiveState"] in ("active", "inactive", "failed")
+              and _unit_bytes(owner, template) in (prior_unit, candidate_unit),
+              "SUCCESSOR_RECONCILIATION_REQUIRED")
+        verify_checkpoint()
+
+    def admission() -> None:
+        source_check()
+        compatibility_check(owner.component, baseline, commit)
+        reconcile()
+        _need(_binding_unit(owner) == initial and _ordinary_successor_live(
+            owner, old_root, dependency, prior_unit, template,
+        ) == prior_pid, "SUCCESSOR_ADMISSION_DRIFT")
+        check_neighbors()
+
+    def stopped() -> None:
+        reconcile()
+        current = _binding_unit(owner)
+        _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
+              "SUCCESSOR_STOP_UNVERIFIED")
+
+    def stop() -> None:
+        reconcile()
+        _ctl("stop", owner.unit)
+
+    def select(new: bool) -> None:
+        stopped()
+        if new:
+            source_check()
+            compatibility_check(owner.component, baseline, commit)
+            check_neighbors()
+        desired, expected = ((candidate_unit, prior_unit) if new
+                             else (prior_unit, candidate_unit))
+        if not new and _unit_bytes(owner, template) == desired:
+            return
+        _sealed_successor_unit_replace(owner, expected, desired, template=template)
+
+    return _switch_prepared_successor(
+        record=record, verify_admission=admission, stop=stop, verify_stopped=stopped,
+        schema=None, select=select, reload=lambda: _ctl("daemon-reload"),
+        start=lambda: _ctl("start", owner.unit), accept=accept, reconcile=reconcile,
+    )
 
 
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
