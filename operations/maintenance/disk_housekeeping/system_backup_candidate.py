@@ -316,6 +316,10 @@ def prepare_candidate(root: Path, config_root: Path, required: list[str],
          'BACKUP_CANDIDATE_IDENTITY')
     candidate = root/('.candidate-'+stamp)
     with pinned_directory(root) as root_fd:
+        info = os.fstat(root_fd)
+        need(info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+             and (root != ROOT or stat.S_IMODE(info.st_mode) == 0o700),
+             'BACKUP_ROOT_IDENTITY')
         os.mkdir(candidate.name, mode=0o700, dir_fd=root_fd)
         os.fsync(root_fd)
         fd = os.open(candidate.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,

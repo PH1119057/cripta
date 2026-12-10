@@ -337,6 +337,9 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     scratch = SCRATCH/('b-'+uuid4().hex[:8])
     actor = pwd.getpwnam('postgres')
     with B.pinned_directory(SCRATCH) as parent_fd:
+        st = os.fstat(parent_fd)
+        B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711,
+               'BACKUP_SCRATCH_SCOPE')
         os.mkdir(scratch.name, mode=0o700, dir_fd=parent_fd)
         child_fd = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                            dir_fd=parent_fd)
@@ -374,6 +377,9 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     proof['scratch_cleanup'] = 'PASS'
     receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
     with B.pinned_directory(B.ROOT) as fd:
+        st = os.fstat(fd)
+        B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
+               'BACKUP_ROOT_IDENTITY')
         with (B.fd_path(fd)/receipt.name).open('xb') as out:
             os.fchmod(out.fileno(), 0o600)
             out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
