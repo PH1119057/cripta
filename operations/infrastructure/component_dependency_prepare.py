@@ -2532,12 +2532,15 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
+    observer = isinstance(row, dict) and row.get("component") == "ENTRY_OBSERVER"
+    if observer:
+        fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES,
+          and (observer or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
           "SUCCESSOR_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -2746,7 +2749,8 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES,
+          and (row["component"] == "ENTRY_OBSERVER"
+               or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
           "SUCCESSOR_ACTIVATION_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -2772,7 +2776,8 @@ def _successor_prepared_receipt(
     prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
 ) -> bytes:
     plan = _successor_request(prepared)
-    _need(type(prior_pid) is int and prior_pid > 0, "SUCCESSOR_PRIOR_PID")
+    _need(type(prior_pid) is int and (prior_pid == 0 if plan["component"] == "ENTRY_OBSERVER"
+                                     else prior_pid > 0), "SUCCESSOR_PRIOR_PID")
     return dep.canonical({
         "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(prepared),
         "component": plan["component"], "source_commit": plan["source_commit"],
@@ -2866,6 +2871,7 @@ def _run_ws_schema_program(
 def prepare_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, lock_path: Path,
+    backup_root: Path | None = None,
 ) -> str:
     """Seal and import-probe a successor without changing any live binding."""
     from component_release_host import _dir, _protected, _syncdir, _write
@@ -2881,6 +2887,15 @@ def prepare_sealed_successor(
         _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
               "SUCCESSOR_REQUEST_DRIFT")
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
+        if plan["component"] == "ENTRY_OBSERVER":
+            _need(backup_root is not None, "SUCCESSOR_OBSERVER_BACKUP_ROOT")
+            assert backup_root is not None
+            adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
+            return str(adapter.prepare_recovery_locked(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            ))
         old_owner = _OWNERS[plan["component"]]
         old_root = _COMPONENTS / old_owner.root_name / "releases" / plan["baseline_commit"]
         _protected(old_root, directory=True)
@@ -3401,8 +3416,15 @@ def activate_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
         )
         plan = _successor_request(prepared)
-        old_owner = _OWNERS[plan["component"]]
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
+        if plan["component"] == "ENTRY_OBSERVER":
+            adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
+            return str(adapter.activate_recovery_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            ))
+        old_owner = _OWNERS[plan["component"]]
         baseline, commit = plan["baseline_commit"], plan["source_commit"]
         old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
         _protected(old_root, directory=True)
@@ -3798,6 +3820,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
         return prepare_sealed_successor(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root, lock_path=lock_path,
+            backup_root=backup_root,
         )
     if isinstance(selection, dict) and selection.get("operation") == "ACTIVATE_SEALED_SUCCESSOR":
         return activate_sealed_successor(

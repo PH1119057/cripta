@@ -57,19 +57,29 @@ def test_r06_pg_only_status_reports_shared_market_source(monkeypatch):
         "R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE": "'DEGRADED_WAITING_CLOSED_REF'",
         "verified PG-only; NO financial Entry/Exit permissions":
             "_published_r06_observer_state(blocked, tuple((b.card.strategy_id for b in bundles)))",
-        "terminal": "'BLOCKED'",
     }
-    # Connection/owner failures in the wrapper must carry the same identity.
-    wrapper = ast.parse(inspect.getsource(r06_pg_only_entry.run_pg_only))
-    terminal_calls = [
-        n for n in ast.walk(wrapper)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-        and n.func.id == "write_status"
-    ]
-    assert len(terminal_calls) == 1
-    terminal_fields = {kw.arg: kw.value for kw in terminal_calls[0].keywords}
-    assert ast.unparse(terminal_fields["fact_source_id"]) == "_SOURCE"
-    assert ast.unparse(terminal_fields["state"]) == "'BLOCKED'"
+    # Both exception routes now share the same terminal serializer.
+    for route in (r06_pg_only_entry.run_pg_only, r06_pg_only_entry._run_pg_only_cycle):
+        tree = ast.parse(inspect.getsource(route))
+        terminal_calls = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            and n.func.id == "_terminate_worker"
+        ]
+        assert terminal_calls
+    import pytest
+
+    with pytest.raises(SystemExit) as stopped:
+        r06_pg_only_entry._terminate_worker(
+            r06_pg_only_entry.R06PublishedEntryBlocked("R06_DISPATCH_PIN_WAIT_EXPIRED"),
+            stage="PROCESS_PUBLICATION", write_status=universal_entry_shadow._observer_status,
+        )
+    assert stopped.value.code == 43
+    assert captured["fact_source_id"] == r06_pg_only_entry._SOURCE
+    assert captured["state"] == "BLOCKED"
+    assert captured["observer_ready"] is False
+    assert captured["trading_effect"] == "NONE"
+    assert captured["sensor_status"]["financial_ready"] is False
     # Actual serializer, not a fabricated ready flag in a mock callback.
     universal_entry_shadow._observer_status(
         state="R06_PG_NO_ORDER_DEGRADED", epoch_id="epoch",

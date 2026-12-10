@@ -26,7 +26,7 @@ v3 = importlib.import_module("component_release_observer_resume_v3_865")
 
 def old_unit() -> bytes:
     return v1.build_unit(
-        (ROOT / "operations/systemd/cripta-universal-entry-observer.service").read_bytes(),
+        (ROOT / "tests/fixtures/observer_legacy_unit_865.service").read_bytes(),
     )
 
 

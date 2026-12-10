@@ -7,6 +7,7 @@ can run. Never run both market decision readers simultaneously.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import psycopg
 
@@ -30,8 +31,13 @@ from bybit_workbench.market_data.entry_publication_reader import (
     ObserverPublicationPending,
     read_entry_publication_pin,
 )
+from bybit_workbench.market_data.shared_closed_candles import (
+    CandleSourceConflict,
+    CandleWarmupEndNotProven,
+)
 from bybit_workbench.universal_entry.engine import UniversalEntryEngine
 from bybit_workbench.universal_entry.p90_r06_no_order_state import (
+    R06NoOrderStateBlocked,
     advance_symbol,
     dump_symbol,
     restore_symbol,
@@ -47,6 +53,7 @@ from bybit_workbench.universal_entry.p90l90_scoped_native_dispatch import (
 )
 from bybit_workbench.universal_entry.p90l90_scoped_native_source import (
     NativeSourceEvidence,
+    NativeSourceProofUnavailable,
     read_scoped_native_source,
     verify_native_producer_code_compatibility,
 )
@@ -57,7 +64,9 @@ from operations.monitoring.r06_entry_publication_shadow_probe import (
     FIVE,
     verify_current_entry_plan_scope,
 )
+from operations.monitoring.r06_entry_epoch import R06EpochTransitionBlocked
 from operations.monitoring.r06_entry_resume import (
+    R06ResumeBlocked,
     bridge_checkpoint_release,
     entry_native_ttls,
     geometry_seed_counts,
@@ -70,7 +79,11 @@ from operations.monitoring.r06_fresh_entry_boundary import (
     bootstrap_future_entry_checkpoints,
     verify_r06_fresh_publication,
 )
-from operations.monitoring.r06_pinned_seed import read_pinned_closed_seed, scope_geometry_ready
+from operations.monitoring.r06_pinned_seed import (
+    R06PinnedSeedBlocked,
+    read_pinned_closed_seed,
+    scope_geometry_ready,
+)
 
 _SOURCE_CHECKOUT = Path("/srv/cripta/source_checkout")
 _STRATEGIES = (MAIN_ID, SUB_ID)
@@ -266,14 +279,72 @@ def _log_closed_ref(event: str, evidence: dict[str, object]) -> None:
     ), flush=True)
 
 
+_UNKNOWN_FAILURE = "R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
+# A typed proof rejection is a known BLOCKED condition, not an unknown crash.
+# Only the narrower retry table below may authorize a process restart.
+_PROOF_FAILURE_TYPES = (
+    R06PublishedEntryBlocked, EntryPublicationUnavailable, R06FreshCutoverBlocked,
+    R06ResumeBlocked, R06PinnedSeedBlocked, R06NoOrderStateBlocked, R06EpochTransitionBlocked,
+    P90ScopedConsumerBlocked,
+)
+# The unchanged engine exposes these exact structural refusals as RuntimeError.
+# They are known terminal reasons, NEVER retryable based on the message.
+_KNOWN_ENGINE_RUNTIME_REASONS = frozenset({
+    "P90L90_PRECOMPUTED_CANDIDATE_FINGERPRINT_INVALID",
+    "P90L90_PRECOMPUTED_CAUSAL_TIME_INVALID",
+    "P90L90_PRECOMPUTED_EXACT_ONE_STRATEGY_REQUIRED",
+    "P90L90_PRECOMPUTED_NATIVE_PROVENANCE_INVALID",
+    "P90L90_PRECOMPUTED_REAL_ADMISSION_FORBIDDEN",
+    "P90L90_PRECOMPUTED_SOURCE_OR_PLAN_INVALID",
+    "P90L90_PRECOMPUTED_STATE_TIME_MISSING",
+    "P90L90_REAL_NATIVE_ADMISSION_NOT_VERIFIED",
+    "P90L90_REAL_NATIVE_CURSOR_REQUIRED",
+    "P90L90_REAL_NATIVE_TP_FACT_INVALID",
+    "P90L90_REAL_NATIVE_TP_FACT_MISSING",
+    "P90L90_SOURCE_ONLY_FINANCIAL_INPUT_FORBIDDEN",
+    "P90L90_SOURCE_ONLY_NATIVE_CURSOR_REQUIRED",
+    "P90L90_SOURCE_ONLY_SCOPE_OR_ADMISSION_INVALID",
+})
+_RETRYABLE_WORKER_REASONS = frozenset({
+    "R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT",
+    "R06_SOURCE_EPOCH_UNAVAILABLE",
+    "R06_DISPATCH_PIN_WAIT_EXPIRED",
+    "R06_PUBLICATION_AGE_WAIT_EXPIRED",
+    "R06_NEW_5M_BOOTSTRAP_TIMEOUT",
+})
+_CONNECT_RETRY_SQLSTATES = frozenset({
+    "08001", "08003", "08006", "53300", "57P01", "57P02", "57P03",
+})
+
+
 def _worker_block_code(exc: BaseException) -> str:
-    """Return only an approved non-secret R06/P90 classification code."""
+    """Sanitized typed reason; arbitrary exception text cannot grant recovery."""
     if isinstance(exc, psycopg.errors.SerializationFailure):
         return "R06_PG_SERIALIZATION_CONFLICT"
-    code = str(exc).split(":", 1)[0]
-    if re.fullmatch(r"(?:R06|P90|P90L90)_[A-Z0-9_]{1,100}", code) is None:
-        return "R06_UNCLASSIFIED_RUNTIME_EXCEPTION"
-    return code
+    if isinstance(exc, psycopg.errors.DeadlockDetected):
+        return "R06_PG_DEADLOCK"
+    if isinstance(exc, psycopg.Error):
+        state = exc.sqlstate
+        if isinstance(state, str) and re.fullmatch(r"[A-Z0-9]{5}", state):
+            return "R06_PG_SQLSTATE_" + state
+        return _UNKNOWN_FAILURE
+    if isinstance(exc, NativeSourceProofUnavailable):
+        return "R06_NATIVE_SOURCE_CONTRACT_UNVERIFIED"
+    if isinstance(exc, CandleSourceConflict):
+        return "R06_CANDLE_SOURCE_CONFLICT"
+    if isinstance(exc, CandleWarmupEndNotProven):
+        return "R06_CANDLE_WARMUP_END_NOT_PROVEN"
+    if isinstance(exc, OSError) and isinstance(exc.errno, int) and exc.errno in errno.errorcode:
+        return "R06_OS_" + errno.errorcode[exc.errno]
+    if isinstance(exc, TimeoutError):
+        return "R06_RUNTIME_TIMEOUT"
+    if type(exc) is RuntimeError and str(exc) in _KNOWN_ENGINE_RUNTIME_REASONS:
+        return str(exc)
+    if isinstance(exc, _PROOF_FAILURE_TYPES):
+        code = str(exc).split(":", 1)[0]
+        if re.fullmatch(r"(?:R06|P90|P90L90)_[A-Z0-9_]{1,100}", code):
+            return code
+    return _UNKNOWN_FAILURE
 
 
 def _bootstrap_transient_retryable(
@@ -306,21 +377,34 @@ def _bootstrap_transient_retryable(
         }
     )
 
-def _worker_exit_status(exc: BaseException) -> int:
-    """Return a bounded systemd-restart status only for current-source loss.
+def _worker_exit_status(
+    exc: BaseException, *, rollback_proven: bool = False, before_owner: bool = False,
+) -> int:
+    """42 unknown; 43 bounded safe retry; 44 known blocked/reconcile.
 
-    Exit 42 remains terminal/fail-closed.  Exit 43 is deliberately recoverable
-    by the unit's finite StartLimit and causes a fresh process to re-run the
-    full no-order bootstrap against the next ACTIVE MarketSource epoch.
+    A known reason is not permission to restart. In particular a DB connection
+    loss after acquiring the owner may have an unknown transaction outcome.
+    A fresh process must reprove all existing ownership and cursor gates.
     """
+    code = _worker_block_code(exc)
     if isinstance(exc, ClosedRefWaitExpired):
         return 43
-    if isinstance(exc, R06PublishedEntryBlocked) and _worker_block_code(exc) in {
-        "R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT",
-        "R06_SOURCE_EPOCH_UNAVAILABLE",
-    }:
+    if (isinstance(exc, R06PublishedEntryBlocked)
+            and code in _RETRYABLE_WORKER_REASONS):
         return 43
-    return 42
+    if (isinstance(exc, (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected))
+            and rollback_proven):
+        return 43
+    if (isinstance(exc, psycopg.Error) and before_owner
+            and exc.sqlstate in _CONNECT_RETRY_SQLSTATES):
+        return 43
+    return 42 if code == _UNKNOWN_FAILURE else 44
+
+
+def _connections_idle(*connections: Any) -> bool:
+    return all(getattr(getattr(c, "info", None), "transaction_status", None)
+               == psycopg.pq.TransactionStatus.IDLE for c in connections)
+
 
 
 def _bundles(connection: Any) -> tuple[Any, ...]:
@@ -489,6 +573,7 @@ def _locked_dispatch_at(
     existing lock order (checkpoint, then source row). The outer writer
     transaction owns this lock through both scopes' commit or rollback.
     """
+    source_lock_started = time.monotonic()
     row = writer.execute(
         "SELECT state,producer_release_commit,ended_at,last_accepted_at "
         "FROM analytics.native_public_trade_source_sessions "
@@ -506,7 +591,15 @@ def _locked_dispatch_at(
             or not timedelta(seconds=-2)
                 <= observed - row[3].astimezone(UTC) <= timedelta(seconds=30)):
         raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT")
-    _require_current_dispatch_pin(pin, source=source, at=observed)
+    try:
+        _require_current_dispatch_pin(pin, source=source, at=observed)
+    except DispatchPinExpired:
+        print("R06_DISPATCH_SOURCE_LOCK_TIMING " + json.dumps({
+            "publication_id": pin.publication_id,
+            "source_session_id": pin.source_session_id,
+            "source_lock_and_clock_ms": round((time.monotonic()-source_lock_started)*1000, 3),
+        }, sort_keys=True), flush=True)
+        raise
     return observed
 
 
@@ -517,12 +610,14 @@ def _observe_one(
 ) -> int:
     _require_publication_wait_budget(publication_wait_deadline)
     name = bundle.card.strategy_id
+    checkpoint_lock_started = time.monotonic()
     saved = writer.execute(
         "SELECT causal_state,last_publication_id,bootstrap_source_at FROM "
         "strategy_entry.p90_scoped_native_consumer_checkpoints "
         "WHERE strategy_id=%s AND strategy_version=%s AND source_session_id=%s FOR UPDATE",
         (name, VERSION, pin.source_session_id),
     ).fetchone()
+    checkpoint_lock_ms = round((time.monotonic()-checkpoint_lock_started)*1000, 3)
     if saved is None or not isinstance(saved[0], dict):
         raise R06PublishedEntryBlocked("R06_DURABLE_ENTRY_CAUSAL_STATE_MISSING")
     stored = saved[0]
@@ -616,7 +711,15 @@ def _observe_one(
     _require_publication_wait_budget(publication_wait_deadline)
     # Sample time only after the row is locked; the existing dispatcher
     # re-locks the same row and checks the original TTLs and exact lineage.
-    dispatch_at = _locked_dispatch_at(writer, pin=pin, source=source, at=at)
+    try:
+        dispatch_at = _locked_dispatch_at(writer, pin=pin, source=source, at=at)
+    except DispatchPinExpired:
+        print("R06_DISPATCH_SCOPE_TIMING " + json.dumps({
+            "publication_id": pin.publication_id, "strategy_id": name,
+            "checkpoint_lock_ms": checkpoint_lock_ms,
+            "pre_dispatch_scope_ms": round((time.monotonic()-checkpoint_lock_started)*1000, 3),
+        }, sort_keys=True), flush=True)
+        raise
     fresh = dispatch_at
     _require_publication_wait_budget(publication_wait_deadline)
     try:
@@ -871,6 +974,46 @@ def _failure_origin(exc: BaseException) -> list[dict[str, object]]:
     return frames[-8:]
 
 
+
+def _terminate_worker(
+    exc: BaseException, *, stage: str, write_status: Callable[..., None] | None,
+    rollback_proven: bool = False, before_owner: bool = False,
+    evidence: dict[str, object] | None = None,
+) -> NoReturn:
+    """Always leave a durable journal reason, even if status publication fails."""
+    code = _worker_block_code(exc)
+    status = _worker_exit_status(exc, rollback_proven=rollback_proven, before_owner=before_owner)
+    disposition = {42: "UNKNOWN", 43: "BOUNDED_RESTART", 44: "KNOWN_BLOCKED"}[status]
+    detail = {
+        "reason_code": code, "exception_type": type(exc).__name__,
+        "failure_stage": stage, "failure_origin": _failure_origin(exc),
+        "exit_status": status, "recovery_disposition": disposition,
+        "rollback_proven": rollback_proven, "before_owner": before_owner,
+        "financial_ready": False,
+    }
+    print("R06_WORKER_FAILURE " + json.dumps(detail, sort_keys=True), flush=True)
+    if write_status is not None:
+        try:
+            write_status(
+                state="BLOCKED", epoch_id=None, active_bundles=(), symbols=FIVE,
+                fact_source_id=_SOURCE,
+                reason="R06_PG_ONLY_BLOCKED:"+type(exc).__name__+":"+code,
+                sensor_status={"native_pg_delivery_scope": "R06_BLOCKED_NO_ORDERS",
+                               **(evidence or {}), **detail},
+            )
+        except Exception as status_error:
+            # Never let a status I/O exception erase the original reason or
+            # turn a known blocker into an unbounded process restart.
+            status = 42 if status == 42 else 44
+            print("R06_WORKER_STATUS_WRITE_FAILED " + json.dumps({
+                "reason_code": _worker_block_code(status_error),
+                "exception_type": type(status_error).__name__,
+                "original_reason_code": code, "failure_stage": stage,
+                "exit_status": status,
+            }, sort_keys=True), flush=True)
+    raise SystemExit(status) from exc
+
+
 def _confirmed_terminal_gap(reader: Any, session: str, producer: str) -> bool:
     """Only a proved immutable old GAP can reset the local decision epoch.
 
@@ -913,13 +1056,17 @@ def run_pg_only(
     write_status: Callable[..., None],
 ) -> None:
     """Explicitly gated same-unit replacement; no worker/Exchange network."""
-    if (
-        os.environ.get("CRIPTA_R06_PG_ONLY") != "ENABLED"
-        or not isinstance(loaded_commit,str) or len(loaded_commit) != 40
-        or any(c not in "0123456789abcdef" for c in loaded_commit)
-    ):
-        raise R06PublishedEntryBlocked("R06_PG_ONLY_OPERATOR_GATE_OR_RELEASE_INVALID")
-    _require_exclusive_systemd_owner()
+    try:
+        if (
+            os.environ.get("CRIPTA_R06_PG_ONLY") != "ENABLED"
+            or not isinstance(loaded_commit,str) or len(loaded_commit) != 40
+            or any(c not in "0123456789abcdef" for c in loaded_commit)
+        ):
+            raise R06PublishedEntryBlocked("R06_PG_ONLY_OPERATOR_GATE_OR_RELEASE_INVALID")
+        _require_exclusive_systemd_owner()
+    except Exception as exc:
+        # Unverified actor must not write the authorized owner's status.
+        _terminate_worker(exc, stage="OWNER_IDENTITY", write_status=None)
     stopping = False
     def stop(_sig: int, _frame: Any) -> None:
         nonlocal stopping
@@ -936,9 +1083,11 @@ def run_pg_only(
         recoveries.append(now)
         return True
 
+    owner_attempted = False
     try:
         with psycopg.connect(dsn,autocommit=True,connect_timeout=5) as writer, \
              psycopg.connect(dsn,autocommit=True,connect_timeout=5) as reader:
+            owner_attempted = True
             if writer.execute(
                 "SELECT pg_try_advisory_lock(hashtext('R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))"
             ).fetchone() != (True,):
@@ -951,16 +1100,10 @@ def run_pg_only(
                 ):
                     return
     except Exception as exc:
-        write_status(
-            state="BLOCKED", epoch_id=None, active_bundles=(), symbols=FIVE,
-            fact_source_id=_SOURCE,
-            reason="R06_PG_ONLY_BLOCKED:"+type(exc).__name__+":"+_worker_block_code(exc),
-            sensor_status={"native_pg_delivery_scope":"R06_BLOCKED_NO_ORDERS",
-                           "financial_ready":False,
-                           "failure_stage":"OWNER_CONNECTION_OR_EPOCH_RECOVERY",
-                           "failure_origin":_failure_origin(exc)},
+        _terminate_worker(
+            exc, stage="OWNER_CONNECTION_OR_EPOCH_RECOVERY", write_status=write_status,
+            before_owner=not owner_attempted,
         )
-        raise SystemExit(_worker_exit_status(exc)) from exc
 
 
 def _run_pg_only_cycle(
@@ -984,6 +1127,7 @@ def _run_pg_only_cycle(
     publication_wait_evidence: dict[str, object] | None = None
     accepted_epoch: str | None = None
     accepted_producer: str | None = None
+    expired_pin: dict[str, object] | None = None
     stage = "PLAN_SCOPE"
     try:
         stage = "PLAN_SCOPE"
@@ -995,7 +1139,6 @@ def _run_pg_only_cycle(
         )
         prior_pub = 0
         pin_retry_started: float | None = None
-        expired_pin: dict[str, object] | None = None
         last_status = 0.0
         first_cursor_accepted = False
         last_closed_recovery: dict[str, object] | None = None
@@ -1016,6 +1159,7 @@ def _run_pg_only_cycle(
                 if tuple(_exact_scope_identity(b) for b in _bundles(db)) != original_scope:
                     raise R06PublishedEntryBlocked("R06_ACTIVATION_OR_PLAN_IDENTITY_DRIFT")
             stage = "SOURCE_PIN"
+            pin_read_started = time.monotonic()
             try:
                 _require_publication_wait_budget(publication_wait_deadline)
                 pin, history, commits = _one_pin(
@@ -1179,6 +1323,7 @@ def _run_pg_only_cycle(
                 )
             if first_cursor_accepted and accepted_epoch is not None and pin.source_session_id != accepted_epoch:
                 raise R06PublishedEntryBlocked("R06_PUBLISHED_NATIVE_SOURCE_NOT_CURRENT")
+            pin_read_ms = round((time.monotonic() - pin_read_started) * 1000, 3)
             recovered = closed_wait.recovered(pin, now=time.monotonic())
             if recovered is not None:
                 last_closed_recovery = {
@@ -1186,10 +1331,12 @@ def _run_pg_only_cycle(
                 }
                 _log_closed_ref("WAIT_RECOVERED", last_closed_recovery)
             stage = "CHECKPOINT_READ"
+            checkpoint_read_started = time.monotonic()
             with _publication_wait_lookup(writer, publication_wait_deadline) as db:
                 checkpoints = _checkpoints(
                     db,pin=pin,allow_new_epoch=not first_cursor_accepted,
                 )
+            checkpoint_read_ms = round((time.monotonic() - checkpoint_read_started) * 1000, 3)
             _require_publication_wait_budget(publication_wait_deadline)
             if publication_wait_deadline is not None and (
                 not checkpoints or any(r[3] != loaded_commit for r in checkpoints)
@@ -1287,6 +1434,7 @@ def _run_pg_only_cycle(
                 time.sleep(0.15)
                 continue
             stage = "PROCESS_PUBLICATION"
+            dispatch_started = time.monotonic()
             try:
                 _require_publication_wait_budget(publication_wait_deadline)
                 signals, blocked = _process_publication(
@@ -1307,6 +1455,14 @@ def _run_pg_only_cycle(
                 expired_pin = exc.evidence
                 print("R06_DISPATCH_PIN_EXPIRED " + json.dumps(
                     exc.evidence, sort_keys=True), flush=True)
+                print("R06_DISPATCH_TIMING " + json.dumps({
+                    "publication_id": pin.publication_id,
+                    "source_session_id": pin.source_session_id,
+                    "pin_read_ms": pin_read_ms, "checkpoint_read_ms": checkpoint_read_ms,
+                    "dispatch_rollback_ms": round((time.monotonic()-dispatch_started)*1000, 3),
+                    "publication_age_seconds": exc.evidence["age_seconds"],
+                    "trading_effect": "NONE",
+                }, sort_keys=True), flush=True)
                 write_status(
                     state="R06_PG_NO_ORDER_DEGRADED", epoch_id=accepted_epoch,
                     active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
@@ -1405,14 +1561,11 @@ def _run_pg_only_cycle(
         if diagnostic is not None:
             _log_closed_ref("WAIT_EXPIRED" if isinstance(exc, ClosedRefWaitExpired)
                             else "STRUCTURAL_FAULT", diagnostic)
-        write_status(
-            state="BLOCKED",epoch_id=None,active_bundles=(),symbols=FIVE,
-            fact_source_id=_SOURCE,
-            reason="R06_PG_ONLY_BLOCKED:"+type(exc).__name__+":"+code,
-            sensor_status={"native_pg_delivery_scope":"R06_BLOCKED_NO_ORDERS",
-                           "closed_ref_diagnostic":diagnostic,
-                           "publication_age_wait":publication_wait_evidence,
-                           "failure_stage":stage, "failure_origin":_failure_origin(exc)},
+        _terminate_worker(
+            exc, stage=stage, write_status=write_status,
+            rollback_proven=_connections_idle(writer, reader),
+            evidence={"closed_ref_diagnostic": diagnostic,
+                      "publication_age_wait": publication_wait_evidence,
+                      "expired_pin": expired_pin},
         )
-        raise SystemExit(_worker_exit_status(exc)) from exc
     return False
