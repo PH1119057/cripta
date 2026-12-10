@@ -30,6 +30,17 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      restore_postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: restore_fixture_bootstrap
+          POSTGRES_PASSWORD: restore-fixture-only
+          POSTGRES_DB: postgres
+        options: >-
+          --health-cmd "pg_isready -U restore_fixture_bootstrap -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       CRIPTA_DISK_AUDIT_TEST_DSN: 'host=127.0.0.1 port=5432 dbname=cripta user=cripta password=audit-fixture-only'
     steps:
@@ -60,3 +71,9 @@ jobs:
               c.execute('CREATE EXTENSION pgstattuple')
           PY
           CRIPTA_DISK_AUDIT_EXPECT_EXTENSION=1 python -m pytest -q tests/maintenance/disk_housekeeping -k pg16
+
+      - name: Restore backup candidate into independent disposable PostgreSQL 16
+        env:
+          CRIPTA_BACKUP_FIXTURE_SOURCE: ${{ job.services.postgres.id }}
+          CRIPTA_BACKUP_FIXTURE_DEST: ${{ job.services.restore_postgres.id }}
+        run: python -m pytest -q tests/maintenance/disk_housekeeping/test_system_backup_candidate.py -k pg16_restore
