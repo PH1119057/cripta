@@ -5973,6 +5973,133 @@ def _capture_binding_behavior(
 
 
 
+
+def _ordinary_successor_admission_owner(component: object) -> bool:
+    return (isinstance(component, str) and component in _OWNERS
+            and component not in _TRADING_ENTRY_OWNERS
+            and component not in _RESEARCH_OWNERS
+            and component not in _SUCCESSOR_ADDITIONAL_SOURCES)
+
+
+def _ordinary_successor_request(raw: bytes) -> dict[str, Any]:
+    """Typed ordinary request; no arbitrary target, path or behavior adapter."""
+    row = json.loads(raw)
+    fields = {"source_commit": 40, "baseline_commit": 40,
+              "dependency_digest": 64, "prior_manifest_sha256": 64,
+              "prior_unit_sha256": 64, "prior_binding_main": 40,
+              "prior_binding_request_sha256": 64}
+    _need(len(raw) <= 4096 and isinstance(row, dict)
+          and set(row) == {"schema_version", "operation", "component", *fields}
+          and type(row["schema_version"]) is int and row["schema_version"] == 6
+          and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
+          and _ordinary_successor_admission_owner(row["component"]),
+          "SUCCESSOR_ORDINARY_REQUEST")
+    for key, length in fields.items():
+        _need(isinstance(row[key], str)
+              and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[key]) is not None,
+              "SUCCESSOR_IDENTITY")
+    _need(row["source_commit"] != row["baseline_commit"], "SUCCESSOR_SAME_SOURCE")
+    return row
+
+
+def _ordinary_successor_prior_acceptance(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, prior_manifest: bytes, prior_unit: bytes,
+) -> dict[str, Any]:
+    """Attest the predecessor's accepted root-owned ledger and rollback bytes.
+
+    Only exact reviewed requests and fixed journal locations are selectable.
+    A prepared or interrupted generation is never a rollback predecessor.
+    """
+    from component_release_host import _protected
+
+    main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
+    _need(_ordinary_successor_admission_owner(plan["component"])
+          and re.fullmatch(r"[a-f0-9]{40}", main) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", key) is not None
+          and dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+          "SUCCESSOR_PRIOR_ACCEPTANCE_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    manifest = json.loads(prior_manifest)
+    mode = manifest.get("rollback")
+    _need(mode in ("CURRENT_SYSTEM_RESTART", "SEALED_PREDECESSOR"),
+          "SUCCESSOR_PRIOR_ACCEPTANCE_MODE")
+    if mode == "CURRENT_SYSTEM_RESTART":
+        members = [member for member in _binding_members(raw) if dep.digest(member) == key]
+        _need(len(members) == 1, "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
+        old = parse_binding_request(members[0])
+        prefix, phase = "dependency-bind-", "ADMISSION"
+    else:
+        # The ordinary successor activation selector is the same fixed schema
+        # and binds the exact earlier preparation request and receipt.
+        selection = json.loads(raw)
+        _need(dep.digest(raw) == key and isinstance(selection, dict)
+              and set(selection) == {"schema_version", "operation", "component",
+                                    "prepare_commit", "prepare_request_sha256",
+                                    "prepare_receipt_sha256"}
+              and type(selection["schema_version"]) is int and selection["schema_version"] == 6
+              and selection["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
+              and selection["component"] == plan["component"], "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
+        for name, length in (("prepare_commit", 40), ("prepare_request_sha256", 64),
+                             ("prepare_receipt_sha256", 64)):
+            _need(isinstance(selection[name], str)
+                  and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", selection[name]) is not None,
+                  "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
+        prepare_commit = selection["prepare_commit"]
+        git_bytes("merge-base", "--is-ancestor", prepare_commit, main)
+        prepared = git_bytes("show", prepare_commit + ":" + _REQUEST)
+        _need(dep.digest(prepared) == selection["prepare_request_sha256"],
+              "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
+        old = _ordinary_successor_request(prepared)
+        prefix, phase = "successor-activation-", "SUCCESSOR_ADMISSION"
+    _need(old["component"] == plan["component"]
+          and old["source_commit"] == plan["baseline_commit"]
+          and old["dependency_digest"] == plan["dependency_digest"],
+          "SUCCESSOR_PRIOR_REQUEST_SCOPE")
+    journal = state_root / (prefix + key + ".jsonl")
+    backup = backup_root / (prefix + key)
+    _protected(journal)
+    _protected(backup, directory=True)
+    _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_PRIOR_JOURNAL_BOUNDS")
+    raw_journal = journal.read_bytes()
+    events = [json.loads(line) for line in raw_journal.splitlines()]
+    _need(len(events) >= 2 and all(isinstance(row, dict) for row in events),
+          "SUCCESSOR_PRIOR_JOURNAL")
+    first, last = events[0], events[-1]
+    _need(first.get("phase") == phase and first.get("reviewed_main") == main
+          and first.get("request_sha256") == key
+          and first.get("manifest_sha256") == dep.digest(prior_manifest)
+          and first.get("backup") == str(backup)
+          and last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED",
+          "SUCCESSOR_PRIOR_NOT_ACCEPTED")
+    for name, data in (("manifest.json", prior_manifest), ("candidate.service", prior_unit)):
+        _protected(backup / name)
+        _need((backup / name).read_bytes() == data, "SUCCESSOR_PRIOR_BACKUP_DRIFT")
+    if mode == "SEALED_PREDECESSOR":
+        _need(first.get("prepare_request_sha256") == selection["prepare_request_sha256"],
+              "SUCCESSOR_PRIOR_PREPARATION_DRIFT")
+        receipt = backup / "preparation.json"
+        _protected(receipt)
+        _need(dep.digest(receipt.read_bytes()) == selection["prepare_receipt_sha256"],
+              "SUCCESSOR_PRIOR_PREPARATION_DRIFT")
+        evidence = last.get("evidence", {})
+        _need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True
+              and evidence.get("neighbors_unchanged") is True, "SUCCESSOR_PRIOR_NOT_ACCEPTED")
+    else:
+        evidence = last
+        _need(last.get("neighbors_unchanged") is True, "SUCCESSOR_PRIOR_NOT_ACCEPTED")
+    _need(evidence.get("source_commit") == plan["baseline_commit"]
+          and evidence.get("dependency_digest") == plan["dependency_digest"],
+          "SUCCESSOR_PRIOR_ACCEPTED_SCOPE")
+    return {"mode": "COMPONENT_IMMUTABLE_REFERENCE", "component": plan["component"],
+            "prior_commit": plan["baseline_commit"],
+            "prior_manifest_sha256": dep.digest(prior_manifest),
+            "prior_unit_sha256": dep.digest(prior_unit),
+            "prior_request_sha256": key, "prior_journal_sha256": dep.digest(raw_journal)}
+
+
 def _ordinary_successor_live(
     owner: BindingOwner, root: Path, dependency: Path, expected: bytes, template: bytes,
 ) -> int:

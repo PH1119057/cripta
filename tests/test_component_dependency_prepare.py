@@ -543,6 +543,79 @@ def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monke
         accept(True)
 
 
+def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monkeypatch):
+    baseline, commit, main, prior_main = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    digest = "e" * 64
+    component = "BYBIT_LATENCY"
+    unit = b"sealed unit"
+    manifest = stage.dep.canonical({"rollback": "CURRENT_SYSTEM_RESTART"})
+    previous = stage.dep.canonical({
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+        "component": component, "dependency_digest": digest,
+        "source_commit": baseline, "source_sha256": "f" * 64,
+    })
+    key = stage.dep.digest(previous)
+    plan = {
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": component,
+        "source_commit": commit, "baseline_commit": baseline, "dependency_digest": digest,
+        "prior_binding_main": prior_main, "prior_binding_request_sha256": key,
+        "prior_manifest_sha256": stage.dep.digest(manifest),
+        "prior_unit_sha256": stage.dep.digest(unit),
+    }
+    assert stage._ordinary_successor_request(stage.dep.canonical(plan)) == plan
+    for wrong in ("ENTRY_MAIN", "EXIT", "JOB_RUNNER", "RUNTIME_RECOVERY_SUPERVISOR"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+            stage._ordinary_successor_request(stage.dep.canonical({**plan, "component": wrong}))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._ordinary_successor_request(stage.dep.canonical({**plan, "unit": "foreign.service"}))
+    state, backups = tmp_path / "state", tmp_path / "backups"
+    state.mkdir()
+    backups.mkdir()
+    backup = backups / ("dependency-bind-" + key)
+    backup.mkdir()
+    (backup / "manifest.json").write_bytes(manifest)
+    (backup / "candidate.service").write_bytes(unit)
+    journal = state / ("dependency-bind-" + key + ".jsonl")
+    first = {"phase": "ADMISSION", "reviewed_main": prior_main, "request_sha256": key,
+             "manifest_sha256": stage.dep.digest(manifest), "backup": str(backup)}
+    last = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": baseline,
+            "dependency_digest": digest, "neighbors_unchanged": True}
+
+    def write_journal(final):
+        journal.write_bytes(stage.dep.canonical(first) + b"\n" + stage.dep.canonical(final) + b"\n")
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", prior_main, main)
+            return b""
+        assert args == ("show", prior_main + ":" + stage._REQUEST)
+        return previous
+
+    def protected(path, *, directory=False):
+        assert not path.is_symlink() and (path.is_dir() if directory else path.is_file())
+
+    monkeypatch.setattr(host, "_protected", protected)
+    write_journal(last)
+
+    def verify():
+        return stage._ordinary_successor_prior_acceptance(
+            plan, reviewed_main=main, git_bytes=git, state_root=state, backup_root=backups,
+            prior_manifest=manifest, prior_unit=unit,
+        )
+
+    assert verify()["prior_journal_sha256"] == stage.dep.digest(journal.read_bytes())
+    write_journal({**last, "phase": "COMPONENT_RUNTIME_BEHAVIOR_PENDING"})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_NOT_ACCEPTED"):
+        verify()
+    write_journal({**last, "source_commit": commit})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_ACCEPTED_SCOPE"):
+        verify()
+    write_journal(last)
+    (backup / "candidate.service").write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_BACKUP_DRIFT"):
+        verify()
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",
