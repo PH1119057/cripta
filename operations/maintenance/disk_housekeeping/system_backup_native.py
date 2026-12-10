@@ -163,10 +163,13 @@ class NativeTarget:
                     proc.terminate()
                     proc.wait(timeout=15)
 
-    def run(self, argv: list[str], *, native=True, stdin=None) -> bytes:
+    def run(self, argv: list[str], *, native=True, stdin=None,
+            sample: Callable[[], None] | None = None) -> bytes:
         with self.process(argv, native=native, stdin=stdin) as proc:
             while True:
                 self.check()
+                if sample is not None:
+                    sample()
                 try:
                     out, _ = proc.communicate(timeout=0.25)
                     break
@@ -575,6 +578,135 @@ def scoped_dump_args(inventory: tuple[tuple[str, str], ...],
             for x in sorted(set(inventory)-set(scope))]
 
 
+def scratch_rewrite_measurement(target: NativeTarget, dump: Path, proof: dict, *,
+                                relation: tuple[str, str],
+                                scope: tuple[tuple[str, str], ...]) -> dict:
+    """Run one physical rewrite in the existing disposable cluster only.
+
+    A logical restore has already compacted the physical input. These measured
+    bytes are a workload sample, NOT a bound for the production bloated heap.
+    The caller must still prove a separately conservative production budget.
+    """
+    B.need(type(target) is NativeTarget and target.server is not None
+           and target.scratch.parent == SCRATCH and target.scratch.resolve() == target.scratch
+           and target.identity() == (10, 'postgres', True), 'HEAP_TRIAL_SCRATCH_IDENTITY')
+    B.need(proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
+           and proof['physical_reclaim_authorized'] is False
+           and relation in scope and set(proof['tables']) == {'.'.join(x) for x in scope},
+           'HEAP_TRIAL_SCOPE')
+    schema, table = R.names(*relation)
+    qualified = f'"{schema}"."{table}"'
+    name = '.'.join(relation)
+    def snapshot():
+        return json.loads(target.query(
+            "SELECT jsonb_build_object('oid',c.oid::bigint,'node',c.relfilenode::bigint,"
+            "'relation_bytes',pg_total_relation_size(c.oid),'lsn',pg_current_wal_insert_lsn()::text,"
+            "'temp_bytes',s.temp_bytes,'temp_files',s.temp_files,"
+            "'database_bytes',pg_database_size(current_database()),"
+            "'version',current_setting('server_version_num')::int,"
+            "'data_directory',current_setting('data_directory'),"
+            "'port',current_setting('port')::int,'local',inet_server_addr() IS NULL,"
+            "'recovery',pg_is_in_recovery(),'role',current_user)"
+            " FROM pg_class c CROSS JOIN pg_stat_database s"
+            f" WHERE c.oid='{qualified}'::regclass AND c.relkind='r'"
+            " AND c.relpersistence='p' AND c.reltablespace=0 AND s.datname=current_database()"))
+    def validate_identity(value):
+        B.need(value['data_directory'] == str(target.scratch/'data')
+               and value['port'] == PORT and value['local'] is True
+               and value['recovery'] is False and value['role'] == 'postgres'
+               and 160000 <= value['version'] < 170000, 'HEAP_TRIAL_SCRATCH_IDENTITY')
+
+    # Capture only allocation metadata, never data or temporary file contents.
+    data = target.scratch/'data'
+    wal = data/'pg_wal'
+    tmp = data/'base'/'pgsql_tmp'
+    def physical_bytes(path: Path) -> int:
+        if not path.exists():
+            return 0
+        total = 0
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_blocks*512
+                else:
+                    B.need(stat.S_ISDIR(st.st_mode), 'HEAP_TRIAL_ALLOCATION_TYPE')
+        return total
+
+    before = snapshot()
+    validate_identity(before)
+    minimum = B.available(target.scratch)
+    initial = minimum
+    wal_before = physical_bytes(wal)
+    wal_peak = wal_before
+    temp_peak = physical_bytes(tmp)
+    samples = 0
+    def sample():
+        nonlocal minimum, wal_peak, temp_peak, samples
+        target.check()
+        minimum = min(minimum, B.available(target.scratch))
+        wal_peak = max(wal_peak, physical_bytes(wal))
+        temp_peak = max(temp_peak, physical_bytes(tmp))
+        samples += 1
+
+    # Separate -c arguments: VACUUM cannot run inside a transaction block.
+    # The same fixed limits and serial maintenance are required for later
+    # production comparison; this command never targets the production socket.
+    started = time.monotonic()
+    target.run(target.args('psql', '--dbname=cripta', '-X', '-qAt', '--set=ON_ERROR_STOP=1',
+                           '-c', "SET lock_timeout='1s'; SET statement_timeout='120s'; "
+                                 "SET maintenance_work_mem='64MB'; SET temp_file_limit='128MB'; "
+                                 "SET max_parallel_maintenance_workers=0",
+                           '-c', f'VACUUM (FULL, ANALYZE) {qualified}',
+                           '-c', 'SELECT pg_stat_force_next_flush()'), sample=sample)
+    elapsed = round(time.monotonic()-started, 3)
+    sample()
+    after = snapshot()
+    validate_identity(after)
+    B.need(before['oid'] == after['oid'] and before['node'] != after['node']
+           and after['temp_bytes'] >= before['temp_bytes']
+           and after['temp_files'] >= before['temp_files'], 'HEAP_TRIAL_RESULT')
+    # LSN arithmetic is exact even when PostgreSQL recycles WAL files.
+    def lsn(value: str) -> int:
+        hi, lo = value.split('/')
+        return (int(hi, 16) << 32) + int(lo, 16)
+    generated = lsn(after['lsn'])-lsn(before['lsn'])
+    B.need(generated > 0 and samples >= 2, 'HEAP_TRIAL_WAL_MEASUREMENT')
+
+    # Recheck every restored table against the archive, then restart and
+    # repeat. This includes same-count changes, not merely the target heap.
+    def preserved():
+        B.need(R.json_sha(target.query(R.CATALOG_SQL)) == proof['catalog_sha256']
+               and R.json_sha(target.query(R.ROLE_SQL)) == proof['roles_sha256'],
+               'HEAP_TRIAL_CATALOG_DRIFT')
+        for item in scope:
+            columns, fingerprint = R.copy_rows(item, target.dump_rows(dump, item))
+            B.need(fingerprint == proof['tables']['.'.join(item)], 'HEAP_TRIAL_ARCHIVE_DRIFT')
+            s, t = R.names(*item)
+            cols = ','.join(f'"{c}"' for c in columns)
+            query = f'COPY (SELECT {cols} FROM "{s}"."{t}") TO STDOUT'
+            B.need(R.fingerprint(target.rows(query)) == fingerprint, 'HEAP_TRIAL_ROW_DRIFT')
+
+    preserved()
+    target.restart()
+    preserved()
+    return {'status': 'SCRATCH_HEAP_REWRITE_MEASURED', 'relation': name,
+            'input': 'LOGICALLY_RESTORED_COMPACT_HEAP', 'before_relation_bytes': before['relation_bytes'],
+            'after_relation_bytes': after['relation_bytes'], 'wal_generated_bytes': generated,
+            'wal_initial_allocated_bytes': wal_before, 'wal_peak_sampled_allocated_bytes': wal_peak,
+            'sort_temp_written_bytes': after['temp_bytes']-before['temp_bytes'],
+            'sort_temp_files': after['temp_files']-before['temp_files'],
+            'sort_temp_peak_sampled_allocated_bytes': temp_peak,
+            'sampled_data_consumption_bytes': initial-minimum, 'sample_count': samples,
+            'elapsed_seconds': elapsed, 'limits': {'lock_ms': 1000, 'statement_ms': 120000,
+                'temp_kib': 131072, 'work_mem_kib': 65536, 'parallel_workers': 0},
+            'catalog_and_rows_preserved': True, 'restart': 'PASS',
+            'production_peak_bound_verified': False, 'physical_reclaim_authorized': False}
+
+
 def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
     """Read-only production capture; all restore SQL stays on isolated Data SSD."""
     require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE, max_seconds=HEAP_SECONDS)
@@ -613,6 +745,9 @@ def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
                 proof = R.restore_scoped(dump, globals_path, target, scope=HEAP_SCOPE,
                                          inventory=inventory, bootstrap=bootstrap,
                                          source_catalog_sha256=catalog, source_roles_sha256=roles)
+                guard.checkpoint('scratch_heap_rewrite')
+                proof['scratch_rewrite'] = scratch_rewrite_measurement(
+                    target, dump, proof, relation=tuple(HEAP_RELATION.split('.')), scope=HEAP_SCOPE)
             B.need(not any(SCRATCH.iterdir()) and source_identity() == (bootstrap, catalog, roles)
                    and heap_source_scope() == inventory
                    and files == {x.name: B.file_receipt(x, deadline=deadline)

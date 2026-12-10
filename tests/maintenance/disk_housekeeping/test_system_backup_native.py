@@ -194,6 +194,20 @@ def test_pg16_native_scratch_restore(monkeypatch):
             assert partial.query('SELECT count(*) FROM evidence.unrelated').strip() == b'0'
             assert scoped['physical_reclaim_authorized'] is False
             assert scoped['full_database_restore'] is False
+            measured = N.scratch_rewrite_measurement(
+                partial, scoped_dump, scoped, relation=('evidence', 'parent'), scope=scope)
+            assert measured['status'] == 'SCRATCH_HEAP_REWRITE_MEASURED'
+            assert measured['wal_generated_bytes'] > 0
+            assert measured['sample_count'] >= 2
+            assert measured['catalog_and_rows_preserved'] is True
+            assert measured['restart'] == 'PASS'
+            assert measured['sort_temp_written_bytes'] >= 0
+            assert measured['production_peak_bound_verified'] is False
+            assert measured['physical_reclaim_authorized'] is False
+            assert query('SELECT count(*) FROM evidence.unrelated').strip() == b'1'
+            with pytest.raises(RuntimeError, match='HEAP_TRIAL_SCOPE'):
+                N.scratch_rewrite_measurement(
+                    partial, scoped_dump, scoped, relation=('evidence', 'unrelated'), scope=scope)
         assert not any(scratch_root.iterdir())
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
