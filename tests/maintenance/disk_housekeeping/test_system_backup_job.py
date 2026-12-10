@@ -239,3 +239,29 @@ def test_budget_requires_actual_evidence_and_conservative_floor():
     with pytest.raises(RuntimeError, match='BACKUP_BUDGET_BELOW_MEASURED_FLOOR'):
         Q.check_budget(value, evidence, database_bytes=1000,
                        previous_archive_bytes=1000, now=NOW)
+
+
+def test_bounded_trial_is_not_physical_peak_proof():
+    value = plan()
+    budget = value['budget']
+    budget['candidate_bytes'] = 1000+2*B.MAX_CONFIG_BYTES
+    budget['margin_bytes'] = Q.MIN_GUARD_MARGIN
+    proof = {
+        'schema_version': 1, 'release': COMMIT, 'request_id': value['request_id'],
+        'observed_utc': NOW.isoformat(), 'method': Q.BOUNDED_METHOD,
+        'source_database_bytes': 1000, 'largest_previous_archive_bytes': 1000,
+        'budget': {key: budget[key] for key in Q.BUDGET},
+        'reserve_bytes': value['reserve_bytes'],
+    }
+    evidence = raw(proof)
+    budget['evidence_sha256'] = Q.sha(evidence)
+    assert budget['scratch_data_bytes'] < 1000
+    assert Q.check_budget(value, evidence, database_bytes=1000,
+                          previous_archive_bytes=1000, now=NOW) == Q.BOUNDED_METHOD
+    budget['margin_bytes'] -= 1
+    proof['budget']['margin_bytes'] = budget['margin_bytes']
+    evidence = raw(proof)
+    budget['evidence_sha256'] = Q.sha(evidence)
+    with pytest.raises(RuntimeError, match='BACKUP_BOUNDED_GUARD_MARGIN'):
+        Q.check_budget(value, evidence, database_bytes=1000,
+                       previous_archive_bytes=1000, now=NOW)

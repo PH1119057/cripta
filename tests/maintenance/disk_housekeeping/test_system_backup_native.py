@@ -258,3 +258,22 @@ def test_inventory_preflight_rejects_symlink(tmp_path):
     path.symlink_to(target)
     with pytest.raises(RuntimeError, match='BACKUP_CONFIG_SYMLINK_REVIEW'):
         N.preflight_inventory(tmp_path, names)
+
+
+def test_space_guard_stops_before_reserved_margin(monkeypatch, tmp_path):
+    samples = iter((14000, 6000, 3999))
+    monkeypatch.setattr(B, 'available', lambda _: next(samples))
+    guard = N.SpaceGuard(tmp_path, peak=11000, reserve=3000, margin=1000)
+    guard.check()
+    with pytest.raises(RuntimeError, match='BACKUP_GUARDED_SPACE_LIMIT'):
+        guard.check()
+    assert guard.evidence() == {
+        'initial_available_bytes': 14000, 'minimum_sampled_available_bytes': 3999,
+        'sampled_consumption_bytes': 10001, 'stop_available_bytes': 4000,
+    }
+
+
+def test_space_guard_uses_fresh_available(monkeypatch, tmp_path):
+    monkeypatch.setattr(B, 'available', lambda _: 13999)
+    with pytest.raises(RuntimeError, match='BACKUP_PEAK_HEADROOM'):
+        N.SpaceGuard(tmp_path, peak=11000, reserve=3000, margin=1000)

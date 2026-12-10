@@ -157,15 +157,19 @@ def available(path: Path) -> int:
 
 
 def run_capture(args: list[str], destination: Path, *, deadline: float,
-                reserve: int) -> None:
+                reserve: int, space_check: Callable[[], None] | None = None) -> None:
     """Fixed caller commands, private output, bounded disk and time."""
     need(reserve >= MIN_RESERVE, 'BACKUP_RESERVE_REQUIRED')
+    if space_check is not None:
+        space_check()
     with destination.open('xb') as output:
         os.fchmod(output.fileno(), 0o600)
         with subprocess.Popen(args, env=ENV, stdin=subprocess.DEVNULL, stdout=output,
                               stderr=subprocess.DEVNULL) as proc:
             try:
                 while proc.poll() is None:
+                    if space_check is not None:
+                        space_check()
                     need(time.monotonic() < deadline, 'BACKUP_DEADLINE')
                     need(available(destination.parent) >= reserve, 'BACKUP_FREE_RESERVE')
                     time.sleep(0.25)
@@ -180,9 +184,12 @@ def run_capture(args: list[str], destination: Path, *, deadline: float,
                         proc.wait(timeout=10)
         output.flush()
         os.fsync(output.fileno())
+    if space_check is not None:
+        space_check()
 
 
-def production_capture(candidate: Path, *, deadline: float, reserve: int) -> None:
+def production_capture(candidate: Path, *, deadline: float, reserve: int,
+                       space_check: Callable[[], None] | None = None) -> None:
     """Called by an authorized native job, never by the advisory monitor."""
     actual = candidate.resolve(strict=True)
     need(os.geteuid() == os.getegid() == 0 and candidate.parent == Path('/proc/self/fd')
@@ -196,14 +203,17 @@ def production_capture(candidate: Path, *, deadline: float, reserve: int) -> Non
     target = ['--host=/var/run/postgresql', '--port=5432', '--username=postgres',
               '--no-password']
     run_capture([*prefix, str(PG/'pg_dump'), *target, '--format=custom', 'cripta'],
-                candidate/'cripta.pgdump', deadline=deadline, reserve=reserve)
+                candidate/'cripta.pgdump', deadline=deadline, reserve=reserve,
+                space_check=space_check)
     run_capture([*prefix, str(PG/'pg_dumpall'), *target, '--globals-only'],
-                candidate/'globals.sql', deadline=deadline, reserve=reserve)
+                candidate/'globals.sql', deadline=deadline, reserve=reserve,
+                space_check=space_check)
     run_capture(['/usr/bin/tar', '--create', '--gzip', '--file=-', '--directory=/',
                  '--exclude=*/cripta_project_trading_3d_202608*.zip',
                  '--exclude=*/аналитика_сигналов_72_часа_202609*.zip',
                  'srv/cripta', 'srv/cripta-share/reports'],
-                candidate/'project.tar.gz', deadline=deadline, reserve=reserve)
+                candidate/'project.tar.gz', deadline=deadline, reserve=reserve,
+                space_check=space_check)
 
 
 def file_receipt(path: Path, *, deadline: float | None = None) -> dict[str, Any]:

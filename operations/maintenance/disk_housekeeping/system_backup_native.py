@@ -74,14 +74,45 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
             *('--setenv='+k+'='+v for k, v in ENV.items()), '--', *argv]
 
 
+class SpaceGuard:
+    """Sample total Data-SSD consumption, including concurrent allocations.
+
+    Margin is reserved for writes between samples and orderly termination.
+    The observed minimum is not a guaranteed instantaneous high-water mark.
+    """
+
+    def __init__(self, path: Path, peak: int, reserve: int, margin: int):
+        self.path = path
+        self.initial = B.available(path)
+        B.need(0 <= margin < peak and self.initial >= peak+reserve,
+               'BACKUP_PEAK_HEADROOM')
+        self.floor = self.initial-peak+margin
+        self.minimum = self.initial
+
+    def check(self) -> None:
+        free = B.available(self.path)
+        self.minimum = min(self.minimum, free)
+        B.need(free >= self.floor, 'BACKUP_GUARDED_SPACE_LIMIT')
+
+    def evidence(self) -> dict[str, int]:
+        return {'initial_available_bytes': self.initial,
+                'minimum_sampled_available_bytes': self.minimum,
+                'sampled_consumption_bytes': self.initial-self.minimum,
+                'stop_available_bytes': self.floor}
+
+
 class NativeTarget:
     def __init__(self, scratch: Path, deadline: float, reserve: int,
-                 *, anchor: tuple[int, int] | None = None):
+                 *, anchor: tuple[int, int] | None = None,
+                 space_guard: SpaceGuard | None = None):
         self.scratch, self.deadline, self.reserve = scratch, deadline, reserve
         self.anchor = anchor
+        self.space_guard = space_guard
         self.server: str | None = None
 
     def check(self) -> int:
+        if self.space_guard is not None:
+            self.space_guard.check()
         if self.anchor is not None:
             parent_fd, child_fd = self.anchor
             B.need(B.directory_matches(self.scratch.parent, parent_fd)
@@ -325,14 +356,19 @@ def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
 
 
 def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
-                       config_root: Path, capture: Callable[[Path], None]) -> Path:
+                       config_root: Path, capture: Callable[[Path], None],
+                       space_guard: SpaceGuard | None = None) -> Path:
     """Private coordinator; production caller must establish the host gates first."""
     preflight_inventory(config_root, required)
     bootstrap, catalog, roles = source_identity()
+    if space_guard is not None:
+        space_guard.check()
     candidate = B.prepare_candidate(
         B.ROOT, config_root, required, capture,
         stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
     )
+    if space_guard is not None:
+        space_guard.check()
     B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
     scratch = SCRATCH/('b-'+uuid4().hex[:8])
     actor = pwd.getpwnam('postgres')
@@ -354,12 +390,15 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
                 os.fchmod(socket_fd, 0o700)
             finally:
                 os.close(socket_fd)
-            target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd))
+            target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd),
+                                  space_guard=space_guard)
             try:
                 target.init()
                 proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
                                            source_catalog_sha256=catalog,
                                            source_roles_sha256=roles)
+                if space_guard is not None:
+                    space_guard.check()
             finally:
                 target.stop()
                 B.need(B.directory_matches(SCRATCH, parent_fd)
@@ -375,6 +414,8 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     proof['generation'] = candidate.name
     proof['verified_at'] = datetime.now(UTC).isoformat()
     proof['scratch_cleanup'] = 'PASS'
+    if space_guard is not None:
+        proof['data_ssd_samples'] = space_guard.evidence()
     receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
     with B.pinned_directory(B.ROOT) as fd:
         st = os.fstat(fd)
@@ -400,14 +441,17 @@ def require_job_scope(*, peak_bytes: int, reserve: int, max_seconds: int) -> Non
 
 
 def _run_locked(required: list[str], *, peak_bytes: int, reserve: int,
-                max_seconds: int) -> Path:
+                max_seconds: int, guard_margin_bytes: int = 0) -> Path:
     """Private entry under the two existing interlocks and exact parent cgroup."""
     require_job_scope(peak_bytes=peak_bytes, reserve=reserve, max_seconds=max_seconds)
     _filesystem_preflight(peak_bytes, reserve)
+    guard = SpaceGuard(B.ROOT, peak_bytes, reserve, guard_margin_bytes)
     deadline = time.monotonic()+max_seconds
     return _execute_rehearsal(
         required, deadline=deadline, reserve=reserve, config_root=Path('/'),
-        capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
+        capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve,
+                                                  space_check=guard.check),
+        space_guard=guard,
     )
 
 
