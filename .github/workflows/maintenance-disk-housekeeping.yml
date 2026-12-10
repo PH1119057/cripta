@@ -33,11 +33,11 @@ jobs:
       restore_postgres:
         image: postgres:16
         env:
-          POSTGRES_USER: restore_fixture_bootstrap
+          POSTGRES_USER: cripta
           POSTGRES_PASSWORD: restore-fixture-only
           POSTGRES_DB: postgres
         options: >-
-          --health-cmd "pg_isready -U restore_fixture_bootstrap -d postgres"
+          --health-cmd "pg_isready -U cripta -d postgres"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10

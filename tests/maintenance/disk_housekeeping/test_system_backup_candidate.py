@@ -139,7 +139,7 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     def docker(container, *args, payload=None):
         result = subprocess.run(
             ['docker', 'exec', '-i', container, *args], input=payload,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=False,
+            capture_output=True, timeout=60, check=False,
         )
         assert result.returncode == 0, result.stderr.decode(errors='replace')[-2000:]
         return result.stdout
@@ -152,7 +152,7 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     owner = 'backup_fixture_owner'
     reader = 'backup_fixture_reader'
     member = 'backup_fixture_member'
-    bootstrap = 'restore_fixture_bootstrap'
+    bootstrap = 'cripta'
     assert query(source, 'cripta', 'postgres', 'SHOW server_version_num').startswith(b'16')
     assert query(target, bootstrap, 'postgres', 'SHOW server_version_num').startswith(b'16')
     query(source, 'cripta', 'postgres', f'CREATE ROLE {owner} NOLOGIN')
@@ -193,9 +193,24 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     assert receipt['rotation_authorized'] is False
     assert query(target, bootstrap, 'postgres',
                  "SELECT count(*) FROM pg_roles WHERE rolname LIKE 'backup_fixture_%'") == b'0'
+    # A fresh cluster must use the original bootstrap identity: PG16 records
+    # GRANTED BY and a different bootstrap cannot reproduce that grantor.
+    # Reconcile precisely the single CREATE for the already-existing role;
+    # preserve every ALTER, membership, grantor and other statement unchanged.
+    for container in (source, target):
+        assert query(container, bootstrap, 'postgres',
+                     "SELECT oid,rolsuper FROM pg_roles WHERE rolname='cripta'") == b'10|t'
+    assert query(target, bootstrap, 'postgres',
+                 "SELECT count(*) FROM pg_roles WHERE oid>=16384") == b'0'
+    globals_raw = (candidate/'globals.sql').read_bytes()
+    duplicate = b'CREATE ROLE cripta;\n'
+    assert globals_raw.splitlines(keepends=True).count(duplicate) == 1
+    restore_globals = b''.join(
+        line for line in globals_raw.splitlines(keepends=True) if line != duplicate
+    )
     docker(target, 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
            '--single-transaction', '-U', bootstrap, '-d', 'postgres',
-           payload=(candidate/'globals.sql').read_bytes())
+           payload=restore_globals)
     query(target, bootstrap, 'postgres', f'CREATE DATABASE {db} OWNER {owner}')
     docker(target, 'pg_restore', '--exit-on-error', '--single-transaction',
            '-U', bootstrap, '-d', db, payload=(candidate/'cripta.pgdump').read_bytes())
@@ -210,9 +225,14 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
         f"SELECT pg_has_role('{member}','{reader}','MEMBER'), "
         f"has_table_privilege('{member}','evidence.child','SELECT'), "
         f"has_table_privilege('{member}','evidence.child','INSERT')",
+        "SELECT r.rolname,m.rolname,g.rolname,a.admin_option,a.inherit_option,a.set_option "
+        "FROM pg_auth_members a JOIN pg_roles r ON r.oid=a.roleid "
+        "JOIN pg_roles m ON m.oid=a.member JOIN pg_roles g ON g.oid=a.grantor "
+        "WHERE r.rolname LIKE 'backup_fixture_%' ORDER BY 1,2,3",
     ]
     expected = [query(source, 'cripta', db, sql) for sql in checks]
-    assert expected[-1] == b't|t|f'
+    assert expected[-2] == b't|t|f'
+    assert expected[-1] == b'backup_fixture_reader|backup_fixture_member|cripta|f|t|t'
     assert [query(target, bootstrap, db, sql) for sql in checks] == expected
     subprocess.run(['docker', 'restart', target], timeout=30, check=True,
                    capture_output=True)
