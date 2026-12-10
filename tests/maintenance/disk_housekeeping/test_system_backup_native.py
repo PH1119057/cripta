@@ -1,6 +1,7 @@
 """Real local native systemd restore rail in disposable CI; no production DSN."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import pwd
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -194,6 +196,20 @@ def test_pg16_native_scratch_restore(monkeypatch):
             assert partial.query('SELECT count(*) FROM evidence.unrelated').strip() == b'0'
             assert scoped['physical_reclaim_authorized'] is False
             assert scoped['full_database_restore'] is False
+            measured = N.scratch_rewrite_measurement(
+                partial, scoped_dump, scoped, relation=('evidence', 'parent'), scope=scope)
+            assert measured['status'] == 'SCRATCH_HEAP_REWRITE_MEASURED'
+            assert measured['wal_generated_bytes'] > 0
+            assert measured['sample_count'] >= 2
+            assert measured['catalog_and_rows_preserved'] is True
+            assert measured['restart'] == 'PASS'
+            assert measured['sort_temp_written_bytes'] >= 0
+            assert measured['production_peak_bound_verified'] is False
+            assert measured['physical_reclaim_authorized'] is False
+            assert query('SELECT count(*) FROM evidence.unrelated').strip() == b'1'
+            with pytest.raises(RuntimeError, match='HEAP_TRIAL_SCOPE'):
+                N.scratch_rewrite_measurement(
+                    partial, scoped_dump, scoped, relation=('evidence', 'unrelated'), scope=scope)
         assert not any(scratch_root.iterdir())
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
@@ -327,3 +343,48 @@ def test_expired_restore_deadline_distinct_from_disk_limit(monkeypatch, tmp_path
     monkeypatch.setattr(B, 'available', lambda _: B.MIN_RESERVE-1)
     with pytest.raises(RuntimeError, match='BACKUP_RESTORE_FREE_RESERVE'):
         target.check()
+
+
+
+@pytest.mark.skipif(os.environ.get('CRIPTA_NATIVE_RESTORE_CI') != '1',
+                    reason='root-owned isolated receipts fixture')
+def test_prior_restore_receipts_reused_without_restore(tmp_path):
+    from operations.maintenance.disk_housekeeping import reclaim_readiness as ready
+
+    assert os.geteuid() == os.getegid() == 0
+    root = tmp_path/'backups'
+    root.mkdir(mode=0o700)
+    stamp = '20261210T051747Z'
+    candidate = root/('.candidate-'+stamp)
+    candidate.mkdir(mode=0o700)
+    archive = {}
+    for name in B.FILES:
+        item = candidate/name
+        item.write_bytes(b'disposable fixture')
+        item.chmod(0o600)
+        archive[name] = B.file_receipt(item)
+    now = datetime.now(UTC)
+    db = {'status': 'DATABASE_RESTORE_VERIFIED', 'generation': candidate.name,
+          'restart': 'PASS', 'scratch_cleanup': 'PASS', 'archive': archive,
+          'production_write': False, 'rotation_authorized': False,
+          'full_server_restore': False, 'tables': {'fixture.table': {}},
+          'verified_at': now.isoformat()}
+    raw = json.dumps(db).encode()
+    db_path = root/('restore-'+stamp+'.json')
+    db_path.write_bytes(raw)
+    db_path.chmod(0o600)
+    files = {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED', 'generation': candidate.name,
+             'archive': archive, 'scratch_cleanup': 'PASS', 'rotation_authorized': False,
+             'full_server_restore': False, 'restored_code_executed': False,
+             'database_receipt_sha256': hashlib.sha256(raw).hexdigest(),
+             'verified_at': now.isoformat()}
+    file_path = root/('files-'+stamp+'.json')
+    file_path.write_text(json.dumps(files))
+    file_path.chmod(0o600)
+    proof = ready.prior_restore_evidence(root, now)
+    assert proof['status'] == 'PRIOR_DB_AND_FILES_RESTORE_RECORDED'
+    assert proof['table_count'] == 1 and proof['authorized'] is False
+    assert proof['archive_hashes_rechecked'] is proof['current_scope_equal'] is False
+    (candidate/'globals.sql').write_bytes(b'drift')
+    assert ready.prior_restore_evidence(root, now)['status'] == (
+        'PRIOR_RESTORE_EVIDENCE_UNAVAILABLE')

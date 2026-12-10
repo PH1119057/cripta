@@ -15,12 +15,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v4')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v5')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
     'disk_housekeeping/readiness_binding.py', 'disk_housekeeping/pg_diagnostics_binding.py',
-    'disk_housekeeping/system_backup_binding.py', 'disk_housekeeping/entrypoint.py',
+    'disk_housekeeping/system_backup_binding.py', 'disk_housekeeping/reclaim_job_binding.py',
+    'disk_housekeeping/entrypoint.py',
 ))
 
 
@@ -63,13 +64,13 @@ from ..release_transaction import (  # noqa: E402
 )
 from ..systemd_timer_adapter import Systemctl  # noqa: E402
 from . import binding as disk_binding  # noqa: E402
-from . import pg_diagnostics_binding, readiness_binding, system_backup_binding  # noqa: E402
+from . import pg_diagnostics_binding, readiness_binding, reclaim_job_binding, system_backup_binding  # noqa: E402
 from .binding import ROOT  # noqa: E402
 
 UNIT_DIR = Path('/etc/systemd/system')
 BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding,
             'disk_reclaim_pg_diagnostics': pg_diagnostics_binding,
-            'system_backup': system_backup_binding}
+            'system_backup': system_backup_binding, 'disk_reclaim': reclaim_job_binding}
 
 
 def check_config(config: Path, gid: int) -> None:
@@ -143,7 +144,8 @@ def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
             adapter = NewTimerAdapter(binding.policy(stage), UNIT_DIR, manager)
             # Separate persistent operator config, deliberately not removed by
             # rollback of executable units. No job may start at this stage.
-            provision_config(binding.CONFIG, (stage / binding.SETTINGS_FILE).read_bytes())
+            if component != 'disk_reclaim':
+                provision_config(binding.CONFIG, (stage / binding.SETTINGS_FILE).read_bytes())
             return Rail(ROOT, binding.COMPONENT, adapter).install(stage, prepared.manifest)
 
 
@@ -176,6 +178,8 @@ def operate(component: str, action: str, commit: str) -> dict:
         need(action in ('recover', 'rollback'), 'BACKUP_TIMER_AUTHORITY_UNCHANGED')
         # Recovery may restore the original unit; prove its original script still matches.
         system_backup_binding.legacy_script()
+    if component == 'disk_reclaim':
+        need(action in ('recover', 'rollback'), 'MANUAL_SERVICE_NO_TIMER')
     with global_interlock(adapter.transport):
         if action == 'recover':
             # A pending transaction can refer to the target or its baseline.

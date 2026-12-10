@@ -73,6 +73,12 @@ jobs:
           PY
           CRIPTA_DISK_AUDIT_EXPECT_EXTENSION=1 python -m pytest -q tests/maintenance/disk_housekeeping -k pg16
 
+      - name: Production psycopg 3.1.17 compatibility — guarded physical SQL
+        run: |
+          python -m pip install 'psycopg[binary]==3.1.17'
+          CRIPTA_DISK_AUDIT_EXPECT_EXTENSION=1 python -m pytest -q tests/maintenance/disk_housekeeping -k 'pg16_guarded_heap or pg16_combined_binding or pg16_offline_heap'
+          python -m pip install --upgrade 'psycopg[binary]>=3.1,<4'
+
       - name: Restore backup candidate into independent disposable PostgreSQL 16
         env:
           CRIPTA_BACKUP_FIXTURE_SOURCE: ${{ job.services.postgres.id }}
@@ -91,4 +97,5 @@ jobs:
             --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_NATIVE_RESTORE_CI=1 \
             "$(command -v python)" -m pytest -q \
             tests/maintenance/disk_housekeeping/test_system_backup_native.py \
-            tests/maintenance/disk_housekeeping/test_system_backup_job.py
+            tests/maintenance/disk_housekeeping/test_system_backup_job.py \
+            tests/maintenance/disk_housekeeping/test_reclaim_fence.py

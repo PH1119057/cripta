@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -142,6 +143,85 @@ def backup_metadata(root: Path, now: datetime) -> dict[str, Any]:
     return result
 
 
+def prior_restore_evidence(root: Path, now: datetime) -> dict[str, Any]:
+    """Reuse historical terminal receipts without launching another restore.
+
+    This inexpensive metadata read runs on the monitor, not the DDL gate.
+    Exact archive bytes still need rehash under the execution interlock.
+    Neither historical success nor metadata alone grants physical rewrite.
+    """
+    result: dict[str, Any] = {'status': 'NO_MATCHED_RESTORE_RECEIPTS',
+                              'archive_hashes_rechecked': False,
+                              'current_scope_equal': False,
+                              'full_server_restore': False, 'authorized': False}
+    try:
+        for parent in (root.parent, root):
+            st = parent.lstat()
+            if (parent.resolve(strict=True) != parent or not stat.S_ISDIR(st.st_mode)
+                    or st.st_uid != 0 or st.st_mode & 0o022):
+                raise ValueError('RESTORE_RECEIPT_ROOT')
+        stamps = sorted((x.name[8:-5] for x in root.glob('restore-*.json')
+                         if STAMP.fullmatch(x.name[8:-5])), reverse=True)
+        if len(stamps) > 64:
+            raise ValueError('RESTORE_RECEIPT_INVENTORY')
+        if not stamps:
+            return result
+        stamp = stamps[0]
+        path = root/('restore-'+stamp+'.json')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as handle:
+            st = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                    or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600):
+                raise ValueError('RESTORE_RECEIPT_METADATA')
+            raw = handle.read(MAX_JSON+1)
+            after = os.fstat(handle.fileno())
+            if len(raw) > MAX_JSON or (st.st_ino, st.st_size, st.st_mtime_ns) != (
+                    after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError('RESTORE_RECEIPT_DRIFT')
+        db = json.loads(raw)
+        files = protected_json(root/('files-'+stamp+'.json'), 0, MAX_JSON)
+        generation = '.candidate-'+stamp
+        archive = db['archive']
+        names = {'cripta.pgdump', 'globals.sql', 'project.tar.gz', 'configuration.tar.gz'}
+        if (db['status'] != 'DATABASE_RESTORE_VERIFIED'
+                or db['restart'] != 'PASS' or db['scratch_cleanup'] != 'PASS'
+                or db['production_write'] is not False or db['rotation_authorized'] is not False
+                or db['full_server_restore'] is not False
+                or files['status'] != 'ARCHIVE_FILE_RESTORE_VERIFIED'
+                or files['scratch_cleanup'] != 'PASS' or files['rotation_authorized'] is not False
+                or files['full_server_restore'] is not False
+                or files['restored_code_executed'] is not False
+                or db['generation'] != generation or files['generation'] != generation
+                or files['database_receipt_sha256'] != hashlib.sha256(raw).hexdigest()
+                or files['archive'] != archive or set(archive) != names
+                or not 0 < len(db['tables']) <= 1024):
+            raise ValueError('RESTORE_RECEIPT_CONTRACT')
+        db_at = datetime.fromisoformat(db['verified_at'])
+        files_at = datetime.fromisoformat(files['verified_at'])
+        if not db_at <= files_at <= now:
+            raise ValueError('RESTORE_RECEIPT_CLOCK')
+        candidate = root/generation
+        st = candidate.lstat()
+        if (candidate.resolve(strict=True) != candidate or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != 0 or st.st_gid != 0 or stat.S_IMODE(st.st_mode) != 0o700):
+            raise ValueError('RESTORE_CANDIDATE_IDENTITY')
+        for name, receipt in archive.items():
+            st = (candidate/name).lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_gid != 0
+                    or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600
+                    or type(receipt['bytes']) is not int or not 0 < receipt['bytes'] == st.st_size
+                    or re.fullmatch(r'[0-9a-f]{64}', receipt['sha256']) is None):
+                raise ValueError('RESTORE_ARCHIVE_METADATA_DRIFT')
+        result.update(status='PRIOR_DB_AND_FILES_RESTORE_RECORDED',
+                      generation=generation, table_count=len(db['tables']),
+                      database_verified_at=db['verified_at'], files_verified_at=files['verified_at'],
+                      database_receipt_sha256=hashlib.sha256(raw).hexdigest())
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        result.update(status='PRIOR_RESTORE_EVIDENCE_UNAVAILABLE', reason=type(exc).__name__)
+    return result
+
+
 def read_pg_reports() -> dict[str, Any]:
     uid = pwd.getpwnam('postgres').pw_uid
     fd = os.open(PG_STATE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -179,10 +259,12 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
         sample = {}
     signal = reclaim_cycle.request(sample, cfg, root, now)
     backup = backup_metadata(BACKUPS, now)
+    prior_restore = prior_restore_evidence(BACKUPS, now)
     result: dict[str, Any] = {
         'schema_version': 1, 'utc': now.isoformat(), 'mode': 'READ_ONLY_RECLAIM_READINESS',
         'status': 'CHECK' if check_only else 'SAMPLED', 'authorized': False,
         'signal': signal, 'filesystems': [root, data], 'backup': backup,
+        'prior_restore_evidence': prior_restore,
         'gates': {'BACKUP_RESTORE_PROOF': 'NOT_VERIFIED',
                   'PROTECTED_CONSUMER_PROOF': 'PROVIDER_NOT_BOUND',
                   'SIGNED_ACCOUNT_SAFETY': 'PROVIDER_NOT_BOUND',
@@ -190,6 +272,8 @@ def evaluate(cfg: dict[str, Any], policy: dict[str, Any], previous: dict[str, An
                   'PEAK_WAL_AND_SORT_BUDGET': 'NOT_VERIFIED'},
         'last_diagnostics_attempt_utc': None, 'diagnostic_summary': [],
     }
+    if prior_restore['status'] == 'PRIOR_DB_AND_FILES_RESTORE_RECORDED':
+        result['gates']['BACKUP_RESTORE_PROOF'] = 'PRIOR_RESTORE_RECORDED_CURRENT_SCOPE_REQUIRED'
     if check_only:
         return result
     try:
