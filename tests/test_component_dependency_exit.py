@@ -273,14 +273,14 @@ def test_exit_successor_preparation_routes_under_existing_lock(tmp_path, monkeyp
     assert stage._successor_request(raw) == plan
     with pytest.raises(RuntimeError):
         stage._successor_request(ex.dep.canonical({**plan, "extra_path": "/tmp"}))
-    # Preparation is not activation: the latter remains fail closed until
-    # the Exit-specific rollback and registry acceptance path is wired.
-    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST"):
-        stage._successor_activation_request(ex.dep.canonical({
-            "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
-            "component": "EXIT", "prepare_commit": "a" * 40,
-            "prepare_request_sha256": "a" * 64, "prepare_receipt_sha256": "b" * 64,
-        }))
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "EXIT", "prepare_commit": "a" * 40,
+        "prepare_request_sha256": "a" * 64, "prepare_receipt_sha256": "b" * 64,
+    }
+    assert stage._successor_activation_request(ex.dep.canonical(selection)) == selection
+    with pytest.raises(RuntimeError):
+        stage._successor_activation_request(ex.dep.canonical({**selection, "extra_path": "/tmp"}))
     monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
     import component_release_host as host
 
@@ -298,3 +298,140 @@ def test_exit_successor_preparation_routes_under_existing_lock(tmp_path, monkeyp
     ) == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
     assert prepare.call_count == 1
     assert prepare.call_args.kwargs["dependency"] == dependency
+
+
+def test_exit_activation_routes_exact_preparation_under_existing_lock(tmp_path, monkeypatch):
+    plan, _, _, _, _ = successor_fixture()
+    prepared = ex.dep.canonical(plan)
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "EXIT", "prepare_commit": "a" * 40,
+        "prepare_request_sha256": ex.dep.digest(prepared), "prepare_receipt_sha256": "b" * 64,
+    }
+    raw = ex.dep.canonical(selection)
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    import component_release_host as host
+
+    monkeypatch.setattr(host, "_protected", Mock())
+    lock = tmp_path / "lock"
+    lock.touch()
+    dependency = tmp_path / "dependency"
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=dependency))
+    monkeypatch.setattr(stage, "_selected_successor_preparation", Mock(
+        return_value=(selection, prepared),
+    ))
+    activate = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(stage, "_activate_exit_successor_locked", activate)
+    assert stage.bind_dependency(
+        raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+    ) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert activate.call_args.args == (raw, selection, prepared)
+    assert activate.call_args.kwargs["dependency"] == dependency
+
+
+def test_source_only_successor_distinguishes_acceptance_pending_and_rollback():
+    def execute(accept, reconcile=None):
+        record = Mock()
+        switch = Mock()
+        args = dict(
+            record=record, verify_admission=Mock(), stop=Mock(), verify_stopped=Mock(),
+            schema=None, select=switch, reload=Mock(), start=Mock(), accept=accept,
+            reconcile=reconcile or Mock(),
+        )
+        return record, switch, args
+
+    record, switch, args = execute(Mock(return_value={"runtime_behavior_verified": True}))
+    assert stage._switch_prepared_successor(**args) == "COMPONENT_RUNTIME_ACCEPTED"
+    assert record.call_args.args == ("COMPONENT_RUNTIME_ACCEPTED",)
+    switch.assert_called_once_with(True)
+    record, switch, args = execute(Mock(return_value={"runtime_behavior_verified": False}))
+    assert stage._switch_prepared_successor(**args) == (
+        "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    )
+    assert record.call_args.args == ("SUCCESSOR_SELECTED_BEHAVIOR_PENDING",)
+    switch.assert_called_once_with(True)
+    record, switch, args = execute(Mock(side_effect=[
+        RuntimeError("failed"), {"runtime_behavior_verified": True},
+    ]))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+        stage._switch_prepared_successor(**args)
+    assert [c.args for c in switch.call_args_list] == [(True,), (False,)]
+    assert record.call_args.args == ("SUCCESSOR_ROLLBACK_VERIFIED",)
+    record, switch, args = execute(Mock(side_effect=[
+        RuntimeError("failed"), {"runtime_behavior_verified": False},
+    ]))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING"):
+        stage._switch_prepared_successor(**args)
+    assert record.call_args.args == ("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING",)
+    record, switch, args = execute(Mock(side_effect=RuntimeError("failed")),
+                                   Mock(side_effect=RuntimeError("unknown outcome")))
+    with pytest.raises(RuntimeError, match="unknown outcome"):
+        stage._switch_prepared_successor(**args)
+    switch.assert_called_once_with(True)
+    args["stop"].assert_called_once()
+
+
+def test_exit_registry_accepts_only_terminal_exact_successor(tmp_path):
+    from component_registry_backfill import (
+        BackfillBlocked, PhysicalMember, ProcessIdentity, exit_successor_selection,
+        inventory_snapshot,
+    )
+
+    plan, _, _, _, _ = successor_fixture()
+    prepared = ex.dep.canonical(plan)
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "EXIT", "prepare_commit": "a" * 40,
+        "prepare_request_sha256": ex.dep.digest(prepared), "prepare_receipt_sha256": "b" * 64,
+    }
+    raw = ex.dep.canonical(selection)
+    key = ex.dep.digest(raw)
+    main = "f" * 40
+    expected = plan["source_commit"], plan["dependency_digest"]
+    process = {"pid": 11, "n_restarts": 0, "pid_start_ticks": "123",
+               "loaded_exit_component_commit": expected[0],
+               "expected_dependency_digest": expected[1]}
+    now = datetime.now(UTC)
+    evidence = {"runtime_behavior_verified": True, "financial_readiness": "NOT_CHECKED_HERE",
+                "real_position_exit": "NOT_EXERCISED", "samples": 3, "seconds": 31,
+                "process": process, "pid": 11}
+    rows = [{"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+             "manifest_sha256": "c" * 64, "prior_pid": 10, "request_sha256": key,
+             "prepare_request_sha256": ex.dep.digest(prepared),
+             "backup": str(tmp_path / ("exit-successor-" + key))}]
+    rows += [{"phase": phase, "at": now.isoformat()} for phase in (
+        "SUCCESSOR_STOP_INTENT", "SUCCESSOR_BINDING_INTENT",
+        "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT",
+    )]
+    rows.append({"phase": "COMPONENT_RUNTIME_ACCEPTED", "at": now.isoformat(),
+                 "source_commit": expected[0], "dependency_digest": expected[1],
+                 "neighbors_unchanged": True, "trading_effect": "NONE", "evidence": evidence})
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "show"
+        return {main: raw, selection["prepare_commit"]: prepared}[args[1].split(":")[0]]
+
+    def read(events):
+        body = b"".join(ex.dep.canonical(row) + b"\n" for row in events)
+        return exit_successor_selection(stage, key, body, expected=expected,
+                                        reviewed_main=main, git_bytes=git_bytes, backup_root=tmp_path)
+
+    accepted = read(rows)
+    assert accepted.plan == plan and accepted.process == process
+    assert inventory_snapshot((PhysicalMember(
+        "EXIT", expected[0], "c" * 64, expected[1], now, key,
+        (ProcessIdentity(ex._UNIT, 11, "123"),), "EXIT_SUCCESSOR_ACCEPTED",
+        accepted.journal_digest,
+    ),))[0]["selection_kind"] == "EXIT_SUCCESSOR_ACCEPTED"
+    for patch in (
+        {"phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"},
+        {"evidence": {**evidence, "runtime_behavior_verified": False}},
+        {"evidence": {**evidence, "seconds": 1}},
+        {"source_commit": "9" * 40}, {"neighbors_unchanged": False},
+        {"evidence": {**evidence, "process": {**process, "n_restarts": 1}}},
+    ):
+        with pytest.raises(BackfillBlocked):
+            read(rows[:-1] + [{**rows[-1], **patch}])

@@ -2749,7 +2749,7 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "ACTIVATE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and (row["component"] == "ENTRY_OBSERVER"
+          and (row["component"] in ("ENTRY_OBSERVER", "EXIT")
                or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
           "SUCCESSOR_ACTIVATION_REQUEST")
     for key, length in fields.items():
@@ -2910,12 +2910,11 @@ def _persist_successor_preparation(
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
 
 
-def _prepare_exit_successor_locked(
+def _exit_successor_inputs(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
-    source_check: Callable[[], None], state_root: Path, backup_root: Path,
-    dependency: Path,
-) -> str:
-    """Use the same preparation lock and receipt, with Exit's historical pins."""
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> tuple[Any, dict[str, Any], Path, bytes, Path, dict[str, bytes], bytes]:
+    """Rebuild the historical predecessor and candidate without staging or switching."""
     from component_release_host import _protected
 
     plan = _successor_request(raw)
@@ -2962,8 +2961,7 @@ def _prepare_exit_successor_locked(
     adapter = _load_exit_binding(reviewed_main, git_bytes, state_root)
     prior_unit = (backup / "candidate.service").read_bytes()
     _need(adapter.binding(prior_plan, (backup / "prior.service").read_bytes()) == prior_unit
-          and dep.digest(prior_unit) == meta.get("unit_sha256")
-          and _unit_file(_EXIT_OWNER.unit_path) == prior_unit,
+          and dep.digest(prior_unit) == meta.get("unit_sha256"),
           "SUCCESSOR_EXIT_PRIOR_UNIT")
     old_root = _COMPONENTS / "exit" / "releases" / plan["baseline_commit"]
     adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
@@ -2974,8 +2972,21 @@ def _prepare_exit_successor_locked(
         plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
         prior_manifest=marker.read_bytes(), prior_unit=prior_unit, dependency=dependency,
     )
+    return adapter, prior_plan, old_root, prior_unit, root, files, candidate
+
+
+def _prepare_exit_successor_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    dependency: Path,
+) -> str:
+    adapter, prior_plan, old_root, prior_unit, root, files, candidate = _exit_successor_inputs(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, dependency=dependency,
+    )
     initial = _binding_unit(_EXIT_OWNER)
-    _need(initial["ActiveState"] == "active" and initial["SubState"] == "running"
+    _need(_unit_file(_EXIT_OWNER.unit_path) == prior_unit
+          and initial["ActiveState"] == "active" and initial["SubState"] == "running"
           and initial["NeedDaemonReload"] == "no"
           and initial["FragmentPath"] == str(_EXIT_OWNER.unit_path)
           and int(initial["MainPID"]) > 0, "SUCCESSOR_EXIT_PRIOR_PROCESS")
@@ -3133,18 +3144,19 @@ def _successor_observation(
 def _switch_prepared_successor(
     *, record: Callable[..., None], verify_admission: Callable[[], None],
     stop: Callable[[], None], verify_stopped: Callable[[], None],
-    schema: Callable[[str], str], select: Callable[[bool], None],
+    schema: Callable[[str], str] | None, select: Callable[[bool], None],
     reload: Callable[[], None], start: Callable[[], None],
     accept: Callable[[bool], dict[str, Any]], reconcile: Callable[[], None],
 ) -> str:
-    """Switch one sealed owner and one reviewed schema delta, under one lock.
+    """Switch one sealed owner and an optional reviewed schema delta, under one lock.
 
     The caller owns the immutable backup and journal. Unknown SQL outcome or
     unavailable journal is not a rollback permit. Reconcile physical unit/job
     state before rolling back a known transition. Never replay a request.
     """
     verify_admission()
-    schema("check_prior")
+    if schema is not None:
+        schema("check_prior")
     stop_attempted = False
     schema_mutation_attempted = False
     schema_committed = False
@@ -3154,10 +3166,11 @@ def _switch_prepared_successor(
         stop_attempted = True
         stop()
         verify_stopped()
-        schema_mutation_attempted = True
-        schema("apply")
-        schema_committed = True
-        schema("check_target")
+        if schema is not None:
+            schema_mutation_attempted = True
+            schema("apply")
+            schema_committed = True
+            schema("check_target")
         record("SUCCESSOR_BINDING_INTENT")
         binding_attempted = True
         select(True)
@@ -3166,6 +3179,9 @@ def _switch_prepared_successor(
         record("SUCCESSOR_START_INTENT")
         start()
         evidence = accept(True)
+        if schema is None and evidence.get("runtime_behavior_verified") is True:
+            record("COMPONENT_RUNTIME_ACCEPTED", evidence=evidence)
+            return "COMPONENT_RUNTIME_ACCEPTED"
         # Liveness/loaded identity is NOT the account recovery acceptance.
         record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence=evidence,
                runtime_behavior_verified=False)
@@ -3181,10 +3197,8 @@ def _switch_prepared_successor(
             raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED") from exc
         # This callback proves no pending manager job and exact known unit bytes.
         reconcile()
-        if schema_committed:
-            schema("check_target")
-        else:
-            schema("check_prior")
+        if schema is not None:
+            schema("check_target" if schema_committed else "check_prior")
         record("SUCCESSOR_ROLLBACK_STOP_INTENT")
         stop()
         verify_stopped()
@@ -3192,6 +3206,7 @@ def _switch_prepared_successor(
             record("SUCCESSOR_ROLLBACK_BINDING_INTENT")
             select(False)
         if schema_committed:
+            assert schema is not None
             schema("reverse")
             schema("check_prior")
         record("SUCCESSOR_ROLLBACK_RELOAD_INTENT")
@@ -3199,6 +3214,9 @@ def _switch_prepared_successor(
         record("SUCCESSOR_ROLLBACK_START_INTENT")
         start()
         evidence = accept(False)
+        if schema is None and evidence.get("runtime_behavior_verified") is not True:
+            record("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING", evidence=evidence)
+            raise RuntimeError("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING") from exc
         record("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence)
         raise RuntimeError("SUCCESSOR_ROLLED_BACK") from exc
 
@@ -3499,6 +3517,199 @@ def _ws_actor_repair_evidence(
     return proof
 
 
+
+def _activate_exit_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Receipt-bound source-only activation on the existing successor actuator."""
+    from component_release_host import (
+        _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _record, _syncdir, _write,
+    )
+
+    adapter, prior_plan, old_root, prior, root, files, candidate = _exit_successor_inputs(
+        prepared, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, dependency=dependency,
+    )
+    owner = _EXIT_OWNER
+    manifest = files["COMPONENT_MANIFEST.json"]
+    target = {**prior_plan, "source_commit": root.name,
+              "source_sha256": json.loads(manifest)["source_sha256"]}
+    _sealed_successor_files(root, files)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    _protected(receipt_path)
+    _need(0 < receipt_path.stat().st_size <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
+    receipt = receipt_path.read_bytes()
+    receipt_pid = json.loads(receipt)["prior_pid"]
+    _verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=manifest, candidate_unit=candidate,
+        prior_pid=receipt_pid,
+    )
+    key = dep.digest(raw)
+    journal = state_root / ("exit-successor-" + key + ".jsonl")
+    backup = backup_root / ("exit-successor-" + key)
+    saved = {"prior.service": prior, "candidate.service": candidate,
+             "manifest.json": manifest, "preparation.json": receipt}
+
+    def neighbors() -> dict[str, Any]:
+        return {"trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+                "cohort": {unit: _neighbor_unit(unit) for unit in _next_monitor_neighbors(owner)}}
+
+    def reconcile() -> None:
+        current = _binding_unit(owner)
+        _need(current["ActiveState"] in ("active", "inactive", "failed")
+              and _unit_file(owner.unit_path) in (prior, candidate)
+              and not any(owner.unit in line.split() for line in
+                          _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "SUCCESSOR_EXIT_OUTCOME_UNKNOWN")
+
+    def stopped() -> None:
+        reconcile()
+        current = _binding_unit(owner)
+        _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
+              "SUCCESSOR_EXIT_STOP_UNVERIFIED")
+
+    def record(phase: str, **details: object) -> None:
+        if phase in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"):
+            details.update(source_commit=root.name, dependency_digest=dependency.name,
+                           neighbors_unchanged=True, trading_effect="NONE")
+        try:
+            _record(journal, phase, **details)
+        except Exception as exc:
+            raise _BindJournalUnavailable("SUCCESSOR_EXIT_JOURNAL_UNAVAILABLE") from exc
+
+    def check_neighbors() -> None:
+        _need(neighbors() == original_neighbors, "SUCCESSOR_EXIT_NEIGHBOR_DRIFT")
+
+    def accept(new: bool) -> dict[str, Any]:
+        expected = candidate if new else prior
+        selected = target if new else prior_plan
+        initial_identity = adapter.loaded(selected, dependency, new=True)
+        evidence = adapter.accept(
+            selected, dependency, new=True, started=started,
+            check_unit=lambda: _unit_file(owner.unit_path) == expected,
+            check_neighbors=check_neighbors,
+        )
+        identity = adapter.loaded(selected, dependency, new=True)
+        _need(identity == initial_identity and evidence["pid"] == identity["pid"]
+              and identity["pid"] != receipt_pid, "SUCCESSOR_EXIT_ACCEPTANCE_PID")
+        check_neighbors()
+        return {**evidence, "process": identity}
+
+    if os.path.lexists(journal):
+        _protected(journal)
+        _protected(backup, directory=True)
+        _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_EXIT_JOURNAL_BOUNDS")
+        body = journal.read_bytes()
+        _need(body.endswith(b"\n"), "SUCCESSOR_EXIT_JOURNAL_INCOMPLETE")
+        events = [json.loads(line) for line in body.splitlines()]
+        _need(len(events) >= 6 and all(isinstance(row, dict) for row in events),
+              "SUCCESSOR_EXIT_JOURNAL")
+        first, last = events[0], events[-1]
+        _need(first.get("phase") == "SUCCESSOR_ADMISSION"
+              and first.get("request_sha256") == key and first.get("backup") == str(backup)
+              and first.get("prepare_request_sha256") == dep.digest(prepared)
+              and first.get("manifest_sha256") == dep.digest(manifest)
+              and first.get("prior_pid") == receipt_pid,
+              "SUCCESSOR_EXIT_ADMISSION_DRIFT")
+        git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
+        _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
+              "SUCCESSOR_EXIT_REQUEST_DRIFT")
+        phases = [row["phase"] for row in events]
+        _need(phases[:5] == ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
+                            "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
+                            "SUCCESSOR_START_INTENT"]
+              and all(p == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING" for p in phases[5:-1])
+              and phases[-1] in ("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", "COMPONENT_RUNTIME_ACCEPTED"),
+              "SUCCESSOR_EXIT_RECONCILIATION_REQUIRED")
+        for name, data in saved.items():
+            _protected(backup / name)
+            _need((backup / name).read_bytes() == data, "SUCCESSOR_EXIT_CHECKPOINT_DRIFT")
+        reconcile()
+        _need(_unit_file(owner.unit_path) == candidate, "SUCCESSOR_EXIT_SELECTED_DRIFT")
+        identity = adapter.loaded(target, dependency, new=True)
+        _need(last.get("source_commit") == root.name
+              and last.get("dependency_digest") == dependency.name
+              and last.get("evidence", {}).get("process") == identity,
+              "SUCCESSOR_EXIT_SELECTED_PROCESS_DRIFT")
+        if phases[-1] == "COMPONENT_RUNTIME_ACCEPTED":
+            return "COMPONENT_ALREADY_ACCEPTED"
+        # A pending external-read result can be observed again, never restarted.
+        original_neighbors = neighbors()
+        started = time.time()
+        source_check()
+        evidence = accept(True)
+        if evidence["runtime_behavior_verified"] is True:
+            record("COMPONENT_RUNTIME_ACCEPTED", evidence=evidence)
+            return "COMPONENT_RUNTIME_ACCEPTED"
+        record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence=evidence,
+               runtime_behavior_verified=False)
+        return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+
+    initial = _binding_unit(owner)
+    _need(int(initial["MainPID"]) == receipt_pid
+          and _unit_file(owner.unit_path) == prior, "SUCCESSOR_EXIT_PRIOR_DRIFT")
+    prior_identity = adapter.loaded(prior_plan, dependency, new=True,
+                                    expected_restarts=int(initial["NRestarts"]))
+    _need(prior_identity["pid"] == receipt_pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    adapter.sample(prior_plan, adapter.read_status(), started=time.time() - 30, previous=0)
+    adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
+    fresh = _fresh_backup()
+    original_neighbors = neighbors()
+    backup.mkdir(mode=0o700)
+    _syncdir(backup_root)
+    for name, data in {**saved, "backup.json": dep.canonical(fresh),
+                       "neighbors.json": dep.canonical(original_neighbors)}.items():
+        _write(backup / name, data, 0, 0o600)
+    _syncdir(backup)
+    _write(journal, dep.canonical({
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
+        "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
+        "manifest_sha256": dep.digest(manifest), "prior_pid": receipt_pid, "backup": str(backup),
+    }) + b"\n", 0, 0o600)
+    _syncdir(state_root)
+
+    def admission() -> None:
+        source_check()
+        reconcile()
+        _need(_binding_unit(owner) == initial and _unit_file(owner.unit_path) == prior
+              and adapter.loaded(prior_plan, dependency, new=True,
+                                 expected_restarts=int(initial["NRestarts"])) == prior_identity,
+              "SUCCESSOR_EXIT_ADMISSION_DRIFT")
+        _sealed_successor_files(root, files)
+        check_neighbors()
+
+    def rollback_admission() -> None:
+        reconcile()
+        if _binding_unit(owner) == initial and _unit_file(owner.unit_path) == prior:
+            record("SUCCESSOR_PRIOR_UNCHANGED", prior_pid=receipt_pid)
+            raise RuntimeError("SUCCESSOR_EXIT_PRIOR_UNCHANGED")
+        adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+        check_neighbors()
+
+    def select(new: bool) -> None:
+        stopped()
+        expected, desired = (prior, candidate) if new else (candidate, prior)
+        if not new and _unit_file(owner.unit_path) == desired:
+            return
+        _binding_replace(owner, expected, desired)
+
+    started = time.time()
+
+    def start() -> None:
+        nonlocal started
+        started = time.time()
+        _ctl("start", owner.unit)
+
+    return _switch_prepared_successor(
+        record=record, verify_admission=admission, stop=lambda: _ctl("stop", owner.unit),
+        verify_stopped=stopped, schema=None, select=select,
+        reload=lambda: _ctl("daemon-reload"), start=start,
+        accept=accept, reconcile=rollback_admission,
+    )
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -3539,6 +3750,12 @@ def activate_sealed_successor(
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
             ))
+        if plan["component"] == "EXIT":
+            return _activate_exit_successor_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            )
         old_owner = _OWNERS[plan["component"]]
         baseline, commit = plan["baseline_commit"], plan["source_commit"]
         old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
