@@ -374,7 +374,10 @@ def test_source_only_successor_distinguishes_acceptance_pending_and_rollback():
 
 def test_exit_registry_accepts_only_terminal_exact_successor(tmp_path):
     from component_registry_backfill import (
-        BackfillBlocked, PhysicalMember, ProcessIdentity, exit_successor_selection,
+        BackfillBlocked,
+        PhysicalMember,
+        ProcessIdentity,
+        exit_successor_selection,
         inventory_snapshot,
     )
 
@@ -416,8 +419,10 @@ def test_exit_registry_accepts_only_terminal_exact_successor(tmp_path):
 
     def read(events):
         body = b"".join(ex.dep.canonical(row) + b"\n" for row in events)
-        return exit_successor_selection(stage, key, body, expected=expected,
-                                        reviewed_main=main, git_bytes=git_bytes, backup_root=tmp_path)
+        return exit_successor_selection(
+            stage, key, body, expected=expected, reviewed_main=main,
+            git_bytes=git_bytes, backup_root=tmp_path,
+        )
 
     accepted = read(rows)
     assert accepted.plan == plan and accepted.process == process
