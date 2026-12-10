@@ -10,10 +10,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from bybit_workbench.market_data import entry_publication_reader as reader
-from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
-from operations.monitoring import r06_entry_publication_shadow_probe as scope
-
 from bybit_workbench.component_compatibility_registry import ActiveSelection
 from bybit_workbench.market_data.entry_publication_reader import (
     EntryPublicationPin,
@@ -31,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def setup(monkeypatch):
+    from bybit_workbench.market_data import entry_publication_reader as reader
+    from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
+    from operations.monitoring import r06_entry_publication_shadow_probe as scope
+
     members = tuple(
         backfill.PhysicalMember(
             name, str(i)*40, str(i)*64, "a"*64, NOW, "b"*64,
