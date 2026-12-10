@@ -381,6 +381,51 @@ def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
     B.need(B.available(B.ROOT) >= peak_bytes+reserve, 'BACKUP_PEAK_HEADROOM')
 
 
+@contextmanager
+def isolated_target(*, deadline: float, reserve: int,
+                    space_guard: SpaceGuard | None = None):
+    """Existing native scratch isolation and cleanup, shared by both proofs."""
+    scratch = SCRATCH/('b-'+uuid4().hex[:8])
+    actor = pwd.getpwnam('postgres')
+    with B.pinned_directory(SCRATCH) as parent_fd:
+        st = os.fstat(parent_fd)
+        B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711,
+               'BACKUP_SCRATCH_SCOPE')
+        os.mkdir(scratch.name, mode=0o700, dir_fd=parent_fd)
+        child_fd = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                           dir_fd=parent_fd)
+        try:
+            os.fchown(child_fd, actor.pw_uid, actor.pw_gid)
+            os.fchmod(child_fd, 0o700)
+            os.mkdir('s', mode=0o700, dir_fd=child_fd)
+            socket_fd = os.open('s', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=child_fd)
+            try:
+                os.fchown(socket_fd, actor.pw_uid, actor.pw_gid)
+                os.fchmod(socket_fd, 0o700)
+            finally:
+                os.close(socket_fd)
+            target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd),
+                                  space_guard=space_guard)
+            try:
+                if space_guard is not None:
+                    space_guard.checkpoint('scratch_restore')
+                target.init()
+                yield target
+                if space_guard is not None:
+                    space_guard.check()
+            finally:
+                target.stop()
+                B.need(B.directory_matches(SCRATCH, parent_fd)
+                       and B.directory_matches(scratch, child_fd)
+                       and not (B.fd_path(child_fd)/'data/postmaster.pid').exists()
+                       and shutil.rmtree.avoids_symlink_attacks, 'BACKUP_RESTORE_STOP_UNKNOWN')
+                shutil.rmtree(scratch.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+        finally:
+            os.close(child_fd)
+
+
 def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
                        config_root: Path, capture: Callable[[Path], None],
                        space_guard: SpaceGuard | None = None,
@@ -409,47 +454,9 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     if space_guard is not None:
         space_guard.checkpoint('candidate_verified')
     B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
-    scratch = SCRATCH/('b-'+uuid4().hex[:8])
-    actor = pwd.getpwnam('postgres')
-    with B.pinned_directory(SCRATCH) as parent_fd:
-        st = os.fstat(parent_fd)
-        B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711,
-               'BACKUP_SCRATCH_SCOPE')
-        os.mkdir(scratch.name, mode=0o700, dir_fd=parent_fd)
-        child_fd = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                           dir_fd=parent_fd)
-        try:
-            os.fchown(child_fd, actor.pw_uid, actor.pw_gid)
-            os.fchmod(child_fd, 0o700)
-            os.mkdir('s', mode=0o700, dir_fd=child_fd)
-            socket_fd = os.open('s', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                dir_fd=child_fd)
-            try:
-                os.fchown(socket_fd, actor.pw_uid, actor.pw_gid)
-                os.fchmod(socket_fd, 0o700)
-            finally:
-                os.close(socket_fd)
-            target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd),
-                                  space_guard=space_guard)
-            try:
-                if space_guard is not None:
-                    space_guard.checkpoint('scratch_restore')
-                target.init()
-                proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
-                                           source_catalog_sha256=catalog,
-                                           source_roles_sha256=roles)
-                if space_guard is not None:
-                    space_guard.check()
-            finally:
-                target.stop()
-                B.need(B.directory_matches(SCRATCH, parent_fd)
-                       and B.directory_matches(scratch, child_fd)
-                       and not (B.fd_path(child_fd)/'data/postmaster.pid').exists()
-                       and shutil.rmtree.avoids_symlink_attacks, 'BACKUP_RESTORE_STOP_UNKNOWN')
-                shutil.rmtree(scratch.name, dir_fd=parent_fd)
-                os.fsync(parent_fd)
-        finally:
-            os.close(child_fd)
+    with isolated_target(deadline=deadline, reserve=reserve, space_guard=space_guard) as target:
+        proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
+                                   source_catalog_sha256=catalog, source_roles_sha256=roles)
     # Publish terminal rehearsal evidence only after independently stopped and
     # removed scratch. This is NOT publication of the backup generation.
     if reuse_candidate is not None:
@@ -508,3 +515,108 @@ def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
     with backup_interlock():
         return _run_locked(required, peak_bytes=peak_bytes, reserve=reserve,
                            max_seconds=max_seconds)
+
+
+
+# First physical-reclaim target only. Whole direct FK children and the
+# transitive outbound FK parent closure, observed and reviewed on #642.
+HEAP_RELATION = 'analytics.market_publications'
+HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
+    HEAP_RELATION, 'analytics.native_public_trade_source_sessions',
+    'identity.market_sources', 'identity.venues', 'mayak_v2.r11_consumer_commit',
+    'strategy_entry.p90_r06_checkpoint_release_bridges',
+    'strategy_entry.p90_r06_financial_promotion_checkpoints',
+    'strategy_entry.p90_r06_fresh_epoch_transitions',
+    'strategy_entry.p90_r06_publication_observations',
+    'strategy_entry.p90_scoped_native_consumer_checkpoints',
+)))
+HEAP_PEAK = 2*1024**3
+HEAP_SECONDS = 1800
+
+
+def heap_source_scope() -> tuple[tuple[str, str], ...]:
+    """Fixed scope; a changed FK closure or excessive size blocks the trial."""
+    query = """WITH RECURSIVE seed(oid) AS (
+        SELECT 'analytics.market_publications'::regclass::oid
+        UNION SELECT conrelid FROM pg_constraint
+        WHERE contype='f' AND confrelid='analytics.market_publications'::regclass
+    ), closure(oid) AS (
+        SELECT oid FROM seed UNION
+        SELECT f.confrelid FROM closure c JOIN pg_constraint f
+        ON f.conrelid=c.oid AND f.contype='f'
+    ) SELECT jsonb_build_object('tables', jsonb_agg(jsonb_build_array(n.nspname,t.relname)
+        ORDER BY n.nspname,t.relname),
+        'physical_bytes', sum(pg_total_relation_size(t.oid)),
+        'ordinary', bool_and(t.relkind='r' AND t.relpersistence='p'
+        AND t.reltablespace=0 AND NOT EXISTS(
+            SELECT 1 FROM pg_inherits h WHERE h.inhrelid=t.oid OR h.inhparent=t.oid)))
+        FROM closure c JOIN pg_class t ON t.oid=c.oid
+        JOIN pg_namespace n ON n.oid=t.relnamespace"""
+    proof = json.loads(source_query(query))
+    B.need(tuple(tuple(x) for x in proof['tables']) == HEAP_SCOPE
+           and proof['ordinary'] is True
+           and type(proof['physical_bytes']) is int
+           and 0 < proof['physical_bytes'] <= 1024**3, 'SCOPED_HEAP_SOURCE_DRIFT')
+    inventory = tuple(R.names(*x) for x in json.loads(source_query(R.TABLE_SQL)))
+    B.need(inventory == tuple(sorted(set(inventory))) and set(HEAP_SCOPE) <= set(inventory)
+           and len(inventory) <= 1024, 'SCOPED_HEAP_INVENTORY')
+    return inventory
+
+
+def scoped_dump_args(inventory: tuple[tuple[str, str], ...],
+                     scope: tuple[tuple[str, str], ...]) -> list[str]:
+    B.need(inventory == tuple(sorted(set(inventory))) and scope == tuple(sorted(set(scope)))
+           and bool(scope) and set(scope) <= set(inventory), 'SCOPED_HEAP_INVENTORY')
+    # One pg_dump transaction: retain schema and roles dependencies, exclude
+    # TABLE DATA outside scope, never dump a whole native/financial history.
+    return ['--exclude-table-data='+'.'.join(R.names(*x))
+            for x in sorted(set(inventory)-set(scope))]
+
+
+def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
+    """Read-only production capture; all restore SQL stays on isolated Data SSD."""
+    require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE, max_seconds=HEAP_SECONDS)
+    B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
+    _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE)
+    guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
+    bootstrap, catalog, roles = source_identity()
+    inventory = heap_source_scope()
+    archive = B.ROOT/('.heap-proof-'+request_id)
+    with B.pinned_directory(B.ROOT) as root_fd:
+        os.mkdir(archive.name, mode=0o700, dir_fd=root_fd)
+        os.fsync(root_fd)
+        with B.pinned_directory(archive) as fd:
+            B.need(B.directory_matches(B.ROOT, root_fd)
+                   and B.directory_matches(archive, fd), 'SCOPED_HEAP_ARCHIVE_DRIFT')
+            private = B.fd_path(fd)
+            dump = private/'cripta.pgdump'
+            globals_path = private/'globals.sql'
+            prefix = ['/usr/sbin/runuser', '-u', 'postgres', '--']
+            args = ['--host=/var/run/postgresql', '--port=5432', '--username=postgres',
+                    '--no-password']
+            guard.checkpoint('scoped_capture')
+            B.run_capture([*prefix, str(B.PG/'pg_dump'), *args, '--format=custom',
+                           *scoped_dump_args(inventory, HEAP_SCOPE), 'cripta'],
+                          dump, deadline=deadline, reserve=B.MIN_RESERVE,
+                          space_check=guard.check)
+            B.run_capture([*prefix, str(B.PG/'pg_dumpall'), *args, '--globals-only'],
+                          globals_path, deadline=deadline, reserve=B.MIN_RESERVE,
+                          space_check=guard.check)
+            files = {x.name: B.file_receipt(x, deadline=deadline) for x in (dump, globals_path)}
+            os.fsync(fd)
+            B.need(source_identity() == (bootstrap, catalog, roles)
+                   and heap_source_scope() == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
+            with isolated_target(deadline=deadline, reserve=B.MIN_RESERVE,
+                                 space_guard=guard) as target:
+                proof = R.restore_scoped(dump, globals_path, target, scope=HEAP_SCOPE,
+                                         inventory=inventory, bootstrap=bootstrap,
+                                         source_catalog_sha256=catalog, source_roles_sha256=roles)
+            B.need(not any(SCRATCH.iterdir()) and source_identity() == (bootstrap, catalog, roles)
+                   and heap_source_scope() == inventory
+                   and files == {x.name: B.file_receipt(x, deadline=deadline)
+                                 for x in (dump, globals_path)}
+                   and B.directory_matches(B.ROOT, root_fd)
+                   and B.directory_matches(archive, fd), 'SCOPED_HEAP_ARCHIVE_DRIFT')
+    return {**proof, 'relation': HEAP_RELATION, 'archive_directory': archive.name,
+            'archive': files, 'scratch_cleanup': 'PASS',
+            'data_ssd_samples': guard.evidence(), 'verified_at': datetime.now(UTC).isoformat()}

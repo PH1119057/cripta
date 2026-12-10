@@ -194,3 +194,56 @@ def _restore_pinned(candidate: Path, generation: str, required: list[str], targe
             'tables': {name: proof for name, (_, proof) in expected.items()},
             'restart': 'PASS', 'production_write': False, 'rotation_authorized': False,
             'full_server_restore': False}
+
+
+
+def restore_scoped(dump: Path, globals_path: Path, target: Target, *,
+                   scope: tuple[tuple[str, str], ...],
+                   inventory: tuple[tuple[str, str], ...],
+                   bootstrap: tuple[int, str, bool],
+                   source_catalog_sha256: str, source_roles_sha256: str) -> dict:
+    """Full schema, exact selected data and two passes. Never a full DB receipt."""
+    B.need(bool(scope) and scope == tuple(sorted(set(scope)))
+           and inventory == tuple(sorted(set(inventory)))
+           and set(scope) <= set(inventory), 'SCOPED_RESTORE_INVENTORY')
+    B.need(dump_tables(target.dump_list(dump)) == scope, 'SCOPED_RESTORE_DATA_SCOPE')
+    with B.open_regular(globals_path) as stream:
+        raw = stream.read(B.MAX_CONFIG_BYTES+1)
+    payload = B.globals_for_fresh_restore(
+        raw, source_bootstrap=bootstrap, target_bootstrap=target.identity(),
+        target_user_role_count=target.fresh_role_count())
+    target.globals(payload)
+    target.restore(dump)
+
+    def verify_catalog() -> None:
+        B.need(json_sha(target.query(CATALOG_SQL)) == source_catalog_sha256
+               and json_sha(target.query(ROLE_SQL)) == source_roles_sha256
+               and tuple(tuple(x) for x in json.loads(target.query(TABLE_SQL))) == inventory,
+               'SCOPED_RESTORE_CATALOG')
+        # Explicitly verify excluded ordinary tables remain empty. A schema
+        # extension/trigger cannot silently enlarge the declared data scope.
+        for schema, table in sorted(set(inventory)-set(scope)):
+            names(schema, table)
+            B.need(target.query(f'SELECT NOT EXISTS(SELECT 1 FROM "{schema}"."{table}")'
+                                ).strip() == b't', 'SCOPED_RESTORE_EXCLUDED_DATA')
+
+    verify_catalog()
+    expected = {}
+    for table in scope:
+        columns, proof = copy_rows(table, target.dump_rows(dump, table))
+        cols = ','.join(f'"{x}"' for x in columns)
+        schema, name = table
+        sql = f'COPY (SELECT {cols} FROM "{schema}"."{name}") TO STDOUT'
+        B.need(fingerprint(target.rows(sql)) == proof, 'SCOPED_RESTORE_ROW_DRIFT')
+        expected['.'.join(table)] = (sql, proof)
+    target.restart()
+    verify_catalog()
+    for sql, proof in expected.values():
+        B.need(fingerprint(target.rows(sql)) == proof, 'SCOPED_RESTORE_RESTART_DRIFT')
+    return {'status': 'SCOPED_HEAP_RESTORE_VERIFIED',
+            'tables': {name: proof for name, (_, proof) in expected.items()},
+            'schema_table_count': len(inventory), 'catalog_sha256': source_catalog_sha256,
+            'roles_sha256': source_roles_sha256, 'restart': 'PASS',
+            'production_write': False, 'rotation_authorized': False,
+            'full_database_restore': False, 'full_server_restore': False,
+            'physical_reclaim_authorized': False}
