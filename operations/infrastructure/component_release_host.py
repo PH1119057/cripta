@@ -756,9 +756,17 @@ class ComponentGenerationJournal:
 
 def _cripta_read(
     root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
-    observer_signed: bool = False,
+    observer_signed: bool = False, sealed_dependency: Path | None = None,
 ) -> str:
     _need(0 < output_limit <= 131072, "READ_OUTPUT_BOUNDS")
+    python = [str(root / ".venv/bin/python"), "-B"]
+    if sealed_dependency is not None:
+        _need(not observer_signed
+              and sealed_dependency.parent == _COMPONENTS / "dependencies"
+              and _DIGEST.fullmatch(sealed_dependency.name) is not None,
+              "SEALED_READ_DEPENDENCY")
+        python = [str(sealed_dependency / "usr/bin/python"), "-B", "-S", "-P"]
+        pythonpath += ":" + str(sealed_dependency / "usr/lib/python3.12/site-packages")
     try:
         result = subprocess.run([
             "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
@@ -767,7 +775,7 @@ def _cripta_read(
             "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
             "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
             "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
+            "PYTHONPATH=" + pythonpath, *python, *args,
         ], capture_output=True, text=True, timeout=45, env=_ENV)
     except subprocess.TimeoutExpired:
         if observer_signed:
@@ -1030,7 +1038,8 @@ def _wait_private_technical(
 
 def _private_recovery_observation(
     root: Path, accounts: tuple[tuple[str, str], ...],
-    generation: tuple[tuple[int, int, int], ...],
+    generation: tuple[tuple[int, int, int], ...], *,
+    sealed_dependency: Path | None = None,
 ) -> dict[str, Any]:
     """Observe the runtime's own DB evidence. Never issue a new Exchange GET."""
     program = """
@@ -1055,7 +1064,10 @@ print(json.dumps(rows))
     args = [[*identity, started] for identity, (_, _, started)
             in zip(accounts, generation, strict=True)]
     try:
-        rows = json.loads(_cripta_read(root, str(root / "src"), ["-c", program, json.dumps(args)]))
+        rows = json.loads(_cripta_read(
+            root, str(root / "src"), ["-c", program, json.dumps(args)],
+            **({"sealed_dependency": sealed_dependency} if sealed_dependency is not None else {}),
+        ))
         _need(isinstance(rows, list) and len(rows) == len(accounts), "RECOVERY_READ_FORMAT")
         return {"accounts": rows, "financial_readiness": "NOT_CHECKED",
                 "history_recovery": "NOT_ATTESTED_BY_INSTALLER"}
@@ -1889,6 +1901,7 @@ def _load_dependency_prepare(
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+    compatibility_check: Callable[[str, str, str], None] | None = None,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
@@ -1898,6 +1911,7 @@ def run_component_release(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root,
             backup_root=backup_root, lock_path=lock_path,
+            **({"compatibility_check": compatibility_check} if compatibility_check else {}),
         ))
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(

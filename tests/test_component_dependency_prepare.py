@@ -3040,3 +3040,39 @@ def test_repaired_loaded_management_unit_keeps_exact_protections():
             stage._ws_actor_repair_loaded_unit({**row, **delta}, marker, pid=123)
     with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_SANDBOX_DRIFT"):
         stage._ws_actor_repair_loaded_unit({**row, "ReadWritePaths": "/"}, marker, pid=123)
+
+
+def test_sealed_private_recovery_observation_uses_verified_bundle(monkeypatch):
+    root = Path("/srv/cripta/components/private_runtime/releases") / ("a" * 40)
+    bundle = Path("/srv/cripta/components/dependencies") / ("b" * 64)
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 0, stdout='[{"state":"NOT_VERIFIED"}]', stderr="",
+    ))
+    monkeypatch.setattr(host.subprocess, "run", run)
+    result = host._private_recovery_observation(
+        root, (("account", "connector"),), ((1, 2, 3),), sealed_dependency=bundle,
+    )
+    command = run.call_args.args[0]
+    assert command[command.index(str(bundle / "usr/bin/python")) + 1:][:3] == [
+        "-B", "-S", "-P",
+    ]
+    assert "PYTHONPATH=" + str(root / "src") + ":" + str(
+        bundle / "usr/lib/python3.12/site-packages",
+    ) in command
+    assert result["accounts"] == [{"state": "NOT_VERIFIED"}]
+    assert result["financial_readiness"] == "NOT_CHECKED"
+    assert str(root / ".venv/bin/python") not in command
+
+
+def test_controller_passes_compatibility_gate_without_request_control(monkeypatch, tmp_path):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    adapter = Mock()
+    adapter.bind_dependency.return_value = "COMPONENT_RUNTIME_ACCEPTED"
+    monkeypatch.setattr(host, "_load_dependency_prepare", Mock(return_value=adapter))
+    proof = Mock()
+    host.run_component_release(
+        b'{"schema_version":6}', reviewed_main="a" * 40, git_bytes=Mock(),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock", compatibility_check=proof,
+    )
+    assert adapter.bind_dependency.call_args.kwargs["compatibility_check"] is proof

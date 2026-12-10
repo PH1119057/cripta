@@ -4406,7 +4406,8 @@ def activate_sealed_successor(
 
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
-                    backup_root: Path, lock_path: Path) -> str:
+                    backup_root: Path, lock_path: Path,
+                    compatibility_check: Callable[[str, str, str], None] | None = None) -> str:
     """One reviewed group, one lock and immutable dependency proof.
 
     Child scopes remain separate transactions. On interruption, the existing
@@ -4427,6 +4428,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root,
             backup_root=backup_root, lock_path=lock_path,
+            **({"ordinary_compatibility": compatibility_check} if compatibility_check else {}),
         )
     members = _binding_members(raw)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")
@@ -6072,6 +6074,7 @@ def _private_selected_entry(
                                   "INSTALLED_COMMIT": (commit + "\n").encode("ascii")})
     pid = int(_unit(owner.unit)["MainPID"])
     _need(pid > 0, "SUCCESSOR_PRIVATE_DEPENDENT_PROCESS")
+    dep.verify_loaded(dependency, pid)
     _entry_successor_health(owner, root, dependency, pid, expected_connector=connector)
     return commit
 
@@ -6475,7 +6478,11 @@ def _bind_private_dependency_locked(
             if now - window >= timing.stability_seconds:
                 host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
                              seconds=now-window, processes=identities, dependent_health=health,
-                             recovery=host._private_recovery_observation(root, accounts, generation),
+                             recovery=host._private_recovery_observation(
+                                 root, accounts, generation,
+                                 **({"sealed_dependency": dependency}
+                                    if successor is not None else {}),
+                             ),
                              financial_readiness="NOT_CHECKED_HERE")
                 return
         raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
