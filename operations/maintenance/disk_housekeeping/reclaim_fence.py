@@ -66,7 +66,7 @@ REQUIRED = frozenset({
     'cripta-disk-reclaim-pg-diagnostics.timer', 'cripta-disk-reclaim-pg-diagnostics.service',
 })
 PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID',
-              'Job', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Type', 'Conditions')
+              'Job', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Type')
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 
 
@@ -255,7 +255,6 @@ class Window:
                    and str(path) in row['DropInPaths'].split()
                    and all(Path(p).name < NAME or p == str(path)
                            for p in row['DropInPaths'].split())
-                   and str(self.marker) in row['Conditions']
                    and row['NeedDaemonReload'] == 'no'
                    and row['LoadState'] == 'loaded'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath'],
