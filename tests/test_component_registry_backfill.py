@@ -694,7 +694,8 @@ def test_observer_successor_selection_provenance_is_component_scoped():
 
     observer = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_RECOVERY_ACCEPTED",
                        selection_journal_sha256="a"*64)
-    assert backfill.inventory_snapshot((observer,))[0]["selection_kind"] == "OBSERVER_RECOVERY_ACCEPTED"
+    assert (backfill.inventory_snapshot((observer,))[0]["selection_kind"]
+            == "OBSERVER_RECOVERY_ACCEPTED")
     for bad in (replace(observer, component="ENTRY_MAIN"),
                 replace(observer, selection_journal_sha256=None)):
         with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
