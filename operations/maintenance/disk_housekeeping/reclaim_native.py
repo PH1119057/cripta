@@ -233,7 +233,8 @@ def unit_command(dest: Path, unit: str) -> list[str]:
 
 def show(unit: str) -> dict[str, str]:
     raw = subprocess.run(['/usr/bin/systemctl', 'show', unit, '-p', 'MainPID',
-                          '-p', 'ControlPID', '-p', 'ActiveState', '-p', 'Job'],
+                          '-p', 'ControlPID', '-p', 'ActiveState', '-p', 'Job',
+                          '-p', 'LoadState', '-p', 'Transient', '-p', 'User', '-p', 'Group'],
                          env=ENV, capture_output=True, text=True, timeout=5, check=True).stdout
     return dict(x.split('=', 1) for x in raw.splitlines() if '=' in x)
 
@@ -252,6 +253,7 @@ def run_native(dest: Path, admission: B.Admission, screen: S.Screen, cfg: dict, 
     E.need(not journal.pending(), 'HEAP_NATIVE_PENDING')
     deadline = time.monotonic()+MAX_SECONDS
     unit = PREFIX+uuid4().hex+'.service'
+    E.need(show(unit).get('LoadState') == 'not-found', 'HEAP_NATIVE_UNIT_EXISTS')
     broker = RootBroker(admission, screen, providers, journal)
     with subprocess.Popen(unit_command(dest, unit), env=ENV, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0) as proc:
@@ -270,15 +272,21 @@ def run_native(dest: Path, admission: B.Admission, screen: S.Screen, cfg: dict, 
         finally:
             # systemd-run client exit does not prove transient unit exit.
             # Keep the parent fence until the exact child is stopped.
-            subprocess.run(['/usr/bin/systemctl', 'stop', unit], env=ENV,
-                           capture_output=True, timeout=20, check=False)
+            state = show(unit)
+            if state.get('LoadState') != 'not-found':
+                E.need(state.get('Transient') == 'yes' and state.get('User') == 'postgres'
+                       and state.get('Group') == 'postgres', 'HEAP_NATIVE_UNIT_IDENTITY')
+                if state.get('ActiveState') not in ('inactive', 'failed') or state.get('Job'):
+                    subprocess.run(['/usr/bin/systemctl', 'stop', unit], env=ENV,
+                                   capture_output=True, timeout=20, check=True)
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=10)
             actual = show(unit)
-            E.need(actual.get('ActiveState') in ('inactive', 'failed')
-                   and actual.get('MainPID') == actual.get('ControlPID') == '0'
-                   and not actual.get('Job'), 'HEAP_NATIVE_WORKER_STOP_UNVERIFIED')
+            E.need(actual.get('LoadState') == 'not-found' or (
+                actual.get('ActiveState') in ('inactive', 'failed')
+                and actual.get('MainPID') == actual.get('ControlPID') == '0'
+                and not actual.get('Job')), 'HEAP_NATIVE_WORKER_STOP_UNVERIFIED')
     E.need(broker.result is not None, 'HEAP_NATIVE_RESULT_MISSING')
     return broker.result
 

@@ -3,11 +3,11 @@ import time
 from pathlib import Path
 
 import pytest
+from test_reclaim_binding import FixtureProviders, admission, baseline, screen
 
 from operations.maintenance.disk_housekeeping import reclaim_executor as E
 from operations.maintenance.disk_housekeeping import reclaim_native as N
 from operations.maintenance.disk_housekeeping.reclaim_journal import Journal
-from test_reclaim_binding import FixtureProviders, admission, baseline, screen
 
 
 def test_native_unit_is_fixed_and_postgres_only():
