@@ -23,6 +23,7 @@ LIMIT = 2 * 1024 * 1024
 SAMPLE = 'latest.json'
 DETAIL = 'diagnostics.json'
 FILES = (SAMPLE, DETAIL)
+HISTORY_HOURS = 8 * 24
 
 
 def read_state(directory: Path, name: str) -> dict[str, Any] | None:
@@ -106,6 +107,63 @@ def sample(cfg: dict[str, Any], now: datetime, prior: dict[str, Any] | None,
     return result
 
 
+def hourly_history(result: dict[str, Any], prior: dict[str, Any] | None) -> dict[str, Any]:
+    """Bounded storage observations only; never a seven-day acceptance verdict.
+
+    Keep one compact record per observed UTC hour, including its worst free
+    space and largest observed interval. Missing hours are not interpolated.
+    Configuration or filesystem identity changes start a new evidence series.
+    """
+    now = datetime.fromisoformat(result['utc'])
+    hour = int(now.timestamp()) // 3600
+    volumes = result['filesystems']
+    devices = [[v['path'], v['device'], v['total_bytes']] for v in volumes]
+    history: list[dict[str, Any]] = []
+    reset = 'FIRST_SAMPLE'
+    if prior is not None:
+        previous = prior.get('hourly_history')
+        if previous is None:
+            reset = 'HISTORY_NOT_PREVIOUSLY_RECORDED'
+        elif prior['system_ssd_settings'] != result['system_ssd_settings']:
+            reset = 'CONFIGURATION_CHANGED'
+        elif previous.get('devices') != devices:
+            reset = 'FILESYSTEM_IDENTITY_CHANGED'
+        else:
+            records = previous['hours']
+            if (previous.get('schema_version') != 1 or not isinstance(records, list)
+                    or not 0 < len(records) <= HISTORY_HOURS
+                    or any(type(r['hour']) is not int for r in records)
+                    or any(a['hour'] >= b['hour'] for a, b in zip(records, records[1:]))
+                    or records[-1]['hour'] > hour
+                    or records[-1]['last_utc'] != prior['utc']):
+                raise ValueError('INVALID_HOURLY_HISTORY')
+            history = [dict(r) for r in records if hour-HISTORY_HOURS < r['hour']]
+            reset = previous['reset_reason']
+    free = [v['available_bytes'] for v in volumes]
+    gap = age(now, prior['utc']) if history and prior is not None else 0.0
+    failed = int(result['diagnostics_status'] == 'FAILED')
+    critical = int(any(v['level'] == 'CRITICAL' for v in volumes))
+    if history and history[-1]['hour'] == hour:
+        row = history[-1]
+        row.update(last_utc=result['utc'], samples=row['samples']+1,
+                   last_free_bytes=free,
+                   min_free_bytes=[min(a, b) for a, b in zip(row['min_free_bytes'], free)],
+                   max_gap_seconds=max(row['max_gap_seconds'], gap),
+                   diagnostics_failed_samples=row['diagnostics_failed_samples']+failed,
+                   critical_samples=row['critical_samples']+critical)
+    else:
+        history.append({'hour': hour, 'first_utc': result['utc'], 'last_utc': result['utc'],
+                        'samples': 1, 'last_free_bytes': free, 'min_free_bytes': free[:],
+                        'max_gap_seconds': gap, 'diagnostics_failed_samples': failed,
+                        'critical_samples': critical})
+    missing = history[-1]['hour']-history[0]['hour']+1-len(history)
+    span = age(now, history[0]['first_utc'])
+    return {'schema_version': 1, 'devices': devices, 'reset_reason': reset,
+            'hours': history, 'missing_hours': missing, 'observed_span_seconds': span,
+            'max_gap_seconds': max(r['max_gap_seconds'] for r in history),
+            'scope': 'FILESYSTEM_OBSERVATIONS_ONLY', 'stability_accepted': False}
+
+
 def diagnostics(config: Path) -> dict[str, Any]:
     # Exact sibling executable, no shell or user-controlled commands. Audit uses
     # the existing read-only PG actor, bounded queries and bounded path scans.
@@ -159,6 +217,7 @@ def cycle(directory: Path, config: Path, *, now: datetime | None = None,
                 result['diagnostics_status'] = 'SUCCESS'
             except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
                 result['diagnostics_status'] = 'FAILED'
+        result['hourly_history'] = hourly_history(result, prior)
         atomic_state(directory, SAMPLE, result, dirfd)
         return {'status': 'SAMPLED', 'sample': result, 'authorized': False}
     finally:
@@ -182,7 +241,13 @@ def main() -> int:
         print(json.dumps({'status': 'FAILED', 'error': type(exc).__name__,
                           'authorized': False}))
         return 1
-    print(json.dumps(result, sort_keys=True))
+    # The full bounded history lives in the existing atomic latest.json.
+    # Do not repeat up to eight days of history into syslog every minute.
+    output = dict(result)
+    if 'sample' in output:
+        output['sample'] = {k: v for k, v in output['sample'].items()
+                            if k != 'hourly_history'}
+    print(json.dumps(output, sort_keys=True))
     return int(result.get('sample', {}).get('diagnostics_status') == 'FAILED')
 
 
