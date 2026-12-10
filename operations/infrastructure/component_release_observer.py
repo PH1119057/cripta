@@ -633,7 +633,8 @@ _ADOPTION_RETRY_DELAYS = (0.25, 0.75, 1.5)
 _ADOPTION_SERIALIZATION_FAILURE = re.compile(
     r"COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
     r"(?:TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|CURSOR_COMPARE|EPOCH|"
-    r"BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT):SerializationFailure:40001:NONE"
+    r"BASELINE_COMPATIBILITY|REGISTER_BASELINE|REGISTER|BRIDGE|COMMIT):"
+    r"SerializationFailure:40001:NONE"
 )
 
 
@@ -1269,8 +1270,9 @@ def _prior_accepted(plan: dict[str, Any], root: Path, journal_root: Path,
 
 def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
                                  previous: str, payload: str, *,
-                                 technical_retained: bool = False) -> None:
-    """Only one append-only attestation + two exact cursor-release bridges."""
+                                 technical_retained: bool = False,
+                                 registered_predecessor: bool = False) -> None:
+    """Only exact same-cohort attestations + two exact cursor-release bridges."""
     allowed = {"rows", "registrations", "history", "bridge_rows"}
     if technical_retained:
         gap.financial_observation(before)
@@ -1282,10 +1284,17 @@ def _validate_successor_adoption(before: dict[str, Any], after: dict[str, Any],
     expected = [{**r, "consumer_release_commit": payload} for r in before["rows"]]
     _need(len(expected) == 2 and all(r["consumer_release_commit"] == previous for r in before["rows"])
           and after["rows"] == expected, "OBSERVER_SUCCESSOR_CURSOR_ADOPTION")
-    new = [r for r in after["registrations"] if r[0] == payload]
-    _need(len(new) == 1 and new[0][1] == retained.DIGEST
-          and [r for r in after["registrations"] if r[0] != payload] == before["registrations"],
-          "OBSERVER_SUCCESSOR_REGISTRATION_DELTA")
+    _need(type(registered_predecessor) is bool and previous != payload,
+          "OBSERVER_SUCCESSOR_REGISTRATION_SCOPE")
+    expected_releases = {previous, payload} if registered_predecessor else {payload}
+    old_releases = {r[0] for r in before["registrations"]}
+    new = [r for r in after["registrations"] if r[0] in expected_releases]
+    _need(not (expected_releases & old_releases)
+          and len(new) == len(expected_releases)
+          and {r[0] for r in new} == expected_releases
+          and all(r[1] == retained.DIGEST for r in new)
+          and [r for r in after["registrations"] if r[0] not in expected_releases]
+          == before["registrations"], "OBSERVER_SUCCESSOR_REGISTRATION_DELTA")
     bridges = [r for r in after["bridge_rows"] if r["consumer_release_commit"] == payload]
     _need(len(bridges) == 2 and [r for r in after["bridge_rows"]
                                if r["consumer_release_commit"] != payload] == before["bridge_rows"],
@@ -1316,6 +1325,27 @@ from operations.monitoring.r06_entry_resume import (
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     consumer_contract_digest,inspect_real_source_identity,register_real_source_compatibility,
 )
+
+def _register_missing_predecessor(c, plan, root, bundles, epoch, before):
+    # Only the independently attested, stopped sealed Observer may need an
+    # omitted predecessor identity. The existing registrar still verifies
+    # origin bytes, plans and all five legacy causal checkpoints. No new
+    # digest, synthetic attestation, or relaxed producer approval is allowed.
+    assert plan["schema_version"]==4 and plan["register_missing_prior"] is True
+    assert sys.flags.no_site and sys.flags.safe_path
+    prior=root.parent/plan["baseline"]
+    assert prior.parent==root.parent and prior.name==plan["baseline"] and prior!=root
+    assert prior.resolve()==prior and prior.is_dir()
+    assert len(before)==2 and all(r["consumer_release_commit"]==prior.name for r in before)
+    assert consumer_contract_digest(prior)==consumer_contract_digest(root)==plan["digest"]
+    identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["producer"],
+                                          bundles=bundles)
+    assert plan["producer"] in identity.approved_producers
+    assert prior.name not in identity.approved_producers
+    assert root.name not in identity.approved_producers
+    register_real_source_compatibility(c,epoch_id=epoch,loaded_commit=prior.name,
+        bundles=bundles,current_root=prior,origin_git_checkout=Path("/srv/cripta/source_checkout"))
+
 stage="INPUT"
 plan=json.loads(sys.argv[1])
 before=json.loads(sys.argv[2])
@@ -1358,6 +1388,11 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
         epoch=epochs[0][0]
         stage="BASELINE_COMPATIBILITY"
         bundles=_bundles(c)
+        if plan.get("register_missing_prior",False):
+            assert guarded
+            stage="REGISTER_BASELINE"
+            _register_missing_predecessor(c,plan,root,bundles,epoch,before)
+            stage="BASELINE_COMPATIBILITY"
         identity=inspect_real_source_identity(c,epoch_id=epoch,loaded_commit=plan["baseline"],
                                                bundles=bundles)
         assert plan["baseline"] in identity.approved_producers
@@ -1398,7 +1433,8 @@ _ADOPTION = (
 
 def _adoption_failure(returncode: int, stderr: str) -> str:
     phases = ("IMPORTS|INPUT|IDENTITY|CONNECT|TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|"
-              "CURSOR_COMPARE|EPOCH|BASELINE_COMPATIBILITY|REGISTER|BRIDGE|COMMIT|READBACK")
+              "CURSOR_COMPARE|EPOCH|BASELINE_COMPATIBILITY|REGISTER_BASELINE|"
+              "REGISTER|BRIDGE|COMMIT|READBACK")
     pattern = (r"ADOPTION_FAILURE=((?:" + phases + r"):[A-Za-z][A-Za-z0-9_]{0,63}:"
                r"(?:[A-Z0-9]{5}|NONE):(?:(?:R06|P90)_[A-Z0-9_]{3,120}|NONE))")
     matches = [match.group(1) for line in stderr.splitlines()
@@ -1433,6 +1469,7 @@ def _adopt_successor(
     # The child needs only immutable filesystem reads and local PostgreSQL IPC;
     # all financial, identity and transaction gates remain in _ADOPTION_BODY.
     if dependency is None:
+        _need(not plan.get("register_missing_prior", False), "OBSERVER_SEALED_ADOPTION_SCOPE")
         python = root / ".venv/bin/python"
         paths = str(root / "src") + ":" + str(root)
         flags = ["-B"]
@@ -1441,6 +1478,7 @@ def _adopt_successor(
     else:
         # Sealed recovery must use the guarded source-epoch transaction.
         _need(plan.get("schema_version") == 4 and plan.get("payload") == root.name
+              and type(plan.get("register_missing_prior", False)) is bool
               and re.fullmatch(r"[a-f0-9]{64}", dependency.name) is not None
               and dependency == Path("/srv/cripta/components/dependencies") / dependency.name
               and root == component_release_root("ENTRY_OBSERVER", root.name),

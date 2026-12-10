@@ -924,6 +924,62 @@ def verify_recovery_status_invocation(status: dict[str, Any], manager: dict[str,
          "RECOVERY_STATUS_INVOCATION")
 
 
+_MISSING_PREDECESSOR_FAILURE = (
+    "COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+    "BASELINE_COMPATIBILITY:P90RealSourceCompatibilityUnverified:NONE:"
+    "P90_REAL_SOURCE_COMPATIBILITY_RELEASE_NOT_REGISTERED"
+)
+
+
+def recovery_retry_evidence(
+    journal_raw: bytes, saved_raw: bytes, current_raw: bytes, audit_raw: bytes,
+    *, raw: bytes, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, Any]:
+    """Reconcile exactly one old pre-registration failure, never an unknown commit."""
+    need(0 < len(journal_raw) <= 65536 and 0 < len(saved_raw) <= 4 * 1024 * 1024
+         and 0 < len(audit_raw) <= 16 * 1024 * 1024, "RECOVERY_RETRY_BOUNDS")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need([r.get("phase") for r in events] == ["ADMISSION", "SUCCESSOR_ADOPTION_INTENT"],
+         "RECOVERY_OUTCOME_RECONCILE_FIRST")
+    admission, intent = events
+    saved = json.loads(saved_raw)
+    current = json.loads(current_raw)
+    previous_main = saved["reviewed_main"]
+    need(isinstance(previous_main, str) and re.fullmatch(r"[a-f0-9]{40}", previous_main)
+         is not None and previous_main != reviewed_main
+         and admission == {"phase": "ADMISSION", "request_sha256": dep.digest(raw),
+                           "manifest_sha256": dep.digest(saved_raw),
+                           "reviewed_main": previous_main}
+         and saved["request_sha256"] == dep.digest(raw)
+         and current == {**saved, "reviewed_main": reviewed_main}
+         and intent == {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": intent.get("at"),
+                        "baseline_sha256": dep.digest(dep.canonical(saved["baseline"]))},
+         "RECOVERY_RETRY_BASELINE_DRIFT")
+    git_bytes("merge-base", "--is-ancestor", previous_main, reviewed_main)
+    need(git_bytes("show", previous_main + ":" + stage._REQUEST) == raw
+         and git_bytes("show", reviewed_main + ":" + stage._REQUEST) == raw,
+         "RECOVERY_RETRY_REQUEST_DRIFT")
+    for name in ("component_dependency_observer.py", "component_release_observer.py"):
+        path = ":operations/infrastructure/" + name
+        need(git_bytes("show", previous_main + path)
+             != git_bytes("show", reviewed_main + path), "RECOVERY_RETRY_WITHOUT_REPAIR")
+    at = datetime.fromisoformat(intent["at"])
+    need(at.utcoffset() is not None, "RECOVERY_RETRY_TIME")
+    audit = [json.loads(line) for line in audit_raw.splitlines()]
+    later = [r for r in audit if datetime.fromisoformat(r["time"]) >= at]
+    need(bool(later), "RECOVERY_RETRY_FAILURE_MISSING")
+    failure = later[0]
+    need(failure.get("status") == "BLOCKED_OR_FAILED"
+         and failure.get("reason") == _MISSING_PREDECESSOR_FAILURE
+         and 0 <= (datetime.fromisoformat(failure["time"]) - at).total_seconds() <= 120,
+         "RECOVERY_RETRY_FAILURE_UNVERIFIED")
+    return {"prior_journal_sha256": dep.digest(journal_raw),
+            "manifest_sha256": dep.digest(saved_raw),
+            "baseline_sha256": intent["baseline_sha256"],
+            "failure_sha256": dep.digest(dep.canonical(failure)),
+            "previous_main": previous_main, "reviewed_main": reviewed_main}
+
+
 def activate_recovery_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -941,7 +997,8 @@ def activate_recovery_locked(
     journal = state_root / ("observer-recovery-" + key + ".jsonl")
     backup = backup_root / ("observer-recovery-" + key)
     source_check()
-    need(not os.path.lexists(journal) and not os.path.lexists(backup),
+    retry = os.path.lexists(journal) or os.path.lexists(backup)
+    need(not retry or (os.path.lexists(journal) and os.path.lexists(backup)),
          "RECOVERY_OUTCOME_RECONCILE_FIRST")
     admitted = _recovery_admission(
         prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
@@ -989,6 +1046,14 @@ def activate_recovery_locked(
     # Existing guarded adoption child repeats the full financial gate in
     # SERIALIZABLE. Do not mistake this read-only check for its authorization.
     need(all(value == 0 for value in baseline["financial"].values()), "RECOVERY_FINANCIAL_GATE")
+    registrations = {r[0]: r[1] for r in baseline["registrations"]}
+    need(len(registrations) == len(baseline["registrations"])
+         and root.name not in registrations, "RECOVERY_REGISTRATION_BASELINE")
+    register_missing_prior = prior.name not in registrations
+    if register_missing_prior:
+        need(registrations.get(producer) == adapter.retained.DIGEST,
+             "RECOVERY_PREDECESSOR_COHORT")
+    adoption_plan["register_missing_prior"] = register_missing_prior
     neighbors = {name: host._neighbor_unit(name) for name in stage._next_monitor_neighbors(_OWNER)}
     neighbors["cripta-gateway-prearm@evidence.service"] = host._neighbor_unit(
         "cripta-gateway-prearm@evidence.service")
@@ -1001,16 +1066,33 @@ def activate_recovery_locked(
                            "reviewed_main": reviewed_main, "receipt_sha256": dep.digest(receipt),
                            "baseline": baseline, "neighbors": neighbors, "reason": reason,
                            "manager": manager, "rollback_reference": reference})
-    backup.mkdir(mode=0o700)
-    host._syncdir(backup_root)
-    for name, data in {**bindings, "manifest.json": proof, "preparation.json": receipt}.items():
-        host._write(backup / name, data, 0, 0o600)
-    host._syncdir(backup)
-    host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
-    host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
-                "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main}) + b"\n",
-                0, 0o600)
-    host._syncdir(state_root)
+    retry_evidence = None
+    if retry:
+        need(register_missing_prior and not os.path.lexists(backup / "adopted.json"),
+             "RECOVERY_OUTCOME_RECONCILE_FIRST")
+        host._protected(journal)
+        host._protected(backup, directory=True)
+        host._protected(backup / "manifest.json")
+        audit_path = state_root / "audit.jsonl"
+        host._protected(audit_path)
+        saved = (backup / "manifest.json").read_bytes()
+        retry_evidence = recovery_retry_evidence(
+            journal.read_bytes(), saved, proof, audit_path.read_bytes(),
+            raw=raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+        proof = saved
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+    else:
+        backup.mkdir(mode=0o700)
+        host._syncdir(backup_root)
+        for name, data in {**bindings, "manifest.json": proof, "preparation.json": receipt}.items():
+            host._write(backup / name, data, 0, 0o600)
+        host._syncdir(backup)
+        host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+        host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
+                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main}) + b"\n",
+                    0, 0o600)
+        host._syncdir(state_root)
 
     def record(phase: str, **details: Any) -> None:
         try:
@@ -1133,17 +1215,25 @@ def activate_recovery_locked(
 
     recheck()
     actuator.before()
+    if retry_evidence is not None:
+        record("RECOVERY_ADOPTION_RETRY_RECONCILED", **retry_evidence)
     # Journal intent precedes the existing guarded atomic registration.
     record("SUCCESSOR_ADOPTION_INTENT", baseline_sha256=dep.digest(dep.canonical(baseline)))
-    adapter._adopt_successor_with_retry(
-        root, adoption_plan, baseline, dependency=dependency, recheck=recheck,
-        record_retry=lambda number, why: record(
-            "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", retry_number=number, reason=why,
-        ),
-    )
+    try:
+        adapter._adopt_successor_with_retry(
+            root, adoption_plan, baseline, dependency=dependency, recheck=recheck,
+            record_retry=lambda number, why: record(
+                "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", retry_number=number, reason=why,
+            ),
+        )
+    except RuntimeError as exc:
+        if str(exc).startswith("COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC="):
+            record("SUCCESSOR_ADOPTION_FAILED", reason=str(exc))
+        raise
     adopted = read_adoption_db()
     adapter._validate_successor_adoption(
         baseline, adopted, prior.name, root.name, technical_retained=True,
+        registered_predecessor=register_missing_prior,
     )
     host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
     host._syncdir(backup)

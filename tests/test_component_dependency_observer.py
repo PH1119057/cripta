@@ -189,3 +189,92 @@ def test_recovery_activation_requires_stop_graph_before_adoption():
     switch = next(n.lineno for n in ast.walk(tree) if isinstance(n, ast.Call)
                   and isinstance(n.func, ast.Name) and n.func.id == "transition_component")
     assert before < adopt < switch
+
+
+def test_recovery_retry_requires_exact_snapshot_typed_failure_and_repaired_source():
+    raw = b"activation"
+    old_main, main = "a"*40, "b"*40
+    saved = {"reviewed_main": old_main, "request_sha256": obs.dep.digest(raw),
+             "baseline": {"rows": ["both"], "registrations": ["retained"]},
+             "manager": {"MainPID": "0"}, "neighbors": {"source": 123}}
+    saved_raw = obs.dep.canonical(saved)
+    current = {**saved, "reviewed_main": main}
+    admission = {"phase": "ADMISSION", "request_sha256": obs.dep.digest(raw),
+                 "manifest_sha256": obs.dep.digest(saved_raw), "reviewed_main": old_main}
+    intent = {"phase": "SUCCESSOR_ADOPTION_INTENT", "at": "2026-12-10T00:31:15+00:00",
+              "baseline_sha256": obs.dep.digest(obs.dep.canonical(saved["baseline"]))}
+    failure = {"time": "2026-12-10T00:31:18+00:00", "status": "BLOCKED_OR_FAILED",
+               "reason": obs._MISSING_PREDECESSOR_FAILURE}
+    def lines(*rows):
+        return b"".join(obs.dep.canonical(r) + b"\n" for r in rows)
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", old_main, main)
+            return b""
+        if args[1].endswith(":" + obs.stage._REQUEST):
+            return raw
+        return args[1].encode()
+
+    def check(*, events=lines(admission, intent), state=current, error=failure, ref=main,
+              git_bytes=git):
+        return obs.recovery_retry_evidence(
+            events, saved_raw, obs.dep.canonical(state), lines(error),
+            raw=raw, reviewed_main=ref, git_bytes=git_bytes,
+        )
+
+    result = check()
+    assert result["prior_journal_sha256"] == obs.dep.digest(lines(admission, intent))
+    assert result["failure_sha256"] == obs.dep.digest(obs.dep.canonical(failure))
+    for drift in ({"baseline": {"rows": ["changed"]}}, {"manager": {"MainPID": "5"}},
+                  {"neighbors": {"source": 456}}):
+        with pytest.raises(RuntimeError, match="RECOVERY_RETRY_BASELINE_DRIFT"):
+            check(state={**current, **drift})
+    for extra in ("SUCCESSOR_ADOPTED", "RECOVERY_ADOPTION_RETRY_RECONCILED",
+                  "DEPLOY_STOP_INTENT"):
+        with pytest.raises(RuntimeError, match="RECOVERY_OUTCOME_RECONCILE_FIRST"):
+            check(events=lines(admission, intent, {"phase": extra}))
+    for error in ({**failure, "reason": "UNKNOWN"},
+                  {**failure, "time": "2026-12-10T00:40:18+00:00"}):
+        with pytest.raises(RuntimeError, match="RECOVERY_RETRY_FAILURE_UNVERIFIED"):
+            check(error=error)
+    with pytest.raises(RuntimeError, match="RECOVERY_RETRY_BASELINE_DRIFT"):
+        check(state=saved, ref=old_main)
+    with pytest.raises(RuntimeError, match="RECOVERY_RETRY_WITHOUT_REPAIR"):
+        check(git_bytes=lambda *_: raw)
+
+
+def test_sealed_adoption_readback_allows_only_exact_missing_predecessor():
+    import component_release_observer as adapter
+
+    old, new, provider = "a"*40, "b"*40, "c"*40
+    digest = adapter.retained.DIGEST
+    rows = [{**row(), "strategy_id": scope, "consumer_release_commit": old}
+            for scope in sorted(obs._SCOPES)]
+    before = {"rows": rows, "registrations": [[provider, digest, "existing"]],
+              "history": {"bridges": "old", "checkpoints": "same", "transitions": "same"},
+              "bridge_rows": [], "other": "preserved"}
+    after = {**before, "rows": [{**r, "consumer_release_commit": new} for r in rows],
+             "registrations": [[old, digest, "prior"], [new, digest, "candidate"],
+                               *before["registrations"]],
+             "history": {**before["history"], "bridges": "new"},
+             "bridge_rows": [{**r, "previous_release": old, "consumer_release_commit": new,
+                              "bridged_at": "2026-12-10T00:31:18+00:00"} for r in rows]}
+    adapter._validate_successor_adoption(before, after, old, new, registered_predecessor=True)
+    with pytest.raises(RuntimeError, match="REGISTRATION_DELTA"):
+        adapter._validate_successor_adoption(before, after, old, new)
+    for registrations in (after["registrations"][1:],
+                          [[old, "wrong", "prior"], *after["registrations"][1:]],
+                          [*after["registrations"], ["d"*40, digest, "unrelated"]],
+                          [*after["registrations"], after["registrations"][0]]):
+        with pytest.raises(RuntimeError, match="REGISTRATION_DELTA"):
+            adapter._validate_successor_adoption(
+                before, {**after, "registrations": registrations}, old, new,
+                registered_predecessor=True,
+            )
+    with pytest.raises(RuntimeError, match="CURSOR_ADOPTION"):
+        adapter._validate_successor_adoption(
+            before, {**after, "rows": [{**after["rows"][0], "frame_number": 99},
+                                       after["rows"][1]]}, old, new,
+            registered_predecessor=True,
+        )
