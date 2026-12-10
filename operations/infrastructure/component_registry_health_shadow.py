@@ -349,3 +349,176 @@ def verify_entry_health_shadow(
         _need(snapshots.setdefault(provider_id, row) == row, "ENTRY_ACCOUNT_SNAPSHOT_SPLIT")
         seen.add(key)
     _need(seen == scope, "ENTRY_ACCOUNT_COVERAGE")
+
+
+GATEWAY_EXIT_KIND = "GATEWAY_EXIT_STATUS_PARITY"
+_GATEWAY_EXIT_LANE = ("GATEWAY", "exit-status")
+_GATEWAY_EXIT_FIELDS = frozenset({
+    "service", "state", "result", "release_commit", "p90_r06_exit_owner",
+    "generic_consumer", "error", "observed_at",
+})
+_GATEWAY_EXIT_REASON = "P90 R06 independent Exit owner not READY_FLAT/fresh"
+
+
+def _gateway_exit_ready(
+    status: Mapping[str, Any], *, cohort: str, checked_at: datetime,
+) -> bool:
+    """Exact historical PREARM flat predicate; no signed-flat inference."""
+    _need(set(status) == _GATEWAY_EXIT_FIELDS and _SHA.fullmatch(cohort) is not None,
+          "GATEWAY_EXIT_STATUS_SCOPE")
+    try:
+        observed = datetime.fromisoformat(str(status["observed_at"]))
+        _need(observed.utcoffset() is not None and checked_at.utcoffset() is not None,
+              "GATEWAY_EXIT_CLOCK")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_GATEWAY_EXIT_CLOCK") from exc
+    return (
+        status["service"] == "p90_r06_exit_owner"
+        and status["state"] == status["result"] == "P90_R06_EXIT_OWNER_READY_FLAT"
+        and status["release_commit"] == cohort
+        and status["p90_r06_exit_owner"] == "ENABLED"
+        and status["generic_consumer"] == "DISABLED"
+        and status["error"] is None
+        and 0 <= (checked_at - observed).total_seconds() <= 5
+    )
+
+
+def _historical_gateway_exit_predicate(installed: bytes, reviewed: bytes) -> Any:
+    """Extract only the exact reviewed historical condition, never execute PREARM."""
+    _need(installed == reviewed and _blob(installed) == _ENTRY_READER_BLOBS["GATEWAY"],
+          "GATEWAY_EXIT_READER_IDENTITY")
+    try:
+        tree = ast.parse(installed.decode("utf-8"))
+    except (UnicodeError, SyntaxError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_GATEWAY_EXIT_READER_FORMAT") from exc
+    calls = [
+        node for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name) and node.func.id == "_require"
+        and len(node.args) == 2 and not node.keywords
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == _GATEWAY_EXIT_REASON
+    ]
+    _need(len(calls) == 1, "GATEWAY_EXIT_READER_SCOPE")
+    return compile(ast.Expression(body=calls[0].args[0]),
+                   "<reviewed-gateway-exit-predicate>", "eval")
+
+
+def attest_gateway_exit_status(
+    *, consumer: ComponentRelease, provider: ComponentRelease, receipt: bytes,
+    installed_reader: bytes, reviewed_reader: bytes, snapshot: bytes,
+    legacy_cohort: str, verified_exit_cohort: str, observed_at: datetime,
+) -> dict[str, Any]:
+    """Observe the exact installed Gateway predicate against one Exit snapshot.
+
+    The lock-held controller must independently prove both physical identities
+    and the Exit process's historical cohort. Neither cohort comes from the
+    status payload. The selected provider is not Gateway's executable identity.
+    """
+    _need(consumer.component_id == "GATEWAY" and provider.component_id == "EXIT"
+          and _SHA.fullmatch(legacy_cohort) is not None
+          and _SHA.fullmatch(verified_exit_cohort) is not None
+          and observed_at.utcoffset() is not None, "GATEWAY_EXIT_SCOPE")
+    code = _historical_gateway_exit_predicate(installed_reader, reviewed_reader)
+    _need(0 < len(snapshot) <= 256 * 1024, "GATEWAY_EXIT_SNAPSHOT_SIZE")
+    try:
+        body = json.loads(receipt)
+        full_status = json.loads(snapshot)
+        _need(isinstance(body, dict) and _canonical(body) == receipt
+              and isinstance(full_status, dict)
+              and _GATEWAY_EXIT_FIELDS <= full_status.keys(), "GATEWAY_EXIT_FORMAT")
+        status = {key: full_status[key] for key in sorted(_GATEWAY_EXIT_FIELDS)}
+        observed = datetime.fromisoformat(str(status["observed_at"]))
+        _need(observed.utcoffset() is not None, "GATEWAY_EXIT_CLOCK")
+        selected = resolve_receipt_input(
+            receipt=body, consumer=consumer,
+            requirement=EXIT_STATUS.requires(consumer, "exit-status", "EXIT"),
+        )
+    except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_GATEWAY_EXIT_FORMAT") from exc
+    _need(selected.state == ResolutionState.COMPATIBLE and selected.provider == provider,
+          "GATEWAY_EXIT_PROVIDER")
+
+    def historical(cohort: str) -> bool:
+        return bool(eval(code, {"__builtins__": {}}, {
+            "exit_owner": status, "release_commit": cohort,
+            "exit_owner_at": observed, "exit_owner_checked_at": observed_at,
+        }))
+
+    old, new = historical(legacy_cohort), historical(verified_exit_cohort)
+    _need(old == _gateway_exit_ready(status, cohort=legacy_cohort, checked_at=observed_at)
+          and new == _gateway_exit_ready(
+              status, cohort=verified_exit_cohort, checked_at=observed_at,
+          ), "GATEWAY_EXIT_PREDICATE_PARITY")
+    _need(new and old == (legacy_cohort == verified_exit_cohort), "GATEWAY_EXIT_NOT_READY")
+    return {
+        "consumer": consumer.component_id, "lane": "exit-status",
+        "contract_id": EXIT_STATUS.contract_id, "generation_id": selected.generation_id,
+        "consumer_release": asdict(consumer), "provider_release": asdict(provider),
+        "receipt_sha256": hashlib.sha256(receipt).hexdigest(),
+        "reader_blob": _ENTRY_READER_BLOBS["GATEWAY"], "status": status,
+        "status_sha256": hashlib.sha256(_canonical(status)).hexdigest(),
+        "checked_at": observed_at.isoformat(), "legacy_cohort": legacy_cohort,
+        "verified_exit_cohort": verified_exit_cohort,
+        "legacy_ready": old, "directed_ready": new,
+        "evidence_kind": GATEWAY_EXIT_KIND, "trading_effect": "NONE",
+        "activation_authority": False, "financial_readiness": "NOT_CHECKED_HERE",
+    }
+
+
+def verify_gateway_exit_shadow(
+    plan: Any, legacy: Mapping[tuple[str, str], str],
+    reviewed_lanes: frozenset[tuple[str, str]],
+    evidence: tuple[Mapping[str, Any], ...],
+) -> set[tuple[str, str]]:
+    """Require positive proof of the selected Exit's actual flat-status predicate."""
+    from component_registry_receipts import parse
+
+    scope = {_GATEWAY_EXIT_LANE} & reviewed_lanes
+    _need(len(evidence) == len(scope), "GATEWAY_EXIT_COVERAGE")
+    if not scope:
+        return set()
+    row = evidence[0]
+    _need(isinstance(row, Mapping), "GATEWAY_EXIT_EVIDENCE_FORMAT")
+    members = parse(plan.index)["members"]
+    _need({"GATEWAY", "EXIT"} <= members.keys(), "GATEWAY_EXIT_MEMBER")
+    consumer = ComponentRelease(**members["GATEWAY"]["release"])
+    provider = ComponentRelease(**members["EXIT"]["release"])
+    raw = dict(plan.receipts)["GATEWAY"]
+    selected = resolve_receipt_input(
+        receipt=parse(raw), consumer=consumer,
+        requirement=EXIT_STATUS.requires(consumer, "exit-status", "EXIT"),
+    )
+    _need(selected.state == ResolutionState.COMPATIBLE and selected.provider == provider
+          and row.get("generation_id") == selected.generation_id == plan.generation_id
+          and (row.get("consumer"), row.get("lane")) == _GATEWAY_EXIT_LANE
+          and row.get("evidence_kind") == GATEWAY_EXIT_KIND
+          and row.get("consumer_release") == asdict(consumer)
+          and row.get("provider_release") == asdict(provider)
+          and row.get("contract_id") == EXIT_STATUS.contract_id
+          and row.get("receipt_sha256") == members["GATEWAY"]["receipt_digest"]
+          and row.get("receipt_sha256") == hashlib.sha256(raw).hexdigest()
+          and row.get("reader_blob") == _ENTRY_READER_BLOBS["GATEWAY"]
+          and row.get("trading_effect") == "NONE"
+          and row.get("activation_authority") is False
+          and row.get("financial_readiness") == "NOT_CHECKED_HERE",
+          "GATEWAY_EXIT_EVIDENCE_IDENTITY")
+    status, old_cohort, exit_cohort = (
+        row.get("status"), row.get("legacy_cohort"), row.get("verified_exit_cohort"),
+    )
+    _need(isinstance(status, Mapping) and isinstance(old_cohort, str)
+          and isinstance(exit_cohort, str), "GATEWAY_EXIT_EVIDENCE_STATUS")
+    assert isinstance(status, Mapping) and isinstance(old_cohort, str)
+    assert isinstance(exit_cohort, str)
+    _need(row.get("status_sha256") == hashlib.sha256(_canonical(dict(status))).hexdigest(),
+          "GATEWAY_EXIT_EVIDENCE_STATUS")
+    try:
+        checked = datetime.fromisoformat(row["checked_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_GATEWAY_EXIT_CLOCK") from exc
+    old = _gateway_exit_ready(status, cohort=old_cohort, checked_at=checked)
+    new = _gateway_exit_ready(status, cohort=exit_cohort, checked_at=checked)
+    _need(new and old == (old_cohort == exit_cohort)
+          and row.get("legacy_ready") is old and row.get("directed_ready") is True
+          and legacy[_GATEWAY_EXIT_LANE] == ("COMPATIBLE" if old else "BLOCKED_INPUT_CONTRACT"),
+          "GATEWAY_EXIT_VERDICT")
+    return set() if old else {_GATEWAY_EXIT_LANE}

@@ -336,13 +336,22 @@ def verify_shadow_dispositions(
     receipts = dict(plan.receipts)
     # The two existing owner-status lanes retain their original proof.
     # Account-health is a separate fixed four-lane parity group, not a waiver.
-    from component_registry_health_shadow import ENTRY_HEALTH_KIND, verify_entry_health_shadow
+    from component_registry_health_shadow import (
+        ENTRY_HEALTH_KIND,
+        GATEWAY_EXIT_KIND,
+        verify_entry_health_shadow,
+        verify_gateway_exit_shadow,
+    )
 
     entry_health = tuple(row for row in health_shadow
                          if isinstance(row, Mapping) and row.get("evidence_kind") == ENTRY_HEALTH_KIND)
-    owner_health = tuple(row for row in health_shadow if row not in entry_health)
+    gateway_exit = tuple(row for row in health_shadow
+                         if isinstance(row, Mapping) and row.get("evidence_kind") == GATEWAY_EXIT_KIND)
+    owner_health = tuple(row for row in health_shadow
+                         if row not in entry_health and row not in gateway_exit)
     verify_entry_health_shadow(plan, legacy, reviewed_lanes, entry_health)
     observed = verify_health_shadow_evidence(plan, legacy, reviewed_lanes, owner_health)
+    observed.update(verify_gateway_exit_shadow(plan, legacy, reviewed_lanes, gateway_exit))
     from component_registry_account_shadow import verify_private_account_shadow
 
     verify_private_account_shadow(plan, legacy, reviewed_lanes, account_shadow)

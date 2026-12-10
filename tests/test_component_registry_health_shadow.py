@@ -271,3 +271,104 @@ def test_entry_health_requires_verified_source_and_read_only(monkeypatch):
     db.read_only = False
     with pytest.raises(health.HealthShadowBlocked, match="ATOMIC_READ_ONLY"):
         health.attest_entry_account_health(db, **args)
+
+
+def gateway_exit_fixture(monkeypatch, *, legacy_cohort=COHORT):
+    import component_registry_backfill as backfill
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    members = (
+        backfill.PhysicalMember(
+            "GATEWAY", "e"*40, "e"*64, "b"*64, NOW, "a"*64,
+            (backfill.ProcessIdentity("gateway", 100, "1000"),),
+        ),
+        backfill.PhysicalMember(
+            "EXIT", EXIT.source_commit, "d"*64, "b"*64, NOW, "b"*64,
+            (backfill.ProcessIdentity("exit", 101, "1000"),),
+        ),
+    )
+    consumer, provider = (m.release() for m in members)
+    provided = (EXIT_STATUS.provides(provider),)
+    required = (EXIT_STATUS.requires(consumer, "exit-status", "EXIT"),)
+    generation = "gateway-exit-shadow"
+    plan = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=tuple(ActiveSelection(generation, r, generation, r)
+                       for r in (consumer, provider)),
+        provided=provided, required=required,
+        installed_at={m.component: NOW for m in members},
+    )
+    # The current candidate retains the historical predicate; test the actual
+    # source expression, with fixture identity instead of the deployed blob.
+    reader = (Path(__file__).resolve().parents[1] /
+              "src/bybit_workbench/p90l90_real_prearm_evidence.py").read_bytes()
+    monkeypatch.setitem(health._ENTRY_READER_BLOBS, "GATEWAY", health._blob(reader))
+    status = {
+        "observed_at": NOW.isoformat(), "service": "p90_r06_exit_owner",
+        "state": "P90_R06_EXIT_OWNER_READY_FLAT", "result": "P90_R06_EXIT_OWNER_READY_FLAT",
+        "release_commit": COHORT, "p90_r06_exit_owner": "ENABLED",
+        "generic_consumer": "DISABLED", "error": None,
+    }
+    args = dict(consumer=consumer, provider=provider, receipt=dict(plan.receipts)["GATEWAY"],
+                installed_reader=reader, reviewed_reader=reader, snapshot=health._canonical(status),
+                legacy_cohort=legacy_cohort, verified_exit_cohort=COHORT, observed_at=NOW)
+    lanes = frozenset({("GATEWAY", "exit-status")})
+    kwargs = dict(generation_id=generation, inventory=members, provided=provided,
+                  required=required, reviewed_lanes=lanes,
+                  legacy={("GATEWAY", "exit-status"): "COMPATIBLE" if legacy_cohort == COHORT
+                          else "BLOCKED_INPUT_CONTRACT"})
+    return args, kwargs, plan
+
+
+@pytest.mark.parametrize("legacy_cohort", [COHORT, "f"*40])
+def test_gateway_exit_shadow_requires_exact_flat_status(monkeypatch, legacy_cohort):
+    import component_registry_backfill as backfill
+
+    args, kwargs, plan = gateway_exit_fixture(monkeypatch, legacy_cohort=legacy_cohort)
+    row = health.attest_gateway_exit_status(**args)
+    assert row["directed_ready"] is True
+    assert row["legacy_ready"] is (legacy_cohort == COHORT)
+    assert row["verified_exit_cohort"] != args["provider"].source_commit
+    assert row["financial_readiness"] == "NOT_CHECKED_HERE"
+    with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT_COVERAGE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, health_shadow=(row,)) == plan
+    for field, value in (
+        ("provider_release", asdict(args["consumer"])),
+        ("receipt_sha256", "0"*64), ("generation_id", "other"),
+        ("reader_blob", "0"*40), ("activation_authority", True),
+        ("financial_readiness", "READY"), ("verified_exit_cohort", "0"*40),
+        ("legacy_ready", not row["legacy_ready"]),
+        ("status", {**row["status"], "state": "P90_R06_EXIT_OWNER_RUNNING"}),
+        ("checked_at", (NOW+timedelta(seconds=6)).isoformat()),
+    ):
+        with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT"):
+            backfill.build_initial_plan(**kwargs, health_shadow=({**row, field: value},))
+    with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT_COVERAGE"):
+        backfill.build_initial_plan(**kwargs, health_shadow=(row, row))
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "P90_R06_EXIT_OWNER_RUNNING"}, {"result": "OTHER"},
+    {"error": "blocked"}, {"release_commit": EXIT.source_commit},
+    {"generic_consumer": "ENABLED"}, {"p90_r06_exit_owner": "DISABLED"},
+    {"observed_at": (NOW-timedelta(seconds=6)).isoformat()},
+    {"observed_at": (NOW+timedelta(seconds=1)).isoformat()},
+    {"observed_at": "2026-12-09T00:00:00"},
+])
+def test_gateway_exit_shadow_rejects_nonflat_stale_or_unverified_status(monkeypatch, change):
+    args, _, _ = gateway_exit_fixture(monkeypatch)
+    args["snapshot"] = health._canonical({**json.loads(args["snapshot"]), **change})
+    with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT"):
+        health.attest_gateway_exit_status(**args)
+
+
+def test_gateway_exit_shadow_rejects_unreviewed_reader_and_foreign_provider(monkeypatch):
+    args, _, _ = gateway_exit_fixture(monkeypatch)
+    with pytest.raises(health.HealthShadowBlocked, match="READER_IDENTITY"):
+        health.attest_gateway_exit_status(**{**args, "installed_reader": b"wrong"})
+    provider = replace(args["provider"], source_commit="0"*40)
+    with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT_PROVIDER"):
+        health.attest_gateway_exit_status(**{**args, "provider": provider})
