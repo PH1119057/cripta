@@ -18,6 +18,7 @@ from ..release_transaction import sync_dir
 from . import system_backup_candidate as B
 
 CONFIG = Path('/etc/cripta/system-backup-rehearsal.json')
+BUDGET_EVIDENCE = Path('/etc/cripta/system-backup-budget.json')
 PENDING = 'rehearsal.request.json'
 CLAIM = 'rehearsal.claim.json'
 START = 'rehearsal.start.json'
@@ -77,6 +78,38 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
 
 def peak(plan: dict) -> int:
     return sum(plan['budget'][key] for key in BUDGET)
+
+
+def check_budget(plan: dict, evidence: bytes, *, database_bytes: int,
+                 previous_archive_bytes: int, now: datetime | None = None) -> None:
+    """Independently check the reviewed conservative bound; never infer a peak."""
+    budget = plan['budget']
+    B.need(sha(evidence) == budget['evidence_sha256'], 'BACKUP_BUDGET_EVIDENCE_DIGEST')
+    proof = json.loads(evidence)
+    B.need(isinstance(proof, dict) and set(proof) == {
+        'schema_version', 'release', 'request_id', 'observed_utc', 'method',
+        'source_database_bytes', 'largest_previous_archive_bytes', 'budget', 'reserve_bytes'},
+        'BACKUP_BUDGET_EVIDENCE_SCHEMA')
+    B.need(type(proof['schema_version']) is int and proof['schema_version'] == 1
+           and proof['release'] == plan['release'] and proof['request_id'] == plan['request_id']
+           and proof['method'] == 'CONSERVATIVE_PHYSICAL_SOURCE_BOUND'
+           and proof['budget'] == {key: budget[key] for key in BUDGET}
+           and proof['reserve_bytes'] == plan['reserve_bytes'],
+           'BACKUP_BUDGET_EVIDENCE_IDENTITY')
+    observed = datetime.fromisoformat(proof['observed_utc'])
+    now = now or datetime.now(UTC)
+    B.need(observed.utcoffset() == timedelta(0) and timedelta(0) <= now-observed
+           <= timedelta(minutes=15), 'BACKUP_BUDGET_EVIDENCE_STALE')
+    # Physical source bytes are a deliberately conservative admission floor,
+    # not a prediction of the much smaller post-restore heap/index footprint.
+    # Never accept a caller's arbitrary small request as proven capacity.
+    B.need(type(proof['source_database_bytes']) is int
+           and type(proof['largest_previous_archive_bytes']) is int
+           and 0 < database_bytes <= proof['source_database_bytes']
+           <= budget['source_database_bytes'] <= budget['scratch_data_bytes']
+           and 0 < previous_archive_bytes <= proof['largest_previous_archive_bytes']
+           and budget['candidate_bytes'] >= proof['largest_previous_archive_bytes']
+           + 2*B.MAX_CONFIG_BYTES, 'BACKUP_BUDGET_BELOW_MEASURED_FLOOR')
 
 
 def present(path: Path) -> bool:

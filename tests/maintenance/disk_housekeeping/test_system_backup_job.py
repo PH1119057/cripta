@@ -205,3 +205,37 @@ def test_binding_rejects_timer_drift(tmp_path):
     (tmp_path/H.TIMER).write_bytes(b'other schedule')
     with pytest.raises(ReleaseBlocked, match='BACKUP_BINDING_DRIFT'):
         H.policy(tmp_path)
+
+def test_budget_requires_actual_evidence_and_conservative_floor():
+    value = plan()
+    value['budget']['scratch_data_bytes'] = 1000
+    value['budget']['candidate_bytes'] = 1000+2*B.MAX_CONFIG_BYTES
+    proof = {
+        'schema_version': 1, 'release': COMMIT, 'request_id': value['request_id'],
+        'observed_utc': NOW.isoformat(), 'method': 'CONSERVATIVE_PHYSICAL_SOURCE_BOUND',
+        'source_database_bytes': 1000, 'largest_previous_archive_bytes': 1000,
+        'budget': {key: value['budget'][key] for key in Q.BUDGET},
+        'reserve_bytes': value['reserve_bytes'],
+    }
+    evidence = raw(proof)
+    value['budget']['evidence_sha256'] = Q.sha(evidence)
+    Q.check_budget(value, evidence, database_bytes=1000,
+                   previous_archive_bytes=1000, now=NOW)
+    for database, archive in ((1001, 1000), (1000, 1001)):
+        with pytest.raises(RuntimeError, match='BACKUP_BUDGET_BELOW_MEASURED_FLOOR'):
+            Q.check_budget(value, evidence, database_bytes=database,
+                           previous_archive_bytes=archive, now=NOW)
+    with pytest.raises(RuntimeError, match='BACKUP_BUDGET_EVIDENCE_DIGEST'):
+        Q.check_budget(value, evidence+b' ', database_bytes=1000,
+                       previous_archive_bytes=1000, now=NOW)
+    with pytest.raises(RuntimeError, match='BACKUP_BUDGET_EVIDENCE_STALE'):
+        Q.check_budget(value, evidence, database_bytes=1000,
+                       previous_archive_bytes=1000, now=NOW+timedelta(minutes=16))
+    # Even an exact digest over a small plan is not sufficient admission.
+    value['budget']['scratch_data_bytes'] = 999
+    proof['budget']['scratch_data_bytes'] = 999
+    evidence = raw(proof)
+    value['budget']['evidence_sha256'] = Q.sha(evidence)
+    with pytest.raises(RuntimeError, match='BACKUP_BUDGET_BELOW_MEASURED_FLOOR'):
+        Q.check_budget(value, evidence, database_bytes=1000,
+                       previous_archive_bytes=1000, now=NOW)

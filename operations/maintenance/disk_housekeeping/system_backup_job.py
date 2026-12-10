@@ -121,16 +121,47 @@ def old_generations(deadline: float) -> dict:
     return out
 
 
+def previous_archive_bytes() -> int:
+    """Read protected legacy archive metadata only; full checksums run in the job."""
+    sizes = []
+    with B.pinned_directory(B.ROOT) as root_fd:
+        dirs = sorted(p.name for p in B.fd_path(root_fd).iterdir() if B.STAMP.fullmatch(p.name))
+        B.need(len(dirs) == 2, 'BACKUP_TWO_GENERATIONS_REQUIRED')
+        for name in dirs:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                st = os.fstat(fd)
+                B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
+                       'BACKUP_OLD_GENERATION_IDENTITY')
+                total = 0
+                for archive in ('cripta.pgdump', 'project.tar.gz', 'configuration.tar.gz'):
+                    with B.open_regular(B.fd_path(fd)/archive) as stream:
+                        info = os.fstat(stream.fileno())
+                        B.need(info.st_uid == info.st_gid == 0 and info.st_size > 0
+                               and stat.S_IMODE(info.st_mode) == 0o600,
+                               'BACKUP_OLD_GENERATION_FILES')
+                        total += info.st_size
+                sizes.append(total)
+            finally:
+                os.close(fd)
+        B.need(B.directory_matches(B.ROOT, root_fd), 'BACKUP_DIRECTORY_DRIFT')
+    return max(sizes)
+
+
 def review(plan: dict) -> dict:
     config_bytes = N.preflight_inventory(Path('/'), plan['configuration_paths'])
     actual = int(N.source_query('SELECT pg_database_size(current_database())'))
+    previous = previous_archive_bytes()
+    Q.check_budget(plan, Q.read_private(Q.BUDGET_EVIDENCE),
+                   database_bytes=actual, previous_archive_bytes=previous)
     peak = Q.peak(plan)
-    B.need(actual <= plan['budget']['source_database_bytes'], 'BACKUP_SOURCE_BUDGET_DRIFT')
     N._filesystem_preflight(peak, plan['reserve_bytes'])
     return {'status': 'ADMISSION_CHECK', 'authorized': False, 'config_bytes': config_bytes,
             'configuration_count': len(plan['configuration_paths']), 'database_bytes': actual,
+            'largest_previous_archive_bytes': previous,
             'available_bytes': B.available(B.ROOT), 'reviewed_peak_bytes': peak,
-            'reserve_bytes': plan['reserve_bytes'], 'peak_measured': False}
+            'reserve_bytes': plan['reserve_bytes'], 'conservative_floor_checked': True,
+            'peak_measured': False}
 
 
 def load_request(path: Path, digest: str, commit: str) -> tuple[bytes, dict]:
