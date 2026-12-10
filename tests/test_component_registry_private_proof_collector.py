@@ -11,8 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from test_component_registry_private_proof_endpoint import fixture
-
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "operations/infrastructure"))
 import component_registry_backfill as backfill  # noqa: E402
@@ -120,6 +118,7 @@ def test_collect_exact_sources_and_reject_drift(monkeypatch, tmp_path):
     import pwd
 
     import component_dependency_closure as dependency
+    from test_component_registry_private_proof_endpoint import fixture
 
     names = ("EXIT", "ENTRY_OBSERVER", "GATEWAY")
     _, plan, kwargs, inputs = fixture(monkeypatch, tmp_path, names, {"ENTRY_OBSERVER", "GATEWAY"})
