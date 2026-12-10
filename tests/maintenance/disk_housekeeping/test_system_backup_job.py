@@ -24,7 +24,8 @@ def plan(now=NOW):
     return {
         'schema_version': 1, 'release': COMMIT, 'request_id': 'b'*32,
         'not_after_utc': (now+timedelta(minutes=5)).isoformat(),
-        'configuration_paths': sorted(B.REQUIRED | {'etc/cripta/credentials/bybit-sub-fixture.cred'}),
+        'configuration_paths': sorted(B.REQUIRED | {
+            'etc/cripta/credentials/bybit-sub-fixture.cred'}),
         'budget': {**dict.fromkeys(Q.BUDGET, 100), 'source_database_bytes': 1000,
                    'evidence_sha256': 'c'*64},
         'reserve_bytes': B.MIN_RESERVE, 'max_seconds': 120,
@@ -39,8 +40,8 @@ def test_fixed_binding_preserves_original_timer_and_legacy_script():
     root = Path(H.__file__).parent
     result = H.policy(root)
     legacy = root.parents[2]/'research/server/backup'
-    assert H.LEGACY_SERVICE == (legacy/H.SERVICE).read_bytes()
-    assert H.LEGACY_TIMER == (legacy/H.TIMER).read_bytes()
+    assert (legacy/H.SERVICE).read_bytes() == H.LEGACY_SERVICE
+    assert (legacy/H.TIMER).read_bytes() == H.LEGACY_TIMER
     assert (root/H.LEGACY_SCRIPT).read_bytes() == (legacy/'backup.sh').read_bytes()
     assert result.actor == 'root' and result.group == ''
     assert result.timer_unit == H.LEGACY_TIMER
