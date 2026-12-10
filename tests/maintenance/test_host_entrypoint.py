@@ -199,7 +199,7 @@ def test_reclaim_controller_binding_is_fixed():
     from operations.maintenance.disk_housekeeping import entrypoint
     assert set(entrypoint.BINDINGS) == {
         'disk_housekeeping', 'disk_reclaim_readiness', 'disk_reclaim_pg_diagnostics',
-        'system_backup',
+        'system_backup', 'disk_reclaim',
     }
     assert entrypoint.BINDINGS['disk_housekeeping'].CONFIG != (
         entrypoint.BINDINGS['disk_reclaim_readiness'].CONFIG)

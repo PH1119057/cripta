@@ -98,6 +98,9 @@ def unit_identity(unit: str) -> dict:
     raw = F.command('show', unit, '-pFragmentPath', '-pDropInPaths',
                     '-pWorkingDirectory', '-pExecStart', '-pMainPID')
     row = dict(x.split('=', 1) for x in raw.splitlines() if '=' in x)
+    if unit.endswith('.timer'):
+        row.setdefault('WorkingDirectory', '')
+        row.setdefault('ExecStart', '')
     E.need(set(row) >= {'FragmentPath', 'DropInPaths', 'WorkingDirectory'},
            'HEAP_JOB_UNIT_IDENTITY')
     paths = [row['FragmentPath'], *row['DropInPaths'].split()]
@@ -260,6 +263,7 @@ def execute(path: Path, request: dict) -> dict:
     window = F.Window(key, request['review'])
     cfg, policy = R.settings()
     result = None
+    observation = None
     pause: dict = {}
     with A.backup_interlock(), Journal(journal_root).locked() as journal:
         installed(path)
@@ -308,6 +312,9 @@ def execute(path: Path, request: dict) -> dict:
             # Fresh monitor, exact pg target re-checked again inside native worker.
             result = N.run_native(path, admission, screen, cfg, policy, R.read_monitor(),
                                   providers, journal)
+        except E.OutcomeUnknown:
+            # Never repeat DDL; reconcile actual PostgreSQL identity below.
+            pass
         finally:
             # A lost DDL result is independently observed before any restart.
             pending = journal.pending()
@@ -333,8 +340,10 @@ def execute(path: Path, request: dict) -> dict:
                 F.write_once(history/('outcome-'+rid+'.json'),
                              json.dumps(evidence, sort_keys=True).encode())
                 journal.seal_reconciled(rid, observation, B.digest(evidence))
-    E.need(result is not None, 'HEAP_JOB_RESULT_MISSING')
-    return {'status': 'REWRITE_TECHNICAL_RECOVERY_RECORDED', 'request_id': rid,
+    E.need(observation is not None, 'HEAP_JOB_RESULT_MISSING')
+    return {'status': ('REWRITE_TECHNICAL_RECOVERY_RECORDED'
+                       if observation['status'] == 'REWRITE_IDENTITY_OBSERVED'
+                       else 'ORIGINAL_IDENTITY_RECONCILED_NO_REWRITE'), 'request_id': rid,
             'outcome': 'outcome-'+rid+'.json', 'trading_recovery_verified': False}
 
 

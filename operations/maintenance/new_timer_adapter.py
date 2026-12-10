@@ -23,11 +23,11 @@ from .systemd_timer_adapter import (
 @dataclass(frozen=True)
 class NewTimerPolicy:
     service: str
-    timer: str
+    timer: str | None
     actor: str
     group: str
     service_bytes: bytes
-    timer_bytes: bytes
+    timer_bytes: bytes | None
     fence: Path
 
 
@@ -36,7 +36,9 @@ class NewTimerAdapter:
 
     def __init__(self, policy: NewTimerPolicy, unit_dir: Path, transport: Systemctl):
         need(re.fullmatch(r'cripta-[a-z0-9-]+\.service', policy.service) is not None
-             and policy.timer == policy.service.removesuffix('.service') + '.timer',
+             and (policy.timer is None and policy.timer_bytes is None or
+                  policy.timer == policy.service.removesuffix('.service') + '.timer'
+                  and policy.timer_bytes is not None),
              'INVALID_UNIT_POLICY')
         need(policy.fence.is_absolute() and policy.fence.name == 'deployment.pending',
              'INVALID_FENCE_PATH')
@@ -44,13 +46,15 @@ class NewTimerAdapter:
                  f'execution_guard.py {policy.fence}')
         need(commands(policy.service_bytes, 'ExecCondition') == (guard,)
              and all(f'ConditionPathExists=!{policy.fence}'.encode() in data.splitlines()
-                     for data in (policy.service_bytes, policy.timer_bytes)),
+                     for data in (policy.service_bytes, policy.timer_bytes) if data is not None),
              'MISSING_EXECUTION_GUARD')
         self.policy = policy
         self.unit_dir = unit_dir
         self.transport = transport
-        self.files = {unit_dir / policy.service: policy.service_bytes,
-                      unit_dir / policy.timer: policy.timer_bytes}
+        self.files = {unit_dir / policy.service: policy.service_bytes}
+        if policy.timer is not None:
+            assert policy.timer_bytes is not None
+            self.files[unit_dir / policy.timer] = policy.timer_bytes
 
     def _files(self) -> set[str]:
         st = self.unit_dir.lstat()
@@ -109,9 +113,10 @@ class NewTimerAdapter:
     def _attest(self, *, absent: bool = False, allow_active_timer: bool = False,
                 allow_running_service: bool = False) -> None:
         present = self._files()
-        need(present == (set() if absent else {self.policy.service, self.policy.timer}),
+        names = {p.name for p in self.files}
+        need(present == (set() if absent else names),
              'UNIT_FILE_SET_MISMATCH')
-        for name in (self.policy.service, self.policy.timer):
+        for name in (p.name for p in self.files):
             self._status(name, present=name in present, strict=True,
                          allow_active_timer=allow_active_timer,
                          allow_running_service=allow_running_service)
@@ -139,10 +144,10 @@ class NewTimerAdapter:
         # Handles interrupted first install/removal, where only one exact unit
         # may be on disk and the manager has not yet reloaded.
         present = self._files()
-        for name in (self.policy.service, self.policy.timer):
+        for name in (p.name for p in self.files):
             self._status(name, present=name in present, strict=False)
         self.transport.run('daemon-reload')
-        for name in (self.policy.service, self.policy.timer):
+        for name in (p.name for p in self.files):
             self._status(name, present=name in present, strict=True)
 
     def _publish(self) -> None:
@@ -193,6 +198,8 @@ class NewTimerAdapter:
 
     def activate(self) -> None:
         """Explicit job authorization, never called by the install transaction."""
+        need(self.policy.timer is not None, 'MANUAL_SERVICE_NO_TIMER')
+        assert self.policy.timer is not None
         need(not self.policy.fence.exists() and not self.policy.fence.is_symlink(),
              'RECOVERY_REQUIRED')
         self._attest(allow_active_timer=True, allow_running_service=True)
@@ -206,6 +213,8 @@ class NewTimerAdapter:
 
     def deactivate(self, *, drain_seconds: float = 90) -> None:
         """Prevent new samples and wait naturally for the current read-only job."""
+        need(self.policy.timer is not None, 'MANUAL_SERVICE_NO_TIMER')
+        assert self.policy.timer is not None
         need(not self.policy.fence.exists() and not self.policy.fence.is_symlink(),
              'RECOVERY_REQUIRED')
         self._attest(allow_active_timer=True, allow_running_service=True)
