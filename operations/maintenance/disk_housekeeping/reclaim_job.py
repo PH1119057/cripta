@@ -376,7 +376,7 @@ def preview(path: Path) -> dict:
         listing = F.command('list-units', 'cripta-*', '--type=service,timer', '--all',
                             '--no-legend', '--plain', '--no-pager')
         names = {line.split()[0] for line in listing.splitlines()
-                 if len(line.split()) >= 4 and line.split()[2] not in ('inactive', 'failed')}
+                 if len(line.split()) >= 4 and line.split()[1] == 'loaded'}
         names.update(F.REQUIRED)
         names.update(PRIVATE_UNITS)
         names.discard(N.PARENT)

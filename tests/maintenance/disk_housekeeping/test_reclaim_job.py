@@ -64,3 +64,27 @@ def test_frozen_observation_survives_recovery_crash(tmp_path, monkeypatch):
         assert result['status'] == 'REWRITE_IDENTITY_OBSERVED'
         assert not journal.pending()
         assert calls == ['observe', 'crash']
+
+
+
+def test_installed_payload_import_closure(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    from operations.maintenance.disk_housekeeping import reclaim_job_binding as binding
+
+    source = Path(binding.__file__).resolve().parents[3]
+    payload = tmp_path/'payload'
+    for src, dst in binding.SPEC.files:
+        target = payload/dst
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source/src, target)
+    result = subprocess.run(
+        [sys.executable, '-I', '-B', '-c',
+         'import sys; sys.path.insert(0,sys.argv[1]); '
+         'from operations.maintenance.disk_housekeeping import reclaim_job, reclaim_native; '
+         'print(reclaim_job.__file__); print(reclaim_native.__file__)', str(payload)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20, check=True)
+    assert all(str(payload) in row for row in result.stdout.splitlines())
+    assert len(result.stdout.splitlines()) == 2

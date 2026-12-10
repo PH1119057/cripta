@@ -24,10 +24,10 @@ from . import reclaim_executor as E
 
 ROOT = Path('/usr/local/libexec/cripta-maintenance/disk_reclaim/fence')
 RUN = Path('/run/systemd/system')
-NAME = '90-cripta-physical-reclaim.conf'
+NAME = 'zz-cripta-physical-reclaim.conf'
 SUB = 'ta-853ac5fcd58185697396d33cd57459fa'
 # Closed candidate set, not an independently reviewed consumer classification.
-# Private Runtime stays outside it: signed proof needs both credential actors.
+# Private Runtime may be paused only after verified pre-pause protection.
 ALLOWED = frozenset({
     'cripta-private-runtime.service', f'cripta-private-runtime@{SUB}.service',
     'cripta-dashboard.service', 'cripta-gateway-prearm@evidence.service',
@@ -66,7 +66,7 @@ REQUIRED = frozenset({
     'cripta-disk-reclaim-pg-diagnostics.timer', 'cripta-disk-reclaim-pg-diagnostics.service',
 })
 PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID',
-              'Job', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Type')
+              'Job', 'FragmentPath', 'DropInPaths', 'NeedDaemonReload', 'Type', 'Conditions')
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C'}
 
 
@@ -255,6 +255,7 @@ class Window:
                    and str(path) in row['DropInPaths'].split()
                    and all(Path(p).name < NAME or p == str(path)
                            for p in row['DropInPaths'].split())
+                   and str(self.marker) in row['Conditions']
                    and row['NeedDaemonReload'] == 'no'
                    and row['LoadState'] == 'loaded'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath'],

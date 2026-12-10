@@ -22,6 +22,10 @@ def test_native_fence_blocks_independent_starts_and_recovers(monkeypatch):
     fragment = Path('/etc/systemd/system')/unit
     assert not fragment.exists()
     fragment.write_text('[Service]\nType=simple\nExecStart=/usr/bin/sleep 600\n')
+    existing = fragment.with_name(unit+'.d')
+    existing.mkdir()
+    prior = existing/'99-cripta-component-release.conf'
+    prior.write_text('[Service]\nEnvironment=REVIEWED_BASELINE=1\n')
     # pytest tmp may have a world-writable /tmp ancestor; use protected /run.
     with tempfile.TemporaryDirectory(prefix='cripta-fence-ci-', dir='/run') as directory:
         root = Path(directory)
@@ -49,11 +53,15 @@ def test_native_fence_blocks_independent_starts_and_recovers(monkeypatch):
             assert not receipt['runtime_behavior_verified']
             assert F.states((unit,))[unit]['ActiveState'] == 'active'
             assert not w.marker.exists() and not w.dropin(unit).exists()
+            assert w.recover() == receipt  # interruption after durable recovery
+            assert prior.read_text() == '[Service]\nEnvironment=REVIEWED_BASELINE=1\n'
         finally:
             subprocess.run(['/usr/bin/systemctl', 'stop', unit], check=False, timeout=15)
             path = F.RUN/(unit+'.d')/F.NAME
             path.unlink(missing_ok=True)
             fragment.unlink(missing_ok=True)
+            prior.unlink()
+            existing.rmdir()
             F.command('daemon-reload')
 
 
