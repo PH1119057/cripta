@@ -1482,14 +1482,48 @@ def _research_reconcile_pause(owner: BindingOwner, event: dict[str, Any],
         os.close(fd)
 
 
+def registered_component_scope() -> dict[str, tuple[str, tuple[str, ...]]]:
+    """One fixed inventory for release scope, preservation and registry.
+
+    This is physical ownership, not authorization to update every member.
+    The two job services are inventory members only; their own idle and
+    workstream gates still apply. The management broker is not a package.
+    """
+    special = {
+        "MARKET_SOURCE": ("market_source", ("cripta-native-public-trade-source.service",)),
+        "ENTRY_OBSERVER": ("entry_observer", ("cripta-universal-entry-observer.service",)),
+        "EXIT": ("exit", ("cripta-universal-exit-consumer.service",)),
+        "GATEWAY": ("gateway", ("cripta-dashboard.service",)),
+        "PRIVATE_RUNTIME": ("private_runtime", (
+            "cripta-private-runtime.service",
+            "cripta-private-runtime@" + _TRADING_SUB + ".service",
+        )),
+    }
+    _need(not (set(_OWNERS) & set(special))
+          and all(key == owner.component for key, owner in _OWNERS.items()),
+          "REGISTERED_OWNER_IDENTITY")
+    scope = {key: (owner.root_name, (owner.unit,)) for key, owner in _OWNERS.items()}
+    scope.update(special)
+    roots = [root for root, _ in scope.values()]
+    units = [unit for _, members in scope.values() for unit in members]
+    _need(len(scope) == len(set(roots)) == 23
+          and len(units) == len(set(units)) == 24
+          and all(re.fullmatch(r"[a-z0-9_]+", root) is not None for root in roots)
+          and all(re.fullmatch(r"cripta-[a-z0-9@-]+\\.service", unit) is not None
+                  for unit in units),
+          "REGISTERED_OWNER_SCOPE")
+    return scope
+
+
 def _next_monitor_neighbors(owner: BindingOwner) -> tuple[str, ...]:
-    # Preserve the complete observed cohort, including not-yet-migrated
-    # research services and the independent real-service broker.
-    units = set(_LATENCY_NEIGHBORS)
-    units.update(item.unit for item in _OWNERS.values())
-    units.update(item.unit for item in _NEXT_OWNERS.values())
+    # Derive from the same exact ownership graph as the registry collector.
+    # The broker is independently protected, not a registered package.
+    scope = registered_component_scope()
+    _need(scope.get(owner.component) == (owner.root_name, (owner.unit,)),
+          "BIND_NEXT_NEIGHBOR_OWNER")
+    units = {unit for _, members in scope.values() for unit in members}
     units.add("cripta-real-service-broker.service")
-    units.discard(owner.unit)
+    units.remove(owner.unit)
     _need(len(units) == 24, "BIND_NEXT_NEIGHBOR_SCOPE")
     return tuple(sorted(units))
 
@@ -2550,18 +2584,33 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     return row
 
 
-def sealed_successor_plan(
-    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+def _ordinary_successor_source_plan(
+    plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
     prior_manifest: bytes, prior_unit: bytes, dependency: Path,
 ) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
-    """Derive a new immutable closure from the proven predecessor and Git.
+    """Pure common source plan for fixed ordinary sealed owners.
 
-    This is pure admission, not a claim that candidate behavior or SQL passed.
-    Keep the legacy runtime/cohort and the sealed interpreter unchanged.
+    Validate the actual predecessor closure against its exact Git bytes,
+    including a previous successor rather than only the first legacy bind.
+    The caller must still attest the protected artifact, accepted journal,
+    process, import closure, compatibility and rollback. No new request
+    selector or activation authority is supplied by this function.
+    Entry and the multi-file/special adapters have distinct closure contracts.
     """
-    plan = _successor_request(raw)
-    owner = _OWNERS[plan["component"]]
+    component = plan.get("component")
+    _need(isinstance(component, str) and component in _OWNERS
+          and component not in _TRADING_ENTRY_OWNERS
+          and component not in _RESEARCH_OWNERS, "SUCCESSOR_ORDINARY_OWNER")
+    owner = _OWNERS[component]
+    for name, size in (("baseline_commit", 40), ("source_commit", 40),
+                       ("dependency_digest", 64), ("prior_manifest_sha256", 64),
+                       ("prior_unit_sha256", 64)):
+        _need(isinstance(plan.get(name), str) and
+              re.fullmatch(r"[a-f0-9]{" + str(size) + "}", plan[name]) is not None,
+              "SUCCESSOR_IDENTITY")
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    _need(baseline != commit and re.fullmatch(r"[a-f0-9]{40}", reviewed_main) is not None,
+          "SUCCESSOR_SOURCE_IDENTITY")
     git_bytes("merge-base", "--is-ancestor", baseline, commit)
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
     _need(dependency == _COMPONENTS / "dependencies" / plan["dependency_digest"],
@@ -2569,50 +2618,76 @@ def sealed_successor_plan(
     prior_root = _COMPONENTS / owner.root_name / "releases" / baseline
     root = prior_root.parent / commit
     old = json.loads(prior_manifest)
+    _need(isinstance(old, dict), "SUCCESSOR_PRIOR_MANIFEST")
+    local = old.get("local_sources", {})
+    candidate_owner = (_successor_owner(owner)
+                       if component in _SUCCESSOR_ADDITIONAL_SOURCES else owner)
+    repeated = old.get("rollback") == "SEALED_PREDECESSOR"
+    prior_owner = candidate_owner if repeated else owner
     _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
           and dep.digest(prior_unit) == plan["prior_unit_sha256"]
-          and old.get("schema") == 1 and old.get("component") == owner.component
+          and type(old.get("schema")) is int and old["schema"] == 1
+          and old.get("component") == owner.component
           and old.get("source_commit") == baseline
           and old.get("dependency_digest") == dependency.name
           and old.get("entrypoint") == str(prior_root / owner.script_name)
           and old.get("unit_sha256") == plan["prior_unit_sha256"]
-          and set(old.get("local_sources", {})) == set(owner.local_sources),
+          and isinstance(local, dict) and set(local) == set(prior_owner.local_sources),
           "SUCCESSOR_PRIOR_MANIFEST")
+    if repeated:
+        _need(isinstance(old.get("prior_manifest_sha256"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", old["prior_manifest_sha256"]) is not None,
+              "SUCCESSOR_PRIOR_LINEAGE")
     prior_entry = git_bytes("show", baseline + ":" + owner.entry)
-    _need(dep.digest(prior_entry) == old.get("source_sha256"),
-          "SUCCESSOR_PRIOR_ENTRY")
-    for name in owner.local_sources:
+    _need(dep.digest(prior_entry) == old.get("source_sha256"), "SUCCESSOR_PRIOR_ENTRY")
+    for name in prior_owner.local_sources:
         _need(dep.digest(git_bytes("show", baseline + ":" + name))
-              == old["local_sources"][name], "SUCCESSOR_PRIOR_SOURCE")
+              == local[name], "SUCCESSOR_PRIOR_SOURCE")
     template = git_bytes("show", baseline + ":" + owner.prior_fixture)
-    _need(dep.digest(template) == old.get("prior_unit_sha256")
-          and owner_binding(owner, template, prior_root, dependency) == prior_unit
+    _need((repeated or dep.digest(template) == old.get("prior_unit_sha256"))
+          and owner_binding(prior_owner, template, prior_root, dependency) == prior_unit
           and git_bytes("show", commit + ":" + owner.prior_fixture) == template,
           "SUCCESSOR_UNIT_CONTRACT")
-    candidate_owner = _successor_owner(owner)
-    files = {name: git_bytes("show", commit + ":" + name)
-             for name in (owner.entry, *candidate_owner.local_sources)}
-    _need(all(files.values()), "SUCCESSOR_EMPTY_SOURCE")
+    entry = git_bytes("show", commit + ":" + owner.entry)
+    sources = {name: git_bytes("show", commit + ":" + name)
+               for name in candidate_owner.local_sources}
+    _need(bool(entry) and all(sources.values())
+          and owner.script_name not in sources, "SUCCESSOR_EMPTY_SOURCE")
+    files = {owner.script_name: entry, **sources}
     candidate_unit = owner_binding(candidate_owner, template, root, dependency)
-    changed = sorted(name for name, data in files.items()
-                     if name not in old["local_sources"] or
-                     old["local_sources"][name] != dep.digest(data))
-    # The executable is not part of local_sources; compare it separately.
-    if files[owner.entry] == prior_entry:
-        changed.remove(owner.entry)
+    changed = sorted(name for name, data in sources.items()
+                     if local.get(name) != dep.digest(data))
+    if entry != prior_entry:
+        changed = sorted([owner.entry, *changed])
     _need(bool(changed), "SUCCESSOR_NO_EXECUTABLE_DELTA")
     files["COMPONENT_MANIFEST.json"] = dep.canonical({
         "schema": 1, "component": owner.component, "source_commit": commit,
         "baseline_commit": baseline, "entrypoint": str(root / owner.script_name),
-        "source_sha256": dep.digest(files[owner.entry]),
+        "source_sha256": dep.digest(entry),
         "dependency_digest": dependency.name, "unit_sha256": dep.digest(candidate_unit),
         "prior_unit_sha256": plan["prior_unit_sha256"],
         "prior_manifest_sha256": plan["prior_manifest_sha256"],
         "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
-        "local_sources": {name: dep.digest(files[name])
-                          for name in candidate_owner.local_sources},
+        "local_sources": {name: dep.digest(data) for name, data in sources.items()},
     })
     return candidate_owner, root, files, candidate_unit
+
+
+def sealed_successor_plan(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+) -> tuple[BindingOwner, Path, dict[str, bytes], bytes]:
+    """Existing recovery request uses the common pure closure planner.
+
+    The recovery selector and its schema-specific actuator remain bounded.
+    Other owners require their reviewed activation adapters before admission.
+    """
+    plan = _successor_request(raw)
+    _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_OWNER")
+    return _ordinary_successor_source_plan(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+    )
 
 
 # A scoped schema successor is derived from the *reviewed* predecessor and

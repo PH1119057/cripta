@@ -217,12 +217,7 @@ def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, m
     monkeypatch.setattr(backfill, "_protected_chain", lambda path: None)
     dep = "c"*64
     sha = "b"*40
-    scope = {k: (v.root_name, (v.unit,)) for k, v in stage._OWNERS.items()}
-    scope.update(backfill._SPECIAL)
-    scope["PRIVATE_RUNTIME"] = ("private_runtime", (
-        "cripta-private-runtime.service",
-        "cripta-private-runtime@" + stage._TRADING_SUB + ".service",
-    ))
+    scope = stage.registered_component_scope()
     unit_rows = {}
     receipts = {}
     processes = {}

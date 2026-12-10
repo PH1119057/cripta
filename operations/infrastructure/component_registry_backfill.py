@@ -27,12 +27,6 @@ _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _REQUEST = "operations/infrastructure/component_release_request.json"
 _MAX_JOURNAL = 16 * 1024**2
 _MAX_JOURNALS = 512
-_SPECIAL = {
-    "MARKET_SOURCE": ("market_source", ("cripta-native-public-trade-source.service",)),
-    "ENTRY_OBSERVER": ("entry_observer", ("cripta-universal-entry-observer.service",)),
-    "EXIT": ("exit", ("cripta-universal-exit-consumer.service",)),
-    "GATEWAY": ("gateway", ("cripta-dashboard.service",)),
-}
 _STATES = frozenset({"COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"})
 
 
@@ -1487,12 +1481,7 @@ def collect_inventory(
     need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     source_check()
-    scope = {key: (owner.root_name, (owner.unit,)) for key, owner in stage._OWNERS.items()}
-    scope.update(_SPECIAL)
-    scope["PRIVATE_RUNTIME"] = ("private_runtime", ("cripta-private-runtime.service",
-        "cripta-private-runtime@" + stage._TRADING_SUB + ".service"))
-    need(len(scope) == 23 and len({u for _, units in scope.values() for u in units}) == 24,
-         "REVIEWED_SCOPE")
+    scope = stage.registered_component_scope()
     expected = {}
     before = {}
     for component, (name, units) in sorted(scope.items()):

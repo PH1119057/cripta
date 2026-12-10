@@ -1848,6 +1848,96 @@ def test_sealed_successor_derives_exact_prior_and_candidate_closure():
         plan(request)
 
 
+
+def test_registered_scope_owns_exact_23_packages_and_24_processes(monkeypatch):
+    from dataclasses import replace
+
+    scope = stage.registered_component_scope()
+    assert len(scope) == 23
+    assert sum(len(units) for _, units in scope.values()) == 24
+    assert set(scope) == set(stage._OWNERS) | {
+        "MARKET_SOURCE", "ENTRY_OBSERVER", "EXIT", "GATEWAY", "PRIVATE_RUNTIME",
+    }
+    assert scope["PRIVATE_RUNTIME"][1] == (
+        "cripta-private-runtime.service",
+        "cripta-private-runtime@" + stage._TRADING_SUB + ".service",
+    )
+    owner = stage._OWNERS["HEALTH_MONITOR"]
+    with pytest.raises(RuntimeError, match="BIND_NEXT_NEIGHBOR_OWNER"):
+        stage._next_monitor_neighbors(replace(owner, root_name="foreign"))
+    monkeypatch.setitem(stage._OWNERS, "HEALTH_MONITOR",
+                        replace(owner, unit=stage._OWNERS["BYBIT_LATENCY"].unit))
+    with pytest.raises(RuntimeError, match="REGISTERED_OWNER_SCOPE"):
+        stage.registered_component_scope()
+
+
+@pytest.mark.parametrize("component", sorted(
+    set(stage._OWNERS) - stage._TRADING_ENTRY_OWNERS.keys() - stage._RESEARCH_OWNERS
+))
+def test_common_ordinary_successor_supports_first_and_repeated_closure(component):
+    owner = stage._OWNERS[component]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, first, second, main = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    dependency = stage._COMPONENTS / "dependencies" / ("e" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    unit = stage.owner_binding(owner, template, old_root, dependency)
+    prior = {name: name.encode("ascii") for name in (owner.entry, *owner.local_sources)}
+    target = {**prior, owner.entry: b"first candidate"}
+    for name in stage._SUCCESSOR_ADDITIONAL_SOURCES.get(component, ()):
+        target[name] = name.encode("ascii")
+    again = {**target, owner.entry: b"second candidate"}
+    trees = {baseline: prior, first: target, second: again}
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.script_name), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(prior[owner.entry]),
+        "unit_sha256": stage.dep.digest(unit),
+        "prior_unit_sha256": stage.dep.digest(template), "rollback": "CURRENT_SYSTEM_RESTART",
+        **({"local_sources": {name: stage.dep.digest(prior[name])
+                              for name in owner.local_sources}} if owner.local_sources else {}),
+    })
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1] == "--is-ancestor"
+            return b""
+        ref, name = args[1].split(":", 1)
+        return template if name == owner.prior_fixture else trees[ref][name]
+
+    def plan(old_commit, new_commit, old_manifest, old_unit, **changes):
+        return stage._ordinary_successor_source_plan(
+            {
+                "component": component, "baseline_commit": old_commit,
+                "source_commit": new_commit, "dependency_digest": dependency.name,
+                "prior_manifest_sha256": stage.dep.digest(old_manifest),
+                "prior_unit_sha256": stage.dep.digest(old_unit), **changes,
+            },
+            reviewed_main=main, git_bytes=git, prior_manifest=old_manifest,
+            prior_unit=old_unit, dependency=dependency,
+        )
+
+    selected, root, files, candidate = plan(baseline, first, manifest, unit)
+    assert root == old_root.parent / first
+    assert set(files) == {owner.script_name, *selected.local_sources, "COMPONENT_MANIFEST.json"}
+    assert files[owner.script_name] == target[owner.entry]
+    assert str(old_root).encode() not in candidate
+    new_manifest = files["COMPONENT_MANIFEST.json"]
+    assert json.loads(new_manifest)["source_commit"] == first
+    _, newer_root, newer_files, newer_unit = plan(first, second, new_manifest, candidate)
+    assert newer_root == old_root.parent / second
+    assert newer_files[owner.script_name] == again[owner.entry]
+    assert str(root).encode() not in newer_unit
+    assert json.loads(newer_files["COMPONENT_MANIFEST.json"])["changed_sources"] == [owner.entry]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(first, second, new_manifest, candidate + b" ")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_OWNER"):
+        plan(baseline, first, manifest, unit, component="ENTRY_MAIN")
+    trees[second] = target
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NO_EXECUTABLE_DELTA"):
+        plan(first, second, new_manifest, candidate)
+
+
 def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
     owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
     from dataclasses import replace

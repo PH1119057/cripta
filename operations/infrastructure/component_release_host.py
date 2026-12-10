@@ -1420,8 +1420,7 @@ def _activate_initial_registry(
     )
     stage = sys.modules["component_dependency_prepare"]
     backfill = sys.modules["component_registry_backfill"]
-    scope = frozenset(set(stage._OWNERS) | set(backfill._SPECIAL) | {"PRIVATE_RUNTIME"})
-    _need(len(scope) == 23, "REGISTRY_INITIAL_SCOPE")
+    scope = frozenset(stage.registered_component_scope())
     adapter = _load_registry_writer(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
