@@ -72,5 +72,5 @@ def test_child_result_is_bound_and_cannot_claim_activation():
         sources.require_synthetic_replay(rows[:-1])
     with pytest.raises(sources.RemainingSourceBlocked, match="AUTHORITY"):
         sources.require_synthetic_replay(({**rows[0], "activation_authority": True}, *rows[1:]))
-    with pytest.raises(sources.RemainingSourceBlocked, match="NOT_IMPLEMENTED"):
+    with pytest.raises(sources.RemainingSourceBlocked, match="ATTESTATION_MISSING"):
         sources.require_endpoint_attestation(sources.remaining_lanes())

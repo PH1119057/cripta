@@ -1031,3 +1031,17 @@ def test_remaining_entry_actual_historical_publisher_and_private_queue_pg16(admi
                          "command_id='expired-fixture'").fetchone() == (0,)
     assert admin.execute("SELECT count(*) FROM remaining_dispatches").fetchone() == (2,)
     assert len(states) == 2
+
+
+def test_remaining_live_snapshot_sql_on_disposable_schema(admin):
+    """Check fixed production-reader SQL against the actual CI migration schema."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    from component_registry_remaining_live import _TABLES, _sample, inspect_schema
+
+    result = inspect_schema(admin)
+    assert set(result["relations"]) == set(_TABLES)
+    sample = _sample(admin, "registry-fixture-no-strategy", "ta-" + "e" * 32)
+    assert sample == {"entry_samples": 0, "exit_samples": 0, "open_or_reconcile": 0}

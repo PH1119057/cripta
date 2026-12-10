@@ -521,6 +521,7 @@ def build_initial_plan(
     account_shadow: tuple[Mapping[str, Any], ...] = (),
     baseline_shadow: tuple[Mapping[str, Any], ...] = (),
     private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
+    remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
     """Construct the initial candidate only after independent shadow comparison.
 
@@ -544,7 +545,8 @@ def build_initial_plan(
         installed_at={member.component: member.accepted_at for member in inventory},
     )
     # A declared COMPATIBLE resolution is not an executable endpoint proof.
-    require_endpoint_attestation(reviewed_lanes)
+    require_endpoint_attestation(reviewed_lanes, plan=plan, inventory=inventory,
+                                 legacy=legacy, evidence=remaining_endpoint_shadow)
     verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow,
                                account_shadow, baseline_shadow, private_proof_shadow, inventory)
     from component_registry_observer_market_shadow import (
@@ -561,6 +563,13 @@ def build_initial_plan(
     if observer_point is not None:
         need(all((row["source_session_id"], row["publication_id"]) == observer_point
                  for row in other_market), "OBSERVER_MARKET_PUBLICATION_SPLIT")
+    if remaining_endpoint_shadow and other_market:
+        native_epoch = remaining_endpoint_shadow[0]["snapshot"]["native"]["source_session_id"]
+        need(all(row["source_session_id"] == native_epoch for row in other_market),
+             "REMAINING_MARKET_EPOCH_SPLIT")
+    if remaining_endpoint_shadow and observer_point is not None:
+        need(remaining_endpoint_shadow[0]["snapshot"]["native"]["source_session_id"]
+             == observer_point[0], "REMAINING_OBSERVER_EPOCH_SPLIT")
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
     physical_index(plan, inventory)
@@ -1444,6 +1453,7 @@ class InitialContractEvidence:
     account_shadow: tuple[Mapping[str, Any], ...] = ()
     baseline_shadow: tuple[Mapping[str, Any], ...] = ()
     private_proof_shadow: tuple[Mapping[str, Any], ...] = ()
+    remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
@@ -1539,6 +1549,7 @@ def activate_initial_registry(
         market_shadow=evidence.market_shadow, health_shadow=evidence.health_shadow,
         account_shadow=evidence.account_shadow, baseline_shadow=evidence.baseline_shadow,
         private_proof_shadow=evidence.private_proof_shadow,
+        remaining_endpoint_shadow=evidence.remaining_endpoint_shadow,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -1551,6 +1562,7 @@ def activate_initial_registry(
         health_shadow=evidence.health_shadow, account_shadow=evidence.account_shadow,
         baseline_shadow=evidence.baseline_shadow,
         private_proof_shadow=evidence.private_proof_shadow,
+        remaining_endpoint_shadow=evidence.remaining_endpoint_shadow,
     )
     source_check()
     if observed.candidate is None:

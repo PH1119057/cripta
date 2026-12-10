@@ -1375,6 +1375,7 @@ def _load_registry_shadow_verifiers(
             "component_registry_private_proof_endpoint",
             "component_registry_private_proof_collector",
             "component_registry_remaining_sources",
+            "component_registry_remaining_live",
         )),
     )
     _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
@@ -1441,10 +1442,8 @@ def _activate_initial_registry(
 
         from bybit_workbench.component_compatibility_registry import ActiveSelection
         from component_registry_private_proof_collector import collect_private_proof
-        from component_registry_remaining_sources import (
-            collect_remaining_replay,
-            require_synthetic_replay,
-        )
+        from component_registry_remaining_live import collect_remaining_live
+        from component_registry_remaining_sources import collect_remaining_replay
         from component_registry_writer import build_plan
 
         releases = tuple(member.release() for member in inventory)
@@ -1463,12 +1462,17 @@ def _activate_initial_registry(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan,
         )
-        require_synthetic_replay(remaining)
+        _need(not evidence.remaining_endpoint_shadow, "REGISTRY_REMAINING_PROOF_EXTERNAL")
+        remaining_evidence = collect_remaining_live(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan, replay=remaining,
+        )
         rows = collect_private_proof(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
         )
-        return replace(evidence, private_proof_shadow=rows)
+        return replace(evidence, private_proof_shadow=rows,
+                       remaining_endpoint_shadow=remaining_evidence)
 
     initial = [first]
 

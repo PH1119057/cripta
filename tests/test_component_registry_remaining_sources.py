@@ -26,7 +26,7 @@ def test_complete_six_lane_source_scope():
     with pytest.raises(sources.RemainingSourceBlocked, match="REMAINING_SOURCE_SCOPE"):
         sources.verify_source_bytes({}, data)
     for lane in sources.remaining_lanes():
-        with pytest.raises(sources.RemainingSourceBlocked, match="NOT_IMPLEMENTED"):
+        with pytest.raises(sources.RemainingSourceBlocked, match="ATTESTATION_MISSING"):
             sources.require_endpoint_attestation(frozenset({lane}))
     sources.require_endpoint_attestation(frozenset({("EXIT", "private-proof")}))
 
@@ -68,7 +68,7 @@ def test_six_declarations_do_not_prove_the_endpoints():
     assert all(row["endpoint_attestation"] == "NOT_VERIFIED"
                and row["activation_authority"] is False for row in rows)
     legacy = dict.fromkeys(lanes, "COMPATIBLE")
-    with pytest.raises(sources.RemainingSourceBlocked, match="NOT_IMPLEMENTED"):
+    with pytest.raises(sources.RemainingSourceBlocked, match="ATTESTATION_MISSING"):
         build_initial_plan(
             generation_id=generation, inventory=members, provided=provided,
             required=required, reviewed_lanes=lanes, legacy=legacy,

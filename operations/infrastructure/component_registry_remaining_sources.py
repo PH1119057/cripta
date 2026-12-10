@@ -94,10 +94,20 @@ def verify_source_bytes(
     return result
 
 
-def require_endpoint_attestation(reviewed_lanes: frozenset[tuple[str, str]]) -> None:
-    """Until executable endpoint probes exist, no declaration-only admission."""
-    if remaining_lanes() & reviewed_lanes:
-        raise RemainingSourceBlocked("REMAINING_ENDPOINT_ATTESTATION_NOT_IMPLEMENTED")
+def require_endpoint_attestation(
+    reviewed_lanes: frozenset[tuple[str, str]], *, plan=None, inventory=(),
+    legacy=None, evidence=(),
+) -> None:
+    """Require independently derived, generation-bound endpoint evidence."""
+    if not (remaining_lanes() & reviewed_lanes):
+        if evidence:
+            raise RemainingSourceBlocked("REMAINING_ENDPOINT_ATTESTATION_SCOPE")
+        return
+    if plan is None or not inventory or legacy is None or not evidence:
+        raise RemainingSourceBlocked("REMAINING_ENDPOINT_ATTESTATION_MISSING")
+    from component_registry_remaining_live import verify_endpoint_evidence
+
+    verify_endpoint_evidence(plan, inventory, reviewed_lanes, legacy, evidence)
 
 
 def source_diagnostics(plan, inventory, installed, reviewed):
