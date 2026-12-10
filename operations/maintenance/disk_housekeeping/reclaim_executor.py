@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
+from threading import Event, Thread
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -78,6 +80,9 @@ class HeapGate(Protocol):
 
     def record_attempt(self, target: HeapTarget, baseline: dict[str, Any]) -> None:
         """Durably persist exact pre-DDL identity, contract and row fingerprints."""
+
+    def monitor(self, target: HeapTarget) -> None:
+        """Sample independent held fence and space; never use the DDL connection."""
 
     def after(self, target: HeapTarget, evidence: dict[str, Any]) -> None:
         """Verify independent restore/preservation, disk and service recovery evidence."""
@@ -395,6 +400,48 @@ def observe_heap_attempt(conn: Any, target: HeapTarget, baseline: dict[str, Any]
                 'physical_reclaim_verified': False}
 
 
+def guarded_heap_sql(conn: Any, query: Any, check: Callable[[], None]) -> None:
+    """Monitor one SQL command and cancel only its own PostgreSQL session.
+
+    No subsequent SQL may run until the monitor has stopped. A cancellation
+    race (including successful SQL before cancellation arrived) is UNKNOWN,
+    never a retry or successful terminal. The caller sets statement_timeout.
+    """
+    need(callable(getattr(conn, 'cancel_safe', None)), 'HEAP_SAFE_CANCEL_UNAVAILABLE')
+    check()
+    done = Event()
+    errors: list[Exception] = []
+
+    def watch() -> None:
+        while not done.wait(0.25):
+            if not errors:
+                try:
+                    check()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors and not done.is_set():
+                try:
+                    # libpq cancel is the only cross-thread connection action.
+                    # Repeat only while the same statement is outstanding;
+                    # the first cancellation can race initial command dispatch.
+                    conn.cancel_safe(timeout=2.0)
+                except Exception:
+                    # Statement timeout remains the independent backstop.
+                    # Never report success just because cancel delivery failed.
+                    pass
+
+    worker = Thread(target=watch, name='heap-space-watch', daemon=False)
+    worker.start()
+    try:
+        conn.execute(query)
+    finally:
+        done.set()
+        worker.join()
+        if errors:
+            raise ReclaimBlocked('HEAP_MONITOR_STOP_RECONCILE') from errors[0]
+    check()
+
+
 def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGate, *,
                      expected_role: str = 'postgres') -> dict[str, Any]:
     """Offline physical-only rewrite; no DELETE, automatic retry or online fallback.
@@ -407,6 +454,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
 
     need(target.relation in HEAP_REWRITE_RELATIONS, 'HEAP_RELATION_NOT_IN_REVIEW_SCOPE')
     need(conn.autocommit, 'AUTOCOMMIT_REQUIRED')
+    need(callable(getattr(conn, 'cancel_safe', None)), 'HEAP_SAFE_CANCEL_UNAVAILABLE')
     need(all(type(v) is int for v in (target.table_oid, target.relfilenode,
                                      target.current_bytes)) and
          min(target.table_oid, target.relfilenode, target.current_bytes) > 0,
@@ -433,6 +481,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
             ('statement_timeout', f'{limits.statement_ms}ms'),
             ('temp_file_limit', f'{limits.temp_kib}kB'),
             ('maintenance_work_mem', f'{limits.work_mem_kib}kB'),
+            ('max_parallel_maintenance_workers', '0'),
             ('search_path', 'pg_catalog'),
             ('row_security', 'off'),
         ):
@@ -456,8 +505,8 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
         gate.verify_quiesced(target)
         gate.record_attempt(target, heap_baseline(target, fresh, proof, linked_before))
         attempted = True
-        conn.execute(sql.SQL('VACUUM (FULL, ANALYZE) {}').format(
-            sql.Identifier(*target.relation.split('.'))))
+        guarded_heap_sql(conn, sql.SQL('VACUUM (FULL, ANALYZE) {}').format(
+            sql.Identifier(*target.relation.split('.'))), lambda: gate.monitor(target))
         gate.verify_quiesced(target)
         after = heap_snapshot(conn, target)
         after_proof = heap_fingerprint(conn, target, after['pk'])

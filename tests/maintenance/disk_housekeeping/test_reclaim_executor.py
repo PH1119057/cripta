@@ -97,6 +97,9 @@ class FixtureHeapGate(FixtureGate):
         with Journal(self.journal_root).locked() as journal:
             journal.begin('a'*32, 'b'*40, 'c'*64, baseline)
 
+    def monitor(self, target):
+        pass
+
     def verify_quiesced(self, target):
         self.calls.append('quiesced')
         if self.mutate_after and self.calls.count('quiesced') == 3:
@@ -213,3 +216,35 @@ def test_pg16_offline_heap_rewrite_primitive(scenario, tmp_path):
                 'PRESERVATION_DIVERGED' if scenario == 'linked_changed'
                 else 'REWRITE_IDENTITY_OBSERVED')
 
+
+
+def test_pg16_guarded_heap_cancels_only_own_statement():
+    dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
+    if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
+        pytest.skip('isolated PostgreSQL fixture only')
+    import psycopg
+    from threading import current_thread
+
+    with (psycopg.connect(dsn, autocommit=True) as conn,
+          psycopg.connect(dsn, autocommit=True) as holder):
+        conn.execute('CREATE TABLE analytics.cancel_heap_fixture (id int PRIMARY KEY)')
+        try:
+            conn.execute('INSERT INTO analytics.cancel_heap_fixture VALUES (1)')
+            node = conn.execute("SELECT relfilenode FROM pg_class WHERE oid="
+                                "'analytics.cancel_heap_fixture'::regclass").fetchone()[0]
+            conn.execute("SET statement_timeout='5s'")
+            with holder.transaction():
+                holder.execute('LOCK TABLE analytics.cancel_heap_fixture IN ACCESS EXCLUSIVE MODE')
+                def check():
+                    if current_thread().name == 'heap-space-watch':
+                        raise RuntimeError('fixture free space exhausted')
+
+                with pytest.raises(engine.ReclaimBlocked, match='HEAP_MONITOR_STOP_RECONCILE'):
+                    engine.guarded_heap_sql(
+                        conn, 'VACUUM (FULL, ANALYZE) analytics.cancel_heap_fixture', check)
+                assert holder.execute('SELECT 1').fetchone() == (1,)
+            assert conn.execute('SELECT * FROM analytics.cancel_heap_fixture').fetchall() == [(1,)]
+            assert conn.execute("SELECT relfilenode FROM pg_class WHERE oid="
+                                "'analytics.cancel_heap_fixture'::regclass").fetchone()[0] == node
+        finally:
+            conn.execute('DROP TABLE analytics.cancel_heap_fixture')

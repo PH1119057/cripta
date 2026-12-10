@@ -821,7 +821,7 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
                          ('intervalstyle', 'postgres'), ('extra_float_digits', '3'),
                          ('bytea_output', 'hex'), ('client_encoding', 'UTF8'),
                          ('statement_timeout', '20s'), ('lock_timeout', '1s'),
-                         ('idle_in_transaction_session_timeout', '30s')):
+                         ('idle_in_transaction_session_timeout', '30s'), ('row_security', 'off')):
             conn.execute('SELECT set_config(%s,%s,true)', (key, val))
         identity = conn.execute(
             "SELECT current_user,session_user,current_database(),"
@@ -846,5 +846,6 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
                    'SCOPED_HEAP_CATALOG_DRIFT')
         actual = R.live_scope_fingerprints(conn, HEAP_SCOPE, deadline=deadline,
                                            max_bytes=1024**3)
+        B.need(time.monotonic() < deadline, 'SCOPED_LIVE_DEADLINE')
         return R.scope_comparison(proof['tables'], actual)
 
