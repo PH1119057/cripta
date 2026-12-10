@@ -74,6 +74,11 @@ def states(units: tuple[str, ...], *, timeout: float = 8) -> dict[str, dict]:
     result = {}
     for block in raw.strip().split('\n\n'):
         row = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+        if row.get('Id', '').endswith('.timer'):
+            # Timers have no service PID or Type properties on systemd 255.
+            row.setdefault('MainPID', '0')
+            row.setdefault('ControlPID', '0')
+            row.setdefault('Type', 'timer')
         E.need(set(row) == set(PROPERTIES) and row['Id'] not in result,
                'HEAP_FENCE_STATE_SCHEMA')
         result[row['Id']] = row
@@ -261,14 +266,25 @@ class Window:
                    and row['NeedDaemonReload'] == 'no'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath']
                    for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_RELOAD')
-        for unit in sorted(reversed(self.units), key=lambda u: u.endswith('.timer')):
-            if self.original[unit]['ActiveState'] == 'active':
+        for unit in reversed(self.units):
+            if not unit.endswith('.timer') and self.original[unit]['ActiveState'] == 'active':
+                if states((unit,))[unit]['ActiveState'] != 'active':
+                    command('start', unit, timeout=30)
+        # Verify services before re-enabling their scheduled work.
+        after = states(self.units)
+        E.need(all((row['ActiveState'] == 'active' if self.original[unit]['ActiveState']
+                    == 'active' else quiet(row)) and not row['Job']
+                   for unit, row in after.items() if not unit.endswith('.timer')),
+               'HEAP_FENCE_RECOVERY_SERVICES')
+        for unit in reversed(self.units):
+            if unit.endswith('.timer') and self.original[unit]['ActiveState'] == 'active':
                 if states((unit,))[unit]['ActiveState'] != 'active':
                     command('start', unit, timeout=30)
         after = states(self.units)
         E.need(all((row['ActiveState'] == 'active' if self.original[unit]['ActiveState']
                     == 'active' else quiet(row)) and not row['Job']
-                   for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_LIVENESS')
+                   for unit, row in after.items() if row['Type'] != 'oneshot'),
+               'HEAP_FENCE_RECOVERY_LIVENESS')
         receipt = {'status': 'ORIGINAL_UNIT_LIVENESS_RESTORED',
                    'authorization_sha256': self.a.sha256, 'after': after,
                    'runtime_behavior_verified': False, 'physical_reclaim_verified': False}
