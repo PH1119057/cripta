@@ -564,9 +564,13 @@ def test_native_sealed_successor_preserves_bundle_policy_and_epoch_gate(monkeypa
     actor = runtime.FullUnitComponentBindings(**args)
     assert actor.bindings == (runtime.UnitBinding(runtime._FULL_UNIT_OWNERS["MARKET_SOURCE"],
                                                   old, new),)
-    for fault in ({"stopped_check": None}, {"before_stop_check": None},
-                  {"signed_check": lambda: None}, {"new": new + b"Restart=no\n"}):
-        with pytest.raises(runtime.ComponentTransitionBlocked, match="SEALED_FULL_UNIT"):
+    for fault, reason in (
+        ({"stopped_check": None}, "NATIVE_SOURCE_PROOF_REQUIRED"),
+        ({"before_stop_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"signed_check": lambda: None}, "NATIVE_SOURCE_PROOF_REQUIRED"),
+        ({"new": new + b"Restart=no\n"}, "SEALED_FULL_UNIT_DELTA"),
+    ):
+        with pytest.raises(runtime.ComponentTransitionBlocked, match=reason):
             runtime.FullUnitComponentBindings(**{**args, **fault})
     with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_SEALED_PRIOR_COMMAND"):
         runtime.market_source_sealed_successor_binding(old, baseline, commit, "e" * 64)
