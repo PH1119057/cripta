@@ -25,6 +25,7 @@ PG = Path('/usr/lib/postgresql/16/bin')
 FILES = ('cripta.pgdump', 'globals.sql', 'project.tar.gz', 'configuration.tar.gz')
 STAMP = re.compile(r'20[0-9]{6}T[0-9]{6}Z')
 MIN_RESERVE = 3 * 1024**3
+MAX_REHEARSAL_SECONDS = 10800
 MAX_CONFIG_BYTES = 64 * 1024**2
 REQUIRED = frozenset({
     'etc/fstab',
