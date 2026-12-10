@@ -168,11 +168,14 @@ class Window:
         before = states(self.units)
         for unit, row in before.items():
             E.need(row['LoadState'] == 'loaded' and row['NeedDaemonReload'] == 'no'
-                   and row['ActiveState'] in ('active', 'inactive', 'failed')
-                   and not row['Job'] and not os.path.lexists(self.dropin(unit)),
+                   and (row['ActiveState'] in ('active', 'inactive', 'failed')
+                        and not row['Job'] or row['Type'] == 'oneshot'
+                        and row['ActiveState'] == 'activating')
+                   and not os.path.lexists(self.dropin(unit)),
                    'HEAP_FENCE_UNIT_NOT_READY')
             if row['Type'] == 'oneshot':
-                E.need(quiet(row), 'HEAP_FENCE_ONESHOT_BUSY')
+                E.need(quiet(row) or row['ActiveState'] == 'activating',
+                       'HEAP_FENCE_ONESHOT_BUSY')
             if self.dropin(unit).parent.exists():
                 protected_dir(self.dropin(unit).parent)
         self.original = before
@@ -189,10 +192,18 @@ class Window:
         # Install all start barriers before stopping any unit. A broker or
         # timer that attempts a new start after this point hits the condition.
         self._loaded(states(self.units))
-        for unit in self.units:
+        # Timers are stopped first regardless of reviewed service order.
+        # In-flight transactional oneshots must finish naturally, never be killed.
+        deadline = time.monotonic()+120
+        for unit in sorted(self.units, key=lambda u: not u.endswith('.timer')):
             row = states((unit,))[unit]
-            if not quiet(row):
-                E.need(row['Type'] != 'oneshot', 'HEAP_FENCE_ONESHOT_RACE')
+            if row['Type'] == 'oneshot':
+                while not quiet(row):
+                    E.need(row['ActiveState'] == 'activating' and time.monotonic() < deadline,
+                           'HEAP_FENCE_ONESHOT_DRAIN_TIMEOUT')
+                    time.sleep(0.2)
+                    row = states((unit,))[unit]
+            elif not quiet(row):
                 command('stop', unit, timeout=30)
         self.check()
 
@@ -203,6 +214,8 @@ class Window:
             path = self.dropin(unit)
             E.need(read_exact(path, 0o644) == self.payload
                    and str(path) in row['DropInPaths'].split()
+                   and all(Path(p).name < NAME or p == str(path)
+                           for p in row['DropInPaths'].split())
                    and row['NeedDaemonReload'] == 'no'
                    and row['LoadState'] == 'loaded'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath'],
@@ -248,7 +261,7 @@ class Window:
                    and row['NeedDaemonReload'] == 'no'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath']
                    for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_RELOAD')
-        for unit in reversed(self.units):
+        for unit in sorted(reversed(self.units), key=lambda u: u.endswith('.timer')):
             if self.original[unit]['ActiveState'] == 'active':
                 if states((unit,))[unit]['ActiveState'] != 'active':
                     command('start', unit, timeout=30)
