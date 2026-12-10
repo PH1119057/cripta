@@ -123,6 +123,20 @@ def test_pg16_native_scratch_restore(monkeypatch):
         )
         assert all((d/'protected').read_bytes() == b'old generation'
                    for d in backups.glob('20*'))
+    except subprocess.CalledProcessError as exc:
+        # This test runs only against synthetic CI fixtures; preserve the first
+        # systemd error before cleanup can raise a second exception.
+        print(f'Native fixture child exit={exc.returncode}')
+        if exc.stderr:
+            print(exc.stderr.decode(errors='replace')[-4000:])
+        if target.server is not None:
+            journal = subprocess.run(
+                ['/usr/bin/journalctl', '--unit='+target.server, '--no-pager',
+                 '--lines=80', '--output=short-monotonic'],
+                capture_output=True, check=False, timeout=10,
+            )
+            print(journal.stdout.decode(errors='replace')[-12000:])
+        raise
     finally:
         target.stop()
         if (data/'postmaster.pid').exists():
