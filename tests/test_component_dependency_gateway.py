@@ -114,3 +114,69 @@ def test_gateway_repeated_prearm_binding_keeps_fixed_wrapper():
         adapter.sealed_prearm_successor(prior + b"ExecStart=/bin/false\n", PRIOR, NEW, BUNDLE)
     with pytest.raises(RuntimeError, match="SUCCESSOR_PREARM"):
         adapter.sealed_prearm_successor(prior, PRIOR, NEW, BUNDLE.with_name("e" * 64))
+
+
+def test_scope_resume_requires_complete_recorded_start():
+    from component_release_runtime import scope_resume_direction
+
+    prefix = ["ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+              "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT"]
+    rows = [{"phase": p} for p in prefix]
+    assert scope_resume_direction(rows) is True
+    with pytest.raises(RuntimeError, match="RESUME_OUTCOME_UNKNOWN"):
+        scope_resume_direction(rows[:-1])
+    rollback = prefix + ["COMPONENT_FAILURE_CAUSE:RuntimeError",
+                         "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+                         "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT",
+                         "ROLLBACK_START_INTENT"]
+    assert scope_resume_direction([{"phase": p} for p in rollback]) is False
+    with pytest.raises(RuntimeError, match="RESUME_OUTCOME_UNKNOWN"):
+        scope_resume_direction([{"phase": p} for p in rollback[:-1]])
+    with pytest.raises(RuntimeError, match="RESUME_OUTCOME_UNKNOWN"):
+        scope_resume_direction(rows + [{"phase": "UNKNOWN_MUTATION"}])
+
+
+def test_gateway_resume_never_restarts_and_preserves_auxiliaries(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    phases = ["ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+              "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT"]
+    events = [{"phase": p} for p in phases]
+    units = adapter.stage._next_monitor_neighbors(adapter._OWNER)
+    neighbors = {u: {"pid": i + 1} for i, u in enumerate(units)}
+    saved = {"neighbors": neighbors, "prearm": {}, "http": {"ok": True},
+             "prior_process": {"pid": 101}}
+    bindings = {"candidate.service": b"unit", "candidate.prearm": b"prearm",
+                "candidate.deploy": b"deploy"}
+    monkeypatch.setattr(adapter.stage, "_unit_file", Mock(return_value=b"unit"))
+    monkeypatch.setattr(adapter, "read_file", Mock(side_effect=lambda p, *_: (
+        b"prearm" if p == adapter._PREARM_UNIT else b"deploy"
+    )))
+    monkeypatch.setattr(adapter, "prearm_state", Mock(return_value={}))
+    monkeypatch.setattr(adapter.host, "_neighbor_unit", Mock(side_effect=neighbors.__getitem__))
+    ctl = Mock(return_value="")
+    monkeypatch.setattr(adapter.host, "_ctl", ctl)
+    monkeypatch.setattr(adapter, "loaded", Mock(return_value={"pid": 202}))
+    monkeypatch.setattr(adapter, "probe", Mock(return_value={}))
+    monkeypatch.setattr(adapter, "http_sample", Mock(return_value={"ok": True}))
+    monkeypatch.setattr(adapter.time, "monotonic", Mock(side_effect=range(0, 1000, 10)))
+    monkeypatch.setattr(adapter.time, "sleep", Mock())
+    journal = tmp_path / "journal"
+    record = Mock()
+    monkeypatch.setattr(adapter.host, "_record", record)
+    result = adapter._resume_gateway(
+        events=events, proof=saved, plan={"cohort": "a" * 40}, root=NEW, old=PRIOR,
+        dependency=BUNDLE, prior_python="b" * 64, bindings=bindings, gid=0,
+        journal=journal, verify_checkpoint=Mock(),
+    )
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert record.call_args.args[1] == "COMPONENT_RUNTIME_ACCEPTED"
+    assert record.call_args.kwargs["resumed_without_restart"] is True
+    assert all(call.args[0] == "list-jobs" for call in ctl.call_args_list)
+    monkeypatch.setattr(adapter, "read_file", Mock(return_value=b"wrong"))
+    with pytest.raises(RuntimeError, match="RESUME_AUXILIARY_DRIFT"):
+        adapter._resume_gateway(
+            events=events, proof=saved, plan={"cohort": "a" * 40}, root=NEW, old=PRIOR,
+            dependency=BUNDLE, prior_python="b" * 64, bindings=bindings, gid=0,
+            journal=journal, verify_checkpoint=Mock(),
+        )

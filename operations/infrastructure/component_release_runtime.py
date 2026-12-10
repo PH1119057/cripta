@@ -617,6 +617,36 @@ def _switch(
         record(prefix + "SIGNED_VERIFIED")
 
 
+def scope_resume_direction(
+    events: list[dict[str, Any]], *, supplementary: frozenset[str] = frozenset(),
+) -> bool:
+    """Recognize only a recorded start, never an uncertain stop or binding intent.
+
+    Adapter must independently verify its sealed checkpoint, running identity,
+    owner-specific behavior and unaffected services. No service action here.
+    """
+    phases = [row.get("phase") for row in events]
+    _need(all(isinstance(p, str) for p in phases), "RESUME_JOURNAL_PHASE")
+    common = [p for p in phases if p not in supplementary]
+    forward = ["ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+               "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT",
+               "DEPLOY_IDENTITY_VERIFIED", "DEPLOY_SCOPE_VERIFIED",
+               "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"]
+    if len(common) >= 6 and common == forward[:len(common)]:
+        return True
+    failures = [i for i, p in enumerate(common) if p.startswith("COMPONENT_FAILURE_CAUSE:")]
+    _need(len(failures) == 1, "RESUME_OUTCOME_UNKNOWN")
+    cut = failures[0]
+    tail = ["COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+            "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+            "ROLLBACK_IDENTITY_VERIFIED", "ROLLBACK_SCOPE_VERIFIED"]
+    remaining = common[cut + 1:]
+    _need(3 <= cut <= len(forward) and common[:cut] == forward[:cut]
+          and len(remaining) >= 5 and remaining == tail[:len(remaining)],
+          "RESUME_OUTCOME_UNKNOWN")
+    return False
+
+
 def transition_component(
     io: ComponentActuator,
     *,

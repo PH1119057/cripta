@@ -28,6 +28,7 @@ from component_release_runtime import (
     _JournalUnavailable,
     gateway_dependency_binding,
     gateway_sealed_successor_binding,
+    scope_resume_direction,
     transition_component,
 )
 
@@ -627,6 +628,72 @@ def activate_successor_locked(
     )
 
 
+def _resume_gateway(
+    *, events: list[dict[str, Any]], proof: dict[str, Any], plan: dict[str, Any],
+    root: Path, old: Path, dependency: Path, prior_python: str,
+    bindings: dict[str, bytes], gid: int, journal: Path,
+    verify_checkpoint: Callable[[], None],
+) -> str:
+    """Resume verification only; no unit replacement, restart or PREARM call."""
+    accepted = events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+    rolled_back = events[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED"
+    if accepted or rolled_back:
+        new = accepted
+    else:
+        new = scope_resume_direction(events, supplementary=frozenset({
+            "GATEWAY_AUXILIARY_INTENT", "GATEWAY_AUXILIARY_VERIFIED",
+            "GATEWAY_DEPENDENCY_STABILITY_PROVEN",
+        }))
+    selected, prefix = (root, "candidate") if new else (old, "prior")
+    if accepted:
+        need(events[-1].get("source_commit") == root.name
+             and events[-1].get("dependency_digest") == dependency.name, "SUCCESSOR_RECEIPT")
+    expected_units = set(stage._next_monitor_neighbors(_OWNER))
+    need(set(proof["neighbors"]) == expected_units, "SUCCESSOR_NEIGHBOR_SCOPE")
+
+    def verify() -> dict[str, Any]:
+        verify_checkpoint()
+        need(not any(set(line.split()) & {_UNIT, *_PREARM_INSTANCES}
+                     for line in host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+             "RESUME_MANAGER_BUSY")
+        need(stage._unit_file(_OWNER.unit_path) == bindings[prefix + ".service"]
+             and read_file(_PREARM_UNIT, 0, 0o644) == bindings[prefix + ".prearm"]
+             and read_file(_MARKER, gid, 0o640) == bindings[prefix + ".deploy"],
+             "RESUME_AUXILIARY_DRIFT")
+        if not (accepted or rolled_back):
+            need(prearm_state() == proof["prearm"]
+                 and {u: host._neighbor_unit(u) for u in expected_units} == proof["neighbors"],
+                 "RESUME_NEIGHBOR_DRIFT")
+        else:
+            prearm_state()
+        return loaded(plan, selected, dependency, old_python=prior_python)
+
+    process = verify()
+    probe(selected, dependency, _SELF, plan["cohort"], isolated=True, mode="loaded")
+    if accepted or rolled_back:
+        http_sample()
+        return "COMPONENT_ALREADY_ACCEPTED" if accepted else "COMPONENT_GENERATION_ROLLED_BACK"
+    need(process["pid"] != proof["prior_process"]["pid"], "RESUME_PROCESS_NOT_SWITCHED")
+    start = time.monotonic()
+    samples = 0
+    while time.monotonic() - start < 30 or samples < 3:
+        need(verify() == process and http_sample() == proof["http"], "RESUME_STABILITY")
+        samples += 1
+        time.sleep(4)
+    read_model = probe(selected, dependency, _DB, plan["cohort"],
+                       isolated=False, mode="read_model")
+    need(verify() == process, "RESUME_FINAL_DRIFT")
+    host._record(journal, "GATEWAY_DEPENDENCY_STABILITY_PROVEN", seconds=time.monotonic()-start,
+                 samples=samples, process=process, http=proof["http"], read_model=read_model,
+                 authenticated_browser="NOT_EXERCISED", financial_prearm="NOT_EXERCISED",
+                 historical_receipts="PRESERVED", resumed_without_restart=True)
+    host._record(journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
+                 source_commit=selected.name, dependency_digest=dependency.name,
+                 neighbors_unchanged=True, resumed_without_restart=True)
+    return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+
+
+
 def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                 source_check: Callable[[], None], state_root: Path, backup_root: Path,
                 dependency: Path, successor: GatewaySuccessor | None = None,
@@ -657,16 +724,35 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         historical, marker = bindings["prior.deploy"], bindings["candidate.deploy"]
         if replay:
             host._protected(journal)
-            events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-            need(bool(events) and events[0]["request_sha256"] == key
-                 and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
+            need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "RESUME_JOURNAL_BOUNDS")
+            journal_raw = journal.read_bytes()
+            events = [json.loads(line) for line in journal_raw.splitlines()]
+            need(journal_raw.endswith(b"\n") and bool(events)
+                 and events[0]["request_sha256"] == key
+                 and events[0]["reviewed_main"] == reviewed_main, "RECONCILE_REQUIRED")
             proof = read_file(backup / "manifest.json", 0, 0o600, events[0]["manifest_sha256"])
-            need(json.loads(proof)["manifest_sha256"] == dep.digest(manifest)
-                 and events[-1]["source_commit"] == root.name
-                 and events[-1]["dependency_digest"] == dependency.name, "SUCCESSOR_RECEIPT")
+            proof_row = json.loads(proof)
+            need(proof_row["manifest_sha256"] == dep.digest(manifest)
+                 and proof_row["request_sha256"] == key
+                 and proof_row["source_commit"] == root.name
+                 and proof_row["dependency_digest"] == dependency.name, "SUCCESSOR_RECEIPT")
             assert preparation is not None
-            host._verify_rollback_checkpoint(backup, proof, {**bindings,
-                                             "preparation.json": preparation})
+            saved_bindings = {**bindings, "preparation.json": preparation}
+
+            def verify_checkpoint() -> None:
+                source_check()
+                successor.verify_prior()
+                host._verify_rollback_checkpoint(backup, proof, saved_bindings)
+                need(read_file(root / _MANIFEST, gid, 0o440) == manifest
+                     and tree(root, gid) == (unseal(manifest)["tree_sha256"],
+                                             unseal(manifest)["tree_entries"]),
+                     "RESUME_ARTIFACT_DRIFT")
+
+            return _resume_gateway(
+                events=events, proof=proof_row, plan=plan, root=root, old=old,
+                dependency=dependency, prior_python=prior_meta["python_sha256"],
+                bindings=bindings, gid=gid, journal=journal, verify_checkpoint=verify_checkpoint,
+            )
     else:
         if replay:
             host._protected(journal)
