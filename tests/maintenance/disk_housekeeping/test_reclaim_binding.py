@@ -281,8 +281,8 @@ def test_exact_worker_collects_fresh_before_dispatch(monkeypatch):
 
 def test_one_time_protected_open_does_not_require_flat():
     a = admission()
-    now = datetime.now(UTC)
     snapshot = signed(a)['recovery_snapshot']
+    now = datetime.now(UTC)
     snapshot['account_position_counts'] = {'MAIN': 1, 'SUB': 2}
     proof = {'status': 'ONE_TIME_PROTECTED_PAUSE', 'window_sha256': '7'*64,
              'captured_at': now.isoformat(), 'snapshot': snapshot,
