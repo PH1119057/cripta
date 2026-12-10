@@ -160,12 +160,8 @@ def controls(dest: Path, action: str, digest: str) -> dict:
             raw = Q.read_private(pending)
             B.need(Q.sha(raw) == digest, 'BACKUP_REVIEW_DIGEST_MISMATCH')
             plan = Q.parse(raw, commit, live=False)
-            if Q.present(started):
-                B.need(Q.read_private(started) == Q.start_marker(raw, plan),
-                       'BACKUP_START_MARKER_DRIFT')
+            B.need(not Q.present(started), 'BACKUP_START_OUTCOME_RECONCILIATION_REQUIRED')
             Q.result(COMPONENT, plan, raw, 'CANCELED_UNEXECUTED')
-            if Q.present(started):
-                started.unlink()
             pending.unlink()
             sync_dir(COMPONENT)
             return {'status': 'CANCELED_UNEXECUTED'}
@@ -188,24 +184,32 @@ def dispatch(dest: Path) -> dict:
     pending, started, claimed = (COMPONENT/Q.PENDING, COMPONENT/Q.START, COMPONENT/Q.CLAIM)
     installed(dest)
     B.need(not Q.present(claimed), 'BACKUP_CLAIM_RECONCILIATION_REQUIRED')
-    if not Q.present(pending) and not Q.present(started):
-        # Preserve exact old default behavior; the legacy bytes are now sealed.
-        os.execve('/usr/bin/bash', ['/usr/bin/bash', str(dest/LEGACY)], dict(os.environ))
-        raise RuntimeError('BACKUP_LEGACY_EXEC_RETURNED')
-    with N.backup_interlock():
-        commit = installed(dest)
-        raw = Q.read_private(pending)
-        plan = Q.parse(raw, commit)
-        Q.claim(COMPONENT, raw, plan)
-        # No fall-through on error; the claim remains for outcome reconciliation.
-        review(plan)
-        old = old_generations()
-        receipt = N._run_locked(plan['configuration_paths'], peak_bytes=Q.peak(plan),
-                                reserve=plan['reserve_bytes'], max_seconds=plan['max_seconds'])
-        B.need(old_generations() == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
-        Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
-        return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
-                'rotation_authorized': False, 'full_server_restore': False}
+    if Q.present(pending) or Q.present(started):
+        with N.backup_interlock():
+            commit = installed(dest)
+            raw = Q.read_private(pending)
+            plan = Q.parse(raw, commit, live=False)
+            expiry = datetime.fromisoformat(plan['not_after_utc'])
+            if not Q.present(started) and expiry <= datetime.now(UTC):
+                Q.result(COMPONENT, plan, raw, 'EXPIRED_UNEXECUTED')
+                pending.unlink()
+                sync_dir(COMPONENT)
+            else:
+                plan = Q.parse(raw, commit)
+                Q.claim(COMPONENT, raw, plan)
+                # No fall-through on error; retain claim for reconciliation.
+                review(plan)
+                old = old_generations()
+                receipt = N._run_locked(
+                    plan['configuration_paths'], peak_bytes=Q.peak(plan),
+                    reserve=plan['reserve_bytes'], max_seconds=plan['max_seconds'])
+                B.need(old_generations() == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
+                Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
+                return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
+                        'rotation_authorized': False, 'full_server_restore': False}
+    # Only the ordinary routine or an expired unstarted request reaches here.
+    os.execve('/usr/bin/bash', ['/usr/bin/bash', str(dest/LEGACY)], dict(os.environ))
+    raise RuntimeError('BACKUP_LEGACY_EXEC_RETURNED')
 
 
 def main() -> int:
@@ -225,9 +229,12 @@ def main() -> int:
             value = controls(dest, args.action, args.request_sha256)
         print(json.dumps(value, sort_keys=True))
         return 0
-    except (RuntimeError, OSError, ValueError, TypeError, KeyError):
-        # No credential/config paths, SQL or subprocess stderr in public logs.
-        print(json.dumps({'status': 'BACKUP_BLOCKED', 'authorized': False,
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+        # Only symbolic internal codes; never exception paths or SQL/stderr.
+        reason = str(exc)
+        if not isinstance(exc, RuntimeError) or not re.fullmatch(r'[A-Z][A-Z0-9_]{1,80}', reason):
+            reason = type(exc).__name__
+        print(json.dumps({'status': 'BACKUP_BLOCKED', 'authorized': False, 'reason': reason,
                           'reconciliation_required': Q.present(COMPONENT/Q.CLAIM)
                           or Q.present(COMPONENT/Q.START)}))
         return 1

@@ -48,10 +48,12 @@ def parse(raw: bytes, commit: str, *, now: datetime | None = None,
     B.need(isinstance(value, dict) and set(value) == {
         'schema_version', 'release', 'request_id', 'not_after_utc', 'configuration_paths',
         'budget', 'reserve_bytes', 'max_seconds'}, 'BACKUP_REQUEST_SCHEMA')
-    B.need(value['schema_version'] == 1 and value['release'] == commit
+    B.need(type(value['schema_version']) is int and value['schema_version'] == 1
+           and value['release'] == commit
            and isinstance(value['request_id'], str)
            and re.fullmatch(r'[0-9a-f]{32}', value['request_id']) is not None,
            'BACKUP_REQUEST_IDENTITY')
+    B.need(isinstance(value['not_after_utc'], str), 'BACKUP_REQUEST_EXPIRY')
     expiry = datetime.fromisoformat(value['not_after_utc'])
     B.need(expiry.utcoffset() == timedelta(0)
            and (not live or now < expiry <= now + timedelta(minutes=15)),

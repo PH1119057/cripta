@@ -229,10 +229,15 @@ def backup_control(action: str, commit: str, digest: str) -> dict:
     # interlocks. Do not hold them across this subprocess.
     result = subprocess.run(
         ['/usr/bin/python3', '-I', '-S', '-B', str(dest/system_backup_binding.JOB),
-         action, digest], check=True, capture_output=True, timeout=90,
+         action, digest], check=False, capture_output=True, timeout=90,
         env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'},
     )
-    return json.loads(result.stdout)
+    value = json.loads(result.stdout)
+    if result.returncode != 0:
+        reason = value.get('reason', 'BACKUP_CONTROL_FAILED')
+        need(False, reason if isinstance(reason, str) and reason.isascii()
+             and reason.replace('_', '').isalnum() else 'BACKUP_CONTROL_FAILED')
+    return value
 
 
 def main() -> int:

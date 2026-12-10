@@ -28,8 +28,35 @@ LEGACY_SCRIPT = 'legacy_backup.sh'
 LEGACY_PATH = Path('/srv/cripta/runtime/current/research/server/backup/backup.sh')
 LEGACY_COMMIT = 'fda4b716c0a79930e4d6563db7955ee8253badcc'
 LEGACY_BLOB = '8092ea3b130e464de016118e38aff686916a5313'
-LEGACY_SERVICE = b"[Unit]\nDescription=Cripta project, PostgreSQL and configuration backup\nAfter=postgresql.service data-cripta.mount\nRequires=data-cripta.mount\n\n[Service]\nType=oneshot\nUser=root\nExecStart=/usr/bin/bash /srv/cripta/runtime/current/research/server/backup/backup.sh\nNice=10\nIOSchedulingClass=best-effort\nIOSchedulingPriority=7\nPrivateTmp=true\nProtectHome=true\nReadWritePaths=/data/cripta/backups\n\n"
-LEGACY_TIMER = b"[Unit]\nDescription=Daily Cripta operational backup\n\n[Timer]\nOnCalendar=*-*-* 03:20:00 UTC\nPersistent=true\nRandomizedDelaySec=10m\nUnit=cripta-backup.service\n\n[Install]\nWantedBy=timers.target\n"
+LEGACY_SERVICE = b'''[Unit]
+Description=Cripta project, PostgreSQL and configuration backup
+After=postgresql.service data-cripta.mount
+Requires=data-cripta.mount
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/bash /srv/cripta/runtime/current/research/server/backup/backup.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+PrivateTmp=true
+ProtectHome=true
+ReadWritePaths=/data/cripta/backups
+
+'''
+LEGACY_TIMER = b'''[Unit]
+Description=Daily Cripta operational backup
+
+[Timer]
+OnCalendar=*-*-* 03:20:00 UTC
+Persistent=true
+RandomizedDelaySec=10m
+Unit=cripta-backup.service
+
+[Install]
+WantedBy=timers.target
+'''
 MODULES = ('system_backup_candidate.py', 'system_backup_native.py',
            'system_backup_restore.py', 'system_backup_job.py', 'system_backup_request.py')
 SHARED = ('operations/maintenance/host.py', 'operations/maintenance/candidate.py',
@@ -79,8 +106,9 @@ def legacy_script(path: Path = LEGACY_PATH) -> bytes:
 def legacy_preflight(unit_dir: Path) -> dict[str, bytes]:
     service = protected_bytes(unit_dir / SERVICE)
     timer = protected_bytes(unit_dir / TIMER)
-    need(service == LEGACY_SERVICE and timer == LEGACY_TIMER, 'LEGACY_BACKUP_UNIT_DRIFT')
-    return {SERVICE: service, TIMER: timer, LEGACY_SCRIPT: legacy_script()}
+    need(service in (LEGACY_SERVICE, selected_unit()) and timer == LEGACY_TIMER,
+         'LEGACY_BACKUP_UNIT_DRIFT')
+    return {SERVICE: LEGACY_SERVICE, TIMER: timer, LEGACY_SCRIPT: legacy_script()}
 
 
 def stage_legacy(stage: Path, files: dict[str, bytes]) -> dict:
@@ -157,6 +185,14 @@ def provision_scratch() -> None:
             os.mkdir(scratch.name, 0o711, dir_fd=fd)
         except FileExistsError:
             pass
+        else:
+            child = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=fd)
+            try:
+                os.fchmod(child, 0o711)
+                os.fsync(child)
+            finally:
+                os.close(child)
         s = os.stat(scratch.name, dir_fd=fd, follow_symlinks=False)
         need(stat.S_ISDIR(s.st_mode) and s.st_uid == s.st_gid == 0
              and stat.S_IMODE(s.st_mode) == 0o711 and s.st_dev == st.st_dev
