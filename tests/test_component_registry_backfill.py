@@ -610,3 +610,92 @@ def test_gateway_r06_disposition_requires_both_exact_strategy_proofs():
     )):
         with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION"):
             backfill.verify_shadow_dispositions(plan, legacy, frozenset({lane}), bad)
+
+
+def test_observer_recovery_selection_requires_exact_retained_acceptance(tmp_path):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    first_main, previous, main, reviewed = "a"*40, "b"*40, "c"*40, "d"*40
+    source, dependency = "e"*40, "f"*64
+    plan = {"component": "ENTRY_OBSERVER", "source_commit": source,
+            "baseline_commit": "1"*40, "dependency_digest": dependency}
+    selection = {"prepare_commit": "2"*40}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_a, **_kw: (selection, prepared),
+        _successor_request=lambda value: plan if value == prepared else {},
+    )
+    adopted = "3"*64
+    first = {"phase": "ADMISSION", "request_sha256": key, "reviewed_main": first_main,
+             "manifest_sha256": "4"*64}
+    stamp = "2026-12-10T02:14:00+00:00"
+
+    def lines(rows):
+        return b"".join(backfill._canonical(row) + b"\n" for row in rows)
+
+    rows = [first, *({"phase": phase, "at": stamp}
+                    for phase in backfill._OBSERVER_RETAINED_PREFIX[1:]
+                    + backfill._OBSERVER_RECOVERY_SUFFIX)]
+    rows[2]["reviewed_main"] = previous
+    rows[4]["adopted_sha256"] = adopted
+    rows[18].update(prior_journal_sha256=backfill.digest(lines(rows[:18])),
+                    manifest_sha256=first["manifest_sha256"], adopted_sha256=adopted,
+                    previous_main=previous, reviewed_main=main)
+    rows[19].update(source_commit=source, manifest_sha256="5"*64)
+    rows[20].update(source_commit=source, directory_mode="0550")
+    rows[21]["adopted_sha256"] = adopted
+    rows[-2].update(seconds=1801.5, samples=181, financial_readiness="NOT_CHECKED_HERE",
+                    process={"pid": 123, "ticks": "1000", "commit": source,
+                             "restarts": "0"}, snapshot={})
+    rows[-1].update(source_commit=source, dependency_digest=dependency,
+                    neighbors_unchanged=True, trading_effect="NONE")
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1] == "--is-ancestor"
+            return b""
+        assert args[1] in (ref + ":" + backfill._REQUEST
+                           for ref in (first_main, previous, main))
+        return raw
+
+    def check(events=None, expected=(source, dependency)):
+        return backfill.observer_recovery_selection(
+            stage, key, lines(rows if events is None else events), expected=expected,
+            reviewed_main=reviewed, git_bytes=git, backup_root=tmp_path,
+        )
+
+    accepted = check()
+    assert accepted.process["pid"] == 123
+    assert accepted.adopted_sha256 == adopted
+    assert accepted.plan == plan and accepted.reviewed_main == main
+    assert accepted.journal_digest == backfill.digest(lines(rows))
+    for events in (rows[:-1], [*rows, rows[-1]], rows[1:]):
+        with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_JOURNAL_SEQUENCE"):
+            check(events)
+    for index, value, error in (
+        (18, {"prior_journal_sha256": "0"*64}, "RETAINED_IDENTITY"),
+        (21, {"adopted_sha256": "0"*64}, "RETAINED_IDENTITY"),
+        (20, {"directory_mode": "0750"}, "SELECTED"),
+        (-2, {"seconds": 1799}, "STABILITY"),
+        (-1, {"neighbors_unchanged": False}, "SELECTED"),
+        (-1, {"trading_effect": "LIVE"}, "SELECTED"),
+    ):
+        altered = list(rows)
+        altered[index] = {**rows[index], **value}
+        with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_" + error):
+            check(altered)
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_SELECTED"):
+        check(expected=("0"*40, dependency))
+
+
+def test_observer_successor_selection_provenance_is_component_scoped():
+    from dataclasses import replace
+
+    observer = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_RECOVERY_ACCEPTED",
+                       selection_journal_sha256="a"*64)
+    assert backfill.inventory_snapshot((observer,))[0]["selection_kind"] == "OBSERVER_RECOVERY_ACCEPTED"
+    for bad in (replace(observer, component="ENTRY_MAIN"),
+                replace(observer, selection_journal_sha256=None)):
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
+            backfill.inventory_snapshot((bad,))

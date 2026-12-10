@@ -160,6 +160,10 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and m.selection_kind == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
+        or (m.component == "ENTRY_OBSERVER"
+            and m.selection_kind == "OBSERVER_RECOVERY_ACCEPTED"
+            and isinstance(m.selection_journal_sha256, str)
+            and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         for m in inventory
     ), "SELECTION_PROVENANCE")
     return tuple(
@@ -758,6 +762,265 @@ def _recovery_artifact(
     return selected.manifest_digest, (process,)
 
 
+@dataclass(frozen=True, slots=True)
+class AcceptedObserverRecovery:
+    request_digest: str
+    journal_digest: str
+    reviewed_main: str
+    selection: dict[str, Any]
+    prepared: bytes
+    plan: dict[str, Any]
+    accepted_at: datetime
+    process: dict[str, Any]
+    backup: Path
+    admission: dict[str, Any]
+    adopted_sha256: str
+    manifest_sha256: str
+
+
+_OBSERVER_RECOVERY_SUFFIX = (
+    "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT",
+    "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+    "DEPLOY_SCOPE_VERIFIED", "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+    "OBSERVER_RECOVERY_STABILITY_PROVEN", "COMPONENT_RUNTIME_ACCEPTED",
+)
+_OBSERVER_RETAINED_PREFIX = (
+    "ADMISSION", "SUCCESSOR_ADOPTION_INTENT", "RECOVERY_ADOPTION_RETRY_RECONCILED",
+    "SUCCESSOR_ADOPTION_INTENT", "SUCCESSOR_ADOPTED", "COMPONENT_PREPARED",
+    "DEPLOY_STOP_INTENT", "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT",
+    "DEPLOY_START_INTENT", "DEPLOY_IDENTITY_VERIFIED",
+    "COMPONENT_FAILURE_CAUSE:COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+    "COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+    "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+    "COMPONENT_ROLLBACK_CAUSE:COMPONENT_TRANSITION_PRIOR_INACTIVE_STATE_DRIFT",
+    "RECOVERY_RETAINED_ADOPTION_RECONCILED", "RECOVERY_DIRECTORY_SEAL_INTENT",
+    "RECOVERY_DIRECTORY_SEALED", "RECOVERY_ADOPTION_REUSED",
+)
+
+
+def observer_recovery_selection(
+    stage: Any, request_digest: str, body: bytes, *, expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
+) -> AcceptedObserverRecovery:
+    """Recognize a terminal sealed Observer successor, never a prepared root.
+
+    This is inventory readback of an already accepted component. It cannot
+    register legacy compatibility, bridge a checkpoint, chmod or start a unit.
+    Only the proven continuation protocol is admitted, not an arbitrary retry.
+    """
+    need(_DIGEST.fullmatch(request_digest) is not None
+         and 0 < len(body) <= _MAX_JOURNAL and body.endswith(b"\n"),
+         "OBSERVER_SUCCESSOR_JOURNAL_BOUNDS")
+    lines = body.splitlines(keepends=True)
+    rows = [json.loads(line) for line in lines]
+    need(all(isinstance(row, dict) for row in rows)
+         and tuple(row.get("phase") for row in rows)
+         == _OBSERVER_RETAINED_PREFIX + _OBSERVER_RECOVERY_SUFFIX,
+         "OBSERVER_SUCCESSOR_JOURNAL_SEQUENCE")
+    first, retained, seal_intent, sealed, reused = (
+        rows[0], rows[18], rows[19], rows[20], rows[21],
+    )
+    stable, last = rows[-2:]
+    main, previous_main, initial_main = (
+        retained.get("reviewed_main"), retained.get("previous_main"), first.get("reviewed_main"),
+    )
+    adopted = rows[4].get("adopted_sha256")
+    need(all(isinstance(x, str) and _SHA.fullmatch(x) is not None
+             for x in (main, previous_main, initial_main))
+         and len({main, previous_main, initial_main}) == 3
+         and first.get("request_sha256") == request_digest
+         and isinstance(first.get("manifest_sha256"), str)
+         and _DIGEST.fullmatch(first["manifest_sha256"]) is not None
+         and retained.get("prior_journal_sha256") == digest(b"".join(lines[:18]))
+         and retained.get("manifest_sha256") == first["manifest_sha256"]
+         and rows[2].get("reviewed_main") == previous_main
+         and isinstance(adopted, str) and _DIGEST.fullmatch(adopted) is not None
+         and retained.get("adopted_sha256") == reused.get("adopted_sha256") == adopted,
+         "OBSERVER_SUCCESSOR_RETAINED_IDENTITY")
+    for older, newer in ((initial_main, previous_main), (previous_main, main),
+                         (main, reviewed_main)):
+        git_bytes("merge-base", "--is-ancestor", older, newer)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(raw) == request_digest
+         and all(git_bytes("show", commit + ":" + _REQUEST) == raw
+                 for commit in (initial_main, previous_main)), "OBSERVER_SUCCESSOR_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        raw, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    need(plan["component"] == "ENTRY_OBSERVER"
+         and (plan["source_commit"], plan["dependency_digest"]) == expected
+         and last.get("source_commit") == expected[0]
+         and last.get("dependency_digest") == expected[1]
+         and last.get("neighbors_unchanged") is True and last.get("trading_effect") == "NONE"
+         and seal_intent.get("source_commit") == sealed.get("source_commit") == expected[0]
+         and isinstance(seal_intent.get("manifest_sha256"), str)
+         and _DIGEST.fullmatch(seal_intent["manifest_sha256"]) is not None
+         and sealed.get("directory_mode") == "0550", "OBSERVER_SUCCESSOR_SELECTED")
+    git_bytes("merge-base", "--is-ancestor", expected[0], main)
+    process = stable.get("process")
+    need(type(stable.get("seconds")) in (int, float) and stable["seconds"] >= 1800
+         and type(stable.get("samples")) is int and stable["samples"] > 0
+         and stable.get("financial_readiness") == "NOT_CHECKED_HERE"
+         and isinstance(process, dict) and process.get("commit") == expected[0]
+         and process.get("restarts") == "0" and type(process.get("pid")) is int
+         and process["pid"] > 0 and isinstance(process.get("ticks"), str)
+         and process["ticks"].isdigit() and isinstance(stable.get("snapshot"), dict),
+         "OBSERVER_SUCCESSOR_STABILITY")
+    try:
+        stamps = [datetime.fromisoformat(row["at"]) for row in rows[1:]]
+        need(all(stamp.utcoffset() is not None for stamp in stamps)
+             and stamps == sorted(stamps), "OBSERVER_SUCCESSOR_CLOCK")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_OBSERVER_SUCCESSOR_CLOCK") from exc
+    return AcceptedObserverRecovery(
+        request_digest, digest(body), main, selection, prepared, plan, stamps[-1],
+        process, backup_root / ("observer-recovery-" + request_digest), first, adopted,
+        seal_intent["manifest_sha256"],
+    )
+
+
+def _observer_recovery_history(
+    stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> AcceptedObserverRecovery | None:
+    paths = tuple(islice(state_root.glob("observer-recovery-*.jsonl"), _MAX_JOURNALS + 1))
+    need(len(paths) <= _MAX_JOURNALS, "OBSERVER_SUCCESSOR_HISTORY_BOUNDS")
+    matches = []
+    for path in paths:
+        key = path.name.removeprefix("observer-recovery-").removesuffix(".jsonl")
+        need(_DIGEST.fullmatch(key) is not None, "OBSERVER_SUCCESSOR_HISTORY_PATH")
+        body = _protected_read(path)
+        need(body.endswith(b"\n"), "OBSERVER_SUCCESSOR_HISTORY_INCOMPLETE")
+        last = json.loads(body.splitlines()[-1])
+        if (last.get("phase"), last.get("source_commit"), last.get("dependency_digest")) != (
+            "COMPONENT_RUNTIME_ACCEPTED", *expected,
+        ):
+            continue
+        matches.append(observer_recovery_selection(
+            stage, key, body, expected=expected, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, backup_root=backup_root,
+        ))
+    need(len(matches) <= 1, "OBSERVER_SUCCESSOR_HISTORY_AMBIGUOUS")
+    return matches[0] if matches else None
+
+
+def _observer_recovery_artifact(
+    stage: Any, root: Path, dependency: Path, selected: AcceptedObserverRecovery,
+    predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    """Rebuild the accepted successor from Git and immutable preparation proof."""
+    from component_release_host import _ctl, _json, _load_observer_adapter, _verify_rollback_checkpoint
+    from component_release_runtime import observer_recovery_manager_matches
+
+    plan = selected.plan
+    observer = _verified_adapter(
+        stage, "component_dependency_observer", stage._load_observer_dependency,
+        reviewed_main, git_bytes, state_root,
+    )
+    adapter = _verified_adapter(
+        stage, "component_release_observer", _load_observer_adapter,
+        reviewed_main, git_bytes, state_root,
+    )
+    prior = root.parent / plan["baseline_commit"]
+    _protected_chain(prior)
+    _protected_chain(root)
+    _protected_chain(selected.backup)
+    old_backup = backup_root / ("dependency-bind-" + predecessor.request_digest)
+    _protected_chain(old_backup)
+    need(predecessor.component == "ENTRY_OBSERVER"
+         and predecessor.source_commit == prior.name
+         and predecessor.dependency_digest == dependency.name
+         and predecessor.reviewed_main == plan["prior_binding_main"]
+         and predecessor.request_digest == plan["prior_binding_request_sha256"],
+         "OBSERVER_SUCCESSOR_PREDECESSOR")
+    pinned = observer.artifact(predecessor.plan, prior, dependency, git_bytes, reviewed_main)
+    bound = _protected_read(old_backup / "candidate.service")
+    old_journal = _protected_read(
+        state_root / ("dependency-bind-" + predecessor.request_digest + ".jsonl"),
+    )
+    old_proof = _protected_read(old_backup / "manifest.json")
+    _verify_rollback_checkpoint(old_backup, old_proof,
+                                {"prior.service": pinned, "candidate.service": bound})
+    prior_raw = git_bytes("show", predecessor.reviewed_main + ":" + _REQUEST)
+    observer.recovery_prior_receipt(
+        plan, prior_raw, journal_raw=old_journal, backup_raw=old_proof,
+        pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
+    files, unit = adapter.plan_sealed_recovery_successor(
+        baseline=prior.name, payload=root.name, dependency_digest=dependency.name,
+        reviewed_main=selected.selection["prepare_commit"],
+        prior_manifest_sha256=plan["prior_manifest_sha256"],
+        prior_bound_unit_sha256=plan["prior_unit_sha256"],
+        manifest=_protected_read(prior / "COMPONENT_MANIFEST.json"),
+        pinned_unit=pinned, bound_unit=bound, git_bytes=git_bytes,
+    )
+    manifest_raw = _protected_read(root / "COMPONENT_MANIFEST.json")
+    actual = json.loads(manifest_raw)
+    manifest = json.loads(files["COMPONENT_MANIFEST.json"])
+    # The protected preparation receipt binds this historical rehearsal digest.
+    # Inventory must not depend on mutable research scratch or replay the rehearsal.
+    proof_sha = actual.get("candidate_receipt_sha256")
+    need(isinstance(proof_sha, str) and _DIGEST.fullmatch(proof_sha) is not None,
+         "OBSERVER_SUCCESSOR_REHEARSAL_IDENTITY")
+    manifest["candidate_receipt_sha256"] = proof_sha
+    manifest["prior_binding_request_sha256"] = predecessor.request_digest
+    files["COMPONENT_MANIFEST.json"] = _json(manifest) + b"\n"
+    need(files["COMPONENT_MANIFEST.json"] == manifest_raw
+         and digest(manifest_raw) == selected.manifest_sha256, "OBSERVER_SUCCESSOR_MANIFEST")
+    observer._verify_recovery_artifact(root, files)
+    receipt = _protected_read(
+        state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096,
+    )
+    stage._verify_successor_prepared_receipt(
+        selected.selection, selected.prepared, receipt,
+        manifest=manifest_raw, candidate_unit=unit, prior_pid=0,
+    )
+    saved = _protected_read(selected.backup / "manifest.json", 4*1024*1024)
+    adopted_raw = _protected_read(selected.backup / "adopted.json", 4*1024*1024)
+    backup = json.loads(saved)
+    adopted = json.loads(adopted_raw)
+    need(digest(saved) == selected.admission["manifest_sha256"]
+         and digest(adopted_raw) == selected.adopted_sha256
+         and backup["request_sha256"] == selected.request_digest
+         and backup["reviewed_main"] == selected.admission["reviewed_main"]
+         and backup["prepared_sha256"] == digest(selected.prepared)
+         and backup["receipt_sha256"] == digest(receipt), "OBSERVER_SUCCESSOR_BACKUP")
+    adapter._validate_successor_adoption(
+        backup["baseline"], adopted, prior.name, root.name,
+        technical_retained=True, registered_predecessor=True,
+    )
+    _verify_rollback_checkpoint(
+        selected.backup, saved,
+        {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt},
+    )
+    fields = stage._binding_unit(observer._OWNER)
+    keys = ("WorkingDirectory", "ExecStart", "Restart", "RestartPreventExitStatus",
+            "RestartUSec", "StartLimitIntervalUSec", "StartLimitBurst",
+            "NeedDaemonReload", "DropInPaths")
+    args = ["show", observer._UNIT]
+    for key in keys:
+        args.extend(("-p", key))
+    policy = dict(line.split("=", 1) for line in _ctl(*args).splitlines() if "=" in line)
+    need(set(policy) == set(keys) and stage._unit_file(observer._OWNER.unit_path) == unit
+         and observer_recovery_manager_matches(policy, unit), "OBSERVER_SUCCESSOR_UNIT")
+    candidate_plan = {**predecessor.plan, "source_commit": root.name}
+    current = observer.loaded(
+        candidate_plan, root, dependency, candidate=True,
+        expected_restarts=fields["NRestarts"],
+    )
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    process = _unit_proof(observer._UNIT, root, dependency, root / observer._ENTRY,
+                          (), f"{root}/src:{root}:{site}", cohort=root.name)
+    # Historical acceptance is linked to the actual accepted invocation.
+    # A later restart needs separate attestation; never invent its stability.
+    need(current == selected.process and process.pid == current["pid"]
+         and process.start_ticks == current["ticks"] and process.n_restarts == 0
+         and stage._binding_unit(observer._OWNER) == fields, "OBSERVER_SUCCESSOR_PROCESS")
+    return digest(manifest_raw), (process,)
+
+
 def _unit_proof(unit: str, root: Path, dependency: Path, script: Path,
                 argv: tuple[str, ...], pythonpath: str, *, account: str | None = None,
                 cohort: str | None = None) -> ProcessIdentity:
@@ -1054,7 +1317,14 @@ def collect_inventory(
     successor = _recovery_history(
         stage, state_root, backup_root, expected, reviewed_main, git_bytes,
     )
+    observer_successor = _observer_recovery_history(
+        stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
+    )
     historical = dict(expected)
+    if observer_successor is not None:
+        historical["ENTRY_OBSERVER"] = (
+            observer_successor.plan["baseline_commit"], observer_successor.plan["dependency_digest"],
+        )
     if successor is not None:
         historical[_RECOVERY] = (
             successor.plan["baseline_commit"], successor.plan["dependency_digest"],
@@ -1065,6 +1335,20 @@ def collect_inventory(
     inventory = []
     for component, (name, units) in sorted(scope.items()):
         binding = receipts[component]
+        if component == "ENTRY_OBSERVER" and observer_successor is not None:
+            root = stage._COMPONENTS / name / "releases" / observer_successor.plan["source_commit"]
+            dependency = bundles[observer_successor.plan["dependency_digest"]]
+            artifact, processes = _observer_recovery_artifact(
+                stage, root, dependency, observer_successor, binding, state_root,
+                backup_root, reviewed_main, git_bytes,
+            )
+            need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            inventory.append(PhysicalMember(
+                component, root.name, artifact, dependency.name, observer_successor.accepted_at,
+                observer_successor.request_digest, processes,
+                "OBSERVER_RECOVERY_ACCEPTED", observer_successor.journal_digest,
+            ))
+            continue
         if component == _RECOVERY and successor is not None:
             root = stage._COMPONENTS / name / "releases" / successor.plan["source_commit"]
             _protected_chain(root)
