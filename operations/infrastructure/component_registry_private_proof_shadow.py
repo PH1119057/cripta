@@ -26,14 +26,25 @@ _PROVIDER = "06546fce2b2520c14865d6bbd7eb1671eb7f59a4"
 _WRITER = "operations/connectivity/private_runtime.py"
 _FLAT = "src/bybit_workbench/universal_exit/p90l90_real_flat_account.py"
 _RECOVERY = "src/bybit_workbench/universal_exit/p90l90_real_recovery_account.py"
+_SHARED = {
+    "src/bybit_workbench/strategy_position.py": "afd3d77c024505a5aa29b5a0072c7c5f69a4e833",
+    "src/bybit_workbench/universal_entry/transport_continuity.py":
+        "018b1beaf67c824322af4f47375397691d06508f",
+    "src/bybit_workbench/universal_entry/p90l90_real_source_epoch_start.py":
+        "79c808838a2c871b8368ff6628eae8cbe3a03ae6",
+    "src/bybit_workbench/universal_exit/p90l90_real_observation.py":
+        "9bcc47f0c56edf74bfe9f2c0ee621ecad6ca134c",
+    _RECOVERY: "f1a242de9b2285ebfa7ca62fc48367ef23baba2f",
+}
 _PROVIDER_FILES = {
+    **_SHARED,
     _IPC: _PROVIDER,
     _WRITER: "a53905258d96bebe3b7fc83c458b09af7d3cfdd4",
     _FLAT: "6257a703e64995dc9192b51bbaad7dbe1a64e510",
-    _RECOVERY: "f1a242de9b2285ebfa7ca62fc48367ef23baba2f",
 }
 _CONSUMER_FILES = {
     "ENTRY_OBSERVER": {
+        **_SHARED,
         _IPC: _LEGACY,
         "src/bybit_workbench/universal_entry/p90l90_real_account_routes.py":
             "2f198d5ba42a31d01c9e251a60eadedf88513a78",
@@ -41,6 +52,7 @@ _CONSUMER_FILES = {
             "335466becf2c39fdb82a470900ea1ef1da42a70e",
     },
     "EXIT": {
+        **_SHARED,
         _IPC: _LEGACY,
         "operations/connectivity/universal_exit_consumer.py":
             "d0caf5ebaa9ddd62b8655f8696442a51df1e7f0d",
@@ -52,6 +64,7 @@ _CONSUMER_FILES = {
             "1ac968a6cdc66a9533d35c2d8de97c4d8136ea90",
     },
     "GATEWAY": {
+        **_SHARED,
         _IPC: _LEGACY,
         "src/bybit_workbench/p90l90_real_prearm_evidence.py":
             "09b390e26bcd5a2faffca84ac34ff9a57a22ba33",
@@ -88,11 +101,17 @@ def private_proof_lanes() -> frozenset[tuple[str, str]]:
     return frozenset((name, "private-proof") for name in _KINDS)
 
 
-def source_blobs(consumer: str) -> dict[tuple[str, str], str]:
+def source_blobs(consumer: str, client_blob: str | None = None) -> dict[tuple[str, str], str]:
     """Fixed byte-review scope; this is not a whole-artifact identity."""
     _need(consumer in _CONSUMER_FILES, "CONSUMER_SCOPE")
+    files = dict(_CONSUMER_FILES[consumer])
+    if client_blob is not None:
+        _need(client_blob in (files[_IPC], _PROVIDER), "CLIENT_SOURCE")
+        files[_IPC] = client_blob
+        if client_blob == _PROVIDER:
+            files[_FLAT] = _PROVIDER_FILES[_FLAT]
     return {
-        **{(consumer, path): blob for path, blob in _CONSUMER_FILES[consumer].items()},
+        **{(consumer, path): blob for path, blob in files.items()},
         **{(worker, path): blob for worker in _WORKERS
            for path, blob in _PROVIDER_FILES.items()},
     }
@@ -100,7 +119,7 @@ def source_blobs(consumer: str) -> dict[tuple[str, str], str]:
 
 def _row(
     consumer: ComponentRelease, provider: ComponentRelease, receipt: bytes,
-    checked_at: datetime,
+    checked_at: datetime, client_blob: str | None = None,
 ) -> dict[str, Any]:
     name = consumer.component_id
     _need(provider.component_id == "PRIVATE_RUNTIME" and name in _KINDS, "SCOPE")
@@ -116,17 +135,22 @@ def _row(
     )
     _need(decision.state == ResolutionState.COMPATIBLE and decision.provider == provider,
           "SELECTED_PROVIDER")
+    blobs = source_blobs(name, client_blob)
+    client_blob = blobs[(name, _IPC)]
     return {
         "evidence_kind": _KIND, "consumer": name, "lane": "private-proof",
         "contract_id": PRIVATE_PROOF.contract_id, "generation_id": decision.generation_id,
         "consumer_release": asdict(consumer), "provider_release": asdict(provider),
         "receipt_sha256": hashlib.sha256(receipt).hexdigest(),
-        "source_blobs": [[c, p, b] for (c, p), b in sorted(source_blobs(name).items())],
+        "source_blobs": [[c, p, b] for (c, p), b in sorted(blobs.items())],
+        "client_blob": client_blob,
         "reviewed_kinds": list(_KINDS[name]), "checked_at": checked_at.isoformat(),
         "source_review": "EXACT_BYTES", "endpoint_compatibility": "NOT_VERIFIED",
         "known_parser_gap": (
-            "LEGACY_FLAT_CONTRADICTORY_FRAME_ACCEPTED" if "FLAT" in _KINDS[name]
-            else "NONE_ESTABLISHED_FOR_POSITION_PATH"
+            "LEGACY_FLAT_CONTRADICTORY_FRAME_ACCEPTED"
+            if "FLAT" in _KINDS[name] and client_blob != _PROVIDER
+            else "NONE_ESTABLISHED_FOR_POSITION_PATH" if "FLAT" not in _KINDS[name]
+            else "KNOWN_FLAT_CONTRADICTION_REJECTED"
         ),
         "signed_exchange_proof": "NOT_CHECKED_HERE",
         "trading_effect": "NONE", "activation_authority": False,
@@ -145,13 +169,16 @@ def attest_private_proof_sources(
     The known FLAT divergence is established by the exact mixed-version tests;
     it must not be silently treated as compatibility just because v1 matches.
     """
-    expected = source_blobs(consumer.component_id)
+    client_key = (consumer.component_id, _IPC)
+    _need(client_key in installed_sources, "SOURCE_SCOPE")
+    client_blob = _blob(installed_sources[client_key])
+    expected = source_blobs(consumer.component_id, client_blob)
     _need(set(installed_sources) == set(reviewed_sources) == set(expected),
           "SOURCE_SCOPE")
     _need(all(installed_sources[key] == reviewed_sources[key]
               and _blob(installed_sources[key]) == blob
               for key, blob in expected.items()), "SOURCE_IDENTITY")
-    return _row(consumer, provider, receipt, observed_at)
+    return _row(consumer, provider, receipt, observed_at, client_blob)
 
 
 def verify_private_proof_source_audit(
@@ -186,6 +213,7 @@ def verify_private_proof_source_audit(
         expected = _row(
             ComponentRelease(**members[name]["release"]),
             ComponentRelease(**members["PRIVATE_RUNTIME"]["release"]), raw, at,
+            row.get("client_blob"),
         )
         _need(expected["generation_id"] == plan.generation_id and row == expected,
               "EVIDENCE_IDENTITY")
@@ -198,8 +226,8 @@ def require_private_proof_endpoint_attestation(
 ) -> None:
     """Initial admission cannot infer signed-proof compatibility from catalogue alone.
 
-    No independent endpoint attestor for these lanes is installed in the
-    initial backfill rail yet. Do not allow a COMPATIBLE flag to bypass it.
+    Retained for callers that have no endpoint evidence. Do not allow a
+    COMPATIBLE flag to bypass independent endpoint verification.
     This guard applies only to initial registry construction, not running
     components, existing Exit/Entry gates or normal IPC requests.
     """

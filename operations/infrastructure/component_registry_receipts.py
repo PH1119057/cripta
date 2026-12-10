@@ -326,6 +326,7 @@ class ReceiptDirectory(_ReceiptFiles):
         health_shadow: tuple[Mapping[str, Any], ...] = (),
         account_shadow: tuple[Mapping[str, Any], ...] = (),
         baseline_shadow: tuple[Mapping[str, Any], ...] = (),
+        private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
     ) -> str:
         """Immutable controller audit of independently admitted initial shadow.
 
@@ -359,6 +360,7 @@ class ReceiptDirectory(_ReceiptFiles):
             "legacy": legacy, "r06_equality": r06_equality, "market_shadow": market_shadow,
             "health_shadow": health_shadow, "account_shadow": account_shadow,
             "baseline_shadow": baseline_shadow,
+            **({"private_proof_shadow": private_proof_shadow} if private_proof_shadow else {}),
             "activation_authority": False,
         })
         key = digest(raw)
