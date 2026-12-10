@@ -6,6 +6,7 @@ timer, creates a generic SQL endpoint, or restores the whole production DB.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -105,8 +106,6 @@ def unit_identity(unit: str) -> dict:
            'HEAP_JOB_UNIT_IDENTITY')
     paths = [row['FragmentPath'], *row['DropInPaths'].split()]
     E.need(bool(paths[0]), 'HEAP_JOB_UNIT_FRAGMENT')
-    import hashlib
-
     files = {name: hashlib.sha256(protected_bytes(Path(name))).hexdigest() for name in paths}
     cwd = row['WorkingDirectory']
     manifest = None
@@ -117,8 +116,14 @@ def unit_identity(unit: str) -> dict:
         if int(row.get('MainPID', '0')):
             E.need(os.readlink('/proc/'+row['MainPID']+'/cwd') == cwd,
                    'HEAP_JOB_LOADED_COMPONENT')
+    commands = list(loaded_commands(row.get('ExecStart', '')))
+    scripts = {}
+    for command in commands:
+        for token in command.split():
+            if token.startswith('/usr/local/libexec/cripta-') and token.endswith(('.py', '.sh')):
+                scripts[token] = hashlib.sha256(protected_bytes(Path(token))).hexdigest()
     return {'files': files, 'working_directory': cwd, 'manifest_sha256': manifest,
-            'exec_start': list(loaded_commands(row.get('ExecStart', '')))}
+            'exec_start': commands, 'root_scripts': scripts}
 
 
 def verify_review(value: dict) -> None:

@@ -313,18 +313,73 @@ class NativeTarget:
         self.start()
 
 
-def source_query(sql: str) -> bytes:
-    return subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'postgres', '--', str(B.PG/'psql'),
-         '--host=/var/run/postgresql', '--port=5432', '--username=postgres',
-         '--no-password', '--dbname=cripta', '-X', '-qAt', '--set=ON_ERROR_STOP=1',
-         '--command='+sql], check=True, capture_output=True, timeout=30,
-        env={**ENV, 'PGOPTIONS': ENV['PGOPTIONS']+' -c default_transaction_read_only=on '
-             '-c statement_timeout=20000 -c lock_timeout=1000'}).stdout
+@contextmanager
+def production_actor(argv: list[str], *, parent: str, deadline: float):
+    """Fixed read-only source commands; root never connects to PostgreSQL.
+
+    Preserve the existing backup actor path. The new hardened reclaim parent
+    uses a distinct native postgres child rather than depending on PAM/setuid.
+    """
+    B.need(parent in (PARENT, RECLAIM_PARENT), 'BACKUP_NATIVE_PARENT')
+    binary = Path(argv[0])
+    B.need(binary.parent == B.PG and binary.name in ('psql', 'pg_dump', 'pg_dumpall')
+           and all(x in argv for x in ('--host=/var/run/postgresql', '--port=5432',
+                                      '--username=postgres', '--no-password')),
+           'BACKUP_SOURCE_COMMAND')
+    if parent == PARENT:
+        yield ['/usr/sbin/runuser', '-u', 'postgres', '--', *argv]
+        return
+    unit = 'cripta-disk-reclaim-capture-'+uuid4().hex+'.service'
+    seconds = max(1, min(HEAP_SECONDS, int(deadline-time.monotonic())))
+    manager = Systemctl()
+
+    def state():
+        return manager.show(unit, ('LoadState', 'ActiveState', 'MainPID', 'ControlPID',
+                                   'Job', 'Transient', 'User', 'Group'))
+
+    B.need(state()['LoadState'] == 'not-found', 'BACKUP_SOURCE_UNIT_EXISTS')
+    props = ('User=postgres', 'Group=postgres', 'Type=exec', 'NoNewPrivileges=true',
+             'PrivateTmp=true', 'ProtectSystem=strict', 'ProtectHome=true',
+             'ProtectKernelTunables=true', 'ProtectKernelModules=true',
+             'ProtectControlGroups=true', 'RestrictAddressFamilies=AF_UNIX',
+             'KillMode=control-group', 'TimeoutStopSec=15s',
+             'RuntimeMaxSec='+str(seconds)+'s', 'BindsTo='+parent, 'PartOf='+parent)
+    env = {**ENV, 'PGOPTIONS': ENV['PGOPTIONS']+' -c default_transaction_read_only=on '
+           '-c statement_timeout=0 -c lock_timeout=1000'}
+    try:
+        yield ['/usr/bin/systemd-run', '--unit='+unit, '--quiet', '--collect', '--wait',
+               '--pipe', *('--property='+p for p in props),
+               *('--setenv='+k+'='+v for k, v in env.items()), '--', *argv]
+    finally:
+        actual = state()
+        if actual['LoadState'] != 'not-found':
+            B.need(actual['Transient'] == 'yes' and actual['User'] == actual['Group'] == 'postgres',
+                   'BACKUP_SOURCE_UNIT_IDENTITY')
+            if actual['ActiveState'] not in ('inactive', 'failed') or actual['Job']:
+                manager.run('stop', unit)
+        actual = state()
+        B.need(actual['LoadState'] == 'not-found' or (
+            actual['ActiveState'] in ('inactive', 'failed')
+            and actual['MainPID'] == actual['ControlPID'] == '0' and not actual['Job']),
+            'BACKUP_SOURCE_STOP_UNKNOWN')
 
 
-def source_identity() -> tuple[tuple[int, str, bool], str, str]:
-    data = json.loads(source_query(
+def source_query(sql: str, *, parent: str = PARENT) -> bytes:
+    argv = [str(B.PG/'psql'), '--host=/var/run/postgresql', '--port=5432',
+            '--username=postgres', '--no-password', '--dbname=cripta', '-X', '-qAt',
+            '--set=ON_ERROR_STOP=1', '--command='+sql]
+    with production_actor(argv, parent=parent, deadline=time.monotonic()+30) as cmd:
+        return subprocess.run(
+            cmd, check=True, capture_output=True, timeout=30,
+            env={**ENV, 'PGOPTIONS': ENV['PGOPTIONS']+' -c default_transaction_read_only=on '
+                 '-c statement_timeout=20000 -c lock_timeout=1000'}).stdout
+
+
+def source_identity(*, parent: str = PARENT) -> tuple[tuple[int, str, bool], str, str]:
+    def read(sql: str) -> bytes:
+        return source_query(sql, parent=parent)
+
+    data = json.loads(read(
         "SELECT json_build_array(current_user,current_database(),"
         "current_setting('transaction_read_only'),pg_is_in_recovery(),"
         "current_setting('server_version_num')::int,"
@@ -333,9 +388,8 @@ def source_identity() -> tuple[tuple[int, str, bool], str, str]:
     B.need(data[:4] == ['postgres', 'cripta', 'on', False]
            and 160000 <= data[4] < 170000 and data[5] == ['pg_default', 'pg_global']
            and data[6] == [10, 'postgres', True], 'BACKUP_SOURCE_IDENTITY')
-    return ((10, 'postgres', True), R.json_sha(source_query(R.CATALOG_SQL)),
-            R.json_sha(source_query(R.ROLE_SQL)))
-
+    return ((10, 'postgres', True), R.json_sha(read(R.CATALOG_SQL)),
+            R.json_sha(read(R.ROLE_SQL)))
 
 @contextmanager
 def backup_interlock():
@@ -561,14 +615,14 @@ HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
         JOIN pg_namespace n ON n.oid=t.relnamespace"""
 
 
-def heap_source_scope() -> tuple[tuple[str, str], ...]:
+def heap_source_scope(*, parent: str = PARENT) -> tuple[tuple[str, str], ...]:
     """Fixed scope; a changed FK closure or excessive size blocks the trial."""
-    proof = json.loads(source_query(HEAP_SCOPE_SQL))
+    proof = json.loads(source_query(HEAP_SCOPE_SQL, parent=parent))
     B.need(tuple(tuple(x) for x in proof['tables']) == HEAP_SCOPE
            and proof['ordinary'] is True
            and type(proof['physical_bytes']) is int
            and 0 < proof['physical_bytes'] <= 1024**3, 'SCOPED_HEAP_SOURCE_DRIFT')
-    inventory = tuple(R.names(*x) for x in json.loads(source_query(R.TABLE_SQL)))
+    inventory = tuple(R.names(*x) for x in json.loads(source_query(R.TABLE_SQL, parent=parent)))
     B.need(inventory == tuple(sorted(set(inventory))) and set(HEAP_SCOPE) <= set(inventory)
            and len(inventory) <= 1024, 'SCOPED_HEAP_INVENTORY')
     return inventory
@@ -720,8 +774,8 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
     B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
     _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE)
     guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
-    bootstrap, catalog, roles = source_identity()
-    inventory = heap_source_scope()
+    bootstrap, catalog, roles = source_identity(parent=parent)
+    inventory = heap_source_scope(parent=parent)
     archive = B.ROOT/('.heap-proof-'+request_id)
     with B.pinned_directory(B.ROOT) as root_fd:
         os.mkdir(archive.name, mode=0o700, dir_fd=root_fd)
@@ -732,21 +786,19 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
             private = B.fd_path(fd)
             dump = private/'cripta.pgdump'
             globals_path = private/'globals.sql'
-            prefix = ['/usr/sbin/runuser', '-u', 'postgres', '--']
             args = ['--host=/var/run/postgresql', '--port=5432', '--username=postgres',
                     '--no-password']
             guard.checkpoint('scoped_capture')
-            B.run_capture([*prefix, str(B.PG/'pg_dump'), *args, '--format=custom',
-                           *scoped_dump_args(inventory, HEAP_SCOPE), 'cripta'],
-                          dump, deadline=deadline, reserve=B.MIN_RESERVE,
-                          space_check=guard.check)
-            B.run_capture([*prefix, str(B.PG/'pg_dumpall'), *args, '--globals-only'],
-                          globals_path, deadline=deadline, reserve=B.MIN_RESERVE,
-                          space_check=guard.check)
+            for argv, output in (([str(B.PG/'pg_dump'), *args, '--format=custom',
+                                    *scoped_dump_args(inventory, HEAP_SCOPE), 'cripta'], dump),
+                                 ([str(B.PG/'pg_dumpall'), *args, '--globals-only'], globals_path)):
+                with production_actor(argv, parent=parent, deadline=deadline) as cmd:
+                    B.run_capture(cmd, output, deadline=deadline, reserve=B.MIN_RESERVE,
+                                  space_check=guard.check)
             files = {x.name: B.file_receipt(x, deadline=deadline) for x in (dump, globals_path)}
             os.fsync(fd)
-            B.need(source_identity() == (bootstrap, catalog, roles)
-                   and heap_source_scope() == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
+            B.need(source_identity(parent=parent) == (bootstrap, catalog, roles)
+                   and heap_source_scope(parent=parent) == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
             with isolated_target(deadline=deadline, reserve=B.MIN_RESERVE,
                                  space_guard=guard, parent=parent) as target:
                 proof = R.restore_scoped(dump, globals_path, target, scope=HEAP_SCOPE,
@@ -755,8 +807,8 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
                 guard.checkpoint('scratch_heap_rewrite')
                 proof['scratch_rewrite'] = scratch_rewrite_measurement(
                     target, dump, proof, relation=tuple(HEAP_RELATION.split('.')), scope=HEAP_SCOPE)
-            B.need(not any(SCRATCH.iterdir()) and source_identity() == (bootstrap, catalog, roles)
-                   and heap_source_scope() == inventory
+            B.need(not any(SCRATCH.iterdir()) and source_identity(parent=parent) == (bootstrap, catalog, roles)
+                   and heap_source_scope(parent=parent) == inventory
                    and files == {x.name: B.file_receipt(x, deadline=deadline)
                                  for x in (dump, globals_path)}
                    and B.directory_matches(B.ROOT, root_fd)
