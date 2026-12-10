@@ -1,7 +1,7 @@
 # CRIPTA — торговый контур: STRATEGY / ENTRY / EXIT / EXECUTION
 
-**Версия:** 3.11
-**Дата:** 2026-11-19
+**Версия:** 3.12
+**Дата:** 2026-12-11
 **Статус:** активный канонический контракт торгового контура
 
 Этот документ объединяет правила четырёх связанных частей торгового контура:
@@ -2316,3 +2316,41 @@ For the existing five P90 REAL LINEAR instruments, Execution-side initial-protec
 P90 initial attached protection remains calculated by the existing immutable Strategy/EntryPlan and checked against **last, bid and ask simultaneously**: LONG `SL < min(last,bid,ask)` and `TP > max(last,bid,ask)`; SHORT `TP < min(last,bid,ask)` and `SL > max(last,bid,ask)`. Invalid tick/TP/SL, absent last price, aged bid/ask, missing physical row, stale source/ref, source gap, account/signed protection uncertainty or mixed epoch are **BLOCKED before mutation**; no post-hoc Entry and no relaxation of the R07 transaction fence. Store the precise sanitized pre-send reason for audit and latency attribution, not only the exception class. This is a narrowly scoped correction of **Execution R10 quote evidence**, not a change in Strategy Entry/Exit/TP/SL economic policy, R08 Exit source contract, LIVE authority or previous signals.
 
 Canonical owner: ARCH §60.5.4. Implementation/CI/physical release and independent runtime proof are separate; **no automatic LIVE ARM**. `OWNER_DECISION=YES`; `CANON_AFTER_MERGE=YES`; `IMPLEMENTED_BY_DOCS=NO`; `LIVE_CHANGE=NO`.
+
+### 4.19.4 Planned PostgreSQL maintenance pause and recovery — OWNER DECISION 2026-12-11 (#642)
+
+DEV §48.3.1 owns the maintenance job and automatic/manual criteria; ARCH
+§61.7 owns storage. Ordinary storage lifecycle must not create a trading gate.
+Where a targeted physical rewrite requires a pause, the existing Entry
+admission/control owner inhibits new entries before quiescing affected units,
+drains or reconciles in-flight requests, and retains prior operator intent
+and exact release/ARM identity. Do not create a new financial gate writer.
+No stale signals or backlog replay after pause: recover current data,
+continuity and future-only admission using §§4.18–4.19.3 and existing
+Strategy/TTL/permission requirements. Service restart is not OWNER ARM;
+resume previously allowed behavior only under still-valid canonical
+permissions, otherwise remain disarmed pending authorized ARM.
+
+Automatic FULL uses the verified empty MAIN/SUB safe window described by DEV.
+Manual FULL may proceed with protected OPEN positions and orders under
+explicit owner/administrator decision; OPEN itself is not a veto.
+Exchange-native SL/TP and other actual protection remain on Bybit and
+are not modified by Maintenance. A planned pause of local dynamic Exit
+means its adaptive rules are temporarily unavailable, not equivalent to
+full live management; verify effective exchange protection and disclose
+that impact before affected trading services are stopped. Preserve
+unresolved commands/order/position ownership and do not close, cancel,
+move protection or submit orders merely for storage maintenance. Where
+protection is unverified, preserve the necessary owner and resolve the
+specific risk before pausing it. Keep private/Exit/position owners running
+where they do not conflict; a verified limited pause under the manual
+contract is not itself a blocker.
+
+On return, Private Runtime/Execution/Lifecycle reconcile actual paginated
+Bybit inventory and order/execution/fill history over the downtime,
+protection, ownership/ExitPlan and unknown outcomes per DEV §45 and
+ARCH §§46–47. Positions can legitimately change during the pause; no
+requirement for identical before/after inventory. Separate technical
+maintenance acceptance from trading readiness. Do not silently ARM,
+replay stale orders or weaken Strategy/Exit/Execution gates.
+Current one-time #642 owner downtime acceptance is limited by DEV §48.3.1.

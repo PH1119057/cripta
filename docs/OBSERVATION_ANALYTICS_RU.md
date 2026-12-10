@@ -1,7 +1,7 @@
 # CRIPTA — наблюдение, контекст, мониторинг и аналитика
 
-**Версия:** 2.9
-**Дата:** 2026-11-18
+**Версия:** 2.10
+**Дата:** 2026-12-11
 **Статус:** активный канонический контракт наблюдательно-аналитического контура
 
 Этот документ объединяет MAYAK, Dispatcher, Monitoring, Lifecycle Supervisor,
@@ -1286,3 +1286,28 @@ ARCH §60.5.3 closes the capability gap without returning financial rights to Ob
 The separate per-account financial promotion checkpoint belongs to Universal Entry, not to MAYAK/Observer/R06. While mainnet and account arms are OFF it tails the accepted R06 decision checkpoint, thereby declaring all prior SOURCE_ONLY observations non-executable. After ARM only future observations newer than that baseline are eligible; stale/restarted backlog is skipped rather than replayed into finance.
 
 The R06 no-exposure/no-permission check remains mandatory for **initial physical cutover/bootstrap** and any new source epoch that requires a new future-only boundary. Once that R06 checkpoint exists, downstream Entry requests, slot/reservations and positions do not by themselves invalidate the source observer; R06 continues to observe and publish no-order candidate evidence. Missing source/session/plan identity or an unproven transition remains fail-closed. R07 remains the command-dispatch source fence and does not become the financial producer.
+
+### 7.10.6 Storage lifecycle obligations of producers and consumers — OWNER DECISION 2026-12-11 (#642)
+
+ARCH §61.7 is the canonical physical lifecycle policy and DEV §48.3.1 the
+execution owner. Extend existing required-data manifest (§7.10.1) with
+the data family's precise lifecycle contract: logical relation/partition
+boundary, source and exact event interval, current/future/late-arrival
+routing, retention horizon justified by consumers, protected generations,
+pins and unresolved obligations, archive/recoverability class, consumer
+checkpoint/coverage and eligible retirement criteria. Producer/consumer
+owners provide this evidence; Maintenance consumes it, never invents
+new trading or research retention rules. Default 24-hour HOT telemetry
+limit and exact native/P90 exceptions remain in ARCH §§48,61 and §7.10.2.
+
+Use native PostgreSQL lifecycle where compatible; do not duplicate
+facts in hot tables or perform row-trigger copy/delete merely to implement
+TTL. Prove identity/consumer parity across physical migrations, including
+restart, late arrivals, native sequence/epoch, causal Exit/MFE, references,
+current generation and minimum required history. Ordinary partition
+retirement or VACUUM must not require trading inventory or shut down
+unrelated consumers. If a bounded physical repair needs an actual pause,
+report scoped preparation/recovery and preserve unaffected availability;
+do not synthesize missing observations or re-stamp stale publications.
+TC §4.19.4 owns trading recovery. This section changes no strategy horizons,
+freshness threshold, market source or financial owner.
