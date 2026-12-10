@@ -152,28 +152,40 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
         pytest.skip('disposable PG16 fixture only')
     import psycopg
 
+    from operations.maintenance.disk_housekeeping import reclaim_journal as J
     from operations.maintenance.disk_housekeeping import system_backup_restore as R
 
+    # Independent namespace: the full CI suite also creates the real-name fixture.
+    # Repoint only test constants; production remains fixed to market_publications.
+    relation = 'heap_binding_fixture.market_publications'
+    monkeypatch.setattr(S, 'RELATION', relation)
+    monkeypatch.setattr(B.N, 'HEAP_RELATION', relation)
+    monkeypatch.setattr(B.N, 'HEAP_SCOPE_SQL', B.N.HEAP_SCOPE_SQL.replace(
+        'analytics.market_publications', relation))
+    monkeypatch.setattr(E, 'HEAP_REWRITE_RELATIONS', {relation})
+    monkeypatch.setattr(J, 'HEAP_REWRITE_RELATIONS', {relation})
     root = tmp_path/'journal'
     root.mkdir(mode=0o700)
     with psycopg.connect(dsn, autocommit=True) as conn:
-        conn.execute('CREATE TABLE analytics.market_publications '
+        conn.execute('CREATE SCHEMA heap_binding_fixture')
+        conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
                      '(id int PRIMARY KEY, payload text NOT NULL)')
         try:
-            conn.execute('CREATE TABLE analytics.bound_child '
+            conn.execute('CREATE TABLE heap_binding_fixture.bound_child '
                          '(id int PRIMARY KEY, publication_id int '
-                         'REFERENCES analytics.market_publications(id))')
-            conn.execute("INSERT INTO analytics.market_publications SELECT i, "
+                         'REFERENCES heap_binding_fixture.market_publications(id))')
+            conn.execute("INSERT INTO heap_binding_fixture.market_publications SELECT i, "
                          "repeat(md5(i::text),16) FROM generate_series(1,2000) i")
-            conn.execute('DELETE FROM analytics.market_publications WHERE id<1900')
-            conn.execute('INSERT INTO analytics.bound_child VALUES (1,1900)')
+            conn.execute('DELETE FROM heap_binding_fixture.market_publications WHERE id<1900')
+            conn.execute('INSERT INTO heap_binding_fixture.bound_child VALUES (1,1900)')
             conn.execute("SET search_path='pg_catalog'")
             oid, node, size = conn.execute(
                 "SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) "
-                "FROM pg_class WHERE oid='analytics.market_publications'::regclass"
+                "FROM pg_class WHERE oid='heap_binding_fixture.market_publications'::regclass"
             ).fetchone()
             target = E.HeapTarget(S.RELATION, oid, node, size)
-            scope = (('analytics', 'bound_child'), ('analytics', 'market_publications'))
+            scope = (('heap_binding_fixture', 'bound_child'),
+                     ('heap_binding_fixture', 'market_publications'))
             monkeypatch.setattr(B.N, 'HEAP_SCOPE', scope)
             monkeypatch.setattr(S, 'read_volumes',
                                 lambda: (S.Volume(1, 4*S.GIB), S.Volume(2, 12*S.GIB)))
@@ -186,7 +198,8 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                              schema_table_count=len(conn.execute(R.TABLE_SQL).fetchone()[0]))
                 for key, query in (('catalog_sha256', R.CATALOG_SQL), ('roles_sha256', R.ROLE_SQL)):
                     value[key] = R.json_sha(json.dumps(conn.execute(query).fetchone()[0]).encode())
-            value['scratch_rewrite'].update(after_relation_bytes=8192, wal_generated_bytes=4096)
+            value['scratch_rewrite'].update(relation=relation, after_relation_bytes=8192,
+                                            wal_generated_bytes=4096)
             a = replace(admission(), target=target, archive_proof_sha256=B.digest(value))
             wal = conn.execute('SELECT coalesce(sum(size),0)::bigint FROM pg_ls_waldir()'
                                ).fetchone()[0]
@@ -199,7 +212,7 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                     return value
 
             if changed:
-                conn.execute("UPDATE analytics.market_publications "
+                conn.execute("UPDATE heap_binding_fixture.market_publications "
                              "SET payload='changed' WHERE id=1900")
             with Journal(root).locked() as journal:
                 gate = B.BoundGate(a, Provider(None), conn, journal, s, expected_role='cripta')
@@ -220,8 +233,9 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                     assert observation['status'] == 'REWRITE_IDENTITY_OBSERVED'
             after_node = conn.execute(
                 "SELECT relfilenode::bigint FROM pg_class WHERE oid="
-                "'analytics.market_publications'::regclass").fetchone()[0]
+                "'heap_binding_fixture.market_publications'::regclass").fetchone()[0]
             assert (after_node == node) == changed
         finally:
-            conn.execute('DROP TABLE IF EXISTS analytics.bound_child')
-            conn.execute('DROP TABLE analytics.market_publications')
+            conn.execute('DROP TABLE IF EXISTS heap_binding_fixture.bound_child')
+            conn.execute('DROP TABLE heap_binding_fixture.market_publications')
+            conn.execute('DROP SCHEMA heap_binding_fixture')
