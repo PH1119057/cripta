@@ -216,7 +216,9 @@ def test_recovery_retry_requires_exact_snapshot_typed_failure_and_repaired_sourc
             return raw
         return args[1].encode()
 
-    def check(*, events=lines(admission, intent), state=current, error=failure, ref=main,
+    original_events = lines(admission, intent)
+
+    def check(*, events=original_events, state=current, error=failure, ref=main,
               git_bytes=git):
         return obs.recovery_retry_evidence(
             events, saved_raw, obs.dep.canonical(state), lines(error),
