@@ -89,6 +89,8 @@ def test_pg16_native_scratch_restore(monkeypatch):
           INSERT INTO evidence.parent VALUES (1,'a'),(2,NULL);
           INSERT INTO evidence.child(parent_id,payload,observed)
              VALUES(1,decode('deadbeef','hex'),'2026-12-10T01:02:03Z'),(NULL,NULL,NULL);
+          CREATE TABLE evidence.unrelated(id int PRIMARY KEY);
+          INSERT INTO evidence.unrelated VALUES (99);
           GRANT USAGE ON SCHEMA evidence TO fixture_reader;
           GRANT SELECT ON evidence.parent,evidence.child TO fixture_reader;""")
         for stamp in ('20261208T000000Z', '20261209T000000Z'):
@@ -172,6 +174,26 @@ def test_pg16_native_scratch_restore(monkeypatch):
         assert reused_proof['candidate_origin'] == 'REUSED_VERIFIED_BYTES'
         assert reused_proof['tables'] == proof['tables']
         assert reused_proof['rotation_authorized'] is False
+        assert not any(scratch_root.iterdir())
+        # Real native PostgreSQL partial-data restore: preserve complete schema,
+        # parent/child contents, ACL and restart; unrelated rows excluded.
+        scoped_dump = backups/'scope.dump'
+        scoped_dump.write_bytes(tool('pg_dump', *conn, '--format=custom',
+                                     '--exclude-table-data=evidence.unrelated', 'cripta'))
+        scoped_dump.chmod(0o600)
+        inventory = tuple(tuple(x) for x in json.loads(query(R.TABLE_SQL)))
+        scope = (('evidence', 'child'), ('evidence', 'parent'))
+        with N.isolated_target(deadline=time.monotonic()+180, reserve=B.MIN_RESERVE) as partial:
+            scoped = R.restore_scoped(
+                scoped_dump, candidate/'globals.sql', partial, scope=scope,
+                inventory=inventory, bootstrap=(10, 'postgres', True),
+                source_catalog_sha256=R.json_sha(query(R.CATALOG_SQL)),
+                source_roles_sha256=R.json_sha(query(R.ROLE_SQL)))
+            assert scoped['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
+            assert scoped['tables'] == {'.'.join(x): proof['tables']['.'.join(x)] for x in scope}
+            assert partial.query('SELECT count(*) FROM evidence.unrelated').strip() == b'0'
+            assert scoped['physical_reclaim_authorized'] is False
+            assert scoped['full_database_restore'] is False
         assert not any(scratch_root.iterdir())
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
