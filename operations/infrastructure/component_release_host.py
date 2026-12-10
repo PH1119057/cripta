@@ -1438,9 +1438,8 @@ def _activate_initial_registry(
         # The caller cannot manufacture Private proof results. The controller
         # derives the draft receipts itself and uses only the fixed sealed
         # least-privilege collector, never an in-process root runtime probe.
-        from dataclasses import replace
-
         from bybit_workbench.component_compatibility_registry import ActiveSelection
+        from component_registry_health_shadow import collect_owner_health
         from component_registry_private_proof_collector import collect_private_proof
         from component_registry_remaining_live import collect_remaining_live
         from component_registry_remaining_sources import collect_remaining_replay
@@ -1471,8 +1470,13 @@ def _activate_initial_registry(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
         )
-        return replace(evidence, private_proof_shadow=rows,
-                       remaining_endpoint_shadow=remaining_evidence)
+        owner_health = collect_owner_health(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan,
+        )
+        return backfill.bind_initial_collected_evidence(
+            evidence, owner_health=owner_health, private_proof=rows, remaining=remaining_evidence,
+        )
 
     initial = [first]
 

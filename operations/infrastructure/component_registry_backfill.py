@@ -1632,6 +1632,66 @@ class InitialContractEvidence:
     remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = ()
 
 
+
+def bind_initial_collected_evidence(
+    evidence: InitialContractEvidence, *,
+    owner_health: tuple[Mapping[str, Any], ...],
+    private_proof: tuple[Mapping[str, Any], ...],
+    remaining: tuple[Mapping[str, Any], ...],
+) -> InitialContractEvidence:
+    """Merge controller-owned observations, not caller-supplied verdicts.
+
+    The final build_initial_plan independently verifies each evidence kind.
+    This adapter only binds the exact collector-owned lanes and prevents
+    the earlier callback from pre-populating or overriding their verdicts.
+    """
+    from component_registry_health_shadow import entry_health_lanes
+    from component_registry_private_proof_shadow import private_proof_lanes
+    from component_registry_remaining_sources import remaining_lanes
+
+    owner_scope = frozenset({
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"),
+        ("GATEWAY", "exit-status"),
+    })
+    collected_scope = owner_scope | private_proof_lanes() | remaining_lanes()
+    need(len(collected_scope) == 12 and collected_scope <= evidence.reviewed_lanes,
+         "INITIAL_COLLECTED_SCOPE")
+    need(not evidence.private_proof_shadow and not evidence.remaining_endpoint_shadow
+         and set(evidence.legacy) == evidence.reviewed_lanes - collected_scope
+         and all((row.get("consumer"), row.get("lane")) in entry_health_lanes()
+                 for row in evidence.health_shadow), "INITIAL_EXTERNAL_COLLECTED_LANE")
+    legacy = dict(evidence.legacy)
+    for rows, scope, status in (
+        (owner_health, owner_scope, True),
+        (private_proof, private_proof_lanes(), False),
+        (remaining, remaining_lanes(), False),
+    ):
+        seen = set()
+        for row in rows:
+            consumer, lane = row.get("consumer"), row.get("lane")
+            need(isinstance(consumer, str) and isinstance(lane, str),
+                 "INITIAL_COLLECTED_IDENTITY")
+            key = (consumer, lane)
+            need(key in scope and key not in seen and key not in legacy,
+                 "INITIAL_COLLECTED_DUPLICATE")
+            if status:
+                ready = row.get("legacy_ready")
+                need(type(ready) is bool and row.get("directed_ready") is True,
+                     "INITIAL_COLLECTED_STATUS")
+                legacy[key] = "COMPATIBLE" if ready else "BLOCKED_INPUT_CONTRACT"
+            else:
+                state = row.get("legacy_state")
+                need(state in _STATES and row.get("directed_state") == "COMPATIBLE",
+                     "INITIAL_COLLECTED_VERDICT")
+                legacy[key] = state
+            seen.add(key)
+        need(seen == scope, "INITIAL_COLLECTED_COVERAGE")
+    need(set(legacy) == evidence.reviewed_lanes, "INITIAL_COLLECTED_COVERAGE")
+    return replace(evidence, legacy=legacy, health_shadow=(*evidence.health_shadow, *owner_health),
+                   private_proof_shadow=private_proof, remaining_endpoint_shadow=remaining)
+
+
 def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
                      receipts: Any) -> tuple[bytes, dict[str, tuple[int, ...]]]:
     """Reconstruct the staged index from sealed receipts and actual artifacts."""

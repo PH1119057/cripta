@@ -10,10 +10,13 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 from bybit_workbench.component_compatibility_registry import (
@@ -522,3 +525,180 @@ def verify_gateway_exit_shadow(
           and legacy[_GATEWAY_EXIT_LANE] == ("COMPATIBLE" if old else "BLOCKED_INPUT_CONTRACT"),
           "GATEWAY_EXIT_VERDICT")
     return set() if old else {_GATEWAY_EXIT_LANE}
+
+
+# Only the fixed installed owners and historical read predicates participate.
+_OWNER_READERS = {
+    "LIFECYCLE_SUPERVISOR": (
+        "lifecycle_supervisor", "cripta-lifecycle-supervisor.service",
+        "lifecycle_supervisor_runtime.py", "operations/monitoring/lifecycle_supervisor_runtime.py",
+    ),
+    "GATEWAY": (
+        "gateway", "cripta-dashboard.service",
+        "src/bybit_workbench/p90l90_real_prearm_evidence.py",
+        "src/bybit_workbench/p90l90_real_prearm_evidence.py",
+    ),
+}
+_OWNER_PROVIDERS = {
+    "ENTRY_OBSERVER": ("entry_observer", "cripta-universal-entry-observer.service"),
+    "EXIT": ("exit", "cripta-universal-exit-consumer.service"),
+}
+_LEGACY_MARKER = Path("/srv/cripta/runtime/current/INSTALLED_COMMIT")
+
+
+def _owner_process(member: Any, root: Path, unit: str) -> Path:
+    from component_release_host import _unit
+
+    _need(len(member.processes) == 1 and member.processes[0].unit == unit,
+          "COLLECTOR_PROCESS_SCOPE")
+    process = member.processes[0]
+    fields = _unit(unit)
+    proc = Path("/proc") / str(process.pid)
+    ticks = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    _need(fields["MainPID"] == str(process.pid)
+          and fields["NRestarts"] == str(process.n_restarts)
+          and fields["ActiveState"] == "active" and fields["SubState"] == "running"
+          and fields["WorkingDirectory"] == str(root)
+          and (proc / "cwd").resolve() == root and ticks == process.start_ticks,
+          "COLLECTOR_PROCESS_DRIFT")
+    return proc
+
+
+def _owner_env(proc: Path, key: str, *, default: str | None = None) -> str:
+    # Never persist or return the rest of the environment (credentials).
+    prefix = key.encode("ascii") + b"="
+    raw = (proc / "environ").read_bytes()
+    _need(len(raw) <= 1024 * 1024, "COLLECTOR_ENV_BOUNDS")
+    values = [row[len(prefix):] for row in raw.split(b"\0") if row.startswith(prefix)]
+    if not values and default is not None:
+        return default
+    _need(len(values) == 1, "COLLECTOR_ENV_IDENTITY")
+    return values[0].decode("ascii")
+
+
+def _legacy_lifecycle_cohort(proc: Path) -> str:
+    from component_registry_backfill import _protected_chain, _protected_read
+
+    marker = _owner_env(proc, "CRIPTA_RUNTIME_INSTALLED_COMMIT_PATH",
+                        default=str(_LEGACY_MARKER))
+    _need(marker == str(_LEGACY_MARKER), "COLLECTOR_LEGACY_MARKER_SCOPE")
+    resolved = _LEGACY_MARKER.resolve(strict=True)
+    _need(resolved.parent.parent == _LEGACY_MARKER.parent.parent / "releases"
+          and resolved.name == "INSTALLED_COMMIT", "COLLECTOR_LEGACY_MARKER_ROOT")
+    _protected_chain(resolved.parent)
+    raw = _protected_read(resolved, maximum=128)
+    _need(_LEGACY_MARKER.resolve(strict=True) == resolved
+          and raw == _protected_read(resolved, maximum=128), "COLLECTOR_LEGACY_MARKER_DRIFT")
+    commit = raw.decode("ascii").strip()
+    _need(_SHA.fullmatch(commit) is not None, "COLLECTOR_LEGACY_MARKER_VALUE")
+    return commit
+
+
+def _owner_status_snapshot(path: Path, uid: int, gid: int) -> bytes:
+    """Bounded no-follow snapshot; only service-owned status, never credentials."""
+    _need(str(path) in {_OBSERVER_PATH, _EXIT_PATH}
+          and path.parent.resolve(strict=True) == path.parent, "COLLECTOR_STATUS_PATH")
+    parent = path.parent.lstat()
+    _need(stat.S_ISDIR(parent.st_mode) and parent.st_uid in (0, uid)
+          and parent.st_gid == gid and not parent.st_mode & 0o022,
+          "COLLECTOR_STATUS_PARENT")
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(directory)
+        _need((opened.st_dev, opened.st_ino) == (parent.st_dev, parent.st_ino),
+              "COLLECTOR_STATUS_PARENT_DRIFT")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as handle:
+            before = os.fstat(handle.fileno())
+            _need(stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                  and (before.st_uid, before.st_gid) == (uid, gid)
+                  and not before.st_mode & 0o022 and 0 < before.st_size <= 256 * 1024,
+                  "COLLECTOR_STATUS_FILE")
+            raw = handle.read(256 * 1024 + 1)
+            after = os.fstat(handle.fileno())
+            _need(len(raw) == before.st_size == after.st_size
+                  and before.st_mtime_ns == after.st_mtime_ns
+                  and before.st_ctime_ns == after.st_ctime_ns, "COLLECTOR_STATUS_DRIFT")
+        return raw
+    finally:
+        os.close(directory)
+
+
+def collect_owner_health(
+    *, components: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], inventory: tuple[Any, ...], plan: Any,
+) -> tuple[dict[str, Any], ...]:
+    """Collect the three fixed status lanes from independently attested owners.
+
+    No SQL, restart, IPC request or invocation of the financial ARM guard.
+    Both historical consumers see the identical Exit status bytes and clock.
+    The controller must already hold the release lock and prove the inventory.
+    """
+    import grp
+    import pwd
+
+    from component_registry_backfill import inventory_digest, _protected_chain, _protected_read
+
+    _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None
+          and components == Path("/srv/cripta/components"), "COLLECTOR_SCOPE")
+    before = inventory_digest(inventory)
+    members = {member.component: member for member in inventory}
+    scope = set(_OWNER_READERS) | set(_OWNER_PROVIDERS)
+    _need(scope <= set(members), "COLLECTOR_MEMBERS")
+    roots = {}
+    processes = {}
+    source_check()
+    for name, row in {**_OWNER_READERS, **_OWNER_PROVIDERS}.items():
+        member = members[name]
+        _need(_SHA.fullmatch(member.source_commit) is not None, "COLLECTOR_SOURCE_IDENTITY")
+        root = components / row[0] / "releases" / member.source_commit
+        _protected_chain(root)
+        roots[name] = root
+        processes[name] = _owner_process(member, root, row[1])
+        git_bytes("merge-base", "--is-ancestor", member.source_commit, reviewed_main)
+    readers = {}
+    for name, (_, _, installed_path, source_path) in _OWNER_READERS.items():
+        path = roots[name] / installed_path
+        _protected_chain(path.parent)
+        raw = _protected_read(path, maximum=1024 * 1024)
+        reviewed = git_bytes("show", members[name].source_commit + ":" + source_path)
+        _need(raw == reviewed, "COLLECTOR_READER_DRIFT")
+        readers[name] = (raw, reviewed)
+    cohorts = {
+        "LIFECYCLE_SUPERVISOR": _legacy_lifecycle_cohort(processes["LIFECYCLE_SUPERVISOR"]),
+        **{name: _owner_env(processes[name], "CRIPTA_RELEASE_COMMIT")
+           for name in ("GATEWAY", "EXIT")},
+    }
+    _need(all(_SHA.fullmatch(commit) is not None for commit in cohorts.values()),
+          "COLLECTOR_COHORT")
+    uid, gid = pwd.getpwnam("cripta").pw_uid, grp.getgrnam("cripta").gr_gid
+    snapshots = {path: _owner_status_snapshot(Path(path), uid, gid)
+                 for path in (_OBSERVER_PATH, _EXIT_PATH)}
+    observed = datetime.now(UTC)
+    receipts = dict(plan.receipts)
+    releases = {name: members[name].release() for name in scope}
+    lifecycle = attest_lifecycle_owner_health(
+        consumer=releases["LIFECYCLE_SUPERVISOR"],
+        providers={name: releases[name] for name in _OWNER_PROVIDERS},
+        receipt=receipts["LIFECYCLE_SUPERVISOR"],
+        legacy_cohort=cohorts["LIFECYCLE_SUPERVISOR"], verified_exit_cohort=cohorts["EXIT"],
+        installed_reader=readers["LIFECYCLE_SUPERVISOR"][0],
+        reviewed_reader=readers["LIFECYCLE_SUPERVISOR"][1], snapshots=snapshots,
+        observed_at=observed,
+    )
+    gateway = attest_gateway_exit_status(
+        consumer=releases["GATEWAY"], provider=releases["EXIT"], receipt=receipts["GATEWAY"],
+        installed_reader=readers["GATEWAY"][0], reviewed_reader=readers["GATEWAY"][1],
+        snapshot=snapshots[_EXIT_PATH], legacy_cohort=cohorts["GATEWAY"],
+        verified_exit_cohort=cohorts["EXIT"], observed_at=observed,
+    )
+    for name, row in {**_OWNER_READERS, **_OWNER_PROVIDERS}.items():
+        _need(_owner_process(members[name], roots[name], row[1]) == processes[name],
+              "COLLECTOR_PROCESS_DRIFT")
+    _need(cohorts["LIFECYCLE_SUPERVISOR"] == _legacy_lifecycle_cohort(
+              processes["LIFECYCLE_SUPERVISOR"])
+          and all(cohorts[name] == _owner_env(processes[name], "CRIPTA_RELEASE_COMMIT")
+                  for name in ("GATEWAY", "EXIT"))
+          and inventory_digest(inventory) == before, "COLLECTOR_INVENTORY_DRIFT")
+    source_check()
+    return (*lifecycle, gateway)

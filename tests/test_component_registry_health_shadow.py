@@ -372,3 +372,74 @@ def test_gateway_exit_shadow_rejects_unreviewed_reader_and_foreign_provider(monk
     provider = replace(args["provider"], source_commit="0"*40)
     with pytest.raises(health.HealthShadowBlocked, match="GATEWAY_EXIT_PROVIDER"):
         health.attest_gateway_exit_status(**{**args, "provider": provider})
+
+
+def test_owner_status_snapshot_reads_only_fixed_regular_owner_file(tmp_path, monkeypatch):
+    import os
+
+    path = tmp_path / "status.json"
+    monkeypatch.setattr(health, "_OBSERVER_PATH", str(path))
+    path.write_bytes(b"{}")
+    path.chmod(0o640)
+    assert health._owner_status_snapshot(path, os.getuid(), os.getgid()) == b"{}"
+    path.chmod(0o666)
+    with pytest.raises(health.HealthShadowBlocked, match="COLLECTOR_STATUS_FILE"):
+        health._owner_status_snapshot(path, os.getuid(), os.getgid())
+    path.unlink()
+    other = tmp_path / "other.json"
+    other.write_bytes(b"{}")
+    path.symlink_to(other)
+    with pytest.raises(OSError):
+        health._owner_status_snapshot(path, os.getuid(), os.getgid())
+    with pytest.raises(health.HealthShadowBlocked, match="COLLECTOR_STATUS_PATH"):
+        health._owner_status_snapshot(other, os.getuid(), os.getgid())
+
+
+def test_fixed_collectors_own_their_legacy_verdicts():
+    import component_registry_backfill as backfill
+    from component_registry_private_proof_shadow import private_proof_lanes
+    from component_registry_remaining_sources import remaining_lanes
+
+    from bybit_workbench.p90_component_contracts import declared_lane_scope
+
+    owner = {("LIFECYCLE_SUPERVISOR", "observer-status"),
+             ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status")}
+    private, remaining = private_proof_lanes(), remaining_lanes()
+    lanes = declared_lane_scope()
+    external = {key: "COMPATIBLE" for key in lanes - owner - private - remaining}
+    evidence = backfill.InitialContractEvidence(
+        "a" * 64, (), (), lanes, external,
+    )
+    owner_rows = tuple(
+        {"consumer": c, "lane": lane, "legacy_ready": lane != "observer-status",
+         "directed_ready": True}
+        for c, lane in sorted(owner)
+    )
+
+    def rows(scope):
+        return tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE",
+                      "directed_state": "COMPATIBLE"} for c, lane in sorted(scope))
+
+    args = dict(owner_health=owner_rows, private_proof=rows(private), remaining=rows(remaining))
+    combined = backfill.bind_initial_collected_evidence(evidence, **args)
+    assert len(combined.legacy) == 28 and set(combined.legacy) == lanes
+    assert combined.legacy["LIFECYCLE_SUPERVISOR", "observer-status"] == "BLOCKED_INPUT_CONTRACT"
+    assert len(combined.health_shadow) == 3
+    assert len(evidence.legacy) == 16
+    for invalid in (
+        replace(evidence, legacy={**external, ("GATEWAY", "exit-status"): "COMPATIBLE"}),
+        replace(evidence, health_shadow=owner_rows),
+        replace(evidence, private_proof_shadow=rows(private)),
+        replace(evidence, remaining_endpoint_shadow=rows(remaining)),
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="INITIAL_EXTERNAL_COLLECTED_LANE"):
+            backfill.bind_initial_collected_evidence(invalid, **args)
+    for patch in (
+        {"owner_health": owner_rows[:-1]},
+        {"owner_health": owner_rows + owner_rows[:1]},
+        {"owner_health": ({**owner_rows[0], "directed_ready": False}, *owner_rows[1:])},
+        {"private_proof": rows(private)[:-1]},
+        {"remaining": rows(remaining) + rows(remaining)[:1]},
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED"):
+            backfill.bind_initial_collected_evidence(evidence, **{**args, **patch})
