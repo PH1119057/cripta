@@ -15,7 +15,8 @@ permissions:
   contents: read
 jobs:
   disk-audit-postgres:
-    runs-on: ubuntu-latest
+    # Native PG16 package and systemd255 match the production generation.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
