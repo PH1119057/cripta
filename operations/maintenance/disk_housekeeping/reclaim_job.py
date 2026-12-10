@@ -72,8 +72,11 @@ def installed(path: Path) -> None:
 
 
 def load_request(path: Path) -> dict:
-    protected_directory(REQUEST.parent)
-    value = protected_json(REQUEST)
+    R.settings()  # actual root:cripta config parent
+    return validate_request(path, protected_json(REQUEST), fresh=True)
+
+
+def validate_request(path: Path, value: dict, *, fresh: bool) -> dict:
     E.need(set(value) == {'owner', 'request_id', 'release', 'target', 'not_after_utc',
                           'review', 'dependencies', 'peak_review'}
            and value['owner'] == OWNER and value['release'] == path.name
@@ -84,7 +87,8 @@ def load_request(path: Path) -> dict:
     target = E.HeapTarget(**value['target'])
     key = F.WindowKey(value['request_id'], path.name, target, B.digest(value['review']),
                       B.digest(value), value['not_after_utc'])
-    key.validate(now=datetime.now(UTC))
+    if fresh:
+        key.validate(now=datetime.now(UTC))
     E.need(target.relation == A.HEAP_RELATION and target.current_bytes <= S.GIB
            and all(type(x) is int and x > 0 for x in (
                target.table_oid, target.relfilenode, target.current_bytes)),
@@ -254,6 +258,133 @@ class Providers:
         return self.pause
 
 
+def record(path: Path, value: dict) -> None:
+    F.write_once(path, json.dumps(value, sort_keys=True).encode())
+
+
+def no_native_workers() -> None:
+    listing = F.command('list-units', 'cripta-disk-reclaim-worker-*',
+                        'cripta-disk-reclaim-capture-*', 'cripta-disk-reclaim-signed-*',
+                        'cripta-backup-restore-*', '--type=service', '--all',
+                        '--no-legend', '--plain', '--no-pager')
+    for line in listing.splitlines():
+        E.need(F.quiet(N.show(line.split()[0])), 'HEAP_JOB_NATIVE_WORKER_PRESENT')
+
+
+def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
+                  start: tuple[S.Volume, S.Volume], result: dict | None) -> dict:
+    """Persist independent DB outcome before restoring any consumer."""
+    rid = request['request_id']
+    history = ROOT/'history'
+    pending = journal.pending()
+    E.need(pending in ((), (rid,)), 'HEAP_JOB_OTHER_PENDING')
+    no_native_workers()
+    outcome_path = history/('outcome-'+rid+'.json')
+    observation_path = history/('observation-'+rid+'.json')
+    if os.path.lexists(outcome_path):
+        evidence = protected_json(outcome_path)
+        E.need(evidence['request_sha256'] == B.digest(request)
+               and evidence['request_id'] == rid, 'HEAP_JOB_OUTCOME_DRIFT')
+        if pending:
+            journal.seal_reconciled(rid, evidence['observation'], B.digest(evidence))
+        return evidence
+    observation = None
+    if pending:
+        intent = journal.intent(rid)
+        if os.path.lexists(observation_path):
+            saved = protected_json(observation_path)
+            E.need(saved['intent_sha256'] == B.digest(intent)
+                   and saved['request_sha256'] == B.digest(request),
+                   'HEAP_JOB_OBSERVATION_DRIFT')
+        else:
+            E.need(os.path.lexists(window.marker) and not os.path.lexists(window.terminal),
+                   'HEAP_JOB_FROZEN_OUTCOME_REQUIRED')
+            window.original = protected_json(window.record)['before']
+            window.check()
+            observed = N.run_read_only(path, {
+                'release': path.name, 'action': 'observe', 'target': request['target'],
+                'baseline': intent['baseline']})
+            E.need(observed['status'] in ('ORIGINAL_IDENTITY_OBSERVED',
+                   'REWRITE_IDENTITY_OBSERVED'), 'HEAP_JOB_PRESERVATION_UNKNOWN')
+            saved = {'intent_sha256': B.digest(intent), 'request_sha256': B.digest(request),
+                     'observation': observed, 'volumes': [asdict(v) for v in S.read_volumes()],
+                     'worker_result': result}
+            record(observation_path, saved)
+        observation = saved['observation']
+        after = [S.Volume(**v) for v in saved['volumes']]
+        result = saved['worker_result']
+    else:
+        after = list(S.read_volumes())
+    recovery = (window.recover() if os.path.lexists(window.marker)
+                or os.path.lexists(window.terminal) else None)
+    E.need(not pending or recovery is not None, 'HEAP_JOB_RECOVERY_MISSING')
+    evidence = {
+        'status': observation['status'] if observation else 'NO_DDL_ATTEMPT',
+        'request_id': rid, 'request_sha256': B.digest(request),
+        'observation': observation, 'worker_result': result, 'service_recovery': recovery,
+        'root_before_bytes': start[0].available_bytes,
+        'root_after_bytes': after[0].available_bytes,
+        'root_delta_bytes': after[0].available_bytes-start[0].available_bytes,
+        'trading_recovery_verified': False, 'runtime_behavior_verified': False,
+    }
+    record(outcome_path, evidence)
+    if pending:
+        journal.seal_reconciled(rid, observation, B.digest(evidence))
+    return evidence
+
+
+def recovery_needed() -> bool:
+    if os.path.lexists(F.ROOT/'active'):
+        return True
+    attempts = ROOT/'attempts'
+    if not attempts.exists():
+        return False
+    with Journal(attempts).locked() as journal:
+        return bool(journal.pending())
+
+
+def recover_existing(path: Path) -> dict:
+    """Resume only the recorded recovery, never DDL, even after expiry."""
+    with A.backup_interlock(), Journal(ROOT/'attempts').locked() as journal:
+        installed(path)
+        pending = journal.pending()
+        history = ROOT/'history'
+        if pending:
+            E.need(len(pending) == 1, 'HEAP_JOB_OTHER_PENDING')
+            candidates = [history/('request-'+pending[0]+'.json')]
+        else:
+            marker = F.read_exact(F.ROOT/'active', 0o600).decode('ascii')
+            candidates = [file for file in history.glob('request-*.json')
+                          if B.digest(protected_json(file)['request']) == marker]
+            E.need(len(candidates) == 1, 'HEAP_JOB_RECOVERY_REQUEST')
+        saved = protected_json(candidates[0])
+        request = validate_request(path, saved['request'], fresh=False)
+        key = F.WindowKey(request['request_id'], path.name, E.HeapTarget(**request['target']),
+                          B.digest(request['review']), B.digest(request), request['not_after_utc'])
+        window = F.Window(key, request['review'])
+        start = [S.Volume(**row) for row in saved['volumes']]
+        E.need(len(start) == 2, 'HEAP_JOB_RECOVERY_VOLUME')
+        evidence = finish_window(path, request, window, journal, (start[0], start[1]), None)
+        return {'status': 'RECOVERY_RECONCILED_NO_DDL_RETRY', 'outcome': evidence['status'],
+                'request_id': request['request_id'], 'trading_recovery_verified': False}
+
+
+def preview(path: Path) -> dict:
+    """No request: read-only first invocation of the installed manual service."""
+    with A.backup_interlock():
+        installed(path)
+        listing = F.command('list-units', 'cripta-*', '--type=service,timer', '--all',
+                            '--no-legend', '--plain', '--no-pager')
+        names = {line.split()[0] for line in listing.splitlines()
+                 if len(line.split()) >= 4 and line.split()[2] not in ('inactive', 'failed')}
+        names.update(F.REQUIRED)
+        names.update(PRIVATE_UNITS)
+        names.discard(N.PARENT)
+        return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
+                'units': {unit: unit_identity(unit) for unit in sorted(names)},
+                'diagnostics': inspect(path)}
+
+
 def execute(path: Path, request: dict) -> dict:
     target = E.HeapTarget(**request['target'])
     rid = request['request_id']
@@ -268,7 +399,7 @@ def execute(path: Path, request: dict) -> dict:
     window = F.Window(key, request['review'])
     cfg, policy = R.settings()
     result = None
-    observation = None
+    evidence: dict = {}
     pause: dict = {}
     with A.backup_interlock(), Journal(journal_root).locked() as journal:
         installed(path)
@@ -280,6 +411,8 @@ def execute(path: Path, request: dict) -> dict:
         verify_review(request)
         screen_for(inspect(path), target, cfg, policy)
         start = S.read_volumes()
+        record(history/('request-'+rid+'.json'), {
+            'request': request, 'volumes': [asdict(v) for v in start]})
 
         def pre_pause():
             # Existing system disarmed; no new financial gate writer.
@@ -321,33 +454,10 @@ def execute(path: Path, request: dict) -> dict:
             # Never repeat DDL; reconcile actual PostgreSQL identity below.
             pass
         finally:
-            # A lost DDL result is independently observed before any restart.
-            pending = journal.pending()
-            observation = None
-            if pending:
-                E.need(pending == (rid,), 'HEAP_JOB_OTHER_PENDING')
-                observation = N.run_read_only(path, {
-                    'release': path.name, 'action': 'observe', 'target': asdict(target),
-                    'baseline': journal.intent(rid)['baseline']})
-                E.need(observation['status'] in ('ORIGINAL_IDENTITY_OBSERVED',
-                       'REWRITE_IDENTITY_OBSERVED'), 'HEAP_JOB_PRESERVATION_UNKNOWN')
-            after = S.read_volumes()
-            recovery = window.recover() if os.path.lexists(window.marker) else None
-            if observation is not None:
-                # Technical acceptance and trading readiness are separate.
-                evidence = {'status': observation['status'], 'observation': observation,
-                            'worker_result': result, 'service_recovery': recovery,
-                            'root_before_bytes': start[0].available_bytes,
-                            'root_after_bytes': after[0].available_bytes,
-                            'root_delta_bytes': after[0].available_bytes-start[0].available_bytes,
-                            'trading_recovery_verified': False, 'runtime_behavior_verified': False}
-                E.need(recovery is not None, 'HEAP_JOB_RECOVERY_MISSING')
-                F.write_once(history/('outcome-'+rid+'.json'),
-                             json.dumps(evidence, sort_keys=True).encode())
-                journal.seal_reconciled(rid, observation, B.digest(evidence))
-    E.need(observation is not None, 'HEAP_JOB_RESULT_MISSING')
+            evidence = finish_window(path, request, window, journal, start, result)
+    E.need(evidence['status'] != 'NO_DDL_ATTEMPT', 'HEAP_JOB_RESULT_MISSING')
     return {'status': ('REWRITE_TECHNICAL_RECOVERY_RECORDED'
-                       if observation['status'] == 'REWRITE_IDENTITY_OBSERVED'
+                       if evidence['status'] == 'REWRITE_IDENTITY_OBSERVED'
                        else 'ORIGINAL_IDENTITY_RECONCILED_NO_REWRITE'), 'request_id': rid,
             'outcome': 'outcome-'+rid+'.json', 'trading_recovery_verified': False}
 
@@ -356,8 +466,12 @@ def main() -> int:
     E.need(sys.argv == [sys.argv[0]], 'HEAP_JOB_NO_ARGUMENTS')
     path = Path(__file__).resolve(strict=True).parents[3]
     installed(path)
-    request = load_request(path)
-    result = execute(path, request)
+    if recovery_needed():
+        result = recover_existing(path)
+    elif not os.path.lexists(REQUEST):
+        result = preview(path)
+    else:
+        result = execute(path, load_request(path))
     print(json.dumps(result, sort_keys=True))
     return 0
 

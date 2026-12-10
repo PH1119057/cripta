@@ -279,10 +279,22 @@ class Window:
         value = json.loads(read_exact(self.record, 0o600))
         E.need(value['authorization_sha256'] == self.a.sha256
                and set(value['before']) == set(self.units)
-               and not os.path.lexists(self.terminal)
-               and read_exact(self.marker, 0o600) == self.a.sha256.encode(),
+               and (not os.path.lexists(self.marker) or
+                    read_exact(self.marker, 0o600) == self.a.sha256.encode()),
                'HEAP_FENCE_RECOVERY_IDENTITY')
         self.original = value['before']
+        if os.path.lexists(self.terminal):
+            receipt = json.loads(read_exact(self.terminal, 0o600))
+            E.need(receipt['authorization_sha256'] == self.a.sha256
+                   and receipt['status'] == 'ORIGINAL_UNIT_LIVENESS_RESTORED'
+                   and set(receipt['after']) == set(self.units)
+                   and not any(os.path.lexists(self.dropin(u)) for u in self.units),
+                   'HEAP_FENCE_TERMINAL_DRIFT')
+            if os.path.lexists(self.marker):
+                self.marker.unlink()
+                sync(ROOT)
+            return receipt
+        E.need(os.path.lexists(self.marker), 'HEAP_FENCE_MARKER_REQUIRED')
         # Preflight all still-present files before removing any. A partial
         # acquisition/recovery is allowed, but not a foreign replacement.
         for unit in self.units:
