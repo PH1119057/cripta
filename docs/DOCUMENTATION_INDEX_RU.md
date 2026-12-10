@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.79
-**Дата:** 2026-12-06
+**Версия:** 3.80
+**Дата:** 2026-12-10
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -832,6 +832,21 @@ One owner-approved changeset: four docs, README, AGENTS, exact UI template and
 `tests/test_project_governance_contract.py` via DEV §50.2 cross-contour review;
 no new Source file, runtime/code/CI enforcement, SentinelX config, production,
 architecture, DB permission or LIVE changes. UI sync separately verified per §17.10.
+
+## 17.15 CORE component independence roadmap — OWNER DECISION 2026-12-10 (#849 / #865)
+
+Canonical process owner: DEVELOPMENT_RELEASE §50.7.2. Owner-facing
+checklist, measured per-pass self-assessment, verified durable checkpoint
+and cross-chat resume: META §17.7, DEV §50.4. Existing tracker Issue #865;
+PR A #968 and subsequent PR B only after PR A acceptance per DEV §50.6.1.
+This is the ordered remaining CORE task, not the historical #470 R00–R14
+roadmap, not architecture/financial authorization. MAINTENANCE/disk and
+RESEARCH are explicitly outside its scope. ARCH §50.1–50.1.1, DEV §50.6.1,
+§50.7.1, §59.7 and existing safety gates remain unchanged. No new active
+Source file, route, bootstrap requirement or runtime implementation.
+Current META mandatory full-read discovers the roadmap in every new chat;
+11 Source files remain. Checkpoint comments are evidence, not a competing
+canonical file.
 
 # 18. Observation contour / capability-conservation revision — 2026-10-02
 
