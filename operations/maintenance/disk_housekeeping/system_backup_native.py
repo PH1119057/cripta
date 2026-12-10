@@ -183,7 +183,7 @@ class NativeTarget:
 
     def identity(self) -> tuple[int, str, bool]:
         data = json.loads(self.run(self.psql('postgres',
-            "SELECT json_build_array(oid,rolname,rolsuper,current_setting('data_directory'),"
+            "SELECT json_build_array(oid::bigint,rolname,rolsuper,current_setting('data_directory'),"
             "current_setting('port')::int,current_setting('server_version_num')::int,"
             "inet_server_addr() IS NULL) FROM pg_roles WHERE oid=10")))
         B.need(data[3] == str(self.scratch/'data') and data[4] == PORT
@@ -242,7 +242,7 @@ def source_identity() -> tuple[tuple[int, str, bool], str, str]:
         "current_setting('transaction_read_only'),pg_is_in_recovery(),"
         "current_setting('server_version_num')::int,"
         "(SELECT jsonb_agg(spcname ORDER BY spcname) FROM pg_tablespace),"
-        "(SELECT json_build_array(oid,rolname,rolsuper) FROM pg_roles WHERE oid=10))"))
+        "(SELECT json_build_array(oid::bigint,rolname,rolsuper) FROM pg_roles WHERE oid=10))"))
     B.need(data[:4] == ['postgres', 'cripta', 'on', False]
            and 160000 <= data[4] < 170000 and data[5] == ['pg_default', 'pg_global']
            and data[6] == [10, 'postgres', True], 'BACKUP_SOURCE_IDENTITY')
