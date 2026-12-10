@@ -2143,6 +2143,153 @@ def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
         )
 
 
+@pytest.mark.parametrize("case", [
+    "fresh", "first_intent_running", "first_verified", "two_verified",
+    "complete", "intent_unknown", "unrecorded", "identity_drift", "wrong_order",
+    "wrong_direction", "duplicate", "foreign",
+])
+def test_private_member_start_ledger(case):
+    members = (*stage._private_units(), stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit)
+    current = dict.fromkeys(members)
+    events, commands, records = [], [], []
+    identities = {unit: {"pid": 100+i, "ticks": str(i)} for i, unit in enumerate(members)}
+
+    def intent(unit, new=True):
+        return {"phase": "PRIVATE_MEMBER_START_INTENT", "unit": unit, "candidate": new}
+
+    def verified(unit):
+        return {"phase": "PRIVATE_MEMBER_START_VERIFIED", "unit": unit,
+                "candidate": True, "identity": identities[unit]}
+
+    if case in ("first_intent_running", "intent_unknown"):
+        events.append(intent(members[0]))
+        if case == "first_intent_running":
+            current[members[0]] = identities[members[0]]
+    if case in ("first_verified", "two_verified", "complete", "identity_drift", "duplicate"):
+        count = {"two_verified": 2, "complete": 3}.get(case, 1)
+        for unit in members[:count]:
+            events.extend((intent(unit), verified(unit)))
+            current[unit] = identities[unit]
+        if case == "identity_drift":
+            current[members[0]] = {"pid": 999}
+        if case == "duplicate":
+            events.append(intent(members[0]))
+    if case == "unrecorded":
+        current[members[-1]] = identities[members[-1]]
+    if case == "wrong_order":
+        events.append(intent(members[1]))
+    if case == "wrong_direction":
+        events.append(intent(members[0], False))
+    if case == "foreign":
+        events.append(intent("foreign.service"))
+
+    def start(unit):
+        assert current[unit] is None
+        commands.append(unit)
+        current[unit] = identities[unit]
+
+    def run():
+        stage._private_start_members(
+            events, new=True, members=members, observe=current.get, guard=lambda: None,
+            start=start, record=lambda phase, **fields: records.append((phase, fields)),
+        )
+
+    if case in ("intent_unknown", "unrecorded", "identity_drift", "wrong_order",
+                "wrong_direction", "duplicate", "foreign"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_"):
+            run()
+        assert commands == records == []
+    else:
+        run()
+        skip = {"fresh": 0, "first_intent_running": 1, "first_verified": 1,
+                "two_verified": 2, "complete": 3}[case]
+        assert commands == list(members[skip:])
+        assert current == identities
+
+
+@pytest.mark.parametrize("new,phase,selected,stale,blocked", [
+    (True, "STOP_INTENT", 0, True, False),
+    (True, "BINDING_INTENT", 1, True, False),
+    (True, "BINDING_INTENT", 2, True, False),
+    (True, "RELOAD_INTENT", 2, False, False),
+    (False, "STOP_INTENT", 1, True, False),
+    (False, "BINDING_INTENT", 2, True, False),
+    (False, "RELOAD_INTENT", 2, False, False),
+    (True, "STOP_INTENT", 1, True, True),
+    (True, "RELOAD_INTENT", 1, True, True),
+])
+def test_private_continue_stopped_never_repeats_completed_operations(
+    new, phase, selected, stale, blocked,
+):
+    units = stage._private_units()
+    chosen, other = dict.fromkeys(units, b"selected"), dict.fromkeys(units, b"other")
+    current = {u: chosen[u] if i < selected else other[u] for i, u in enumerate(units)}
+    commands, records = [], []
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+
+    def switch():
+        commands.append("binding")
+        current.update(chosen)
+
+    def reload():
+        nonlocal stale
+        commands.append("reload")
+        stale = False
+
+    def manager():
+        assert not stale and current == chosen
+
+    def run():
+        stage._private_continue_stopped(
+            phase=prefix + phase, new=new, stopped=lambda: None, guard=lambda: None,
+            read_bindings=current.copy, chosen=chosen, other=other, switch=switch,
+            reload_needed=lambda: stale, reload=reload, verify_manager=manager,
+            record=lambda p: records.append(p),
+        )
+
+    if blocked:
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_"):
+            run()
+        assert commands == records == []
+    else:
+        run()
+        assert "stop" not in commands
+        assert records[-1] == prefix + "START_INTENT"
+        assert commands.count("binding") == int(selected < 2)
+        assert commands.count("reload") == int(phase != "RELOAD_INTENT")
+
+
+def test_private_continue_stopped_rejects_partial_stop():
+    units = stage._private_units()
+    commands = []
+
+    def stopped():
+        raise RuntimeError("SUCCESSOR_PRIVATE_STOP_UNKNOWN")
+
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_UNKNOWN"):
+        stage._private_continue_stopped(
+            phase="DEPLOY_STOP_INTENT", new=True, stopped=stopped, guard=lambda: None,
+            read_bindings=lambda: dict.fromkeys(units, b"old"),
+            chosen=dict.fromkeys(units, b"new"), other=dict.fromkeys(units, b"old"),
+            switch=lambda: commands.append("binding"), reload_needed=lambda: True,
+            reload=lambda: commands.append("reload"), verify_manager=lambda: None,
+            record=lambda p: commands.append(p),
+        )
+    assert commands == []
+
+
+def test_private_manager_command_requires_exact_effective_argv_and_cwd():
+    raw = (
+        b"[Service]\nWorkingDirectory=/sealed\nExecStart=\n"
+        b"ExecStart=/bin/python -B /sealed/main.py\n"
+    )
+    fields = {"WorkingDirectory": "/sealed",
+              "ExecStart": "{ path=/bin/python ; argv[]=/bin/python -B /sealed/main.py ; }"}
+    assert stage._private_manager_command(raw, fields)
+    assert not stage._private_manager_command(raw, {**fields, "WorkingDirectory": "/other"})
+    assert not stage._private_manager_command(raw, {**fields, "ExecStart": "wrong"})
+
+
 @pytest.mark.parametrize("marker_state,events_suffix,new,expected", [
     ("old", [], True, (False, False)),
     ("old", ["intent"], True, (True, False)),

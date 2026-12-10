@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.35 · 2026-12-10
+**Версия:** 2.36 · 2026-12-11
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2360,6 +2360,99 @@ backup/cold evidence appropriate to that data class.
 
 All normal actor/path/DB-role, backup, release, service and LIVE-arm rules in
 this document still apply. Migration/deploy never re-arms LIVE automatically.
+
+#### 48.3.1 PostgreSQL native lifecycle, exceptional R12 and two FULL modes — OWNER DECISION 2026-12-11 (#642)
+
+ARCH §61.7 owns storage lifecycle. Ordinary AUTOVACUUM/VACUUM, bounded retention
+and safe partition retirement are normal independent maintenance: schedule
+diagnostics, policy evaluation, bounded cleanup and autovacuum, never an
+unconditional VACUUM FULL. No trading inventory/FLAT precondition for ordinary
+technical operations, consistent with §44.1. Keep financial/causal protection
+and exact actor/lock/recovery rules. FULL is a targeted relation rewrite, not
+a default whole-database procedure. The existing maintenance owner implements
+one reusable rail with distinct diagnostics, admission, execution, reconciliation
+and recovery; source/install/authorization/actual result remain separate.
+
+**Default capacity policy (owner-approved 2026-12-11):** System SSD trigger
+80% used, target 70%; minimum expected net physical benefit 5% of measured
+filesystem capacity across the eligible batch (not 5% of a table, and not
+an asserted guaranteed reclaim). Measure actual filesystem capacity/available
+bytes consistently, relation heap/TOAST/index bytes, internal reusable space,
+growth, WAL, locks and last verified rewrite/result. Evaluate whether normal
+reuse will avoid growth; no-op if unjustified. The batch threshold is not
+a requirement that each individual relation yield 5%. Retain exact per-table
+results. Hysteresis avoids churn; a diagnosed need may be reviewed independently
+in an owner-requested/manual or current one-time recovery operation. No
+fixed recurring FULL calendar or invented minimum interval.
+
+**AUTOMATIC FULL:** trigger only on justified need and independently verified
+safe window, not on timer alone. Existing control/Entry owner first inhibits
+new admission and drains in-flight activity; obtain fresh exact MAIN/SUB
+Exchange inventory proving no positions, orders or unresolved commands,
+including local pending/ambiguous execution; recheck after inhibition to
+avoid the race. Unknown inventory is not FLAT. Quiesce only proven conflicting
+writers/readers/timers; keep unrelated services and private signed read
+capability when possible. A scheduler may defer/re-evaluate when window
+absent; no forced close/cancel, no new ARM.
+
+**MANUAL FULL:** an explicit authenticated owner/administrator request chooses
+the exact scope and is not conditioned on FLAT/no orders. An OPEN position
+does not by itself block technical maintenance. Apply TC §4.19.4 for
+position protection, planned pause of dynamic Exit if necessary, warning and
+Exchange-authoritative recovery. No forced close/cancel, order submission
+or modification, silent permission/ARM changes. Owner accepts the bounded
+technical pause, not unknown/unprotected exposure or loss of data. Administrator
+authority must be actual authenticated and authorized, not a CLI label.
+If protection is uncertain, keep required protection owner available and
+select nonconflicting scope or resolve the actual safety gap; do not invent
+a blanket technical inventory gate under another name.
+
+**Current one-time R12 (Issue #642):** explicit owner approval 2026-12-11
+to complete physical cleanup of accumulated bloat after this canon is
+published, accepting necessary temporary service downtime or accidental
+service failure as a recoverable event, not a standalone release blocker.
+Warn owner before stopping affected internal trading services (exact scope
+and expected operational impact); no repeated generic confirmation for
+this bounded operation. No unrelated shutdown, no permission to ignore
+actual risk or waive recovery/actor/Exchange protection gates. Preserve
+the existing PR #1086 work and reconcile its admission with this contract.
+Perform exact relation-by-relation selection, not indiscriminate database
+FULL. This owner exception is limited to current R12, not future automatic jobs.
+
+**Common execution sequence:** current GitHub/main + installed actor/source,
+exact current relation/OID/physical bytes, data class/consumer/FK/trigger and
+protected scope, independently verified appropriate recovery path on separate
+volume, sufficient peak rewrite+index/WAL/sort/other growth headroom,
+bounded lock/statement limits, actual conflicting actor exclusion. Use
+existing proven immutable backup/restore receipts where their exact bytes,
+scope, recovery capability and compatibility remain valid; verify only the
+new/current affected evidence needed to close a gap. Physical-only rewrite
+does not change logical rows: prove current scope/linked rows/catalog and
+appropriate tested recovery, independently of unrelated mutable inventory;
+do not demand a repeated whole-db restore solely because current timestamps
+advance. If the prior archive does not cover necessary current irreplaceable
+data, obtain the missing scoped checkpoint; preserve full-cluster gates
+for DEV §49 and destructive/wide changes under ARCH §61.2.1.
+Do not claim an old scoped proof covers new/different data or treat a
+logical compact scratch rewrite as measured worst-case production peak.
+
+Acquire actual maintenance/deployment exclusion; inhibit new Entry via its
+owner if required, drain conflicting jobs naturally, fence reviewed service
+starts where needed, record original state before mutation. PostgreSQL 16
+actual postgres actor, one relation per attempt, durable intent before
+DDL, sampled space/lock guard, bounded cancellation of own SQL. After each
+rewrite verify logical row/linked/catalog preservation, relation/DB/PGDATA/WAL
+and filesystem before/after separately; restore affected service state and
+verify behavior, then reconcile trading owners per TC §4.19.4 / §45.
+Unknown outcome means reconcile before any retry. Failures pause the affected
+scope, not unrelated work; preserve journal, archive and current protection.
+No blanket DROP, CASCADE, fsync disabling, PGDATA manipulation, or hidden
+financial mutation. Keep ARCH §48.3 seven-day stability acceptance.
+
+Partition schema/consumer migrations belong to CORE/cross-contour per
+§50.1, with additive tested migration, parity, rollback and release.
+This documentation establishes policy, not an installed coordinator,
+verified production job or authorization to bypass existing security gates.
 
 ## 49. One-time emergency PostgreSQL System SSD recovery — OWNER DECISION 2026-10-18
 

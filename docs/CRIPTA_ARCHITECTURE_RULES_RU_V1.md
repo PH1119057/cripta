@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.19
-**Дата:** 2026-12-09
+**Версия:** 3.20
+**Дата:** 2026-12-11
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -2401,3 +2401,63 @@ Guard rails for this **new single-relation scope**:
    publicTrade source tapes, nor permission for wider PGDATA/cluster changes
    or LIVE/trading-service restart. All ordinary scoped and full-cluster
    gates continue outside this one exact table.
+
+### 61.7 Native PostgreSQL lifecycle and bounded physical maintenance — OWNER DECISION 2026-12-11 (#642)
+
+Разделяет разовое устранение накопленного physical bloat (R12) и постоянное
+штатное обслуживание. §§48–48.4 и §61.1 сохраняют классы, provenance, сроки,
+обязательства и ownership; §§61.4–61.6 остаются историческими exact
+однотабличными разрешениями, не шаблоном ежедневного обслуживания.
+Процесс исполнения и пороги принадлежат DEV §48.3.1, торговая пауза/возврат
+— TC §4.19.4, consumer lifecycle — OBS §7.10.6.
+
+- PostgreSQL native RANGE partitioning — предпочтительная организация
+  больших time-bounded append-only data families, где доказана совместимость
+  PK/unique/FK/index, late arrivals, current consumer window и causal pins.
+  Не назначать произвольный TTL защищённым данным. Для mutable current state
+  использовать bounded generations/current pointer и tuned ordinary AUTOVACUUM;
+  не превращать всё подряд в секционированные таблицы.
+- Producer пишет один canonical fact; consumer получает те же необходимые
+  facts через совместимый contract. Не копировать каждую просроченную строку
+  в другую PostgreSQL таблицу лишь ради последующего DELETE. Scheduler,
+  а не row trigger, оценивает истечение срока. Будущие секции создаются
+  заранее, предусмотрены late arrivals и bounded recovery.
+- Owner данных/consumer contract классифицирует целую секцию по exact
+  interval, remaining obligations, durable references, pins, recovery
+  class и required archive proof. Maintenance исполняет только конкретный
+  разрешённый lifecycle; не решает самостоятельно экономику Strategy,
+  не удаляет current generation, unresolved commands, open-position/Exit
+  evidence, original native causal facts либо irreplaceable audit.
+- Для полностью eligible секции применять native DETACH PARTITION
+  CONCURRENTLY там, где PostgreSQL 16 и actual FK/default-partition/locking
+  contract это допускают; затем DROP именно отсоединённой секции после
+  повторной проверки identity и отсутствия obligations. При невозможности
+  безопасного detach — bounded alternative or defer, no CASCADE.
+  DROP удаляет физические файлы секции; обычный VACUUM переиспользует место,
+  VACUUM FULL переписывает конкретную relation и требует exclusive lock.
+- Штатные bounded retention/partition maintenance/autovacuum независимы
+  от MAIN/SUB inventory и не требуют остановки торговых служб, signed FLAT
+  или повторного полного restore для каждого цикла. Proof depends on
+  actual data class and affected scope; existing financial/causal retention,
+  actor, backup/rollback, lock and preservation gates remain.
+- Migration to partitioned storage is a separate tested CORE/cross-contour
+  schema/consumer change, not a maintenance utility side effect.
+  Preserve original logical identities/row lineage, constraints and
+  consumer parity; prove capacity and rollback before cutover.
+  Exact relation candidates (not approved schema or TTL): market source
+  seconds/minutes/native events, snapshots, publications; review generations
+  and mode states separately. No new tables, schema mutation or deletion
+  is authorized by publication of this section alone.
+
+Current R12 is one bounded physical-only repair of accumulated bloat under
+DEV §48.3.1. Existing independently verified immutable restore evidence is
+reused while valid for the affected scope; prove current affected logical
+content and recovery coverage, not equality of unrelated continually changing
+tables. Do not repeat whole database/server restore by calendar, chat or
+advisory refresh. §61.2.1 still protects irreplaceable/current P90 facts:
+for a physical-only rewrite the new DEV §48.3.1 scoped recovery rule applies
+only with demonstrated affected-scope recoverability and logical preservation.
+It does not waive full recovery proof where the actual operation changes
+or deletes protected facts, performs a wide cluster rewrite or DEV §49
+cold-copy/rebuild. No existing financial/Exchange safety or ARM gate is
+relaxed. Seven-day storage stability remains required under §48.3.

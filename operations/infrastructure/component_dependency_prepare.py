@@ -6349,16 +6349,13 @@ def _private_successor_inputs(
                              files, previous, candidate, verify_prior)
 
 
-def _private_selected_entry(
-    dependency: Path, account: str, connector: str, *, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
-) -> str:
-    from component_release_host import _protected, _unit
+def _private_entry_artifact(
+    dependency: Path, commit: str, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    """Verify the fixed SUB artifact even while its process is stopped."""
+    from component_release_host import _protected
 
-    _need(account == _TRADING_SUB, "SUCCESSOR_PRIVATE_DEPENDENT_SCOPE")
     owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
-    row = _entry_db(dependency, account)
-    commit = row.get("release_commit")
     _need(isinstance(commit, str) and re.fullmatch(r"[a-f0-9]{40}", commit) is not None,
           "SUCCESSOR_PRIVATE_DEPENDENT_COMMIT")
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
@@ -6380,6 +6377,22 @@ def _private_selected_entry(
     _sealed_successor_files(root, {**files, owner.entry: entry,
                                   "COMPONENT_MANIFEST.json": manifest,
                                   "INSTALLED_COMMIT": (commit + "\n").encode("ascii")})
+    return unit
+
+
+def _private_selected_entry(
+    dependency: Path, account: str, connector: str, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> str:
+    from component_release_host import _unit
+
+    _need(account == _TRADING_SUB, "SUCCESSOR_PRIVATE_DEPENDENT_SCOPE")
+    owner = _TRADING_ENTRY_OWNERS["ENTRY_SUB"]
+    row = _entry_db(dependency, account)
+    commit = row.get("release_commit")
+    _need(isinstance(commit, str), "SUCCESSOR_PRIVATE_DEPENDENT_COMMIT")
+    _private_entry_artifact(dependency, commit, reviewed_main=reviewed_main, git_bytes=git_bytes)
+    root = _COMPONENTS / owner.root_name / "releases" / commit
     pid = int(_unit(owner.unit)["MainPID"])
     _need(pid > 0, "SUCCESSOR_PRIVATE_DEPENDENT_PROCESS")
     dep.verify_loaded(dependency, pid)
@@ -6459,6 +6472,173 @@ def _activate_private_successor_locked(
         dependency=dependency, successor=package, preparation=receipt, prepared_pids=pids,
         compatibility_check=compatibility_check,
     )
+
+
+_PRIVATE_MEMBER_PHASES = frozenset({"PRIVATE_MEMBER_START_INTENT",
+                                    "PRIVATE_MEMBER_START_VERIFIED"})
+
+
+def _private_start_members(
+    events: list[dict[str, Any]], *, new: bool, members: tuple[str, ...],
+    observe: Callable[[str], dict[str, Any] | None], guard: Callable[[], None],
+    start: Callable[[str], None], record: Callable[..., None],
+) -> None:
+    """Resume a strict member prefix; an uncertain start is NEVER reissued."""
+    _need(members == (*_private_units(), _TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit),
+          "SUCCESSOR_PRIVATE_MEMBER_SCOPE")
+    complete: dict[str, dict[str, Any]] = {}
+    pending: str | None = None
+    for row in events:
+        _need(len(complete) < len(members), "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
+        unit = members[len(complete)]
+        _need(row.get("unit") == unit and row.get("candidate") is new,
+              "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
+        if pending is None:
+            _need(row.get("phase") == "PRIVATE_MEMBER_START_INTENT",
+                  "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
+            pending = unit
+        else:
+            identity = row.get("identity")
+            _need(row.get("phase") == "PRIVATE_MEMBER_START_VERIFIED"
+                  and isinstance(identity, dict) and type(identity.get("pid")) is int
+                  and identity["pid"] > 0, "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
+            complete[unit] = identity
+            pending = None
+
+    def snapshot() -> dict[str, dict[str, Any] | None]:
+        guard()
+        states = {unit: observe(unit) for unit in members}
+        _need(all(states[unit] == identity for unit, identity in complete.items()),
+              "SUCCESSOR_PRIVATE_MEMBER_IDENTITY_DRIFT")
+        _need(pending is None or states[pending] is not None,
+              "SUCCESSOR_PRIVATE_MEMBER_START_UNKNOWN")
+        _need(all(states[unit] is None for unit in members
+                  if unit not in complete and unit != pending),
+              "SUCCESSOR_PRIVATE_MEMBER_UNRECORDED_START")
+        return states
+
+    initial = snapshot()
+    if pending is not None:
+        identity = initial[pending]
+        assert identity is not None
+        record("PRIVATE_MEMBER_START_VERIFIED", unit=pending, candidate=new, identity=identity)
+        complete[pending] = identity
+        pending = None
+    for unit in members[len(complete):]:
+        snapshot()
+        record("PRIVATE_MEMBER_START_INTENT", unit=unit, candidate=new)
+        start(unit)
+        guard()
+        identity = observe(unit)
+        _need(identity is not None, "SUCCESSOR_PRIVATE_MEMBER_START_UNKNOWN")
+        assert identity is not None
+        record("PRIVATE_MEMBER_START_VERIFIED", unit=unit, candidate=new, identity=identity)
+        complete[unit] = identity
+    snapshot()
+
+
+def _private_resume_start_route(events: list[dict[str, Any]]) -> tuple[bool, str] | None:
+    """Select only the exact early transaction prefix, never an unknown failure."""
+    # Member records belong strictly to one contiguous START_INTENT window.
+    active: bool | None = None
+    for row in events:
+        phase = row["phase"]
+        if phase in _PRIVATE_MEMBER_PHASES:
+            _need(active is not None and row.get("candidate") is active,
+                  "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
+        elif phase == "DEPLOY_START_INTENT":
+            active = True
+        elif phase == "ROLLBACK_START_INTENT":
+            active = False
+        else:
+            active = None
+    common = [row["phase"] for row in events if row["phase"] not in _PRIVATE_MEMBER_PHASES]
+    forward = ["ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+               "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT"]
+    if 3 <= len(common) <= len(forward) and common == forward[:len(common)]:
+        return True, common[-1]
+    failures = [i for i, phase in enumerate(common) if phase.startswith("COMPONENT_FAILURE_CAUSE:")]
+    if len(failures) == 1:
+        cut = failures[0]
+        tail = ["COMPONENT_FAILURE_RECONCILED", "ROLLBACK_STOP_INTENT",
+                "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT"]
+        prefix = forward + ["DEPLOY_IDENTITY_VERIFIED", "DEPLOY_SCOPE_VERIFIED",
+                            "COMPONENT_RUNTIME_ACCEPTANCE_PENDING"]
+        suffix = common[cut+1:]
+        if (3 <= cut <= len(prefix) and common[:cut] == prefix[:cut]
+                and 2 <= len(suffix) <= len(tail) and suffix == tail[:len(suffix)]):
+            return False, common[-1]
+    return None
+
+
+def _private_member_configs() -> dict[str, Any]:
+    """Seal every unchanged base unit/config; only two reviewed drop-ins may change."""
+    import component_release_host as host
+    from component_release_runtime import SystemdComponentBindings
+
+    units = _private_units()
+    dependent = _TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit
+    configs = {}
+    for unit in (*units, dependent):
+        row = host._neighbor_unit(unit)
+        hashes = dict(row["config_sha256"])
+        if unit in units:
+            path = str(SystemdComponentBindings._path(unit))
+            _need(path in hashes, "SUCCESSOR_PRIVATE_MEMBER_CONFIG")
+            del hashes[path]
+        configs[unit] = {"fragment": row["FragmentPath"], "dropins": row["DropInPaths"],
+                         "hashes": hashes}
+    return configs
+
+
+def _private_manager_command(raw: bytes, fields: dict[str, str]) -> bool:
+    """Check selected stopped-manager argv and cwd before issuing a start."""
+    lines = raw.decode("ascii").splitlines()
+    commands = [line[10:] for line in lines if line.startswith("ExecStart=") and line[10:]]
+    roots = [line[17:] for line in lines if line.startswith("WorkingDirectory=")]
+    argv = re.findall(r"argv\[\]=(.*?) ;", fields["ExecStart"])
+    return (len(commands) == len(roots) == 1
+            and argv == [commands[0].replace("%i", _TRADING_SUB)]
+            and fields["WorkingDirectory"] == roots[0])
+
+
+def _private_continue_stopped(
+    *, phase: str, new: bool, stopped: Callable[[], None],
+    guard: Callable[[], None], read_bindings: Callable[[], dict[str, bytes | None]],
+    chosen: dict[str, bytes], other: dict[str, bytes],
+    switch: Callable[[], None], reload_needed: Callable[[], bool],
+    reload: Callable[[], None], verify_manager: Callable[[], None], record: Callable[..., None],
+) -> None:
+    """All three members must already be stopped; never repeat a stop command."""
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    _need(phase in (prefix + "STOP_INTENT", prefix + "BINDING_INTENT",
+                    prefix + "RELOAD_INTENT"), "SUCCESSOR_PRIVATE_EARLY_PHASE")
+    guard()
+    stopped()
+    current = read_bindings()
+    _need(set(current) == set(chosen) == set(other)
+          and all(current[u] in (chosen[u], other[u]) for u in chosen),
+          "SUCCESSOR_PRIVATE_EARLY_BINDING_DRIFT")
+    if phase == prefix + "STOP_INTENT":
+        _need(not new or current == other, "SUCCESSOR_PRIVATE_UNRECORDED_BINDING")
+        record(prefix + "BINDING_INTENT")
+    if phase != prefix + "RELOAD_INTENT":
+        if current != chosen:
+            guard()
+            stopped()
+            switch()
+        _need(read_bindings() == chosen, "SUCCESSOR_PRIVATE_EARLY_BINDING_DRIFT")
+        record(prefix + "RELOAD_INTENT")
+    else:
+        _need(current == chosen, "SUCCESSOR_PRIVATE_EARLY_BINDING_DRIFT")
+    guard()
+    stopped()
+    if reload_needed():
+        reload()
+    guard()
+    stopped()
+    verify_manager()
+    record(prefix + "START_INTENT")
 
 
 def _private_resume_marker(
@@ -6573,8 +6753,10 @@ def _resume_private_successor(
     baseline, commit = prior_root.name, root.name
     terminal = events[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED"
     history = events[:-1] if terminal else events
-    extra = frozenset({"PRIVATE_DEPENDENCY_STABILITY_PROVEN", "PRIVATE_RESUME_STABILITY_PROVEN",
-                       "PRIVATE_MARKER_SWITCH_INTENT", "PRIVATE_MARKER_SWITCH_VERIFIED"})
+    extra = _PRIVATE_MEMBER_PHASES | frozenset({
+        "PRIVATE_DEPENDENCY_STABILITY_PROVEN", "PRIVATE_RESUME_STABILITY_PROVEN",
+        "PRIVATE_MARKER_SWITCH_INTENT", "PRIVATE_MARKER_SWITCH_VERIFIED",
+    })
     new = scope_resume_direction(history, supplementary=extra)
     _need(not terminal or not new, "SUCCESSOR_PRIVATE_ROLLBACK_DIRECTION")
     selected, selected_commit = (root, commit) if new else (prior_root, baseline)
@@ -6694,7 +6876,7 @@ def _bind_private_dependency_locked(
     """
     import component_release_host as host
     from component_release_runtime import (
-        SystemdComponentBindings, UnitBinding, transition_component,
+        SystemdComponentBindings, UnitBinding, _JournalUnavailable, transition_component,
     )
 
     source_check()
@@ -6775,11 +6957,30 @@ def _bind_private_dependency_locked(
         journal = state_root / ("successor-activation-" + key + ".jsonl")
         backup = backup_root / ("successor-activation-" + key)
         previous, candidate = successor.previous, successor.candidate
-        # Only the physical SUB restart edge is a required downstream check.
-        health = _entry_db(dependency, _TRADING_SUB)
-        entry_commit = _private_selected_entry(
-            dependency, _TRADING_SUB, health["account_connector_id"],
-            reviewed_main=reviewed_main, git_bytes=git_bytes,
+        # On replay the SUB process may be stopped. Reuse only its sealed
+        # artifact; current health is re-attested after the member starts.
+        if os.path.lexists(journal):
+            host._protected(journal)
+            _need(0 < journal.stat().st_size <= 8 * 1024 * 1024,
+                  "SUCCESSOR_PRIVATE_JOURNAL")
+            journal_raw = journal.read_bytes()
+            first = json.loads(journal_raw.splitlines()[0])
+            host._protected(backup / "manifest.json")
+            checkpoint_raw = (backup / "manifest.json").read_bytes()
+            _need(journal_raw.endswith(b"\n") and first.get("phase") == "ADMISSION"
+                  and first.get("request_sha256") == key
+                  and first.get("reviewed_main") == reviewed_main
+                  and first.get("manifest_sha256") == dep.digest(checkpoint_raw),
+                  "SUCCESSOR_PRIVATE_RESUME_CHECKPOINT")
+            entry_commit = json.loads(checkpoint_raw)["dependent_commit"]
+        else:
+            health = _entry_db(dependency, _TRADING_SUB)
+            entry_commit = _private_selected_entry(
+                dependency, _TRADING_SUB, health["account_connector_id"],
+                reviewed_main=reviewed_main, git_bytes=git_bytes,
+            )
+        entry_unit = _private_entry_artifact(
+            dependency, entry_commit, reviewed_main=reviewed_main, git_bytes=git_bytes,
         )
         entry_root = _COMPONENTS / entry_owner.root_name / "releases" / entry_commit
     timing = host._release_timing(reviewed_main, git_bytes, "PRIVATE_RUNTIME")
@@ -6807,6 +7008,136 @@ def _bind_private_dependency_locked(
             dep.verify_loaded(dependency, identity["pid"])
             observed[component] = health
         return observed
+
+    member_start_callback: Callable[[bool], None] | None = None
+
+    class PrivateDependencyBindings(SystemdComponentBindings):
+        def start_owned(self, *, candidate: bool) -> None:
+            if member_start_callback is None:
+                super().start_owned(candidate=candidate)
+            else:
+                member_start_callback(candidate)
+
+        def _build_bindings(self, component, selected, prior):
+            _need(component == "PRIVATE_RUNTIME" and selected == commit and prior == previous,
+                  "BIND_PRIVATE_ACTUATOR_SCOPE")
+            return tuple(UnitBinding(unit, previous[unit], candidate[unit]) for unit in units)
+
+        def _await_started(self, unit, check):
+            # The sealed launcher execs the loader on the same PID. Only
+            # not-yet-loaded mapping evidence may be refreshed during startup.
+            def same_pid_check():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid_check)
+
+    def check_loaded(unit: str, new: bool) -> None:
+        _private_dependency_loaded(
+            unit, root if new else prior_root, commit if new else baseline,
+            dependency, candidate=new or successor is not None,
+        )
+
+    def member_operations(
+        saved: dict[str, Any], *, new: bool, actuator: SystemdComponentBindings,
+        verify_checkpoint: Callable[[], None], record: Callable[..., None],
+    ) -> tuple[Callable[[], None], Callable[[], None], Callable[[], bool],
+               Callable[[list[dict[str, Any]]], None]]:
+        assert successor is not None and prepared_pids is not None
+        chosen = candidate if new else previous
+        members = (*units, dependent)
+        expected_pids = {**prepared_pids, dependent: saved["dependent_prior_pid"]}
+        _need(saved.get("member_start_protocol") == 1
+              and set(expected_pids) == set(members)
+              and all(type(pid) is int and pid > 0 for pid in expected_pids.values()),
+              "SUCCESSOR_PRIVATE_MEMBER_PROTOCOL")
+
+        account_rows = saved["accounts"]
+        _need(isinstance(account_rows, list) and len(account_rows) == 2
+              and all(isinstance(row, list) and len(row) == 2
+                      and all(isinstance(v, str) and bool(v) for v in row)
+                      for row in account_rows)
+              and [row[0] for row in account_rows] == [_TRADING_MAIN, _TRADING_SUB]
+              and account_rows[0][1] != account_rows[1][1]
+              and saved["migrations"] == "NONE", "SUCCESSOR_PRIVATE_ACCOUNT_SCOPE")
+
+        def guard() -> None:
+            verify_checkpoint()
+            marker_stat = host._protected(marker)
+            _need(marker_stat.st_gid == grp.getgrnam("cripta").gr_gid
+                  and stat.S_IMODE(marker_stat.st_mode) == 0o440,
+                  "SUCCESSOR_PRIVATE_MARKER_MODE")
+            _need(_private_entry_artifact(
+                dependency, entry_commit, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            ) == entry_unit, "SUCCESSOR_PRIVATE_DEPENDENT_ARTIFACT")
+            _need(not any(set(line.split()) & set(members)
+                          for line in host._ctl("list-jobs", "--no-legend", "--plain").splitlines())
+                  and {u: host._neighbor_unit(u) for u in saved["neighbors"]} == saved["neighbors"]
+                  and marker.read_bytes() == (baseline + "\n").encode("ascii"),
+                  "SUCCESSOR_PRIVATE_MEMBER_SCOPE_DRIFT")
+            actuator._verify_stop_scope()
+            _need(_private_member_configs() == saved["member_configs"],
+                  "SUCCESSOR_PRIVATE_MEMBER_CONFIG_DRIFT")
+            _binding_unit(entry_owner)
+
+        def reload_needed() -> bool:
+            states = [host._ctl("show", unit, "-p", "NeedDaemonReload", "--value").strip()
+                      for unit in members]
+            _need(all(state in ("yes", "no") for state in states),
+                  "SUCCESSOR_PRIVATE_MEMBER_MANAGER")
+            return "yes" in states
+
+        def verify_manager() -> None:
+            _need(not reload_needed(), "SUCCESSOR_PRIVATE_MEMBER_MANAGER")
+            for unit in members:
+                raw_unit = entry_unit if unit == dependent else chosen[unit]
+                if unit != dependent:
+                    _need(actuator._read(actuator._path(unit)) == raw_unit,
+                          "SUCCESSOR_PRIVATE_MEMBER_BINDING")
+                _need(_private_manager_command(raw_unit, host._unit(unit)),
+                      "SUCCESSOR_PRIVATE_MEMBER_MANAGER")
+
+        def observe(unit: str) -> dict[str, Any] | None:
+            state = actuator._state(unit)
+            _need(state["NRestarts"] == "0", "SUCCESSOR_PRIVATE_MEMBER_RESTART")
+            if (state["ActiveState"] == "inactive" and state["SubState"] == "dead"
+                    and state["MainPID"] == "0"):
+                return None
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and int(state["MainPID"]) > 0, "SUCCESSOR_PRIVATE_MEMBER_STATE")
+            if unit == dependent:
+                actuator._check_dependent(unit)
+                identity = host._loaded(unit, entry_root, _TRADING_ENTRY, commit=entry_commit)
+            else:
+                identity = _private_dependency_loaded(
+                    unit, root if new else prior_root, commit if new else baseline,
+                    dependency, candidate=True,
+                )
+            _need(identity["pid"] == int(state["MainPID"])
+                  and identity["pid"] != expected_pids[unit],
+                  "SUCCESSOR_PRIVATE_MEMBER_PROCESS")
+            return identity
+
+        def start(unit: str) -> None:
+            actuator._ctl("start", unit)
+            actuator._await_started(unit, lambda: (
+                actuator._check_dependent(unit) if unit == dependent else check_loaded(unit, new)
+            ))
+
+        def start_members(events: list[dict[str, Any]]) -> None:
+            def check() -> None:
+                guard()
+                verify_manager()
+            _private_start_members(
+                events, new=new, members=members, observe=observe, guard=check,
+                start=start, record=record,
+            )
+
+        return guard, verify_manager, reload_needed, start_members
 
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
@@ -6840,11 +7171,64 @@ def _bind_private_dependency_locked(
 
             def verify_checkpoint() -> None:
                 source_check()
+                assert compatibility_check is not None
+                compatibility_check("PRIVATE_RUNTIME", baseline, commit)
                 successor.verify_prior()
                 _sealed_successor_files(root, successor.files)
                 host._verify_rollback_checkpoint(backup, proof, binding_files)
 
             verify_checkpoint()
+            # Aggregate-only historical START intents keep their original
+            # verification-only path. Only the new sealed member protocol
+            # authorizes a missing action, based on exact physical evidence.
+            route = _private_resume_start_route(events)
+            if route is not None and saved.get("member_start_protocol") == 1:
+                new, phase = route
+                _need(set(saved["neighbors"]) ==
+                      set(_next_monitor_neighbors(entry_owner)) - set(units)
+                      and saved.get("timing") == timing.receipt(),
+                      "SUCCESSOR_PRIVATE_RESUME_SCOPE")
+                resume_actuator = PrivateDependencyBindings(
+                    component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
+                    previous_running=dict.fromkeys(units, True), preflight=verify_checkpoint,
+                    loaded_check=check_loaded, signed_check=None,
+                    scope_check=lambda: _private_dependency_scope_check(
+                        tuple((row[0], row[1]) for row in saved["accounts"]),
+                        timing, current_health,
+                    ),
+                    neighbor_check=lambda prior: verify_checkpoint(),
+                    restart_dependents=(dependent,), dependent_identity=dependent_identity,
+                )
+                resume_actuator._dependent_baseline[dependent] = saved["dependent_identity"]
+
+                def record_resume(phase: str, **fields: Any) -> None:
+                    host._record(journal, phase, **fields)
+                    events.append({"phase": phase, **fields})
+
+                guard, verify_manager, reload_needed, start_members = member_operations(
+                    saved, new=new, actuator=resume_actuator,
+                    verify_checkpoint=verify_checkpoint, record=record_resume,
+                )
+                start_phase = ("DEPLOY_" if new else "ROLLBACK_") + "START_INTENT"
+                if phase != start_phase:
+                    def stopped() -> None:
+                        for unit in (*units, dependent):
+                            state = resume_actuator._state(unit)
+                            _need(state["MainPID"] == "0" and state["ActiveState"] == "inactive"
+                                  and state["SubState"] == "dead", "SUCCESSOR_PRIVATE_STOP_UNKNOWN")
+
+                    _private_continue_stopped(
+                        phase=phase, new=new, stopped=stopped, guard=guard,
+                        read_bindings=lambda: {u: resume_actuator._read(resume_actuator._path(u))
+                                               for u in units},
+                        chosen=candidate if new else previous, other=previous if new else candidate,
+                        switch=lambda: resume_actuator.switch(to_candidate=new),
+                        reload_needed=reload_needed, reload=resume_actuator.reload,
+                        verify_manager=verify_manager, record=record_resume,
+                    )
+                indices = [i for i, row in enumerate(events) if row["phase"] == start_phase]
+                _need(len(indices) == 1, "SUCCESSOR_PRIVATE_MEMBER_START_PHASE")
+                start_members(events[indices[0]+1:])
             if events[-1]["phase"] != "COMPONENT_RUNTIME_ACCEPTED":
                 return _resume_private_successor(
                     events=events, proof=saved, prior_root=prior_root, root=root,
@@ -6910,6 +7294,8 @@ def _bind_private_dependency_locked(
                                  if successor is None else None),
         **({"prior_manifest_sha256": dep.digest(successor.prior_manifest),
             "prior_commit": baseline, "dependent_commit": entry_commit,
+            "member_start_protocol": 1, "member_configs": _private_member_configs(),
+            "dependent_prior_pid": int(host._unit(dependent)["MainPID"]),
             "bindings_sha256": {name: dep.digest(data) for name, data in bindings.items()}}
            if successor is not None else {}),
         "dependency_digest": dependency.name, "neighbors": neighbors,
@@ -6947,33 +7333,8 @@ def _bind_private_dependency_locked(
         neighbors_check(neighbors)
         return neighbors
 
-    class PrivateDependencyBindings(SystemdComponentBindings):
-        def _build_bindings(self, component, selected, prior):
-            _need(component == "PRIVATE_RUNTIME" and selected == commit and prior == previous,
-                  "BIND_PRIVATE_ACTUATOR_SCOPE")
-            return tuple(UnitBinding(unit, previous[unit], candidate[unit]) for unit in units)
-
-        def _await_started(self, unit, check):
-            # The sealed launcher execs the loader on the same PID. Only
-            # not-yet-loaded mapping evidence may be refreshed during startup.
-            def same_pid_check():
-                try:
-                    check()
-                except dep.DependencyClosureBlocked as exc:
-                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
-                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
-                        raise
-                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
-            super()._await_started(unit, same_pid_check)
-
     def scope_check() -> None:
         _private_dependency_scope_check(accounts, timing, current_health)
-
-    def check_loaded(unit: str, new: bool) -> None:
-        _private_dependency_loaded(
-            unit, root if new else prior_root, commit if new else baseline,
-            dependency, candidate=new or successor is not None,
-        )
 
     actuator = PrivateDependencyBindings(
         component="PRIVATE_RUNTIME", units=units, commit=commit, previous=previous,
@@ -6982,6 +7343,31 @@ def _bind_private_dependency_locked(
         signed_check=None, scope_check=scope_check, neighbor_check=neighbors_check,
         restart_dependents=(dependent,), dependent_identity=dependent_identity,
     )
+
+    if successor is not None:
+        # Normal and resumed starts share the same per-member ledger.
+        def verify_start_checkpoint() -> None:
+            source_check()
+            assert successor is not None and compatibility_check is not None
+            compatibility_check("PRIVATE_RUNTIME", baseline, commit)
+            successor.verify_prior()
+            _sealed_successor_files(root, successor.files)
+            host._verify_rollback_checkpoint(backup, proof, bindings)
+
+        def record_member(phase: str, **fields: Any) -> None:
+            try:
+                host._record(journal, phase, **fields)
+            except Exception:
+                raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+        def start_with_ledger(new: bool) -> None:
+            _, _, _, start_members = member_operations(
+                json.loads(proof), new=new, actuator=actuator,
+                verify_checkpoint=verify_start_checkpoint, record=record_member,
+            )
+            start_members([])
+
+        member_start_callback = start_with_ledger
 
     def accept() -> None:
         def verify() -> dict[str, Any]:

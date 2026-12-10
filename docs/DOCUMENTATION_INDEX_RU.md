@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.80
-**Дата:** 2026-12-10
+**Версия:** 3.81
+**Дата:** 2026-12-11
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -847,6 +847,24 @@ Source file, route, bootstrap requirement or runtime implementation.
 Current META mandatory full-read discovers the roadmap in every new chat;
 11 Source files remain. Checkpoint comments are evidence, not a competing
 canonical file.
+
+## 17.16 Native PostgreSQL storage lifecycle — OWNER DECISION 2026-12-11 (#642)
+
+Canonical owner for physical/data lifecycle: ARCH §§48,61.7; execution
+and trigger/capacity/automatic/manual FULL: DEV §48.3.1; Entry pause,
+protected OPEN/manual and recovery: TC §4.19.4; producer/consumer
+required-data contract: OBS §7.10.6. MAP is target/status mirror only.
+Current accumulated bloat is a separate one-time repair; owner accepts
+necessary notified temporary service interruption for this operation.
+Existing verified recovery proof is reused when applicable; no repeated
+full restore without demonstrated scope need. Routine retention and
+ordinary VACUUM independent of trading inventory, no unconditional
+scheduled FULL. Protected facts, exact actor/recovery, financial gates,
+Exchange protection and no silent ARM remain mandatory. Issue #642 and
+existing maintenance PR #1086 retain continuity. Future schema/consumer
+migration uses CORE/cross-contour under DEV §50.1, not docs-only
+or MAINTENANCE permission. No new active Source, routing, root path,
+bootstrap rule or implementation; existing 11 files remain.
 
 # 18. Observation contour / capability-conservation revision — 2026-10-02
 

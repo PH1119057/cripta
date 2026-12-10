@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.53
-**Дата:** 2026-12-09
+**Версия:** 12.54
+**Дата:** 2026-12-11
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -5494,3 +5494,24 @@ PRs: expand/backfill/shadow/migrate through the generic component rail, then
 legacy enforcement cleanup only after exact runtime acceptance. It must not
 grow incident-specific controllers or expand the common dispatcher/global
 digest to release Observer.
+
+## PostgreSQL maintenance lifecycle — OWNER DECISION 2026-12-11 (#642)
+
+Policy authority: ARCH §61.7; DEV §48.3.1; TC §4.19.4; OBS §7.10.6.
+Existing MAINTENANCE disk-housekeeping, PostgreSQL diagnostic/readiness,
+system backup and storage-retention owners remain; no new architecture
+layer or filesystem root. Target: native partition lifecycle/autovacuum,
+bounded current generations, independent routine retention, exceptional
+targeted FULL with automatic safe-window/manual owner modes.
+
+Pre-publication GitHub snapshot 2026-12-11: main
+`5afe080a12a39e7cb060e20ed61aa560fe83ed2c`; existing draft PR #1086 head
+`f648df36cb66083d2621b34cd20558672c271236`, source candidate only.
+Four CI terminal PASS observed for that exact head. Native tests include
+systemd start barrier and natural oneshot drain; no production coordinator,
+DDL or physical reduction inferred from CI. Current host state is NOT
+CHECKED HERE in this documentary revision; earlier measured host receipts
+remain dated evidence in Issue #642. Implementation of new policy,
+partition migrations, installed actuation, production physical reclaim,
+recovery behavior and seven-day stability all NOT VERIFIED here.
+No new current service, actor privilege or release identity is claimed.
