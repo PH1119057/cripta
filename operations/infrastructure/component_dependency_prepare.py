@@ -1509,7 +1509,8 @@ def registered_component_scope() -> dict[str, tuple[str, tuple[str, ...]]]:
     _need(len(scope) == len(set(roots)) == 23
           and len(units) == len(set(units)) == 24
           and all(re.fullmatch(r"[a-z0-9_]+", root) is not None for root in roots)
-          and all(re.fullmatch(r"cripta-[a-z0-9@-]+\\.service", unit) is not None
+          and all(unit.endswith(".service")
+                  and re.fullmatch(r"cripta-[a-z0-9@-]+", unit.removesuffix(".service")) is not None
                   for unit in units),
           "REGISTERED_OWNER_SCOPE")
     return scope
