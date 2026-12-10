@@ -203,8 +203,8 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
             a = replace(admission(), target=target, archive_proof_sha256=B.digest(value))
             wal = conn.execute('SELECT coalesce(sum(size),0)::bigint FROM pg_ls_waldir()'
                                ).fetchone()[0]
-            s = replace(screen(), table_oid=oid, relfilenode=node, old_relation_bytes=size,
-                        wal_bytes=wal+64*S.MIB)
+            s = replace(screen(), relation=relation, table_oid=oid, relfilenode=node,
+                        old_relation_bytes=size, wal_bytes=wal+64*S.MIB)
 
             class Provider(FixtureProviders):
                 def verify_archive(self, admission):
