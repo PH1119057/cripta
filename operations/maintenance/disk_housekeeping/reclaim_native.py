@@ -175,8 +175,7 @@ class RootBroker:
             p.sample_fence(a)
         elif action == 'signed' and value is None:
             result = p.signed_read(a)
-            B.validate_signed(result, datetime.now(UTC),
-                              {'MAIN': a.main_identity, 'SUB': a.sub_identity})
+            B.validate_account_safety(a, result, datetime.now(UTC))
             self.signed = result
         elif action == 'pending' and value is None:
             result = list(self.journal.pending())
@@ -191,8 +190,7 @@ class RootBroker:
                     a.target.relfilenode, a.target.current_bytes), 'HEAP_NATIVE_INTENT_TARGET')
             E.need(self.proof is not None and self.budget is not None and self.signed is not None,
                    'HEAP_NATIVE_REQUIRED_PROOFS')
-            B.validate_signed(self.signed, datetime.now(UTC),
-                              {'MAIN': a.main_identity, 'SUB': a.sub_identity})
+            B.validate_account_safety(a, self.signed, datetime.now(UTC))
             a.validate(now=datetime.now(UTC))
             p.verify_authorization(a)
             p.verify_fence(a)

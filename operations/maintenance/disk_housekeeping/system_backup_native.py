@@ -30,6 +30,7 @@ from . import system_backup_restore as R
 SCRATCH = Path('/data/cripta/system_backup_restore_scratch')
 LOCK = Path('/usr/local/libexec/cripta-maintenance/deploy.lock')
 PARENT = 'cripta-backup.service'
+RECLAIM_PARENT = 'cripta-disk-reclaim.service'
 PORT = 6543
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
        'PGOPTIONS': '-c timezone=UTC -c datestyle=ISO,YMD -c extra_float_digits=3 '
@@ -37,7 +38,8 @@ ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
 
 
 def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
-                *, wait: bool) -> list[str]:
+                *, wait: bool, parent: str = PARENT) -> list[str]:
+    B.need(parent in (PARENT, RECLAIM_PARENT), 'BACKUP_NATIVE_PARENT')
     B.need(scratch.parent == SCRATCH and scratch.resolve(strict=True) == scratch
            and re.fullmatch(r'b-[a-z0-9_]{8}', scratch.name) is not None
            and 1 <= seconds <= B.MAX_REHEARSAL_SECONDS, 'BACKUP_NATIVE_SCOPE')
@@ -66,7 +68,7 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
              'InaccessiblePaths=-/run/postgresql -/var/lib/postgresql -/etc/postgresql '
              '-/etc/cripta -/srv/cripta -/data/cripta/backups',
              'ReadWritePaths='+str(scratch), 'WorkingDirectory='+str(scratch),
-             'PartOf='+PARENT, 'BindsTo='+PARENT, 'KillMode=control-group',
+             'PartOf='+parent, 'BindsTo='+parent, 'KillMode=control-group',
              'TimeoutStopSec=30s', 'RuntimeMaxSec='+str(seconds)+'s')
     if not wait:
         props += ('KillSignal=SIGINT',)
@@ -119,7 +121,9 @@ class SpaceGuard:
 class NativeTarget:
     def __init__(self, scratch: Path, deadline: float, reserve: int,
                  *, anchor: tuple[int, int] | None = None,
-                 space_guard: SpaceGuard | None = None):
+                 space_guard: SpaceGuard | None = None, parent: str = PARENT):
+        B.need(parent in (PARENT, RECLAIM_PARENT), 'BACKUP_NATIVE_PARENT')
+        self.parent = parent
         self.scratch, self.deadline, self.reserve = scratch, deadline, reserve
         self.anchor = anchor
         self.space_guard = space_guard
@@ -145,7 +149,7 @@ class NativeTarget:
     def process(self, argv: list[str], *, native: bool, stdin=None):
         seconds = self.check()
         unit = 'cripta-backup-restore-'+uuid4().hex+'.service'
-        cmd = native_unit(self.scratch, unit, argv, seconds, wait=True) if native else [
+        cmd = native_unit(self.scratch, unit, argv, seconds, wait=True, parent=self.parent) if native else [
             '/usr/bin/timeout', '--kill-after=10s', str(seconds), *argv]
         with subprocess.Popen(cmd, env=ENV, stdin=stdin or subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
@@ -206,7 +210,7 @@ class NativeTarget:
                 '-k', str(self.scratch/'s'), '-c', 'listen_addresses=',
                 '-c', 'unix_socket_permissions=0700', '-c', 'shared_buffers=64MB']
         self.server = unit
-        subprocess.run(native_unit(self.scratch, unit, argv, self.check(), wait=False),
+        subprocess.run(native_unit(self.scratch, unit, argv, self.check(), wait=False, parent=self.parent),
                        check=True, timeout=15, capture_output=True)
         until = min(self.deadline, time.monotonic()+30)
         while time.monotonic() < until:
@@ -386,7 +390,7 @@ def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
 
 @contextmanager
 def isolated_target(*, deadline: float, reserve: int,
-                    space_guard: SpaceGuard | None = None):
+                    space_guard: SpaceGuard | None = None, parent: str = PARENT):
     """Existing native scratch isolation and cleanup, shared by both proofs."""
     scratch = SCRATCH/('b-'+uuid4().hex[:8])
     actor = pwd.getpwnam('postgres')
@@ -409,7 +413,7 @@ def isolated_target(*, deadline: float, reserve: int,
             finally:
                 os.close(socket_fd)
             target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd),
-                                  space_guard=space_guard)
+                                  space_guard=space_guard, parent=parent)
             try:
                 if space_guard is not None:
                     space_guard.checkpoint('scratch_restore')
@@ -486,10 +490,12 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     return receipt
 
 
-def require_job_scope(*, peak_bytes: int, reserve: int, max_seconds: int) -> None:
+def require_job_scope(*, peak_bytes: int, reserve: int, max_seconds: int,
+                      parent: str = PARENT) -> None:
+    B.need(parent in (PARENT, RECLAIM_PARENT), 'BACKUP_NATIVE_PARENT')
     cgroup = Path('/proc/self/cgroup').read_text().splitlines()
     B.need(os.geteuid() == os.getegid() == 0
-           and any(line.endswith(':/system.slice/'+PARENT) for line in cgroup)
+           and any(line.endswith(':/system.slice/'+parent) for line in cgroup)
            and type(max_seconds) is int and 60 <= max_seconds <= B.MAX_REHEARSAL_SECONDS
            and type(peak_bytes) is int and peak_bytes > 0
            and type(reserve) is int and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
@@ -707,9 +713,10 @@ def scratch_rewrite_measurement(target: NativeTarget, dump: Path, proof: dict, *
             'production_peak_bound_verified': False, 'physical_reclaim_authorized': False}
 
 
-def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
+def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT) -> dict:
     """Read-only production capture; all restore SQL stays on isolated Data SSD."""
-    require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE, max_seconds=HEAP_SECONDS)
+    require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE,
+                      max_seconds=HEAP_SECONDS, parent=parent)
     B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
     _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE)
     guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
@@ -741,7 +748,7 @@ def scoped_heap_proof(request_id: str, *, deadline: float) -> dict:
             B.need(source_identity() == (bootstrap, catalog, roles)
                    and heap_source_scope() == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
             with isolated_target(deadline=deadline, reserve=B.MIN_RESERVE,
-                                 space_guard=guard) as target:
+                                 space_guard=guard, parent=parent) as target:
                 proof = R.restore_scoped(dump, globals_path, target, scope=HEAP_SCOPE,
                                          inventory=inventory, bootstrap=bootstrap,
                                          source_catalog_sha256=catalog, source_roles_sha256=roles)

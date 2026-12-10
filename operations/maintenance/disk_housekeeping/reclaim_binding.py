@@ -49,6 +49,8 @@ class Admission:
     main_identity: str
     sub_identity: str
     not_after_utc: str
+    mode: str = 'AUTOMATIC'
+    pause_proof_sha256: str | None = None
 
     def validate(self, *, now: datetime) -> None:
         for value, pattern in (
@@ -65,6 +67,11 @@ class Admission:
                and all(type(x) is int and x > 0 for x in (
                    self.target.table_oid, self.target.relfilenode, self.target.current_bytes)),
                'HEAP_ADMISSION_TARGET')
+        E.need(self.mode in ('AUTOMATIC', 'ONE_TIME')
+               and (self.pause_proof_sha256 is None if self.mode == 'AUTOMATIC'
+                    else isinstance(self.pause_proof_sha256, str)
+                    and HEX64.fullmatch(self.pause_proof_sha256) is not None),
+               'HEAP_ADMISSION_MODE')
         expiry = datetime.fromisoformat(self.not_after_utc)
         E.need(expiry.utcoffset() is not None and now.utcoffset() is not None
                and 0 < (expiry-now).total_seconds() <= 600, 'HEAP_ADMISSION_EXPIRY')
@@ -72,6 +79,48 @@ class Admission:
     @property
     def sha256(self) -> str:
         return digest(asdict(self))
+
+
+def validate_account_safety(admission: Admission, proof: dict, now: datetime) -> None:
+    """Automatic uses live FLAT; current #642 uses real pre-pause protection.
+
+    The one-time snapshot is tied to the root-held window and exact job. It
+    is not live inventory during downtime and cannot authorize future manual
+    jobs, open orders with unproven protection or any financial mutation.
+    """
+    identities = {'MAIN': admission.main_identity, 'SUB': admission.sub_identity}
+    if admission.mode == 'AUTOMATIC':
+        validate_signed(proof, now, identities)
+        return
+    E.need(admission.mode == 'ONE_TIME' and digest(proof) == admission.pause_proof_sha256
+           and set(proof) == {'status', 'window_sha256', 'captured_at', 'snapshot',
+                              'local_financial', 'account_open_orders'}
+           and proof['status'] == 'ONE_TIME_PROTECTED_PAUSE'
+           and HEX64.fullmatch(proof['window_sha256']) is not None,
+           'HEAP_PAUSE_PROOF_IDENTITY')
+    captured = datetime.fromisoformat(proof['captured_at'])
+    snapshot = proof['snapshot']
+    at = datetime.fromisoformat(snapshot['observed_at'])
+    E.need(0 <= (captured-at).total_seconds() <= 15
+           and 0 <= (now-captured).total_seconds() <= 2400,
+           'HEAP_PAUSE_PROOF_AGE')
+    counts = snapshot['account_position_counts']
+    E.need(snapshot['state'] == 'SIGNED_EXIT_POSITION_SNAPSHOT_READ_ONLY'
+           and snapshot['immutable_exit_plan_lineage_checked'] is True
+           and set(counts) == {'MAIN', 'SUB'}
+           and all(type(x) is int and x >= 0 for x in counts.values())
+           and snapshot['account_position_identity_and_protection_sha256'] == identities
+           and all(snapshot[x] is False for x in ('release_authorized',
+                   'rollback_ready', 'runtime_behavior_verified', 'financial_mutation_authorized')),
+           'HEAP_PAUSE_PROTECTION')
+    # Narrow current system already disarmed. This is not the generic
+    # owner-manual OPEN/order gate, which needs its own actual order proof.
+    local = proof['local_financial']
+    E.need(set(local) == {'mainnet', 'permissions', 'arms', 'account_arms',
+                          'queued', 'running'}
+           and all(type(x) is int and x == 0 for x in local.values())
+           and proof['account_open_orders'] == {'MAIN': 0, 'SUB': 0},
+           'HEAP_PAUSE_CURRENT_SCOPE')
 
 
 @dataclass(frozen=True)
@@ -215,9 +264,7 @@ class BoundGate:
 
     def _signed(self) -> None:
         value = self.providers.signed_read(self.admission)
-        validate_signed(value, datetime.now(UTC),
-                        {'MAIN': self.admission.main_identity,
-                         'SUB': self.admission.sub_identity})
+        validate_account_safety(self.admission, value, datetime.now(UTC))
 
     def _archive_equal(self) -> None:
         E.need(self.proof is not None, 'HEAP_BOUND_ARCHIVE_REQUIRED')

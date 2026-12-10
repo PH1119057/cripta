@@ -276,3 +276,26 @@ def test_exact_worker_collects_fresh_before_dispatch(monkeypatch):
     assert events == ['fresh', 'select', 'dispatch']
     with pytest.raises(E.ReclaimBlocked, match='DIAGNOSTIC_CONNECTION'):
         B.execute_exact_heap(gate, write_conn, {}, cfg, policy)
+
+
+
+def test_one_time_protected_open_does_not_require_flat():
+    a = admission()
+    now = datetime.now(UTC)
+    snapshot = signed(a)['recovery_snapshot']
+    snapshot['account_position_counts'] = {'MAIN': 1, 'SUB': 2}
+    proof = {'status': 'ONE_TIME_PROTECTED_PAUSE', 'window_sha256': '7'*64,
+             'captured_at': now.isoformat(), 'snapshot': snapshot,
+             'local_financial': signed(a)['financial'],
+             'account_open_orders': {'MAIN': 0, 'SUB': 0}}
+    a = replace(a, mode='ONE_TIME', pause_proof_sha256=B.digest(proof))
+    a.validate(now=now)
+    B.validate_account_safety(a, proof, now)
+    # No FLAT re-query during a legitimate protected maintenance outage.
+    B.validate_account_safety(a, proof, now+timedelta(minutes=10))
+    with pytest.raises(E.ReclaimBlocked, match='PAUSE_PROOF_AGE'):
+        B.validate_account_safety(a, proof, now+timedelta(minutes=41))
+    proof['snapshot']['immutable_exit_plan_lineage_checked'] = False
+    a = replace(a, pause_proof_sha256=B.digest(proof))
+    with pytest.raises(E.ReclaimBlocked, match='PAUSE_PROTECTION'):
+        B.validate_account_safety(a, proof, now)

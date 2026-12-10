@@ -14,6 +14,8 @@ import os
 import stat
 import subprocess
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -27,6 +29,7 @@ SUB = 'ta-853ac5fcd58185697396d33cd57459fa'
 # Closed candidate set, not an independently reviewed consumer classification.
 # Private Runtime stays outside it: signed proof needs both credential actors.
 ALLOWED = frozenset({
+    'cripta-private-runtime.service', f'cripta-private-runtime@{SUB}.service',
     'cripta-dashboard.service', 'cripta-gateway-prearm@evidence.service',
     'cripta-real-service-broker.service',
     'cripta-runtime-recovery-supervisor.service', 'cripta-health-monitor.service',
@@ -135,6 +138,26 @@ def quiet(row: dict) -> bool:
             and row['MainPID'] == row['ControlPID'] == '0' and not row['Job'])
 
 
+@dataclass(frozen=True)
+class WindowKey:
+    """Stable authorization for the outage; fresh archive is captured inside it."""
+    request_id: str
+    release: str
+    target: E.HeapTarget
+    consumer_review_sha256: str
+    sha256: str
+    not_after_utc: str
+
+    def validate(self, *, now: datetime) -> None:
+        expiry = datetime.fromisoformat(self.not_after_utc)
+        E.need(B.HEX32.fullmatch(self.request_id) is not None
+               and B.HEX40.fullmatch(self.release) is not None
+               and B.HEX64.fullmatch(self.consumer_review_sha256) is not None
+               and B.HEX64.fullmatch(self.sha256) is not None
+               and self.target.relation == B.N.HEAP_RELATION
+               and 0 < (expiry-now).total_seconds() <= 600, 'HEAP_WINDOW_KEY')
+
+
 class Window:
     """One exact window. Caller must reconcile outcome before recovery.
 
@@ -143,7 +166,7 @@ class Window:
     after the exact worker has exited and the journal outcome is reconciled.
     """
 
-    def __init__(self, admission: B.Admission, review: dict):
+    def __init__(self, admission: B.Admission | WindowKey, review: dict):
         self.a = admission
         E.need(os.geteuid() == os.getegid() == 0, 'HEAP_FENCE_ROOT_ACTOR')
         E.need(B.digest(review) == admission.consumer_review_sha256
@@ -169,7 +192,7 @@ class Window:
         E.need(unit in self.units, 'HEAP_FENCE_UNIT_SCOPE')
         return RUN/(unit+'.d')/NAME
 
-    def enter(self) -> None:
+    def enter(self, before_service_stop: Callable[[], None] | None = None) -> None:
         E.need(not os.path.lexists(self.marker) and not os.path.lexists(self.record)
                and not os.path.lexists(self.terminal), 'HEAP_FENCE_RECONCILE_REQUIRED')
         self.a.validate(now=datetime.now(UTC))
@@ -203,8 +226,14 @@ class Window:
         # Timers are stopped first regardless of reviewed service order.
         # In-flight transactional oneshots must finish naturally, never be killed.
         deadline = time.monotonic()+120
-        for unit in sorted(self.units, key=lambda u: not u.endswith('.timer')):
+        notified = False
+        for unit in sorted(self.units, key=lambda u: 0 if u.endswith('.timer')
+                           else 1 if before[u]['Type'] == 'oneshot' else 2):
             row = states((unit,))[unit]
+            if not notified and not unit.endswith('.timer') and row['Type'] != 'oneshot':
+                if before_service_stop is not None:
+                    before_service_stop()
+                notified = True
             if row['Type'] == 'oneshot':
                 while not quiet(row):
                     E.need(row['ActiveState'] == 'activating' and time.monotonic() < deadline,
@@ -213,6 +242,8 @@ class Window:
                     row = states((unit,))[unit]
             elif not quiet(row):
                 command('stop', unit, timeout=30)
+        if not notified and before_service_stop is not None:
+            before_service_stop()
         self.check()
 
     def _loaded(self, current: dict[str, dict]) -> None:
