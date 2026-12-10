@@ -616,7 +616,7 @@ def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monk
         verify()
 
 
-@pytest.mark.parametrize("failure", [None, "compatibility", "candidate"])
+@pytest.mark.parametrize("failure", [None, "compatibility", "candidate", "resume", "seal_drift"])
 def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch, failure):
     owner = stage._OWNERS["BYBIT_LATENCY"]
     baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
@@ -667,8 +667,15 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         actual["unit"] = desired
 
     def behavior(*args, **kwargs):
-        def accept(new):
+        restored = kwargs.get("saved_baselines")
+        if restored is not None:
+            assert restored == {"behavior.json": b"baseline"}
+
+        def accept(new, *, started_at=None):
+            assert started_at is not None
             kwargs["check_neighbors"]()
+            if new and failure in ("resume", "seal_drift") and restored is None:
+                raise KeyboardInterrupt("controller interrupted after start")
             if new and failure == "candidate":
                 raise RuntimeError("BEHAVIOR_FAILED")
             assert actual["unit"] == (candidate_unit if new else prior_unit)
@@ -718,7 +725,20 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
             run()
         assert commands == [] and list(state.iterdir()) == [] and list(backups.iterdir()) == []
         return
-    if failure == "candidate":
+    if failure in ("resume", "seal_drift"):
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert actual["unit"] == candidate_unit and actual["active"]
+        assert len(commands) == 3
+        if failure == "seal_drift":
+            (next(backups.iterdir()) / "behavior.json").write_bytes(b"changed")
+            with pytest.raises(RuntimeError, match="SUCCESSOR_CHECKPOINT_DRIFT"):
+                run()
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert len(commands) == 3
+    elif failure == "candidate":
         with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
             run()
         assert actual["unit"] == prior_unit and actual["active"]

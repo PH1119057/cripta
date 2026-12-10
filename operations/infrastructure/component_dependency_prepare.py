@@ -5680,6 +5680,7 @@ def _capture_binding_behavior(
     owner: BindingOwner, *, dependency: Path, prior_pid: int, root: Path,
     legacy: Path, commit: str, plan: dict[str, Any], exit_binding: Any = None,
     sealed_prior_root: Path | None = None,
+    saved_baselines: dict[str, bytes] | None = None,
 ) -> _BindingBehavior:
     """Reuse existing component-local probes across binding generations.
 
@@ -5688,8 +5689,12 @@ def _capture_binding_behavior(
     This factory performs no service or SQL mutations.
     """
     is_exit = owner.component == "EXIT"
-    prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
-                    else _binding_status(owner) if owner.status is not None else {})
+    prior_status = (
+        json.loads(saved_baselines["prior_status.json"]) if saved_baselines is not None
+        else _next_monitor_status(owner) if owner.component in _NEXT_MONITORS
+        else _binding_status(owner) if owner.status is not None else {}
+    )
+    _need(isinstance(prior_status, dict), "BIND_BEHAVIOR_BASELINE")
     health_before: dict[str, Any] | None = None
     correlator_before: dict[str, Any] | None = None
     m3_before: dict[str, Any] | None = None
@@ -5705,88 +5710,128 @@ def _capture_binding_behavior(
     entry_connector = ""
     entry_account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
     research_idle = plan.get("research_idle_digest")
-    if is_exit:
-        assert exit_binding is not None
-        exit_binding.sample(plan, exit_binding.read_status(), started=time.time() - 30, previous=0)
-    elif owner.component in _TRADING_ENTRY_OWNERS:
-        entry_before = _entry_db(dependency, entry_account)
-        entry_connector = entry_before.get("account_connector_id", "")
-        _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
-                             commit=commit, started=time.time() - 10, previous=0)
-        _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
-    elif owner.component in _RESEARCH_OWNERS:
-        _research_idle_sample(owner, prior_pid, research_idle)
-    elif owner.component in _NEXT_MONITORS:
-        _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
-                             previous=0, baseline=prior_status)
-        next_before = _next_monitor_db(dependency, owner.component)
-    elif owner.component == "BYBIT_LATENCY":
-        _need(prior_status.get("state") == "connected" and
-              0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
-    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-        provenance = prior_status.get("source_commit", "")
-        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-              "BIND_CORRELATOR_PROVENANCE")
-        _correlator_sample(prior_status, started=time.time() - 22, previous=0,
-                           provenance=provenance)
-        correlator_before = _correlator_db(dependency)
-    elif owner.component == "DISPATCHER_V2":
-        provenance = prior_status.get("source_commit", "")
-        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-              "BIND_DISPATCHER_PROVENANCE")
-        _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
-                           provenance=provenance)
-        dispatcher_before = _dispatcher_db(dependency, prior_status)
-    elif owner.component == "ACCOUNT_POSITION_SUB":
-        _account_position_sample(prior_status, started=time.time() - 40, previous=0)
-        account_position_before = _account_position_db(dependency, prior_status, 0)
-    elif owner.component == "POSITION_SUPERVISOR":
-        _position_sample(prior_status, started=time.time() - 10, previous=0)
-        probe_root = sealed_prior_root if sealed_prior_root is not None else root
-        position_before = _position_db(
-            dependency, probe_root / owner.script_name, probe_root / "src", prior_status, 0,
-        )
-    elif owner.component == "SAFETY_OBSERVER":
-        for _ in range(3):
-            row = _safety_db(dependency, prior_pid, 0)
-            try:
-                _safety_sample(_binding_status(owner), row, started=time.time() - 45,
-                               previous=0, baseline=None)
-            except RuntimeError:
-                time.sleep(1)
-                continue
-            safety_before = row
-            break
-        _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
-    elif owner.component == "SHADOW_COMMAND_WORKER":
-        for _ in range(3):
-            row = _shadow_command_db(dependency, prior_pid)
-            if row["committed"] is True:
-                shadow_command_before = row
-                break
-            time.sleep(1)
-        _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
-        assert shadow_command_before is not None
-        _shadow_command_sample(shadow_command_before, started=time.time() - 10,
-                               previous=0, baseline=shadow_command_before)
-    elif owner.component == "OPPORTUNITY_TRACKER":
-        for _ in range(3):
-            row = _opportunity_db(dependency, prior_pid)
-            if row["completed_read"] is True:
-                opportunity_before = row
-                break
-            time.sleep(1)
-        _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
-        assert opportunity_before is not None
-        _opportunity_sample(opportunity_before, started=time.time() - 10,
-                            previous=0, baseline=opportunity_before)
-    elif owner.component == "M3_TRADE_ANALYST":
-        m3_before = _m3_db(dependency, prior_pid)
-        _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
-    else:
-        _health_sample(prior_status, started=time.time() - 22, previous=0)
-        health_before = _health_db(dependency)
+    if saved_baselines is not None:
+        # Only a sealed ordinary transaction can resume from its original
+        # baseline. Never replace pre-cutover history by a fresh candidate read.
+        _need(sealed_prior_root is not None
+              and _ordinary_successor_admission_owner(owner.component),
+              "BIND_BEHAVIOR_RESUME_OWNER")
 
+        def saved(name: str) -> dict[str, Any]:
+            row = json.loads(saved_baselines[name])
+            _need(isinstance(row, dict), "BIND_BEHAVIOR_BASELINE")
+            return row
+
+        if owner.component == "HEALTH_MONITOR":
+            health_before = saved("health_baseline.json")
+        elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+            correlator_before = saved("correlator_baseline.json")
+            provenance = prior_status["source_commit"]
+        elif owner.component == "DISPATCHER_V2":
+            dispatcher_before = saved("dispatcher_baseline.json")
+            provenance = prior_status["source_commit"]
+        elif owner.component == "M3_TRADE_ANALYST":
+            m3_before = saved("m3_baseline.json")
+        elif owner.component == "POSITION_SUPERVISOR":
+            position_before = saved("position_baseline.json")
+        elif owner.component == "ACCOUNT_POSITION_SUB":
+            account_position_before = saved("account_position_baseline.json")
+        elif owner.component == "OPPORTUNITY_TRACKER":
+            opportunity_before = saved("opportunity_baseline.json")
+        elif owner.component == "SHADOW_COMMAND_WORKER":
+            shadow_command_before = saved("shadow_command_baseline.json")
+        elif owner.component == "SAFETY_OBSERVER":
+            safety_before = saved("safety_baseline.json")
+        elif owner.component in _NEXT_MONITORS:
+            previous = saved("next_monitor_baseline.json")
+            _need(previous["status"] == prior_status
+                  and isinstance(previous["db"], dict), "BIND_BEHAVIOR_BASELINE")
+            next_before = previous["db"]
+        else:
+            _need(owner.component == "BYBIT_LATENCY", "BIND_BEHAVIOR_RESUME_OWNER")
+    else:
+        if is_exit:
+            assert exit_binding is not None
+            exit_binding.sample(plan, exit_binding.read_status(), started=time.time() - 30, previous=0)
+        elif owner.component in _TRADING_ENTRY_OWNERS:
+            entry_before = _entry_db(dependency, entry_account)
+            entry_connector = entry_before.get("account_connector_id", "")
+            _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
+                                 commit=commit, started=time.time() - 10, previous=0)
+            _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
+        elif owner.component in _RESEARCH_OWNERS:
+            _research_idle_sample(owner, prior_pid, research_idle)
+        elif owner.component in _NEXT_MONITORS:
+            _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
+                                 previous=0, baseline=prior_status)
+            next_before = _next_monitor_db(dependency, owner.component)
+        elif owner.component == "BYBIT_LATENCY":
+            _need(prior_status.get("state") == "connected" and
+                  0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
+        elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+            provenance = prior_status.get("source_commit", "")
+            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+                  "BIND_CORRELATOR_PROVENANCE")
+            _correlator_sample(prior_status, started=time.time() - 22, previous=0,
+                               provenance=provenance)
+            correlator_before = _correlator_db(dependency)
+        elif owner.component == "DISPATCHER_V2":
+            provenance = prior_status.get("source_commit", "")
+            _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+                  "BIND_DISPATCHER_PROVENANCE")
+            _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
+                               provenance=provenance)
+            dispatcher_before = _dispatcher_db(dependency, prior_status)
+        elif owner.component == "ACCOUNT_POSITION_SUB":
+            _account_position_sample(prior_status, started=time.time() - 40, previous=0)
+            account_position_before = _account_position_db(dependency, prior_status, 0)
+        elif owner.component == "POSITION_SUPERVISOR":
+            _position_sample(prior_status, started=time.time() - 10, previous=0)
+            probe_root = sealed_prior_root if sealed_prior_root is not None else root
+            position_before = _position_db(
+                dependency, probe_root / owner.script_name, probe_root / "src", prior_status, 0,
+            )
+        elif owner.component == "SAFETY_OBSERVER":
+            for _ in range(3):
+                row = _safety_db(dependency, prior_pid, 0)
+                try:
+                    _safety_sample(_binding_status(owner), row, started=time.time() - 45,
+                                   previous=0, baseline=None)
+                except RuntimeError:
+                    time.sleep(1)
+                    continue
+                safety_before = row
+                break
+            _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
+        elif owner.component == "SHADOW_COMMAND_WORKER":
+            for _ in range(3):
+                row = _shadow_command_db(dependency, prior_pid)
+                if row["committed"] is True:
+                    shadow_command_before = row
+                    break
+                time.sleep(1)
+            _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
+            assert shadow_command_before is not None
+            _shadow_command_sample(shadow_command_before, started=time.time() - 10,
+                                   previous=0, baseline=shadow_command_before)
+        elif owner.component == "OPPORTUNITY_TRACKER":
+            for _ in range(3):
+                row = _opportunity_db(dependency, prior_pid)
+                if row["completed_read"] is True:
+                    opportunity_before = row
+                    break
+                time.sleep(1)
+            _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
+            assert opportunity_before is not None
+            _opportunity_sample(opportunity_before, started=time.time() - 10,
+                                previous=0, baseline=opportunity_before)
+        elif owner.component == "M3_TRADE_ANALYST":
+            m3_before = _m3_db(dependency, prior_pid)
+            _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
+        else:
+            _health_sample(prior_status, started=time.time() - 22, previous=0)
+            health_before = _health_db(dependency)
+    
     baseline_files = {"health_baseline.json": dep.canonical(health_before)}
     if correlator_before is not None:
         baseline_files["correlator_baseline.json"] = dep.canonical(correlator_before)
@@ -5816,6 +5861,10 @@ def _capture_binding_behavior(
         })
     if entry_before is not None:
         baseline_files["entry_health_baseline.json"] = dep.canonical(entry_before)
+    if sealed_prior_root is not None:
+        baseline_files["prior_status.json"] = dep.canonical(prior_status)
+    if saved_baselines is not None:
+        _need(baseline_files == saved_baselines, "BIND_BEHAVIOR_BASELINE_DRIFT")
 
     def accept(new: bool, started: float, runtime: Callable[[], int],
                check_neighbors: Callable[[], None]) -> dict[str, Any]:
@@ -6149,7 +6198,8 @@ def _ordinary_successor_behavior(
     owner: BindingOwner, *, old_root: Path, root: Path, dependency: Path,
     prior_pid: int, prior_unit: bytes, candidate_unit: bytes, template: bytes,
     commit: str, baseline: str, check_neighbors: Callable[[], None],
-) -> tuple[dict[str, bytes], Callable[[bool], dict[str, Any]]]:
+    saved_baselines: dict[str, bytes] | None = None,
+) -> tuple[dict[str, bytes], Callable[..., dict[str, Any]]]:
     """Bind the existing behavioral adapter to the two immutable generations.
 
     No schema mutation, no legacy rollback and no general owner selection.
@@ -6164,19 +6214,21 @@ def _ordinary_successor_behavior(
     _need(old_root == _COMPONENTS / owner.root_name / "releases" / baseline
           and root == old_root.parent / commit and root != old_root,
           "SUCCESSOR_BEHAVIOR_ROOT")
-    _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template)
-          == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS")
+    if saved_baselines is None:
+        _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template)
+              == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS")
     behavior = _capture_binding_behavior(
         owner, dependency=dependency, prior_pid=prior_pid, root=root,
         legacy=old_root, commit=commit, plan={}, sealed_prior_root=old_root,
+        saved_baselines=saved_baselines,
     )
 
-    def accept(new: bool) -> dict[str, Any]:
+    def accept(new: bool, *, started_at: float | None = None) -> dict[str, Any]:
         selected_root, selected_unit, selected_commit = (
             (root, candidate_unit, commit) if new else (old_root, prior_unit, baseline)
         )
         evidence = behavior.accept(
-            new, time.time(), lambda: _ordinary_successor_live(
+            new, time.time() if started_at is None else started_at, lambda: _ordinary_successor_live(
                 owner, selected_root, dependency, selected_unit, template,
             ), check_neighbors,
         )
@@ -6244,26 +6296,71 @@ def _ordinary_successor_activate_locked(
 
     def verify_checkpoint() -> None:
         _protected(backup, directory=True)
+        _need(set(path.name for path in backup.iterdir()) == set(checkpoint),
+              "SUCCESSOR_CHECKPOINT_FILE_SET")
         for name, data in checkpoint.items():
             _protected(backup / name)
             _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
         _sealed_successor_files(old_root, prior_files)
         _sealed_successor_files(root, files)
 
+    def read_checkpoint(sealed: object) -> dict[str, bytes]:
+        _need(isinstance(sealed, dict) and set(checkpoint) <= set(sealed)
+              and all(isinstance(name, str) and re.fullmatch(r"[a-z_]+\.(?:json|service|conf)", name)
+                      and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                      for name, digest in sealed.items()), "SUCCESSOR_CHECKPOINT_SEAL")
+        assert isinstance(sealed, dict)
+        _protected(backup, directory=True)
+        _need(set(path.name for path in backup.iterdir()) == set(sealed),
+              "SUCCESSOR_CHECKPOINT_FILE_SET")
+        saved: dict[str, bytes] = {}
+        for name, digest in sealed.items():
+            path = backup / name
+            _protected(path)
+            data = path.read_bytes()
+            _need(dep.digest(data) == digest, "SUCCESSOR_CHECKPOINT_DRIFT")
+            saved[name] = data
+        _need(all(saved[name] == data for name, data in checkpoint.items()),
+              "SUCCESSOR_CHECKPOINT_DRIFT")
+        return saved
+
     def manager_idle() -> bool:
         return not any(owner.unit in line.split()
                        for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
 
+    neighbors_to_preserve = _next_monitor_neighbors(owner)
+    if owner.component == "SAFETY_OBSERVER":
+        neighbors_to_preserve += ("cripta-dns-override.service", "systemd-resolved.service")
+
+    def snapshot_neighbors() -> dict[str, Any]:
+        return {
+            "units": {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve},
+            "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+        }
+
+    def record(phase: str, **fields: object) -> None:
+        try:
+            _record(journal, phase, **fields)
+        except Exception as exc:
+            raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
     source_check()
     _sealed_successor_files(old_root, prior_files)
     _sealed_successor_files(root, files)
-    if journal.exists():
+    if os.path.lexists(journal):
         _protected(journal)
         _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
-        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+        journal_bytes = journal.read_bytes()
+        _need(journal_bytes.endswith(b"\n"), "SUCCESSOR_JOURNAL_TRUNCATED")
+        events = [json.loads(line) for line in journal_bytes.splitlines()]
         _need(bool(events) and all(isinstance(row, dict) for row in events)
               and all(events[0].get(k) == v for k, v in header.items()),
               "SUCCESSOR_JOURNAL_IDENTITY")
+        saved = read_checkpoint(events[0].get("checkpoint_sha256"))
+        baseline_files = {name: data for name, data in saved.items()
+                          if name not in checkpoint and name != "neighbors.json"}
+        saved_neighbors = json.loads(saved["neighbors.json"])
+        checkpoint.update(saved)
         verify_checkpoint()
         last = events[-1]
         _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
@@ -6281,7 +6378,71 @@ def _ordinary_successor_activate_locked(
             _need(_ordinary_successor_live(owner, old_root, dependency, prior_unit, template) > 0,
                   "SUCCESSOR_ROLLBACK_RUNTIME_DRIFT")
             raise RuntimeError("SUCCESSOR_ROLLED_BACK")
-        raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED")
+        # A recorded start may have completed before the controller crashed.
+        # Reconcile only the running, exact selected generation. No start,
+        # stop, reload or binding replacement is reachable from this branch.
+        phase = last.get("phase")
+        phases = [event.get("phase") for event in events]
+        forward = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
+                   "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
+                   "SUCCESSOR_START_INTENT"]
+        if phase == "SUCCESSOR_START_INTENT":
+            _need(phases == forward, "SUCCESSOR_RECONCILIATION_REQUIRED")
+            new = True
+        elif phase == "SUCCESSOR_ROLLBACK_START_INTENT":
+            _need(phases.count("SUCCESSOR_FORWARD_FAILED") == 1,
+                  "SUCCESSOR_RECONCILIATION_REQUIRED")
+            split = phases.index("SUCCESSOR_FORWARD_FAILED")
+            tail = phases[split + 1:]
+            _need(phases[:split] == forward[:split] and 2 <= split <= len(forward)
+                  and tail in (["SUCCESSOR_ROLLBACK_STOP_INTENT",
+                                "SUCCESSOR_ROLLBACK_RELOAD_INTENT",
+                                "SUCCESSOR_ROLLBACK_START_INTENT"],
+                               ["SUCCESSOR_ROLLBACK_STOP_INTENT",
+                                "SUCCESSOR_ROLLBACK_BINDING_INTENT",
+                                "SUCCESSOR_ROLLBACK_RELOAD_INTENT",
+                                "SUCCESSOR_ROLLBACK_START_INTENT"]),
+                  "SUCCESSOR_RECONCILIATION_REQUIRED")
+            new = False
+        else:
+            raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED")
+        started_at = last.get("started_at_epoch")
+        _need(type(started_at) in (int, float) and 0 < started_at <= time.time(),
+              "SUCCESSOR_START_INTENT_CLOCK")
+        selected_root, selected_unit = (root, candidate_unit) if new else (old_root, prior_unit)
+        if new:
+            compatibility_check(owner.component, baseline, commit)
+        selected_pid = _ordinary_successor_live(
+            owner, selected_root, dependency, selected_unit, template,
+        )
+        _need(selected_pid > 0 and selected_pid != prior_pid,
+              "SUCCESSOR_START_OUTCOME_UNKNOWN")
+
+        def check_saved_neighbors() -> None:
+            _need(snapshot_neighbors() == saved_neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
+
+        check_saved_neighbors()
+        _, resume_accept = _ordinary_successor_behavior(
+            owner, old_root=old_root, root=root, dependency=dependency, prior_pid=prior_pid,
+            prior_unit=prior_unit, candidate_unit=candidate_unit, template=template,
+            commit=commit, baseline=baseline, check_neighbors=check_saved_neighbors,
+            saved_baselines=baseline_files,
+        )
+        evidence = resume_accept(new, started_at=started_at)
+        _need(evidence.get("runtime_behavior_verified") is True
+              and evidence.get("pid") == selected_pid
+              and evidence.get("neighbors_unchanged") is True,
+              "SUCCESSOR_RESUME_BEHAVIOR_UNVERIFIED")
+        verify_checkpoint()
+        check_saved_neighbors()
+        _need(manager_idle() and _ordinary_successor_live(
+            owner, selected_root, dependency, selected_unit, template,
+        ) == selected_pid, "SUCCESSOR_RESUME_RUNTIME_DRIFT")
+        if new:
+            record("COMPONENT_RUNTIME_ACCEPTED", evidence=evidence, resumed_without_restart=True)
+            return "COMPONENT_RUNTIME_ACCEPTED"
+        record("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence, resumed_without_restart=True)
+        raise RuntimeError("SUCCESSOR_ROLLED_BACK")
 
     # A source/proof defect must stop BEFORE the first durable mutation intent.
     compatibility_check(owner.component, baseline, commit)
@@ -6291,16 +6452,6 @@ def _ordinary_successor_activate_locked(
     ) == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS_DRIFT")
     _binding_import(owner, dependency / dep._LAUNCHER, old_root / owner.script_name, dependency)
     _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
-    neighbors_to_preserve = _next_monitor_neighbors(owner)
-    if owner.component == "SAFETY_OBSERVER":
-        neighbors_to_preserve += ("cripta-dns-override.service", "systemd-resolved.service")
-
-    def snapshot_neighbors() -> dict[str, Any]:
-        return {
-            "units": {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve},
-            "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
-        }
-
     neighbors = snapshot_neighbors()
 
     def check_neighbors() -> None:
@@ -6314,18 +6465,27 @@ def _ordinary_successor_activate_locked(
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
     checkpoint["neighbors.json"] = dep.canonical(neighbors)
+    _need(not (set(checkpoint) & set(baseline_files)), "SUCCESSOR_CHECKPOINT_COLLISION")
     checkpoint.update(baseline_files)
+    header["checkpoint_sha256"] = {name: dep.digest(data) for name, data in checkpoint.items()}
     for name, data in checkpoint.items():
         _write(backup / name, data, 0, 0o600)
     _syncdir(backup)
     _write(journal, dep.canonical(header) + b"\n", 0, 0o600)
     _syncdir(state_root)
+    verify_checkpoint()
+    started_at: float | None = None
 
-    def record(phase: str, **fields: object) -> None:
-        try:
-            _record(journal, phase, **fields)
-        except Exception as exc:
-            raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+    def record_switch(phase: str, **fields: object) -> None:
+        nonlocal started_at
+        if phase in ("SUCCESSOR_START_INTENT", "SUCCESSOR_ROLLBACK_START_INTENT"):
+            started_at = time.time()
+            fields["started_at_epoch"] = started_at
+        record(phase, **fields)
+
+    def accept_selected(new: bool) -> dict[str, Any]:
+        _need(started_at is not None, "SUCCESSOR_START_INTENT_CLOCK")
+        return accept(new, started_at=started_at)
 
     def reconcile() -> None:
         current = _binding_unit(owner)
@@ -6366,9 +6526,9 @@ def _ordinary_successor_activate_locked(
         _sealed_successor_unit_replace(owner, expected, desired, template=template)
 
     return _switch_prepared_successor(
-        record=record, verify_admission=admission, stop=stop, verify_stopped=stopped,
+        record=record_switch, verify_admission=admission, stop=stop, verify_stopped=stopped,
         schema=None, select=select, reload=lambda: _ctl("daemon-reload"),
-        start=lambda: _ctl("start", owner.unit), accept=accept, reconcile=reconcile,
+        start=lambda: _ctl("start", owner.unit), accept=accept_selected, reconcile=reconcile,
     )
 
 
