@@ -2490,11 +2490,18 @@ def test_activation_selector_and_preparation_receipt_are_exact():
     assert git.call_args_list[0].args == (
         "merge-base", "--is-ancestor", selection["prepare_commit"], "1" * 40,
     )
-    for bad in ({"component": "ENTRY_SUB"}, {"prepare_commit": "main"},
+    for bad in ({"component": "JOB_RUNNER"}, {"prepare_commit": "main"},
                 {"prepare_receipt_sha256": "../receipt"}, {"path": "/etc"},
                 {"schema_version": True}, {"operation": "PREPARE_SEALED_SUCCESSOR"}):
         with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
             stage._successor_activation_request(stage.dep.canonical({**selection, **bad}))
+    # Entry is now a fixed eligible owner, but a Recovery receipt cannot
+    # authorize Entry's activation.
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
+        stage._selected_successor_preparation(
+            stage.dep.canonical({**selection, "component": "ENTRY_SUB"}),
+            reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
+        )
     stage._verify_successor_prepared_receipt(
         selection, prepared, receipt, manifest=b"manifest", candidate_unit=b"unit",
         prior_pid=123,
