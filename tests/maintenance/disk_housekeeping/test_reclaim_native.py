@@ -19,6 +19,7 @@ def test_native_unit_is_fixed_and_postgres_only():
     assert '--property=RestrictAddressFamilies=AF_UNIX' in argv
     assert '--property=BindsTo='+N.PARENT in argv
     assert argv[-2:] == [str(dest/N.RELATIVE), '--worker']
+    assert N.unit_command(dest, unit, read_only=True)[-1] == '--read-only'
     with pytest.raises(E.ReclaimBlocked):
         N.unit_command(Path('/tmp/other'), unit)
 

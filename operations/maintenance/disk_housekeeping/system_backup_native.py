@@ -767,7 +767,7 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
 
 
 def verify_heap_archive(request_id: str, release: str, request_sha256: str, *,
-                        deadline: float) -> dict:
+                        deadline: float, owner: str = 'system_backup') -> dict:
     """Rehash protected terminal evidence. Does not approve a physical rewrite."""
     from . import system_backup_request as Q
 
@@ -776,7 +776,8 @@ def verify_heap_archive(request_id: str, release: str, request_sha256: str, *,
            and re.fullmatch(r'[0-9a-f]{40}', release) is not None
            and re.fullmatch(r'[0-9a-f]{64}', request_sha256) is not None,
            'SCOPED_HEAP_PROOF_IDENTITY')
-    history = LOCK.parent/'system_backup/history'
+    B.need(owner in ('system_backup', 'disk_reclaim'), 'SCOPED_HEAP_PROOF_OWNER')
+    history = LOCK.parent/owner/'history'
     terminal = history/('heap-proof-'+request_id+'.json')
     raw = Q.read_private(terminal)
     proof = json.loads(raw)

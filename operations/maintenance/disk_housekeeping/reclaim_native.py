@@ -212,7 +212,7 @@ class RootBroker:
         return {'seq': self.seq, 'ok': True, 'value': result}
 
 
-def unit_command(dest: Path, unit: str) -> list[str]:
+def unit_command(dest: Path, unit: str, *, read_only: bool = False) -> list[str]:
     E.need(dest.parent == ROOT/'releases' and B.HEX40.fullmatch(dest.name) is not None
            and re.fullmatch(PREFIX+r'[0-9a-f]{32}\.service', unit) is not None,
            'HEAP_NATIVE_UNIT_SCOPE')
@@ -226,7 +226,8 @@ def unit_command(dest: Path, unit: str) -> list[str]:
             '--property=KillMode=control-group', '--property=TimeoutStopSec=10s',
             '--property=RuntimeMaxSec='+str(MAX_SECONDS)+'s',
             '--property=PartOf='+PARENT, '--property=BindsTo='+PARENT,
-            '--', '/usr/bin/python3', '-I', '-B', str(dest/RELATIVE), '--worker']
+            '--', '/usr/bin/python3', '-I', '-B', str(dest/RELATIVE),
+            '--read-only' if read_only else '--worker']
 
 
 def show(unit: str) -> dict[str, str]:
@@ -289,10 +290,8 @@ def run_native(dest: Path, admission: B.Admission, screen: S.Screen, cfg: dict, 
     return broker.result
 
 
-def worker() -> int:
+def worker_identity() -> Path:
     """The native actor owns only local PostgreSQL connections, no root files."""
-    import psycopg
-
     uid = pwd.getpwnam('postgres')
     E.need(os.geteuid() == uid.pw_uid != 0 and os.getegid() == uid.pw_gid
            and sys.flags.isolated and sys.dont_write_bytecode, 'HEAP_NATIVE_POSTGRES_ACTOR')
@@ -310,6 +309,13 @@ def worker() -> int:
     cgroups = Path('/proc/self/cgroup').read_text().splitlines()
     E.need(any(re.search('/'+PREFIX+r'[0-9a-f]{32}\.service$', s)
                for s in cgroups), 'HEAP_NATIVE_UNIT_ACTOR')
+    return dest
+
+
+def worker() -> int:
+    import psycopg
+
+    dest = worker_identity()
     deadline = time.monotonic()+MAX_SECONDS
     reader, writer = sys.stdin.buffer, sys.stdout.buffer
     job = receive(reader, deadline)
@@ -331,10 +337,64 @@ def worker() -> int:
         peer.call('result', {'ddl': ddl, 'gate': gate.post_evidence})
     return 0
 
+def read_only_worker() -> int:
+    """Independent fixed diagnostic/reconciliation actor; cannot execute DDL."""
+    import psycopg
+
+    dest = worker_identity()
+    job = receive(sys.stdin.buffer, time.monotonic()+45)
+    E.need(job.get('release') == dest.name, 'HEAP_NATIVE_RELEASE')
+    with psycopg.connect(DSN, autocommit=True, options=(
+            '-c default_transaction_read_only=on -c statement_timeout=20000 '
+            '-c lock_timeout=1000')) as conn:
+        if set(job) == {'release', 'action'} and job['action'] == 'inspect':
+            value = B.reclaim_diagnostics.collect(conn, 'market')
+        elif set(job) == {'release', 'action', 'proof'} and job['action'] == 'compare':
+            value = B.N.compare_current_heap(conn, job['proof'], deadline=time.monotonic()+30)
+        elif set(job) == {'release', 'action', 'target', 'baseline'} and job['action'] == 'observe':
+            target = E.HeapTarget(**job['target'])
+            value = E.observe_heap_attempt(conn, target, job['baseline'])
+        else:
+            raise E.ReclaimBlocked('HEAP_NATIVE_READ_ACTION')
+    send(sys.stdout.buffer, value)
+    return 0
+
+
+def run_read_only(dest: Path, job: dict) -> dict:
+    """Independent postgres worker, not a root database connection."""
+    E.need(os.geteuid() == os.getegid() == 0
+           and show(PARENT).get('MainPID') == str(os.getpid())
+           and job.get('release') == dest.name, 'HEAP_NATIVE_PARENT')
+    unit = PREFIX+uuid4().hex+'.service'
+    E.need(show(unit).get('LoadState') == 'not-found', 'HEAP_NATIVE_UNIT_EXISTS')
+    raw = (json.dumps(job, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
+    E.need(0 < len(raw) <= MAX_WIRE, 'HEAP_NATIVE_WIRE_SIZE')
+    try:
+        result = subprocess.run(unit_command(dest, unit, read_only=True), env=ENV,
+                                input=raw, capture_output=True, timeout=50, check=True)
+        E.need(0 < len(result.stdout) <= MAX_WIRE, 'HEAP_NATIVE_READ_SIZE')
+        value = json.loads(result.stdout)
+        E.need(isinstance(value, dict), 'HEAP_NATIVE_READ_SCHEMA')
+        return value
+    finally:
+        state = show(unit)
+        if state.get('LoadState') != 'not-found':
+            E.need(state.get('Transient') == 'yes' and state.get('User') == 'postgres'
+                   and state.get('Group') == 'postgres', 'HEAP_NATIVE_UNIT_IDENTITY')
+            if state.get('ActiveState') not in ('inactive', 'failed') or state.get('Job'):
+                subprocess.run(['/usr/bin/systemctl', 'stop', unit], env=ENV,
+                               capture_output=True, timeout=20, check=True)
+        actual = show(unit)
+        E.need(actual.get('LoadState') == 'not-found' or (
+            actual.get('ActiveState') in ('inactive', 'failed')
+            and actual.get('MainPID') == actual.get('ControlPID') == '0'
+            and not actual.get('Job')), 'HEAP_NATIVE_READ_STOP_UNVERIFIED')
+
+
 if __name__ == '__main__':
-    if sys.argv != [sys.argv[0], '--worker']:
+    if sys.argv not in ([sys.argv[0], '--worker'], [sys.argv[0], '--read-only']):
         raise SystemExit('HEAP_NATIVE_FIXED_WORKER_ONLY')
     try:
-        raise SystemExit(worker())
+        raise SystemExit(worker() if sys.argv[1] == '--worker' else read_only_worker())
     except Exception:
         raise SystemExit('HEAP_NATIVE_WORKER_BLOCKED') from None
