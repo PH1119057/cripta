@@ -64,7 +64,7 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
              'InaccessiblePaths=-/run/postgresql -/var/lib/postgresql -/etc/postgresql '
              '-/etc/cripta -/srv/cripta -/data/cripta/backups',
              'ReadWritePaths='+str(scratch), 'WorkingDirectory='+str(scratch),
-             'PartOf='+PARENT, 'BindsTo='+PARENT, 'After='+PARENT, 'KillMode=control-group',
+             'PartOf='+PARENT, 'BindsTo='+PARENT, 'KillMode=control-group',
              'TimeoutStopSec=30s', 'RuntimeMaxSec='+str(seconds)+'s')
     if not wait:
         props += ('KillSignal=SIGINT',)

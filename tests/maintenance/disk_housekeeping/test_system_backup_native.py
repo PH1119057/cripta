@@ -145,6 +145,19 @@ def test_pg16_native_scratch_restore(monkeypatch):
                 capture_output=True, check=False, timeout=10,
             )
             print(journal.stdout.decode(errors='replace')[-12000:])
+        # Collect dependency-manager evidence from this disposable CI VM only.
+        manager = subprocess.run(
+            ['/usr/bin/journalctl', '-b', '_PID=1', '--no-pager', '--lines=300',
+             '--output=short-monotonic'],
+            capture_output=True, check=False, timeout=10,
+        )
+        print('\n'.join(line for line in manager.stdout.decode(errors='replace').splitlines()
+                        if 'failed' in line.lower() or 'dependency' in line.lower())[-12000:])
+        failed = subprocess.run(
+            ['/usr/bin/systemctl', 'list-units', '--state=failed', '--no-pager', '--no-legend'],
+            capture_output=True, check=False, timeout=10,
+        )
+        print(failed.stdout.decode(errors='replace')[-8000:])
         raise
     finally:
         target.stop()
