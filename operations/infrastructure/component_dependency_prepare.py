@@ -7570,38 +7570,119 @@ def _ordinary_successor_activate_locked(
             if accepted:
                 return "COMPONENT_ALREADY_ACCEPTED"
             raise RuntimeError("SUCCESSOR_ROLLED_BACK")
-        # A recorded start may have completed before the controller crashed.
-        # Reconcile only the running, exact selected generation. No start,
-        # stop, reload or binding replacement is reachable from this branch.
+        # Resume only a strict prefix of the original transaction. An intent
+        # is not completion: every physical step is independently reconciled.
         phase = last.get("phase")
         phases = [event.get("phase") for event in events]
         forward = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
                    "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
                    "SUCCESSOR_START_INTENT"]
-        if phase == "SUCCESSOR_START_INTENT":
-            _need(phases == forward, "SUCCESSOR_RECONCILIATION_REQUIRED")
+        if phases == forward[:len(phases)]:
             new = True
-        elif phase == "SUCCESSOR_ROLLBACK_START_INTENT":
+            route = forward
+        else:
             _need(phases.count("SUCCESSOR_FORWARD_FAILED") == 1,
                   "SUCCESSOR_RECONCILIATION_REQUIRED")
             split = phases.index("SUCCESSOR_FORWARD_FAILED")
-            tail = phases[split + 1:]
-            _need(phases[:split] == forward[:split] and 2 <= split <= len(forward)
-                  and tail in (["SUCCESSOR_ROLLBACK_STOP_INTENT",
-                                "SUCCESSOR_ROLLBACK_RELOAD_INTENT",
-                                "SUCCESSOR_ROLLBACK_START_INTENT"],
-                               ["SUCCESSOR_ROLLBACK_STOP_INTENT",
-                                "SUCCESSOR_ROLLBACK_BINDING_INTENT",
-                                "SUCCESSOR_ROLLBACK_RELOAD_INTENT",
-                                "SUCCESSOR_ROLLBACK_START_INTENT"]),
+            _need(2 <= split <= len(forward) and phases[:split] == forward[:split],
                   "SUCCESSOR_RECONCILIATION_REQUIRED")
+            route = forward[:split] + ["SUCCESSOR_FORWARD_FAILED", "SUCCESSOR_ROLLBACK_STOP_INTENT"]
+            if split >= 3:
+                route.append("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+            route.extend(("SUCCESSOR_ROLLBACK_RELOAD_INTENT", "SUCCESSOR_ROLLBACK_START_INTENT"))
+            _need(phases == route[:len(phases)], "SUCCESSOR_RECONCILIATION_REQUIRED")
             new = False
+        selected_root, selected_unit = (root, candidate_unit) if new else (old_root, prior_unit)
+
+        def check_saved_neighbors() -> None:
+            _need(snapshot_neighbors() == saved_neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
+
+        def resume_guard() -> dict[str, str]:
+            source_check()
+            verify_checkpoint()
+            check_saved_neighbors()
+            if new:
+                compatibility_check(owner.component, baseline, commit)
+            _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
+            state = _binding_unit(owner)
+            _need(state["NRestarts"] == "0" and state["NeedDaemonReload"] in ("yes", "no"),
+                  "SUCCESSOR_RESUME_MANAGER_STATE")
+            return state
+
+        if phase == route[-1]:
+            # A recorded start is never replayed, even if the unit is inactive.
+            started_at = last.get("started_at_epoch")
         else:
-            raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED")
-        started_at = last.get("started_at_epoch")
+            prefix = "SUCCESSOR_" if new else "SUCCESSOR_ROLLBACK_"
+            stop_phase, bind_phase, reload_phase = (
+                prefix + "STOP_INTENT", prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT",
+            )
+
+            def stopped_state() -> dict[str, str]:
+                state = resume_guard()
+                _need(state["MainPID"] == "0" and state["ActiveState"] == "inactive"
+                      and state["SubState"] == "dead", "SUCCESSOR_STOP_OUTCOME_UNKNOWN")
+                return state
+
+            if stop_phase not in phases:
+                # No stop intent exists for this direction. Verify the exact
+                # running generation, or an already stopped rollback target.
+                current = resume_guard()
+                current_unit = _unit_bytes(owner, template)
+                _need(current_unit == prior_unit
+                      or (not new and bind_phase in route and current_unit == candidate_unit),
+                      "SUCCESSOR_RESUME_BINDING_DRIFT")
+                if current["ActiveState"] == "active":
+                    current_root = old_root if current_unit == prior_unit else root
+                    pid = _ordinary_successor_live(
+                        owner, current_root, dependency, current_unit, template,
+                    )
+                    _need(pid > 0 and (not new or pid == prior_pid),
+                          "SUCCESSOR_RESUME_PRIOR_DRIFT")
+                    record(stop_phase)
+                    _ctl("stop", owner.unit)
+                else:
+                    _need(not new, "SUCCESSOR_RESUME_PRIOR_DRIFT")
+                    stopped_state()
+                    record(stop_phase)
+                phases.append(stop_phase)
+            # A stop intent with a still-running/failed or ambiguous unit is
+            # unknown, not permission for a second stop.
+            stopped_state()
+            actual_unit = _unit_bytes(owner, template)
+            other_unit = prior_unit if new else candidate_unit
+            if bind_phase in route and reload_phase not in phases:
+                if bind_phase not in phases:
+                    _need(actual_unit == other_unit or (not new and actual_unit == selected_unit),
+                          "SUCCESSOR_RESUME_BINDING_DRIFT")
+                    record(bind_phase)
+                    phases.append(bind_phase)
+                _need(actual_unit in (other_unit, selected_unit), "SUCCESSOR_RESUME_BINDING_DRIFT")
+                if actual_unit != selected_unit:
+                    stopped_state()
+                    _sealed_successor_unit_replace(
+                        owner, other_unit, selected_unit, template=template,
+                    )
+            _need(_unit_bytes(owner, template) == selected_unit, "SUCCESSOR_RESUME_BINDING_DRIFT")
+            state = stopped_state()
+            if reload_phase not in phases:
+                record(reload_phase)
+            # A stale manager needs the already-approved reload. A manager
+            # that has loaded the exact selected binding must not reload twice.
+            if state["NeedDaemonReload"] == "yes":
+                _ctl("daemon-reload")
+            ready = stopped_state()
+            _need(ready["NeedDaemonReload"] == "no"
+                  and str(selected_root / owner.script_name) in ready["ExecStart"].split()
+                  and _ordinary_successor_live(
+                      owner, selected_root, dependency, selected_unit, template,
+                  ) == 0, "SUCCESSOR_RESUME_RELOAD_UNVERIFIED")
+            started_at = time.time()
+            record(route[-1], started_at_epoch=started_at)
+            _ctl("start", owner.unit)
+
         _need(type(started_at) in (int, float) and 0 < started_at <= time.time(),
               "SUCCESSOR_START_INTENT_CLOCK")
-        selected_root, selected_unit = (root, candidate_unit) if new else (old_root, prior_unit)
         if new:
             compatibility_check(owner.component, baseline, commit)
         selected_pid = _ordinary_successor_live(
@@ -7609,10 +7690,6 @@ def _ordinary_successor_activate_locked(
         )
         _need(selected_pid > 0 and selected_pid != prior_pid,
               "SUCCESSOR_START_OUTCOME_UNKNOWN")
-
-        def check_saved_neighbors() -> None:
-            _need(snapshot_neighbors() == saved_neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
-
         check_saved_neighbors()
         _, resume_accept = _ordinary_successor_behavior(
             owner, old_root=old_root, root=root, dependency=dependency, prior_pid=prior_pid,

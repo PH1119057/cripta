@@ -662,7 +662,11 @@ def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monk
         verify()
 
 
-@pytest.mark.parametrize("failure", [None, "compatibility", "candidate", "resume", "seal_drift"])
+@pytest.mark.parametrize("failure", [
+    None, "compatibility", "candidate", "resume", "seal_drift",
+    "resume_stop", "resume_binding", "resume_reload", "resume_stop_unknown",
+    "resume_reload_drift", "rollback_stop", "rollback_binding", "rollback_reload",
+])
 def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch, failure):
     owner = stage._OWNERS["BYBIT_LATENCY"]
     baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
@@ -679,8 +683,15 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
     plan = {"component": owner.component, "baseline_commit": baseline, "source_commit": commit}
     prior_files, files = ({"COMPONENT_MANIFEST.json": b"old"},
                          {"COMPONENT_MANIFEST.json": b"new"})
-    actual = {"unit": prior_unit, "pid": 99, "active": True}
+    actual = {"unit": prior_unit, "manager_unit": prior_unit, "pid": 99, "active": True}
     commands = []
+    interrupted = False
+
+    def interrupt(point):
+        nonlocal interrupted
+        if not interrupted and failure == point:
+            interrupted = True
+            raise KeyboardInterrupt("controller interrupted")
 
     def ctl(*args):
         if args[0] == "list-jobs":
@@ -688,18 +699,31 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         commands.append(args)
         if args[0] == "stop":
             assert args[1:] == (owner.unit,)
+            if len(commands) == 1:
+                interrupt("resume_stop_unknown")
             actual.update(pid=0, active=False)
+            interrupt("resume_stop" if len(commands) == 1 else "rollback_stop")
         elif args[0] == "start":
             assert args[1:] == (owner.unit,)
             actual.update(pid=100, active=True)
         else:
             assert args == ("daemon-reload",)
+            actual["manager_unit"] = actual["unit"]
+            if len(commands) == 2:
+                interrupt("resume_reload")
+                interrupt("resume_reload_drift")
+            else:
+                interrupt("rollback_reload")
         return ""
 
     def fields(selected):
         assert selected == owner
-        return {"MainPID": str(actual["pid"]),
-                "ActiveState": "active" if actual["active"] else "inactive"}
+        manager_root = root if actual["manager_unit"] == candidate_unit else old_root
+        return {"MainPID": str(actual["pid"]), "NRestarts": "0",
+                "ActiveState": "active" if actual["active"] else "inactive",
+                "SubState": "running" if actual["active"] else "dead",
+                "NeedDaemonReload": "no" if actual["unit"] == actual["manager_unit"] else "yes",
+                "ExecStart": "argv[]= " + str(manager_root / owner.script_name) + " ;"}
 
     def live(selected, selected_root, bundle, expected, template):
         assert selected == owner and bundle == dependency and template == b"template"
@@ -711,6 +735,7 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         assert selected == owner and template == b"template"
         assert actual["unit"] == expected and not actual["active"]
         actual["unit"] = desired
+        interrupt("resume_binding" if desired == candidate_unit else "rollback_binding")
 
     def behavior(*args, **kwargs):
         restored = kwargs.get("saved_baselines")
@@ -722,7 +747,9 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
             kwargs["check_neighbors"]()
             if new and failure in ("resume", "seal_drift") and restored is None:
                 raise KeyboardInterrupt("controller interrupted after start")
-            if new and failure == "candidate":
+            if new and failure in (
+                "candidate", "rollback_stop", "rollback_binding", "rollback_reload",
+            ):
                 raise RuntimeError("BEHAVIOR_FAILED")
             assert actual["unit"] == (candidate_unit if new else prior_unit)
             return {"runtime_behavior_verified": True, "neighbors_unchanged": True,
@@ -784,6 +811,37 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
             assert run() == "COMPONENT_RUNTIME_ACCEPTED"
             assert run() == "COMPONENT_ALREADY_ACCEPTED"
         assert len(commands) == 3
+    elif failure in ("resume_stop", "resume_binding", "resume_reload", "resume_stop_unknown",
+                     "resume_reload_drift", "rollback_stop", "rollback_binding", "rollback_reload"):
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        if failure == "resume_stop_unknown":
+            with pytest.raises(RuntimeError, match="SUCCESSOR_STOP_OUTCOME_UNKNOWN"):
+                run()
+            assert commands == [("stop", owner.unit)]
+            assert actual["pid"] == 99
+        elif failure == "resume_reload_drift":
+            # Manager claims it has no pending reload but exposes the wrong command.
+            original = fields
+
+            def drift(selected):
+                return {**original(selected), "ExecStart": "wrong"}
+
+            monkeypatch.setattr(stage, "_binding_unit", drift)
+            with pytest.raises(RuntimeError, match="SUCCESSOR_RESUME_RELOAD_UNVERIFIED"):
+                run()
+            assert commands == [("stop", owner.unit), ("daemon-reload",)]
+            assert not actual["active"]
+        elif failure.startswith("rollback_"):
+            with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+                run()
+            assert actual["unit"] == prior_unit and actual["active"]
+            assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)] * 2
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+            assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)]
+            assert actual["unit"] == candidate_unit and actual["active"]
     elif failure == "candidate":
         with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
             run()
