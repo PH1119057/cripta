@@ -197,16 +197,18 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
     # GRANTED BY and a different bootstrap cannot reproduce that grantor.
     # Reconcile precisely the single CREATE for the already-existing role;
     # preserve every ALTER, membership, grantor and other statement unchanged.
-    for container in (source, target):
-        assert query(container, bootstrap, 'postgres',
-                     "SELECT oid,rolsuper FROM pg_roles WHERE rolname='cripta'") == b'10|t'
-    assert query(target, bootstrap, 'postgres',
-                 "SELECT count(*) FROM pg_roles WHERE oid>=16384") == b'0'
+    def bootstrap_identity(container):
+        row = query(container, bootstrap, 'postgres',
+                    "SELECT oid,rolname,rolsuper FROM pg_roles WHERE oid=10")
+        oid, name, superuser = row.decode().split('|')
+        return int(oid), name, superuser == 't'
+
+    target_roles = int(query(target, bootstrap, 'postgres',
+                             "SELECT count(*) FROM pg_roles WHERE oid>=16384"))
     globals_raw = (candidate/'globals.sql').read_bytes()
-    duplicate = b'CREATE ROLE cripta;\n'
-    assert globals_raw.splitlines(keepends=True).count(duplicate) == 1
-    restore_globals = b''.join(
-        line for line in globals_raw.splitlines(keepends=True) if line != duplicate
+    restore_globals = B.globals_for_fresh_restore(
+        globals_raw, source_bootstrap=bootstrap_identity(source),
+        target_bootstrap=bootstrap_identity(target), target_user_role_count=target_roles,
     )
     docker(target, 'psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1',
            '--single-transaction', '-U', bootstrap, '-d', 'postgres',
@@ -257,3 +259,26 @@ def test_pg16_restore_candidate_into_independent_cluster(tmp_path):
             assert member_info.mode == ((config/name).stat().st_mode & 0o777)
     assert B.verify_recorded_candidate(candidate, names) == receipt
     assert all((d/'protected').read_bytes() == b'old generation' for d in root.glob('20*'))
+
+
+def test_globals_restore_reconciles_only_exact_bootstrap_create():
+    raw = (b'-- original dump\nCREATE ROLE postgres;\n'
+           b'ALTER ROLE postgres WITH SUPERUSER;\nCREATE ROLE reader;\n'
+           b'GRANT reader TO member GRANTED BY postgres;\n')
+    bootstrap = (10, 'postgres', True)
+    result = B.globals_for_fresh_restore(
+        raw, source_bootstrap=bootstrap, target_bootstrap=bootstrap,
+        target_user_role_count=0,
+    )
+    assert result == raw.replace(b'CREATE ROLE postgres;\n', b'', 1)
+    assert b'GRANTED BY postgres;' in result
+    for target, count in (((10, 'other', True), 0), ((11, 'postgres', True), 0),
+                          (bootstrap, 1), ((10, 'postgres', False), 0)):
+        with pytest.raises(RuntimeError, match='BOOTSTRAP_DRIFT'):
+            B.globals_for_fresh_restore(raw, source_bootstrap=bootstrap,
+                                        target_bootstrap=target, target_user_role_count=count)
+    for invalid in (raw.replace(b'CREATE ROLE postgres;\n', b''),
+                    raw+b'CREATE ROLE postgres;\n'):
+        with pytest.raises(RuntimeError, match='BOOTSTRAP_CREATE_DRIFT'):
+            B.globals_for_fresh_restore(invalid, source_bootstrap=bootstrap,
+                                        target_bootstrap=bootstrap, target_user_role_count=0)
