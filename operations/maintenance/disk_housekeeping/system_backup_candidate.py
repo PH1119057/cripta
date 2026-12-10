@@ -228,6 +228,30 @@ def verify_recorded_candidate(candidate: Path, required: list[str]) -> dict[str,
     return receipt
 
 
+def globals_for_fresh_restore(raw: bytes, *, source_bootstrap: tuple[int, str, bool],
+                              target_bootstrap: tuple[int, str, bool],
+                              target_user_role_count: int) -> bytes:
+    """Reconcile only the existing bootstrap role in a fresh isolated cluster.
+
+    The restore actor must obtain both identities from actual PG16 catalogs
+    and independently prove the destination is disposable, not production.
+    This pure transformation does not connect, execute SQL, or authorize a job.
+    The original dump and its receipt remain unchanged.
+    """
+    oid, name, superuser = source_bootstrap
+    need(oid == 10 and superuser is True
+         and re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', name) is not None
+         and target_bootstrap == source_bootstrap
+         and type(target_user_role_count) is int and target_user_role_count == 0,
+         'BACKUP_RESTORE_BOOTSTRAP_DRIFT')
+    need(0 < len(raw) <= MAX_CONFIG_BYTES and b'\x00' not in raw,
+         'BACKUP_RESTORE_GLOBALS_SIZE')
+    lines = raw.splitlines(keepends=True)
+    duplicate = f'CREATE ROLE {name};\n'.encode('ascii')
+    need(lines.count(duplicate) == 1, 'BACKUP_RESTORE_BOOTSTRAP_CREATE_DRIFT')
+    return b''.join(line for line in lines if line != duplicate)
+
+
 def prepare_candidate(root: Path, config_root: Path, required: list[str],
                       capture: Callable[[Path], None], *, stamp: str) -> Path:
     """Exclusive stage, full readback, durable receipt, no automatic retirement.
