@@ -2329,7 +2329,8 @@ def test_entry_successor_uses_full_independent_archive_and_commit_marker(compone
         "schema": 1, "component": component, "source_commit": baseline,
         "entrypoint": str(old_root / owner.script_name), "dependency_digest": dependency.name,
         "source_sha256": stage.dep.digest(b"entry script"),
-        "unit_sha256": stage.dep.digest(prior_unit), "prior_unit_sha256": stage.dep.digest(template),
+        "unit_sha256": stage.dep.digest(prior_unit),
+        "prior_unit_sha256": stage.dep.digest(template),
         "rollback": "CURRENT_SYSTEM_RESTART",
         "local_sources": {name: stage.dep.digest(data) for name, data in prior.items()},
     })
