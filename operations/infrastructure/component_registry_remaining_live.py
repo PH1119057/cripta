@@ -424,7 +424,7 @@ def audit(event,args):
         args[2] & (os.O_WRONLY|os.O_RDWR|os.O_CREAT|os.O_TRUNC|os.O_APPEND)):
         raise RuntimeError('LIVE_PROBE_WRITE_DENIED')
 sys.addaudithook(audit)
-if set(req)!= {'uid','nonce','source_commit','modules','old','new'}:
+if set(req)!= {'uid','nonce','source_commit','dependency_digest','modules','old','new'}:
     raise RuntimeError('LIVE_PROBE_SCOPE')
 if os.geteuid()!=req['uid'] or os.geteuid()==0 or not __debug__:
     raise RuntimeError('LIVE_PROBE_ACTOR')
@@ -436,11 +436,65 @@ for name,encoded in req['modules']:
     m.__file__='<verified-remaining-live:'+name+'>'
     sys.modules[name]=m
     exec(compile(bytes.fromhex(encoded),m.__file__,'exec'),m.__dict__)
-result=sys.modules[names[-1]].serve_snapshot(req)
+live=sys.modules[names[-1]]
+live.import_sealed_psycopg(req['dependency_digest'])
+result=live.serve_snapshot(req)
 out={'schema':1,'uid':os.geteuid(),'request_sha256':hashlib.sha256(raw).hexdigest(),
      'snapshot':result}
 sys.stdout.buffer.write(json.dumps(out,sort_keys=True,separators=(',',':')).encode('ascii'))
 """
+
+
+def _fixed_library_import(libraries):
+    """Resolve only the two reviewed SONAMEs, without ldconfig or subprocess."""
+    import ctypes.util
+    import importlib
+    import sys
+
+    _need(set(libraries) == {"c", "pq"} and "psycopg" not in sys.modules,
+          "LIBPQ_IMPORT_SCOPE")
+    original = ctypes.util.find_library
+    try:
+        ctypes.util.find_library = libraries.get
+        return importlib.import_module("psycopg")
+    finally:
+        ctypes.util.find_library = original
+
+
+def import_sealed_psycopg(dependency_digest):
+    """The controller already verified every bundle byte before launching us.
+
+    Python psycopg's ctypes loader normally executes ldconfig to discover
+    libpq/libc. Resolve their exact protected sealed paths instead, under the
+    unchanged audit hook. Do not import from a host venv or relax subprocess,
+    socket, or filesystem-write denial for dependency discovery.
+    """
+    import stat
+
+    _need(isinstance(dependency_digest, str)
+          and _HEX.fullmatch(dependency_digest) is not None, "DEPENDENCY_DIGEST")
+    dependency = Path("/srv/cripta/components/dependencies") / dependency_digest
+    lib = dependency / "usr/lib/x86_64-linux-gnu"
+    loader = lib / "ld-linux-x86-64.so.2"
+    _need(Path("/proc/self/exe").resolve(strict=True) == loader, "DEPENDENCY_LOADER")
+    files = {"c": lib / "libc.so.6", "pq": lib / "libpq.so.5"}
+    site = dependency / "usr/lib/python3.12/site-packages"
+    for path in (*files.values(), site / "psycopg/__init__.py"):
+        info = path.lstat()
+        _need(stat.S_ISREG(info.st_mode) and info.st_uid == 0
+              and not info.st_mode & 0o222 and path.resolve() == path, "DEPENDENCY_FILE")
+    module = _fixed_library_import({name: str(path) for name, path in files.items()})
+    _need(Path(module.__file__).resolve() == site / "psycopg/__init__.py"
+          and module.pq.__impl__ == "python" and module.pq.version() > 0,
+          "DEPENDENCY_PSYCO_PQ")
+    from psycopg.pq import _pq_ctypes
+
+    _need(_pq_ctypes.pq._name == str(files["pq"])
+          and _pq_ctypes.libc._name == str(files["c"]), "DEPENDENCY_PQ_LOADED")
+    mapped = {line.split()[-1] for line in Path("/proc/self/maps").read_text().splitlines()
+              if line.split() and ("/libpq.so." in line or "/libc.so." in line)}
+    _need(mapped == {str(path) for path in files.values()}, "DEPENDENCY_PQ_MAPS")
+    return module
 
 
 def serve_snapshot(request):
@@ -509,6 +563,7 @@ def collect_remaining_live(
     uid = pwd.getpwnam("cripta").pw_uid
     payload = _canonical({
         "uid": uid, "nonce": secrets.token_hex(16), "source_commit": source_commit,
+        "dependency_digest": member.dependency_digest,
         "modules": [[name, git_bytes("show", reviewed_main + ":" + path).hex()]
                     for name, path in (("component_registry_remaining_sources", _SOURCES),
                                        ("component_registry_remaining_live", _MODULE))],

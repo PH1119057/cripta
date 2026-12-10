@@ -128,3 +128,43 @@ def test_open_position_is_not_itself_an_admission_blocker(evidence_fixture):
     proof["native"]["same_reader_result"] = False
     with pytest.raises(sources.RemainingSourceBlocked, match="NATIVE_EVIDENCE"):
         live._validate_snapshot(proof, "a" * 40)
+
+
+def test_fixed_libpq_discovery_never_calls_external_search(monkeypatch):
+    import ctypes.util
+    import importlib
+    from types import SimpleNamespace
+
+    libraries = {"c": "/sealed/libc.so.6", "pq": "/sealed/libpq.so.5"}
+    original = ctypes.util.find_library
+
+    def fake_import(name):
+        assert name == "psycopg"
+        assert ctypes.util.find_library("c") == libraries["c"]
+        assert ctypes.util.find_library("pq") == libraries["pq"]
+        assert ctypes.util.find_library("other") is None
+        return SimpleNamespace()
+
+    monkeypatch.delitem(sys.modules, "psycopg", raising=False)
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    live._fixed_library_import(libraries)
+    assert ctypes.util.find_library is original
+
+    def fail_import(name):
+        assert name == "psycopg"
+        raise ImportError("fixture")
+
+    monkeypatch.setattr(importlib, "import_module", fail_import)
+    with pytest.raises(ImportError, match="fixture"):
+        live._fixed_library_import(libraries)
+    assert ctypes.util.find_library is original
+    with pytest.raises(sources.RemainingSourceBlocked, match="LIBPQ_IMPORT_SCOPE"):
+        live._fixed_library_import({"pq": libraries["pq"]})
+
+
+def test_sealed_import_rejects_foreign_interpreter_and_digest():
+    with pytest.raises(sources.RemainingSourceBlocked, match="DEPENDENCY_DIGEST"):
+        live.import_sealed_psycopg("../foreign")
+    if sys.platform == "linux":
+        with pytest.raises(sources.RemainingSourceBlocked, match="DEPENDENCY_LOADER"):
+            live.import_sealed_psycopg("a" * 64)
