@@ -23,7 +23,9 @@ def test_pg16_native_scratch_restore(monkeypatch):
     assert os.geteuid() == os.getegid() == 0
     assert any(line.endswith(':/system.slice/'+N.PARENT)
                for line in Path('/proc/self/cgroup').read_text().splitlines())
-    base = Path(tempfile.mkdtemp(prefix='cripta-backup-ci-', dir='/mnt'))
+    # /mnt on hosted Ubuntu can have a failed systemd mount dependency.
+    # /var/lib is visible to every fixture unit (unlike PrivateTmp paths).
+    base = Path(tempfile.mkdtemp(prefix='cripta-backup-ci-', dir='/var/lib'))
     base.chmod(0o711)
     actor = pwd.getpwnam('postgres')
     source = base/'source'
@@ -189,3 +191,11 @@ def test_stop_unknown_native_unit_remains_fenced(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match='BACKUP_RESTORE_STOP_UNKNOWN'):
         target.stop()
     assert target.server is not None
+
+
+def test_native_init_requires_actual_pgdata(monkeypatch, tmp_path):
+    target = N.NativeTarget(tmp_path, 0, B.MIN_RESERVE)
+    monkeypatch.setattr(target, 'run', lambda *args, **kwargs: b'')
+    monkeypatch.setattr(target, 'start', lambda: pytest.fail('unverified PGDATA started'))
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_INITDB_UNVERIFIED'):
+        target.init()

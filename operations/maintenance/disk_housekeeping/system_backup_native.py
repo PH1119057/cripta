@@ -170,6 +170,11 @@ class NativeTarget:
         self.run([str(B.PG/'initdb'), '-D', str(self.scratch/'data'), '--username=postgres',
                   '--auth-local=peer', '--auth-host=reject', '--encoding=UTF8',
                   '--locale=C.UTF-8'])
+        data = self.scratch/'data'
+        version = data/'PG_VERSION'
+        B.need(data.is_dir() and not data.is_symlink() and version.is_file()
+               and not version.is_symlink() and version.read_bytes() == b'16\n'
+               and not (data/'postmaster.pid').exists(), 'BACKUP_RESTORE_INITDB_UNVERIFIED')
         self.start()
 
     def psql(self, db: str, sql: str) -> list[str]:
