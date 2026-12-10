@@ -1,0 +1,318 @@
+"""Native backup executor for a reviewed existing cripta-backup.service binding.
+
+No service provisioning, no publication/rotation. Never call from the disk
+monitor or retention worker. All SQL restore targets are private scratch.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from ..host import global_interlock
+from ..systemd_timer_adapter import Systemctl
+from . import system_backup_candidate as B
+from . import system_backup_restore as R
+
+SCRATCH = Path('/data/cripta/system_backup_restore_scratch')
+LOCK = Path('/usr/local/libexec/cripta-maintenance/deploy.lock')
+PARENT = 'cripta-backup.service'
+PORT = 6543
+ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8',
+       'PGOPTIONS': '-c timezone=UTC -c datestyle=ISO,YMD -c extra_float_digits=3 '
+                    '-c bytea_output=hex -c client_encoding=UTF8'}
+
+
+def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
+                *, wait: bool) -> list[str]:
+    B.need(scratch.parent == SCRATCH and scratch.resolve(strict=True) == scratch
+           and re.fullmatch(r'b-[a-z0-9_]{8}', scratch.name) is not None
+           and 1 <= seconds <= 3600, 'BACKUP_NATIVE_SCOPE')
+    actor = pwd.getpwnam('postgres')
+    st = scratch.lstat()
+    B.need(stat.S_ISDIR(st.st_mode) and (st.st_uid, st.st_gid) == (actor.pw_uid, actor.pw_gid)
+           and stat.S_IMODE(st.st_mode) == 0o700, 'BACKUP_NATIVE_SCRATCH_IDENTITY')
+    binary = Path(argv[0])
+    B.need(binary.parent == B.PG and binary.name in
+           ('initdb', 'postgres', 'psql', 'pg_restore')
+           and re.fullmatch(r'cripta-backup-restore-[0-9a-f]{32}\.service', unit) is not None,
+           'BACKUP_NATIVE_BINARY')
+    if binary.name in ('initdb', 'postgres'):
+        B.need('-D' in argv and argv[argv.index('-D')+1] == str(scratch/'data')
+               and wait == (binary.name == 'initdb'), 'BACKUP_NATIVE_PGDATA')
+    else:
+        B.need(wait and '--host='+str(scratch/'s') in argv and '--port=6543' in argv
+               and '--username=postgres' in argv, 'BACKUP_NATIVE_TARGET')
+    args = ['/usr/bin/systemd-run', '--unit='+unit, '--quiet', '--collect']
+    if wait:
+        args += ['--wait', '--pipe']
+    props = ('User=postgres', 'Group=postgres', 'Type=exec', 'NoNewPrivileges=true',
+             'PrivateNetwork=true', 'RestrictAddressFamilies=AF_UNIX', 'PrivateTmp=true',
+             'ProtectSystem=strict', 'ProtectHome=true', 'ProtectKernelTunables=true',
+             'ProtectKernelModules=true', 'ProtectControlGroups=true', 'UMask=0077',
+             'InaccessiblePaths=-/run/postgresql -/var/lib/postgresql -/etc/postgresql '
+             '-/etc/cripta -/srv/cripta -/data/cripta/backups',
+             'ReadWritePaths='+str(scratch), 'WorkingDirectory='+str(scratch),
+             'PartOf='+PARENT, 'BindsTo='+PARENT, 'KillMode=control-group',
+             'TimeoutStopSec=30s', 'RuntimeMaxSec='+str(seconds)+'s')
+    if not wait:
+        props += ('KillSignal=SIGINT',)
+    return [*args, *('--property='+p for p in props),
+            *('--setenv='+k+'='+v for k, v in ENV.items()), '--', *argv]
+
+
+class NativeTarget:
+    def __init__(self, scratch: Path, deadline: float, reserve: int):
+        self.scratch, self.deadline, self.reserve = scratch, deadline, reserve
+        self.server: str | None = None
+
+    def check(self) -> int:
+        remaining = int(self.deadline-time.monotonic())
+        B.need(remaining > 0 and B.available(self.scratch) >= self.reserve,
+               'BACKUP_RESTORE_BUDGET')
+        return remaining
+
+    def args(self, tool: str, *args: str) -> list[str]:
+        return [str(B.PG/tool), '--host='+str(self.scratch/'s'), '--port=6543',
+                '--username=postgres', '--no-password', *args]
+
+    @contextmanager
+    def process(self, argv: list[str], *, native: bool, stdin=None):
+        seconds = self.check()
+        unit = 'cripta-backup-restore-'+uuid4().hex+'.service'
+        cmd = native_unit(self.scratch, unit, argv, seconds, wait=True) if native else [
+            '/usr/bin/timeout', '--kill-after=10s', str(seconds), *argv]
+        with subprocess.Popen(cmd, env=ENV, stdin=stdin or subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+            try:
+                yield proc
+                B.need(proc.wait(timeout=15) == 0, 'BACKUP_RESTORE_CHILD_FAILED')
+            finally:
+                if proc.poll() is None:
+                    if native:
+                        subprocess.run(['/usr/bin/systemctl', 'stop', unit], check=True,
+                                       timeout=45, capture_output=True)
+                    proc.terminate()
+                    proc.wait(timeout=15)
+
+    def run(self, argv: list[str], *, native=True, stdin=None) -> bytes:
+        with self.process(argv, native=native, stdin=stdin) as proc:
+            while True:
+                self.check()
+                try:
+                    out, _ = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            B.need(len(out) <= 16*1024**2, 'BACKUP_RESTORE_OUTPUT_SIZE')
+            return out
+
+    def stream(self, argv: list[str], *, native: bool):
+        with self.process(argv, native=native) as proc:
+            assert proc.stdout is not None
+            while line := proc.stdout.readline(R.MAX_ROW+1):
+                self.check()
+                B.need(len(line) <= R.MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
+                yield line
+
+    def start(self):
+        B.need(self.server is None, 'BACKUP_RESTORE_ALREADY_STARTED')
+        unit = 'cripta-backup-restore-'+uuid4().hex+'.service'
+        argv = [str(B.PG/'postgres'), '-D', str(self.scratch/'data'), '-p', str(PORT),
+                '-k', str(self.scratch/'s'), '-c', 'listen_addresses=',
+                '-c', 'unix_socket_permissions=0700', '-c', 'shared_buffers=64MB']
+        self.server = unit
+        subprocess.run(native_unit(self.scratch, unit, argv, self.check(), wait=False),
+                       check=True, timeout=15, capture_output=True)
+        until = min(self.deadline, time.monotonic()+30)
+        while time.monotonic() < until:
+            try:
+                self.identity()
+                return
+            except RuntimeError as exc:
+                if str(exc) != 'BACKUP_RESTORE_CHILD_FAILED':
+                    raise
+                time.sleep(0.25)
+        raise RuntimeError('BACKUP_RESTORE_READY_TIMEOUT')
+
+    def stop(self):
+        if self.server is not None:
+            stopped = subprocess.run(['/usr/bin/systemctl', 'stop', self.server],
+                                     check=False, timeout=45, capture_output=True)
+            if stopped.returncode != 0:
+                # --collect may unload a failed-to-start transient service.
+                # Accept absence only after the manager proves it and no PID file remains.
+                state = subprocess.run(
+                    ['/usr/bin/systemctl', 'show', self.server, '-p', 'LoadState',
+                     '-p', 'ActiveState', '-p', 'MainPID'],
+                    check=False, timeout=15, capture_output=True,
+                )
+                fields = dict(line.split('=', 1) for line in
+                              state.stdout.decode().splitlines() if '=' in line)
+                B.need(stopped.returncode == 5 and fields == {
+                    'LoadState': 'not-found', 'ActiveState': 'inactive', 'MainPID': '0',
+                }, 'BACKUP_RESTORE_STOP_UNKNOWN')
+        B.need(not (self.scratch/'data/postmaster.pid').exists(), 'BACKUP_RESTORE_STOP_UNKNOWN')
+        self.server = None
+
+    def init(self):
+        self.run([str(B.PG/'initdb'), '-D', str(self.scratch/'data'), '--username=postgres',
+                  '--auth-local=peer', '--auth-host=reject', '--encoding=UTF8',
+                  '--locale=C.UTF-8'])
+        data = self.scratch/'data'
+        version = data/'PG_VERSION'
+        B.need(data.is_dir() and not data.is_symlink() and version.is_file()
+               and not version.is_symlink() and version.read_bytes() == b'16\n'
+               and not (data/'postmaster.pid').exists(), 'BACKUP_RESTORE_INITDB_UNVERIFIED')
+        self.start()
+
+    def psql(self, db: str, sql: str) -> list[str]:
+        return self.args('psql', '--dbname='+db, '-X', '-qAt', '--set=ON_ERROR_STOP=1',
+                         '--command='+sql)
+
+    def identity(self) -> tuple[int, str, bool]:
+        data = json.loads(self.run(self.psql('postgres',
+            "SELECT json_build_array(oid::bigint,rolname,rolsuper,current_setting('data_directory'),"
+            "current_setting('port')::int,current_setting('server_version_num')::int,"
+            "inet_server_addr() IS NULL) FROM pg_roles WHERE oid=10")))
+        B.need(data[3] == str(self.scratch/'data') and data[4] == PORT
+               and 160000 <= data[5] < 170000 and data[6] is True,
+               'BACKUP_RESTORE_TARGET_IDENTITY')
+        return data[0], data[1], data[2]
+
+    def fresh_role_count(self) -> int:
+        sql = 'SELECT count(*) FROM pg_roles WHERE oid>=16384'
+        return int(self.run(self.psql('postgres', sql)))
+
+    def globals(self, payload: bytes) -> None:
+        with tempfile.TemporaryFile(dir=self.scratch) as stream:
+            stream.write(payload)
+            stream.seek(0)
+            self.run(self.args('psql', '--dbname=postgres', '-X', '-q',
+                               '--set=ON_ERROR_STOP=1', '--single-transaction'), stdin=stream)
+
+    def restore(self, dump: Path) -> None:
+        with B.open_regular(dump) as stream:
+            self.run(self.args('pg_restore', '--dbname=postgres', '--create',
+                               '--exit-on-error'), stdin=stream)
+
+    def query(self, sql: str) -> bytes:
+        return self.run(self.psql('cripta', sql))
+
+    def dump_list(self, dump: Path) -> bytes:
+        return self.run([str(B.PG/'pg_restore'), '--list', str(dump)], native=False)
+
+    def dump_rows(self, dump: Path, table: tuple[str, str]):
+        schema, name = R.names(*table)
+        return self.stream([str(B.PG/'pg_restore'), '--data-only', '--schema='+schema,
+                            '--table='+name, '--file=-', str(dump)], native=False)
+
+    def rows(self, sql: str):
+        return self.stream(self.psql('cripta', sql), native=True)
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+
+def source_query(sql: str) -> bytes:
+    return subprocess.run(
+        ['/usr/sbin/runuser', '-u', 'postgres', '--', str(B.PG/'psql'),
+         '--host=/var/run/postgresql', '--port=5432', '--username=postgres',
+         '--no-password', '--dbname=cripta', '-X', '-qAt', '--set=ON_ERROR_STOP=1',
+         '--command='+sql], check=True, capture_output=True, timeout=30,
+        env={**ENV, 'PGOPTIONS': ENV['PGOPTIONS']+' -c default_transaction_read_only=on '
+             '-c statement_timeout=20000 -c lock_timeout=1000'}).stdout
+
+
+def source_identity() -> tuple[tuple[int, str, bool], str, str]:
+    data = json.loads(source_query(
+        "SELECT json_build_array(current_user,current_database(),"
+        "current_setting('transaction_read_only'),pg_is_in_recovery(),"
+        "current_setting('server_version_num')::int,"
+        "(SELECT jsonb_agg(spcname ORDER BY spcname) FROM pg_tablespace),"
+        "(SELECT json_build_array(oid::bigint,rolname,rolsuper) FROM pg_roles WHERE oid=10))"))
+    B.need(data[:4] == ['postgres', 'cripta', 'on', False]
+           and 160000 <= data[4] < 170000 and data[5] == ['pg_default', 'pg_global']
+           and data[6] == [10, 'postgres', True], 'BACKUP_SOURCE_IDENTITY')
+    return ((10, 'postgres', True), R.json_sha(source_query(R.CATALOG_SQL)),
+            R.json_sha(source_query(R.ROLE_SQL)))
+
+
+@contextmanager
+def backup_interlock():
+    with global_interlock(Systemctl()):
+        fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(fd)
+            B.need(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0
+                   and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600,
+                   'BACKUP_LOCK_IDENTITY')
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+
+def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
+               max_seconds: int = 3600) -> Path:
+    """Sealed existing-service binding must supply reviewed inventory/peak bound."""
+    cgroup = Path('/proc/self/cgroup').read_text().splitlines()
+    B.need(os.geteuid() == os.getegid() == 0
+           and any(line.endswith(':/system.slice/'+PARENT) for line in cgroup)
+           and 60 <= max_seconds <= 3600 and type(peak_bytes) is int and peak_bytes > 0
+           and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
+    with backup_interlock():
+        st = SCRATCH.lstat()
+        B.need(SCRATCH.resolve(strict=True) == SCRATCH and stat.S_ISDIR(st.st_mode)
+               and st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711
+               and st.st_dev == B.ROOT.stat().st_dev != Path('/').stat().st_dev
+               and not any(SCRATCH.iterdir()), 'BACKUP_SCRATCH_SCOPE')
+        B.need(B.available(B.ROOT) >= peak_bytes+reserve, 'BACKUP_PEAK_HEADROOM')
+        deadline = time.monotonic()+max_seconds
+        bootstrap, catalog, roles = source_identity()
+        candidate = B.prepare_candidate(
+            B.ROOT, Path('/'), required,
+            lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
+            stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+        )
+        B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
+        scratch = Path(tempfile.mkdtemp(prefix='b-', dir=SCRATCH))
+        actor = pwd.getpwnam('postgres')
+        os.chown(scratch, actor.pw_uid, actor.pw_gid)
+        socket = scratch/'s'
+        socket.mkdir(mode=0o700)
+        os.chown(socket, actor.pw_uid, actor.pw_gid)
+        target = NativeTarget(scratch, deadline, reserve)
+        try:
+            target.init()
+            proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
+                                       source_catalog_sha256=catalog, source_roles_sha256=roles)
+            target.stop()
+            proof['generation'] = candidate.name
+            proof['verified_at'] = datetime.now(UTC).isoformat()
+            receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
+            with receipt.open('xb') as out:
+                os.fchmod(out.fileno(), 0o600)
+                out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
+                out.flush()
+                os.fsync(out.fileno())
+            B.sync_dir(B.ROOT)
+            return receipt
+        finally:
+            target.stop()
+            B.need(not (scratch/'data/postmaster.pid').exists() and scratch.parent == SCRATCH
+                   and scratch.resolve(strict=True) == scratch, 'BACKUP_RESTORE_STOP_UNKNOWN')
+            shutil.rmtree(scratch)
+            B.sync_dir(SCRATCH)
