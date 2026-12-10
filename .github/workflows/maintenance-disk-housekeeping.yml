@@ -77,3 +77,16 @@ jobs:
           CRIPTA_BACKUP_FIXTURE_SOURCE: ${{ job.services.postgres.id }}
           CRIPTA_BACKUP_FIXTURE_DEST: ${{ job.services.restore_postgres.id }}
         run: python -m pytest -q tests/maintenance/disk_housekeeping/test_system_backup_candidate.py -k pg16_restore
+
+      - name: Verify native isolated system backup restore and restart
+        run: |
+          if ! test -x /usr/lib/postgresql/16/bin/initdb; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y --no-install-recommends postgresql-16
+          fi
+          sudo -n systemd-run --unit=cripta-backup.service \
+            --wait --pipe --collect --quiet --property=Type=exec \
+            --property=RuntimeMaxSec=360s --working-directory="$PWD" \
+            --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_NATIVE_RESTORE_CI=1 \
+            "$(command -v python)" -m pytest -q \
+            tests/maintenance/disk_housekeeping/test_system_backup_native.py

@@ -61,7 +61,8 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
              'PrivateNetwork=true', 'RestrictAddressFamilies=AF_UNIX', 'PrivateTmp=true',
              'ProtectSystem=strict', 'ProtectHome=true', 'ProtectKernelTunables=true',
              'ProtectKernelModules=true', 'ProtectControlGroups=true', 'UMask=0077',
-             'InaccessiblePaths=/run/postgresql /etc/cripta /srv/cripta /data/cripta/backups',
+             'InaccessiblePaths=-/run/postgresql -/var/lib/postgresql -/etc/postgresql '
+             '-/etc/cripta -/srv/cripta -/data/cripta/backups',
              'ReadWritePaths='+str(scratch), 'WorkingDirectory='+str(scratch),
              'PartOf='+PARENT, 'BindsTo='+PARENT, 'KillMode=control-group',
              'TimeoutStopSec=30s', 'RuntimeMaxSec='+str(seconds)+'s')
