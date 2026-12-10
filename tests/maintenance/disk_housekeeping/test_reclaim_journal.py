@@ -69,16 +69,14 @@ def test_torn_terminal_never_clears_intent(root):
     p = root/('terminal-'+RID+'.json')
     p.write_bytes(b'{')
     p.chmod(0o600)
-    with Journal(root).locked() as journal:
-        with pytest.raises(ReclaimBlocked, match='RECORD_TORN'):
-            journal.begin(NEXT, SHA, DIGEST, baseline())
+    with Journal(root).locked() as journal, pytest.raises(ReclaimBlocked, match='RECORD_TORN'):
+        journal.begin(NEXT, SHA, DIGEST, baseline())
 
 
 def test_lock_and_exact_observation(root):
     with Journal(root).locked() as journal:
-        with pytest.raises(ReclaimBlocked, match='JOURNAL_LOCKED'):
-            with Journal(root).locked():
-                pytest.fail('competing lock accepted')
+        with pytest.raises(ReclaimBlocked, match='JOURNAL_LOCKED'), Journal(root).locked():
+            pytest.fail('competing lock accepted')
         journal.begin(RID, SHA, DIGEST, baseline())
         for value in (observe(baseline()), observe(baseline(), status='PRESERVATION_DIVERGED')):
             with pytest.raises(ReclaimBlocked):
@@ -94,10 +92,8 @@ def test_untrusted_record_and_root_rejected(root):
     with Journal(root).locked() as journal:
         journal.begin(RID, SHA, DIGEST, baseline())
     os.chmod(root/('intent-'+RID+'.json'), 0o644)
-    with Journal(root).locked() as journal:
-        with pytest.raises(ReclaimBlocked, match='RECORD_IDENTITY'):
-            journal.intent(RID)
+    with Journal(root).locked() as journal, pytest.raises(ReclaimBlocked, match='RECORD_IDENTITY'):
+        journal.intent(RID)
     root.chmod(0o755)
-    with pytest.raises(ReclaimBlocked, match='JOURNAL_DIRECTORY'):
-        with Journal(root).locked():
-            pytest.fail('unprotected journal')
+    with pytest.raises(ReclaimBlocked, match='JOURNAL_DIRECTORY'), Journal(root).locked():
+        pytest.fail('unprotected journal')
