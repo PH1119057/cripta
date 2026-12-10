@@ -6307,7 +6307,9 @@ def _ordinary_successor_behavior(
             (root, candidate_unit, commit) if new else (old_root, prior_unit, baseline)
         )
         def runtime() -> int:
-            pid = _ordinary_successor_live(owner, selected_root, dependency, selected_unit, template)
+            pid = _ordinary_successor_live(
+                owner, selected_root, dependency, selected_unit, template,
+            )
             if pid and owner.component in _TRADING_ENTRY_OWNERS:
                 _entry_loaded(owner, pid, selected_root, selected_commit,
                               behavior.entry_connector, dependency=dependency)
@@ -6458,7 +6460,9 @@ def _ordinary_successor_activate_locked(
                   and evidence.get("source_commit") == selected_commit
                   and evidence.get("dependency_digest") == dependency.name,
                   "SUCCESSOR_ACCEPTED_RECEIPT")
-            pid = _ordinary_successor_live(owner, selected_root, dependency, selected_unit, template)
+            pid = _ordinary_successor_live(
+                owner, selected_root, dependency, selected_unit, template,
+            )
             _need(pid > 0, "SUCCESSOR_ACCEPTED_RUNTIME_DRIFT")
             if owner.component in _TRADING_ENTRY_OWNERS:
                 health = json.loads(baseline_files["entry_health_baseline.json"])
