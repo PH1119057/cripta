@@ -54,9 +54,16 @@ def _db() -> psycopg.Connection:
     return conn
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_one_producer_publishes_exact_source_reference_not_second_tape(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, legacy: bool,
 ) -> None:
+    from test_component_registry_remaining_endpoints import legacy_market_module
+
+    publisher = publish_market_source_second
+    if legacy:
+        module = legacy_market_module(monkeypatch, "market_publication")
+        publisher = module.publish_market_source_second
     monkeypatch.setattr(source, "RELEASE", RELEASE)
     session = uuid4().hex
     evidence = NativeTradeEvidence(
@@ -106,14 +113,14 @@ def test_one_producer_publishes_exact_source_reference_not_second_tape(
         # the historical closed bar is permitted but a future accepted cursor
         # is correctly forbidden, even in disposable integration tests.
         publish_at = datetime.now(UTC)
-        publication = publish_market_source_second(
+        publication = publisher(
             conn, source_session_id=session,
             producer_release_commit=RELEASE,
             symbols=("LTCUSDT",), timeframes=("5",),
             observed_at=publish_at,
         )
         assert isinstance(publication, int)
-        assert publish_market_source_second(
+        assert publisher(
             conn, source_session_id=session,
             producer_release_commit=RELEASE,
             symbols=("LTCUSDT",), timeframes=("5",),

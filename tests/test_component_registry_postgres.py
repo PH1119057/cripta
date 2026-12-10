@@ -937,3 +937,97 @@ def test_initial_controller_rejects_missing_shadow_before_any_write(registry_wri
     assert registry_writer.database.observe("incomplete-initial").candidate is None
     assert registry_writer.receipts.pending() is None
     assert registry_writer.receipts.active() is None
+
+
+
+def test_remaining_entry_actual_historical_publisher_and_private_queue_pg16(admin, monkeypatch):
+    """Execute original provider/consumer SQL in isolated temporary PG tables."""
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from psycopg.rows import dict_row
+    from test_component_registry_remaining_endpoints import legacy_entry_publish, private_queue_sql
+    from test_universal_entry_execution_bridge import NOW, _bundle, _request
+
+    from bybit_workbench.universal_entry.execution_bridge import prepare_runtime_entry_command
+    from operations.connectivity import universal_entry_consumer
+
+    assert admin.info.server_version // 10000 == 16
+    admin.execute("""CREATE TEMP TABLE remaining_commands (
+        command_id text PRIMARY KEY, command_type text, symbol text, payload_json text,
+        state text, requested_at_epoch_ms bigint, strategy_execution_binding_id text,
+        execution_leg text, trading_account_id text, identity_status text) ON COMMIT DROP""")
+    admin.execute("""CREATE TEMP TABLE remaining_dispatches (
+        dispatch_id text, execution_request_id text PRIMARY KEY, command_id text,
+        state text, reason text, strategy_attempt_id text, entry_decision_id text, signal_id text,
+        strategy_id text, strategy_version text, strategy_config_fingerprint text,
+        entry_plan_fingerprint text, exit_plan_fingerprint text, payload jsonb,
+        capital_reservation_id text, exchange_position_slot_claim_id text,
+        position_mode_state_ref text) ON COMMIT DROP""")
+    admin.execute("""CREATE TEMP TABLE remaining_capital (
+        reservation_id text PRIMARY KEY, state text, state_reason text,
+        pre_dispatch_expires_at timestamptz) ON COMMIT DROP""")
+    tables = {
+        "runtime.trade_commands": "pg_temp.remaining_commands",
+        "strategy_entry.execution_dispatches": "pg_temp.remaining_dispatches",
+        "runtime.capital_reservations": "pg_temp.remaining_capital",
+    }
+
+    class DB:
+        def execute(self, sql, params=()):
+            for original, target in tables.items():
+                sql = sql.replace(original, target)
+            cursor = admin.cursor(row_factory=dict_row)
+            return cursor.execute(sql, params)
+
+    db = DB()
+    states = []
+    monkeypatch.setattr(universal_entry_consumer, "_record_request_state",
+                        lambda _db, request, **kw: states.append(
+                            (request.execution_request_id, kw["state"])))
+    publish = legacy_entry_publish()
+    queue = private_queue_sql()
+    prepared = []
+    for index in (1, 2):
+        account = "ta-" + str(index) * 32
+        req = replace(_request(), trading_account_id=account,
+                      execution_request_id=f"request-{index}",
+                      strategy_execution_binding_id=f"binding-{index}",
+                      capital_reservation_id=f"capital-{index}",
+                      exchange_position_slot_claim_id=f"slot-{index}")
+        command = prepare_runtime_entry_command(req, _bundle(), now=NOW + timedelta(seconds=1))
+        admin.execute("INSERT INTO remaining_capital VALUES (%s,'RESERVED',NULL,NULL)",
+                      (command.capital_reservation_id,))
+        publish(db, command, now=NOW + timedelta(seconds=1))
+        prepared.append(command)
+    assert len(states) == 2
+    assert admin.execute("SELECT count(*) FROM remaining_dispatches").fetchone() == (2,)
+    assert admin.execute(
+        "SELECT count(*) FROM remaining_capital WHERE state='DISPATCHED'",
+    ).fetchone() == (2,)
+    admin.execute("""INSERT INTO remaining_commands
+        (command_id,command_type,symbol,payload_json,state,requested_at_epoch_ms,
+         trading_account_id,identity_status) VALUES
+        ('web-foreign','entry','UNIUSDT','{}','queued',0,'foreign','PROVEN'),
+        ('web-unknown','entry','UNIUSDT','{}','queued',0,%s,'LEGACY_UNKNOWN')""",
+        (prepared[0].trading_account_id,))
+    for command in prepared:
+        selected = db.execute(queue, (command.trading_account_id,)).fetchone()
+        assert selected["command_id"] == command.command_id
+        assert selected["command_type"] == "entry"
+    # Same command id with conflicting identity must not dispatch or reserve.
+    with pytest.raises(RuntimeError, match="collision"), admin.transaction():
+        publish(db, replace(prepared[0], trading_account_id=prepared[1].trading_account_id),
+                now=NOW + timedelta(seconds=1))
+    assert admin.execute("SELECT count(*) FROM remaining_dispatches").fetchone() == (2,)
+    # Failure after queue insertion must roll back the entire source transaction.
+    expired = replace(prepared[0], command_id="expired-fixture",
+                      execution_request_id="expired-fixture", capital_reservation_id="expired")
+    admin.execute("INSERT INTO remaining_capital VALUES ('expired','RESERVED',NULL,"
+                  "clock_timestamp()-interval '1 second')")
+    with pytest.raises(RuntimeError, match="expired"), admin.transaction():
+        publish(db, expired, now=NOW + timedelta(seconds=1))
+    assert admin.execute("SELECT count(*) FROM remaining_commands WHERE "
+                         "command_id='expired-fixture'").fetchone() == (0,)
+    assert admin.execute("SELECT count(*) FROM remaining_dispatches").fetchone() == (2,)
+    assert len(states) == 2

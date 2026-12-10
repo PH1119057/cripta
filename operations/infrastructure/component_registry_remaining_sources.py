@@ -15,6 +15,7 @@ CONTINUOUS = "operations/connectivity/p90_r06_exit_owner.py"
 FIRSTFILL = "operations/connectivity/p90_real_independent_exit.py"
 NATIVE = "operations/monitoring/native_public_trade_source.py"
 BROKER = "operations/monitoring/p90l90_real_postfill_source_broker.py"
+POSTFILL_CLIENT = "operations/connectivity/p90l90_real_postfill_source_client.py"
 ENTRY_LIB = "src/bybit_workbench/universal_entry/"
 EXIT_LIB = "src/bybit_workbench/universal_exit/"
 MARKET_LIB = "src/bybit_workbench/market_data/"
@@ -23,7 +24,8 @@ BINDING = "src/bybit_workbench/strategy_position_binding.py"
 
 _ENTRY_CONSUMER = (PRIVATE, BINDING)
 _ENTRY_PROVIDER = (ENTRY, ENTRY_LIB + "execution_bridge.py")
-_EXIT_CONSUMER = (PRIVATE, EXIT_LIB + "execution_bridge.py", EXIT_LIB + "execution_store.py")
+_EXIT_CONSUMER = (PRIVATE, EXIT_LIB + "execution_bridge.py", EXIT_LIB + "execution_store.py",
+                  EXIT_LIB + "p90l90_exchange_safety.py")
 _EXIT_PROVIDER = (EXIT, CONTINUOUS, FIRSTFILL, EXIT_LIB + "p90l90_real_exit_execution.py",
                   EXIT_LIB + "execution_bridge.py", EXIT_LIB + "execution_store.py")
 # (provider, contract id, consumer files, provider files)
@@ -37,13 +39,18 @@ _SCOPE = {
     ("EXIT", "private-position"): (
         "PRIVATE_RUNTIME", "p90.private.protected-position",
         (CONTINUOUS, EXIT_LIB + "p90l90_real_position_provider.py", EXIT_LIB + "loader.py",
-         EXIT_LIB + "p90l90_real_observation.py"), (PRIVATE, POSITION, BINDING)),
+         EXIT_LIB + "p90l90_real_observation.py",
+         "src/bybit_workbench/exchange_position_identity.py"),
+        (PRIVATE, POSITION, BINDING)),
     ("EXIT", "postfill-source"): (
         "MARKET_SOURCE", "p90.market.postfill-window",
-        (FIRSTFILL, EXIT_LIB + "p90l90_real_postfill_port.py",
+        (FIRSTFILL, POSTFILL_CLIENT, EXIT_LIB + "p90l90_real_private_ipc.py",
+         EXIT_LIB + "p90l90_real_postfill_port.py",
          MARKET_LIB + "p90l90_real_publication_postfill.py",
          MARKET_LIB + "p90l90_real_publication_parity.py"),
-        (NATIVE, BROKER, MARKET_LIB + "p90l90_real_durable_postfill_source.py",
+        (NATIVE, BROKER, EXIT_LIB + "p90l90_real_private_ipc.py",
+         EXIT_LIB + "p90l90_real_observation.py", ENTRY_LIB + "trade_mirror.py",
+         MARKET_LIB + "p90l90_real_durable_postfill_source.py",
          MARKET_LIB + "p90l90_real_publication_postfill.py")),
     ("EXIT", "native-mfe-closed5m"): (
         "MARKET_SOURCE", "p90.market.native-mfe-closed5m",

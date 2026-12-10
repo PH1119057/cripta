@@ -15,7 +15,7 @@ import component_registry_remaining_sources as sources  # noqa: E402
 def test_complete_six_lane_source_scope():
     assert len(sources.remaining_lanes()) == 6
     pairs = sources.source_pairs()
-    assert len(pairs) == 32
+    assert len(pairs) == 39
     data = {key: ":".join(key).encode() for key in pairs}
     assert set(sources.verify_source_bytes(data, data)) == pairs
     for key in pairs:
@@ -32,10 +32,11 @@ def test_complete_six_lane_source_scope():
 
 
 def test_six_declarations_do_not_prove_the_endpoints():
-    from bybit_workbench.component_compatibility_registry import ActiveSelection
-    from bybit_workbench.p90_component_contracts import declared_provisions, declared_requirements
     from component_registry_backfill import PhysicalMember, ProcessIdentity, build_initial_plan
     from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import declared_provisions, declared_requirements
 
     names = ("ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME", "EXIT", "MARKET_SOURCE")
     now = datetime(2026, 12, 10, tzinfo=UTC)
