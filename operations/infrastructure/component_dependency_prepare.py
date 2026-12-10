@@ -5585,6 +5585,138 @@ def _activate_native_successor_locked(
     )
 
 
+
+def _native_resume_epoch(
+    events: list[dict[str, Any]], *, baseline: str, commit: str,
+) -> tuple[bool, dict[str, Any], str, str, dict[str, Any] | None]:
+    """Require the exact terminal epoch for the recorded physical start."""
+    from component_release_runtime import scope_resume_direction
+
+    new = scope_resume_direction(events, supplementary=frozenset({
+        "NATIVE_RETENTION_TIMER_STOP_INTENT", "NATIVE_RETENTION_DRAINED",
+        "NATIVE_EPOCH_STOP_INTENT", "NATIVE_TERMINAL_GAP_PROVEN",
+        "NATIVE_SUCCESSOR_PROVEN", "NATIVE_SUCCESSOR_WAIT",
+        "NATIVE_DEPENDENCY_STABILITY_PROVEN", "NATIVE_RETENTION_TIMER_RESTORE_INTENT",
+        "NATIVE_STABILITY_FAILURE", "NATIVE_SUCCESSOR_FAILURE", "NATIVE_SUCCESSOR_TIMEOUT",
+    }))
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    indices = [i for i, row in enumerate(events) if row["phase"] == prefix + "START_INTENT"]
+    _need(len(indices) == 1, "SUCCESSOR_NATIVE_RESUME_START")
+    start = indices[0]
+    stops = [i for i, row in enumerate(events[:start])
+             if row["phase"] == "NATIVE_EPOCH_STOP_INTENT"]
+    _need(bool(stops), "SUCCESSOR_NATIVE_RESUME_STOP")
+    stop = stops[-1]
+    gaps = [row for row in events[stop+1:start]
+            if row["phase"] == "NATIVE_TERMINAL_GAP_PROVEN"]
+    _need(len(gaps) == 1, "SUCCESSOR_NATIVE_RESUME_GAP")
+    before = events[stop]["epoch"]
+    terminal, ended = gaps[0]["epoch"], gaps[0]["ended"]
+    prior_commit = terminal["publication"]["commit"]
+    _need(prior_commit in (baseline, commit)
+          and (not new or prior_commit == baseline)
+          and before["publication"]["commit"] == prior_commit
+          and _native_time(ended) >= terminal["last"],
+          "SUCCESSOR_NATIVE_RESUME_EPOCH")
+    _native_progress(before, terminal)
+    first_rows = [row["epoch"] for row in events[start+1:]
+                  if row["phase"] == "NATIVE_SUCCESSOR_PROVEN"]
+    _need(len(first_rows) <= 1, "SUCCESSOR_NATIVE_RESUME_FIRST")
+    first = first_rows[0] if first_rows else None
+    if first is not None:
+        _need(first["session"] != terminal["session"]
+              and first["opened"] >= _native_time(ended)
+              and first["publication"]["id"] > terminal["publication"]["id"]
+              and first["publication"]["commit"] == (commit if new else baseline),
+              "SUCCESSOR_NATIVE_RESUME_FIRST")
+    return new, terminal, ended, prior_commit, first
+
+
+def _resume_native_successor(
+    *, events: list[dict[str, Any]], proof: dict[str, Any], baseline: str, commit: str,
+    dependency: Path, prior: bytes, candidate: bytes, owner: BindingOwner,
+    loaded_binding: Callable[..., dict[str, Any]], verify_checkpoint: Callable[[], None],
+    journal: Path, timing: Any,
+) -> str:
+    """Resume evidence acquisition, not a service command or timer mutation."""
+    import component_release_host as host
+
+    accepted = events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+    rolled_back = events[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED"
+    if accepted or rolled_back:
+        new = accepted
+        _need(events[-1].get("source_commit") == (commit if new else baseline)
+              and events[-1].get("dependency_digest") == dependency.name
+              and events[-1].get("neighbors_unchanged") is True,
+              "SUCCESSOR_NATIVE_TERMINAL_RECEIPT")
+    else:
+        new, terminal, ended, prior_commit, first = _native_resume_epoch(
+            events, baseline=baseline, commit=commit,
+        )
+    selected = commit if new else baseline
+    expected_neighbors = set(_next_monitor_neighbors(owner))
+    _need(set(proof["neighbors"]) == expected_neighbors
+          and proof["timing"] == timing.receipt(), "SUCCESSOR_NATIVE_RESUME_SCOPE")
+
+    def verify() -> dict[str, Any]:
+        verify_checkpoint()
+        _need(not any(set(line.split()) & {_NATIVE_UNIT, _NATIVE_RETENTION_TIMER}
+                      for line in host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "SUCCESSOR_NATIVE_RESUME_MANAGER")
+        _need(_unit_file(owner.unit_path) == (candidate if new else prior),
+              "SUCCESSOR_NATIVE_RESUME_BINDING")
+        _native_retention_restored()
+        if not (accepted or rolled_back):
+            _need({u: host._neighbor_unit(u) for u in expected_neighbors} == proof["neighbors"],
+                  "SUCCESSOR_NATIVE_RESUME_NEIGHBORS")
+        return loaded_binding(new)
+
+    process = verify()
+    if accepted or rolled_back:
+        _native_sample(_native_db(dependency), commit=selected, now=time.time())
+        return "COMPONENT_ALREADY_ACCEPTED" if accepted else "COMPONENT_GENERATION_ROLLED_BACK"
+    _need(process["pid"] != proof["prior_process"]["pid"],
+          "SUCCESSOR_NATIVE_RESUME_PROCESS")
+    # A previous publication may have aged out only after a recorded strict
+    # successor proof. Otherwise require the original live terminal row.
+    if first is None:
+        first = _native_successor(
+            _native_db(dependency, terminal["session"]), terminal,
+            commit=selected, prior_commit=prior_commit, now=time.time(),
+        )
+        host._record(journal, "NATIVE_SUCCESSOR_PROVEN", epoch=first)
+    current = first
+    start = last = time.monotonic()
+    samples = 0
+    while time.monotonic() - start < timing.total_seconds:
+        time.sleep(timing.sample_seconds)
+        _need(verify() == process, "SUCCESSOR_NATIVE_RESUME_PROCESS_DRIFT")
+        current = _native_stability_sample(
+            _native_db(dependency, terminal["session"],
+                       previous_publication_id=terminal["publication"]["id"]),
+            terminal, current, terminal_ended=ended, commit=selected,
+            prior_commit=prior_commit, now=time.time(),
+        )
+        now = time.monotonic()
+        _need(now - last <= timing.max_sample_gap_seconds, "BIND_NATIVE_SAMPLE_GAP")
+        last = now
+        samples += 1
+        if now - start >= timing.stability_seconds:
+            _native_progress(first, current, require_progress=True)
+            host._record(journal, "NATIVE_DEPENDENCY_STABILITY_PROVEN",
+                         seconds=now-start, samples=samples, process=process, epoch=current,
+                         retained_terminal=terminal, financial_readiness="NOT_CHECKED_HERE",
+                         resumed_without_restart=True)
+            _need(verify() == process, "SUCCESSOR_NATIVE_RESUME_PROCESS_DRIFT")
+            host._record(
+                journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
+                source_commit=selected, dependency_digest=dependency.name,
+                neighbors_unchanged=True, resumed_without_restart=True,
+            )
+            return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+    raise RuntimeError("BIND_NATIVE_STABILITY_TIMEOUT")
+
+
 def _bind_native_dependency_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -5643,26 +5775,43 @@ def _bind_native_dependency_locked(
     timing = ReleaseTiming()
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
-        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-        _need(bool(events) and events[0]["request_sha256"] == key
-              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+        _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_NATIVE_JOURNAL")
+        journal_raw = journal.read_bytes()
+        events = [json.loads(line) for line in journal_raw.splitlines()]
+        _need(journal_raw.endswith(b"\n") and bool(events)
+              and events[0]["request_sha256"] == key
+              and events[0]["reviewed_main"] == reviewed_main,
               "BIND_NATIVE_RECONCILIATION_REQUIRED")
         if successor is not None:
             verify_artifacts()
             host._protected(backup, directory=True)
             host._protected(backup / "manifest.json")
-            proof = (backup / "manifest.json").read_bytes()
-            _need(dep.digest(proof) == events[0].get("manifest_sha256")
-                  and json.loads(proof).get("artifact_sha256") == dep.digest(artifact)
-                  and events[-1].get("source_commit") == commit
-                  and events[-1].get("dependency_digest") == dependency.name
-                  and events[-1].get("neighbors_unchanged") is True,
+            saved_proof = (backup / "manifest.json").read_bytes()
+            saved_row = json.loads(saved_proof)
+            _need(dep.digest(saved_proof) == events[0].get("manifest_sha256")
+                  and saved_row.get("artifact_sha256") == dep.digest(artifact)
+                  and saved_row.get("request_sha256") == key
+                  and saved_row.get("source_commit") == commit
+                  and saved_row.get("prior_commit") == baseline
+                  and saved_row.get("dependency_digest") == dependency.name,
                   "SUCCESSOR_NATIVE_ACCEPTED_RECEIPT")
             assert prepared_receipt is not None
-            host._verify_rollback_checkpoint(backup, proof, {
-                "prior.service": prior, "candidate.service": candidate,
-                "preparation.json": prepared_receipt,
-            })
+            saved_bindings = {"prior.service": prior, "candidate.service": candidate,
+                              "preparation.json": prepared_receipt}
+
+            def verify_checkpoint() -> None:
+                source_check()
+                verify_artifacts()
+                host._verify_rollback_checkpoint(backup, saved_proof, saved_bindings)
+
+            return _resume_native_successor(
+                events=events, proof=saved_row, baseline=baseline, commit=commit,
+                dependency=dependency, prior=prior, candidate=candidate, owner=owner,
+                loaded_binding=loaded_binding, verify_checkpoint=verify_checkpoint,
+                journal=journal, timing=timing,
+            )
+        _need(events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+              "BIND_NATIVE_RECONCILIATION_REQUIRED")
         _need(_unit_file(owner.unit_path) == candidate, "BIND_NATIVE_ACCEPTED_BINDING")
         _native_loaded(root, dependency, commit, candidate=True)
         _native_retention_restored()

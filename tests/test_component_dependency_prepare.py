@@ -2085,6 +2085,32 @@ def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
         )
 
 
+def test_native_resume_requires_exact_terminal_epoch_and_start():
+    row = _native_sample_row()
+    baseline, commit = "a" * 40, "b" * 40
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    terminal = stage._native_sample(row, commit=baseline, now=now)
+    events = [
+        {"phase": "ADMISSION"}, {"phase": "COMPONENT_PREPARED"},
+        {"phase": "DEPLOY_STOP_INTENT"}, {"phase": "NATIVE_RETENTION_TIMER_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_DRAINED"},
+        {"phase": "NATIVE_EPOCH_STOP_INTENT", "epoch": terminal},
+        {"phase": "NATIVE_TERMINAL_GAP_PROVEN", "epoch": terminal,
+         "ended": "2026-12-07T14:00:21+00:00"},
+        {"phase": "DEPLOY_BINDING_INTENT"}, {"phase": "DEPLOY_RELOAD_INTENT"},
+        {"phase": "DEPLOY_START_INTENT"},
+    ]
+    direction, gap, ended, prior, first = stage._native_resume_epoch(
+        events, baseline=baseline, commit=commit,
+    )
+    assert direction and gap == terminal and prior == baseline and first is None
+    assert ended == events[6]["ended"]
+    for invalid in (events[:-1], events[:6] + events[7:],
+                    events + [{"phase": "UNKNOWN_MUTATION"}]):
+        with pytest.raises(RuntimeError, match="RESUME"):
+            stage._native_resume_epoch(invalid, baseline=baseline, commit=commit)
+
+
 def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
     prior_raw = _native_request_fixture()
     key = stage.dep.digest(prior_raw)
