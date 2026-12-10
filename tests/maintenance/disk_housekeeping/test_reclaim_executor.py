@@ -1,4 +1,5 @@
 import os
+from threading import current_thread
 
 import pytest
 
@@ -223,7 +224,6 @@ def test_pg16_guarded_heap_cancels_only_own_statement():
     if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
         pytest.skip('isolated PostgreSQL fixture only')
     import psycopg
-    from threading import current_thread
 
     with (psycopg.connect(dsn, autocommit=True) as conn,
           psycopg.connect(dsn, autocommit=True) as holder):

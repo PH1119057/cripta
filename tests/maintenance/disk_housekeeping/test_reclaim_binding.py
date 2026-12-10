@@ -1,3 +1,6 @@
+import json
+import os
+import time
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 
@@ -139,3 +142,80 @@ def test_combined_gate_requires_every_proof_and_preserves_intent(tmp_path, monke
         assert g.post_evidence['status'] == 'DDL_PRESERVED_RECOVERY_PENDING'
         assert g.post_evidence['production_recovery_verified'] is False
         assert journal.pending() == (a.request_id,)
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeypatch):
+    dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
+    if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
+        pytest.skip('disposable PG16 fixture only')
+    import psycopg
+
+    from operations.maintenance.disk_housekeeping import system_backup_restore as R
+
+    root = tmp_path/'journal'
+    root.mkdir(mode=0o700)
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute('CREATE TABLE analytics.market_publications '
+                     '(id int PRIMARY KEY, payload text NOT NULL)')
+        try:
+            conn.execute('CREATE TABLE analytics.bound_child '
+                         '(id int PRIMARY KEY, publication_id int '
+                         'REFERENCES analytics.market_publications(id))')
+            conn.execute("INSERT INTO analytics.market_publications SELECT i, "
+                         "repeat(md5(i::text),16) FROM generate_series(1,2000) i")
+            conn.execute('DELETE FROM analytics.market_publications WHERE id<1900')
+            conn.execute('INSERT INTO analytics.bound_child VALUES (1,1900)')
+            conn.execute("SET search_path='pg_catalog'")
+            oid, node, size = conn.execute(
+                "SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) "
+                "FROM pg_class WHERE oid='analytics.market_publications'::regclass"
+            ).fetchone()
+            target = E.HeapTarget(S.RELATION, oid, node, size)
+            scope = (('analytics', 'bound_child'), ('analytics', 'market_publications'))
+            monkeypatch.setattr(B.N, 'HEAP_SCOPE', scope)
+            monkeypatch.setattr(S, 'read_volumes',
+                                lambda: (S.Volume(1, 4*S.GIB), S.Volume(2, 12*S.GIB)))
+            with conn.transaction():
+                conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+                fingerprints = R.live_scope_fingerprints(
+                    conn, scope, deadline=time.monotonic()+5, max_bytes=1024**2)
+                value = archive()
+                value.update(relation=S.RELATION, tables=fingerprints,
+                             schema_table_count=len(conn.execute(R.TABLE_SQL).fetchone()[0]))
+                for key, query in (('catalog_sha256', R.CATALOG_SQL), ('roles_sha256', R.ROLE_SQL)):
+                    value[key] = R.json_sha(json.dumps(conn.execute(query).fetchone()[0]).encode())
+            value['scratch_rewrite'].update(after_relation_bytes=8192, wal_generated_bytes=4096)
+            a = replace(admission(), target=target, archive_proof_sha256=B.digest(value))
+            s = replace(screen(), table_oid=oid, relfilenode=node, old_relation_bytes=size)
+
+            class Provider(FixtureProviders):
+                def verify_archive(self, admission):
+                    # Fixture archive bytes only; actual native restore is a separate CI test.
+                    return value
+
+            if changed:
+                conn.execute("UPDATE analytics.market_publications SET payload='changed' WHERE id=1900")
+            with Journal(root).locked() as journal:
+                gate = B.BoundGate(a, Provider(None), conn, journal, s, expected_role='cripta')
+                if changed:
+                    with pytest.raises(E.ReclaimBlocked, match='ARCHIVE_LIVE_DRIFT'):
+                        E.rewrite_heap_one(conn, target, B.LIMITS, gate, expected_role='cripta')
+                    assert not journal.pending()
+                else:
+                    proof = E.rewrite_heap_one(conn, target, B.LIMITS, gate, expected_role='cripta')
+                    assert proof['row_preservation'] is True
+                    assert proof['linked_row_preservation'] is True
+                    assert gate.post_evidence['production_recovery_verified'] is False
+                    assert journal.pending() == (a.request_id,)
+                    observation = E.observe_heap_attempt(
+                        conn, target, journal.intent(a.request_id)['baseline'],
+                        expected_role='cripta')
+                    assert observation['status'] == 'REWRITE_IDENTITY_OBSERVED'
+            after_node = conn.execute(
+                "SELECT relfilenode::bigint FROM pg_class WHERE oid="
+                "'analytics.market_publications'::regclass").fetchone()[0]
+            assert (after_node == node) == changed
+        finally:
+            conn.execute('DROP TABLE IF EXISTS analytics.bound_child')
+            conn.execute('DROP TABLE analytics.market_publications')
