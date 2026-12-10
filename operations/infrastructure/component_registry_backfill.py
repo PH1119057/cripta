@@ -536,7 +536,20 @@ def build_initial_plan(
     )
     verify_shadow_dispositions(plan, legacy, reviewed_lanes, r06_equality, health_shadow,
                                account_shadow, baseline_shadow)
-    verify_market_shadow_evidence(plan, reviewed_lanes, market_shadow)
+    from component_registry_observer_market_shadow import (
+        OBSERVER_MARKET_KIND,
+        verify_observer_market_shadow,
+    )
+
+    observer_market = tuple(row for row in market_shadow
+                            if isinstance(row, Mapping)
+                            and row.get("evidence_kind") == OBSERVER_MARKET_KIND)
+    other_market = tuple(row for row in market_shadow if row not in observer_market)
+    verify_market_shadow_evidence(plan, reviewed_lanes, other_market)
+    observer_point = verify_observer_market_shadow(plan, reviewed_lanes, observer_market)
+    if observer_point is not None:
+        need(all((row["source_session_id"], row["publication_id"]) == observer_point
+                 for row in other_market), "OBSERVER_MARKET_PUBLICATION_SPLIT")
     need(all(row[-2] != "BLOCKED_INPUT_CONTRACT" for row in plan.resolutions),
          "REQUIRED_INPUT_BLOCKED")
     physical_index(plan, inventory)
