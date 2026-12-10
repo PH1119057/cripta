@@ -20,9 +20,13 @@ from pathlib import Path
 from typing import Any
 
 import component_dependency_closure as dep
-from component_release_exit_new_install import verify_exit_dependency_artifact
+from component_release_exit_new_install import (
+    _RUNTIME_ASSETS, _SIBLINGS, verify_exit_dependency_artifact,
+)
 from component_release_exit_process_readback import collect_exit_process_readback
-from component_release_exit_unit_spec import build_exit_dependency_binding
+from component_release_exit_unit_spec import (
+    build_exit_dependency_binding, build_exit_successor_unit,
+)
 
 _UNIT = "cripta-universal-exit-consumer.service"
 _PARENT = Path("/srv/cripta/components/exit/releases")
@@ -89,6 +93,88 @@ def verify_artifact(plan: dict[str, Any], root: Path, dependency: Path,
               "CANDIDATE_PYTHON")
 
 
+
+def successor_source_plan(
+    plan: dict[str, Any], prior_plan: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    """Pure preparation plan from a verified historical archive predecessor.
+
+    Reuse the original Exit source closure (all Git src, fixed local siblings
+    and runtime assets), not the old component venv. The locked caller must
+    independently verify the historical journal, artifact and live binding.
+    """
+    from component_release_host import archive_files
+
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    _need(prior_plan["component"] == "EXIT"
+          and prior_plan["source_commit"] == baseline and baseline != commit
+          and prior_plan["dependency_digest"] == plan["dependency_digest"]
+          and dependency == _PARENT.parent.parent / "dependencies" / plan["dependency_digest"],
+          "SUCCESSOR_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
+          == prior_plan["manifest_sha256"]
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+          "SUCCESSOR_PRIOR_PINS")
+    old = json.loads(prior_manifest)
+    _need(isinstance(old, dict) and old.get("state") == "IMMUTABLE_EXIT_CANDIDATE_PREPARED"
+          and old.get("component_id") == "EXIT" and old.get("source_commit") == baseline
+          and old.get("archive_sha256") == prior_plan["archive_sha256"]
+          and old.get("payload_sha256") == prior_plan["payload_sha256"]
+          and old.get("cutover_authorized") is False
+          and old.get("financial_mutation_authorized") is False,
+          "SUCCESSOR_PRIOR_MANIFEST")
+    fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
+
+    def closure(source: str) -> dict[str, bytes]:
+        files = archive_files(git_bytes("archive", "--format=tar", source, "--", "src", *fixed))
+        _need(set(fixed) <= set(files)
+              and "src/bybit_workbench/__init__.py" in files
+              and all(name in fixed or name.startswith("src/") for name in files),
+              "SUCCESSOR_CLOSURE")
+        return files
+
+    previous = closure(baseline)
+    _need(old.get("blob_sha256") == {name: dep.digest(data) for name, data in previous.items()}
+          and dep.digest(previous[_ENTRY]) == prior_plan["source_sha256"]
+          and dep.digest(previous[_LOCK]) == prior_plan["dependency_lock_sha256"],
+          "SUCCESSOR_PRIOR_GIT_CLOSURE")
+    files = closure(commit)
+    _need(files[_LOCK] == previous[_LOCK], "SUCCESSOR_DEPENDENCY_LOCK")
+    template_path = "operations/systemd/cripta-universal-exit-consumer.service"
+    template = git_bytes("show", baseline + ":" + template_path)
+    _need(git_bytes("show", commit + ":" + template_path) == template,
+          "SUCCESSOR_UNIT_TEMPLATE")
+    candidate = build_exit_successor_unit(
+        source_unit=template.decode("utf-8"), prior=prior_unit,
+        prior_unit_sha256=plan["prior_unit_sha256"], baseline_commit=baseline,
+        component_commit=commit, component_lock_sha256=prior_plan["dependency_lock_sha256"],
+        source_compatibility_commit=prior_plan["source_compatibility_commit"],
+        dependency_digest=plan["dependency_digest"],
+    )
+    changed = sorted(name for name in set(previous) | set(files)
+                     if previous.get(name) != files.get(name))
+    _need(bool(changed), "SUCCESSOR_NO_SOURCE_DELTA")
+    root = _PARENT / commit
+    files["COMPONENT_MANIFEST.json"] = dep.canonical({
+        "schema": 1, "component": "EXIT", "source_commit": commit,
+        "baseline_commit": baseline, "entrypoint": str(root / _ENTRY),
+        "source_sha256": dep.digest(files[_ENTRY]),
+        "dependency_digest": dependency.name, "unit_sha256": dep.digest(candidate),
+        "prior_unit_sha256": plan["prior_unit_sha256"],
+        "prior_manifest_sha256": plan["prior_manifest_sha256"],
+        "prior_binding_main": plan["prior_binding_main"],
+        "prior_binding_request_sha256": plan["prior_binding_request_sha256"],
+        "source_compatibility_commit": prior_plan["source_compatibility_commit"],
+        "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
+        "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
+    })
+    return root, files, candidate
+
+
 def locked_versions(raw: bytes) -> dict[str, str]:
     rows: dict[str, str] = {}
     for line in raw.decode("ascii").splitlines():
@@ -147,14 +233,21 @@ print(json.dumps({'python':list(sys.version_info[:3]),'pq':psycopg.pq.version(),
 
 
 def import_parity(plan: dict[str, Any], root: Path, dependency: Path, *,
-                  rollback_only: bool = False) -> None:
+                  rollback_only: bool = False, successor_root: Path | None = None) -> None:
     versions = locked_versions((root / _LOCK).read_bytes())
     results = []
-    for new in ((False,) if rollback_only else (False, True)):
+    if successor_root is not None:
+        _need(not rollback_only and successor_root != root, "SUCCESSOR_IMPORT_SCOPE")
+        probes = ((root, True), (successor_root, True))
+    else:
+        probes = ((root, False),) if rollback_only else ((root, False), (root, True))
+    for probe_root, new in probes:
+        _need(locked_versions((probe_root / _LOCK).read_bytes()) == versions,
+              "SUCCESSOR_IMPORT_LOCK")
         site = (dependency / "usr/lib/python3.12/site-packages" if new
-                else root / ".venv/lib/python3.12/site-packages")
-        python = dependency / dep._LAUNCHER if new else root / ".venv/bin/python"
-        paths = [str(root / "src"), str(root / "operations/connectivity")]
+                else probe_root / ".venv/lib/python3.12/site-packages")
+        python = dependency / dep._LAUNCHER if new else probe_root / ".venv/bin/python"
+        paths = [str(probe_root / "src"), str(probe_root / "operations/connectivity")]
         if new:
             paths.append(str(site))
         cmd = [
@@ -163,11 +256,11 @@ def import_parity(plan: dict[str, Any], root: Path, dependency: Path, *,
             "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
             "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
             "--property=PrivateNetwork=yes", "--property=TimeoutStartSec=25",
-            "--property=WorkingDirectory=" + str(root),
+            "--property=WorkingDirectory=" + str(probe_root),
             "/usr/bin/env", "PYTHONPATH=" + ":".join(paths), "PYTHONNOUSERSITE=1",
             "CRIPTA_RELEASE_COMMIT=" + plan["source_compatibility_commit"],
             str(python), "-B", *(["-S", "-P"] if new else []),
-            "-c", _IMPORT, str(root), str(site), json.dumps(versions, sort_keys=True),
+            "-c", _IMPORT, str(probe_root), str(site), json.dumps(versions, sort_keys=True),
         ]
         probe = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
                                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})

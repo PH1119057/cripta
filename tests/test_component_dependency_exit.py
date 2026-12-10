@@ -1,8 +1,10 @@
 """Exit pinned dependency controller contract; no production invocations."""
 from __future__ import annotations
 
+import io
 import json
 import sys
+import tarfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -148,3 +150,151 @@ def test_reviewed_exit_request_selects_exact_immutable_identity():
     assert plan["restart_python_sha256"] == (
         "6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410"
     )
+
+
+def successor_fixture():
+    prior = request()
+    baseline = prior["source_commit"]
+    commit = "e" * 40
+    fixed = (ex._ENTRY, ex._LOCK, *ex._SIBLINGS, *ex._RUNTIME_ASSETS)
+    previous = {name: name.encode() for name in fixed}
+    previous["src/bybit_workbench/__init__.py"] = b""
+    previous["src/bybit_workbench/universal_exit/loader.py"] = b"old loader"
+    files = {**previous, "src/bybit_workbench/universal_exit/loader.py": b"new loader",
+             "src/bybit_workbench/new_contract.py": b"new contract"}
+    prior["source_sha256"] = ex.dep.digest(previous[ex._ENTRY])
+    prior["dependency_lock_sha256"] = ex.dep.digest(previous[ex._LOCK])
+    template = (ROOT / "operations/systemd/cripta-universal-exit-consumer.service").read_bytes()
+    from component_release_exit_unit_spec import build_exit_unit_candidate
+
+    unit = build_exit_unit_candidate(
+        source_unit=template.decode(), component_commit=baseline,
+        component_lock_sha256=prior["dependency_lock_sha256"],
+        source_compatibility_commit=prior["source_compatibility_commit"],
+    )
+    unsealed = str(unit["unit_text"]).encode()
+    prior["prior_unit_sha256"] = ex.dep.digest(unsealed)
+    sealed = ex.binding(prior, unsealed)
+    marker = {
+        "state": "IMMUTABLE_EXIT_CANDIDATE_PREPARED", "component_id": "EXIT",
+        "source_commit": baseline, "archive_sha256": prior["archive_sha256"],
+        "payload_sha256": prior["payload_sha256"], "cutover_authorized": False,
+        "financial_mutation_authorized": False,
+        "blob_sha256": {name: ex.dep.digest(data) for name, data in previous.items()},
+    }
+    manifest = ex.dep.canonical(marker)
+    prior["manifest_sha256"] = ex.dep.digest(manifest)
+    plan = {
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": "EXIT",
+        "baseline_commit": baseline, "source_commit": commit,
+        "dependency_digest": prior["dependency_digest"],
+        "prior_manifest_sha256": prior["manifest_sha256"],
+        "prior_unit_sha256": ex.dep.digest(sealed), "prior_binding_main": "f" * 40,
+        "prior_binding_request_sha256": ex.dep.digest(ex.dep.canonical(prior)),
+    }
+
+    def archive(rows):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w") as tar:
+            for name, data in rows.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+        return out.getvalue()
+
+    def git_bytes(*args):
+        if args[:2] == ("merge-base", "--is-ancestor"):
+            assert args[2:] in ((baseline, commit), (commit, "f" * 40))
+            return b""
+        if args[0] == "archive":
+            assert args[1:] == ("--format=tar", args[2], "--", "src", *fixed)
+            return archive({baseline: previous, commit: files}[args[2]])
+        assert args[0] == "show" and args[1] in (
+            baseline + ":operations/systemd/cripta-universal-exit-consumer.service",
+            commit + ":operations/systemd/cripta-universal-exit-consumer.service",
+        )
+        return template
+
+    kwargs = dict(
+        reviewed_main="f" * 40, git_bytes=git_bytes, prior_manifest=manifest,
+        prior_unit=sealed, dependency=ex._PARENT.parent.parent / "dependencies"
+        / plan["dependency_digest"],
+    )
+    return plan, prior, previous, files, kwargs
+
+
+def test_exit_successor_source_plan_reuses_full_verified_closure():
+    plan, prior, previous, files, kwargs = successor_fixture()
+    root, package, unit = ex.successor_source_plan(plan, prior, **kwargs)
+    assert root == ex._PARENT / plan["source_commit"]
+    manifest = json.loads(package.pop("COMPONENT_MANIFEST.json"))
+    assert package == files
+    assert set(manifest["changed_sources"]) == {
+        "src/bybit_workbench/universal_exit/loader.py",
+        "src/bybit_workbench/new_contract.py",
+    }
+    assert manifest["source_compatibility_commit"] == prior["source_compatibility_commit"]
+    assert manifest["dependency_digest"] == prior["dependency_digest"]
+    assert manifest["local_sources"] == {
+        name: ex.dep.digest(data) for name, data in files.items() if name != ex._ENTRY
+    }
+    assert not any(name.startswith(".venv/") for name in package)
+    assert unit.replace(plan["source_commit"].encode(), plan["baseline_commit"].encode()) == (
+        kwargs["prior_unit"]
+    )
+    assert previous[ex._LOCK] == package[ex._LOCK]
+
+
+def test_exit_successor_rejects_prior_drift_dependency_changes_and_foreign_source():
+    plan, prior, previous, files, kwargs = successor_fixture()
+    for bad in (
+        {**plan, "prior_manifest_sha256": "0" * 64},
+        {**plan, "prior_unit_sha256": "0" * 64},
+        {**plan, "baseline_commit": "0" * 40},
+    ):
+        with pytest.raises(RuntimeError):
+            ex.successor_source_plan(bad, prior, **kwargs)
+    previous[ex._ENTRY] = b"tampered predecessor"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_GIT_CLOSURE"):
+        ex.successor_source_plan(plan, prior, **kwargs)
+    plan, prior, previous, files, kwargs = successor_fixture()
+    files[ex._LOCK] = b"changed lock"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_DEPENDENCY_LOCK"):
+        ex.successor_source_plan(plan, prior, **kwargs)
+    plan, prior, previous, files, kwargs = successor_fixture()
+    files["operations/connectivity/private_runtime.py"] = b"foreign owner"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_CLOSURE"):
+        ex.successor_source_plan(plan, prior, **kwargs)
+
+
+def test_exit_successor_preparation_routes_under_existing_lock(tmp_path, monkeypatch):
+    plan, _, _, _, _ = successor_fixture()
+    raw = ex.dep.canonical(plan)
+    assert stage._successor_request(raw) == plan
+    with pytest.raises(RuntimeError):
+        stage._successor_request(ex.dep.canonical({**plan, "extra_path": "/tmp"}))
+    # Preparation is not activation: the latter remains fail closed until
+    # the Exit-specific rollback and registry acceptance path is wired.
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_REQUEST"):
+        stage._successor_activation_request(ex.dep.canonical({
+            "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+            "component": "EXIT", "prepare_commit": "a" * 40,
+            "prepare_request_sha256": "a" * 64, "prepare_receipt_sha256": "b" * 64,
+        }))
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    import component_release_host as host
+
+    monkeypatch.setattr(host, "_protected", Mock())
+    lock = tmp_path / "lock"
+    lock.touch()
+    dependency = tmp_path / "dependency"
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=dependency))
+    prepare = Mock(return_value="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED")
+    monkeypatch.setattr(stage, "_prepare_exit_successor_locked", prepare)
+    source = Mock()
+    assert stage.bind_dependency(
+        raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+        source_check=source, state_root=tmp_path, backup_root=tmp_path, lock_path=lock,
+    ) == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+    assert prepare.call_count == 1
+    assert prepare.call_args.kwargs["dependency"] == dependency

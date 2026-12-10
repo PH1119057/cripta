@@ -2532,15 +2532,15 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64}
-    observer = isinstance(row, dict) and row.get("component") == "ENTRY_OBSERVER"
-    if observer:
+    special = isinstance(row, dict) and row.get("component") in ("ENTRY_OBSERVER", "EXIT")
+    if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
-          and (observer or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
+          and (special or row["component"] in _SUCCESSOR_ADDITIONAL_SOURCES),
           "SUCCESSOR_REQUEST")
     for key, length in fields.items():
         _need(isinstance(row[key], str)
@@ -2868,13 +2868,144 @@ def _run_ws_schema_program(
     return digest
 
 
+def _stage_sealed_successor_files(root: Path, files: dict[str, bytes]) -> None:
+    """Shared immutable staging for reviewed sealed source successors."""
+    from component_release_host import _dir, _protected, _syncdir, _write
+
+    gid = grp.getgrnam("cripta").gr_gid
+    for directory in (root.parent.parent, root.parent, root):
+        _dir(directory, gid)
+    paths = {root / name: data for name, data in files.items()}
+    directories = {parent for path in paths for parent in path.parents
+                   if parent != root and parent.is_relative_to(root)}
+    for directory in sorted(directories, key=lambda path: len(path.parts)):
+        _dir(directory, gid)
+    for path, data in paths.items():
+        if not path.exists():
+            _write(path, data, gid)
+        info = _protected(path)
+        _need(path.read_bytes() == data and info.st_gid == gid
+              and stat.S_IMODE(info.st_mode) == 0o440, "SUCCESSOR_ARTIFACT_DRIFT")
+    _need(set(root.rglob("*")) == set(paths) | directories, "SUCCESSOR_ARTIFACT_SET")
+    for directory in sorted(directories, key=lambda path: -len(path.parts)):
+        _syncdir(directory)
+    _syncdir(root)
+    _sealed_successor_files(root, files)
+
+
+def _persist_successor_preparation(
+    state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
+) -> str:
+    from component_release_host import _protected, _syncdir, _write
+
+    receipt = _successor_prepared_receipt(
+        raw, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
+    )
+    path = state_root / ("successor-" + dep.digest(raw) + ".json")
+    if not path.exists():
+        _write(path, receipt, 0, 0o600)
+        _syncdir(state_root)
+    _protected(path)
+    _need(path.read_bytes() == receipt, "SUCCESSOR_RECEIPT_DRIFT")
+    return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+
+def _prepare_exit_successor_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    dependency: Path,
+) -> str:
+    """Use the same preparation lock and receipt, with Exit's historical pins."""
+    from component_release_host import _protected
+
+    plan = _successor_request(raw)
+    _need(plan["component"] == "EXIT", "SUCCESSOR_EXIT_SCOPE")
+    old_main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
+    git_bytes("merge-base", "--is-ancestor", old_main, reviewed_main)
+    matches = tuple(child for child in _binding_members(git_bytes("show", old_main + ":" + _REQUEST))
+                    if dep.digest(child) == key)
+    _need(len(matches) == 1, "SUCCESSOR_EXIT_PRIOR_REQUEST")
+    prior_plan = parse_binding_request(matches[0])
+    _need(prior_plan["component"] == "EXIT"
+          and prior_plan["source_commit"] == plan["baseline_commit"]
+          and prior_plan["dependency_digest"] == plan["dependency_digest"],
+          "SUCCESSOR_EXIT_PRIOR_IDENTITY")
+    journal = state_root / ("dependency-bind-" + key + ".jsonl")
+    backup = backup_root / ("dependency-bind-" + key)
+    _protected(journal)
+    _protected(backup, directory=True)
+    _need(0 < journal.stat().st_size <= 16 * 1024 * 1024, "SUCCESSOR_EXIT_JOURNAL_BOUNDS")
+    body = journal.read_bytes()
+    _need(body.endswith(b"\n"), "SUCCESSOR_EXIT_JOURNAL_INCOMPLETE")
+    events = [json.loads(line) for line in body.splitlines()]
+    _need(len(events) >= 2 and all(isinstance(event, dict) for event in events),
+          "SUCCESSOR_EXIT_JOURNAL")
+    first, last = events[0], events[-1]
+    _need(first.get("phase") == "ADMISSION" and first.get("reviewed_main") == old_main
+          and first.get("request_sha256") == key and first.get("backup") == str(backup)
+          and last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED"
+          and last.get("source_commit") == prior_plan["source_commit"]
+          and last.get("dependency_digest") == dependency.name,
+          "SUCCESSOR_EXIT_PRIOR_ACCEPTANCE")
+    for name in ("prior.service", "candidate.service", "manifest.json"):
+        _protected(backup / name)
+        _need(0 < (backup / name).stat().st_size <= 16384, "SUCCESSOR_EXIT_BACKUP_BOUNDS")
+    proof = (backup / "manifest.json").read_bytes()
+    meta = json.loads(proof)
+    _need(dep.digest(proof) == first.get("manifest_sha256")
+          and meta.get("component") == "EXIT"
+          and meta.get("source_commit") == prior_plan["source_commit"]
+          and meta.get("dependency_digest") == dependency.name
+          and meta.get("retained_artifact_sha256") == prior_plan["payload_sha256"]
+          and meta.get("retained_manifest_sha256") == prior_plan["manifest_sha256"],
+          "SUCCESSOR_EXIT_BACKUP_IDENTITY")
+    adapter = _load_exit_binding(reviewed_main, git_bytes, state_root)
+    prior_unit = (backup / "candidate.service").read_bytes()
+    _need(adapter.binding(prior_plan, (backup / "prior.service").read_bytes()) == prior_unit
+          and dep.digest(prior_unit) == meta.get("unit_sha256")
+          and _unit_file(_EXIT_OWNER.unit_path) == prior_unit,
+          "SUCCESSOR_EXIT_PRIOR_UNIT")
+    old_root = _COMPONENTS / "exit" / "releases" / plan["baseline_commit"]
+    adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+    marker = old_root / "EXIT_COMPONENT_PREPARED.json"
+    _protected(marker)
+    _need(0 < marker.stat().st_size <= 1024 * 1024, "SUCCESSOR_EXIT_MANIFEST_BOUNDS")
+    root, files, candidate = adapter.successor_source_plan(
+        plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        prior_manifest=marker.read_bytes(), prior_unit=prior_unit, dependency=dependency,
+    )
+    initial = _binding_unit(_EXIT_OWNER)
+    _need(initial["ActiveState"] == "active" and initial["SubState"] == "running"
+          and initial["NeedDaemonReload"] == "no"
+          and initial["FragmentPath"] == str(_EXIT_OWNER.unit_path)
+          and int(initial["MainPID"]) > 0, "SUCCESSOR_EXIT_PRIOR_PROCESS")
+    pid = int(initial["MainPID"])
+    loaded = adapter.loaded(prior_plan, dependency, new=True,
+                            expected_restarts=int(initial["NRestarts"]))
+    _need(int(str(loaded["pid"])) == pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    _stage_sealed_successor_files(root, files)
+    adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
+    source_check()
+    _need(_binding_unit(_EXIT_OWNER) == initial
+          and _unit_file(_EXIT_OWNER.unit_path) == prior_unit,
+          "SUCCESSOR_EXIT_PRIOR_DRIFT")
+    _need(adapter.loaded(prior_plan, dependency, new=True,
+                         expected_restarts=int(initial["NRestarts"])) == loaded,
+          "SUCCESSOR_EXIT_LOADED_DRIFT")
+    _sealed_successor_files(root, files)
+    return _persist_successor_preparation(
+        state_root, raw, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=candidate, prior_pid=pid,
+    )
+
+
 def prepare_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, lock_path: Path,
     backup_root: Path | None = None,
 ) -> str:
     """Seal and import-probe a successor without changing any live binding."""
-    from component_release_host import _dir, _protected, _syncdir, _write
+    from component_release_host import _protected
 
     plan = _successor_request(raw)
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
@@ -2896,6 +3027,14 @@ def prepare_sealed_successor(
                 source_check=source_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
             ))
+        if plan["component"] == "EXIT":
+            _need(backup_root is not None, "SUCCESSOR_EXIT_BACKUP_ROOT")
+            assert backup_root is not None
+            return _prepare_exit_successor_locked(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency,
+            )
         old_owner = _OWNERS[plan["component"]]
         old_root = _COMPONENTS / old_owner.root_name / "releases" / plan["baseline_commit"]
         _protected(old_root, directory=True)
@@ -2924,24 +3063,7 @@ def prepare_sealed_successor(
                                     old_root / old_owner.script_name, old_owner.argv)
               and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
         dep.verify_loaded(dependency, pid)
-        gid = grp.getgrnam("cripta").gr_gid
-        for directory in (root.parent.parent, root.parent, root):
-            _dir(directory, gid)
-        paths = {root / name: data for name, data in files.items()}
-        directories = {parent for path in paths for parent in path.parents
-                       if parent != root and parent.is_relative_to(root)}
-        for directory in sorted(directories, key=lambda path: len(path.parts)):
-            _dir(directory, gid)
-        for path, data in paths.items():
-            if not path.exists():
-                _write(path, data, gid)
-            info = _protected(path)
-            _need(path.read_bytes() == data and info.st_gid == gid
-                  and stat.S_IMODE(info.st_mode) == 0o440, "SUCCESSOR_ARTIFACT_DRIFT")
-        _need(set(root.rglob("*")) == set(paths) | directories, "SUCCESSOR_ARTIFACT_SET")
-        for directory in sorted(directories, key=lambda path: -len(path.parts)):
-            _syncdir(directory)
-        _syncdir(root)
+        _stage_sealed_successor_files(root, files)
         _binding_import(old_owner, dependency / dep._LAUNCHER,
                         old_root / old_owner.script_name, dependency)
         _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
@@ -2950,17 +3072,10 @@ def prepare_sealed_successor(
               and _unit_file(old_owner.unit_path) == prior_unit,
               "SUCCESSOR_PRIOR_DRIFT")
         dep.verify_loaded(dependency, pid)
-        receipt = _successor_prepared_receipt(
-            raw, manifest=files["COMPONENT_MANIFEST.json"],
+        return _persist_successor_preparation(
+            state_root, raw, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=pid,
         )
-        path = state_root / ("successor-" + dep.digest(raw) + ".json")
-        if not path.exists():
-            _write(path, receipt, 0, 0o600)
-            _syncdir(state_root)
-        _protected(path)
-        _need(path.read_bytes() == receipt, "SUCCESSOR_RECEIPT_DRIFT")
-        return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
     finally:
         os.close(fd)
 
