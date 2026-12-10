@@ -1,0 +1,237 @@
+"""Sealed dispatcher for the existing backup.service; no arbitrary command input.
+
+Absent a request, exec the byte-identical sealed legacy daily script. A separate
+root-reviewed request and explicit start marker authorize one non-publishing
+rehearsal. Failure or lost outcome never falls through to legacy rotation.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import stat
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+COMPONENT = Path('/usr/local/libexec/cripta-maintenance/system_backup')
+JOB = Path('operations/maintenance/disk_housekeeping/system_backup_job.py')
+LEGACY = 'legacy_backup.sh'
+
+
+def bootstrap() -> Path:
+    if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated
+            and sys.flags.no_site and sys.dont_write_bytecode):
+        raise RuntimeError('BACKUP_SEALED_ACTOR_REQUIRED')
+    current = COMPONENT / 'current'
+    for path in (COMPONENT, *COMPONENT.parents, COMPONENT/'releases', COMPONENT/'history'):
+        st = path.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_gid != 0 or st.st_mode & 0o022:
+            raise RuntimeError('BACKUP_MANAGEMENT_ROOT')
+    link = current.lstat()
+    target = os.readlink(current)
+    if (link.st_uid != 0 or link.st_gid != 0 or not stat.S_ISLNK(link.st_mode)
+            or re.fullmatch(r'releases/[0-9a-f]{40}', target) is None):
+        raise RuntimeError('BACKUP_CURRENT_IDENTITY')
+    dest = COMPONENT / target
+    if dest.resolve() != dest or Path(__file__).resolve() != dest / JOB:
+        raise RuntimeError('BACKUP_LOADED_PATH')
+    for path in (dest, *dest.rglob('*')):
+        st = path.lstat()
+        mode = stat.S_IMODE(st.st_mode)
+        if (st.st_uid != 0 or st.st_gid != 0
+                or not ((stat.S_ISDIR(st.st_mode) and mode == 0o555)
+                        or (stat.S_ISREG(st.st_mode) and mode == 0o444 and st.st_nlink == 1))):
+            raise RuntimeError('BACKUP_PAYLOAD_NOT_SEALED')
+    return dest
+
+
+if __name__ == '__main__' and not __package__:
+    sys.path.insert(0, str(bootstrap()))
+    __package__ = 'operations.maintenance.disk_housekeeping'
+
+from ..release_transaction import sync_dir, validate  # noqa: E402
+from ..systemd_timer_adapter import Systemctl  # noqa: E402
+from . import system_backup_candidate as B  # noqa: E402
+from . import system_backup_native as N  # noqa: E402
+from . import system_backup_request as Q  # noqa: E402
+
+
+def installed(dest: Path) -> str:
+    B.need(not Q.present(COMPONENT/'deployment.pending'), 'BACKUP_DEPLOYMENT_PENDING')
+    state = json.loads(Q.read_private(COMPONENT/'journal.json'))
+    B.need(state['phase'] == 'COMMITTED' and state['installed'] == dest.name
+           and state['manifest']['commit'] == dest.name
+           and os.readlink(COMPONENT/'current') == 'releases/'+dest.name,
+           'BACKUP_RELEASE_IDENTITY')
+    validate(dest, state['manifest'], installed=True)
+    return dest.name
+
+
+def idle(manager: Systemctl) -> None:
+    state = manager.show(N.PARENT, ('ActiveState', 'MainPID', 'ControlPID', 'Job'))
+    B.need(state == {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0',
+                     'Job': ''}, 'BACKUP_SERVICE_NOT_IDLE')
+
+
+def timer_window(manager: Systemctl, plan: dict) -> None:
+    state = manager.show('cripta-backup.timer', ('ActiveState', 'Job', 'NextElapseUSecRealtime'))
+    B.need(not state['Job'] and state['ActiveState'] in ('active', 'inactive'),
+           'BACKUP_TIMER_NOT_STABLE')
+    if state['ActiveState'] == 'active':
+        due = datetime.strptime(state['NextElapseUSecRealtime'],
+                                '%a %Y-%m-%d %H:%M:%S UTC').replace(tzinfo=UTC)
+        expiry = datetime.fromisoformat(plan['not_after_utc'])
+        # Preserve the ordinary scheduled backup: the complete rehearsal must
+        # be able to terminate before the next due time, not just start.
+        B.need(due > expiry + timedelta(seconds=plan['max_seconds']+60),
+               'BACKUP_TIMER_WINDOW')
+
+
+def old_generations() -> dict:
+    """Verify both legacy checksum manifests; never alter those generations."""
+    root = B.ROOT
+    dirs = sorted(p for p in root.iterdir() if B.STAMP.fullmatch(p.name))
+    B.need(len(dirs) == 2, 'BACKUP_TWO_GENERATIONS_REQUIRED')
+    out = {}
+    archive_names = {'cripta.pgdump', 'project.tar.gz', 'configuration.tar.gz'}
+    for path in dirs:
+        st = path.lstat()
+        B.need(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
+               and stat.S_IMODE(st.st_mode) == 0o700
+               and path.resolve(strict=True) == path, 'BACKUP_OLD_GENERATION_IDENTITY')
+        names = archive_names | {'SHA256SUMS', 'manifest.json'}
+        B.need({p.name for p in path.iterdir()} == names, 'BACKUP_OLD_GENERATION_FILES')
+        raw = Q.read_private(path/'SHA256SUMS')
+        hashes = {}
+        for line in raw.decode('ascii').splitlines():
+            match = re.fullmatch(r'([0-9a-f]{64}) [ *]([a-zA-Z0-9_.-]+)', line)
+            B.need(match is not None, 'BACKUP_OLD_CHECKSUM_FORMAT')
+            assert match is not None
+            digest, name = match.groups()
+            B.need(name in archive_names and name not in hashes, 'BACKUP_OLD_CHECKSUM_SCOPE')
+            hashes[name] = digest
+        B.need(set(hashes) == archive_names, 'BACKUP_OLD_CHECKSUM_SCOPE')
+        receipts = {name: B.file_receipt(path/name) for name in names}
+        B.need(all(receipts[n]['sha256'] == hashes[n] for n in archive_names),
+               'BACKUP_OLD_CHECKSUM_MISMATCH')
+        out[path.name] = receipts
+    return out
+
+
+def review(plan: dict) -> dict:
+    config_bytes = N.preflight_inventory(Path('/'), plan['configuration_paths'])
+    actual = int(N.source_query('SELECT pg_database_size(current_database())'))
+    peak = Q.peak(plan)
+    B.need(actual <= plan['budget']['source_database_bytes'], 'BACKUP_SOURCE_BUDGET_DRIFT')
+    N._filesystem_preflight(peak, plan['reserve_bytes'])
+    return {'status': 'ADMISSION_CHECK', 'authorized': False, 'config_bytes': config_bytes,
+            'configuration_count': len(plan['configuration_paths']), 'database_bytes': actual,
+            'available_bytes': B.available(B.ROOT), 'reviewed_peak_bytes': peak,
+            'reserve_bytes': plan['reserve_bytes'], 'peak_measured': False}
+
+
+def load_request(path: Path, digest: str, commit: str) -> tuple[bytes, dict]:
+    raw = Q.read_private(path)
+    B.need(Q.sha(raw) == digest, 'BACKUP_REVIEW_DIGEST_MISMATCH')
+    return raw, Q.parse(raw, commit)
+
+
+def controls(dest: Path, action: str, digest: str) -> dict:
+    manager = Systemctl()
+    with N.backup_interlock():
+        commit = installed(dest)
+        idle(manager)
+        pending, started, claimed = (COMPONENT/Q.PENDING, COMPONENT/Q.START, COMPONENT/Q.CLAIM)
+        B.need(not Q.present(claimed), 'BACKUP_CLAIM_RECONCILIATION_REQUIRED')
+        if action in ('review', 'authorize'):
+            raw, plan = load_request(Q.CONFIG, digest, commit)
+            evidence = review(plan)
+            timer_window(manager, plan)
+            if action == 'review':
+                return evidence
+            B.need(not Q.present(pending) and not Q.present(started)
+                   and not Q.present(Q.result_path(COMPONENT, plan)),
+                   'BACKUP_REQUEST_ALREADY_EXISTS')
+            Q.exclusive(pending, raw)
+            return {'status': 'AUTHORIZED_NOT_STARTED', 'request_sha256': digest}
+        if action == 'cancel':
+            raw = Q.read_private(pending)
+            B.need(Q.sha(raw) == digest, 'BACKUP_REVIEW_DIGEST_MISMATCH')
+            plan = Q.parse(raw, commit, live=False)
+            if Q.present(started):
+                B.need(Q.read_private(started) == Q.start_marker(raw, plan),
+                       'BACKUP_START_MARKER_DRIFT')
+            Q.result(COMPONENT, plan, raw, 'CANCELED_UNEXECUTED')
+            if Q.present(started):
+                started.unlink()
+            pending.unlink()
+            sync_dir(COMPONENT)
+            return {'status': 'CANCELED_UNEXECUTED'}
+        B.need(action == 'start', 'BACKUP_CONTROL_ACTION')
+        raw, plan = load_request(pending, digest, commit)
+        B.need(not Q.present(started) and not Q.present(Q.result_path(COMPONENT, plan)),
+               'BACKUP_START_ALREADY_ISSUED')
+        review(plan)
+        timer_window(manager, plan)
+        Q.exclusive(started, Q.start_marker(raw, plan))
+    # The actual service must independently acquire the same locks. Persist the
+    # start intent first; transport loss requires reconciliation, not retry.
+    manager.run('start', '--no-block', N.PARENT)
+    return {'status': 'START_REQUESTED', 'request_sha256': digest,
+            'restore_status': 'NOT_VERIFIED'}
+
+
+def dispatch(dest: Path) -> dict:
+    N.require_job_scope(peak_bytes=1, reserve=B.MIN_RESERVE, max_seconds=60)
+    pending, started, claimed = (COMPONENT/Q.PENDING, COMPONENT/Q.START, COMPONENT/Q.CLAIM)
+    installed(dest)
+    B.need(not Q.present(claimed), 'BACKUP_CLAIM_RECONCILIATION_REQUIRED')
+    if not Q.present(pending) and not Q.present(started):
+        # Preserve exact old default behavior; the legacy bytes are now sealed.
+        os.execve('/usr/bin/bash', ['/usr/bin/bash', str(dest/LEGACY)], dict(os.environ))
+        raise RuntimeError('BACKUP_LEGACY_EXEC_RETURNED')
+    with N.backup_interlock():
+        commit = installed(dest)
+        raw = Q.read_private(pending)
+        plan = Q.parse(raw, commit)
+        Q.claim(COMPONENT, raw, plan)
+        # No fall-through on error; the claim remains for outcome reconciliation.
+        review(plan)
+        old = old_generations()
+        receipt = N._run_locked(plan['configuration_paths'], peak_bytes=Q.peak(plan),
+                                reserve=plan['reserve_bytes'], max_seconds=plan['max_seconds'])
+        B.need(old_generations() == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
+        Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
+        return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
+                'rotation_authorized': False, 'full_server_restore': False}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('action', choices=('review', 'authorize', 'start', 'cancel'), nargs='?')
+    parser.add_argument('request_sha256', nargs='?')
+    args = parser.parse_args()
+    try:
+        dest = bootstrap()
+        if args.action is None:
+            B.need(args.request_sha256 is None, 'BACKUP_JOB_ARGUMENTS')
+            value = dispatch(dest)
+        else:
+            B.need(isinstance(args.request_sha256, str)
+                   and re.fullmatch(r'[0-9a-f]{64}', args.request_sha256) is not None,
+                   'BACKUP_REQUEST_DIGEST')
+            value = controls(dest, args.action, args.request_sha256)
+        print(json.dumps(value, sort_keys=True))
+        return 0
+    except (RuntimeError, OSError, ValueError, TypeError, KeyError):
+        # No credential/config paths, SQL or subprocess stderr in public logs.
+        print(json.dumps({'status': 'BACKUP_BLOCKED', 'authorized': False,
+                          'reconciliation_required': Q.present(COMPONENT/Q.CLAIM)
+                          or Q.present(COMPONENT/Q.START)}))
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

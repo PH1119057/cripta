@@ -344,19 +344,30 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
     return receipt
 
 
-def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
-               max_seconds: int = 3600) -> Path:
-    """Sealed existing-service binding must supply reviewed inventory/peak bound."""
+def require_job_scope(*, peak_bytes: int, reserve: int, max_seconds: int) -> None:
     cgroup = Path('/proc/self/cgroup').read_text().splitlines()
     B.need(os.geteuid() == os.getegid() == 0
            and any(line.endswith(':/system.slice/'+PARENT) for line in cgroup)
            and type(max_seconds) is int and 60 <= max_seconds <= 3600
            and type(peak_bytes) is int and peak_bytes > 0
            and type(reserve) is int and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
+
+
+def _run_locked(required: list[str], *, peak_bytes: int, reserve: int,
+                max_seconds: int) -> Path:
+    """Private entry under the two existing interlocks and exact parent cgroup."""
+    require_job_scope(peak_bytes=peak_bytes, reserve=reserve, max_seconds=max_seconds)
+    _filesystem_preflight(peak_bytes, reserve)
+    deadline = time.monotonic()+max_seconds
+    return _execute_rehearsal(
+        required, deadline=deadline, reserve=reserve, config_root=Path('/'),
+        capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
+    )
+
+
+def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
+               max_seconds: int = 3600) -> Path:
+    """Sealed existing-service binding must supply reviewed inventory/peak bound."""
     with backup_interlock():
-        _filesystem_preflight(peak_bytes, reserve)
-        deadline = time.monotonic()+max_seconds
-        return _execute_rehearsal(
-            required, deadline=deadline, reserve=reserve, config_root=Path('/'),
-            capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
-        )
+        return _run_locked(required, peak_bytes=peak_bytes, reserve=reserve,
+                           max_seconds=max_seconds)
