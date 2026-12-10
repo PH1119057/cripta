@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from contextlib import contextmanager
 from threading import Event, Thread
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -400,6 +401,53 @@ def observe_heap_attempt(conn: Any, target: HeapTarget, baseline: dict[str, Any]
                 'physical_reclaim_verified': False}
 
 
+@contextmanager
+def own_session_cancel(conn: Any, statement: str):
+    """PG16 + psycopg 3.1 compatible, fixed own-session cancellation.
+
+    Prefer the native bounded cancel API when available. Otherwise use a
+    separate connection to the SAME server/role/database and require the
+    original backend's PID, start time, role, database and exact active DDL.
+    Never take a PID from a request. No later SQL may run until join().
+    """
+    native = getattr(conn, 'cancel_safe', None)
+    if callable(native):
+        yield lambda: native(timeout=2.0)
+        return
+
+    import psycopg
+
+    identity_sql = ("SELECT pg_postmaster_start_time(),current_database(),"
+                    "current_user,session_user,inet_server_addr(),inet_server_port(),"
+                    "current_setting('server_version_num')::int,pg_is_in_recovery()")
+    identity = conn.execute(identity_sql).fetchone()
+    need(identity is not None and identity[2] == identity[3]
+         and 160000 <= identity[6] < 170000 and not identity[7], 'HEAP_CANCEL_IDENTITY')
+    pid, started = conn.execute(
+        'SELECT pid,backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid()'
+    ).fetchone()
+    need(pid == conn.info.backend_pid and started is not None, 'HEAP_CANCEL_BACKEND')
+    # libpq connection parameters are derived from the already authenticated
+    # session; credentials never enter receipts/logs or caller input.
+    with psycopg.connect(conn.info.dsn, password=conn.info.password,
+                         connect_timeout=3, autocommit=True,
+                         options='-c default_transaction_read_only=on '
+                                 '-c statement_timeout=2000 -c lock_timeout=500 '
+                                 '-c search_path=pg_catalog') as observer:
+        need(observer.execute(identity_sql).fetchone() == identity
+             and observer.info.backend_pid != pid, 'HEAP_CANCEL_OBSERVER_IDENTITY')
+
+        def cancel() -> None:
+            observer.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                "WHERE pid=%s AND backend_start=%s AND datname=current_database() "
+                "AND usename=current_user AND backend_type='client backend' "
+                "AND state='active' AND query=%s AND pid<>pg_backend_pid()",
+                (pid, started, statement)).fetchall()
+
+        yield cancel
+
+
 def guarded_heap_sql(conn: Any, query: Any, check: Callable[[], None]) -> None:
     """Monitor one SQL command and cancel only its own PostgreSQL session.
 
@@ -407,38 +455,41 @@ def guarded_heap_sql(conn: Any, query: Any, check: Callable[[], None]) -> None:
     race (including successful SQL before cancellation arrived) is UNKNOWN,
     never a retry or successful terminal. The caller sets statement_timeout.
     """
-    need(callable(getattr(conn, 'cancel_safe', None)), 'HEAP_SAFE_CANCEL_UNAVAILABLE')
+    statement = query if isinstance(query, str) else query.as_string(conn)
+    # This helper is deliberately restricted to the physical heap command,
+    # not a generic backend-cancellation or arbitrary-SQL interface.
+    need(statement.startswith('VACUUM (FULL, ANALYZE) '), 'HEAP_MONITOR_SQL_SCOPE')
     check()
     done = Event()
     errors: list[Exception] = []
 
-    def watch() -> None:
-        while not done.wait(0.25):
-            if not errors:
-                try:
-                    check()
-                except Exception as exc:
-                    errors.append(exc)
-            if errors and not done.is_set():
-                try:
-                    # libpq cancel is the only cross-thread connection action.
-                    # Repeat only while the same statement is outstanding;
-                    # the first cancellation can race initial command dispatch.
-                    conn.cancel_safe(timeout=2.0)
-                except Exception:
-                    # Statement timeout remains the independent backstop.
-                    # Never report success just because cancel delivery failed.
-                    pass
+    with own_session_cancel(conn, statement) as cancel:
+        def watch() -> None:
+            while not done.wait(0.25):
+                if not errors:
+                    try:
+                        check()
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors and not done.is_set():
+                    try:
+                        # The same statement is still outstanding. A cancel
+                        # can race initial command dispatch.
+                        cancel()
+                    except Exception:
+                        # Statement timeout remains the independent backstop.
+                        # Never report success if cancel delivery failed.
+                        pass
 
-    worker = Thread(target=watch, name='heap-space-watch', daemon=False)
-    worker.start()
-    try:
-        conn.execute(query)
-    finally:
-        done.set()
-        worker.join()
-        if errors:
-            raise ReclaimBlocked('HEAP_MONITOR_STOP_RECONCILE') from errors[0]
+        worker = Thread(target=watch, name='heap-space-watch', daemon=False)
+        worker.start()
+        try:
+            conn.execute(query)
+        finally:
+            done.set()
+            worker.join()
+            if errors:
+                raise ReclaimBlocked('HEAP_MONITOR_STOP_RECONCILE') from errors[0]
     check()
 
 
@@ -454,7 +505,6 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
 
     need(target.relation in HEAP_REWRITE_RELATIONS, 'HEAP_RELATION_NOT_IN_REVIEW_SCOPE')
     need(conn.autocommit, 'AUTOCOMMIT_REQUIRED')
-    need(callable(getattr(conn, 'cancel_safe', None)), 'HEAP_SAFE_CANCEL_UNAVAILABLE')
     need(all(type(v) is int for v in (target.table_oid, target.relfilenode,
                                      target.current_bytes)) and
          min(target.table_oid, target.relfilenode, target.current_bytes) > 0,

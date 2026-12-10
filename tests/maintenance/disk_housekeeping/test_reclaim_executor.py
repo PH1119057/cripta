@@ -219,12 +219,15 @@ def test_pg16_offline_heap_rewrite_primitive(scenario, tmp_path):
 
 
 
-def test_pg16_guarded_heap_cancels_only_own_statement():
+@pytest.mark.parametrize('legacy', [False, True])
+def test_pg16_guarded_heap_cancels_only_own_statement(legacy, monkeypatch):
     dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
     if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
         pytest.skip('isolated PostgreSQL fixture only')
     import psycopg
 
+    if legacy:
+        monkeypatch.setattr(psycopg.Connection, 'cancel_safe', None, raising=False)
     with (psycopg.connect(dsn, autocommit=True) as conn,
           psycopg.connect(dsn, autocommit=True) as holder):
         conn.execute('CREATE TABLE analytics.cancel_heap_fixture (id int PRIMARY KEY)')
