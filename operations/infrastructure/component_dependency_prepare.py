@@ -2476,6 +2476,36 @@ def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
     _need(owner.unit_path.read_bytes() == desired, "BIND_UNIT_READBACK")
 
 
+def _sealed_successor_unit_replace(
+    owner: BindingOwner, expected: bytes, desired: bytes, *, template: bytes,
+) -> None:
+    """Replace only an already specialized, fixed ordinary owner unit.
+
+    Unlike first adoption, rollback to a sealed predecessor must not remove
+    an instance or fall back to the legacy shared template. The caller owns
+    the reviewed source, prepared receipt, release lock and stopped-unit gate.
+    """
+    registered = _OWNERS.get(owner.component)
+    _need(registered is not None
+          and owner.component not in _TRADING_ENTRY_OWNERS
+          and owner.component not in _RESEARCH_OWNERS, "SUCCESSOR_UNIT_OWNER")
+    assert registered is not None
+    candidate_owner = (_successor_owner(registered)
+                       if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else registered)
+    _need(owner in (registered, candidate_owner), "SUCCESSOR_UNIT_OWNER")
+    _need(expected != desired and bool(expected) and bool(desired), "SUCCESSOR_UNIT_DELTA")
+    if registered.prior_fragment:
+        _need(expected != template and desired != template
+              and os.path.lexists(registered.unit_path), "SUCCESSOR_INSTANCE_SCOPE")
+        _need(_unit_bytes(registered, template) == expected, "SUCCESSOR_INSTANCE_DRIFT")
+        # Use the same atomic replacement as ordinary whole units, never the
+        # first-adoption branch that publishes/removes the specialized file.
+        _binding_replace(replace(registered, prior_fragment=None), expected, desired)
+        _need(_unit_bytes(registered, template) == desired, "SUCCESSOR_INSTANCE_READBACK")
+    else:
+        _binding_replace(registered, expected, desired)
+
+
 def _binding_members(raw: bytes) -> tuple[bytes, ...]:
     """Preserve every child request byte, including existing journal identity."""
     row = json.loads(raw)
@@ -4164,7 +4194,10 @@ def activate_sealed_successor(
             actual = _unit_file(owner.unit_path)
             if not new and actual == desired:
                 return  # Already proven predecessor binding; no second write.
-            _binding_replace(owner, expected, desired)
+            _sealed_successor_unit_replace(
+                owner, expected, desired,
+                template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
+            )
 
         def schema(operation: str) -> str:
             if operation in ("apply", "reverse"):

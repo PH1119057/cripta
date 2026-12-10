@@ -434,6 +434,47 @@ def test_instance_publish_and_rollback_to_absence_preserve_template(tmp_path, mo
         stage._unit_bytes(owner, b"prior")
 
 
+def test_sealed_instance_successor_and_rollback_never_remove_specialization(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    owner = stage._OWNERS["ACCOUNT_POSITION_SUB"]
+    template = tmp_path / "template"
+    instance = tmp_path / "instance"
+    template.write_bytes(b"legacy template")
+    instance.write_bytes(b"sealed predecessor")
+    monkeypatch.setattr(stage.BindingOwner, "prior_unit_path", property(lambda self: template))
+    monkeypatch.setattr(stage.BindingOwner, "unit_path", property(lambda self: instance))
+    monkeypatch.setattr(stage, "_unit_file", lambda path: path.read_bytes())
+    monkeypatch.setattr(host, "_write", lambda path, data, *_: path.write_bytes(data))
+    monkeypatch.setattr(host, "_protected", lambda path: SimpleNamespace(st_gid=0, st_mode=0o644))
+
+    def switch(expected, desired, selected=owner):
+        stage._sealed_successor_unit_replace(
+            selected, expected, desired, template=b"legacy template",
+        )
+
+    switch(b"sealed predecessor", b"sealed successor")
+    assert instance.read_bytes() == b"sealed successor"
+    switch(b"sealed successor", b"sealed predecessor")
+    assert instance.read_bytes() == b"sealed predecessor"
+    assert template.read_bytes() == b"legacy template"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_SCOPE"):
+        switch(b"sealed predecessor", b"legacy template")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_DRIFT"):
+        switch(b"wrong predecessor", b"sealed successor")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_UNIT_OWNER"):
+        switch(b"sealed predecessor", b"sealed successor", replace(owner, unit="foreign.service"))
+    template.write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="BIND_TEMPLATE_DRIFT"):
+        switch(b"sealed predecessor", b"sealed successor")
+    assert instance.read_bytes() == b"sealed predecessor"
+    instance.unlink()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_SCOPE"):
+        switch(b"sealed predecessor", b"sealed successor")
+    assert not instance.exists()
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",
