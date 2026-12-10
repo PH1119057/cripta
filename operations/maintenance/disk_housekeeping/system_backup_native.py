@@ -74,11 +74,17 @@ def native_unit(scratch: Path, unit: str, argv: list[str], seconds: int,
 
 
 class NativeTarget:
-    def __init__(self, scratch: Path, deadline: float, reserve: int):
+    def __init__(self, scratch: Path, deadline: float, reserve: int,
+                 *, anchor: tuple[int, int] | None = None):
         self.scratch, self.deadline, self.reserve = scratch, deadline, reserve
+        self.anchor = anchor
         self.server: str | None = None
 
     def check(self) -> int:
+        if self.anchor is not None:
+            parent_fd, child_fd = self.anchor
+            B.need(B.directory_matches(self.scratch.parent, parent_fd)
+                   and B.directory_matches(self.scratch, child_fd), 'BACKUP_SCRATCH_DRIFT')
         remaining = int(self.deadline-time.monotonic())
         B.need(remaining > 0 and B.available(self.scratch) >= self.reserve,
                'BACKUP_RESTORE_BUDGET')
@@ -119,8 +125,8 @@ class NativeTarget:
             B.need(len(out) <= 16*1024**2, 'BACKUP_RESTORE_OUTPUT_SIZE')
             return out
 
-    def stream(self, argv: list[str], *, native: bool):
-        with self.process(argv, native=native) as proc:
+    def stream(self, argv: list[str], *, native: bool, stdin=None):
+        with self.process(argv, native=native, stdin=stdin) as proc:
             assert proc.stdout is not None
             while line := proc.stdout.readline(R.MAX_ROW+1):
                 self.check()
@@ -212,12 +218,14 @@ class NativeTarget:
         return self.run(self.psql('cripta', sql))
 
     def dump_list(self, dump: Path) -> bytes:
-        return self.run([str(B.PG/'pg_restore'), '--list', str(dump)], native=False)
+        with B.open_regular(dump) as stream:
+            return self.run([str(B.PG/'pg_restore'), '--list'], native=False, stdin=stream)
 
     def dump_rows(self, dump: Path, table: tuple[str, str]):
         schema, name = R.names(*table)
-        return self.stream([str(B.PG/'pg_restore'), '--data-only', '--schema='+schema,
-                            '--table='+name, '--file=-', str(dump)], native=False)
+        with B.open_regular(dump) as stream:
+            yield from self.stream([str(B.PG/'pg_restore'), '--data-only', '--schema='+schema,
+                                    '--table='+name, '--file=-'], native=False, stdin=stream)
 
     def rows(self, sql: str):
         return self.stream(self.psql('cripta', sql), native=True)
@@ -312,35 +320,53 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
         stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
     )
     B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
-    scratch = Path(tempfile.mkdtemp(prefix='b-', dir=SCRATCH))
+    scratch = SCRATCH/('b-'+uuid4().hex[:8])
     actor = pwd.getpwnam('postgres')
-    os.chown(scratch, actor.pw_uid, actor.pw_gid)
-    socket = scratch/'s'
-    socket.mkdir(mode=0o700)
-    os.chown(socket, actor.pw_uid, actor.pw_gid)
-    target = NativeTarget(scratch, deadline, reserve)
-    try:
-        target.init()
-        proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
-                                   source_catalog_sha256=catalog, source_roles_sha256=roles)
-    finally:
-        target.stop()
-        B.need(not (scratch/'data/postmaster.pid').exists() and scratch.parent == SCRATCH
-               and scratch.resolve(strict=True) == scratch, 'BACKUP_RESTORE_STOP_UNKNOWN')
-        shutil.rmtree(scratch)
-        B.sync_dir(SCRATCH)
+    with B.pinned_directory(SCRATCH) as parent_fd:
+        os.mkdir(scratch.name, mode=0o700, dir_fd=parent_fd)
+        child_fd = os.open(scratch.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                           dir_fd=parent_fd)
+        try:
+            os.fchown(child_fd, actor.pw_uid, actor.pw_gid)
+            os.fchmod(child_fd, 0o700)
+            os.mkdir('s', mode=0o700, dir_fd=child_fd)
+            socket_fd = os.open('s', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=child_fd)
+            try:
+                os.fchown(socket_fd, actor.pw_uid, actor.pw_gid)
+                os.fchmod(socket_fd, 0o700)
+            finally:
+                os.close(socket_fd)
+            target = NativeTarget(scratch, deadline, reserve, anchor=(parent_fd, child_fd))
+            try:
+                target.init()
+                proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
+                                           source_catalog_sha256=catalog,
+                                           source_roles_sha256=roles)
+            finally:
+                target.stop()
+                B.need(B.directory_matches(SCRATCH, parent_fd)
+                       and B.directory_matches(scratch, child_fd)
+                       and not (B.fd_path(child_fd)/'data/postmaster.pid').exists()
+                       and shutil.rmtree.avoids_symlink_attacks, 'BACKUP_RESTORE_STOP_UNKNOWN')
+                shutil.rmtree(scratch.name, dir_fd=parent_fd)
+                os.fsync(parent_fd)
+        finally:
+            os.close(child_fd)
     # Publish terminal rehearsal evidence only after independently stopped and
     # removed scratch. This is NOT publication of the backup generation.
     proof['generation'] = candidate.name
     proof['verified_at'] = datetime.now(UTC).isoformat()
     proof['scratch_cleanup'] = 'PASS'
     receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
-    with receipt.open('xb') as out:
-        os.fchmod(out.fileno(), 0o600)
-        out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
-        out.flush()
-        os.fsync(out.fileno())
-    B.sync_dir(B.ROOT)
+    with B.pinned_directory(B.ROOT) as fd:
+        with (B.fd_path(fd)/receipt.name).open('xb') as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.fsync(fd)
+        B.need(B.directory_matches(B.ROOT, fd), 'BACKUP_DIRECTORY_DRIFT')
     return receipt
 
 
@@ -368,6 +394,7 @@ def _run_locked(required: list[str], *, peak_bytes: int, reserve: int,
 def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
                max_seconds: int = 3600) -> Path:
     """Sealed existing-service binding must supply reviewed inventory/peak bound."""
+    require_job_scope(peak_bytes=peak_bytes, reserve=reserve, max_seconds=max_seconds)
     with backup_interlock():
         return _run_locked(required, peak_bytes=peak_bytes, reserve=reserve,
                            max_seconds=max_seconds)

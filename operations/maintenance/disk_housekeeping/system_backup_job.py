@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -89,7 +90,7 @@ def timer_window(manager: Systemctl, plan: dict) -> None:
                'BACKUP_TIMER_WINDOW')
 
 
-def old_generations() -> dict:
+def old_generations(deadline: float) -> dict:
     """Verify both legacy checksum manifests; never alter those generations."""
     root = B.ROOT
     dirs = sorted(p for p in root.iterdir() if B.STAMP.fullmatch(p.name))
@@ -113,7 +114,7 @@ def old_generations() -> dict:
             B.need(name in archive_names and name not in hashes, 'BACKUP_OLD_CHECKSUM_SCOPE')
             hashes[name] = digest
         B.need(set(hashes) == archive_names, 'BACKUP_OLD_CHECKSUM_SCOPE')
-        receipts = {name: B.file_receipt(path/name) for name in names}
+        receipts = {name: B.file_receipt(path/name, deadline=deadline) for name in names}
         B.need(all(receipts[n]['sha256'] == hashes[n] for n in archive_names),
                'BACKUP_OLD_CHECKSUM_MISMATCH')
         out[path.name] = receipts
@@ -198,12 +199,15 @@ def dispatch(dest: Path) -> dict:
                 plan = Q.parse(raw, commit)
                 Q.claim(COMPONENT, raw, plan)
                 # No fall-through on error; retain claim for reconciliation.
+                deadline = time.monotonic()+plan['max_seconds']
                 review(plan)
-                old = old_generations()
+                old = old_generations(deadline)
+                remaining = int(deadline-time.monotonic())
+                B.need(remaining >= 60, 'BACKUP_REHEARSAL_DEADLINE')
                 receipt = N._run_locked(
                     plan['configuration_paths'], peak_bytes=Q.peak(plan),
-                    reserve=plan['reserve_bytes'], max_seconds=plan['max_seconds'])
-                B.need(old_generations() == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
+                    reserve=plan['reserve_bytes'], max_seconds=remaining)
+                B.need(old_generations(deadline) == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
                 Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
                 return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
                         'rotation_authorized': False, 'full_server_restore': False}

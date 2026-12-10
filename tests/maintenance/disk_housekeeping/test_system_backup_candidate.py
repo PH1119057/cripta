@@ -323,3 +323,17 @@ def test_copy_fingerprints_preserve_nulls_duplicates_and_empty():
     assert R.dump_tables(b'1; 0 123 TABLE DATA evidence child owner\n') == (table,)
     with pytest.raises(RuntimeError, match='UNSUPPORTED_DATA'):
         R.dump_tables(b'1; 0 123 MATERIALIZED VIEW DATA evidence child owner\n')
+
+def test_candidate_capture_remains_pinned_after_parent_rename(tmp_path):
+    root, config, names = fixture(tmp_path)
+    moved = tmp_path/'moved'
+
+    def replace_parent(anchor):
+        root.rename(moved)
+        root.mkdir()
+        fake_capture(anchor)
+
+    with pytest.raises(RuntimeError, match='BACKUP_RECEIPT_READBACK'):
+        B.prepare_candidate(root, config, names, replace_parent, stamp=STAMP)
+    assert not list(root.iterdir())
+    assert (moved/('.candidate-'+STAMP)/'globals.sql').read_bytes() == b'fixture globals.sql'
