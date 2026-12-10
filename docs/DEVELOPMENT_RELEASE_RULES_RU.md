@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.34 · 2026-12-09
+**Версия:** 2.35 · 2026-12-10
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2894,6 +2894,74 @@ One causal CORE changeset after canon publication (§52); no new
 incident-specific controller or unrelated registry/strategy migration.
 Until implemented, tested, installed and verified: target only, not a
 claim of a repaired production controller.
+
+### 50.7.2 Обязательный roadmap независимых компонентов — OWNER DECISION 2026-12-10 (#849 / #865 / #511)
+
+`CORE_COMPONENT_INDEPENDENCE_20261210` — единый порядок оставшейся CORE
+работы по #849/#865, PR A = #968; зависимая приёмка #511 и последующий PR B.
+Это план исполнения действующих ARCH §50.1–50.1.1 и DEV §50.6.1, §50.7.1,
+§59.7, не новая архитектура и не замена исторического R00–R14 (§59.1).
+MAINTENANCE (включая диски/retention), RESEARCH и независимые диагностики
+не входят в этот scope. Не изменять Strategy, экономику, financial gates,
+Exchange protection или OWNER ARM. Не создавать PR на каждый сервис.
+
+**Последовательность, критерии закрытия и подэтапы.** Один активный
+причинный этап; готовые неизменившиеся доказательства переиспользовать.
+Подготовка будущих частей не означает прохождения этапа. Перед переключением
+каждого consumer доказать upstream compatibility и переходную совместимость
+обеих сторон двунаправленного протокола. При bootstrap-зависимости допустим
+только минимальный проверенный prerequisite того же текущего этапа через
+утверждённый rail; записать причину, scope, rollback и возврат к этапу.
+Не объявлять весь будущий этап принятым. Safety containment остаётся
+разрешённым по действующему канону, независимо от roadmap.
+
+| ID | Этап | Обязательные подэтапы / terminal acceptance |
+|---|---|---|
+| 0 | Инвентаризация | 0.1 exact Git/PR/job/lock и 23 logical packages / 24 process instances; 0.2 installed/loaded manifest, dependency closure, actors и уже принятые evidence; 0.3 матрица оставшихся gates и prerequisite, зафиксировать current stage. |
+| 1 | Release Controller — ПЕРВЫЙ активный этап | 1.1 полный gap audit существующего generic rail по всем 23 logical components, а не Exit-only; 1.2 permanent status/prepare/backup/deploy/verify/resume/rollback, typed requests и fixed adapters/manifest, exact source/CI/actor/lock, scope/neighbor parity; 1.3 registry writer/receipt integration и транзакционные crash/rollback/negative tests на isolated PG16; 1.4 targeted+impacted CI/C0–C2 и сохранение работающих функций; 1.5 проверенная installed/loaded identity управляющего механизма, штатный production management rail и безопасный E2E canary. Не требовать deployed registry для изолированной проверки его writer. Реальное registry activation — этап 2. |
+| 2 | Реестр совместимости | 2.1 additive production schema/ACL, backup/rollback; 2.2 фиксированный сбор actual installed/loaded inventory и receipts, заранее закрыть технические prerequisites (в т.ч. ExitPlan loader, если доказано); 2.3 shadow/parity всех 28 directed lanes с actual endpoint evidence; 2.4 атомарная initial generation, sealed receipts, DB/physical readback и rollback. |
+| 3 | MarketSource | 3.1 market-publication, market-quote, postfill-source, native-mfe-closed5m PROVIDES; 3.2 actual source epoch, progression и provenance; 3.3 подтвердить совместимость установленной версии, не переустанавливать без необходимости. Provider не проверяет downstream. |
+| 4 | Private Runtime MAIN/SUB | 4.1 четыре REQUIRES: Entry MAIN/SUB command, Exit command, Market Quote; 4.2 Private Proof/Account/Position PROVIDES, exact account isolation, mixed-version coexistence; 4.3 scoped deploy/acceptance only if needed, WS/REST/IPC/reconciliation preservation. |
+| 5 | Observer | 5.1 Market Publication и Private Proof; 5.2 R06 checkpoint/status PROVIDES, source-only progression; 5.3 сохранить уже принятую recovery/identity, migrate/verify consumer contract без повторного ремонта без нового дефекта. |
+| 6 | Universal Exit | 6.1 шесть REQUIRES: Market Publication, Quote, Private Proof, Private Position, Postfill Source, Native MFE/Closed5m; 6.2 ExitPlan/first-fill/TRAIL035/persistent recovery и Exit command/status, mixed-version IPC; 6.3 exact scoped install/rollback, existing-position-first SL/TP/protection и preservation Entry; 6.4 loaded identity, runtime behavior/stability. C3 отдельно, без искусственного LIVE/ордера. |
+| 7 | Entry MAIN/SUB | 7.1 два REQUIRES на аккаунт: R06 checkpoint и Private Account; 7.2 current promotion/baseline checkpoint, Entry health/command, устранить R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT через directed contract; 7.3 scoped install/acceptance, account isolation и неизменные financial gates. |
+| 8 | Gateway + Lifecycle Supervisor | 8.1 Gateway: R06 checkpoint, MAIN/SUB baseline, Private Proof/Account, Exit status, MAIN/SUB health (8); 8.2 Lifecycle: Observer/Exit status и MAIN/SUB health (4); 8.3 actual scoped readiness, local failure, no false cross-component veto, scoped release/behavior/preservation. |
+| 9 | PR A production acceptance + #511 | 9.1 все применимые directed consumer cutovers, registry/receipts, actual runtime and stability; 9.2 #511 stages 6/7 no-order E2E и 7/7 PREARM без ARM; 9.3 доказательный итог PR A по §50.6.1. Отсутствующее C3 не маскировать; отдельно оставить соответствующий financial acceptance OPEN. |
+| 10 | PR B legacy cleanup | 10.1 только после точной production-приёмки PR A; 10.2 удалить superseded legacy enforcement/release-time writes broad cohort digests, commit allowlists/static JSON, оставить immutable historical audit; 10.3 scoped regression/release/rollback и runtime parity. |
+| 11 | Итоговая независимость #849 | 11.1 доказать scoped Exit/Entry/Observer/Private Runtime updates, unaffected PID/function, local incompatibility, crash/rollback, sealed receipt on DB outage; 11.2 проверить остальные зарегистрированные служебные/наблюдательные компоненты без необязательных переустановок; 11.3 отдельно принять Dashboard presentation / read-only projection / authenticated control boundaries (ARCH §50.1, DEV §50.6); 11.4 final acceptance, remaining C3/readiness explicitly open where applicable. |
+
+**28 directed requirements**: Observer 2, Entry MAIN 2, Entry SUB 2,
+Private Runtime 4, Exit 6, Gateway 8, Lifecycle Supervisor 4.
+Owner точного каталога — `src/bybit_workbench/p90_component_contracts.py`
+в PR A (до merge это candidate source), а не эта сводка. Проверять изменение
+каталога и scope до перехода. Прежние частичные работы legacy replacement
+сохраняются как PR A evidence, не засчитываются как accepted PR B.
+
+**Датированный исходный checkpoint (2026-12-10, не live assertion).**
+BASE `0a9d7e44656ce42ba98be3bebde4b47c8c9c55aa`, PR #968 head
+`4f332f66d201ef9f5830ddb0573f123bd781c2fd` DRAFT, 13/13 CI PASS.
+24/24 physical process identities / 23 logical packages и sealed dependency
+подтверждались в предыдущем scoped audit; полная initial registry activation
+и 28/28 actual endpoint acceptance ещё не доказаны. Exit installed
+`e5339f15` (предыдущий readback), candidate не установлен; #511 stages
+1–5/7 приняты историческим checkpoint, 6/7 не принят, 7/7 ожидает.
+Текущий маршрут: 0 — частичная фиксация, 1 — первый активный этап;
+остальные — сохранить уже имеющийся WIP/evidence, не начинать новую
+mutation до применимых prerequisites. Не считать все 24/24 process
+identities доказательством новой compatibility architecture.
+
+**Единственный рабочий журнал:** GitHub Issue #865 (ссылки на существующий
+PR #968, #849, #511 и впоследствии PR B). Сам roadmap и критерии — этот
+раздел в GitHub main; журнал — append-only dated checkpoints, не второй
+канон. Перед каждым substantive проходом по задаче прочитать последний
+подтверждённый checkpoint и exact main/PR/job state по §50.4. Новый чат
+продолжает первый незакрытый подэтап, а не начинает новый PR. До перехода
+доказать acceptance и записать terminal checkpoint. Перед каждым итоговым
+ответом владельцу по этой задаче записать результат прохода в #865 и
+проверить readback; формат META §17.7. Не коммитить канон на каждый progress
+report: это создаёт лишний CI и source drift. Если публикация checkpoint
+не удалась, сообщить exact failure и сохранить доступный WIP, не говорить
+«все результаты внесены» без подтверждения.
 
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 
