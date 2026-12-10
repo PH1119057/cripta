@@ -2143,6 +2143,149 @@ def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
         )
 
 
+@pytest.mark.parametrize("marker_state,events_suffix,new,expected", [
+    ("old", [], True, (False, False)),
+    ("old", ["intent"], True, (True, False)),
+    ("new", ["intent"], True, (True, False)),
+    ("new", ["intent", "verified"], True, (True, True)),
+    ("old", [], False, (False, False)),
+    ("new", [], True, None),
+    ("old", ["verified"], True, None),
+    ("old", ["intent", "verified"], True, None),
+    ("new", ["intent", "verified"], False, None),
+    ("new", ["intent", "intent"], True, None),
+])
+def test_private_resume_marker_is_exact_and_not_replayed(
+    marker_state, events_suffix, new, expected,
+):
+    baseline, commit = "a" * 40, "b" * 40
+    rows = {"intent": {"phase": "PRIVATE_MARKER_SWITCH_INTENT",
+                        "previous": baseline, "installed": commit},
+            "verified": {"phase": "PRIVATE_MARKER_SWITCH_VERIFIED", "installed": commit}}
+    events = [{"phase": "PRIVATE_DEPENDENCY_STABILITY_PROVEN"}]
+    events.extend(rows[key] for key in events_suffix)
+    marker = baseline if marker_state == "old" else commit
+
+    def check():
+        return stage._private_resume_marker(
+            events, baseline=baseline, commit=commit, marker=marker, new=new,
+        )
+
+    if expected is None:
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_"):
+            check()
+    else:
+        assert check() == expected
+
+
+@pytest.mark.parametrize("scenario", ["start", "marker_intent", "marker_written",
+                                      "marker_verified", "rollback", "binding_drift"])
+def test_private_pair_resume_reconciles_marker_without_service_actions(
+    tmp_path, monkeypatch, scenario,
+):
+    from component_release_runtime import SystemdComponentBindings
+
+    units = stage._private_units()
+    dependent = stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit
+    baseline, commit = "a" * 40, "b" * 40
+    old, root = tmp_path / baseline, tmp_path / commit
+    dependency = tmp_path / ("d" * 64)
+    marker, journal = tmp_path / "marker", tmp_path / "journal"
+    timing = Mock()
+    timing.receipt.return_value = {"profile": "fixed"}
+    accounts = ((stage._TRADING_MAIN, "main"), (stage._TRADING_SUB, "sub"))
+    proof = {"accounts": [list(row) for row in accounts], "timing": timing.receipt(),
+             "neighbors": {"neighbor": {"pid": 10}}, "dependent_identity": "same"}
+    previous = dict.fromkeys(units, b"prior")
+    candidate = dict.fromkeys(units, b"candidate")
+    rollback = scenario == "rollback"
+    bindings = previous.copy() if rollback else candidate.copy()
+    if scenario == "binding_drift":
+        bindings[units[1]] = b"prior"
+    marker.write_text((commit if scenario in ("marker_written", "marker_verified")
+                       else baseline) + "\n")
+    marker.chmod(0o440)
+    history = [{"phase": phase} for phase in (
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+        "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT",
+    )]
+    if rollback:
+        history.extend({"phase": phase} for phase in (
+            "COMPONENT_FAILURE_CAUSE:FAIL", "COMPONENT_FAILURE_RECONCILED",
+            "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+            "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+        ))
+    if scenario.startswith("marker_"):
+        history.extend({"phase": phase} for phase in (
+            "DEPLOY_IDENTITY_VERIFIED", "DEPLOY_SCOPE_VERIFIED",
+            "COMPONENT_RUNTIME_ACCEPTANCE_PENDING", "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
+        ))
+        history.append({"phase": "PRIVATE_MARKER_SWITCH_INTENT",
+                        "previous": baseline, "installed": commit})
+        if scenario == "marker_verified":
+            history.append({"phase": "PRIVATE_MARKER_SWITCH_VERIFIED", "installed": commit})
+    records, writes = [], []
+
+    def ctl(*args):
+        assert args == ("list-jobs", "--no-legend", "--plain")
+        return ""
+
+    def advance(path, prior, selected, gid):
+        assert path == marker and marker.read_text() == prior + "\n" and prior == baseline
+        writes.append(selected)
+        marker.chmod(0o640)
+        marker.write_text(selected + "\n")
+        marker.chmod(0o440)
+
+    def loaded(unit, selected, selected_commit, bundle, *, candidate):
+        assert selected == (old if rollback else root) and candidate is True
+        assert selected_commit == selected.name and bundle == dependency
+        return {"pid": 100 + units.index(unit), "restarts": "0"}
+
+    def stability(**kwargs):
+        assert kwargs["accounts"] == accounts
+        return {"processes": kwargs["verify"](), "seconds": 1}
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_protected", lambda path: path.stat())
+    monkeypatch.setattr(host, "_neighbor_unit", lambda u: {"pid": 10})
+    monkeypatch.setattr(host, "_unit", lambda u: {
+        "ActiveState": "active", "SubState": "running", "MainPID": "200", "NRestarts": "0",
+    })
+    monkeypatch.setattr(host, "_record", lambda path, phase, **kw: records.append(phase))
+    monkeypatch.setattr(host, "_advance_component_marker", advance)
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda owner: ("neighbor", *units))
+    monkeypatch.setattr(stage, "_private_dependency_loaded", loaded)
+    monkeypatch.setattr(stage, "_private_dependency_scope_check", lambda *a: None)
+    monkeypatch.setattr(stage, "_private_dependency_stability", stability)
+    monkeypatch.setattr(SystemdComponentBindings, "_path", staticmethod(Path))
+    monkeypatch.setattr(SystemdComponentBindings, "_read",
+                        staticmethod(lambda path: bindings[path.name]))
+
+    def run():
+        return stage._resume_private_successor(
+            events=history, proof=proof, prior_root=old, root=root,
+            dependency=dependency, previous=previous, candidate=candidate,
+            prepared_pids={units[0]: 1, units[1]: 2}, marker=marker, timing=timing,
+            dependent=dependent, dependent_identity=lambda unit: "same",
+            current_health=lambda scope: {}, verify_checkpoint=lambda: None,
+            journal=journal, gid=marker.stat().st_gid,
+        )
+
+    if scenario == "binding_drift":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_RESUME_BINDING"):
+            run()
+        assert records == writes == []
+        return
+    assert run() == ("COMPONENT_GENERATION_ROLLED_BACK" if rollback
+                     else "COMPONENT_RUNTIME_ACCEPTED")
+    assert records[-1] == ("COMPONENT_ROLLBACK_VERIFIED" if rollback
+                           else "COMPONENT_RUNTIME_ACCEPTED")
+    assert writes == ([commit] if scenario in ("start", "marker_intent") else [])
+    assert records.count("PRIVATE_MARKER_SWITCH_INTENT") == int(scenario == "start")
+    assert marker.read_text() == (baseline if rollback else commit) + "\n"
+
+
 def test_native_resume_requires_exact_terminal_epoch_and_start():
     row = _native_sample_row()
     baseline, commit = "a" * 40, "b" * 40

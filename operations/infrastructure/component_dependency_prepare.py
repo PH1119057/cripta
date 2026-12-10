@@ -6461,6 +6461,223 @@ def _activate_private_successor_locked(
     )
 
 
+def _private_resume_marker(
+    events: list[dict[str, Any]], *, baseline: str, commit: str, marker: str, new: bool,
+) -> tuple[bool, bool]:
+    """A durable marker intent is reconciled, not repeated blindly."""
+    marker_phases = ("PRIVATE_MARKER_SWITCH_INTENT", "PRIVATE_MARKER_SWITCH_VERIFIED")
+    rows = [(i, row) for i, row in enumerate(events) if row.get("phase") in marker_phases]
+    _need(marker in (baseline, commit), "SUCCESSOR_PRIVATE_MARKER_DRIFT")
+    if not rows:
+        _need(marker == baseline, "SUCCESSOR_PRIVATE_UNRECORDED_MARKER")
+        return False, False
+    _need(new and len(rows) in (1, 2), "SUCCESSOR_PRIVATE_MARKER_PHASE")
+    index, intent = rows[0]
+    _need(intent.get("phase") == "PRIVATE_MARKER_SWITCH_INTENT"
+          and intent.get("previous") == baseline and intent.get("installed") == commit
+          and any(row.get("phase") in ("PRIVATE_DEPENDENCY_STABILITY_PROVEN",
+                                       "PRIVATE_RESUME_STABILITY_PROVEN")
+                  for row in events[:index]), "SUCCESSOR_PRIVATE_MARKER_INTENT")
+    if len(rows) == 2:
+        _, verified = rows[1]
+        _need(verified.get("phase") == "PRIVATE_MARKER_SWITCH_VERIFIED"
+              and verified.get("installed") == commit and marker == commit,
+              "SUCCESSOR_PRIVATE_MARKER_VERIFIED")
+    return True, len(rows) == 2
+
+
+def _private_dependency_scope_check(
+    accounts: tuple[tuple[str, str], ...], timing: Any,
+    current_health: Callable[[tuple[tuple[str, str], ...]], dict[str, Any]],
+) -> None:
+    import component_release_host as host
+
+    host._wait_private_technical(_TRADING_SUB, timing, accounts)
+    deadline = time.monotonic() + timing.startup_seconds
+    while time.monotonic() < deadline:
+        try:
+            current_health(accounts)
+            return
+        except RuntimeError as exc:
+            if str(exc) not in (
+                "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+            ):
+                raise
+            time.sleep(timing.startup_poll_seconds)
+    raise RuntimeError("BIND_PRIVATE_DEPENDENT_HEALTH_TIMEOUT")
+
+
+def _private_dependency_stability(
+    *, root: Path, sealed_dependency: Path | None, accounts: tuple[tuple[str, str], ...],
+    timing: Any, verify: Callable[[], dict[str, Any]],
+    current_health: Callable[[tuple[tuple[str, str], ...]], dict[str, Any]],
+) -> dict[str, Any]:
+    """One technical observation window for both original and resumed acceptance."""
+    import component_release_host as host
+
+    _private_dependency_scope_check(accounts, timing, current_health)
+    generation = host._private_generation(_TRADING_SUB)
+    identities = verify()
+    start = time.monotonic()
+    window: float | None = start
+    last = start
+    while time.monotonic() - start < timing.total_seconds:
+        time.sleep(timing.sample_seconds)
+        _need(verify() == identities and host._private_generation(_TRADING_SUB) == generation,
+              "BIND_PRIVATE_PROCESS_DRIFT")
+        now = time.monotonic()
+        _need(now - last <= timing.max_sample_gap_seconds, "BIND_PRIVATE_SAMPLE_GAP")
+        last = now
+        sample = host._private_technical_sample(_TRADING_SUB, generation)
+        if sample is None:
+            window = None
+            continue
+        _need(sample == accounts, "BIND_PRIVATE_ACCOUNT_DRIFT")
+        try:
+            health = current_health(accounts)
+        except RuntimeError as exc:
+            if str(exc) not in (
+                "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
+                "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
+            ):
+                raise
+            window = None
+            continue
+        if window is None:
+            window = now
+        if now - window >= timing.stability_seconds:
+            recovery = host._private_recovery_observation(
+                root, accounts, generation, sealed_dependency=sealed_dependency,
+            )
+            _need(verify() == identities and host._private_generation(_TRADING_SUB) == generation,
+                  "BIND_PRIVATE_PROCESS_DRIFT")
+            return {"seconds": now-window, "processes": identities, "dependent_health": health,
+                    "recovery": recovery, "financial_readiness": "NOT_CHECKED_HERE"}
+    raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
+
+
+def _resume_private_successor(
+    *, events: list[dict[str, Any]], proof: dict[str, Any], prior_root: Path, root: Path,
+    dependency: Path, previous: dict[str, bytes], candidate: dict[str, bytes],
+    prepared_pids: dict[str, int], marker: Path, timing: Any, dependent: str,
+    dependent_identity: Callable[[str], str],
+    current_health: Callable[[tuple[tuple[str, str], ...]], dict[str, Any]],
+    verify_checkpoint: Callable[[], None], journal: Path, gid: int,
+) -> str:
+    """Re-attest a fully running pair after START_INTENT; never start any unit here."""
+    import component_release_host as host
+    from component_release_runtime import SystemdComponentBindings, scope_resume_direction
+
+    units = _private_units()
+    baseline, commit = prior_root.name, root.name
+    terminal = events[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED"
+    history = events[:-1] if terminal else events
+    extra = frozenset({"PRIVATE_DEPENDENCY_STABILITY_PROVEN", "PRIVATE_RESUME_STABILITY_PROVEN",
+                       "PRIVATE_MARKER_SWITCH_INTENT", "PRIVATE_MARKER_SWITCH_VERIFIED"})
+    new = scope_resume_direction(history, supplementary=extra)
+    _need(not terminal or not new, "SUCCESSOR_PRIVATE_ROLLBACK_DIRECTION")
+    selected, selected_commit = (root, commit) if new else (prior_root, baseline)
+    chosen = candidate if new else previous
+    account_rows = proof["accounts"]
+    _need(isinstance(account_rows, list) and len(account_rows) == 2
+          and all(isinstance(row, list) and len(row) == 2
+                  and all(isinstance(value, str) and bool(value) for value in row)
+                  for row in account_rows)
+          and [row[0] for row in account_rows] == [_TRADING_MAIN, _TRADING_SUB]
+          and account_rows[0][1] != account_rows[1][1], "SUCCESSOR_PRIVATE_ACCOUNT_SCOPE")
+    accounts = tuple((row[0], row[1]) for row in account_rows)
+    neighbors = set(_next_monitor_neighbors(_TRADING_ENTRY_OWNERS["ENTRY_SUB"])) - set(units)
+    _need(set(proof["neighbors"]) == neighbors and proof["timing"] == timing.receipt()
+          and set(prepared_pids) == set(units)
+          and all(type(pid) is int and pid > 0 for pid in prepared_pids.values())
+          and dependent == _TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit,
+          "SUCCESSOR_PRIVATE_RESUME_SCOPE")
+
+    def read_marker() -> str:
+        info = host._protected(marker)
+        _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o440,
+              "SUCCESSOR_PRIVATE_MARKER_MODE")
+        raw = marker.read_bytes()
+        _need(raw in ((baseline + "\n").encode("ascii"), (commit + "\n").encode("ascii")),
+              "SUCCESSOR_PRIVATE_MARKER_DRIFT")
+        return raw.decode("ascii").strip()
+
+    def verify() -> dict[str, Any]:
+        verify_checkpoint()
+        _need(not any(set(line.split()) & {*units, dependent}
+                      for line in host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "SUCCESSOR_PRIVATE_RESUME_MANAGER")
+        _need({u: host._neighbor_unit(u) for u in neighbors} == proof["neighbors"],
+              "SUCCESSOR_PRIVATE_RESUME_NEIGHBORS")
+        identities = {}
+        for unit in units:
+            path = SystemdComponentBindings._path(unit)
+            _need(SystemdComponentBindings._read(path) == chosen[unit],
+                  "SUCCESSOR_PRIVATE_RESUME_BINDING")
+            identity = _private_dependency_loaded(
+                unit, selected, selected_commit, dependency, candidate=True,
+            )
+            _need(identity["restarts"] == "0" and identity["pid"] != prepared_pids[unit],
+                  "SUCCESSOR_PRIVATE_RESUME_PROCESS")
+            identities[unit] = identity
+        dependent_state = host._unit(dependent)
+        _need(dependent_state["ActiveState"] == "active"
+              and dependent_state["SubState"] == "running"
+              and int(dependent_state["MainPID"]) > 0 and dependent_state["NRestarts"] == "0"
+              and dependent_identity(dependent) == proof["dependent_identity"],
+              "SUCCESSOR_PRIVATE_RESUME_DEPENDENT")
+        identities[dependent] = {"pid": int(dependent_state["MainPID"]),
+                                 "restarts": dependent_state["NRestarts"]}
+        return identities
+
+    marker_before = read_marker()
+    intent, verified = _private_resume_marker(
+        history, baseline=baseline, commit=commit, marker=marker_before, new=new,
+    )
+    phases = [row["phase"] for row in history if row["phase"] not in extra]
+    if intent:
+        _need(phases[-1] == "COMPONENT_RUNTIME_ACCEPTANCE_PENDING",
+              "SUCCESSOR_PRIVATE_MARKER_PHASE")
+    initial = verify()
+    _private_dependency_scope_check(accounts, timing, current_health)
+    _need(verify() == initial and read_marker() == marker_before,
+          "SUCCESSOR_PRIVATE_RESUME_DRIFT")
+    if terminal:
+        return "COMPONENT_GENERATION_ROLLED_BACK"
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    for phase in (prefix + "IDENTITY_VERIFIED", prefix + "SCOPE_VERIFIED"):
+        if phase not in phases:
+            host._record(journal, phase)
+    if new and "COMPONENT_RUNTIME_ACCEPTANCE_PENDING" not in phases:
+        host._record(journal, "COMPONENT_RUNTIME_ACCEPTANCE_PENDING")
+    result = _private_dependency_stability(
+        root=selected, sealed_dependency=dependency, accounts=accounts, timing=timing,
+        verify=verify, current_health=current_health,
+    )
+    _need(verify() == initial and result["processes"] == initial and read_marker() == marker_before,
+          "SUCCESSOR_PRIVATE_RESUME_DRIFT")
+    host._record(journal, "PRIVATE_RESUME_STABILITY_PROVEN",
+                 **result, resumed_without_restart=True)
+    if new:
+        if not intent:
+            host._record(journal, "PRIVATE_MARKER_SWITCH_INTENT",
+                         previous=baseline, installed=commit)
+        if marker_before == baseline:
+            _need(verify() == initial and read_marker() == baseline,
+                  "SUCCESSOR_PRIVATE_RESUME_DRIFT")
+            host._advance_component_marker(marker, baseline, commit, gid)
+        _need(read_marker() == commit, "SUCCESSOR_PRIVATE_MARKER_READBACK")
+        if not verified:
+            host._record(journal, "PRIVATE_MARKER_SWITCH_VERIFIED", installed=commit)
+    _need(verify() == initial and read_marker() == selected_commit,
+          "SUCCESSOR_PRIVATE_RESUME_DRIFT")
+    host._record(journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
+                 source_commit=selected_commit, dependency_digest=dependency.name,
+                 units=units, neighbors_unchanged=True, resumed_without_restart=True)
+    return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+
+
 def _bind_private_dependency_locked(
     raw: bytes, *, entry_sub_raw: bytes, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -6593,27 +6810,60 @@ def _bind_private_dependency_locked(
 
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
-        events = [json.loads(line) for line in journal.read_bytes().splitlines()]
-        _need(bool(events) and events[0]["request_sha256"] == key
-              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+        _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_PRIVATE_JOURNAL")
+        journal_raw = journal.read_bytes()
+        events = [json.loads(line) for line in journal_raw.splitlines()]
+        _need(journal_raw.endswith(b"\n") and bool(events)
+              and all(isinstance(row, dict) for row in events)
+              and events[0]["request_sha256"] == key
+              and events[0]["reviewed_main"] == reviewed_main,
               "BIND_PRIVATE_RECONCILIATION_REQUIRED")
         if successor is not None:
             host._protected(backup / "manifest.json")
             proof = (backup / "manifest.json").read_bytes()
-            _need(dep.digest(proof) == events[0].get("manifest_sha256")
-                  and json.loads(proof)["source_manifest_sha256"] == dep.digest(manifest)
-                  and events[-1].get("source_commit") == commit
-                  and events[-1].get("dependency_digest") == dependency.name
-                  and events[-1].get("neighbors_unchanged") is True,
-                  "SUCCESSOR_PRIVATE_ACCEPTED_RECEIPT")
-            assert preparation is not None
+            saved = json.loads(proof)
+            assert preparation is not None and prepared_pids is not None
             binding_files = {unit + ".prior": previous[unit] for unit in units}
             binding_files.update({unit + ".candidate": candidate[unit] for unit in units})
             binding_files["preparation.json"] = preparation
-            host._verify_rollback_checkpoint(backup, proof, binding_files)
+            _need(dep.digest(proof) == events[0].get("manifest_sha256")
+                  and saved.get("source_manifest_sha256") == dep.digest(manifest)
+                  and saved.get("prior_manifest_sha256") == dep.digest(successor.prior_manifest)
+                  and saved.get("source_commit") == commit and saved.get("prior_commit") == baseline
+                  and saved.get("dependent_commit") == entry_commit
+                  and saved.get("request_sha256") == key
+                  and saved.get("reviewed_main") == reviewed_main
+                  and saved.get("dependency_digest") == dependency.name
+                  and saved.get("bindings_sha256") == {
+                      k: dep.digest(v) for k, v in binding_files.items()
+                  }, "SUCCESSOR_PRIVATE_ACCEPTED_RECEIPT")
+
+            def verify_checkpoint() -> None:
+                source_check()
+                successor.verify_prior()
+                _sealed_successor_files(root, successor.files)
+                host._verify_rollback_checkpoint(backup, proof, binding_files)
+
+            verify_checkpoint()
+            if events[-1]["phase"] != "COMPONENT_RUNTIME_ACCEPTED":
+                return _resume_private_successor(
+                    events=events, proof=saved, prior_root=prior_root, root=root,
+                    dependency=dependency, previous=previous, candidate=candidate,
+                    prepared_pids=prepared_pids, marker=marker, timing=timing,
+                    dependent=dependent, dependent_identity=dependent_identity,
+                    current_health=current_health, verify_checkpoint=verify_checkpoint,
+                    journal=journal, gid=grp.getgrnam("cripta").gr_gid,
+                )
+            _need(events[-1].get("source_commit") == commit
+                  and events[-1].get("dependency_digest") == dependency.name
+                  and events[-1].get("neighbors_unchanged") is True,
+                  "SUCCESSOR_PRIVATE_ACCEPTED_RECEIPT")
             host._protected(marker)
             _need(marker.read_bytes() == (commit + "\n").encode("ascii"),
                   "SUCCESSOR_PRIVATE_ACCEPTED_MARKER")
+        else:
+            _need(events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED",
+                  "BIND_PRIVATE_RECONCILIATION_REQUIRED")
         for unit in units:
             _need(SystemdComponentBindings._read(SystemdComponentBindings._path(unit))
                   == candidate[unit], "BIND_PRIVATE_ACCEPTED_BINDING")
@@ -6717,20 +6967,7 @@ def _bind_private_dependency_locked(
             super()._await_started(unit, same_pid_check)
 
     def scope_check() -> None:
-        host._wait_private_technical(_TRADING_SUB, timing, accounts)
-        deadline = time.monotonic() + timing.startup_seconds
-        while time.monotonic() < deadline:
-            try:
-                current_health(accounts)
-                return
-            except RuntimeError as exc:
-                if str(exc) not in (
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
-                ):
-                    raise
-                time.sleep(timing.startup_poll_seconds)
-        raise RuntimeError("BIND_PRIVATE_DEPENDENT_HEALTH_TIMEOUT")
+        _private_dependency_scope_check(accounts, timing, current_health)
 
     def check_loaded(unit: str, new: bool) -> None:
         _private_dependency_loaded(
@@ -6747,53 +6984,18 @@ def _bind_private_dependency_locked(
     )
 
     def accept() -> None:
-        scope_check()
-        generation = host._private_generation(_TRADING_SUB)
-        identities = {unit: _private_dependency_loaded(
-            unit, root, commit, dependency, candidate=True,
-        ) for unit in units}
-        start = time.monotonic()
-        window: float | None = start
-        last = start
-        while time.monotonic() - start < timing.total_seconds:
-            time.sleep(timing.sample_seconds)
+        def verify() -> dict[str, Any]:
             actuator.verify(candidate=True)
             neighbors_check(neighbors)
-            _need(host._private_generation(_TRADING_SUB) == generation
-                  and all(_private_dependency_loaded(
-                      unit, root, commit, dependency, candidate=True,
-                  ) == identities[unit] for unit in units), "BIND_PRIVATE_PROCESS_DRIFT")
-            now = time.monotonic()
-            _need(now - last <= timing.max_sample_gap_seconds, "BIND_PRIVATE_SAMPLE_GAP")
-            last = now
-            sample = host._private_technical_sample(_TRADING_SUB, generation)
-            if sample is None:
-                window = None
-                continue
-            _need(sample == accounts, "BIND_PRIVATE_ACCOUNT_DRIFT")
-            try:
-                health = current_health(accounts)
-            except RuntimeError as exc:
-                if str(exc) not in (
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_HEALTH_FRESHNESS",
-                    "COMPONENT_DEPENDENCY_PREPARE_BIND_ENTRY_DB",
-                ):
-                    raise
-                window = None
-                continue
-            if window is None:
-                window = now
-            if now - window >= timing.stability_seconds:
-                host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
-                             seconds=now-window, processes=identities, dependent_health=health,
-                             recovery=host._private_recovery_observation(
-                                 root, accounts, generation,
-                                 **({"sealed_dependency": dependency}
-                                    if successor is not None else {}),
-                             ),
-                             financial_readiness="NOT_CHECKED_HERE")
-                return
-        raise RuntimeError("BIND_PRIVATE_STABILITY_TIMEOUT")
+            return {unit: _private_dependency_loaded(
+                unit, root, commit, dependency, candidate=True,
+            ) for unit in units}
+
+        result = _private_dependency_stability(
+            root=root, sealed_dependency=dependency if successor is not None else None,
+            accounts=accounts, timing=timing, verify=verify, current_health=current_health,
+        )
+        host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN", **result)
 
     def record(phase: str) -> None:
         if phase == "COMPONENT_RUNTIME_ACCEPTED" and successor is not None:
