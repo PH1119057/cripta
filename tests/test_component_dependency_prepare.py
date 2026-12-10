@@ -475,6 +475,36 @@ def test_sealed_instance_successor_and_rollback_never_remove_specialization(tmp_
     assert not instance.exists()
 
 
+def test_shared_binding_behavior_requires_runtime_and_neighbor_proof(monkeypatch, tmp_path):
+    owner = stage._OWNERS["BYBIT_LATENCY"]
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    monkeypatch.setattr(stage, "_binding_status", lambda selected: {
+        "state": "connected", "updated_at_epoch": 100,
+    })
+    behavior = stage._capture_binding_behavior(
+        owner, dependency=tmp_path, prior_pid=99, root=tmp_path,
+        legacy=tmp_path, commit="a" * 40, plan={},
+    )
+    assert behavior.baseline_files == {"health_baseline.json": stage.dep.canonical(None)}
+    ticks = iter([0, 1, 2, 3, 18, 19, 34, 35, 50, 51])
+    monkeypatch.setattr(stage.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(stage.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(stage, "_public_sample",
+                        lambda row, *, started, previous: previous + 1)
+    runtime = Mock(side_effect=[0, 99, 99, 99, 99])
+    neighbors = Mock()
+    result = behavior.accept(True, 100.0, runtime, neighbors)
+    assert result["pid"] == 99 and result["samples"] >= 3
+    assert neighbors.call_count == runtime.call_count - 1
+
+    ticks = iter(range(20))
+    runtime = Mock(side_effect=[99, 100])
+    neighbors = Mock()
+    with pytest.raises(RuntimeError, match="BIND_PID_DRIFT"):
+        behavior.accept(False, 100.0, runtime, neighbors)
+    assert neighbors.call_count == 1
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",

@@ -5641,6 +5641,337 @@ def _bind_private_dependency_locked(
                                 exercise_rollback=False, scope_only=True)
 
 
+@dataclass(frozen=True)
+class _BindingBehavior:
+    prior_status: dict[str, Any]
+    entry_account: str
+    entry_connector: str
+    research_idle: str | None
+    baseline_files: dict[str, bytes]
+    accept: Callable[[bool, float, Callable[[], int], Callable[[], None]], dict[str, Any]]
+
+
+def _capture_binding_behavior(
+    owner: BindingOwner, *, dependency: Path, prior_pid: int, root: Path,
+    legacy: Path, commit: str, plan: dict[str, Any], exit_binding: Any = None,
+    sealed_prior_root: Path | None = None,
+) -> _BindingBehavior:
+    """Reuse existing component-local probes across binding generations.
+
+    Physical runtime and neighbor checks remain mandatory callbacks.
+    For sealed rollback, probe the selected predecessor's own closure.
+    This factory performs no service or SQL mutations.
+    """
+    is_exit = owner.component == "EXIT"
+    prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
+                    else _binding_status(owner) if owner.status is not None else {})
+    health_before: dict[str, Any] | None = None
+    correlator_before: dict[str, Any] | None = None
+    m3_before: dict[str, Any] | None = None
+    dispatcher_before: dict[str, Any] | None = None
+    position_before: dict[str, Any] | None = None
+    account_position_before: dict[str, Any] | None = None
+    opportunity_before: dict[str, Any] | None = None
+    shadow_command_before: dict[str, Any] | None = None
+    safety_before: dict[str, Any] | None = None
+    provenance = ""
+    next_before: dict[str, Any] | None = None
+    entry_before: dict[str, Any] | None = None
+    entry_connector = ""
+    entry_account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
+    research_idle = plan.get("research_idle_digest")
+    if is_exit:
+        assert exit_binding is not None
+        exit_binding.sample(plan, exit_binding.read_status(), started=time.time() - 30, previous=0)
+    elif owner.component in _TRADING_ENTRY_OWNERS:
+        entry_before = _entry_db(dependency, entry_account)
+        entry_connector = entry_before.get("account_connector_id", "")
+        _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
+                             commit=commit, started=time.time() - 10, previous=0)
+        _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
+    elif owner.component in _RESEARCH_OWNERS:
+        _research_idle_sample(owner, prior_pid, research_idle)
+    elif owner.component in _NEXT_MONITORS:
+        _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
+                             previous=0, baseline=prior_status)
+        next_before = _next_monitor_db(dependency, owner.component)
+    elif owner.component == "BYBIT_LATENCY":
+        _need(prior_status.get("state") == "connected" and
+              0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
+    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+        provenance = prior_status.get("source_commit", "")
+        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+              "BIND_CORRELATOR_PROVENANCE")
+        _correlator_sample(prior_status, started=time.time() - 22, previous=0,
+                           provenance=provenance)
+        correlator_before = _correlator_db(dependency)
+    elif owner.component == "DISPATCHER_V2":
+        provenance = prior_status.get("source_commit", "")
+        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
+              "BIND_DISPATCHER_PROVENANCE")
+        _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
+                           provenance=provenance)
+        dispatcher_before = _dispatcher_db(dependency, prior_status)
+    elif owner.component == "ACCOUNT_POSITION_SUB":
+        _account_position_sample(prior_status, started=time.time() - 40, previous=0)
+        account_position_before = _account_position_db(dependency, prior_status, 0)
+    elif owner.component == "POSITION_SUPERVISOR":
+        _position_sample(prior_status, started=time.time() - 10, previous=0)
+        probe_root = sealed_prior_root if sealed_prior_root is not None else root
+        position_before = _position_db(
+            dependency, probe_root / owner.script_name, probe_root / "src", prior_status, 0,
+        )
+    elif owner.component == "SAFETY_OBSERVER":
+        for _ in range(3):
+            row = _safety_db(dependency, prior_pid, 0)
+            try:
+                _safety_sample(_binding_status(owner), row, started=time.time() - 45,
+                               previous=0, baseline=None)
+            except RuntimeError:
+                time.sleep(1)
+                continue
+            safety_before = row
+            break
+        _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
+    elif owner.component == "SHADOW_COMMAND_WORKER":
+        for _ in range(3):
+            row = _shadow_command_db(dependency, prior_pid)
+            if row["committed"] is True:
+                shadow_command_before = row
+                break
+            time.sleep(1)
+        _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
+        assert shadow_command_before is not None
+        _shadow_command_sample(shadow_command_before, started=time.time() - 10,
+                               previous=0, baseline=shadow_command_before)
+    elif owner.component == "OPPORTUNITY_TRACKER":
+        for _ in range(3):
+            row = _opportunity_db(dependency, prior_pid)
+            if row["completed_read"] is True:
+                opportunity_before = row
+                break
+            time.sleep(1)
+        _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
+        assert opportunity_before is not None
+        _opportunity_sample(opportunity_before, started=time.time() - 10,
+                            previous=0, baseline=opportunity_before)
+    elif owner.component == "M3_TRADE_ANALYST":
+        m3_before = _m3_db(dependency, prior_pid)
+        _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
+    else:
+        _health_sample(prior_status, started=time.time() - 22, previous=0)
+        health_before = _health_db(dependency)
+
+    baseline_files = {"health_baseline.json": dep.canonical(health_before)}
+    if correlator_before is not None:
+        baseline_files["correlator_baseline.json"] = dep.canonical(correlator_before)
+    if m3_before is not None:
+        baseline_files["m3_baseline.json"] = dep.canonical(m3_before)
+    if dispatcher_before is not None:
+        baseline_files["dispatcher_baseline.json"] = dep.canonical(dispatcher_before)
+    if position_before is not None:
+        baseline_files["position_baseline.json"] = dep.canonical(position_before)
+    if account_position_before is not None:
+        baseline_files["account_position_baseline.json"] = dep.canonical(account_position_before)
+    if opportunity_before is not None:
+        baseline_files["opportunity_baseline.json"] = dep.canonical(opportunity_before)
+    if shadow_command_before is not None:
+        baseline_files["shadow_command_baseline.json"] = dep.canonical(shadow_command_before)
+    if safety_before is not None:
+        baseline_files["safety_baseline.json"] = dep.canonical(safety_before)
+        baseline_files["preserved_dns_dropin.conf"] = _unit_file(_SAFETY_DROPIN)
+    if owner.component in _RESEARCH_OWNERS:
+        baseline_files["research_idle_baseline.json"] = dep.canonical({
+            "inventory": _research_inventory(), "sha256": research_idle,
+            "child_interpreter": "/usr/bin/python3 -I",
+        })
+    if next_before is not None:
+        baseline_files["next_monitor_baseline.json"] = dep.canonical({
+            "status": prior_status, "db": next_before,
+        })
+    if entry_before is not None:
+        baseline_files["entry_health_baseline.json"] = dep.canonical(entry_before)
+
+    def accept(new: bool, started: float, runtime: Callable[[], int],
+               check_neighbors: Callable[[], None]) -> dict[str, Any]:
+        _need(not is_exit, "BIND_BEHAVIOR_SPECIAL_EXIT")
+        count, samples, pid = -1, 0, 0
+        signed_success_samples = 0
+        m3_backend: tuple[int, int] | None = None
+        opportunity_backend: tuple[int, int] | None = None
+        shadow_command_backend: tuple[int, int] | None = None
+        window: float | None = None
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            time.sleep(2)
+            observed = runtime()
+            if observed == 0:
+                continue
+            _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
+            pid = observed
+            check_neighbors()
+            try:
+                if owner.component == "M3_TRADE_ANALYST":
+                    assert m3_before is not None
+                    row = _m3_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(m3_backend is None or m3_backend == identity, "BIND_M3_BACKEND_DRIFT")
+                    m3_backend = identity
+                    if row["committed"] is not True:
+                        continue
+                    value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
+                elif owner.component == "SAFETY_OBSERVER":
+                    assert safety_before is not None
+                    row = _safety_db(dependency, pid, safety_before["id"])
+                    value = _safety_sample(_binding_status(owner), row, started=started,
+                                           previous=count, baseline=safety_before)
+                elif owner.component == "SHADOW_COMMAND_WORKER":
+                    assert shadow_command_before is not None
+                    row = _shadow_command_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(shadow_command_backend is None or shadow_command_backend == identity,
+                          "BIND_SHADOW_COMMAND_BACKEND_DRIFT")
+                    shadow_command_backend = identity
+                    if row["committed"] is not True:
+                        continue
+                    value = _shadow_command_sample(row, started=started, previous=count,
+                                                   baseline=shadow_command_before)
+                elif owner.component == "OPPORTUNITY_TRACKER":
+                    assert opportunity_before is not None
+                    row = _opportunity_db(dependency, pid)
+                    identity = (row["backend_pid"], row["backend_start_ms"])
+                    _need(opportunity_backend is None or opportunity_backend == identity,
+                          "BIND_OPPORTUNITY_BACKEND_DRIFT")
+                    opportunity_backend = identity
+                    if row["completed_read"] is not True:
+                        continue
+                    value = _opportunity_sample(row, started=started, previous=count,
+                                                baseline=opportunity_before)
+                elif owner.component in _TRADING_ENTRY_OWNERS:
+                    row = _entry_db(dependency, entry_account)
+                    value = _entry_health_sample(
+                        row, account=entry_account, connector=entry_connector,
+                        commit=commit, started=started, previous=count,
+                    )
+                elif owner.component in _RESEARCH_OWNERS:
+                    row = {}
+                    value = _research_idle_sample(owner, pid, research_idle)
+                elif owner.component in _NEXT_MONITORS:
+                    row = _next_monitor_status(owner)
+                    value = _next_monitor_sample(owner.component, row, started=started,
+                                                 previous=count, baseline=prior_status)
+                else:
+                    row = _binding_status(owner)
+                if owner.component == "BYBIT_LATENCY":
+                    value = _public_sample(row, started=started, previous=count)
+                elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                    value = _correlator_sample(row, started=started, previous=count,
+                                               provenance=provenance)
+                elif owner.component == "DISPATCHER_V2":
+                    value = _dispatcher_sample(row, started=started, previous=count,
+                                               provenance=provenance)
+                elif owner.component == "ACCOUNT_POSITION_SUB":
+                    value = _account_position_sample(row, started=started, previous=count)
+                elif owner.component == "POSITION_SUPERVISOR":
+                    value = _position_sample(row, started=started, previous=count)
+                elif owner.component not in (
+                    _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys()
+                ) and (
+                    owner.component not in (
+                    "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
+                    "SAFETY_OBSERVER",
+                    )
+                ):
+                    value = _health_sample(row, started=started, previous=count)
+            except RuntimeError:
+                window = None
+                samples = 0
+                continue
+            if value > count:
+                samples += 1
+                if owner.component == "SAFETY_OBSERVER" and row["ok"] == 1:
+                    signed_success_samples += 1
+            count = value
+            now = time.monotonic()
+            if window is None:
+                window = now
+            if now - window >= 30 and samples >= 3:
+                evidence = {"pid": pid, "samples": samples, "seconds": now - window}
+                if owner.component == "BYBIT_LATENCY":
+                    return {**evidence, "messages": count}
+                if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
+                    db = _correlator_db(dependency)
+                    _need(db["linked_total"] == row["linked_total"], "BIND_CORRELATOR_DB_COUNT")
+                    return {**evidence, "updated_at_epoch_ms": count,
+                            "source_commit": provenance, "db": db,
+                            "cycle_inserted": row["cycle_inserted"]}
+                if owner.component == "DISPATCHER_V2":
+                    db = _dispatcher_db(dependency, row)
+                    return {**evidence, "updated_at_epoch_ms": count, "source_commit": provenance,
+                            "db": db, "cycle": row["cycle"]}
+                if owner.component == "M3_TRADE_ANALYST":
+                    return {**evidence, "db": row, "completed_ms": count,
+                            "new_input_processing": "NOT_EXERCISED"}
+                if owner.component == "SAFETY_OBSERVER":
+                    return {**evidence, "snapshot_id": count, "snapshot": row,
+                            "signed_read_success_samples": signed_success_samples,
+                            "exchange_read_state": "HEALTHY" if row["ok"] else "DEGRADED",
+                            "financial_readiness": "NOT_CHECKED_HERE"}
+                if owner.component == "SHADOW_COMMAND_WORKER":
+                    assert shadow_command_before is not None
+                    observed = _shadow_command_accept(row, started=started,
+                                                      baseline=shadow_command_before)
+                    return {**evidence, "completed_ms": count,
+                            "backend_pid": row["backend_pid"], **observed}
+                if owner.component == "OPPORTUNITY_TRACKER":
+                    return {**evidence, "xact_ms": count, "db": row,
+                            "new_input_processing": "NOT_EXERCISED"}
+                if owner.component == "ACCOUNT_POSITION_SUB":
+                    assert account_position_before is not None
+                    db = _account_position_db(dependency, row, started)
+                    observed = _account_position_accept(db, account_position_before)
+                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                            "open_position_processing": observed}
+                if owner.component == "POSITION_SUPERVISOR":
+                    assert position_before is not None
+                    probe_root = (sealed_prior_root if not new and sealed_prior_root is not None
+                                  else root)
+                    db = _position_db(
+                        dependency, probe_root / owner.script_name, probe_root / "src", row, started,
+                    )
+                    observed = _position_accept(db, position_before)
+                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
+                            "open_position_processing": observed}
+                if owner.component in _TRADING_ENTRY_OWNERS:
+                    return {**evidence, "health": row, "health_updated_ms": count,
+                            "financial_readiness": "NOT_CHECKED_HERE",
+                            "real_entry_dispatch": "NOT_EXERCISED"}
+                if owner.component in _RESEARCH_OWNERS:
+                    _research_idle_inventory(research_idle)
+                    return {**evidence, "idle_cycle_counter": count,
+                            "idle_inventory_sha256": research_idle,
+                            "new_production_job": "NOT_EXERCISED",
+                            "child_interpreter": "/usr/bin/python3 -I"}
+                if owner.component in _NEXT_MONITORS:
+                    assert next_before is not None
+                    db = _next_monitor_db(dependency, owner.component)
+                    verified = _next_monitor_accept(owner.component, row, db, next_before,
+                                                    started=started)
+                    return {**evidence, **verified, "completed_ms": count}
+                assert health_before is not None
+                db = _health_db(dependency)
+                _need(db["id"] > health_before["id"]
+                      and db["at_epoch_ms"] >= int(started * 1000) - 1000,
+                      "BIND_HEALTH_DB_PROGRESS")
+                return {**evidence, "checked_at_epoch": count,
+                        "health_event": db, "reported_state": row["state"]}
+        raise RuntimeError("COMPONENT_DEPENDENCY_BIND_PUBLIC_TIMEOUT")
+
+    return _BindingBehavior(
+        prior_status, entry_account, entry_connector, research_idle, baseline_files, accept,
+    )
+
+
 def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                             source_check: Callable[[], None], state_root: Path,
                             backup_root: Path, dependency: Path) -> str:
@@ -5903,101 +6234,14 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
         ], "BIND_PRIOR_ARGV")
         _binding_import(owner, owner.python_at(legacy), legacy / owner.entry, None)
         _binding_import(owner, dependency / dep._LAUNCHER, script, dependency)
-    prior_status = (_next_monitor_status(owner) if owner.component in _NEXT_MONITORS
-                    else _binding_status(owner) if owner.status is not None else {})
-    health_before: dict[str, Any] | None = None
-    correlator_before: dict[str, Any] | None = None
-    m3_before: dict[str, Any] | None = None
-    dispatcher_before: dict[str, Any] | None = None
-    position_before: dict[str, Any] | None = None
-    account_position_before: dict[str, Any] | None = None
-    opportunity_before: dict[str, Any] | None = None
-    shadow_command_before: dict[str, Any] | None = None
-    safety_before: dict[str, Any] | None = None
-    provenance = ""
-    next_before: dict[str, Any] | None = None
-    entry_before: dict[str, Any] | None = None
-    entry_connector = ""
-    entry_account = _TRADING_SUB if owner.component == "ENTRY_SUB" else _TRADING_MAIN
-    research_idle = plan.get("research_idle_digest")
-    if is_exit:
-        assert exit_binding is not None
-        exit_binding.sample(plan, exit_binding.read_status(), started=time.time() - 30, previous=0)
-    elif owner.component in _TRADING_ENTRY_OWNERS:
-        entry_before = _entry_db(dependency, entry_account)
-        entry_connector = entry_before.get("account_connector_id", "")
-        _entry_health_sample(entry_before, account=entry_account, connector=entry_connector,
-                             commit=commit, started=time.time() - 10, previous=0)
-        _entry_loaded(owner, prior_pid, legacy, commit, entry_connector, dependency=None)
-    elif owner.component in _RESEARCH_OWNERS:
-        _research_idle_sample(owner, prior_pid, research_idle)
-    elif owner.component in _NEXT_MONITORS:
-        _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
-                             previous=0, baseline=prior_status)
-        next_before = _next_monitor_db(dependency, owner.component)
-    elif owner.component == "BYBIT_LATENCY":
-        _need(prior_status.get("state") == "connected" and
-              0 <= time.time() - prior_status["updated_at_epoch"] <= 5, "BIND_PRIOR_HEALTH")
-    elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-        provenance = prior_status.get("source_commit", "")
-        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-              "BIND_CORRELATOR_PROVENANCE")
-        _correlator_sample(prior_status, started=time.time() - 22, previous=0,
-                           provenance=provenance)
-        correlator_before = _correlator_db(dependency)
-    elif owner.component == "DISPATCHER_V2":
-        provenance = prior_status.get("source_commit", "")
-        _need(isinstance(provenance, str) and re.fullmatch(r"[a-f0-9]{40}", provenance) is not None,
-              "BIND_DISPATCHER_PROVENANCE")
-        _dispatcher_sample(prior_status, started=time.time() - 22, previous=0,
-                           provenance=provenance)
-        dispatcher_before = _dispatcher_db(dependency, prior_status)
-    elif owner.component == "ACCOUNT_POSITION_SUB":
-        _account_position_sample(prior_status, started=time.time() - 40, previous=0)
-        account_position_before = _account_position_db(dependency, prior_status, 0)
-    elif owner.component == "POSITION_SUPERVISOR":
-        _position_sample(prior_status, started=time.time() - 10, previous=0)
-        position_before = _position_db(dependency, script, root / "src", prior_status, 0)
-    elif owner.component == "SAFETY_OBSERVER":
-        for _ in range(3):
-            row = _safety_db(dependency, prior_pid, 0)
-            try:
-                _safety_sample(_binding_status(owner), row, started=time.time() - 45,
-                               previous=0, baseline=None)
-            except RuntimeError:
-                time.sleep(1)
-                continue
-            safety_before = row
-            break
-        _need(safety_before is not None, "BIND_SAFETY_PRIOR_PROGRESS")
-    elif owner.component == "SHADOW_COMMAND_WORKER":
-        for _ in range(3):
-            row = _shadow_command_db(dependency, prior_pid)
-            if row["committed"] is True:
-                shadow_command_before = row
-                break
-            time.sleep(1)
-        _need(shadow_command_before is not None, "BIND_SHADOW_COMMAND_PRIOR_PROGRESS")
-        assert shadow_command_before is not None
-        _shadow_command_sample(shadow_command_before, started=time.time() - 10,
-                               previous=0, baseline=shadow_command_before)
-    elif owner.component == "OPPORTUNITY_TRACKER":
-        for _ in range(3):
-            row = _opportunity_db(dependency, prior_pid)
-            if row["completed_read"] is True:
-                opportunity_before = row
-                break
-            time.sleep(1)
-        _need(opportunity_before is not None, "BIND_OPPORTUNITY_PRIOR_PROGRESS")
-        assert opportunity_before is not None
-        _opportunity_sample(opportunity_before, started=time.time() - 10,
-                            previous=0, baseline=opportunity_before)
-    elif owner.component == "M3_TRADE_ANALYST":
-        m3_before = _m3_db(dependency, prior_pid)
-        _m3_sample(m3_before, started=time.time() - 22, previous=0, baseline=m3_before)
-    else:
-        _health_sample(prior_status, started=time.time() - 22, previous=0)
-        health_before = _health_db(dependency)
+    behavior = _capture_binding_behavior(
+        owner, dependency=dependency, prior_pid=prior_pid, root=root, legacy=legacy,
+        commit=commit, plan=plan, exit_binding=exit_binding,
+    )
+    prior_status, entry_account, entry_connector, research_idle = (
+        behavior.prior_status, behavior.entry_account, behavior.entry_connector,
+        behavior.research_idle,
+    )
     neighbors = {unit: _neighbor_unit(unit) for unit in neighbors_to_preserve}
     if is_exit:
         from component_release_host import _neighbors
@@ -6005,40 +6249,10 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
     for name, data in (("prior.service", prior), ("candidate.service", candidate),
-                       ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors)),
-                       ("health_baseline.json", dep.canonical(health_before))):
+                       ("manifest.json", manifest), ("neighbors.json", dep.canonical(neighbors))):
         _write(backup / name, data, 0, 0o600)
-    if correlator_before is not None:
-        _write(backup / "correlator_baseline.json", dep.canonical(correlator_before), 0, 0o600)
-    if m3_before is not None:
-        _write(backup / "m3_baseline.json", dep.canonical(m3_before), 0, 0o600)
-    if dispatcher_before is not None:
-        _write(backup / "dispatcher_baseline.json", dep.canonical(dispatcher_before), 0, 0o600)
-    if position_before is not None:
-        _write(backup / "position_baseline.json", dep.canonical(position_before), 0, 0o600)
-    if account_position_before is not None:
-        _write(backup / "account_position_baseline.json",
-               dep.canonical(account_position_before), 0, 0o600)
-    if opportunity_before is not None:
-        _write(backup / "opportunity_baseline.json",
-               dep.canonical(opportunity_before), 0, 0o600)
-    if shadow_command_before is not None:
-        _write(backup / "shadow_command_baseline.json",
-               dep.canonical(shadow_command_before), 0, 0o600)
-    if safety_before is not None:
-        _write(backup / "safety_baseline.json", dep.canonical(safety_before), 0, 0o600)
-        _write(backup / "preserved_dns_dropin.conf", _unit_file(_SAFETY_DROPIN), 0, 0o600)
-    if owner.component in _RESEARCH_OWNERS:
-        _write(backup / "research_idle_baseline.json", dep.canonical({
-            "inventory": _research_inventory(), "sha256": research_idle,
-            "child_interpreter": "/usr/bin/python3 -I",
-        }), 0, 0o600)
-    if next_before is not None:
-        _write(backup / "next_monitor_baseline.json", dep.canonical({
-            "status": prior_status, "db": next_before,
-        }), 0, 0o600)
-    if entry_before is not None:
-        _write(backup / "entry_health_baseline.json", dep.canonical(entry_before), 0, 0o600)
+    for name, data in behavior.baseline_files.items():
+        _write(backup / name, data, 0, 0o600)
     _syncdir(backup)
     _write(journal, dep.canonical({
         "phase": "ADMISSION", "reviewed_main": reviewed_main, "request_sha256": key,
@@ -6084,15 +6298,8 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                 check_unit=lambda: _unit_bytes(owner, prior) == expected,
                 check_neighbors=check_neighbors,
             )
-        count, samples, pid = -1, 0, 0
-        signed_success_samples = 0
-        m3_backend: tuple[int, int] | None = None
-        opportunity_backend: tuple[int, int] | None = None
-        shadow_command_backend: tuple[int, int] | None = None
-        window: float | None = None
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            time.sleep(2)
+
+        def runtime() -> int:
             current = _binding_unit(owner)
             _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
                   and _unit_bytes(owner, prior) == expected
@@ -6100,9 +6307,9 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
                       owner.unit_path if new else owner.prior_unit_path),
                   "BIND_RUNTIME_DRIFT")
             if current["ActiveState"] != "active" or current["SubState"] != "running":
-                continue
+                return 0
             observed = int(current["MainPID"])
-            _need(observed > 0 and (pid == 0 or pid == observed), "BIND_PID_DRIFT")
+            _need(observed > 0, "BIND_PID_DRIFT")
             proc = Path("/proc") / str(observed)
             cmdline = (proc / "cmdline").read_bytes()
             if new:
@@ -6111,163 +6318,12 @@ def _bind_dependency_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callab
             else:
                 _need(cmdline.split(b"\0") == prior_args and dep._file_digest(proc / "exe") ==
                       dep._file_digest(dependency / dep._PYTHON), "BIND_ROLLBACK_LOADED")
-            pid = observed
             if owner.component in _TRADING_ENTRY_OWNERS:
-                _entry_loaded(owner, pid, root if new else legacy, commit, entry_connector,
+                _entry_loaded(owner, observed, root if new else legacy, commit, entry_connector,
                               dependency=dependency if new else None)
-            check_neighbors()
-            try:
-                if owner.component == "M3_TRADE_ANALYST":
-                    assert m3_before is not None
-                    row = _m3_db(dependency, pid)
-                    identity = (row["backend_pid"], row["backend_start_ms"])
-                    _need(m3_backend is None or m3_backend == identity, "BIND_M3_BACKEND_DRIFT")
-                    m3_backend = identity
-                    if row["committed"] is not True:
-                        continue
-                    value = _m3_sample(row, started=started, previous=count, baseline=m3_before)
-                elif owner.component == "SAFETY_OBSERVER":
-                    assert safety_before is not None
-                    row = _safety_db(dependency, pid, safety_before["id"])
-                    value = _safety_sample(_binding_status(owner), row, started=started,
-                                           previous=count, baseline=safety_before)
-                elif owner.component == "SHADOW_COMMAND_WORKER":
-                    assert shadow_command_before is not None
-                    row = _shadow_command_db(dependency, pid)
-                    identity = (row["backend_pid"], row["backend_start_ms"])
-                    _need(shadow_command_backend is None or shadow_command_backend == identity,
-                          "BIND_SHADOW_COMMAND_BACKEND_DRIFT")
-                    shadow_command_backend = identity
-                    if row["committed"] is not True:
-                        continue
-                    value = _shadow_command_sample(row, started=started, previous=count,
-                                                   baseline=shadow_command_before)
-                elif owner.component == "OPPORTUNITY_TRACKER":
-                    assert opportunity_before is not None
-                    row = _opportunity_db(dependency, pid)
-                    identity = (row["backend_pid"], row["backend_start_ms"])
-                    _need(opportunity_backend is None or opportunity_backend == identity,
-                          "BIND_OPPORTUNITY_BACKEND_DRIFT")
-                    opportunity_backend = identity
-                    if row["completed_read"] is not True:
-                        continue
-                    value = _opportunity_sample(row, started=started, previous=count,
-                                                baseline=opportunity_before)
-                elif owner.component in _TRADING_ENTRY_OWNERS:
-                    row = _entry_db(dependency, entry_account)
-                    value = _entry_health_sample(
-                        row, account=entry_account, connector=entry_connector,
-                        commit=commit, started=started, previous=count,
-                    )
-                elif owner.component in _RESEARCH_OWNERS:
-                    row = {}
-                    value = _research_idle_sample(owner, pid, research_idle)
-                elif owner.component in _NEXT_MONITORS:
-                    row = _next_monitor_status(owner)
-                    value = _next_monitor_sample(owner.component, row, started=started,
-                                                 previous=count, baseline=prior_status)
-                else:
-                    row = _binding_status(owner)
-                if owner.component == "BYBIT_LATENCY":
-                    value = _public_sample(row, started=started, previous=count)
-                elif owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-                    value = _correlator_sample(row, started=started, previous=count,
-                                               provenance=provenance)
-                elif owner.component == "DISPATCHER_V2":
-                    value = _dispatcher_sample(row, started=started, previous=count,
-                                               provenance=provenance)
-                elif owner.component == "ACCOUNT_POSITION_SUB":
-                    value = _account_position_sample(row, started=started, previous=count)
-                elif owner.component == "POSITION_SUPERVISOR":
-                    value = _position_sample(row, started=started, previous=count)
-                elif owner.component not in (
-                    _NEXT_MONITORS | _RESEARCH_OWNERS | _TRADING_ENTRY_OWNERS.keys()
-                ) and (
-                    owner.component not in (
-                    "M3_TRADE_ANALYST", "OPPORTUNITY_TRACKER", "SHADOW_COMMAND_WORKER",
-                    "SAFETY_OBSERVER",
-                    )
-                ):
-                    value = _health_sample(row, started=started, previous=count)
-            except RuntimeError:
-                window = None
-                samples = 0
-                continue
-            if value > count:
-                samples += 1
-                if owner.component == "SAFETY_OBSERVER" and row["ok"] == 1:
-                    signed_success_samples += 1
-            count = value
-            now = time.monotonic()
-            if window is None:
-                window = now
-            if now - window >= 30 and samples >= 3:
-                evidence = {"pid": pid, "samples": samples, "seconds": now - window}
-                if owner.component == "BYBIT_LATENCY":
-                    return {**evidence, "messages": count}
-                if owner.component == "DISPATCHER_CONTEXT_CORRELATOR":
-                    db = _correlator_db(dependency)
-                    _need(db["linked_total"] == row["linked_total"], "BIND_CORRELATOR_DB_COUNT")
-                    return {**evidence, "updated_at_epoch_ms": count,
-                            "source_commit": provenance, "db": db,
-                            "cycle_inserted": row["cycle_inserted"]}
-                if owner.component == "DISPATCHER_V2":
-                    db = _dispatcher_db(dependency, row)
-                    return {**evidence, "updated_at_epoch_ms": count, "source_commit": provenance,
-                            "db": db, "cycle": row["cycle"]}
-                if owner.component == "M3_TRADE_ANALYST":
-                    return {**evidence, "db": row, "completed_ms": count,
-                            "new_input_processing": "NOT_EXERCISED"}
-                if owner.component == "SAFETY_OBSERVER":
-                    return {**evidence, "snapshot_id": count, "snapshot": row,
-                            "signed_read_success_samples": signed_success_samples,
-                            "exchange_read_state": "HEALTHY" if row["ok"] else "DEGRADED",
-                            "financial_readiness": "NOT_CHECKED_HERE"}
-                if owner.component == "SHADOW_COMMAND_WORKER":
-                    assert shadow_command_before is not None
-                    observed = _shadow_command_accept(row, started=started,
-                                                      baseline=shadow_command_before)
-                    return {**evidence, "completed_ms": count,
-                            "backend_pid": row["backend_pid"], **observed}
-                if owner.component == "OPPORTUNITY_TRACKER":
-                    return {**evidence, "xact_ms": count, "db": row,
-                            "new_input_processing": "NOT_EXERCISED"}
-                if owner.component == "ACCOUNT_POSITION_SUB":
-                    assert account_position_before is not None
-                    db = _account_position_db(dependency, row, started)
-                    observed = _account_position_accept(db, account_position_before)
-                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
-                            "open_position_processing": observed}
-                if owner.component == "POSITION_SUPERVISOR":
-                    assert position_before is not None
-                    db = _position_db(dependency, script, root / "src", row, started)
-                    observed = _position_accept(db, position_before)
-                    return {**evidence, "observed_at_epoch_ms": count, "db": db,
-                            "open_position_processing": observed}
-                if owner.component in _TRADING_ENTRY_OWNERS:
-                    return {**evidence, "health": row, "health_updated_ms": count,
-                            "financial_readiness": "NOT_CHECKED_HERE",
-                            "real_entry_dispatch": "NOT_EXERCISED"}
-                if owner.component in _RESEARCH_OWNERS:
-                    _research_idle_inventory(research_idle)
-                    return {**evidence, "idle_cycle_counter": count,
-                            "idle_inventory_sha256": research_idle,
-                            "new_production_job": "NOT_EXERCISED",
-                            "child_interpreter": "/usr/bin/python3 -I"}
-                if owner.component in _NEXT_MONITORS:
-                    assert next_before is not None
-                    db = _next_monitor_db(dependency, owner.component)
-                    verified = _next_monitor_accept(owner.component, row, db, next_before,
-                                                    started=started)
-                    return {**evidence, **verified, "completed_ms": count}
-                assert health_before is not None
-                db = _health_db(dependency)
-                _need(db["id"] > health_before["id"]
-                      and db["at_epoch_ms"] >= int(started * 1000) - 1000,
-                      "BIND_HEALTH_DB_PROGRESS")
-                return {**evidence, "checked_at_epoch": count,
-                        "health_event": db, "reported_state": row["state"]}
-        raise RuntimeError("COMPONENT_DEPENDENCY_BIND_PUBLIC_TIMEOUT")
+            return observed
+
+        return behavior.accept(new, started, runtime, check_neighbors)
 
     def no_pending_job() -> bool:
         return not any(owner.unit in line.split()
