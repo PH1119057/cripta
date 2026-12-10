@@ -153,6 +153,7 @@ def test_pg16_native_scratch_restore(monkeypatch):
         assert terminal['rotation_authorized'] is False
         assert terminal['full_server_restore'] is False
         assert terminal['tables'] == proof['tables']
+        assert terminal['candidate_origin'] == 'FRESH_CAPTURE'
         assert not any(scratch_root.iterdir())
         recorded = B.verify_recorded_candidate(backups/terminal['generation'], names)
         assert recorded['files'] == terminal['archive']
@@ -160,6 +161,18 @@ def test_pg16_native_scratch_restore(monkeypatch):
             '20261208T000000Z', '20261209T000000Z',
         ]
         assert all((d/'protected').read_bytes() == b'old generation' for d in backups.glob('20*'))
+        # Use the original independently verified fixture candidate, not the
+        # new coordinator candidate. Reuse must never invoke capture.
+        reused = N._execute_rehearsal(
+            names, deadline=time.monotonic()+180, reserve=B.MIN_RESERVE,
+            config_root=config, capture=lambda _: pytest.fail('reuse recaptured'),
+            reuse_candidate=candidate,
+        )
+        reused_proof = json.loads(reused.read_bytes())
+        assert reused_proof['candidate_origin'] == 'REUSED_VERIFIED_BYTES'
+        assert reused_proof['tables'] == proof['tables']
+        assert reused_proof['rotation_authorized'] is False
+        assert not any(scratch_root.iterdir())
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
         # systemd error before cleanup can raise a second exception.
@@ -280,3 +293,15 @@ def test_space_guard_uses_fresh_available(monkeypatch, tmp_path):
     monkeypatch.setattr(B, 'available', lambda _: 13999)
     with pytest.raises(RuntimeError, match='BACKUP_PEAK_HEADROOM'):
         N.SpaceGuard(tmp_path, peak=11000, reserve=3000, margin=1000)
+
+
+def test_expired_restore_deadline_distinct_from_disk_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(N.time, 'monotonic', lambda: 100.0)
+    monkeypatch.setattr(B, 'available', lambda _: B.MIN_RESERVE+1)
+    target = N.NativeTarget(tmp_path, 99.0, B.MIN_RESERVE)
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_DEADLINE'):
+        target.check()
+    target.deadline = 110.0
+    monkeypatch.setattr(B, 'available', lambda _: B.MIN_RESERVE-1)
+    with pytest.raises(RuntimeError, match='BACKUP_RESTORE_FREE_RESERVE'):
+        target.check()

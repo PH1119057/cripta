@@ -64,7 +64,7 @@ def test_only_fixed_backup_adapter_accepts_legacy_static_contract(tmp_path):
 @pytest.mark.parametrize('field,bad', [
     ('schema_version', True), ('release', 'd'*40), ('request_id', '../escape'),
     ('not_after_utc', '2026-12-09T00:00:00+00:00'), ('reserve_bytes', 1),
-    ('max_seconds', 3601),
+    ('max_seconds', B.MAX_REHEARSAL_SECONDS+1),
 ])
 def test_invalid_request_cannot_be_authorized(field, bad):
     value = plan()
@@ -314,3 +314,72 @@ def test_space_abort_with_unknown_scratch_retains_claim(job_fixture, monkeypatch
         J.dispatch(dest)
     assert (root/Q.CLAIM).exists() and (root/Q.START).exists()
     assert not list((root/'history').iterdir())
+
+
+
+def test_reuse_is_bound_to_failed_terminal_and_exact_candidate_receipt(tmp_path, monkeypatch):
+    root = tmp_path/'component'
+    history = root/'history'
+    history.mkdir(parents=True)
+    backups = tmp_path/'backups'
+    candidate = backups/'.candidate-20261210T051747Z'
+    candidate.mkdir(parents=True)
+    receipt = candidate/'candidate.json'
+    receipt.write_bytes(b'fixture candidate')
+    receipt.chmod(0o600)
+    digest = Q.sha(receipt.read_bytes())
+    reuse = {'generation': candidate.name, 'receipt_sha256': digest,
+             'previous_request_id': 'd'*32, 'previous_request_sha256': 'e'*64}
+    previous = {'request_id': reuse['previous_request_id'],
+                'request_sha256': reuse['previous_request_sha256'],
+                'status': 'FAILED_RECONCILED', 'restore_status': 'NOT_VERIFIED',
+                'rotation_authorized': False, 'scratch_cleanup': 'VERIFIED_EMPTY',
+                'candidate_generation': candidate.name, 'candidate_receipt_sha256': digest}
+    terminal = history/('rehearsal-'+reuse['previous_request_id']+'.json')
+    terminal.write_bytes(raw(previous))
+    monkeypatch.setattr(J, 'COMPONENT', root)
+    monkeypatch.setattr(B, 'ROOT', backups)
+    monkeypatch.setattr(Q, 'read_private', lambda p: p.read_bytes())
+    value = plan()
+    value.update(schema_version=2, reuse_candidate=reuse, max_seconds=10800)
+    checked = Q.parse(raw(value), COMMIT, now=NOW)
+    assert J.candidate_for_plan(checked) == candidate
+    previous['rotation_authorized'] = True
+    terminal.write_bytes(raw(previous))
+    with pytest.raises(RuntimeError, match='BACKUP_REUSE_TERMINAL_PROOF'):
+        J.candidate_for_plan(checked)
+    previous['rotation_authorized'] = False
+    terminal.write_bytes(raw(previous))
+    receipt.write_bytes(b'drift')
+    with pytest.raises(RuntimeError, match='BACKUP_REUSE_RECEIPT_DRIFT'):
+        J.candidate_for_plan(checked)
+
+
+def test_reuse_budget_excludes_already_allocated_archive_but_not_reserve():
+    value = plan()
+    reuse = {'generation': '.candidate-20261210T051747Z',
+             'receipt_sha256': 'd'*64, 'previous_request_id': 'e'*32,
+             'previous_request_sha256': 'f'*64}
+    value.update(schema_version=2, reuse_candidate=reuse, max_seconds=10800)
+    budget = value['budget']
+    budget['candidate_bytes'] = 2*B.MAX_CONFIG_BYTES
+    budget['margin_bytes'] = Q.MIN_GUARD_MARGIN
+    proof = {
+        'schema_version': 2, 'release': COMMIT, 'request_id': value['request_id'],
+        'observed_utc': NOW.isoformat(), 'method': Q.BOUNDED_METHOD,
+        'source_database_bytes': 1000, 'largest_previous_archive_bytes': 1000,
+        'budget': {key: budget[key] for key in Q.BUDGET},
+        'reserve_bytes': value['reserve_bytes'], 'reuse_candidate': reuse,
+    }
+    evidence = raw(proof)
+    budget['evidence_sha256'] = Q.sha(evidence)
+    assert Q.check_budget(Q.parse(raw(value), COMMIT, now=NOW), evidence,
+                          database_bytes=1000, previous_archive_bytes=1000,
+                          now=NOW) == Q.BOUNDED_METHOD
+    assert Q.peak(value) == sum(budget[k] for k in Q.BUDGET)
+    proof['reuse_candidate'] = {**reuse, 'receipt_sha256': 'a'*64}
+    evidence = raw(proof)
+    budget['evidence_sha256'] = Q.sha(evidence)
+    with pytest.raises(RuntimeError, match='BACKUP_BUDGET_EVIDENCE_IDENTITY'):
+        Q.check_budget(value, evidence, database_bytes=1000,
+                       previous_archive_bytes=1000, now=NOW)
