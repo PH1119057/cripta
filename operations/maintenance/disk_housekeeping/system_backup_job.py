@@ -152,15 +152,16 @@ def review(plan: dict) -> dict:
     config_bytes = N.preflight_inventory(Path('/'), plan['configuration_paths'])
     actual = int(N.source_query('SELECT pg_database_size(current_database())'))
     previous = previous_archive_bytes()
-    Q.check_budget(plan, Q.read_private(Q.BUDGET_EVIDENCE),
-                   database_bytes=actual, previous_archive_bytes=previous)
+    method = Q.check_budget(plan, Q.read_private(Q.BUDGET_EVIDENCE),
+                            database_bytes=actual, previous_archive_bytes=previous)
     peak = Q.peak(plan)
     N._filesystem_preflight(peak, plan['reserve_bytes'])
     return {'status': 'ADMISSION_CHECK', 'authorized': False, 'config_bytes': config_bytes,
             'configuration_count': len(plan['configuration_paths']), 'database_bytes': actual,
             'largest_previous_archive_bytes': previous,
             'available_bytes': B.available(B.ROOT), 'reviewed_peak_bytes': peak,
-            'reserve_bytes': plan['reserve_bytes'], 'conservative_floor_checked': True,
+            'reserve_bytes': plan['reserve_bytes'], 'budget_method': method,
+            'conservative_floor_checked': method == Q.PHYSICAL_METHOD,
             'peak_measured': False}
 
 
@@ -235,9 +236,23 @@ def dispatch(dest: Path) -> dict:
                 old = old_generations(deadline)
                 remaining = int(deadline-time.monotonic())
                 B.need(remaining >= 60, 'BACKUP_REHEARSAL_DEADLINE')
-                receipt = N._run_locked(
-                    plan['configuration_paths'], peak_bytes=Q.peak(plan),
-                    reserve=plan['reserve_bytes'], max_seconds=remaining)
+                try:
+                    receipt = N._run_locked(
+                        plan['configuration_paths'], peak_bytes=Q.peak(plan),
+                        reserve=plan['reserve_bytes'], max_seconds=remaining,
+                        guard_margin_bytes=plan['budget']['margin_bytes'])
+                except RuntimeError as exc:
+                    if str(exc) != 'BACKUP_GUARDED_SPACE_LIMIT':
+                        raise
+                    # A known guarded abort is terminal, not an unknown outcome.
+                    # Never clear its markers if scratch cleanup or old archives
+                    # cannot be independently verified. No retry or rotation.
+                    B.need(N.SCRATCH.resolve(strict=True) == N.SCRATCH
+                           and not any(N.SCRATCH.iterdir()), 'BACKUP_RESTORE_STOP_UNKNOWN')
+                    B.need(old_generations(time.monotonic()+120) == old,
+                           'BACKUP_PROTECTED_GENERATIONS_CHANGED')
+                    Q.bounded_failure(COMPONENT, raw, plan)
+                    raise
                 B.need(old_generations(deadline) == old, 'BACKUP_PROTECTED_GENERATIONS_CHANGED')
                 Q.complete(COMPONENT, raw, plan, receipt=receipt.name)
                 return {'status': 'DATABASE_RESTORE_VERIFIED', 'receipt': receipt.name,
