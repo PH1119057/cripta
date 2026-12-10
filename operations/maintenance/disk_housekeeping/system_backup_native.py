@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -265,54 +266,97 @@ def backup_interlock():
             os.close(fd)
 
 
+def preflight_inventory(config_root: Path, required: list[str]) -> int:
+    """Validate exact readable regular files before the first backup write.
+
+    No configuration bytes or path names are emitted. Capture independently
+    revalidates identity and contents; this is admission, not a restore proof.
+    """
+    names = B.checked_inventory(required)
+    total = 0
+    for name in names:
+        path = config_root / name
+        B.need(path.resolve(strict=True) == path, 'BACKUP_CONFIG_SYMLINK_REVIEW')
+        with B.open_regular(path) as stream:
+            total += os.fstat(stream.fileno()).st_size
+            B.need(total <= B.MAX_CONFIG_BYTES, 'BACKUP_CONFIG_BUDGET')
+    return total
+
+
+def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
+    root = B.ROOT.lstat()
+    scratch = SCRATCH.lstat()
+    B.need(B.ROOT.resolve(strict=True) == B.ROOT and stat.S_ISDIR(root.st_mode)
+           and root.st_uid == root.st_gid == 0 and stat.S_IMODE(root.st_mode) == 0o700,
+           'BACKUP_ROOT_IDENTITY')
+    B.need(SCRATCH.resolve(strict=True) == SCRATCH and stat.S_ISDIR(scratch.st_mode)
+           and scratch.st_uid == scratch.st_gid == 0 and stat.S_IMODE(scratch.st_mode) == 0o711
+           and scratch.st_dev == root.st_dev != Path('/').stat().st_dev
+           and not any(SCRATCH.iterdir()), 'BACKUP_SCRATCH_SCOPE')
+    # Read-only test as the real scratch database actor, not root's access.
+    actor = subprocess.run(
+        ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/test', '-x', str(SCRATCH)],
+        check=False, capture_output=True, timeout=15, env=ENV,
+    )
+    B.need(actor.returncode == 0, 'BACKUP_SCRATCH_ACTOR_TRAVERSE')
+    B.need(B.available(B.ROOT) >= peak_bytes+reserve, 'BACKUP_PEAK_HEADROOM')
+
+
+def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
+                       config_root: Path, capture: Callable[[Path], None]) -> Path:
+    """Private coordinator; production caller must establish the host gates first."""
+    preflight_inventory(config_root, required)
+    bootstrap, catalog, roles = source_identity()
+    candidate = B.prepare_candidate(
+        B.ROOT, config_root, required, capture,
+        stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+    )
+    B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
+    scratch = Path(tempfile.mkdtemp(prefix='b-', dir=SCRATCH))
+    actor = pwd.getpwnam('postgres')
+    os.chown(scratch, actor.pw_uid, actor.pw_gid)
+    socket = scratch/'s'
+    socket.mkdir(mode=0o700)
+    os.chown(socket, actor.pw_uid, actor.pw_gid)
+    target = NativeTarget(scratch, deadline, reserve)
+    try:
+        target.init()
+        proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
+                                   source_catalog_sha256=catalog, source_roles_sha256=roles)
+    finally:
+        target.stop()
+        B.need(not (scratch/'data/postmaster.pid').exists() and scratch.parent == SCRATCH
+               and scratch.resolve(strict=True) == scratch, 'BACKUP_RESTORE_STOP_UNKNOWN')
+        shutil.rmtree(scratch)
+        B.sync_dir(SCRATCH)
+    # Publish terminal rehearsal evidence only after independently stopped and
+    # removed scratch. This is NOT publication of the backup generation.
+    proof['generation'] = candidate.name
+    proof['verified_at'] = datetime.now(UTC).isoformat()
+    proof['scratch_cleanup'] = 'PASS'
+    receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
+    with receipt.open('xb') as out:
+        os.fchmod(out.fileno(), 0o600)
+        out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
+        out.flush()
+        os.fsync(out.fileno())
+    B.sync_dir(B.ROOT)
+    return receipt
+
+
 def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
                max_seconds: int = 3600) -> Path:
     """Sealed existing-service binding must supply reviewed inventory/peak bound."""
     cgroup = Path('/proc/self/cgroup').read_text().splitlines()
     B.need(os.geteuid() == os.getegid() == 0
            and any(line.endswith(':/system.slice/'+PARENT) for line in cgroup)
-           and 60 <= max_seconds <= 3600 and type(peak_bytes) is int and peak_bytes > 0
-           and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
+           and type(max_seconds) is int and 60 <= max_seconds <= 3600
+           and type(peak_bytes) is int and peak_bytes > 0
+           and type(reserve) is int and reserve >= B.MIN_RESERVE, 'BACKUP_JOB_SCOPE')
     with backup_interlock():
-        st = SCRATCH.lstat()
-        B.need(SCRATCH.resolve(strict=True) == SCRATCH and stat.S_ISDIR(st.st_mode)
-               and st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o711
-               and st.st_dev == B.ROOT.stat().st_dev != Path('/').stat().st_dev
-               and not any(SCRATCH.iterdir()), 'BACKUP_SCRATCH_SCOPE')
-        B.need(B.available(B.ROOT) >= peak_bytes+reserve, 'BACKUP_PEAK_HEADROOM')
+        _filesystem_preflight(peak_bytes, reserve)
         deadline = time.monotonic()+max_seconds
-        bootstrap, catalog, roles = source_identity()
-        candidate = B.prepare_candidate(
-            B.ROOT, Path('/'), required,
-            lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
-            stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+        return _execute_rehearsal(
+            required, deadline=deadline, reserve=reserve, config_root=Path('/'),
+            capture=lambda path: B.production_capture(path, deadline=deadline, reserve=reserve),
         )
-        B.need(source_identity() == (bootstrap, catalog, roles), 'BACKUP_SOURCE_CATALOG_DRIFT')
-        scratch = Path(tempfile.mkdtemp(prefix='b-', dir=SCRATCH))
-        actor = pwd.getpwnam('postgres')
-        os.chown(scratch, actor.pw_uid, actor.pw_gid)
-        socket = scratch/'s'
-        socket.mkdir(mode=0o700)
-        os.chown(socket, actor.pw_uid, actor.pw_gid)
-        target = NativeTarget(scratch, deadline, reserve)
-        try:
-            target.init()
-            proof = R.restore_verified(candidate, required, target, bootstrap=bootstrap,
-                                       source_catalog_sha256=catalog, source_roles_sha256=roles)
-            target.stop()
-            proof['generation'] = candidate.name
-            proof['verified_at'] = datetime.now(UTC).isoformat()
-            receipt = B.ROOT/('restore-'+candidate.name.removeprefix('.candidate-')+'.json')
-            with receipt.open('xb') as out:
-                os.fchmod(out.fileno(), 0o600)
-                out.write(json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()+b'\n')
-                out.flush()
-                os.fsync(out.fileno())
-            B.sync_dir(B.ROOT)
-            return receipt
-        finally:
-            target.stop()
-            B.need(not (scratch/'data/postmaster.pid').exists() and scratch.parent == SCRATCH
-                   and scratch.resolve(strict=True) == scratch, 'BACKUP_RESTORE_STOP_UNKNOWN')
-            shutil.rmtree(scratch)
-            B.sync_dir(SCRATCH)

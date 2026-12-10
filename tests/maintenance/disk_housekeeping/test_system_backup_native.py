@@ -1,6 +1,7 @@
 """Real local native systemd restore rail in disposable CI; no production DSN."""
 from __future__ import annotations
 
+import json
 import os
 import pwd
 import shutil
@@ -25,6 +26,10 @@ def test_pg16_native_scratch_restore(monkeypatch):
                for line in Path('/proc/self/cgroup').read_text().splitlines())
     # /mnt on hosted Ubuntu can have a failed systemd mount dependency.
     # /var/lib is visible to every fixture unit (unlike PrivateTmp paths).
+    manager = N.Systemctl()
+    assert manager.show(N.PARENT, ('Type', 'ActiveState')) == {
+        'Type': 'oneshot', 'ActiveState': 'activating',
+    }
     base = Path(tempfile.mkdtemp(prefix='cripta-backup-ci-', dir='/var/lib'))
     base.chmod(0o711)
     actor = pwd.getpwnam('postgres')
@@ -125,6 +130,30 @@ def test_pg16_native_scratch_restore(monkeypatch):
         )
         assert all((d/'protected').read_bytes() == b'old generation'
                    for d in backups.glob('20*'))
+        target.stop()
+        shutil.rmtree(scratch)
+        # Exercise the same coordinator used by run_backup, not just its
+        # restore primitives. Production interlock/device admission is separate.
+        monkeypatch.setattr(B, 'ROOT', backups)
+        monkeypatch.setattr(N, 'source_identity', lambda: (
+            (10, 'postgres', True), R.json_sha(query(R.CATALOG_SQL)),
+            R.json_sha(query(R.ROLE_SQL)),
+        ))
+        receipt = N._execute_rehearsal(
+            names, deadline=time.monotonic()+180, reserve=B.MIN_RESERVE,
+            config_root=config, capture=capture,
+        )
+        terminal = json.loads(receipt.read_bytes())
+        assert terminal['status'] == 'DATABASE_RESTORE_VERIFIED'
+        assert terminal['scratch_cleanup'] == 'PASS'
+        assert terminal['restart'] == 'PASS'
+        assert terminal['rotation_authorized'] is False
+        assert terminal['full_server_restore'] is False
+        assert terminal['tables'] == proof['tables']
+        assert not any(scratch_root.iterdir())
+        assert B.verify_recorded_candidate(backups/terminal['generation'], names)['files'] == terminal['archive']
+        assert sorted(d.name for d in backups.glob('20*')) == ['20261208T000000Z', '20261209T000000Z']
+        assert all((d/'protected').read_bytes() == b'old generation' for d in backups.glob('20*'))
     except subprocess.CalledProcessError as exc:
         # This test runs only against synthetic CI fixtures; preserve the first
         # systemd error before cleanup can raise a second exception.
@@ -199,3 +228,29 @@ def test_native_init_requires_actual_pgdata(monkeypatch, tmp_path):
     monkeypatch.setattr(target, 'start', lambda: pytest.fail('unverified PGDATA started'))
     with pytest.raises(RuntimeError, match='BACKUP_RESTORE_INITDB_UNVERIFIED'):
         target.init()
+
+def test_inventory_preflight_before_capture(monkeypatch, tmp_path):
+    names = sorted(B.REQUIRED | {'etc/cripta/credentials/bybit-sub-fixture.cred'})
+    monkeypatch.setattr(N, 'source_identity', lambda: pytest.fail('source queried before inventory'))
+    with pytest.raises(FileNotFoundError):
+        N._execute_rehearsal(
+            names, deadline=0, reserve=B.MIN_RESERVE, config_root=tmp_path,
+            capture=lambda _path: pytest.fail('capture started before inventory'),
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_inventory_preflight_rejects_symlink(tmp_path):
+    names = sorted(B.REQUIRED | {'etc/cripta/credentials/bybit-sub-fixture.cred'})
+    for name in names:
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'fixture')
+    assert N.preflight_inventory(tmp_path, names) == 7*len(names)
+    path = tmp_path/names[0]
+    path.unlink()
+    target = tmp_path/'outside-fixture'
+    target.write_bytes(b'fixture')
+    path.symlink_to(target)
+    with pytest.raises(RuntimeError, match='BACKUP_CONFIG_SYMLINK_REVIEW'):
+        N.preflight_inventory(tmp_path, names)
