@@ -113,6 +113,7 @@ def test_combined_gate_requires_every_proof_and_preserves_intent(tmp_path, monke
         'status': 'SCOPED_LIVE_DRIFT' if live_drift[0] else 'SCOPED_LIVE_EQUAL',
         'drifted': scope if live_drift[0] else [],
         'matched': [] if live_drift[0] else scope})
+    monkeypatch.setattr(B, 'fresh_target_preflight', lambda *a, **kw: {'authorized': False})
     with Journal(root).locked() as journal:
         g = B.BoundGate(a, FixtureProviders(failure), object(), journal, screen())
         limits = replace(B.LIMITS, statement_ms=1000) if failure == 'limits' else B.LIMITS
@@ -187,7 +188,10 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                     value[key] = R.json_sha(json.dumps(conn.execute(query).fetchone()[0]).encode())
             value['scratch_rewrite'].update(after_relation_bytes=8192, wal_generated_bytes=4096)
             a = replace(admission(), target=target, archive_proof_sha256=B.digest(value))
-            s = replace(screen(), table_oid=oid, relfilenode=node, old_relation_bytes=size)
+            wal = conn.execute('SELECT coalesce(sum(size),0)::bigint FROM pg_ls_waldir()'
+                               ).fetchone()[0]
+            s = replace(screen(), table_oid=oid, relfilenode=node, old_relation_bytes=size,
+                        wal_bytes=wal+64*S.MIB)
 
             class Provider(FixtureProviders):
                 def verify_archive(self, admission):
@@ -195,7 +199,8 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                     return value
 
             if changed:
-                conn.execute("UPDATE analytics.market_publications SET payload='changed' WHERE id=1900")
+                conn.execute("UPDATE analytics.market_publications "
+                             "SET payload='changed' WHERE id=1900")
             with Journal(root).locked() as journal:
                 gate = B.BoundGate(a, Provider(None), conn, journal, s, expected_role='cripta')
                 if changed:
@@ -207,6 +212,7 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                     assert proof['row_preservation'] is True
                     assert proof['linked_row_preservation'] is True
                     assert gate.post_evidence['production_recovery_verified'] is False
+                    assert gate.post_evidence['fresh_preflight']['authorized'] is False
                     assert journal.pending() == (a.request_id,)
                     observation = E.observe_heap_attempt(
                         conn, target, journal.intent(a.request_id)['baseline'],

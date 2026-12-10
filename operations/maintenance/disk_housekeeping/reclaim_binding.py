@@ -112,6 +112,64 @@ class PeakReview:
                'HEAP_PEAK_SCREEN_INSUFFICIENT')
 
 
+def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
+                           expected_role: str) -> dict:
+    """Fresh exact-scope read-only SQL; independent of the periodic report.
+
+    No competing locks in this snapshot is not an external fence. The caller
+    must still prove durable writer/reader exclusion and finance inhibition.
+    """
+    E.need(conn.autocommit and conn.info.transaction_status == 0
+           and target.relation == N.HEAP_RELATION, 'HEAP_FRESH_CONNECTION')
+    with conn.transaction():
+        conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        conn.execute("SET LOCAL statement_timeout='5s'")
+        conn.execute("SET LOCAL lock_timeout='1s'")
+        conn.execute("SET LOCAL search_path='pg_catalog'")
+        identity = conn.execute(
+            "SELECT current_database(),current_user,session_user,"
+            "current_setting('transaction_read_only'),"
+            "current_setting('server_version_num')::int,pg_is_in_recovery()"
+        ).fetchone()
+        E.need(identity is not None and identity[:4] == ('cripta', expected_role,
+                                                        expected_role, 'on')
+               and 160000 <= identity[4] < 170000 and not identity[5],
+               'HEAP_FRESH_ACTOR')
+        closure = conn.execute(N.HEAP_SCOPE_SQL).fetchone()[0]
+        E.need(tuple(tuple(x) for x in closure['tables']) == N.HEAP_SCOPE
+               and closure['ordinary'] is True
+               and 0 < closure['physical_bytes'] <= S.GIB, 'HEAP_FRESH_SCOPE')
+        row = conn.execute(
+            'SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) '
+            'FROM pg_class WHERE oid=%s::regclass AND relkind=%s AND reltablespace=0',
+            (target.relation, 'r')).fetchone()
+        E.need(row == (target.table_oid, target.relfilenode, target.current_bytes),
+               'HEAP_FRESH_PHYSICAL_DRIFT')
+        locks = conn.execute(
+            'SELECT count(*) FROM pg_locks WHERE locktype=%s '
+            'AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) '
+            'AND pid IS DISTINCT FROM pg_backend_pid() '
+            'AND relation IN (SELECT to_regclass(x)::oid FROM unnest(%s::text[]) x)',
+            ('relation', ['.'.join(x) for x in N.HEAP_SCOPE])).fetchone()[0]
+        competing = conn.execute(
+            'SELECT (SELECT count(*) FROM pg_stat_progress_create_index) + '
+            '(SELECT count(*) FROM pg_stat_progress_vacuum) + '
+            '(SELECT count(*) FROM pg_stat_progress_cluster)').fetchone()[0]
+        wal = conn.execute('SELECT coalesce(sum(size),0)::bigint FROM pg_ls_waldir()'
+                           ).fetchone()[0]
+        E.need(locks == competing == 0, 'HEAP_FRESH_COMPETING_ACTIVITY')
+        E.need(type(wal) is int and 0 <= wal <= screen.wal_bytes, 'HEAP_FRESH_WAL_DRIFT')
+        root, data = S.read_volumes()
+        E.need((root.device, data.device) == (screen.root_device, screen.data_device)
+               and root.available_bytes >= screen.reserve_bytes+screen.additional_screen_bytes(),
+               'HEAP_FRESH_SPACE_DRIFT')
+        return {'status': 'EXACT_READ_ONLY_PREFLIGHT', 'scope_relations': len(N.HEAP_SCOPE),
+                'table_oid': row[0], 'relfilenode': row[1], 'relation_bytes': row[2],
+                'wal_bytes': wal, 'root_available_bytes': root.available_bytes,
+                'data_available_bytes': data.available_bytes, 'competing_locks': locks,
+                'competing_jobs': competing, 'authorized': False}
+
+
 class IndependentProviders(Protocol):
     def verify_authorization(self, admission: Admission) -> None:
         """Verify protected one-job authorization, actual source/install and actor."""
@@ -149,6 +207,7 @@ class BoundGate:
         self.space: S.RootSpaceGuard | None = None
         self.post_evidence: dict | None = None
         self.baseline: dict | None = None
+        self.fresh: dict | None = None
 
     def _identity(self, target: E.HeapTarget) -> None:
         E.need(target == self.admission.target, 'HEAP_BOUND_TARGET')
@@ -194,6 +253,8 @@ class BoundGate:
         self._archive_equal()
         review = self.providers.verify_budget(self.admission, self.screen)
         review.check(self.screen, proof['scratch_rewrite'], self.admission)
+        self.fresh = fresh_target_preflight(self.conn, target, self.screen,
+                                            expected_role=self.expected_role)
         self.space = S.RootSpaceGuard(self.screen)
         self._signed()
 
@@ -209,6 +270,8 @@ class BoundGate:
         self.providers.verify_authorization(self.admission)
         self.verify_quiesced(target)
         self._archive_equal()
+        self.fresh = fresh_target_preflight(self.conn, target, self.screen,
+                                            expected_role=self.expected_role)
         self._signed()
         self.verify_quiesced(target)
         self.journal.begin(self.admission.request_id, self.admission.release,
@@ -234,6 +297,7 @@ class BoundGate:
                'HEAP_BOUND_POSTCHECK')
         self.post_evidence = {'status': 'DDL_PRESERVED_RECOVERY_PENDING',
                               'ddl': evidence, 'space': self.space.evidence(),
+                              'fresh_preflight': self.fresh,
                               'authorization_sha256': self.admission.sha256,
                               'production_recovery_verified': False}
 
