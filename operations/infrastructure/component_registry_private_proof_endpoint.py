@@ -347,7 +347,7 @@ def _probe(name, client_raw, provider_raw, client_blob):
 
 def attest_private_proof_endpoint(
     *, inventory, consumer, provider, receipt: bytes, installed_sources,
-    reviewed_sources, observed_at: datetime,
+    reviewed_sources, observed_at: datetime, probe_runner=None,
 ) -> dict[str, Any]:
     from component_registry_backfill import inventory_digest
 
@@ -363,7 +363,11 @@ def attest_private_proof_endpoint(
     _need("FLAT" not in source._KINDS[name] or diagnostic["client_blob"] == source._PROVIDER,
           "LEGACY_FLAT_PARSER_GAP")
     before = collect_listeners(inventory, name)
-    result = _probe(
+    # The permanent controller supplies its fixed non-root sealed runner.
+    # Direct in-process execution remains available for isolated tests only.
+    if probe_runner is None:
+        probe_runner = _probe
+    result = probe_runner(
         name, installed_sources[(name, source._IPC)],
         installed_sources[(source._WORKERS[0], source._IPC)], diagnostic["client_blob"],
     )

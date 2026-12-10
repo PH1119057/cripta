@@ -1373,6 +1373,7 @@ def _load_registry_shadow_verifiers(
             "component_registry_observer_market_shadow",
             "component_registry_private_proof_shadow",
             "component_registry_private_proof_endpoint",
+            "component_registry_private_proof_collector",
         )),
     )
     _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
@@ -1432,7 +1433,29 @@ def _activate_initial_registry(
             tuple(member.release() for member in inventory),
             evidence.provided, evidence.required, evidence.reviewed_lanes,
         )
-        return evidence
+        # The caller cannot manufacture Private proof results. The controller
+        # derives the draft receipts itself and uses only the fixed sealed
+        # least-privilege collector, never an in-process root runtime probe.
+        from dataclasses import replace
+
+        from bybit_workbench.component_compatibility_registry import ActiveSelection
+        from component_registry_private_proof_collector import collect_private_proof
+        from component_registry_writer import build_plan
+
+        releases = tuple(member.release() for member in inventory)
+        plan = build_plan(
+            generation_id=generation_id, previous_generation=None,
+            selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                           for release in releases),
+            provided=evidence.provided, required=evidence.required,
+            installed_at={member.component: member.accepted_at for member in inventory},
+        )
+        _need(not evidence.private_proof_shadow, "REGISTRY_PRIVATE_PROOF_EXTERNAL")
+        rows = collect_private_proof(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
+        )
+        return replace(evidence, private_proof_shadow=rows)
 
     initial = [first]
 
