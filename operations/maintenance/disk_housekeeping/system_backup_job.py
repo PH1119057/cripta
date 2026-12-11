@@ -362,14 +362,32 @@ def daily_recover(dest: Path, *, deadline: float) -> dict:
            and not any(N.SCRATCH.iterdir()), 'BACKUP_DAILY_CLAIM_DRIFT')
     terminal = B.ROOT/('.publication-'+stamp+'.json')
     pending = B.ROOT/B.PUBLICATION_PENDING
-    B.need(Q.present(pending) != Q.present(terminal),
-           'BACKUP_DAILY_CAPTURE_RECONCILIATION_REQUIRED')
+    B.need(not (Q.present(pending) and Q.present(terminal)),
+           'BACKUP_DAILY_PUBLICATION_AMBIGUOUS')
+    if not Q.present(pending) and not Q.present(terminal):
+        B.need(not Q.present(B.ROOT/(B.PUBLICATION_PENDING+'.tmp'))
+               and not Q.present(B.ROOT/('.publication-retire-'+stamp+'.json'))
+               and old_generations(deadline) == claim['previous'],
+               'BACKUP_DAILY_CAPTURE_RECONCILIATION_REQUIRED')
+        daily_rollback(claim['legacy_rollback'], deadline=deadline)
+        result = {'status': 'DAILY_CAPTURE_INTERRUPTED_RECONCILED',
+                  'generation': stamp, 'request_id': claim['request_id'],
+                  'request_sha256': Q.sha(raw), 'release': commit,
+                  'candidate_preserved': Q.present(B.ROOT/('.candidate-'+stamp)),
+                  'protected_generations': 'UNCHANGED', 'full_server_restore': False}
+        # Separate immutable day marker prevents a duplicate capture on this day.
+        B.publication_write(COMPONENT/'history'/('daily-interrupted-'+stamp[:8]+'.json'),
+                            B.publication_json(result))
+        claim_path.unlink()
+        sync_dir(COMPONENT)
+        raise RuntimeError('BACKUP_DAILY_CAPTURE_INTERRUPTED_RECONCILED')
     path = pending if Q.present(pending) else terminal
     plan_raw = B.publication_read(path)
     plan = json.loads(plan_raw)
     B.need(plan['release'] == commit and plan['generation'] == stamp
            and plan['request_id'] == claim['request_id']
-           and plan['request_sha256'] == Q.sha(raw), 'BACKUP_DAILY_PUBLICATION_IDENTITY')
+           and plan['request_sha256'] == Q.sha(raw)
+           and plan['previous'] == claim['previous'], 'BACKUP_DAILY_PUBLICATION_IDENTITY')
     daily_rollback(claim['legacy_rollback'], deadline=deadline)
     if path == pending:
         B.publication_reconcile(B.ROOT, deadline=deadline)
@@ -405,10 +423,18 @@ def dispatch_daily(dest: Path) -> dict:
         if daily_active():
             return daily_recover(dest, deadline=time.monotonic()+B.MAX_REHEARSAL_SECONDS)
         B.need(Q.present(DAILY_POLICY), 'BACKUP_AUTOMATIC_PUBLICATION_NOT_READY')
+        parent = DAILY_POLICY.parent
+        st = parent.lstat()
+        B.need(parent.resolve(strict=True) == parent and stat.S_ISDIR(st.st_mode)
+               and st.st_uid == 0 and not st.st_mode & 0o022,
+               'BACKUP_DAILY_POLICY_PARENT')
         raw_policy = Q.read_private(DAILY_POLICY)
         plan = daily_policy(raw_policy, commit)
         started = datetime.now(UTC)
         deadline = time.monotonic()+plan['max_seconds']
+        B.need(not Q.present(COMPONENT/'history'/(
+            'daily-interrupted-'+started.strftime('%Y%m%d')+'.json')),
+            'BACKUP_DAILY_ATTEMPT_CONSUMED')
         old = old_generations(deadline)
         latest = max(old)
         if latest[:8] == started.strftime('%Y%m%d') and 'candidate.json' in old[latest]:
@@ -417,6 +443,9 @@ def dispatch_daily(dest: Path) -> dict:
         rollback = plan['legacy_rollback'] if 'candidate.json' not in old[latest] else None
         B.need('candidate.json' in old[latest] or rollback is not None,
                'BACKUP_DAILY_LEGACY_ROLLBACK_REQUIRED')
+        allowed_candidate = (plan['legacy_rollback'] or {}).get('generation')
+        B.need(all(p.name == allowed_candidate for p in B.ROOT.glob('.candidate-*')),
+               'BACKUP_DAILY_UNRESOLVED_CANDIDATE')
         daily_rollback(rollback, deadline=deadline)
         source = daily_source_snapshot(plan)
         actual = int(N.source_query('SELECT pg_database_size(current_database())'))
@@ -430,7 +459,7 @@ def dispatch_daily(dest: Path) -> dict:
         stamp = started.strftime('%Y%m%dT%H%M%SZ')
         claim = {'release': commit, 'request_id': uuid4().hex, 'generation': stamp,
                  'started_at': started.isoformat(), 'policy_sha256': Q.sha(raw_policy),
-                 'legacy_rollback': rollback}
+                 'legacy_rollback': rollback, 'previous': old}
         raw = B.publication_json(claim)
         claim_path = COMPONENT/DAILY_CLAIM
         B.publication_write(claim_path, raw)
@@ -447,7 +476,9 @@ def dispatch_daily(dest: Path) -> dict:
         identity = {**plan, 'request_id': claim['request_id']}
         restore_files(dest, Q.sha(raw), identity, candidate, receipt_path, receipt_raw,
                       json.loads(receipt_raw), deadline=deadline, guard=guard,
-                      project_paths=plan['project_paths'])
+                      project_paths=plan['project_paths'],
+                      project_links={k: v for k, v in source['projects'].items()
+                                     if isinstance(v, str)})
         guard.check()
         B.need(daily_source_snapshot(plan) == source and installed(dest) == commit
                and Q.read_private(DAILY_POLICY) == raw_policy
@@ -646,7 +677,8 @@ def file_rehearsal(dest: Path, digest: str, *, deadline: float) -> dict:
 def restore_files(dest: Path, digest: str, plan: dict, candidate: Path,
                   receipt_path: Path, receipt_raw: bytes, receipt: dict, *,
                   deadline: float, guard: N.SpaceGuard,
-                  project_paths: list[str] | None = None) -> dict:
+                  project_paths: list[str] | None = None,
+                  project_links: dict | None = None) -> dict:
     commit = installed(dest)
     stamp = candidate.name.removeprefix('.candidate-')
     name = receipt_path.name
@@ -673,6 +705,11 @@ def restore_files(dest: Path, digest: str, plan: dict, candidate: Path,
                           ('srv/cripta/runtime/current', 'srv/cripta/components',
                            'srv/cripta/source_checkout', 'srv/cripta-share/reports')),
                 check=check)
+            if project_links is not None:
+                for path, target_link in project_links.items():
+                    link = project/path
+                    B.need(link.is_symlink() and os.readlink(link) == target_link,
+                           'BACKUP_DAILY_RESTORED_LINK_DRIFT')
             config_proof = B.restore_file_tree(
                 candidate/'configuration.tar.gz', config,
                 roots=('etc', 'var/lib/cripta/dispatcher_v2'),
@@ -683,7 +720,7 @@ def restore_files(dest: Path, digest: str, plan: dict, candidate: Path,
             B.need(B.directory_matches(target, fd), 'BACKUP_FILE_RESTORE_TARGET_DRIFT')
     B.need(not any(N.SCRATCH.iterdir()), 'BACKUP_FILE_RESTORE_CLEANUP')
     B.need(B.verify_recorded_candidate(candidate, plan['configuration_paths']) == verified
-           and Q.read_private(B.ROOT/name) == receipt_raw
+           and B.publication_read(B.ROOT/name) == receipt_raw
            and installed(dest) == commit, 'BACKUP_FILE_RESTORE_ARCHIVE_DRIFT')
     proof = {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED',
              'release': commit, 'request_id': plan['request_id'],
