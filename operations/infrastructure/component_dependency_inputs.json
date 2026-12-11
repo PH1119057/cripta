@@ -1,0 +1,264 @@
+{
+  "schema": 1,
+  "platform": "ubuntu-24.04-amd64",
+  "purpose": "candidate package inputs; not an activation or compatibility receipt",
+  "packages": [
+    {
+      "package": "libbz2-1.0",
+      "version": "1.0.8-5.1ubuntu0.1",
+      "architecture": "amd64",
+      "sha256": "36ee08b00b1ee5018b2fce02881b7d2d73c9b4e32990bde3388400d86c48126a",
+      "filename": "pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1ubuntu0.1_amd64.deb",
+      "size": 34562
+    },
+    {
+      "package": "libc6",
+      "version": "2.39-0ubuntu8.12",
+      "architecture": "amd64",
+      "sha256": "d821b41fc59cb4978ecd53bc83e5c964ac15d305c8d2ac4c8a35aebe55010fb9",
+      "filename": "pool/main/g/glibc/libc6_2.39-0ubuntu8.12_amd64.deb",
+      "size": 3264258
+    },
+    {
+      "package": "libcom-err2",
+      "version": "1.47.0-2.4~exp1ubuntu4.1",
+      "architecture": "amd64",
+      "sha256": "7ab24d3057dabf86db8f771ad6e43f073ed86b6b950d6e8ba22cb9fe6707bbc9",
+      "filename": "pool/main/e/e2fsprogs/libcom-err2_1.47.0-2.4~exp1ubuntu4.1_amd64.deb",
+      "size": 22982
+    },
+    {
+      "package": "libcrypt1",
+      "version": "1:4.4.36-4build1",
+      "architecture": "amd64",
+      "sha256": "9474785cd6f398512bf8c305c3901dbb111569dccb6f5832002373c0a8ac5832",
+      "filename": "pool/main/libx/libxcrypt/libcrypt1_4.4.36-4build1_amd64.deb",
+      "size": 82302
+    },
+    {
+      "package": "libexpat1",
+      "version": "2.6.1-2ubuntu0.8",
+      "architecture": "amd64",
+      "sha256": "2f602b6436fc3364c17cdc185c9108f8a7ed223577966bac300a4dc3a2291417",
+      "filename": "pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.8_amd64.deb",
+      "size": 102890
+    },
+    {
+      "package": "libffi8",
+      "version": "3.4.6-1build1",
+      "architecture": "amd64",
+      "sha256": "637e6a7744de08cd331a41f4efd0d24e6ea9064843dea9d1c6ca87bdb5f038a2",
+      "filename": "pool/main/libf/libffi/libffi8_3.4.6-1build1_amd64.deb",
+      "size": 24718
+    },
+    {
+      "package": "libgcc-s1",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "architecture": "amd64",
+      "sha256": "aa7fadbe33b78bcf99885318040601c550c208929565b179891d9a3cc2aa68cd",
+      "filename": "pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.1_amd64.deb",
+      "size": 78392
+    },
+    {
+      "package": "libgmp10",
+      "version": "2:6.3.0+dfsg-2ubuntu6.1",
+      "architecture": "amd64",
+      "sha256": "285f8a505dfa8e1b33f357a9d8d3477ad35bf18c0b34771a6df4c25923f3ae0d",
+      "filename": "pool/main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6.1_amd64.deb",
+      "size": 253460
+    },
+    {
+      "package": "libgnutls30t64",
+      "version": "3.8.3-1.1ubuntu3.6",
+      "architecture": "amd64",
+      "sha256": "b8944756260c5ea6b7fac019745f931f905aa7a4df0763676b1b25c911b692e2",
+      "filename": "pool/main/g/gnutls28/libgnutls30t64_3.8.3-1.1ubuntu3.6_amd64.deb",
+      "size": 1002902
+    },
+    {
+      "package": "libgssapi-krb5-2",
+      "version": "1.20.1-6ubuntu2.12",
+      "architecture": "amd64",
+      "sha256": "c55fd903e1906f38fc9ccf7ecc4f1f38c72a9a417ae2a4642cdcbfd53b3b7677",
+      "filename": "pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.12_amd64.deb",
+      "size": 142820
+    },
+    {
+      "package": "libhogweed6t64",
+      "version": "3.9.1-2.2build1.1",
+      "architecture": "amd64",
+      "sha256": "a9b5f7e9d49ba9060e1c933567046fbc6feab6096799cbf550b7214dc9b0f49b",
+      "filename": "pool/main/n/nettle/libhogweed6t64_3.9.1-2.2build1.1_amd64.deb",
+      "size": 198548
+    },
+    {
+      "package": "libidn2-0",
+      "version": "2.3.7-2build1.1",
+      "architecture": "amd64",
+      "sha256": "46bfd10df095a23b65f58115de47a547c9a2d14627749bd0423ae78c14be77d3",
+      "filename": "pool/main/libi/libidn2/libidn2-0_2.3.7-2build1.1_amd64.deb",
+      "size": 66242
+    },
+    {
+      "package": "libk5crypto3",
+      "version": "1.20.1-6ubuntu2.12",
+      "architecture": "amd64",
+      "sha256": "418e89e180a4869997c1e67c3a60c0288e47ff2c86da64a48acc6a2ae87a1622",
+      "filename": "pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.12_amd64.deb",
+      "size": 81932
+    },
+    {
+      "package": "libkeyutils1",
+      "version": "1.6.3-3build1",
+      "architecture": "amd64",
+      "sha256": "0679f198b0128179e46cdf956fb2022c23c758664c00bc8efa0382d509683a8a",
+      "filename": "pool/main/k/keyutils/libkeyutils1_1.6.3-3build1_amd64.deb",
+      "size": 9490
+    },
+    {
+      "package": "libkrb5-3",
+      "version": "1.20.1-6ubuntu2.12",
+      "architecture": "amd64",
+      "sha256": "54b88e9bb6a98d6f4792948d6d87a1fdcfbcfef2b98498b59d71208c3cdf2c66",
+      "filename": "pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.12_amd64.deb",
+      "size": 347734
+    },
+    {
+      "package": "libkrb5support0",
+      "version": "1.20.1-6ubuntu2.12",
+      "architecture": "amd64",
+      "sha256": "f13093e6ef78a4af392ae67106a329783b2703fa51b5b32d25f7ec335fc15f76",
+      "filename": "pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.12_amd64.deb",
+      "size": 35984
+    },
+    {
+      "package": "libldap2",
+      "version": "2.6.10+dfsg-0ubuntu0.24.04.1",
+      "architecture": "amd64",
+      "sha256": "7f3f8e565401256f21d5aa562c9f92dbb63537b73aaea6283e4db5264f1598f4",
+      "filename": "pool/main/o/openldap/libldap2_2.6.10+dfsg-0ubuntu0.24.04.1_amd64.deb",
+      "size": 197620
+    },
+    {
+      "package": "liblzma5",
+      "version": "5.6.1+really5.4.5-1ubuntu0.4",
+      "architecture": "amd64",
+      "sha256": "5bcf5da2339331e21d3f42a831e82c61c54c6b2f29804010e8d59abd0ae52167",
+      "filename": "pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1ubuntu0.4_amd64.deb",
+      "size": 127704
+    },
+    {
+      "package": "libnettle8t64",
+      "version": "3.9.1-2.2build1.1",
+      "architecture": "amd64",
+      "sha256": "6d97fbc1972633083f08f51ccab433606c97bbceb897c631c66495117ca3406f",
+      "filename": "pool/main/n/nettle/libnettle8t64_3.9.1-2.2build1.1_amd64.deb",
+      "size": 181636
+    },
+    {
+      "package": "libp11-kit0",
+      "version": "0.25.3-4ubuntu2.2",
+      "architecture": "amd64",
+      "sha256": "e7c58aeac19d89f5f1492dfaa52b8623bcd56edc40983f5243ad56d94f477bf2",
+      "filename": "pool/main/p/p11-kit/libp11-kit0_0.25.3-4ubuntu2.2_amd64.deb",
+      "size": 297270
+    },
+    {
+      "package": "libpq5",
+      "version": "16.15-0ubuntu0.24.04.1",
+      "architecture": "amd64",
+      "sha256": "3f96dd36bcd7841172c1ead4965da20a193bb9ccf9a93a3f5a3ac7f56369dbb1",
+      "filename": "pool/main/p/postgresql-16/libpq5_16.15-0ubuntu0.24.04.1_amd64.deb",
+      "size": 151262
+    },
+    {
+      "package": "libpython3.12-minimal",
+      "version": "3.12.3-1ubuntu0.18",
+      "architecture": "amd64",
+      "sha256": "d79b8b27a0c92f47658ee72dd5c120063dba237c7d2e54c3748496ec867b17db",
+      "filename": "pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1ubuntu0.18_amd64.deb",
+      "size": 840094
+    },
+    {
+      "package": "libpython3.12-stdlib",
+      "version": "3.12.3-1ubuntu0.18",
+      "architecture": "amd64",
+      "sha256": "25749b7d11d40a3ee0b0acb8d6def294e9cdf5910a11d10ddb9a0114bfeaa1f9",
+      "filename": "pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1ubuntu0.18_amd64.deb",
+      "size": 2070686
+    },
+    {
+      "package": "libsasl2-2",
+      "version": "2.1.28+dfsg1-5ubuntu3.2",
+      "architecture": "amd64",
+      "sha256": "6e9e95a9ff7b71109f059d0521663b6057e588409d76953e964276a82e06c8cb",
+      "filename": "pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-5ubuntu3.2_amd64.deb",
+      "size": 53198
+    },
+    {
+      "package": "libsqlite3-0",
+      "version": "3.45.1-1ubuntu2.12",
+      "architecture": "amd64",
+      "sha256": "37f8c86a04ede6f07344b78c1d8f49c5af06ceafd74f92f35e9db9275bef9ea4",
+      "filename": "pool/main/s/sqlite3/libsqlite3-0_3.45.1-1ubuntu2.12_amd64.deb",
+      "size": 703124
+    },
+    {
+      "package": "libssl3t64",
+      "version": "3.0.13-0ubuntu3.18",
+      "architecture": "amd64",
+      "sha256": "c2c941886904b537c1ce781eb0f6a4ff212c57daa699a1c721863693422049b9",
+      "filename": "pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3.18_amd64.deb",
+      "size": 1944668
+    },
+    {
+      "package": "libstdc++6",
+      "version": "14.2.0-4ubuntu2~24.04.1",
+      "architecture": "amd64",
+      "sha256": "a51f8de7829211db961a31f02158058ad1a95f92ac6d0a5dff6350e2821c54c0",
+      "filename": "pool/main/g/gcc-14/libstdc++6_14.2.0-4ubuntu2~24.04.1_amd64.deb",
+      "size": 792064
+    },
+    {
+      "package": "libtasn1-6",
+      "version": "4.19.0-3ubuntu0.24.04.2",
+      "architecture": "amd64",
+      "sha256": "f82c9ad142f952ea523bda5bfca7bb0802af3a50b8c0f0dd9ec18cdfa104bde7",
+      "filename": "pool/main/libt/libtasn1-6/libtasn1-6_4.19.0-3ubuntu0.24.04.2_amd64.deb",
+      "size": 44468
+    },
+    {
+      "package": "libunistring5",
+      "version": "1.1-2build1.1",
+      "architecture": "amd64",
+      "sha256": "203d7657b5f54633fba1a9c9b784d556ef83c9f6787b3185ba55a88e07b865a3",
+      "filename": "pool/main/libu/libunistring/libunistring5_1.1-2build1.1_amd64.deb",
+      "size": 535554
+    },
+    {
+      "package": "python3.12-minimal",
+      "version": "3.12.3-1ubuntu0.18",
+      "architecture": "amd64",
+      "sha256": "b39f263f2d9e91a82b118b24d3ff16ddd4d1739b9c885972d52ca01185c21d2d",
+      "filename": "pool/main/p/python3.12/python3.12-minimal_3.12.3-1ubuntu0.18_amd64.deb",
+      "size": 2337872
+    },
+    {
+      "package": "python3.12",
+      "version": "3.12.3-1ubuntu0.18",
+      "architecture": "amd64",
+      "sha256": "c5e74c035c59dfd74179f2a3490b34095728e1f5eac43c09adf50f6e5e3f2d4b",
+      "filename": "pool/main/p/python3.12/python3.12_3.12.3-1ubuntu0.18_amd64.deb",
+      "size": 650734
+    },
+    {
+      "package": "zlib1g",
+      "version": "1:1.3.dfsg-3.1ubuntu2.3",
+      "architecture": "amd64",
+      "sha256": "376249c8de139568221dbb242318cc8cb8f02299e3a62b7432948e1754fbddf9",
+      "filename": "pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_amd64.deb",
+      "size": 63158
+    }
+  ],
+  "wheel_lock": "operations/infrastructure/observer_component_requirements.lock"
+}

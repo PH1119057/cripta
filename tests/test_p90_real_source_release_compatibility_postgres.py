@@ -487,6 +487,111 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
             "WHERE source_session_id=%s", (session,),
         ).fetchone() == (8,)
         finance()
+        # Directed successor and rollback use the existing R06 actor and
+        # real cursor/epoch tables, with synthetic controller receipts.
+        # Preserve the legacy bridge (whose primary key cannot be reused).
+        from dataclasses import replace
+
+        def snapshot():
+            values = [r[0] for r in pg.execute(
+                "SELECT to_jsonb(c) FROM strategy_entry.p90_scoped_native_consumer_checkpoints c "
+                "WHERE source_session_id=%s ORDER BY strategy_id", (session,),
+            ).fetchall()]
+            for item in values:
+                item["causal_state_sha256"] = hashlib.sha256(json.dumps(
+                    item.pop("causal_state"), sort_keys=True, separators=(",", ":"),
+                ).encode()).hexdigest()
+            return values
+
+        audit = "strategy_entry.p90_r06_directed_cursor_transfers"
+        assert pg.execute(
+            "SELECT has_table_privilege(current_user,%s,'SELECT'),"
+            "has_table_privilege(current_user,%s,'INSERT'),"
+            "has_table_privilege(current_user,%s,'UPDATE'),"
+            "has_table_privilege(current_user,%s,'DELETE'),"
+            "has_table_privilege(current_user,%s,'TRUNCATE')", (audit,)*5,
+        ).fetchone() == (True, True, False, False, False)
+        calls = []
+
+        def admit(transfer):
+            calls.append(transfer.identity())
+
+        def transfer(spec, expected):
+            resume.transfer_directed_cursors(
+                pg, transfer=spec, expected=expected, bundles=plans, verify_admission=admit,
+            )
+
+        def reconcile(spec, expected):
+            resume.reconcile_directed_cursors(
+                pg, transfer=spec, expected=expected, bundles=plans,
+            )
+
+        legacy = pg.execute(
+            "SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
+            "ORDER BY strategy_id",
+        ).fetchall()
+        start = snapshot()
+        forward = resume.DirectedCursorTransfer(
+            "1"*64, "FORWARD", "prior", "candidate", "2"*64, "3"*64,
+            LOADED, "e"*40, session, ORIGIN,
+        )
+        reverse = replace(forward, direction="ROLLBACK", previous_generation="candidate",
+                          target_generation="restored", previous_receipt_sha256="3"*64,
+                          target_receipt_sha256="4"*64, previous="e"*40, target=LOADED)
+        with pytest.raises(resume.R06ResumeBlocked, match="EVENT_UNVERIFIED"):
+            reconcile(forward, start)
+        with pytest.raises(resume.R06ResumeBlocked, match="ROLLBACK_LINEAGE"):
+            transfer(replace(reverse, previous=LOADED, target="e"*40), start)
+        assert writer.execute(
+            "SELECT pg_try_advisory_lock(hashtext('R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))",
+        ).fetchone() == (True,)
+        try:
+            with pytest.raises(resume.R06ResumeBlocked, match="OWNER_BUSY"):
+                transfer(forward, start)
+        finally:
+            writer.execute(
+                "SELECT pg_advisory_unlock(hashtext('R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))",
+            )
+        corrupted = json.loads(json.dumps(start))
+        corrupted[1]["frame_index"] += 1
+        with pytest.raises(resume.R06ResumeBlocked, match="CURSOR_DRIFT"):
+            transfer(forward, corrupted)
+        assert snapshot() == start
+        assert pg.execute("SELECT count(*) FROM " + audit).fetchone() == (0,)
+        frame(5)
+        transfer(forward, start)
+        reconcile(forward, start)
+        assert rows() == before
+        with pytest.raises(resume.R06ResumeBlocked, match="RECONCILE_REQUIRED"):
+            transfer(forward, start)
+        next_rows = snapshot()
+        assert next_rows == [{**r, "consumer_release_commit": "e"*40} for r in start]
+        with pytest.raises(resume.R06ResumeBlocked, match="ROLLBACK_LINEAGE"):
+            transfer(replace(reverse, previous_receipt_sha256="5"*64), next_rows)
+        transfer(reverse, next_rows)
+        reconcile(reverse, next_rows)
+        assert snapshot() == start
+        # A new transaction can move to the same release and return again.
+        second = replace(forward, request_sha256="6"*64, previous_generation="restored",
+                         target_generation="candidate-2", previous_receipt_sha256="4"*64,
+                         target_receipt_sha256="7"*64)
+        second_reverse = replace(reverse, request_sha256="6"*64,
+                                 previous_generation="candidate-2",
+                                 target_generation="restored-2",
+                                 previous_receipt_sha256="7"*64, target_receipt_sha256="8"*64)
+        transfer(second, start)
+        next_rows = snapshot()
+        transfer(second_reverse, next_rows)
+        reconcile(second_reverse, next_rows)
+        assert snapshot() == start and rows() == before
+        assert pg.execute("SELECT count(*) FROM " + audit).fetchone() == (4,)
+        assert pg.execute(
+            "SELECT to_jsonb(b) FROM strategy_entry.p90_r06_checkpoint_release_bridges b "
+            "ORDER BY strategy_id",
+        ).fetchall() == legacy
+        assert result() == ((1,), (2,), [(LOADED,)])
+        finance()
+        print("DIRECTED_DUAL_CURSOR_FORWARD_REVERSE_REPEAT_RECONCILE_PG16=PASS", flush=True)
         # After commit, the original producer can transition normally.
         source._session_gap(writer, session, "ADOPTION_TEST_COMPLETE")
         assert writer.execute(

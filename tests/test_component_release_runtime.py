@@ -544,6 +544,38 @@ def test_native_dependency_full_unit_reuses_exact_stop_scope(monkeypatch):
         runtime.FullUnitComponentBindings(**{**args, "stopped_check": None})
 
 
+def test_native_sealed_successor_preserves_bundle_policy_and_epoch_gate(monkeypatch):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    baseline, commit, digest = "a" * 40, "b" * 40, "d" * 64
+    old = runtime.market_source_dependency_binding(_market_source_unit(baseline), baseline, digest)
+    new = runtime.market_source_sealed_successor_binding(old, baseline, commit, digest)
+    assert new == runtime.market_source_dependency_binding(
+        _market_source_unit(commit), commit, digest,
+    )
+    assert runtime.market_source_sealed_successor_binding(new, commit, baseline, digest) == old
+    args = dict(
+        component="MARKET_SOURCE", commit=commit, prior_commit=baseline,
+        old=old, new=new, previous_running=True, dependency_digest=digest,
+        preflight=lambda: {}, loaded_check=lambda *_: None, signed_check=None,
+        neighbor_check=lambda _: None, scope_check=lambda: None,
+        stopped_check=lambda: None, before_stop_check=lambda: None,
+        sealed_successor=True,
+    )
+    actor = runtime.FullUnitComponentBindings(**args)
+    assert actor.bindings == (runtime.UnitBinding(runtime._FULL_UNIT_OWNERS["MARKET_SOURCE"],
+                                                  old, new),)
+    for fault, reason in (
+        ({"stopped_check": None}, "NATIVE_SOURCE_PROOF_REQUIRED"),
+        ({"before_stop_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"signed_check": lambda: None}, "NATIVE_SOURCE_PROOF_REQUIRED"),
+        ({"new": new + b"Restart=no\n"}, "SEALED_FULL_UNIT_DELTA"),
+    ):
+        with pytest.raises(runtime.ComponentTransitionBlocked, match=reason):
+            runtime.FullUnitComponentBindings(**{**args, **fault})
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="NATIVE_SEALED_PRIOR_COMMAND"):
+        runtime.market_source_sealed_successor_binding(old, baseline, commit, "e" * 64)
+
+
 def test_native_dependency_capture_failure_prevents_physical_stop(monkeypatch):
     monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
     commit, digest = "a" * 40, "d" * 64
@@ -748,6 +780,226 @@ def test_scoped_rollback_is_distinct_from_unavailable_candidate_function():
     assert runtime.verified_rollback_receipt(journal)
     assert not runtime.retryable_verified_rollback(journal)
 
+class RegistryFixture:
+    def __init__(self, actor, events, *, fail_commit=False, fail_begin=False,
+                 fail_rollback=False):
+        self.actor = actor
+        self.events = events
+        self.fail_commit = fail_commit
+        self.fail_begin = fail_begin
+        self.fail_rollback = fail_rollback
+
+    def begin(self):
+        assert not self.actor.candidate and not self.actor.calls.count("stop")
+        self.events.append("registry_begin")
+        if self.fail_begin:
+            raise RuntimeError("fence failed")
+
+    def commit(self):
+        assert self.actor.candidate and self.actor.running
+        self.events.append("registry_commit")
+        if self.fail_commit:
+            raise RuntimeError("commit outcome unknown")
+
+    def rollback(self):
+        assert not self.actor.candidate and self.actor.running
+        self.events.append("registry_rollback")
+        if self.fail_rollback:
+            raise RuntimeError("rollback outcome unknown")
+
+
+def test_registry_transaction_order():
+    events = []
+    actor = Actuator()
+    actor.calls = events
+    result = runtime.transition_component(
+        actor, record=events.append, registry=RegistryFixture(actor, events),
+        accept=lambda: events.append("accept"),
+    )
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert events.index("registry_begin") < events.index("stop")
+    assert events.index("accept") < events.index("registry_commit")
+    assert events.index("registry_commit") < events.index("COMPONENT_RUNTIME_ACCEPTED")
+    assert [x for x in events if isinstance(x, tuple)] == [
+        ("switch", True), ("switch", False), ("switch", True),
+    ]
+
+
+def test_registry_commit_unknown_no_service_rollback():
+    events = []
+    actor = Actuator()
+    with pytest.raises(runtime.ComponentTransitionBlocked,
+                       match="REGISTRY_ACTIVATION_OUTCOME_UNKNOWN"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events, fail_commit=True),
+            accept=lambda: None, exercise_rollback=False,
+        )
+    assert actor.candidate and actor.running
+    assert actor.calls.count("stop") == 1
+    assert "registry_rollback" not in events
+    assert "COMPONENT_RUNTIME_ACCEPTED" not in events
+
+
+def test_registry_failure_rollback():
+    events = []
+    actor = Actuator(fail=True)
+    actor.calls = events
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPLOY_FAILED_ROLLBACK_VERIFIED"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+            accept=lambda: None,
+        )
+    assert not actor.candidate and actor.running
+    assert events.index(("switch", False)) < events.index("registry_rollback")
+    assert events[-1] == "COMPONENT_ROLLBACK_VERIFIED"
+    assert "registry_commit" not in events
+
+
+def test_registry_unknown_physical_no_replay():
+    events = []
+    actor = Actuator(fail=True, known=False)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="OUTCOME_UNKNOWN"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+            accept=lambda: None,
+        )
+    assert actor.calls.count("stop") == 1 and "registry_rollback" not in events
+
+
+def test_registry_requires_acceptance_before_mutation():
+    events = []
+    actor = Actuator()
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="REGISTRY_ACCEPTANCE_REQUIRED"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events),
+        )
+    assert not events and not actor.calls
+
+
+def test_failed_registry_fence_no_service_change():
+    events = []
+    actor = Actuator()
+    with pytest.raises(RuntimeError, match="fence failed"):
+        runtime.transition_component(
+            actor, record=events.append, registry=RegistryFixture(actor, events, fail_begin=True),
+            accept=lambda: None,
+        )
+    assert "stop" not in actor.calls
+
+
+def test_failed_registry_rollback_not_reported_as_verified():
+    events = []
+    actor = Actuator(fail=True)
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="ROLLBACK_NOT_VERIFIED"):
+        runtime.transition_component(
+            actor, record=events.append,
+            registry=RegistryFixture(actor, events, fail_rollback=True), accept=lambda: None,
+        )
+    assert "COMPONENT_ROLLBACK_VERIFIED" not in events
+
+
+@pytest.mark.parametrize(("component", "unit"), [
+    ("PRIVATE_RUNTIME", UNITS[0]),
+    ("PRIVATE_RUNTIME", UNITS[1]),
+    ("EXIT", "cripta-universal-exit-consumer.service"),
+    ("ENTRY_OBSERVER", "cripta-universal-entry-observer.service"),
+])
+def test_sealed_binding_uses_fixed_launcher_and_explicit_import_path(component, unit):
+    digest = "c" * 64
+    root = f"/srv/cripta/components/dependencies/{digest}"
+    raw = runtime.pinned_binding(component, unit, "b" * 40, dependency_digest=digest).decode()
+    assert ".venv" not in raw
+    assert f"{root}/usr/bin/python -B -S -P " in raw
+    command = next(line for line in raw.splitlines() if line.startswith("ExecStart=/"))
+    assert command.startswith("ExecStart=/usr/bin/env PYTHONPATH=")
+    assert f"{root}/usr/lib/python3.12/site-packages " in command
+    assert "LoadCredential" not in raw and "User=" not in raw
+    if unit == UNITS[1]:
+        assert command.endswith(" --sub-account=ta-" + "a" * 32)
+    legacy = runtime.pinned_binding(component, unit, "b" * 40)
+    assert legacy == runtime.pinned_binding(component, unit, "b" * 40, dependency_digest=None)
+    assert b".venv/bin/python" in legacy
+
+
+@pytest.mark.parametrize("invalid", ["../x", "a" * 63, "A" * 64, "a" * 64 + "\n"])
+def test_sealed_binding_rejects_invalid_digest(invalid):
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENCY_DIGEST"):
+        runtime.pinned_binding("PRIVATE_RUNTIME", UNITS[0], "b" * 40,
+                               dependency_digest=invalid)
+
+
+def test_sealed_binding_keeps_whole_unit_owner_boundary():
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="FULL_UNIT_BINDING_REQUIRED"):
+        runtime.pinned_binding("MARKET_SOURCE", "cripta-native-public-trade-source.service",
+                               "b" * 40, dependency_digest="c" * 64)
+
+
+@pytest.fixture
+def sealed_actor(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    unit = "cripta-universal-exit-consumer.service"
+    proof = runtime.SealedDependencyProof(
+        "c" * 64, runtime.dependency_bundle_root("c" * 64), Mock(), Mock(),
+    )
+    check_code = Mock()
+    actor = runtime.SystemdComponentBindings(
+        component="EXIT", units=(unit,), commit="b" * 40,
+        previous={unit: b"old"}, previous_running={unit: True},
+        preflight=lambda: {"neighbor": 17}, loaded_check=check_code,
+        signed_check=lambda: None, neighbor_check=lambda _: None,
+        sealed_dependency=proof,
+    )
+    state = {"Id": unit, "MainPID": "42", "NRestarts": "0",
+             "ActiveState": "active", "SubState": "running"}
+    monkeypatch.setattr(actor, "_verify_stop_scope", lambda: None)
+    monkeypatch.setattr(actor, "_read", lambda _: b"old")
+    monkeypatch.setattr(actor, "_state", lambda _: dict(state))
+    monkeypatch.setattr(actor, "_ctl", lambda *a: pytest.fail("unexpected systemd mutation"))
+    monkeypatch.setattr(actor, "prove_stopped", lambda: None)
+    return actor, proof, check_code, state
+
+
+def test_sealed_actuator_independently_verifies_candidate_loaded_pid(sealed_actor):
+    actor, proof, code, state = sealed_actor
+    unit = state["Id"]
+    assert proof.root.as_posix().encode() in actor.bindings[0].candidate
+    assert actor.before() == {"neighbor": 17}
+    proof.verify_artifact.assert_called_once_with()
+    proof.verify_process.assert_not_called()
+    code.assert_called_once_with(unit, False)
+    actor._loaded_check(unit, True)
+    code.assert_called_with(unit, True)
+    proof.verify_process.assert_called_once_with(42)
+
+
+def test_sealed_actuator_rejects_process_drift(sealed_actor):
+    actor, proof, _, state = sealed_actor
+    proof.verify_process.side_effect = lambda _: state.update(MainPID="43")
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENCY_PROCESS_DRIFT"):
+        actor._loaded_check(state["Id"], True)
+
+
+@pytest.mark.parametrize("phase", ["before", "switch", "start"])
+def test_sealed_actuator_checks_artifact_before_mutation(sealed_actor, phase):
+    actor, proof, _, _ = sealed_actor
+    proof.verify_artifact.side_effect = RuntimeError("fixture seal mismatch")
+    with pytest.raises(RuntimeError, match="fixture seal mismatch"):
+        if phase == "before":
+            actor.before()
+        elif phase == "switch":
+            actor.switch(to_candidate=True)
+        else:
+            actor.start_owned(candidate=True)
+    proof.verify_artifact.assert_called_once_with()
+
+
+def test_sealed_actuator_proof_has_fixed_root_and_verifiers():
+    with pytest.raises(runtime.ComponentTransitionBlocked, match="DEPENDENCY_PROOF"):
+        runtime.SealedDependencyProof("c" * 64, Path("/tmp/foreign"),
+                                      lambda: None, lambda _: None)
+
 def _observer_recovery_prior_unit(baseline, digest):
     # Reuse the exact historical template and first-adoption transformation.
     import importlib
@@ -819,3 +1071,65 @@ def test_observer_recovery_manager_requires_atomic_policy_readback():
         ("RestartUSec", "0"), ("WorkingDirectory", "/wrong"),
     ):
         assert not runtime.observer_recovery_manager_matches({**fields, key: value}, new)
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_running_observer_sealed_successor_preserves_policy_and_dependency(monkeypatch, recovered):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    baseline, target, digest = "a" * 40, "b" * 40, "c" * 64
+    old = _observer_recovery_prior_unit(baseline, digest)
+    if recovered:
+        old = runtime.observer_recovery_successor_binding(
+            _observer_recovery_prior_unit("d" * 40, digest), "d" * 40, baseline, digest,
+        )
+    new = runtime.observer_sealed_successor_binding(old, baseline, target, digest)
+    assert new == old.replace(baseline.encode(), target.encode())
+    assert runtime.observer_sealed_successor_binding(new, target, baseline, digest) == old
+    assert old.count(digest.encode()) == new.count(digest.encode()) == 2
+    assert b".venv/bin/python" not in new
+    calls = []
+    args = dict(
+        component="ENTRY_OBSERVER", commit=target, prior_commit=baseline,
+        old=old, new=new, previous_running=True, dependency_digest=digest,
+        preflight=lambda: {}, loaded_check=lambda *_: None, signed_check=None,
+        neighbor_check=lambda _: None, scope_check=lambda: None,
+        stopped_check=lambda: calls.append("stopped"),
+        before_stop_check=lambda: calls.append("captured"),
+        sealed_successor=True,
+    )
+    actor = runtime.FullUnitComponentBindings(**args)
+    assert actor.bindings == (runtime.UnitBinding(runtime._FULL_UNIT_OWNERS["ENTRY_OBSERVER"],
+                                                  old, new),)
+    monkeypatch.setattr(actor, "_verify_stop_scope", lambda: None)
+    monkeypatch.setattr(actor, "_ctl", lambda *_: calls.append("stop"))
+    actor.stop_owned()
+    assert calls == ["captured", "stop"]
+    actor._state = lambda _: {"ActiveState": "inactive", "MainPID": "0"}
+    actor.prove_stopped()
+    assert calls[-1] == "stopped"
+    for fault, reason in (
+        ({"before_stop_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"stopped_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"previous_running": False}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"scope_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"signed_check": lambda: None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"observer_recovery": True}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"new": new + b"Restart=no\n"}, "SEALED_FULL_UNIT_DELTA"),
+    ):
+        with pytest.raises(runtime.ComponentTransitionBlocked, match=reason):
+            runtime.FullUnitComponentBindings(**{**args, **fault})
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda raw: raw.replace(b"RestartSec=5", b"RestartSec=0"),
+    lambda raw: raw.replace(b"RestartPreventExitStatus=42\n", b"RestartPreventExitStatus=0\n"),
+    lambda raw: raw + b"RestartPreventExitStatus=42\n",
+    lambda raw: raw.replace(b" -B -S -P ", b" -B "),
+    lambda raw: raw + b"ExecStart=/bin/false\n",
+])
+def test_running_observer_successor_refuses_unreviewed_unit(mutation):
+    baseline, target, digest = "a" * 40, "b" * 40, "c" * 64
+    with pytest.raises(runtime.ComponentTransitionBlocked):
+        runtime.observer_sealed_successor_binding(
+            mutation(_observer_recovery_prior_unit(baseline, digest)), baseline, target, digest,
+        )

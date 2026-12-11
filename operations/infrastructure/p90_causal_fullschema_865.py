@@ -2,7 +2,7 @@
 """#865 optional C2 real migration-schema parity smoke, disposable PG16 ONLY.
 
 Uses the existing canonical GitHub lifecycle CI migration list and bootstrap.
-Distinct from the C2 synthetic 13 tests: this checks an actual 66-migration
+Distinct from the C2 synthetic 13 tests: this checks an actual 67-migration
 PostgreSQL schema and the original private prestart-recovery read query.
 Never connects to production PostgreSQL or uses Bybit credentials.
 """
@@ -42,7 +42,7 @@ _SCOPE = "C2_FULL_LIFECYCLE_CI_PG16_MIGRATION_SCHEMA"
 _SQL = "tests/postgres_trade_lifecycle_bootstrap.sql"
 _WORKFLOW = ".github/workflows/trade-lifecycle-postgres.yml"
 _TEST_DB = "cripta_integration"
-_EXPECTED_MIGRATIONS = 66
+_EXPECTED_MIGRATIONS = 67
 
 
 def _migration_list(root: Path):
@@ -238,7 +238,7 @@ def run_full_schema(
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"
                 print(
-                    "C2_FULL_SCHEMA_CI_66=PASS tables="
+                    "C2_FULL_SCHEMA_CI_67=PASS tables="
                     + str(manifest["actual_tables"]), flush=True,
                 )
             finally:
@@ -266,7 +266,7 @@ def run_full_schema(
             str(exc) if isinstance(exc, C2Blocked)
             else "FULL_SCHEMA_UNCLASSIFIED_" + type(exc).__name__
         )
-        print("C2_FULL_SCHEMA_CI_66=FAIL:" + manifest["reason"], flush=True)
+        print("C2_FULL_SCHEMA_CI_67=FAIL:" + manifest["reason"], flush=True)
         return False
     finally:
         manifest["finished_utc"] = datetime.now(UTC).isoformat()

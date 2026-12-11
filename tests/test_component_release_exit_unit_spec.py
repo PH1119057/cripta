@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "operations/infrastructure"))
 
 from component_release_exit_unit_spec import (  # noqa: E402
     build_exit_dependency_binding,
+    build_exit_successor_unit,
     build_exit_unit_candidate,
     check_protected_exit_parent_plan,
 )
@@ -292,6 +293,51 @@ class ExitSealedDependencyContractTests(unittest.TestCase):
         candidate = self.binding(self.prior())
         with self.assertRaisesRegex(ValueError, "EXIT_DEPENDENCY_PRIOR_UNIT"):
             self.binding(candidate)
+
+
+    def successor(self, prior, **patch):
+        values = dict(
+            source_unit=SOURCE_UNIT.read_text(encoding="utf-8"),
+            prior=prior, prior_unit_sha256=hashlib.sha256(prior).hexdigest(),
+            baseline_commit=SOURCE_COMMIT, component_commit="b" * 40,
+            component_lock_sha256=LOCK_SHA,
+            source_compatibility_commit=SOURCE_COMPAT_COMMIT,
+            dependency_digest="d" * 64,
+        )
+        return build_exit_successor_unit(**{**values, **patch})
+
+    def test_sealed_source_successor_preserves_cohort_bundle_and_sandbox(self):
+        prior = self.binding(self.prior())
+        new = self.successor(prior)
+        self.assertEqual(new, self.successor(prior))
+        self.assertEqual(new.replace(b"b" * 40, SOURCE_COMMIT.encode()), prior)
+        self.assertNotIn(SOURCE_COMMIT.encode(), new)
+        self.assertIn(("Environment=CRIPTA_RELEASE_COMMIT=" + SOURCE_COMPAT_COMMIT).encode(),
+                      new)
+        self.assertIn(b"/dependencies/" + b"d" * 64 + b"/usr/bin/python -B -S -P ", new)
+
+    def test_successor_rejects_mismatched_identity_or_modified_prior(self):
+        prior = self.binding(self.prior())
+        for patch in (
+            {"prior_unit_sha256": "f" * 64},
+            {"component_commit": SOURCE_COMMIT},
+            {"component_commit": "../unsafe"},
+            {"baseline_commit": "c" * 40},
+            {"dependency_digest": "e" * 64},
+            {"source_compatibility_commit": "c" * 40},
+        ):
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                self.successor(prior, **patch)
+        for changed in (
+            self.prior(),
+            prior + b"ExecStart=/bin/false\n",
+            prior.replace(b"ProtectSystem=strict", b"ProtectSystem=false"),
+            prior.replace(b"User=cripta", b"User=root"),
+            prior.replace(b"Environment=CRIPTA_RELEASE_COMMIT=",
+                          b"Environment=UNKNOWN_COHORT="),
+        ):
+            with self.subTest(changed=changed[-120:]), self.assertRaises(ValueError):
+                self.successor(changed)
 
 
 if __name__ == "__main__":

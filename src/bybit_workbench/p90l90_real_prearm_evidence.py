@@ -12,7 +12,8 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -23,11 +24,14 @@ from bybit_workbench.account_state_generation import (
     AccountStateGenerationUnavailable,
     current_complete_account_state_generation,
 )
+from bybit_workbench.component_registry_runtime import RuntimeRegistryBlocked
 from bybit_workbench.live_arm_readiness import (
     evaluate_live_arm,
     scope_for_check,
 )
 from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
+from bybit_workbench.p90_r06_directed_input import DirectedCheckpointBlocked
+from bybit_workbench.p90_registry_gateway_input import GatewayInputs
 from bybit_workbench.p90l90_real_arm_control import (
     p90l90_real_v3_contexts_and_routes,
 )
@@ -409,6 +413,7 @@ def prepare_p90l90_real_v3_prearm_evidence(
     runtime_root: Path = Path("/srv/cripta/runtime/current"),
     private_proof_timeout_seconds: float | None = None,
     progress_report: Callable[[str, tuple[str, ...]], None] | None = None,
+    gateway_inputs: GatewayInputs | None = None,
 ) -> dict[str, object]:
     """Validate and write technical PASS evidence for all exact five contexts.
 
@@ -436,12 +441,26 @@ def prepare_p90l90_real_v3_prearm_evidence(
         if progress_report is not None:
             progress_report(phase, tuple(completed_checks))
 
+    @contextmanager
+    def registry_guard() -> Iterator[None]:
+        try:
+            yield
+        except (RuntimeRegistryBlocked, DirectedCheckpointBlocked) as exc:
+            raise P90PrearmEvidenceBlocked("P90 REAL v3 PREARM: " + str(exc)) from None
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            raise P90PrearmEvidenceBlocked(
+                "P90 REAL v3 PREARM: BLOCKED_INPUT_CONTRACT:GATEWAY_UNVERIFIED"
+            ) from None
+
     report("versions")
     identity, parity = _release_and_parity_evidence(
         release_commit=release_commit,
         source_root=source_root,
         runtime_root=runtime_root,
     )
+    if gateway_inputs is not None:
+        with registry_guard():
+            gateway_inputs.refresh()
     report("services", "versions")
     for unit in _SERVICE_UNITS:
         _service_active(unit)
@@ -646,9 +665,13 @@ def prepare_p90l90_real_v3_prearm_evidence(
         health_connector, health_release, health_state, health_detail, health_at = health
         health_observed = _aware(health_at, strategy_id + " Entry consumer health")
         health_checked_at = datetime.now(UTC)
+        expected_health_commit = release_commit
+        if gateway_inputs is not None:
+            with registry_guard():
+                expected_health_commit = gateway_inputs.entry_provider(strategy_id).source_commit
         _require(
             str(health_connector) == str(connector_id)
-            and str(health_release) == release_commit
+            and str(health_release) == expected_health_commit
             and str(health_state) == "READY"
             and 0 <= (health_checked_at - health_observed).total_seconds() <= 8,
             strategy_id + " Entry consumer not READY/fresh",
@@ -870,18 +893,28 @@ def prepare_p90l90_real_v3_prearm_evidence(
     financial_promotion_baselines: dict[str, dict[str, object]] = {}
     for strategy_id, (_binding, account_id, _connector_id) in routes.items():
         try:
-            financial_promotion_baselines[strategy_id] = require_disarmed_baseline(
-                connection,
-                trading_account_id=str(account_id),
-                loaded_release_commit=release_commit,
-                now=current,
-            )
+            if gateway_inputs is None:
+                financial_promotion_baselines[strategy_id] = require_disarmed_baseline(
+                    connection,
+                    trading_account_id=str(account_id),
+                    loaded_release_commit=release_commit,
+                    now=current,
+                )
+            else:
+                with registry_guard():
+                    financial_promotion_baselines[strategy_id] = gateway_inputs.read_baseline(
+                        connection, strategy_id=strategy_id,
+                        trading_account_id=str(account_id), now=current,
+                    )
         except R06FinancialPromotionBlocked as exc:
             raise P90PrearmEvidenceBlocked(
                 "P90 REAL v3 PREARM: R06 financial promotion baseline not ready "
                 + strategy_id + ": " + str(exc)
             ) from exc
 
+    if gateway_inputs is not None:
+        with registry_guard():
+            gateway_inputs.assert_current()
     written_scopes: dict[tuple[str, str, str], str] = {}
 
     def put(
@@ -1125,6 +1158,9 @@ def prepare_p90l90_real_v3_prearm_evidence(
                 + ": "
                 + ",".join(decision.failed_codes)
             )
+    if gateway_inputs is not None:
+        with registry_guard():
+            gateway_inputs.assert_current()
     report("technical_ready", "entry_exit")
     return {
         "status": "PREARM_TECHNICAL_READY",

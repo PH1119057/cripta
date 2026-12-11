@@ -18,9 +18,12 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    from component_release_runtime import SealedDependencyProof
 
 _MANIFEST = "DEPENDENCY_MANIFEST.json"
 _PYTHON = "usr/bin/python3.12"
@@ -396,3 +399,449 @@ def verify_loaded(root: Path, pid: int) -> None:
                 mapped.add(path)
     _need({root / _LOADER, root / _PYTHON} <= mapped
           and _ticks(proc) == ticks, "LOADED_IDENTITY")
+
+
+class DependencyRegistryWriter:
+    """Controller admission around the existing registry writer, no new DB actor."""
+
+    def __init__(self, writer: Any, parent: Path, *, owner_uid: int = 0):
+        self._writer = writer
+        self.parent = parent
+        self.owner_uid = owner_uid
+
+    def prepare_dependency(self, source: Path, raw: bytes, expected: str) -> Path:
+        return prepare_bundle(source, self.parent, raw, expected, owner_uid=self.owner_uid)
+
+    def prepare_reviewed_packages(
+        self, cache: Path, raw: bytes, expected: str, recipe_raw: bytes, recipe_digest: str,
+    ) -> Path:
+        return materialize_packages(
+            cache, self.parent, raw, expected, recipe_raw, recipe_digest,
+            owner_uid=self.owner_uid,
+        )
+
+    def binding_proof(self, expected: str) -> SealedDependencyProof:
+        """Bind an exact reviewed bundle to the existing mechanical actuator."""
+        from component_release_runtime import SealedDependencyProof, dependency_bundle_root
+
+        root = dependency_bundle_root(expected)
+        _need(self.parent == root.parent, "BINDING_PARENT")
+
+        def artifact() -> None:
+            _need(verify_bundle(self.parent, expected, owner_uid=self.owner_uid) == root,
+                  "BINDING_ROOT")
+
+        def process(pid: int) -> None:
+            verify_loaded(root, pid)
+
+        artifact()
+        return SealedDependencyProof(expected, root, artifact, process)
+
+    def _roots(self, index: bytes | None) -> dict[str, Path]:
+        if index is None:
+            return {}
+        return {
+            component: verify_bundle(
+                self.parent, member["release"]["dependency_closure_digest"],
+                owner_uid=self.owner_uid,
+            )
+            for component, member in json.loads(index)["members"].items()
+        }
+
+    def _loaded(self, index: bytes | None, pids: Mapping[str, tuple[int, ...]]) -> None:
+        roots = self._roots(index)
+        flat = [pid for group in pids.values() for pid in group]
+        _need(set(pids) == set(roots) and all(pids.values()) and len(flat) == len(set(flat)),
+              "PROCESS_SCOPE")
+        for component, root in roots.items():
+            for pid in pids[component]:
+                verify_loaded(root, pid)
+
+    def prepare(self, plan: Any) -> str:
+        self._roots(plan.index)
+        return self._writer.prepare(plan)
+
+    def begin_activation(self, plan: Any) -> bytes:
+        self._roots(plan.index)
+        return self._writer.begin_activation(plan)
+
+    def activate(
+        self, plan: Any, *, verified_physical_index: bytes,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        _need(plan.index == verified_physical_index, "PHYSICAL_INDEX")
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.activate(plan, verified_physical_index=verified_physical_index)
+
+    def reconcile(
+        self, *, verified_physical_index: bytes | None,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.reconcile(verified_physical_index=verified_physical_index)
+
+    def reconcile_initial(
+        self, *, verified_physical_index: bytes,
+        loaded_pids: Mapping[str, tuple[int, ...]],
+    ) -> str:
+        self._loaded(verified_physical_index, loaded_pids)
+        return self._writer.reconcile_initial(
+            verified_physical_index=verified_physical_index,
+        )
+
+    def saved_transition(
+        self, request_sha256: str, scope: Mapping[str, str],
+    ) -> tuple[Any, bytes] | None:
+        """Recover the exact reviewed plan, not a new plan from current state."""
+        from component_registry_peer import decode_plan, wire_plan
+        from component_registry_receipts import canonical, digest, parse
+
+        store = self._writer.receipts
+        raw = store.transition_phase(request_sha256, "intent")
+        if raw is None:
+            return None
+        intent = parse(raw)
+        _need(set(intent) == {"schema", "request_sha256", "scope", "plan_sha256",
+                             "prior", "plan"}
+              and intent["schema"] == 1 and intent["request_sha256"] == request_sha256
+              and intent["scope"] == dict(scope), "TRANSITION_INTENT")
+        plan = decode_plan(intent["plan"])
+        _need(digest(canonical(wire_plan(plan))) == intent["plan_sha256"]
+              and plan.previous_generation is not None and plan.rollback_of is None,
+              "TRANSITION_SAVED_PLAN")
+        prior = canonical(intent["prior"])
+        _need(parse(prior)["generation_id"] == plan.previous_generation,
+              "TRANSITION_PRIOR")
+        store.verify_index(prior)
+        return plan, prior
+
+    def transition_activation(
+        self, plan: Any, readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ) -> RegistryActivation:
+        return RegistryActivation(self, plan, readback)
+
+
+class RegistryActivation:
+    """Bind the existing registry writer to the existing mechanical transaction.
+
+    The trusted controller holds the release lock and supplies independent
+    physical readback (artifact, units, loaded process identity and index).
+    Only an already attested pinned prior graph is supported here. Legacy
+    backfill and runtime receipt distribution remain separate prerequisites.
+    """
+
+    def __init__(
+        self, adapter: DependencyRegistryWriter, plan: Any,
+        readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
+    ):
+        self.adapter = adapter
+        self.plan = plan
+        self.readback = readback
+        self.prior: bytes | None = None
+
+    def begin(self) -> None:
+        _need(self.prior is None, "TRANSITION_ALREADY_BEGUN")
+        prior, pids = self.readback()
+        _need(prior == self.adapter._writer.receipts.active()
+              and json.loads(prior)["generation_id"] == self.plan.previous_generation,
+              "TRANSITION_PRIOR")
+        self.adapter._loaded(prior, pids)
+        self.prior = prior
+        self.adapter.prepare(self.plan)
+        self.adapter.begin_activation(self.plan)
+
+    def observer_admission(self, request_sha256: str) -> Callable[..., dict[str, str]]:
+        """Bind the actuator to the already prepared controller transaction."""
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        _need(_SHA.fullmatch(request_sha256) is not None, "OBSERVER_REQUEST_IDENTITY")
+
+        def admit(**fields: Any) -> dict[str, str]:
+            _need(self.prior is not None and self.adapter._writer.receipts.active() == self.prior,
+                  "TRANSITION_PRIOR")
+            return self.adapter._writer.observer_cutover_admission(
+                self.plan, expected_request_sha256=request_sha256, **fields,
+            )
+
+        return admit
+
+    def commit(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+        try:
+            result = self.adapter.activate(
+                self.plan, verified_physical_index=index, loaded_pids=pids,
+            )
+        except Exception:
+            # A lost response is not evidence of a failed database commit.
+            # Re-read physical selection and reconcile; never replay activation.
+            index, pids = self.readback()
+            _need(index == self.plan.index, "TRANSITION_CANDIDATE")
+            result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
+
+    def rollback(self) -> None:
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        index, pids = self.readback()
+        _need(index == self.prior, "TRANSITION_ROLLBACK_PHYSICAL")
+        result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
+        _need(result == "NOT_ACTIVATED", "TRANSITION_ROLLBACK_UNVERIFIED")
+
+    def scoped_compatibility(self, scope: Mapping[str, str]) -> Callable[[str, str, str], None]:
+        """Recheck the exact fenced graph at each mechanical admission."""
+        from component_registry_receipts import canonical, digest
+
+        def check(component: str, previous: str, target: str) -> None:
+            _need((component, previous, target) ==
+                  (scope["component"], scope["baseline_commit"], scope["source_commit"]),
+                  "TRANSITION_COMPATIBILITY_SCOPE")
+            prior = self.prior
+            _need(prior is not None, "TRANSITION_NOT_BEGUN")
+            assert prior is not None
+            writer = self.adapter._writer
+            marker = canonical({
+                "schema": 1, "previous_generation": self.plan.previous_generation,
+                "previous_index_digest": digest(prior),
+                "candidate_generation": self.plan.generation_id,
+                "candidate_index_digest": digest(self.plan.index),
+            })
+            _need(writer.receipts.active() == prior and writer.receipts.pending() == marker,
+                  "TRANSITION_COMPATIBILITY_FENCE")
+            writer.receipts.verify_index(self.plan.index)
+            writer.receipts.verify_delivery_fence(prior, self.plan.index)
+            writer.database.verify_candidate(self.plan, prior)
+
+        return check
+
+    def _verify_scope(self, prior: bytes, scope: Mapping[str, str]) -> None:
+        from component_registry_receipts import parse
+
+        fields = {"component", "baseline_commit", "source_commit", "prior_manifest_sha256",
+                  "manifest_sha256", "dependency_digest"}
+        _need(set(scope) == fields
+              and all(isinstance(v, str) and bool(v) for v in scope.values())
+              and all(_SHA.fullmatch(scope[k]) is not None for k in (
+                  "prior_manifest_sha256", "manifest_sha256", "dependency_digest",
+              ))
+              and all(re.fullmatch(r"[a-f0-9]{40}", scope[k]) is not None for k in (
+                  "baseline_commit", "source_commit",
+              ))
+              and scope["baseline_commit"] != scope["source_commit"], "TRANSITION_SCOPE")
+        old, new = parse(prior), parse(self.plan.index)
+        a, b = old["members"], new["members"]
+        component = scope["component"]
+        _need(a.keys() == b.keys() and component in a
+              and all(a[k]["release"] == b[k]["release"] for k in a if k != component),
+              "TRANSITION_RELEASE_SCOPE")
+        for member, commit, manifest in (
+            (a[component], scope["baseline_commit"], scope["prior_manifest_sha256"]),
+            (b[component], scope["source_commit"], scope["manifest_sha256"]),
+        ):
+            release = member["release"]
+            _need(release["component_id"] == component and release["source_commit"] == commit
+                  and release["artifact_digest"] == manifest
+                  and release["dependency_closure_digest"] == scope["dependency_digest"],
+                  "TRANSITION_ARTIFACT_SCOPE")
+        store = self.adapter._writer.receipts
+        receipts = dict(self.plan.receipts)
+        for other in a.keys() - {component}:
+            saved = store._pending_member(old, other, a[other]["release"])
+            candidate = parse(receipts[other])
+            _need(all(saved[k] == candidate[k] for k in (
+                "release", "installed_at", "contract_manifest_digest",
+            )), "TRANSITION_UNCHANGED_RECEIPT")
+
+    def run(
+        self, *, request_sha256: str, scope: Mapping[str, str], source_check: Callable[[], None],
+        actuate: Callable[[RegistryActivation], str],
+    ) -> str:
+        """Durable scoped registry transaction under the existing release lock.
+
+        The trusted controller supplies a reviewed plan and independent physical
+        readback, never request-provided graph/identity. The actuator owns its
+        own durable journal and reconciles an interrupted physical operation.
+        Once COMMIT intent exists, only readback/reconciliation is allowed.
+        """
+        from component_registry_peer import wire_plan
+        from component_registry_receipts import canonical, digest, parse
+
+        _need(_SHA.fullmatch(request_sha256) is not None, "TRANSITION_REQUEST")
+        store = self.adapter._writer.receipts
+        db = self.adapter._writer.database
+        plan = self.plan
+        _need(plan.previous_generation is not None and plan.rollback_of is None,
+              "TRANSITION_PLAN_SCOPE")
+        source_check()
+        identity = {"schema": 1, "request_sha256": request_sha256,
+                    "scope": dict(scope), "plan_sha256": digest(canonical(wire_plan(plan)))}
+
+        def get(phase: str) -> dict[str, Any] | None:
+            raw = store.transition_phase(request_sha256, phase)
+            if raw is None:
+                return None
+            value = parse(raw)
+            _need(all(value.get(k) == v for k, v in identity.items()),
+                  "TRANSITION_JOURNAL_IDENTITY")
+            return value
+
+        def put(phase: str, **fields: Any) -> None:
+            source_check()
+            store.record_transition_phase(request_sha256, phase, canonical({**identity, **fields}))
+
+        phases = ("intent", "fenced", "physical", "commit-intent", "terminal")
+        saved = {phase: get(phase) for phase in phases}
+        intent = saved["intent"]
+        if intent is None:
+            _need(all(v is None for v in saved.values()) and store.pending() is None,
+                  "TRANSITION_RECONCILE_FIRST")
+            prior, pids = self.readback()
+            observed = db.observe(plan.generation_id)
+            _need(prior == observed.active == store.active()
+                  and parse(prior)["generation_id"] == plan.previous_generation
+                  and observed.candidate is None, "TRANSITION_PRIOR")
+            self.adapter._loaded(prior, pids)
+            store.verify_index(prior)
+            self._verify_scope(prior, scope)
+            put("intent", prior=parse(prior), plan=wire_plan(plan))
+        else:
+            saved_transition = self.adapter.saved_transition(request_sha256, scope)
+            _need(saved_transition is not None, "TRANSITION_INTENT")
+            assert saved_transition is not None
+            saved_plan, prior = saved_transition
+            _need(saved_plan == plan, "TRANSITION_SAVED_PLAN")
+            self._verify_scope(prior, scope)
+        self.prior = prior
+        fence = canonical({
+            "schema": 1, "previous_generation": plan.previous_generation,
+            "previous_index_digest": digest(prior), "candidate_generation": plan.generation_id,
+            "candidate_index_digest": digest(plan.index),
+        })
+        fenced, physical, commit_intent, terminal = (saved[p] for p in phases[1:])
+        _need((fenced is None or fenced == {**identity, "fence_sha256": digest(fence)})
+              and (physical is None or (fenced is not None
+                   and physical in ({**identity, "selection": "CANDIDATE"},
+                                    {**identity, "selection": "PRIOR"})))
+              and (commit_intent is None or (
+                  physical == {**identity, "selection": "CANDIDATE"}
+                  and commit_intent == identity))
+              and (terminal is None or (
+                  (physical == {**identity, "selection": "CANDIDATE"}
+                   and commit_intent is not None
+                   and terminal == {**identity, "result": "ACTIVATED"})
+                  or (physical == {**identity, "selection": "PRIOR"}
+                      and commit_intent is None
+                      and terminal == {**identity, "result": "NOT_ACTIVATED"})
+              )), "TRANSITION_JOURNAL_ORDER")
+
+        def verify_physical(expected: bytes) -> Mapping[str, tuple[int, ...]]:
+            source_check()
+            index, pids = self.readback()
+            _need(index == expected, "TRANSITION_PHYSICAL")
+            self.adapter._loaded(index, pids)
+            source_check()
+            return pids
+
+        def verify_terminal(result: str) -> str:
+            selected = plan.index if result == "ACTIVATED" else prior
+            verify_physical(selected)
+            observed = db.observe(plan.generation_id)
+            _need(store.pending() is None and observed.active == store.active() == selected,
+                  "TRANSITION_TERMINAL_SELECTION")
+            if result == "ACTIVATED":
+                _need(commit_intent is not None
+                      and observed.candidate == ("ACTIVE", plan.previous_generation, None)
+                      and observed.activation_evidence == ({
+                          "index_digest": digest(plan.index), "previous": plan.previous_generation,
+                          "rollback_of": None,
+                      },), "TRANSITION_TERMINAL_EVENT")
+            else:
+                _need(commit_intent is None
+                      and observed.candidate == ("PREPARED", plan.previous_generation, None)
+                      and not observed.activation_evidence, "TRANSITION_TERMINAL_EVENT")
+            store.verify_index(selected)
+            return result
+
+        if terminal is not None:
+            return verify_terminal(terminal["result"])
+
+        if fenced is None:
+            verify_physical(prior)
+            observed = db.observe(plan.generation_id)
+            _need(observed.active == store.active() == prior
+                  and observed.candidate in (None, ("PREPARED", plan.previous_generation, None))
+                  and not observed.activation_evidence, "TRANSITION_PREPARE_OUTCOME")
+            pending = store.pending()
+            if pending is None:
+                if observed.candidate is None:
+                    self.adapter.prepare(plan)
+                else:
+                    # Exact PREPARE already committed. Do not replay its DML.
+                    store.verify_index(plan.index)
+                    db.verify_candidate(plan, prior)
+                self.adapter.begin_activation(plan)
+            else:
+                _need(pending == fence, "TRANSITION_FENCE_IDENTITY")
+                store.verify_index(plan.index)
+                db.verify_candidate(plan, prior)
+                store.resume_begin(prior, plan.index)
+            _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
+            store.verify_delivery_fence(prior, plan.index)
+            put("fenced", fence_sha256=digest(fence))
+
+        if physical is None:
+            _need(store.pending() == fence and store.active() == prior,
+                  "TRANSITION_FENCE_IDENTITY")
+            store.verify_index(plan.index)
+            store.verify_delivery_fence(prior, plan.index)
+            db.verify_candidate(plan, prior)
+            source_check()
+            result = actuate(self)
+            # Only the existing actuator's terminal, independently read-back
+            # selection can finish this phase. No action on unknown exceptions.
+            if result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED"):
+                verify_physical(plan.index)
+                selection = "CANDIDATE"
+            else:
+                _need(result == "COMPONENT_GENERATION_ROLLED_BACK",
+                      "TRANSITION_ACTUATOR_NOT_TERMINAL")
+                verify_physical(prior)
+                selection = "PRIOR"
+            put("physical", selection=selection)
+            physical = {**identity, "selection": selection}
+
+        if physical["selection"] == "PRIOR":
+            pids = verify_physical(prior)
+            if store.pending() is not None:
+                _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
+                _need(self.adapter.reconcile(verified_physical_index=prior, loaded_pids=pids)
+                      == "NOT_ACTIVATED", "TRANSITION_ROLLBACK_UNVERIFIED")
+            result = verify_terminal("NOT_ACTIVATED")
+        else:
+            pids = verify_physical(plan.index)
+            if commit_intent is None:
+                _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
+                store.verify_delivery_fence(prior, plan.index)
+                db.verify_candidate(plan, prior)
+                put("commit-intent")
+                commit_intent = identity
+                self.commit()
+            elif store.pending() is not None:
+                _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
+                observed = db.observe(plan.generation_id)
+                if (observed.active == store.active() == prior
+                        and observed.candidate == ("PREPARED", plan.previous_generation, None)
+                        and not observed.activation_evidence):
+                    # A durable COMMIT intent is not proof that COMMIT occurred.
+                    # The exact DB transaction is known NOT to have committed.
+                    # Re-admit its sealed plan; never repeat the physical actuator.
+                    store.verify_delivery_fence(prior, plan.index)
+                    db.verify_candidate(plan, prior)
+                    source_check()
+                    self.commit()
+                else:
+                    _need(self.adapter.reconcile(
+                        verified_physical_index=plan.index, loaded_pids=pids,
+                    ) == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
+            result = verify_terminal("ACTIVATED")
+        put("terminal", result=result)
+        return result

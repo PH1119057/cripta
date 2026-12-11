@@ -378,6 +378,57 @@ def test_scoped_schema_successor_roundtrip_preserves_control_and_history(
     assert snapshot() == initial
 
 
+def test_file_only_schema_guard_reads_real_pg16_without_mutation() -> None:
+    """The unchanged-schema check has no DDL or financial activation authority."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+    try:
+        from component_dependency_prepare import (  # noqa: PLC0415
+            _WS_SQL_GRANT,
+            _WS_SQL_NEW_TTL,
+            _WS_SQL_OLD_TTL,
+            _WS_SQL_PATH,
+            _ws_unchanged_schema_program,
+        )
+    finally:
+        sys.path.pop(0)
+    target = Path(_WS_SQL_PATH).read_bytes()
+    predecessor = target.replace(_WS_SQL_GRANT.encode(), b"", 1).replace(
+        _WS_SQL_NEW_TTL.encode(), _WS_SQL_OLD_TTL.encode(), 1,
+    )
+    conn = _db()
+    conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY")
+    try:
+        assert conn.execute(
+            "SELECT current_user, current_setting('transaction_read_only'),"
+            "current_setting('transaction_isolation'), current_database()",
+        ).fetchone() == ("postgres", "on", "serializable", "cripta_integration")
+
+        def snapshot():
+            return conn.execute(
+                """SELECT p.oid,p.prosrc,p.proacl::text,p.proowner,p.proconfig,
+                          (SELECT count(*) FROM runtime.account_entry_safety_blocks),
+                          (SELECT count(*) FROM runtime.account_ws_technical_resume_events),
+                          (SELECT enabled FROM control.execution_gates WHERE mode='mainnet')
+                     FROM pg_proc p WHERE oid=to_regprocedure(
+                         'control.clear_sub_ws_transient_latch(text,text,text,text,text,'
+                         'bigint,timestamptz,timestamptz)')""",
+            ).fetchone()
+
+        initial = snapshot()
+        assert initial is not None
+        conn.execute(_ws_unchanged_schema_program(target))
+        assert snapshot() == initial
+        with (
+            pytest.raises(psycopg.Error, match="WS_SCHEMA_MIGRATION_FUNCTION_DRIFT"),
+            conn.transaction(),
+        ):
+            conn.execute(_ws_unchanged_schema_program(predecessor))
+        assert snapshot() == initial
+    finally:
+        conn.execute("ROLLBACK")
+        conn.close()
+
+
 def test_retention_resume_generation_column_grant_and_rollback(
     disposable: psycopg.Connection,
 ) -> None:

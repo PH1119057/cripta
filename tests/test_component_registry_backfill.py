@@ -1,0 +1,1048 @@
+"""Backfill must reconstruct installed identity, not echo a candidate index."""
+from __future__ import annotations
+
+import json
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
+import component_registry_backfill as backfill  # noqa: E402
+
+
+def member(component="ENTRY_MAIN", pid=100, digest="a"*64):
+    return backfill.PhysicalMember(
+        component=component, source_commit="b"*40, artifact_digest=digest,
+        dependency_digest="c"*64, accepted_at=datetime(2026, 12, 8, tzinfo=UTC),
+        request_digest="d"*64,
+        processes=(backfill.ProcessIdentity("fixture-" + component + ".service", pid, "1000"),),
+    )
+
+
+def test_releases_are_artifact_bound_not_process_bound():
+    a = member()
+    b = member(pid=101)
+    assert a.release() == b.release()
+    assert a.release() != member(digest="f"*64).release()
+    assert a.release().source_commit == "b"*40
+
+
+def test_index_is_independently_reconstructed():
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    a = member()
+    generation = "initial-graph"
+    release = a.release()
+    plan = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=(ActiveSelection(generation, release, generation, release),),
+        provided=(), required=(), installed_at={a.component: a.accepted_at},
+    )
+    assert backfill.physical_index(plan, (a,)) == plan.index
+    with pytest.raises(backfill.BackfillBlocked, match="PHYSICAL_RELEASE"):
+        backfill.physical_index(plan, (member(digest="f"*64),))
+    with pytest.raises(backfill.BackfillBlocked, match="PHYSICAL_SCOPE"):
+        backfill.physical_index(plan, (a, member("EXIT", 101)))
+
+
+def test_process_and_component_duplicates_are_rejected():
+    a = member()
+    with pytest.raises(backfill.BackfillBlocked, match="PROCESS_SCOPE"):
+        backfill.inventory_digest((a, member("EXIT")))
+    with pytest.raises(backfill.BackfillBlocked, match="COMPONENT_SCOPE"):
+        backfill.inventory_digest((a, member(pid=101)))
+
+
+def test_directed_shadow_requires_exact_coverage_and_no_disagreement():
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import (
+        ActiveSelection,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    a, b = member(), member("MARKET_SOURCE", 101)
+    g = "initial-graph"
+    av, bv = a.release(), b.release()
+    v = ContractVersion.parse("1.0.0")
+    req = RequiredContract(
+        av.component_id, av.release_id, "market-input", bv.component_id,
+        "market-facts", ContractRange(v, ContractVersion.parse("2.0.0")), "e"*64,
+    )
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (av, bv)),
+        provided=(ProvidedContract(bv.component_id, bv.release_id, "market-facts", v, "e"*64),),
+        required=(req,), installed_at={x.component: x.accepted_at for x in (a, b)},
+    )
+    key = (a.component, "market-input")
+    assert backfill.compare_shadow(plan, {key: "COMPATIBLE"}, frozenset({key})) == ()
+    assert backfill.compare_shadow(
+        plan, {key: "BLOCKED_INPUT_CONTRACT"}, frozenset({key}),
+    ) == (key,)
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
+        backfill.compare_shadow(plan, {}, frozenset({key}))
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
+        backfill.compare_shadow(plan, {key: "COMPATIBLE"}, frozenset())
+    # No fabricated PASS from an empty plan/manifest.
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
+        backfill.compare_shadow(plan, {}, frozenset())
+
+
+def test_accepted_request_must_match_reviewed_git_and_terminal():
+    raw = b'{"component":"ENTRY_MAIN"}'
+    request = backfill.digest(raw)
+    main = "a"*40
+    payload = [
+        {"phase": "ADMISSION", "request_sha256": request, "reviewed_main": main,
+         "manifest_sha256": "e"*64},
+        {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": "b"*40,
+         "dependency_digest": "c"*64, "at": "2026-12-08T14:00:00+00:00"},
+    ]
+    body = b"\n".join(json.dumps(row).encode() for row in payload) + b"\n"
+
+    def parse(raw):
+        assert raw == b'{"component":"ENTRY_MAIN"}'
+        return {"component": "ENTRY_MAIN", "source_commit": "b"*40,
+                "dependency_digest": "c"*64}
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args == ("show", main + ":operations/infrastructure/component_release_request.json")
+        return raw
+
+    receipt = backfill.accepted_binding(
+        request, body, reviewed_main="f"*40, git_bytes=git,
+        members=lambda value: (value,), parse_request=parse,
+    )
+    assert receipt.component == "ENTRY_MAIN"
+    assert receipt.accepted_at == datetime(2026, 12, 8, 14, tzinfo=UTC)
+    assert receipt.request_digest == request
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_IDENTITY"):
+        backfill.accepted_binding("0"*64, body, reviewed_main="f"*40, git_bytes=git,
+                                  members=lambda value: (value,), parse_request=parse)
+    payload[-1]["phase"] = "COMPONENT_ROLLBACK_VERIFIED"
+    body = b"\n".join(json.dumps(row).encode() for row in payload) + b"\n"
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_TERMINAL"):
+        backfill.accepted_binding(request, body, reviewed_main="f"*40, git_bytes=git,
+                                  members=lambda value: (value,), parse_request=parse)
+
+
+def test_select_exact_accepted_graph_rejects_duplicate_and_missing():
+    a = backfill.AcceptedBinding(
+        "ENTRY_MAIN", "b"*40, "c"*64, "d"*64, "e"*40, "f"*64,
+        datetime(2026, 12, 8, tzinfo=UTC), {},
+    )
+    expected = {"ENTRY_MAIN": ("b"*40, "c"*64)}
+    assert backfill.select_bindings((a,), expected) == {"ENTRY_MAIN": a}
+    with pytest.raises(backfill.BackfillBlocked, match="ACCEPTED_AMBIGUOUS"):
+        backfill.select_bindings((a, a), expected)
+    with pytest.raises(backfill.BackfillBlocked, match="ACCEPTED_MISSING"):
+        backfill.select_bindings((), expected)
+
+
+def test_initial_plan_rejects_missing_legacy_or_contracts():
+    a = member()
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_COVERAGE"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(a,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+
+
+def test_initial_plan_cannot_promote_legacy_disagreement():
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    a, b = member(), member("MARKET_SOURCE", 101)
+    av, bv = a.release(), b.release()
+    v = ContractVersion.parse("1.0.0")
+    req = RequiredContract(av.component_id, av.release_id, "market-input", bv.component_id,
+                           "market-facts", ContractRange(v, ContractVersion.parse("2.0.0")),
+                           "e"*64)
+    provision = ProvidedContract(bv.component_id, bv.release_id, "market-facts", v, "e"*64)
+    lane = (a.component, "market-input")
+    kwargs = dict(generation_id="initial", inventory=(a, b), provided=(provision,),
+                  required=(req,), reviewed_lanes=frozenset({lane}))
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_DIVERGENCE"):
+        backfill.build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+    plan = backfill.build_initial_plan(**kwargs, legacy={lane: "COMPATIBLE"})
+    assert backfill.physical_index(plan, (a, b)) == plan.index
+    kwargs["provided"] = ()
+    with pytest.raises(backfill.BackfillBlocked, match="REQUIRED_INPUT_BLOCKED"):
+        backfill.build_initial_plan(**kwargs, legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+
+
+def test_protected_source_allows_empty_but_not_empty_receipt(tmp_path, monkeypatch):
+    import component_release_host as host
+
+    empty = tmp_path / "__init__.py"
+    empty.touch()
+    monkeypatch.setattr(host, "_protected", lambda path: path.stat())
+    assert backfill._protected_read(empty, allow_empty=True) == b""
+    with pytest.raises(backfill.BackfillBlocked, match="FILE_BOUNDS"):
+        backfill._protected_read(empty)
+
+
+def test_complete_inventory_checks_every_owner_and_rechecks_snapshot(tmp_path, monkeypatch):
+    import os
+
+    import component_dependency_prepare as stage
+    import component_release_host as host
+
+    root = tmp_path / "components"
+    state = tmp_path / "state"
+    backup = tmp_path / "backup"
+    closure = state / "component-verified-test"
+    closure.mkdir(parents=True)
+    backup.mkdir()
+    lock = tmp_path / "lock"
+    lock.touch()
+    monkeypatch.setattr(stage, "__file__", str(closure / "component_dependency_prepare.py"))
+    monkeypatch.setattr(stage, "_COMPONENTS", root)
+    monkeypatch.setattr(backfill.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(backfill, "_protected_chain", lambda path: None)
+    dep = "c"*64
+    sha = "b"*40
+    scope = stage.registered_component_scope()
+    unit_rows = {}
+    receipts = {}
+    processes = {}
+    proof = b"fixture manifest"
+    for component, (name, units) in sorted(scope.items()):
+        receipt = backfill.AcceptedBinding(
+            component, sha, dep, backfill.digest(component.encode()), "d"*40,
+            backfill.digest(proof), datetime(2026, 12, 8, tzinfo=UTC), {},
+        )
+        receipts[component] = receipt
+        members = []
+        for unit in units:
+            pid = 100 + len(unit_rows)
+            cwd = str(root / name / "releases" / sha)
+            unit_rows[unit] = {
+                "Id": unit, "MainPID": str(pid), "NRestarts": "0",
+                "ActiveState": "active", "SubState": "running",
+                "WorkingDirectory": cwd,
+                "ExecStart": f"{{ path={root}/dependencies/{dep}/usr/bin/python ; }}",
+            }
+            members.append(backfill.ProcessIdentity(unit, pid, "1000"))
+        processes[component] = tuple(members)
+    monkeypatch.setattr(host, "_unit", lambda unit: dict(unit_rows[unit]))
+    monkeypatch.setattr(backfill, "_recovery_history", lambda *args: None)
+    monkeypatch.setattr(backfill, "_history", lambda *args: receipts)
+    monkeypatch.setattr(backfill, "_protected_read", lambda *args, **kw: proof)
+    calls = []
+
+    def bundle(_state, digest):
+        calls.append(digest)
+        return root / "dependencies" / digest
+
+    def simple(_stage, owner, *_args):
+        return backfill.digest(owner.component.encode()), processes[owner.component]
+
+    def special(_stage, _root, _dep, binding, *_args):
+        return backfill.digest(binding.component.encode()), processes[binding.component]
+
+    monkeypatch.setattr(stage, "_verify_binding_dependency", bundle)
+    monkeypatch.setattr(backfill, "_simple_artifact", simple)
+    monkeypatch.setattr(backfill, "_special_artifact", special)
+    real_path = Path
+
+    # The final stat reread is deliberately isolated from the fixture's PIDs.
+    class ProcFixture:
+        def __init__(self, value):
+            self.value = value
+
+        def __truediv__(self, name):
+            return ProcFixture(self.value + "/" + str(name))
+
+        def read_text(self):
+            return "1 (fixture) " + " ".join(["0"]*19 + ["1000"])
+
+    def fake_path(value):
+        return ProcFixture(value) if value == "/proc" else real_path(value)
+
+    monkeypatch.setattr(backfill, "Path", fake_path)
+    checks = []
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        inventory = backfill.collect_inventory(
+            stage=stage, reviewed_main="d"*40, git_bytes=lambda *args: b"",
+            source_check=lambda: checks.append("checked"), state_root=state,
+            backup_root=backup, lock_path=lock, lock_fd=fd,
+        )
+        assert len(inventory) == 23
+        assert sum(len(m.processes) for m in inventory) == 24
+        assert calls == [dep]
+        assert checks == ["checked", "checked"]
+
+        def changed(_stage, owner, *_args):
+            unit_rows[owner.unit]["MainPID"] = "99999"
+            return simple(_stage, owner, *_args)
+
+        monkeypatch.setattr(backfill, "_simple_artifact", changed)
+        with pytest.raises(backfill.BackfillBlocked, match="COHORT_CHANGED"):
+            backfill.collect_inventory(
+                stage=stage, reviewed_main="d"*40, git_bytes=lambda *args: b"",
+                source_check=lambda: None, state_root=state, backup_root=backup,
+                lock_path=lock, lock_fd=fd,
+            )
+    finally:
+        os.close(fd)
+
+
+def test_initial_r06_only_exact_proven_equality_disposition_is_admitted():
+    from dataclasses import asdict, replace
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
+
+    consumer = member()
+    observer = replace(member("ENTRY_OBSERVER", 101), source_commit="f"*40)
+    g = "initial-r06"
+    cv, ov = consumer.release(), observer.release()
+    provision = R06_CHECKPOINT.provides(ov)
+    requirement = r06_checkpoint_requirement(cv)
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (cv, ov)),
+        provided=(provision,), required=(requirement,),
+        installed_at={m.component: m.accepted_at for m in (consumer, observer)},
+    )
+    lane = ("ENTRY_MAIN", "r06-checkpoint")
+    point = ("a"*32, 100, 0, 45)
+    proof = {
+        "consumer": "ENTRY_MAIN", "strategy_id": "p90l90_legacy_main_ltc_inj",
+        "evidence_kind": "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY",
+        "legacy_state": "BLOCKED_INPUT_CONTRACT",
+        "legacy_reason": "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT",
+        "legacy_checkpoint": None, "directed_state": "COMPATIBLE", "directed_reason": None,
+        "directed_checkpoint": point, "counterfactual_checkpoint": point,
+        "parity": False, "activation_authority": False, "trading_effect": "NONE",
+        "consumer_release": asdict(cv), "provider_release": asdict(ov), "generation_id": g,
+        "legacy_loaded_commit": cv.source_commit,
+        "receipt_sha256": backfill.digest(dict(plan.receipts)["ENTRY_MAIN"]),
+        "legacy_reader_sha256": (
+            "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+        ),
+        "installed_source_sha256": (
+            "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178"
+        ),
+    }
+    kwargs = dict(generation_id=g, inventory=(consumer, observer),
+                  provided=(provision,), required=(requirement,),
+                  reviewed_lanes=frozenset({lane}), legacy={lane: "BLOCKED_INPUT_CONTRACT"})
+    with pytest.raises(backfill.BackfillBlocked, match="SHADOW_DIVERGENCE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, r06_equality=(proof,)) == plan
+    for field, value in (
+        ("consumer", "GATEWAY"), ("strategy_id", "wrong"),
+        ("legacy_reason", "OTHER"), ("directed_reason", "STALE"),
+        ("generation_id", "other"), ("receipt_sha256", "0"*64),
+        ("consumer_release", asdict(ov)), ("provider_release", asdict(cv)),
+        ("counterfactual_checkpoint", ("a"*32, 101, 0, 45)),
+        ("installed_source_sha256", "0"*64), ("activation_authority", True),
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION"):
+            backfill.build_initial_plan(**kwargs, r06_equality=({**proof, field: value},))
+    with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION_SCOPE"):
+        backfill.build_initial_plan(**kwargs, r06_equality=(proof, proof))
+    with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION_SCOPE"):
+        backfill.verify_shadow_dispositions(plan, {lane: "COMPATIBLE"}, frozenset({lane}),
+                                            (proof,))
+
+
+def test_initial_shadow_audit_preserves_distinct_observations(tmp_path):
+    import os
+    from dataclasses import asdict, replace
+
+    from component_registry_receipts import ReceiptDirectory, index_bytes
+
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    observed = member()
+    index = index_bytes("initial-audit", {
+        "ENTRY_MAIN": {"release": asdict(observed.release()), "receipt_digest": "d"*64},
+    })
+    inventory = (observed,)
+    kwargs = dict(inventory_sha256=backfill.inventory_digest(inventory),
+                  physical_inventory=backfill.inventory_snapshot(inventory),
+                  legacy=(("ENTRY_MAIN", "r06-checkpoint", "COMPATIBLE"),), r06_equality=())
+    first = store.record_initial_shadow(index, **kwargs)
+    assert store.record_initial_shadow(index, **kwargs) == first
+    changed = (replace(observed, processes=(replace(observed.processes[0], n_restarts=1),)),)
+    second = store.record_initial_shadow(index, **{
+        **kwargs, "inventory_sha256": backfill.inventory_digest(changed),
+        "physical_inventory": backfill.inventory_snapshot(changed),
+    })
+    assert first != second
+    for count, key in enumerate((first, second)):
+        path = tmp_path / ("initial-shadow-" + key + ".json")
+        raw = path.read_bytes()
+        assert backfill.digest(raw) == key
+        audit = json.loads(raw)
+        assert audit["index_digest"] == backfill.digest(index)
+        assert audit["physical_inventory"][0]["processes"][0]["n_restarts"] == count
+        assert path.stat().st_mode & 0o777 == 0o400
+    assert store.pending() is None and store.active() is None
+
+
+def test_initial_market_shadow_requires_all_three_bound_lane_observations():
+    from dataclasses import asdict
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE
+
+    members = (member("MARKET_SOURCE", 100), member("EXIT", 101),
+               member("PRIVATE_RUNTIME", 102))
+    releases = {m.component: m.release() for m in members}
+    provider = releases["MARKET_SOURCE"]
+    specs = (("EXIT", "market-publication", MARKET_PUBLICATION),
+             ("EXIT", "market-quote", MARKET_QUOTE),
+             ("PRIVATE_RUNTIME", "market-quote", MARKET_QUOTE))
+    provided = tuple(c.provides(provider) for c in (MARKET_PUBLICATION, MARKET_QUOTE))
+    required = tuple(spec.requires(releases[c], lane, "MARKET_SOURCE")
+                     for c, lane, spec in specs)
+    generation = "market-shadow"
+    plan = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases.values()),
+        provided=provided, required=required,
+        installed_at={m.component: m.accepted_at for m in members},
+    )
+    lanes = frozenset((c, lane) for c, lane, _ in specs)
+    kwargs = dict(generation_id=generation, inventory=members, provided=provided,
+                  required=required, reviewed_lanes=lanes,
+                  legacy=dict.fromkeys(lanes, "COMPATIBLE"))
+
+    def proof(c, lane, spec):
+        results = [
+            {"symbol": symbol, "same_result": True, "data_available": True,
+             "legacy_reason": None, "directed_reason": None, "publication_id": 42,
+             "trading_effect": "NONE", "activation_authority": False}
+            for symbol in ("APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT")
+        ]
+        if lane == "market-quote":
+            results[0].update(data_available=False, publication_id=None,
+                              legacy_reason="R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+                              directed_reason="R10_EXECUTION_TICKER_FIELDS_NOT_FRESH")
+        return {
+            "consumer": c, "lane": lane, "contract_id": spec.contract_id,
+            "consumer_release": asdict(releases[c]), "provider_release": asdict(provider),
+            "generation_id": generation,
+            "receipt_sha256": backfill.digest(dict(plan.receipts)[c]),
+            "publication_id": 42, "source_session_id": "a"*32, "results": results,
+            "all_available": lane == "market-publication",
+            "evidence_kind": "R08_R10_EXACT_INPUT_SHADOW",
+            "trading_effect": "NONE", "activation_authority": False,
+        }
+
+    proofs = tuple(proof(*spec) for spec in specs)
+    with pytest.raises(backfill.BackfillBlocked, match="MARKET_SHADOW_COVERAGE"):
+        backfill.build_initial_plan(**kwargs)
+    assert backfill.build_initial_plan(**kwargs, market_shadow=proofs) == plan
+    for bad in (proofs[:-1], proofs + (proofs[0],),
+                ({**proofs[0], "receipt_sha256": "0"*64}, *proofs[1:]),
+                ({**proofs[0], "publication_id": 43}, *proofs[1:]),
+                ({**proofs[0], "results": proofs[0]["results"][:-1]}, *proofs[1:]),
+                ({**proofs[0], "activation_authority": True}, *proofs[1:])):
+        with pytest.raises(backfill.BackfillBlocked, match="MARKET_SHADOW"):
+            backfill.build_initial_plan(**kwargs, market_shadow=bad)
+    stale = {**proofs[1], "results": [
+        {**r, "data_available": False, "publication_id": None,
+         "legacy_reason": "R10_EXECUTION_TICKER_FIELDS_NOT_FRESH",
+         "directed_reason": "R10_EXECUTION_TICKER_FIELDS_NOT_FRESH"}
+        for r in proofs[1]["results"]
+    ]}
+    with pytest.raises(backfill.BackfillBlocked, match="NO_POSITIVE_SAMPLE"):
+        backfill.build_initial_plan(**kwargs, market_shadow=(proofs[0], stale, proofs[2]))
+
+
+def test_restart_counter_is_preserved_in_inventory_identity():
+    from dataclasses import replace
+
+    a = member()
+    b = replace(a, processes=(replace(a.processes[0], n_restarts=1),))
+    assert a.release() == b.release()
+    assert backfill.inventory_digest((a,)) != backfill.inventory_digest((b,))
+    with pytest.raises(backfill.BackfillBlocked, match="PROCESS_SCOPE"):
+        backfill.inventory_digest((replace(a, processes=(
+            replace(a.processes[0], n_restarts=-1),
+        )),))
+
+
+def test_successor_history_keeps_selection_distinct_from_behavior(tmp_path):
+    from types import SimpleNamespace
+
+    raw, prepared = b"reviewed activation", b"reviewed preparation"
+    key = backfill.digest(raw)
+    sha, dep, main = "a"*40, "b"*64, "c"*40
+    proof = {"request_sha256": key, "first_failure_sha256": "d"*64,
+             "denial_sha256": "e"*64, "management_seal": "f"*64}
+    plan = {"component": backfill._RECOVERY, "source_commit": sha,
+            "dependency_digest": dep, "baseline_commit": "0"*40}
+    programs = {op: op.encode() for op in ("check_prior", "apply", "check_target")}
+    stage = SimpleNamespace(
+        _WS_ACTOR_REPAIR=proof, _WS_SQL_PATH="fixture.sql",
+        _selected_successor_preparation=lambda *args, **kw: ({}, prepared),
+        _successor_request=lambda value: plan, _ws_schema_programs=lambda *args: programs,
+    )
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        return raw if args[1] == main + ":" + backfill._REQUEST else b"fixture sql"
+
+    rows = [{"phase": phase, "at": "2026-12-09T16:37:14+00:00"}
+            for phase in backfill._RECOVERY_PHASES]
+    rows[0].update(
+        reviewed_main=main, manifest_sha256="1"*64, prior_pid=100,
+        request_sha256=key, prepare_request_sha256=backfill.digest(prepared),
+        backup=str(tmp_path / ("successor-activation-" + key + ".actor-repair-1")),
+        prior_read_failure_journal_sha256=proof["first_failure_sha256"],
+        prior_actor_denial_sha256=proof["denial_sha256"],
+        management_receipt_seal_sha256=proof["management_seal"],
+    )
+    for index, operation in ((1, "check_prior"), (4, "apply"), (6, "check_target")):
+        prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+        if operation != "apply":
+            prefix += b"SET TRANSACTION READ ONLY;\n"
+        for row in rows[index:index+2]:
+            row.update(actor="postgres", operation=operation,
+                       sql_sha256=backfill.digest(prefix + programs[operation]))
+    rows[-1].update(runtime_behavior_verified=False, evidence={
+        "source_commit": sha, "pid": 101, "samples": 3, "seconds": 31,
+        "runtime_liveness_verified": True, "runtime_behavior_verified": False,
+    })
+
+    def read(events, expected=(sha, dep)):
+        body = b"\n".join(json.dumps(row).encode() for row in events) + b"\n"
+        return backfill.recovery_selection(
+            stage, body, expected=expected, reviewed_main=main, git_bytes=git,
+            backup_root=tmp_path,
+        )
+
+    selected = read(rows)
+    assert selected.selected_pid == 101 and selected.prior_pid == 100
+    assert selected.plan == plan and selected.request_digest == key
+    with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_SELECTED_IDENTITY"):
+        read(rows, ("9"*40, dep))
+    with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_JOURNAL_SEQUENCE"):
+        read(rows[:-1])
+    for index, change, code in (
+        (0, {"prior_actor_denial_sha256": "9"*64}, "ADMISSION_IDENTITY"),
+        (5, {"phase": "SCHEMA_OUTCOME_UNKNOWN"}, "JOURNAL_SEQUENCE"),
+        (5, {"sql_sha256": "9"*64}, "SCHEMA_EVIDENCE"),
+        (11, {"runtime_behavior_verified": True}, "LIVENESS"),
+        (11, {"evidence": {**rows[-1]["evidence"], "samples": 2}}, "LIVENESS"),
+    ):
+        changed = [dict(row) for row in rows]
+        changed[index].update(change)
+        with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_" + code):
+            read(changed)
+
+
+def test_gateway_r06_disposition_requires_both_exact_strategy_proofs():
+    from dataclasses import asdict, replace
+
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from bybit_workbench.p90_component_contracts import R06_CHECKPOINT, r06_checkpoint_requirement
+
+    consumer = member("GATEWAY", 100)
+    observer = replace(member("ENTRY_OBSERVER", 101), source_commit="f"*40)
+    cv, ov = consumer.release(), observer.release()
+    g = "initial-gateway"
+    plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (cv, ov)),
+        provided=(R06_CHECKPOINT.provides(ov),), required=(r06_checkpoint_requirement(cv),),
+        installed_at={m.component: m.accepted_at for m in (consumer, observer)},
+    )
+    lane = ("GATEWAY", "r06-checkpoint")
+    point = ("a"*32, 100, 0, 45)
+    common = {
+        "consumer": "GATEWAY", "evidence_kind": "R06_LEGACY_EXECUTABLE_EQUALITY_ONLY",
+        "legacy_loaded_commit": "8bd45e9874d6ce811d7261ee152fc2c43729e1b9",
+        "legacy_state": "BLOCKED_INPUT_CONTRACT",
+        "legacy_reason": "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT",
+        "legacy_checkpoint": None, "directed_state": "COMPATIBLE", "directed_reason": None,
+        "directed_checkpoint": point, "counterfactual_checkpoint": point,
+        "parity": False, "activation_authority": False, "trading_effect": "NONE",
+        "consumer_release": asdict(cv), "provider_release": asdict(ov), "generation_id": g,
+        "receipt_sha256": backfill.digest(dict(plan.receipts)["GATEWAY"]),
+        "legacy_reader_sha256": (
+            "561602097b48b5ce8170b3d876093f1fd849d8626d83b779c31dc71b0fa8ff96"
+        ),
+        "installed_source_sha256": (
+            "eb2ba7b2d98a844b874dbd201e8c5ab9b9e99df82a487d52eceef8ba6870c178"
+        ),
+    }
+    rows = tuple({**common, "strategy_id": strategy} for strategy in (
+        "p90l90_legacy_main_ltc_inj", "p90l90_legacy_sub_dot_arb_apt",
+    ))
+    legacy = {lane: "BLOCKED_INPUT_CONTRACT"}
+    backfill.verify_shadow_dispositions(plan, legacy, frozenset({lane}), rows)
+    for bad in (rows[:1], rows + rows[:1], (
+            rows[0], {**rows[1], "legacy_loaded_commit": cv.source_commit},
+    )):
+        with pytest.raises(backfill.BackfillBlocked, match="R06_DISPOSITION"):
+            backfill.verify_shadow_dispositions(plan, legacy, frozenset({lane}), bad)
+
+
+def test_observer_recovery_selection_requires_exact_retained_acceptance(tmp_path):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    first_main, previous, main, reviewed = "a"*40, "b"*40, "c"*40, "d"*40
+    source, dependency = "e"*40, "f"*64
+    plan = {"component": "ENTRY_OBSERVER", "source_commit": source,
+            "baseline_commit": "1"*40, "dependency_digest": dependency}
+    selection = {"prepare_commit": "2"*40}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_a, **_kw: (selection, prepared),
+        _successor_request=lambda value: plan if value == prepared else {},
+    )
+    adopted = "3"*64
+    first = {"phase": "ADMISSION", "request_sha256": key, "reviewed_main": first_main,
+             "manifest_sha256": "4"*64}
+    stamp = "2026-12-10T02:14:00+00:00"
+
+    def lines(rows):
+        return b"".join(backfill._canonical(row) + b"\n" for row in rows)
+
+    rows = [first, *({"phase": phase, "at": stamp}
+                    for phase in backfill._OBSERVER_RETAINED_PREFIX[1:]
+                    + backfill._OBSERVER_RECOVERY_SUFFIX)]
+    rows[2]["reviewed_main"] = previous
+    rows[4]["adopted_sha256"] = adopted
+    rows[18].update(prior_journal_sha256=backfill.digest(lines(rows[:18])),
+                    manifest_sha256=first["manifest_sha256"], adopted_sha256=adopted,
+                    previous_main=previous, reviewed_main=main)
+    rows[19].update(source_commit=source, manifest_sha256="5"*64)
+    rows[20].update(source_commit=source, directory_mode="0550")
+    rows[21]["adopted_sha256"] = adopted
+    rows[-2].update(seconds=1801.5, samples=181, financial_readiness="NOT_CHECKED_HERE",
+                    process={"pid": 123, "ticks": "1000", "commit": source,
+                             "restarts": "0"}, snapshot={})
+    rows[-1].update(source_commit=source, dependency_digest=dependency,
+                    neighbors_unchanged=True, trading_effect="NONE")
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1] == "--is-ancestor"
+            return b""
+        assert args[1] in (ref + ":" + backfill._REQUEST
+                           for ref in (first_main, previous, main))
+        return raw
+
+    def check(events=None, expected=(source, dependency)):
+        return backfill.observer_recovery_selection(
+            stage, key, lines(rows if events is None else events), expected=expected,
+            reviewed_main=reviewed, git_bytes=git, backup_root=tmp_path,
+        )
+
+    accepted = check()
+    assert accepted.process["pid"] == 123
+    assert accepted.adopted_sha256 == adopted
+    assert accepted.plan == plan and accepted.reviewed_main == main
+    assert accepted.journal_digest == backfill.digest(lines(rows))
+    for events in (rows[:-1], [*rows, rows[-1]], rows[1:]):
+        with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_JOURNAL_SEQUENCE"):
+            check(events)
+    for index, value, error in (
+        (18, {"prior_journal_sha256": "0"*64}, "RETAINED_IDENTITY"),
+        (21, {"adopted_sha256": "0"*64}, "RETAINED_IDENTITY"),
+        (20, {"directory_mode": "0750"}, "SELECTED"),
+        (-2, {"seconds": 1799}, "STABILITY"),
+        (-1, {"neighbors_unchanged": False}, "SELECTED"),
+        (-1, {"trading_effect": "LIVE"}, "SELECTED"),
+    ):
+        altered = list(rows)
+        altered[index] = {**rows[index], **value}
+        with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_" + error):
+            check(altered)
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_SELECTED"):
+        check(expected=("0"*40, dependency))
+
+
+def test_observer_successor_selection_provenance_is_component_scoped():
+    from dataclasses import replace
+
+    observer = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_RECOVERY_ACCEPTED",
+                       selection_journal_sha256="a"*64)
+    assert (backfill.inventory_snapshot((observer,))[0]["selection_kind"]
+            == "OBSERVER_RECOVERY_ACCEPTED")
+    for bad in (replace(observer, component="ENTRY_MAIN"),
+                replace(observer, selection_journal_sha256=None)):
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
+            backfill.inventory_snapshot((bad,))
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_running_observer_selection_requires_terminal_direction(tmp_path, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, baseline, target, dependency = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": "ENTRY_OBSERVER", "observer_successor_mode": "RUNNING",
+            "baseline_commit": baseline, "source_commit": target,
+            "dependency_digest": dependency}
+    selected = baseline if rollback else target
+    selection = {"prepare_commit": "e"*40}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_a, **_kw: (selection, prepared),
+        _successor_request=lambda value: plan if value == prepared else {},
+    )
+    stamp = "2026-12-11T16:00:00+00:00"
+    steps = ("STOP_INTENT", "STOP_PROVEN", "CURSOR_INTENT", "CURSOR_PROVEN",
+             "BINDING_INTENT", "BINDING_PROVEN", "RELOAD_INTENT", "RELOAD_PROVEN",
+             "START_INTENT", "START_PROVEN")
+    rows = [{"phase": "ADMISSION", "request_sha256": key, "reviewed_main": main,
+             "manifest_sha256": "f"*64}]
+    rows.extend({"phase": "RUNNING_" + step, "at": stamp} for step in steps)
+    if rollback:
+        rows.append({"phase": "RUNNING_FAILURE", "at": stamp})
+        rows.extend({"phase": "RUNNING_ROLLBACK_" + step, "at": stamp} for step in steps)
+    process = {"pid": 123, "ticks": "1000", "commit": selected, "restarts": "0"}
+    rows[-1]["process"] = process
+    rows.extend([
+        {"phase": "OBSERVER_ROLLBACK_STABILITY_PROVEN" if rollback
+         else "OBSERVER_RUNNING_STABILITY_PROVEN", "at": stamp, "seconds": 1801,
+         "samples": 180, "process": process, "snapshot": {}},
+        {"phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+         "at": stamp, "source_commit": selected, "dependency_digest": dependency,
+         "neighbors_unchanged": True},
+    ])
+
+    def git(*args):
+        return raw if args[0] == "show" else b""
+
+    def check(events):
+        return backfill.running_observer_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            expected=(selected, dependency), reviewed_main=main, git_bytes=git,
+            backup_root=tmp_path,
+        )
+
+    result = check(rows)
+    assert result.rolled_back is rollback and result.process == process
+    assert result.plan == plan
+    for bad in (rows[:-1], rows[:2] + rows[3:], rows + [rows[-1]],
+                rows[:-2] + [{**rows[-2], "seconds": 1799}, rows[-1]],
+                rows[:-1] + [{**rows[-1], "neighbors_unchanged": False}]):
+        with pytest.raises(backfill.BackfillBlocked):
+            check(bad)
+
+
+def test_transition_readback_selects_physical_not_active_pointer(tmp_path):
+    import os
+
+    from component_registry_receipts import ReceiptDirectory
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    prior_member = member("ENTRY_OBSERVER")
+    candidate_member = member("ENTRY_OBSERVER", pid=101, digest="e"*64)
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+
+    def plan(generation, physical, previous=None):
+        release = physical.release()
+        return build_plan(
+            generation_id=generation, previous_generation=previous,
+            selected=(ActiveSelection(generation, release, generation, release),),
+            provided=(), required=(), installed_at={physical.component: physical.accepted_at},
+        )
+
+    old = plan("old", prior_member)
+    new = plan("new", candidate_member, "old")
+    store.stage(old.index, dict(old.receipts))
+    store.stage(new.index, dict(new.receipts))
+    assert store.active() is None
+    for physical, selected in ((prior_member, old), (candidate_member, new)):
+        assert backfill.transition_readback(old.index, new.index, (physical,), store) == (
+            selected.index, {physical.component: (physical.processes[0].pid,)},
+        )
+    with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
+        backfill.transition_readback(
+            old.index, new.index, (member("ENTRY_OBSERVER", digest="f"*64),), store,
+        )
+    with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
+        backfill.transition_readback(old.index, old.index, (prior_member,), store)
+
+
+def test_running_observer_history_chooses_exact_live_invocation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    expected = ("a"*40, "b"*64)
+    keys = ("c"*64, "d"*64)
+    records = {}
+    for key, pid in zip(keys, (123, 456), strict=True):
+        path = tmp_path / ("observer-successor-" + key + ".jsonl")
+        path.write_bytes(backfill._canonical({
+            "phase": "COMPONENT_ROLLBACK_VERIFIED",
+            "source_commit": expected[0], "dependency_digest": expected[1],
+        }) + b"\n")
+        records[key] = SimpleNamespace(process={"pid": pid, "ticks": "1000"})
+    monkeypatch.setattr(backfill, "_protected_read", lambda path: path.read_bytes())
+    monkeypatch.setattr(backfill, "running_observer_selection",
+                        lambda stage, key, body, **kw: records[key])
+
+    def select(pid, ticks):
+        return backfill._running_observer_history(
+            None, tmp_path, tmp_path, expected, "e"*40, lambda *a: b"",
+            process_identity=(pid, ticks),
+        )
+
+    assert select(456, "1000") is records[keys[1]]
+    for pid, ticks in ((456, "1001"), (789, "1000")):
+        with pytest.raises(backfill.BackfillBlocked, match="RUNNING_OBSERVER_HISTORY_PROCESS"):
+            select(pid, ticks)
+    records[keys[0]].process = records[keys[1]].process
+    with pytest.raises(backfill.BackfillBlocked, match="RUNNING_OBSERVER_HISTORY_PROCESS"):
+        select(456, "1000")
+
+
+def test_prepared_registry_artifact_rejects_prior_process_drift():
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+    prior = member("ENTRY_OBSERVER")
+    release = ComponentRelease("ENTRY_OBSERVER", "new", "d"*40, "e"*64, "c"*64)
+    artifact = backfill.PreparedRegistryArtifact(release, "a"*64, (100,), "f"*64)
+    backfill.verify_prepared_registry_prior(artifact, (prior,))
+    for changed in (member("ENTRY_OBSERVER", pid=101), member("ENTRY_OBSERVER", digest="b"*64)):
+        with pytest.raises(backfill.BackfillBlocked, match="PREPARED_REGISTRY_PRIOR_PROCESS"):
+            backfill.verify_prepared_registry_prior(artifact, (changed,))
+
+
+def test_neutral_candidate_does_not_inherit_directed_contracts():
+    from component_registry_writer import build_plan
+
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    components = {component for component, _ in catalogue.declared_lane_scope()} | {
+        "MARKET_SOURCE", "BYBIT_LATENCY",
+    }
+    releases = tuple(member(component, pid=i+100).release()
+                     for i, component in enumerate(sorted(components)))
+    g = "full-declared"
+    selected = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in releases),
+        provided=tuple(c for r in releases for c in catalogue.declared_provisions(r)),
+        required=tuple(c for r in releases for c in catalogue.declared_requirements(r)),
+        installed_at={r.component_id: datetime(2026, 12, 11, tzinfo=UTC) for r in releases},
+    )
+    neutral = member("BYBIT_LATENCY", digest="f"*64).release()
+    proof = backfill.PreparedRegistryArtifact(neutral, "a"*64, (100,), "d"*64)
+    assert backfill.attest_contract_neutral_component(selected, proof, catalogue) == (
+        neutral, (), (),
+    )
+    directed = member("ENTRY_OBSERVER", digest="f"*64).release()
+    with pytest.raises(backfill.BackfillBlocked, match="CONTRACT_ATTESTATION_REQUIRED"):
+        backfill.attest_contract_neutral_component(
+            selected, backfill.PreparedRegistryArtifact(directed, "a"*64, (100,), "d"*64),
+            catalogue,
+        )
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_file_successor_receipt_requires_exact_reviewed_terminal(tmp_path, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, prior, target, dep = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": "BYBIT_LATENCY", "baseline_commit": prior,
+            "source_commit": target, "dependency_digest": dep}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *a, **kw: ({}, prepared),
+        _successor_request=lambda _raw: plan,
+        _file_successor_plan=lambda _plan: True,
+    )
+    rows = [{"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+             "request_sha256": key, "prepare_request_sha256": backfill.digest(prepared),
+             "manifest_sha256": "e"*64, "prior_pid": 100,
+             "backup": str(tmp_path / ("successor-activation-" + key))},
+            {"phase": "SUCCESSOR_STOP_INTENT"},
+            {"phase": "SUCCESSOR_START_INTENT"}]
+    if rollback:
+        rows.extend([{"phase": "SUCCESSOR_FORWARD_FAILED"},
+                     {"phase": "SUCCESSOR_ROLLBACK_START_INTENT"}])
+    rows.append({
+        "phase": "SUCCESSOR_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+        "at": "2026-12-11T17:00:00+00:00",
+        "evidence": {"source_commit": prior if rollback else target, "dependency_digest": dep,
+                     "runtime_behavior_verified": True, "neighbors_unchanged": True, "pid": 101},
+    })
+
+    def select(events):
+        return backfill.file_successor_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            reviewed_main=main, git_bytes=lambda *a: raw, backup_root=tmp_path,
+        )
+
+    assert select(rows).rollback is rollback
+    assert select(rows[:-1]) is None
+    for value in ({"neighbors_unchanged": False}, {"pid": 100}, {"source_commit": "f"*40}):
+        with pytest.raises(backfill.BackfillBlocked, match="FILE_SUCCESSOR_BEHAVIOR"):
+            select([*rows[:-1], {**rows[-1], "evidence": {**rows[-1]["evidence"], **value}}])
+    with pytest.raises(backfill.BackfillBlocked, match="FILE_SUCCESSOR_SEQUENCE"):
+        select([rows[0], rows[-1]])
+
+
+def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_path):
+    from component_registry_writer import build_plan
+
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    components = {component for component, _ in catalogue.declared_lane_scope()} | {"MARKET_SOURCE"}
+    releases = tuple(member(component, pid=i+100).release()
+                     for i, component in enumerate(sorted(components)))
+    g = "prior"
+    selected = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in releases),
+        provided=tuple(c for r in releases for c in catalogue.declared_provisions(r)),
+        required=tuple(c for r in releases for c in catalogue.declared_requirements(r)),
+        installed_at={r.component_id: datetime(2026, 12, 11, tzinfo=UTC) for r in releases},
+    )
+    release = member("ENTRY_OBSERVER", digest="f"*64).release()
+    artifact = backfill.PreparedRegistryArtifact(release, "a"*64, (100,), "d"*64)
+    subject, provided, required = backfill.candidate_contract_subject(
+        selected, artifact, catalogue, "e"*64,
+    )
+    assert len(provided) == len(required) == 2
+    assert len(subject["affected_resolutions"]) == 6
+    subjects = [backfill.digest(backfill._canonical([kind, row]))
+                for kind, rows in (("contract", subject["contracts"]),
+                                   ("resolution", subject["affected_resolutions"]))
+                for row in rows]
+    # Synthetic protocol fixture, not an actual candidate endpoint receipt.
+    evidence = {"fixture": "isolated"}
+    proof = {
+        "subject": subject, "evidence_kind": "ISOLATED_ENDPOINT_TEST",
+        "runtime_behavior_verified": False,
+        "cases": [{"subject_sha256": key, "test_case": "fixture::case_" + str(i),
+                   "evidence": evidence, "evidence_sha256": backfill.digest(
+                       backfill._canonical(evidence)),
+                   "result": "PASS"} for i, key in enumerate(subjects)],
+    }
+    run_id = "20261211T180000Z_" + "a"*10
+    path = tmp_path / "runs" / (run_id + ".json")
+    tokens = (
+        b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+        b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+        b"C2_FULL_SCHEMA_CI_67=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
+    )
+
+    def check(value, *, missing=False, old_schema=False, failure=False):
+        log = b"\n".join(tokens)
+        if old_schema:
+            log = log.replace(b"C2_FULL_SCHEMA_CI_67=PASS", b"C2_FULL_SCHEMA_CI_66=PASS")
+        if failure:
+            log += b"\nC2_FULL_SCHEMA_CI_67=FAIL:fixture"
+        if not missing:
+            log += b"\nP90_DIRECTED_CONTRACT_ATTESTATION=" + backfill._canonical(value)
+        log_sha = backfill.digest(log)
+        receipt = backfill._canonical({
+            "id": run_id, "expected_commit": release.source_commit,
+            "candidate_root": str(path.parent.parent / release.source_commit),
+            "state": "PASS", "test_cluster_stopped": True,
+            "mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+            "github_tree_inventory_sha256": "2"*64,
+            "preflight_log": str(path.with_suffix(".preflight.log")),
+            "preflight_log_sha256": log_sha, "prod_db_changed": False,
+            "prod_services_changed": False, "prod_symlink_changed": False,
+            "exchange_mutation": False,
+        })
+        backfill.verify_candidate_contract_rehearsal(
+            subject, {"run_id": run_id, "receipt_sha256": backfill.digest(receipt),
+                      "log_sha256": log_sha}, receipt, log, receipt_path=path,
+        )
+
+    check(proof)
+    for options in ({"old_schema": True}, {"failure": True}):
+        with pytest.raises(backfill.BackfillBlocked, match="REHEARSAL_LEVELS"):
+            check(proof, **options)
+    for value in ({**proof, "cases": proof["cases"][:-1]},
+                  {**proof, "runtime_behavior_verified": True},
+                  {**proof, "subject": {**subject, "prior_index_sha256": "0"*64}}):
+        with pytest.raises(backfill.BackfillBlocked, match="CANDIDATE_CONTRACT_ENDPOINT"):
+            check(value)
+    with pytest.raises(backfill.BackfillBlocked, match="ENDPOINT_EVIDENCE_REQUIRED"):
+        check(proof, missing=True)
+
+
+@pytest.mark.parametrize("component,units", [
+    ("MARKET_SOURCE", ("native.service",)),
+    ("PRIVATE_RUNTIME", ("main.service", "sub.service")),
+    ("GATEWAY", ("gateway.service",)),
+])
+@pytest.mark.parametrize("rollback", [False, True])
+def test_special_successor_terminal_proof(component, units, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, prior, target, dep = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": component, "baseline_commit": prior,
+            "source_commit": target, "dependency_digest": dep}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *a, **kw: ({}, prepared),
+        _successor_request=lambda _raw: plan,
+        registered_component_scope=lambda: {component: ("root", units)},
+    )
+    prefix = "ROLLBACK_" if rollback else "DEPLOY_"
+    rows = [{"phase": "ADMISSION", "reviewed_main": main, "request_sha256": key,
+             "manifest_sha256": "e"*64}]
+    rows.extend({"phase": prefix + phase} for phase in (
+        "START_INTENT", "IDENTITY_VERIFIED", "SCOPE_VERIFIED",
+    ))
+    terminal = {
+        "phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+        "at": "2026-12-11T18:00:00+00:00",
+        "source_commit": prior if rollback else target, "dependency_digest": dep,
+        "neighbors_unchanged": True,
+        "registry_processes": {u: {"pid": i+100, "ticks": "1000", "restarts": "0"}
+                               for i, u in enumerate(units)},
+    }
+    rows.append(terminal)
+
+    def select(events):
+        return backfill.special_successor_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            reviewed_main=main, git_bytes=lambda *a: raw,
+        )
+
+    assert select(rows).rollback is rollback
+    assert select(rows[:-1]) is None
+    for change in ({"registry_processes": {}}, {"neighbors_unchanged": False},
+                   {"source_commit": "f"*40}):
+        with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_"):
+            select([*rows[:-1], {**terminal, **change}])
+    with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_TERMINAL"):
+        select([rows[0], terminal])

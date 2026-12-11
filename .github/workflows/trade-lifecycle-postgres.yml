@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   lifecycle-58:
-    runs-on: ubuntu-latest
+    # Exact local PG16 binaries are part of the candidate-rehearsal contract.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -125,6 +126,7 @@ jobs:
             operations/sql/20261031_entry_consumer_health.sql
             operations/sql/20261102_p90_account_ws_safety_recovery.sql
             operations/sql/20261104_sub_ws_technical_resume.sql
+            operations/sql/20261205_directed_component_registry_expand.sql
           )
           for migration in "${migrations[@]}"; do
             if [[ "$migration" == "operations/sql/20261026_account_scoped_physical_key_cutover.sql" ]]; then
@@ -145,6 +147,55 @@ jobs:
             echo "APPLY=$migration"
             psql -X -v ON_ERROR_STOP=1 -f "$migration"
           done
+      - name: Run exact archived candidate C0-C2 on independent local PG16
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          # Ephemeral hosted CI runner only. The candidate runner's fixed UID and
+          # socket-only PGDATA are separate from the Docker lifecycle database.
+          test "${GITHUB_ACTIONS}" = true
+          test "${RUNNER_ENVIRONMENT}" = github-hosted
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-16
+          fi
+          if ! getent passwd 107 >/dev/null; then
+            sudo useradd --uid 107 --no-create-home --shell /usr/sbin/nologin cripta-ci
+          fi
+          actor="$(getent passwd 107 | cut -d: -f1)"
+          gid="$(id -g "$actor")"
+          test "$(id -u "$actor")" = 107
+          sha="$(git rev-parse HEAD)"
+          parent=/data/cripta/research/testenvs/p90_causal_candidate_865
+          candidate="$parent/$sha"
+          test ! -e /data/cripta
+          sudo install -d -m 700 -o 107 -g "$gid" /data/cripta/research
+          sudo -u "$actor" mkdir -m 700 /data/cripta/research/testenvs
+          sudo -u "$actor" mkdir -m 700 "$parent" "$candidate"
+          git archive --format=tar "$sha" -- src operations config \
+            research/server/backup research/server/connectivity research/server/monitoring \
+            research/server/control pyproject.toml \
+            tests/test_p90_causal_release_preflight_865.py tests/test_p90_causal_pg16_865.py \
+            tests/postgres_trade_lifecycle_bootstrap.sql .github/workflows/trade-lifecycle-postgres.yml \
+            | sudo -u "$actor" tar -xf - -C "$candidate"
+          printf '%s\n' "$sha" | sudo -u "$actor" tee "$candidate/INSTALLED_COMMIT" >/dev/null
+          sudo cp -a .venv "$candidate/.venv"
+          sudo chown -R "107:$gid" "$candidate/.venv"
+          echo "CI_EXACT_ARCHIVE_COMMIT=$sha"
+          sudo -u "$actor" env -i HOME="$candidate" PATH=/usr/bin:/bin \
+            LD_LIBRARY_PATH="$Python_ROOT_DIR/lib" \
+            PYTHONPATH="$candidate:$candidate/src" PYTHONDONTWRITEBYTECODE=1 \
+            "$candidate/.venv/bin/python" -B \
+            "$candidate/operations/infrastructure/p90_causal_release_preflight.py" \
+            --candidate-root "$candidate" --expected-commit "$sha" --staged-candidate
+          # The canonical runner must have torn down both test databases.
+          status=0
+          sudo -u "$actor" /usr/lib/postgresql/16/bin/pg_ctl \
+            -D /data/cripta/research/testenvs/p90_causal_pg16/cluster status || status=$?
+          test "$status" = 3
+          echo "CI_EXACT_ARCHIVE_C0_C2=PASS"
+
       - name: Prove disposable pre-cutover database restore
         shell: bash
         run: |
@@ -177,7 +228,8 @@ jobs:
           for migration in \
             operations/sql/20261112_r06_entry_publication_checkpoint_lineage.sql \
             operations/sql/20261112_r06_checkpoint_release_bridge.sql \
-            operations/sql/20261114_r07_source_epoch_transaction_guard.sql; do
+            operations/sql/20261114_r07_source_epoch_transaction_guard.sql \
+            operations/sql/20261211_r06_directed_cursor_transfer.sql; do
             psql -X -v ON_ERROR_STOP=1 -d cripta_adoption_ci -f "$migration"
           done
           CRIPTA_TRADE_LIFECYCLE_TEST_DSN=postgresql://postgres:disposable_ci_only@127.0.0.1:5432/cripta_adoption_ci \
@@ -187,7 +239,7 @@ jobs:
         shell: bash
         run: |
           .venv/bin/python -m pytest -q             tests/test_owner_full_contour_subordinate_postgres.py             tests/test_p90l90_passive_binding_postgres.py             tests/test_p90l90_strategy_v2_passive_postgres.py             tests/test_p90l90_paper_exit_postgres.py             tests/test_p90l90_paper_entry_postgres.py             tests/test_p90l90_causal_transport_postgres.py             tests/test_p90l90_causal_fact_codec_postgres.py             tests/test_p90l90_atomic_paper_checkpoint_postgres.py             tests/test_p90l90_immutable_bar_ledger_postgres.py             tests/test_p90l90_durable_paper_processor_postgres.py             tests/test_p90l90_full_warmup_seed_postgres.py             tests/test_p90l90_mixed_epoch_atomicity_postgres.py             tests/test_shared_closed_candle_source_postgres.py             tests/test_p90l90_real_source_epochs_postgres.py             tests/test_p90l90_shared_gap_atomic_postgres.py             tests/test_universal_exit_p6_postgres.py             tests/test_account_state_generation_postgres.py             tests/test_capital_reservation_postgres.py             tests/test_counterfactual_p8_postgres.py             tests/test_entry_reservation_lifecycle_postgres.py             tests/test_account_live_arm_r04_postgres.py             tests/test_fault_delivery_postgres.py             tests/test_lifecycle_supervisor_p7_postgres.py             tests/test_lifecycle_fault_account_isolation_postgres.py             tests/test_account_observer_safety_position_postgres.py             tests/test_live_arm_readiness_postgres.py             tests/test_slot_admission_postgres.py             tests/test_strategy_position_binding_postgres.py             tests/test_trade_lifecycle_p9_postgres.py             tests/test_universal_exit_p5_postgres.py             tests/test_account_physical_key_cutover_postgres.py             tests/test_account_physical_worker_process_postgres.py             tests/test_real_readiness_control_postgres.py \
-            tests/test_sub_ws_technical_resume_postgres.py tests/test_account_entry_readiness_postgres.py tests/test_gateway_candle_correction_postgres.py tests/test_p90_owner_arm_transaction_order.py tests/test_resolved_mutation_recovery_postgres.py tests/test_p90_mfe_runtime_acl_postgres.py tests/test_p90_disarm_exit_continuity.py tests/test_f01_recovery_acceptance_postgres.py tests/test_f01_provenance_negative_postgres.py tests/test_f01_exact_cycle_runtime_postgres.py tests/test_p90_private_reconnect_gate_postgres.py tests/test_p90_real_source_release_compatibility_postgres.py tests/test_p90l90_native_sequence_id_journal_postgres.py tests/test_p90l90_native_journal_atomic_store_postgres.py tests/test_native_public_trade_journal.py tests/test_native_public_trade_source_postgres.py tests/test_market_source_publication_postgres.py tests/test_public_source_second_store_postgres.py tests/test_public_market_rest_source_postgres.py tests/test_public_forming_minute_source_postgres.py tests/test_market_source_spot_closed_publication_postgres.py tests/test_public_source_quality_postgres.py
+            tests/test_sub_ws_technical_resume_postgres.py tests/test_account_entry_readiness_postgres.py tests/test_gateway_candle_correction_postgres.py tests/test_p90_owner_arm_transaction_order.py tests/test_resolved_mutation_recovery_postgres.py tests/test_p90_mfe_runtime_acl_postgres.py tests/test_p90_disarm_exit_continuity.py tests/test_f01_recovery_acceptance_postgres.py tests/test_f01_provenance_negative_postgres.py tests/test_f01_exact_cycle_runtime_postgres.py tests/test_p90_private_reconnect_gate_postgres.py tests/test_p90_real_source_release_compatibility_postgres.py tests/test_p90l90_native_sequence_id_journal_postgres.py tests/test_p90l90_native_journal_atomic_store_postgres.py tests/test_native_public_trade_journal.py tests/test_native_public_trade_source_postgres.py tests/test_market_source_publication_postgres.py tests/test_public_source_second_store_postgres.py tests/test_public_market_rest_source_postgres.py tests/test_public_forming_minute_source_postgres.py tests/test_market_source_spot_closed_publication_postgres.py tests/test_public_source_quality_postgres.py tests/test_component_registry_postgres.py
 
       - name: Verify #466 first-fill MFE, POSTFILL, and restart on disposable PG16
         shell: bash

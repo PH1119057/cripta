@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -160,6 +161,32 @@ def _pgctl_status(data_dir: Path):
     ], timeout=10, check=False).returncode
 
 
+def _stopped_clean(data_dir: Path) -> bool:
+    return not (data_dir / "postmaster.pid").exists() and not any((_ROOT / "socket").iterdir())
+
+
+def _reconcile_started_cluster(data_dir: Path) -> bool:
+    """Under the test lock, prove actual state; never repeat start."""
+    deadline = time.monotonic() + 15
+    while True:
+        status = _pgctl_status(data_dir)
+        if status == 3 and _stopped_clean(data_dir):
+            return False
+        if status == 0:
+            try:
+                with _admin("postgres") as c:
+                    _prove_isolated_cluster(c)
+            except psycopg.OperationalError:
+                pass
+            else:
+                return True
+        elif status != 3:
+            raise C2Blocked("C2_TEST_CLUSTER_START_OUTCOME_UNKNOWN")
+        if time.monotonic() >= deadline:
+            raise C2Blocked("C2_TEST_CLUSTER_START_OUTCOME_UNKNOWN")
+        time.sleep(1)
+
+
 def _start_cluster():
     data_dir = _ROOT / "cluster"
     if data_dir.is_symlink():
@@ -180,6 +207,8 @@ def _start_cluster():
         raise C2Blocked("C2_TEST_CLUSTER_ALREADY_RUNNING_RECONCILE")
     if status != 3:
         raise C2Blocked("C2_TEST_CLUSTER_STATUS_UNKNOWN")
+    if not _stopped_clean(data_dir):
+        raise C2Blocked("C2_TEST_CLUSTER_STALE_STATE")
     opts = (
         "-c listen_addresses='' "
         "-c unix_socket_directories=" + str(_ROOT / "socket") + " "
@@ -187,11 +216,19 @@ def _start_cluster():
         "-c port=" + str(_PORT) + " "
         "-c max_connections=16 -c shared_buffers=16MB"
     )
-    _run([
-        str(_PG_BIN / "pg_ctl"), "-D", str(data_dir),
-        "-l", str(_ROOT / "logs/postgres.log"),
-        "-w", "-t", "25", "-o", opts, "start",
-    ], timeout=35)
+    try:
+        _run([
+            str(_PG_BIN / "pg_ctl"), "-D", str(data_dir),
+            "-l", str(_ROOT / "logs/postgres.log"),
+            "-w", "-t", "60", "-o", opts, "start",
+        ], timeout=75)
+    except (C2Blocked, subprocess.TimeoutExpired):
+        if not _reconcile_started_cluster(data_dir):
+            raise
+        print("C2_TEST_CLUSTER_LATE_START_RECONCILED", flush=True)
+    else:
+        if not _reconcile_started_cluster(data_dir):
+            raise C2Blocked("C2_TEST_CLUSTER_START_NOT_RUNNING")
     return data_dir
 
 

@@ -1,8 +1,7 @@
 {
   "schema_version": 6,
-  "operation": "ACTIVATE_SEALED_SUCCESSOR",
-  "component": "ENTRY_OBSERVER",
-  "prepare_commit": "99fdfc01a21580e4d9b636c747364f8888bbd1e3",
-  "prepare_request_sha256": "1d8d1515573ccfb989cdce211721aa16e8643d2db0e0d75cb0542b8915b83327",
-  "prepare_receipt_sha256": "5dd15db520fadd8a55b79cb2e598d7427a6364e9141a6df8731b852889f067d0"
+  "operation": "STATUS_SEALED_COMPONENT",
+  "component": "GATEWAY",
+  "request_commit": "f8ea8cfa0313dc2111fc96da8cf6103481235169",
+  "request_sha256": "93274f7f49cf64cf835de9e5137d6a0ec051fbaf5fc3528864a2108045c9e683"
 }

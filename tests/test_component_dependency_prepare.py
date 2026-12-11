@@ -434,6 +434,502 @@ def test_instance_publish_and_rollback_to_absence_preserve_template(tmp_path, mo
         stage._unit_bytes(owner, b"prior")
 
 
+def test_sealed_instance_successor_and_rollback_never_remove_specialization(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    owner = stage._OWNERS["ACCOUNT_POSITION_SUB"]
+    template = tmp_path / "template"
+    instance = tmp_path / "instance"
+    template.write_bytes(b"legacy template")
+    instance.write_bytes(b"sealed predecessor")
+    monkeypatch.setattr(stage.BindingOwner, "prior_unit_path", property(lambda self: template))
+    monkeypatch.setattr(stage.BindingOwner, "unit_path", property(lambda self: instance))
+    monkeypatch.setattr(stage, "_unit_file", lambda path: path.read_bytes())
+    monkeypatch.setattr(host, "_write", lambda path, data, *_: path.write_bytes(data))
+    monkeypatch.setattr(host, "_protected", lambda path: SimpleNamespace(st_gid=0, st_mode=0o644))
+
+    def switch(expected, desired, selected=owner):
+        stage._sealed_successor_unit_replace(
+            selected, expected, desired, template=b"legacy template",
+        )
+
+    switch(b"sealed predecessor", b"sealed successor")
+    assert instance.read_bytes() == b"sealed successor"
+    switch(b"sealed successor", b"sealed predecessor")
+    assert instance.read_bytes() == b"sealed predecessor"
+    assert template.read_bytes() == b"legacy template"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_SCOPE"):
+        switch(b"sealed predecessor", b"legacy template")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_DRIFT"):
+        switch(b"wrong predecessor", b"sealed successor")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_UNIT_OWNER"):
+        switch(b"sealed predecessor", b"sealed successor", replace(owner, unit="foreign.service"))
+    template.write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="BIND_TEMPLATE_DRIFT"):
+        switch(b"sealed predecessor", b"sealed successor")
+    assert instance.read_bytes() == b"sealed predecessor"
+    instance.unlink()
+    with pytest.raises(RuntimeError, match="SUCCESSOR_INSTANCE_SCOPE"):
+        switch(b"sealed predecessor", b"sealed successor")
+    assert not instance.exists()
+
+
+def test_shared_binding_behavior_requires_runtime_and_neighbor_proof(monkeypatch, tmp_path):
+    owner = stage._OWNERS["BYBIT_LATENCY"]
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    monkeypatch.setattr(stage, "_binding_status", lambda selected: {
+        "state": "connected", "updated_at_epoch": 100,
+    })
+    behavior = stage._capture_binding_behavior(
+        owner, dependency=tmp_path, prior_pid=99, root=tmp_path,
+        legacy=tmp_path, commit="a" * 40, plan={},
+    )
+    assert behavior.baseline_files == {"health_baseline.json": stage.dep.canonical(None)}
+    ticks = iter([0, 1, 2, 3, 18, 19, 34, 35, 50, 51])
+    monkeypatch.setattr(stage.time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(stage.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(stage, "_public_sample",
+                        lambda row, *, started, previous: previous + 1)
+    runtime = Mock(side_effect=[0, 99, 99, 99, 99])
+    neighbors = Mock()
+    result = behavior.accept(True, 100.0, runtime, neighbors)
+    assert result["pid"] == 99 and result["samples"] >= 3
+    assert neighbors.call_count == runtime.call_count - 1
+
+    ticks = iter(range(20))
+    runtime = Mock(side_effect=[99, 100])
+    neighbors = Mock()
+    with pytest.raises(RuntimeError, match="BIND_PID_DRIFT"):
+        behavior.accept(False, 100.0, runtime, neighbors)
+    assert neighbors.call_count == 1
+
+
+@pytest.mark.parametrize("component", ["UNIVERSAL_EXIT_SHADOW", "ENTRY_MAIN", "ENTRY_SUB"])
+def test_ordinary_successor_behavior_selects_exact_predecessor_on_rollback(monkeypatch, component):
+    from dataclasses import replace
+
+    owner = stage._OWNERS[component]
+    is_entry = component in stage._TRADING_ENTRY_OWNERS
+    if is_entry:
+        owner = replace(owner, local_sources=("src/bybit_workbench/__init__.py",))
+    entry_loaded = Mock()
+    monkeypatch.setattr(stage, "_entry_loaded", entry_loaded)
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    root = old_root.parent / commit
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    live = Mock(return_value=99)
+    neighbors = Mock()
+
+    def behavior_accept(new, started, runtime, check_neighbors):
+        assert runtime() == 99
+        check_neighbors()
+        return {"pid": 99, "samples": 3, "seconds": 30,
+                "open_position_processing": "NOT_CLAIMED_HERE"}
+
+    capture = Mock(return_value=stage._BindingBehavior(
+        {}, "", "ac-" + "f" * 32, None, {"baseline.json": b"baseline"}, behavior_accept,
+    ))
+    monkeypatch.setattr(stage, "_ordinary_successor_live", live)
+    monkeypatch.setattr(stage, "_capture_binding_behavior", capture)
+    files, accept = stage._ordinary_successor_behavior(
+        owner, old_root=old_root, root=root, dependency=dependency,
+        prior_pid=99, prior_unit=b"prior", candidate_unit=b"candidate",
+        template=b"legacy", commit=commit, baseline=baseline, check_neighbors=neighbors,
+    )
+    assert files == {"baseline.json": b"baseline"}
+    assert capture.call_args.kwargs["sealed_prior_root"] == old_root
+    assert accept(True)["source_commit"] == commit
+    assert accept(False)["source_commit"] == baseline
+    assert [call.args[1] for call in live.call_args_list] == [
+        old_root, root, root, old_root, old_root,
+    ]
+    assert neighbors.call_count == 4
+    if is_entry:
+        assert [(call.args[2], call.args[3]) for call in entry_loaded.call_args_list] == [
+            (root, commit), (root, commit), (old_root, baseline), (old_root, baseline),
+        ]
+        assert all(call.args[4] == "ac-" + "f" * 32
+                   and call.kwargs["dependency"] == dependency
+                   for call in entry_loaded.call_args_list)
+    else:
+        entry_loaded.assert_not_called()
+    live.return_value = 100
+    with pytest.raises(AssertionError):
+        accept(True)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_successor_health_keeps_exact_account_connector_and_generation(
+    monkeypatch, tmp_path, component,
+):
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    account = stage._TRADING_SUB if component == "ENTRY_SUB" else stage._TRADING_MAIN
+    other = stage._TRADING_MAIN if component == "ENTRY_SUB" else stage._TRADING_SUB
+    root = tmp_path / ("a" * 40)
+    connector = "ac-" + "c" * 32
+    monkeypatch.setattr(stage.time, "time", lambda: 100.0)
+    health = {"trading_account_id": account, "account_connector_id": connector,
+              "release_commit": root.name, "state": "BLOCKED", "detail": "NOT_READY",
+              "observed": 99.0, "updated": 99.5}
+    db = Mock(return_value=health)
+    loaded = Mock()
+    monkeypatch.setattr(stage, "_entry_db", db)
+    monkeypatch.setattr(stage, "_entry_loaded", loaded)
+    assert stage._entry_successor_health(owner, root, tmp_path, 99) == connector
+    db.assert_called_once_with(tmp_path, account)
+    loaded.assert_called_once_with(owner, 99, root, root.name, connector, dependency=tmp_path)
+    for drift in ({"trading_account_id": other}, {"release_commit": "b" * 40},
+                  {"observed": 70.0}, {"account_connector_id": "ac-" + "d" * 32}):
+        db.return_value = {**health, **drift}
+        with pytest.raises(RuntimeError, match="(?:BIND_ENTRY_HEALTH|SUCCESSOR_ENTRY_CONNECTOR)"):
+            stage._entry_successor_health(owner, root, tmp_path, 99,
+                                          expected_connector=connector)
+    assert loaded.call_count == 1
+
+
+def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monkeypatch):
+    baseline, commit, main, prior_main = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    digest = "e" * 64
+    component = "BYBIT_LATENCY"
+    unit = b"sealed unit"
+    manifest = stage.dep.canonical({"rollback": "CURRENT_SYSTEM_RESTART"})
+    previous = stage.dep.canonical({
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+        "component": component, "dependency_digest": digest,
+        "source_commit": baseline, "source_sha256": "f" * 64,
+    })
+    key = stage.dep.digest(previous)
+    plan = {
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": component,
+        "source_commit": commit, "baseline_commit": baseline, "dependency_digest": digest,
+        "prior_binding_main": prior_main, "prior_binding_request_sha256": key,
+        "prior_manifest_sha256": stage.dep.digest(manifest),
+        "prior_unit_sha256": stage.dep.digest(unit),
+    }
+    assert stage._ordinary_successor_request(stage.dep.canonical(plan)) == plan
+    for wrong in ("ENTRY_MAIN", "EXIT", "JOB_RUNNER", "RUNTIME_RECOVERY_SUPERVISOR"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+            stage._ordinary_successor_request(stage.dep.canonical({**plan, "component": wrong}))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._ordinary_successor_request(stage.dep.canonical({**plan, "unit": "foreign.service"}))
+    state, backups = tmp_path / "state", tmp_path / "backups"
+    state.mkdir()
+    backups.mkdir()
+    backup = backups / ("dependency-bind-" + key)
+    backup.mkdir()
+    (backup / "manifest.json").write_bytes(manifest)
+    (backup / "candidate.service").write_bytes(unit)
+    journal = state / ("dependency-bind-" + key + ".jsonl")
+    first = {"phase": "ADMISSION", "reviewed_main": prior_main, "request_sha256": key,
+             "manifest_sha256": stage.dep.digest(manifest), "backup": str(backup)}
+    last = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": baseline,
+            "dependency_digest": digest, "neighbors_unchanged": True}
+
+    def write_journal(final):
+        journal.write_bytes(stage.dep.canonical(first) + b"\n" + stage.dep.canonical(final) + b"\n")
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args == ("merge-base", "--is-ancestor", prior_main, main)
+            return b""
+        assert args == ("show", prior_main + ":" + stage._REQUEST)
+        return previous
+
+    def protected(path, *, directory=False):
+        assert not path.is_symlink() and (path.is_dir() if directory else path.is_file())
+
+    monkeypatch.setattr(host, "_protected", protected)
+    write_journal(last)
+
+    def verify():
+        return stage._ordinary_successor_prior_acceptance(
+            plan, reviewed_main=main, git_bytes=git, state_root=state, backup_root=backups,
+            prior_manifest=manifest, prior_unit=unit,
+        )
+
+    assert verify()["prior_journal_sha256"] == stage.dep.digest(journal.read_bytes())
+    write_journal({**last, "phase": "COMPONENT_RUNTIME_BEHAVIOR_PENDING"})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_NOT_ACCEPTED"):
+        verify()
+    write_journal({**last, "source_commit": commit})
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_ACCEPTED_SCOPE"):
+        verify()
+    write_journal(last)
+    (backup / "candidate.service").write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_BACKUP_DRIFT"):
+        verify()
+
+
+@pytest.mark.parametrize("component", [
+    "BYBIT_LATENCY", "RUNTIME_RECOVERY_SUPERVISOR", "JOB_INTAKE", "JOB_RUNNER",
+])
+@pytest.mark.parametrize("failure", [
+    None, "compatibility", "candidate", "resume", "seal_drift",
+    "resume_stop", "resume_binding", "resume_reload", "resume_stop_unknown",
+    "resume_reload_drift", "rollback_stop", "rollback_binding", "rollback_reload",
+])
+def test_ordinary_successor_transaction_is_component_local(
+    tmp_path, monkeypatch, failure, component,
+):
+    owner = stage._OWNERS[component]
+    research = component in stage._RESEARCH_OWNERS
+    recovery = component == "RUNTIME_RECOVERY_SUPERVISOR"
+    idle_digest = "9" * 64 if research else None
+    baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
+    components = tmp_path / "components"
+    monkeypatch.setattr(stage, "_COMPONENTS", components)
+    old_root = components / owner.root_name / "releases" / baseline
+    root = old_root.parent / commit
+    dependency = components / "dependencies" / ("d" * 64)
+    state, backups = tmp_path / "state", tmp_path / "backups"
+    state.mkdir()
+    backups.mkdir()
+    prior_unit, candidate_unit = b"prior", b"candidate"
+    raw, prepared, receipt = b"activation", b"preparation", b"receipt"
+    plan = {"component": owner.component, "baseline_commit": baseline, "source_commit": commit}
+    if research:
+        plan["research_idle_digest"] = idle_digest
+    prior_files, files = ({"COMPONENT_MANIFEST.json": b"old"},
+                         {"COMPONENT_MANIFEST.json": b"new"})
+    actual = {"unit": prior_unit, "manager_unit": prior_unit, "pid": 99, "active": True}
+    commands = []
+    schema_calls = []
+    quiesce_calls = []
+    pause_reconciles = []
+    journal_bytes = b"{}"
+    status = _ws_file_status("NO_LATCH", 60) if recovery else None
+    if status is not None:
+        status["journal_sha256"] = stage.dep.digest(journal_bytes)
+    behavior_files = {"behavior.json": b"baseline"}
+    if recovery:
+        behavior_files["prior_status.json"] = stage.dep.canonical(status)
+    interrupted = False
+
+    def interrupt(point):
+        nonlocal interrupted
+        if not interrupted and failure == point:
+            interrupted = True
+            raise KeyboardInterrupt("controller interrupted")
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        if args[0] == "show" and recovery:
+            return "User=cripta\nGroup=cripta\nProtectSystem=strict\nReadWritePaths=/state\n"
+        commands.append(args)
+        if args[0] == "stop":
+            assert args[1:] == (owner.unit,)
+            if len(commands) == 1:
+                interrupt("resume_stop_unknown")
+            actual.update(pid=0, active=False)
+            interrupt("resume_stop" if len(commands) == 1 else "rollback_stop")
+        elif args[0] == "start":
+            assert args[1:] == (owner.unit,)
+            actual.update(pid=100, active=True)
+        else:
+            assert args == ("daemon-reload",)
+            actual["manager_unit"] = actual["unit"]
+            if len(commands) == 2:
+                interrupt("resume_reload")
+                interrupt("resume_reload_drift")
+            else:
+                interrupt("rollback_reload")
+        return ""
+
+    def fields(selected):
+        assert selected == owner
+        manager_root = root if actual["manager_unit"] == candidate_unit else old_root
+        return {"MainPID": str(actual["pid"]), "NRestarts": "0",
+                "ActiveState": "active" if actual["active"] else "inactive",
+                "SubState": "running" if actual["active"] else "dead",
+                "NeedDaemonReload": "no" if actual["unit"] == actual["manager_unit"] else "yes",
+                "ExecStart": "argv[]= " + str(manager_root / owner.script_name) + " ;"}
+
+    def live(selected, selected_root, bundle, expected, template):
+        assert selected == owner and bundle == dependency and template == b"template"
+        assert actual["unit"] == expected
+        assert selected_root == (root if expected == candidate_unit else old_root)
+        return actual["pid"]
+
+    def replace_unit(selected, expected, desired, *, template, research_idle_digest=None):
+        assert selected == owner and template == b"template"
+        assert research_idle_digest == idle_digest
+        assert actual["unit"] == expected and not actual["active"]
+        actual["unit"] = desired
+        interrupt("resume_binding" if desired == candidate_unit else "rollback_binding")
+
+    def behavior(*args, **kwargs):
+        restored = kwargs.get("saved_baselines")
+        if restored is not None:
+            assert restored == behavior_files
+
+        def accept(new, *, started_at=None):
+            assert started_at is not None
+            kwargs["check_neighbors"]()
+            if new and failure in ("resume", "seal_drift") and restored is None:
+                raise KeyboardInterrupt("controller interrupted after start")
+            if new and failure in (
+                "candidate", "rollback_stop", "rollback_binding", "rollback_reload",
+            ):
+                raise RuntimeError("BEHAVIOR_FAILED")
+            assert actual["unit"] == (candidate_unit if new else prior_unit)
+            return {"runtime_behavior_verified": True, "neighbors_unchanged": True,
+                    "source_commit": commit if new else baseline,
+                    "dependency_digest": dependency.name, "pid": actual["pid"],
+                    **({"technical_recovery": "NOT_EXERCISED"} if recovery else {}),
+                    **({"idle_inventory_sha256": idle_digest,
+                        "child_interpreter": "/usr/bin/python3 -I",
+                        "new_production_job": "NOT_EXERCISED"} if research else {})}
+        return behavior_files, accept
+
+    def compatibility(*args):
+        assert args == (owner.component, baseline, commit)
+        if failure == "compatibility":
+            raise RuntimeError("UPSTREAM_INCOMPATIBLE")
+
+    def record(path, phase, **fields):
+        with path.open("ab") as handle:
+            handle.write(stage.dep.canonical({"phase": phase, **fields}) + b"\n")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_neighbor_unit", lambda unit: {"pid": unit})
+    monkeypatch.setattr(host, "_neighbors", lambda sub, excluded: {"unchanged": True})
+    monkeypatch.setattr(host, "_protected", lambda *a, **kw: None)
+    monkeypatch.setattr(host, "_write", lambda path, data, *_: path.write_bytes(data))
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+    monkeypatch.setattr(host, "_record", record)
+    monkeypatch.setattr(stage, "_binding_unit", fields)
+    monkeypatch.setattr(stage, "_unit_bytes", lambda selected, template: actual["unit"])
+    monkeypatch.setattr(stage, "_ordinary_successor_live", live)
+    monkeypatch.setattr(stage, "_ordinary_successor_prior_acceptance",
+                        lambda *a, **kw: {"mode": "COMPONENT_IMMUTABLE_REFERENCE"})
+    monkeypatch.setattr(stage, "_sealed_successor_files", lambda *a: None)
+    monkeypatch.setattr(stage, "_binding_import", lambda *a: None)
+    monkeypatch.setattr(stage, "_sealed_successor_unit_replace", replace_unit)
+    monkeypatch.setattr(stage, "_ordinary_successor_behavior", behavior)
+    if research:
+        def quiesce(selected, pid, digest, stop, no_pending_job, record_stop):
+            assert selected == owner and pid == actual["pid"] and actual["active"]
+            assert digest == idle_digest and no_pending_job()
+            quiesce_calls.append(pid)
+            evidence = {"pid": pid, "start_ticks": str(pid * 100),
+                        "idle_inventory_sha256": digest}
+            record_stop("RESEARCH_QUIESCE_INTENT", **evidence)
+            record_stop("RESEARCH_QUIESCENT", **evidence)
+            stop()
+
+        def resume_pause(selected, intent, before, after, digest):
+            assert selected == owner and actual["active"]
+            assert intent["pid"] == actual["pid"] and digest == idle_digest
+            assert (before, after) == (prior_unit, candidate_unit)
+            pause_reconciles.append(intent["pid"])
+            return intent["pid"]
+
+        monkeypatch.setattr(stage, "_research_idle_inventory",
+                            lambda digest: digest == idle_digest)
+        monkeypatch.setattr(stage, "_research_stop", quiesce)
+        monkeypatch.setattr(stage, "_research_reconcile_pause", resume_pause)
+    if recovery:
+        monkeypatch.setattr(stage, "_ws_unchanged_schema_source", lambda *a: b"sql")
+
+        def read_schema(before, after, operation, *, record):
+            assert before == after == b"sql" and operation == "check_unchanged"
+            schema_calls.append(operation)
+            return "a" * 64
+
+        monkeypatch.setattr(stage, "_run_ws_schema_program", read_schema)
+        monkeypatch.setattr(stage, "_successor_writer_state", lambda *a, **kw: journal_bytes)
+        monkeypatch.setattr(stage, "_next_monitor_status", lambda _: status)
+        monkeypatch.setattr(stage.pwd, "getpwnam", lambda _: Mock(pw_uid=123))
+        monkeypatch.setattr(stage.grp, "getgrnam", lambda _: Mock(gr_gid=123))
+
+    def run():
+        return stage._ordinary_successor_activate_locked(
+            raw, prepared, receipt, plan=plan, owner=owner, old_root=old_root,
+            root=root, prior_files=prior_files, files=files, prior_unit=prior_unit,
+            candidate_unit=candidate_unit, prior_pid=99, dependency=dependency,
+            reviewed_main=main, git_bytes=lambda *args: b"template",
+            source_check=lambda: None, state_root=state, backup_root=backups,
+            compatibility_check=compatibility,
+        )
+
+    if failure == "compatibility":
+        with pytest.raises(RuntimeError, match="UPSTREAM_INCOMPATIBLE"):
+            run()
+        assert commands == [] and list(state.iterdir()) == [] and list(backups.iterdir()) == []
+        return
+    if failure in ("resume", "seal_drift"):
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert actual["unit"] == candidate_unit and actual["active"]
+        assert len(commands) == 3
+        if failure == "seal_drift":
+            (next(backups.iterdir()) / "behavior.json").write_bytes(b"changed")
+            with pytest.raises(RuntimeError, match="SUCCESSOR_CHECKPOINT_DRIFT"):
+                run()
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert len(commands) == 3
+    elif failure in ("resume_stop", "resume_binding", "resume_reload", "resume_stop_unknown",
+                     "resume_reload_drift", "rollback_stop", "rollback_binding", "rollback_reload"):
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        if failure == "resume_stop_unknown":
+            reason = ("SUCCESSOR_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED" if research
+                      else "SUCCESSOR_STOP_OUTCOME_UNKNOWN")
+            with pytest.raises(RuntimeError, match=reason):
+                run()
+            assert commands == [("stop", owner.unit)]
+            assert actual["pid"] == 99
+            if research:
+                assert pause_reconciles == [99]
+                with pytest.raises(RuntimeError, match=reason):
+                    run()
+                assert pause_reconciles == [99] and len(commands) == 1
+        elif failure == "resume_reload_drift":
+            # Manager claims it has no pending reload but exposes the wrong command.
+            original = fields
+
+            def drift(selected):
+                return {**original(selected), "ExecStart": "wrong"}
+
+            monkeypatch.setattr(stage, "_binding_unit", drift)
+            with pytest.raises(RuntimeError, match="SUCCESSOR_RESUME_RELOAD_UNVERIFIED"):
+                run()
+            assert commands == [("stop", owner.unit), ("daemon-reload",)]
+            assert not actual["active"]
+        elif failure.startswith("rollback_"):
+            with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+                run()
+            assert actual["unit"] == prior_unit and actual["active"]
+            assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)] * 2
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+            assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)]
+            assert actual["unit"] == candidate_unit and actual["active"]
+    elif failure == "candidate":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+            run()
+        assert actual["unit"] == prior_unit and actual["active"]
+        assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)] * 2
+    else:
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert actual["unit"] == candidate_unit and actual["active"]
+        assert commands == [("stop", owner.unit), ("daemon-reload",), ("start", owner.unit)]
+        assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert len(commands) == 3
+    journal = next(state.iterdir())
+    assert b"SCHEMA_MUTATION" not in journal.read_bytes()
+    if research:
+        assert len(quiesce_calls) == sum(command[0] == "stop" for command in commands)
+    if recovery:
+        assert schema_calls and set(schema_calls) == {"check_unchanged"}
+
+
 def test_account_position_sample_and_history_guard(monkeypatch):
     monkeypatch.setattr(stage.time, "time", lambda: 100.0)
     row = {"observed_at": "1970-01-01T00:01:39+00:00",
@@ -1404,6 +1900,19 @@ def test_native_successor_requires_new_epoch_and_exact_stopped_history():
         cursor[4] = new["active"]["last"]
     result = stage._native_successor(new, terminal, commit=commit, now=now)
     assert result["session"] == "2" * 32
+    changed = copy.deepcopy(new)
+    changed["active"]["commit"] = changed["publication"]["commit"] = "b" * 40
+    assert stage._native_successor(
+        changed, terminal, commit="b" * 40, prior_commit=commit, now=now,
+    )["publication"]["commit"] == "b" * 40
+    with pytest.raises(RuntimeError, match="BIND_NATIVE_TERMINAL_GAP"):
+        stage._native_successor(changed, terminal, commit="b" * 40, now=now)
+    assert stage._native_stability_sample(
+        changed, terminal, stage._native_successor(
+            changed, terminal, commit="b" * 40, prior_commit=commit, now=now,
+        ), terminal_ended=new["previous"]["ended"], commit="b" * 40,
+        prior_commit=commit, now=now,
+    )["session"] == "2" * 32
     assert result["publication"]["id"] == 124
     for patch in (
         {"active": {**new["active"], "session": terminal["session"]}},
@@ -1622,6 +2131,405 @@ def _native_request_fixture():
         "prior_unit_sha256": "75b96168b88c88ac0a77f722005e76e25badd1d733c84d29f695be6befec5939",
     }
     return (json.dumps(row, indent=2) + "\n").encode()
+
+
+def test_native_successor_source_archive_retains_abi_and_selected_unit(monkeypatch):
+    from component_release_runtime import market_source_dependency_binding
+
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    root = stage._COMPONENTS / "market_source" / "releases" / baseline
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    legacy = (
+        "[Service]\nUser=cripta\nGroup=cripta\n"
+        "EnvironmentFile=/etc/cripta/release.env\n"
+        f"Environment=PYTHONPATH={root}/src:{root}\n"
+        f"WorkingDirectory={root}\n"
+        f"ExecStart=/usr/bin/env CRIPTA_RELEASE_COMMIT={baseline} "
+        f"{root}/.venv/bin/python {root}/{stage._NATIVE_ENTRY}\n"
+        f"ReadOnlyPaths={root}\n"
+    ).encode()
+    old_unit = market_source_dependency_binding(legacy, baseline, digest)
+    old_sources = {
+        stage._NATIVE_ENTRY: b"old source", "src/bybit_workbench/__init__.py": b"",
+        **dict.fromkeys(stage._NATIVE_SOURCE_ROOTS[2:], b"unchanged"),
+    }
+    new_sources = {**old_sources, stage._NATIVE_ENTRY: b"new source"}
+    monkeypatch.setattr(stage, "_native_source_archive", lambda *a: new_sources)
+    plan = {"baseline_commit": baseline, "source_commit": commit}
+    files, unit = stage._native_successor_files(
+        plan, b"mixed prior manifest", old_unit, dependency=dependency,
+        git_bytes=lambda *a: b"", prior_sources=old_sources,
+    )
+    manifest = json.loads(files[stage._NATIVE_MANIFEST])
+    assert manifest["changed_sources"] == [stage._NATIVE_ENTRY]
+    assert manifest["prior_manifest_sha256"] == stage.dep.digest(b"mixed prior manifest")
+    assert files["INSTALLED_COMMIT"] == (commit + "\n").encode()
+    assert str(root).encode() not in unit and str(dependency).encode() in unit
+    assert set(manifest["files"]) == set(files) - {stage._NATIVE_MANIFEST}
+    new_sources[stage._NATIVE_SOURCE_ROOTS[2]] = b"changed dependency"
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NATIVE_DEPENDENCY_OR_UNIT_CHANGE"):
+        stage._native_successor_files(
+            plan, b"mixed prior manifest", old_unit, dependency=dependency,
+            git_bytes=lambda *a: b"", prior_sources=old_sources,
+        )
+
+
+def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
+    baseline, commit, digest = "a" * 40, "b" * 40, "c" * 64
+    dependency = stage._COMPONENTS / "dependencies" / digest
+    prior = stage._private_sealed_bindings(baseline, dependency)
+    candidate = stage._private_sealed_bindings(commit, dependency)
+    units = stage._private_units()
+    assert set(prior) == set(candidate) == set(units)
+    assert all(commit.encode() in value and baseline.encode() not in value
+               for value in candidate.values())
+    assert b"--sub-account=" + stage._TRADING_SUB.encode() in candidate[units[1]]
+    assert b"--sub-account=" not in candidate[units[0]]
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "PRIVATE_RUNTIME", "baseline_commit": baseline, "source_commit": commit,
+        "dependency_digest": digest, "prior_manifest_sha256": "d" * 64,
+        "prior_unit_sha256": stage.dep.digest(stage._private_pair_bytes(prior)),
+        "prior_binding_main": "e" * 40, "prior_binding_request_sha256": "f" * 64,
+    })
+    pids = {units[0]: 100, units[1]: 200}
+    receipt = stage._successor_prepared_receipt(
+        request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+        prior_pid=100, prior_pids=pids,
+    )
+    assert json.loads(receipt)["prior_pids"] == pids
+    selection = {"prepare_receipt_sha256": stage.dep.digest(receipt)}
+    stage._verify_successor_prepared_receipt(
+        selection, request, receipt, manifest=b"manifest",
+        candidate_unit=stage._private_pair_bytes(candidate), prior_pid=100, prior_pids=pids,
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_RECEIPT_DRIFT"):
+        stage._verify_successor_prepared_receipt(
+            selection, request, receipt, manifest=b"manifest",
+            candidate_unit=stage._private_pair_bytes(candidate),
+            prior_pid=100, prior_pids={**pids, units[1]: 201},
+        )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_PRIOR_PIDS"):
+        stage._successor_prepared_receipt(
+            request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+            prior_pid=100, prior_pids={units[0]: 100},
+        )
+
+
+@pytest.mark.parametrize("case", [
+    "fresh", "first_intent_running", "first_verified", "two_verified",
+    "complete", "intent_unknown", "unrecorded", "identity_drift", "wrong_order",
+    "wrong_direction", "duplicate", "foreign",
+])
+def test_private_member_start_ledger(case):
+    members = (*stage._private_units(), stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit)
+    current = dict.fromkeys(members)
+    events, commands, records = [], [], []
+    identities = {unit: {"pid": 100+i, "ticks": str(i)} for i, unit in enumerate(members)}
+
+    def intent(unit, new=True):
+        return {"phase": "PRIVATE_MEMBER_START_INTENT", "unit": unit, "candidate": new}
+
+    def verified(unit):
+        return {"phase": "PRIVATE_MEMBER_START_VERIFIED", "unit": unit,
+                "candidate": True, "identity": identities[unit]}
+
+    if case in ("first_intent_running", "intent_unknown"):
+        events.append(intent(members[0]))
+        if case == "first_intent_running":
+            current[members[0]] = identities[members[0]]
+    if case in ("first_verified", "two_verified", "complete", "identity_drift", "duplicate"):
+        count = {"two_verified": 2, "complete": 3}.get(case, 1)
+        for unit in members[:count]:
+            events.extend((intent(unit), verified(unit)))
+            current[unit] = identities[unit]
+        if case == "identity_drift":
+            current[members[0]] = {"pid": 999}
+        if case == "duplicate":
+            events.append(intent(members[0]))
+    if case == "unrecorded":
+        current[members[-1]] = identities[members[-1]]
+    if case == "wrong_order":
+        events.append(intent(members[1]))
+    if case == "wrong_direction":
+        events.append(intent(members[0], False))
+    if case == "foreign":
+        events.append(intent("foreign.service"))
+
+    def start(unit):
+        assert current[unit] is None
+        commands.append(unit)
+        current[unit] = identities[unit]
+
+    def run():
+        stage._private_start_members(
+            events, new=True, members=members, observe=current.get, guard=lambda: None,
+            start=start, record=lambda phase, **fields: records.append((phase, fields)),
+        )
+
+    if case in ("intent_unknown", "unrecorded", "identity_drift", "wrong_order",
+                "wrong_direction", "duplicate", "foreign"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_"):
+            run()
+        assert commands == records == []
+    else:
+        run()
+        skip = {"fresh": 0, "first_intent_running": 1, "first_verified": 1,
+                "two_verified": 2, "complete": 3}[case]
+        assert commands == list(members[skip:])
+        assert current == identities
+
+
+@pytest.mark.parametrize("new,phase,selected,stale,blocked", [
+    (True, "STOP_INTENT", 0, True, False),
+    (True, "BINDING_INTENT", 1, True, False),
+    (True, "BINDING_INTENT", 2, True, False),
+    (True, "RELOAD_INTENT", 2, False, False),
+    (False, "STOP_INTENT", 1, True, False),
+    (False, "BINDING_INTENT", 2, True, False),
+    (False, "RELOAD_INTENT", 2, False, False),
+    (True, "STOP_INTENT", 1, True, True),
+    (True, "RELOAD_INTENT", 1, True, True),
+])
+def test_private_continue_stopped_never_repeats_completed_operations(
+    new, phase, selected, stale, blocked,
+):
+    units = stage._private_units()
+    chosen, other = dict.fromkeys(units, b"selected"), dict.fromkeys(units, b"other")
+    current = {u: chosen[u] if i < selected else other[u] for i, u in enumerate(units)}
+    commands, records = [], []
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+
+    def switch():
+        commands.append("binding")
+        current.update(chosen)
+
+    def reload():
+        nonlocal stale
+        commands.append("reload")
+        stale = False
+
+    def manager():
+        assert not stale and current == chosen
+
+    def run():
+        stage._private_continue_stopped(
+            phase=prefix + phase, new=new, stopped=lambda: None, guard=lambda: None,
+            read_bindings=current.copy, chosen=chosen, other=other, switch=switch,
+            reload_needed=lambda: stale, reload=reload, verify_manager=manager,
+            record=lambda p: records.append(p),
+        )
+
+    if blocked:
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_"):
+            run()
+        assert commands == records == []
+    else:
+        run()
+        assert "stop" not in commands
+        assert records[-1] == prefix + "START_INTENT"
+        assert commands.count("binding") == int(selected < 2)
+        assert commands.count("reload") == int(phase != "RELOAD_INTENT")
+
+
+def test_private_continue_stopped_rejects_partial_stop():
+    units = stage._private_units()
+    commands = []
+
+    def stopped():
+        raise RuntimeError("SUCCESSOR_PRIVATE_STOP_UNKNOWN")
+
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_UNKNOWN"):
+        stage._private_continue_stopped(
+            phase="DEPLOY_STOP_INTENT", new=True, stopped=stopped, guard=lambda: None,
+            read_bindings=lambda: dict.fromkeys(units, b"old"),
+            chosen=dict.fromkeys(units, b"new"), other=dict.fromkeys(units, b"old"),
+            switch=lambda: commands.append("binding"), reload_needed=lambda: True,
+            reload=lambda: commands.append("reload"), verify_manager=lambda: None,
+            record=lambda p: commands.append(p),
+        )
+    assert commands == []
+
+
+def test_private_manager_command_requires_exact_effective_argv_and_cwd():
+    raw = (
+        b"[Service]\nWorkingDirectory=/sealed\nExecStart=\n"
+        b"ExecStart=/bin/python -B /sealed/main.py\n"
+    )
+    fields = {"WorkingDirectory": "/sealed",
+              "ExecStart": "{ path=/bin/python ; argv[]=/bin/python -B /sealed/main.py ; }"}
+    assert stage._private_manager_command(raw, fields)
+    assert not stage._private_manager_command(raw, {**fields, "WorkingDirectory": "/other"})
+    assert not stage._private_manager_command(raw, {**fields, "ExecStart": "wrong"})
+
+
+@pytest.mark.parametrize("marker_state,events_suffix,new,expected", [
+    ("old", [], True, (False, False)),
+    ("old", ["intent"], True, (True, False)),
+    ("new", ["intent"], True, (True, False)),
+    ("new", ["intent", "verified"], True, (True, True)),
+    ("old", [], False, (False, False)),
+    ("new", [], True, None),
+    ("old", ["verified"], True, None),
+    ("old", ["intent", "verified"], True, None),
+    ("new", ["intent", "verified"], False, None),
+    ("new", ["intent", "intent"], True, None),
+])
+def test_private_resume_marker_is_exact_and_not_replayed(
+    marker_state, events_suffix, new, expected,
+):
+    baseline, commit = "a" * 40, "b" * 40
+    rows = {"intent": {"phase": "PRIVATE_MARKER_SWITCH_INTENT",
+                        "previous": baseline, "installed": commit},
+            "verified": {"phase": "PRIVATE_MARKER_SWITCH_VERIFIED", "installed": commit}}
+    events = [{"phase": "PRIVATE_DEPENDENCY_STABILITY_PROVEN"}]
+    events.extend(rows[key] for key in events_suffix)
+    marker = baseline if marker_state == "old" else commit
+
+    def check():
+        return stage._private_resume_marker(
+            events, baseline=baseline, commit=commit, marker=marker, new=new,
+        )
+
+    if expected is None:
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_"):
+            check()
+    else:
+        assert check() == expected
+
+
+@pytest.mark.parametrize("scenario", ["start", "marker_intent", "marker_written",
+                                      "marker_verified", "rollback", "binding_drift"])
+def test_private_pair_resume_reconciles_marker_without_service_actions(
+    tmp_path, monkeypatch, scenario,
+):
+    from component_release_runtime import SystemdComponentBindings
+
+    units = stage._private_units()
+    dependent = stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit
+    baseline, commit = "a" * 40, "b" * 40
+    old, root = tmp_path / baseline, tmp_path / commit
+    dependency = tmp_path / ("d" * 64)
+    marker, journal = tmp_path / "marker", tmp_path / "journal"
+    timing = Mock()
+    timing.receipt.return_value = {"profile": "fixed"}
+    accounts = ((stage._TRADING_MAIN, "main"), (stage._TRADING_SUB, "sub"))
+    proof = {"accounts": [list(row) for row in accounts], "timing": timing.receipt(),
+             "neighbors": {"neighbor": {"pid": 10}}, "dependent_identity": "same"}
+    previous = dict.fromkeys(units, b"prior")
+    candidate = dict.fromkeys(units, b"candidate")
+    rollback = scenario == "rollback"
+    bindings = previous.copy() if rollback else candidate.copy()
+    if scenario == "binding_drift":
+        bindings[units[1]] = b"prior"
+    marker.write_text((commit if scenario in ("marker_written", "marker_verified")
+                       else baseline) + "\n")
+    marker.chmod(0o440)
+    history = [{"phase": phase} for phase in (
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+        "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT",
+    )]
+    if rollback:
+        history.extend({"phase": phase} for phase in (
+            "COMPONENT_FAILURE_CAUSE:FAIL", "COMPONENT_FAILURE_RECONCILED",
+            "ROLLBACK_STOP_INTENT", "ROLLBACK_BINDING_INTENT",
+            "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+        ))
+    if scenario.startswith("marker_"):
+        history.extend({"phase": phase} for phase in (
+            "DEPLOY_IDENTITY_VERIFIED", "DEPLOY_SCOPE_VERIFIED",
+            "COMPONENT_RUNTIME_ACCEPTANCE_PENDING", "PRIVATE_DEPENDENCY_STABILITY_PROVEN",
+        ))
+        history.append({"phase": "PRIVATE_MARKER_SWITCH_INTENT",
+                        "previous": baseline, "installed": commit})
+        if scenario == "marker_verified":
+            history.append({"phase": "PRIVATE_MARKER_SWITCH_VERIFIED", "installed": commit})
+    records, writes = [], []
+
+    def ctl(*args):
+        assert args == ("list-jobs", "--no-legend", "--plain")
+        return ""
+
+    def advance(path, prior, selected, gid):
+        assert path == marker and marker.read_text() == prior + "\n" and prior == baseline
+        writes.append(selected)
+        marker.chmod(0o640)
+        marker.write_text(selected + "\n")
+        marker.chmod(0o440)
+
+    def loaded(unit, selected, selected_commit, bundle, *, candidate):
+        assert selected == (old if rollback else root) and candidate is True
+        assert selected_commit == selected.name and bundle == dependency
+        return {"pid": 100 + units.index(unit), "restarts": "0"}
+
+    def stability(**kwargs):
+        assert kwargs["accounts"] == accounts
+        return {"processes": kwargs["verify"](), "seconds": 1}
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_protected", lambda path: path.stat())
+    monkeypatch.setattr(host, "_neighbor_unit", lambda u: {"pid": 10})
+    monkeypatch.setattr(host, "_unit", lambda u: {
+        "ActiveState": "active", "SubState": "running", "MainPID": "200", "NRestarts": "0",
+    })
+    monkeypatch.setattr(host, "_record", lambda path, phase, **kw: records.append(phase))
+    monkeypatch.setattr(host, "_advance_component_marker", advance)
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda owner: ("neighbor", *units))
+    monkeypatch.setattr(stage, "_private_dependency_loaded", loaded)
+    monkeypatch.setattr(stage, "_private_dependency_scope_check", lambda *a: None)
+    monkeypatch.setattr(stage, "_private_dependency_stability", stability)
+    monkeypatch.setattr(SystemdComponentBindings, "_path", staticmethod(Path))
+    monkeypatch.setattr(SystemdComponentBindings, "_read",
+                        staticmethod(lambda path: bindings[path.name]))
+
+    def run():
+        return stage._resume_private_successor(
+            events=history, proof=proof, prior_root=old, root=root,
+            dependency=dependency, previous=previous, candidate=candidate,
+            prepared_pids={units[0]: 1, units[1]: 2}, marker=marker, timing=timing,
+            dependent=dependent, dependent_identity=lambda unit: "same",
+            current_health=lambda scope: {}, verify_checkpoint=lambda: None,
+            journal=journal, gid=marker.stat().st_gid,
+        )
+
+    if scenario == "binding_drift":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_RESUME_BINDING"):
+            run()
+        assert records == writes == []
+        return
+    assert run() == ("COMPONENT_GENERATION_ROLLED_BACK" if rollback
+                     else "COMPONENT_RUNTIME_ACCEPTED")
+    assert records[-1] == ("COMPONENT_ROLLBACK_VERIFIED" if rollback
+                           else "COMPONENT_RUNTIME_ACCEPTED")
+    assert writes == ([commit] if scenario in ("start", "marker_intent") else [])
+    assert records.count("PRIVATE_MARKER_SWITCH_INTENT") == int(scenario == "start")
+    assert marker.read_text() == (baseline if rollback else commit) + "\n"
+
+
+def test_native_resume_requires_exact_terminal_epoch_and_start():
+    row = _native_sample_row()
+    baseline, commit = "a" * 40, "b" * 40
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    terminal = stage._native_sample(row, commit=baseline, now=now)
+    events = [
+        {"phase": "ADMISSION"}, {"phase": "COMPONENT_PREPARED"},
+        {"phase": "DEPLOY_STOP_INTENT"}, {"phase": "NATIVE_RETENTION_TIMER_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_DRAINED"},
+        {"phase": "NATIVE_EPOCH_STOP_INTENT", "epoch": terminal},
+        {"phase": "NATIVE_TERMINAL_GAP_PROVEN", "epoch": terminal,
+         "ended": "2026-12-07T14:00:21+00:00"},
+        {"phase": "DEPLOY_BINDING_INTENT"}, {"phase": "DEPLOY_RELOAD_INTENT"},
+        {"phase": "DEPLOY_START_INTENT"},
+    ]
+    direction, gap, ended, prior, first = stage._native_resume_epoch(
+        events, baseline=baseline, commit=commit,
+    )
+    assert direction and gap == terminal and prior == baseline and first is None
+    assert ended == events[6]["ended"]
+    for invalid in (events[:-1], events[:6] + events[7:],
+                    events + [{"phase": "UNKNOWN_MUTATION"}]):
+        with pytest.raises(RuntimeError, match="RESUME"):
+            stage._native_resume_epoch(invalid, baseline=baseline, commit=commit)
 
 
 def test_native_retry_requires_exact_rolled_back_request_and_backup(tmp_path, monkeypatch):
@@ -1848,6 +2756,206 @@ def test_sealed_successor_derives_exact_prior_and_candidate_closure():
         plan(request)
 
 
+
+def test_registered_scope_owns_exact_23_packages_and_24_processes(monkeypatch):
+    from dataclasses import replace
+
+    scope = stage.registered_component_scope()
+    assert len(scope) == 23
+    assert sum(len(units) for _, units in scope.values()) == 24
+    assert set(scope) == set(stage._OWNERS) | {
+        "MARKET_SOURCE", "ENTRY_OBSERVER", "EXIT", "GATEWAY", "PRIVATE_RUNTIME",
+    }
+    assert scope["PRIVATE_RUNTIME"][1] == (
+        "cripta-private-runtime.service",
+        "cripta-private-runtime@" + stage._TRADING_SUB + ".service",
+    )
+    owner = stage._OWNERS["HEALTH_MONITOR"]
+    with pytest.raises(RuntimeError, match="BIND_NEXT_NEIGHBOR_OWNER"):
+        stage._next_monitor_neighbors(replace(owner, root_name="foreign"))
+    monkeypatch.setitem(stage._OWNERS, "HEALTH_MONITOR",
+                        replace(owner, unit=stage._OWNERS["BYBIT_LATENCY"].unit))
+    with pytest.raises(RuntimeError, match="REGISTERED_OWNER_SCOPE"):
+        stage.registered_component_scope()
+
+
+@pytest.mark.parametrize("component", sorted(
+    set(stage._OWNERS) - stage._TRADING_ENTRY_OWNERS.keys() - stage._RESEARCH_OWNERS
+))
+def test_common_ordinary_successor_supports_first_and_repeated_closure(component):
+    owner = stage._OWNERS[component]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, first, second, main = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+    dependency = stage._COMPONENTS / "dependencies" / ("e" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    unit = stage.owner_binding(owner, template, old_root, dependency)
+    prior = {name: name.encode("ascii") for name in (owner.entry, *owner.local_sources)}
+    target = {**prior, owner.entry: b"first candidate"}
+    for name in stage._SUCCESSOR_ADDITIONAL_SOURCES.get(component, ()):
+        target[name] = name.encode("ascii")
+    again = {**target, owner.entry: b"second candidate"}
+    trees = {baseline: prior, first: target, second: again}
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.script_name), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(prior[owner.entry]),
+        "unit_sha256": stage.dep.digest(unit),
+        "prior_unit_sha256": stage.dep.digest(template), "rollback": "CURRENT_SYSTEM_RESTART",
+        **({"local_sources": {name: stage.dep.digest(prior[name])
+                              for name in owner.local_sources}} if owner.local_sources else {}),
+    })
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[1] == "--is-ancestor"
+            return b""
+        ref, name = args[1].split(":", 1)
+        if name == owner.prior_fixture:
+            # Installed source may predate the management fixture entirely.
+            assert ref == main
+            return template
+        return trees[ref][name]
+
+    def plan(old_commit, new_commit, old_manifest, old_unit, **changes):
+        return stage._ordinary_successor_source_plan(
+            {
+                "component": component, "baseline_commit": old_commit,
+                "source_commit": new_commit, "dependency_digest": dependency.name,
+                "prior_manifest_sha256": stage.dep.digest(old_manifest),
+                "prior_unit_sha256": stage.dep.digest(old_unit), **changes,
+            },
+            reviewed_main=main, git_bytes=git, prior_manifest=old_manifest,
+            prior_unit=old_unit, dependency=dependency,
+        )
+
+    def predecessor(old_commit, new_commit, old_manifest, old_unit):
+        return stage._ordinary_successor_predecessor(
+            {
+                "component": component, "baseline_commit": old_commit,
+                "source_commit": new_commit, "dependency_digest": dependency.name,
+                "prior_manifest_sha256": stage.dep.digest(old_manifest),
+                "prior_unit_sha256": stage.dep.digest(old_unit),
+            },
+            reviewed_main=main, git_bytes=git, prior_manifest=old_manifest,
+            dependency=dependency,
+        )
+
+    prior_owner, prior_root, prior_files, prior_unit = predecessor(
+        baseline, first, manifest, unit,
+    )
+    assert prior_owner == owner and prior_root == old_root and prior_unit == unit
+    assert set(prior_files) == {owner.script_name, *owner.local_sources, "COMPONENT_MANIFEST.json"}
+    assert prior_files[owner.script_name] == prior[owner.entry]
+    if not owner.nested_entry:
+        assert owner.entry not in prior_files
+
+    selected, root, files, candidate = plan(baseline, first, manifest, unit)
+    assert root == old_root.parent / first
+    assert set(files) == {owner.script_name, *selected.local_sources, "COMPONENT_MANIFEST.json"}
+    assert files[owner.script_name] == target[owner.entry]
+    assert str(old_root).encode() not in candidate
+    new_manifest = files["COMPONENT_MANIFEST.json"]
+    assert json.loads(new_manifest)["source_commit"] == first
+    repeated_owner, repeated_root, repeated_files, repeated_unit = predecessor(
+        first, second, new_manifest, candidate,
+    )
+    assert repeated_owner == selected and repeated_root == root
+    assert repeated_files == files and repeated_unit == candidate
+    _, newer_root, newer_files, newer_unit = plan(first, second, new_manifest, candidate)
+    assert newer_root == old_root.parent / second
+    assert newer_files[owner.script_name] == again[owner.entry]
+    assert str(root).encode() not in newer_unit
+    assert json.loads(newer_files["COMPONENT_MANIFEST.json"])["changed_sources"] == [owner.entry]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(first, second, new_manifest, candidate + b" ")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(baseline, first, manifest, unit, component="ENTRY_MAIN")
+    trees[second] = target
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NO_EXECUTABLE_DELTA"):
+        plan(first, second, new_manifest, candidate)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_successor_uses_full_independent_archive_and_commit_marker(component):
+    import io
+    import tarfile
+
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    repo = Path(__file__).resolve().parents[1]
+    baseline, first, second, main = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+    dependency = stage._COMPONENTS / "dependencies" / ("e" * 64)
+    old_root = stage._COMPONENTS / owner.root_name / "releases" / baseline
+    template = (repo / owner.prior_fixture).read_bytes()
+    prior = {"src/bybit_workbench/__init__.py": b"",
+             "src/bybit_workbench/old.py": b"old"}
+    target = {"src/bybit_workbench/__init__.py": b"",
+              "src/bybit_workbench/new.py": b"new"}
+    again = {**target, "src/bybit_workbench/new.py": b"newer"}
+    trees = {baseline: prior, first: target, second: again}
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "archive":
+            assert args[1] == "--format=tar" and args[3:] == ("--", "src")
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                for name, data in trees[args[2]].items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+        ref, name = args[1].split(":", 1)
+        if name == owner.prior_fixture:
+            assert ref == main
+            return template
+        assert name == owner.entry and ref in trees
+        return b"entry script"
+
+    prior_unit = stage.owner_binding(owner, template, old_root, dependency)
+    manifest = stage.dep.canonical({
+        "schema": 1, "component": component, "source_commit": baseline,
+        "entrypoint": str(old_root / owner.script_name), "dependency_digest": dependency.name,
+        "source_sha256": stage.dep.digest(b"entry script"),
+        "unit_sha256": stage.dep.digest(prior_unit),
+        "prior_unit_sha256": stage.dep.digest(template),
+        "rollback": "CURRENT_SYSTEM_RESTART",
+        "local_sources": {name: stage.dep.digest(data) for name, data in prior.items()},
+    })
+
+    def plan(old, new, previous, unit):
+        request = stage.dep.canonical({
+            "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": component,
+            "baseline_commit": old, "source_commit": new, "dependency_digest": dependency.name,
+            "prior_manifest_sha256": stage.dep.digest(previous),
+            "prior_unit_sha256": stage.dep.digest(unit),
+            "prior_binding_main": main, "prior_binding_request_sha256": "f" * 64,
+        })
+        return stage.sealed_successor_plan(
+            request, reviewed_main=main, git_bytes=git,
+            prior_manifest=previous, prior_unit=unit, dependency=dependency,
+        )
+
+    selected, root, files, unit = plan(baseline, first, manifest, prior_unit)
+    assert selected.local_sources == tuple(sorted(target))
+    assert root == old_root.parent / first
+    assert set(files) == {*target, owner.entry, "COMPONENT_MANIFEST.json", "INSTALLED_COMMIT"}
+    assert files["INSTALLED_COMMIT"] == (first + "\n").encode()
+    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == [
+        "src/bybit_workbench/new.py", "src/bybit_workbench/old.py",
+    ]
+    assert b"CRIPTA_RELEASE_COMMIT=" + first.encode() in unit
+    assert (b"BindsTo=cripta-private-runtime@%i.service" in unit) == (component == "ENTRY_SUB")
+    _, new_root, new_files, new_unit = plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
+    assert new_root == old_root.parent / second
+    assert new_files["INSTALLED_COMMIT"] == (second + "\n").encode()
+    assert b"CRIPTA_RELEASE_COMMIT=" + second.encode() in new_unit
+    trees[first] = {**target, "src/bybit_workbench/foreign.py": b"unexpected"}
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
+        plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
+
+
 def test_recovery_successor_imports_only_reviewed_closure(tmp_path):
     owner = stage._NEXT_OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
     from dataclasses import replace
@@ -1925,11 +3033,18 @@ def test_activation_selector_and_preparation_receipt_are_exact():
     assert git.call_args_list[0].args == (
         "merge-base", "--is-ancestor", selection["prepare_commit"], "1" * 40,
     )
-    for bad in ({"component": "ENTRY_SUB"}, {"prepare_commit": "main"},
+    for bad in ({"component": "UNREGISTERED_OWNER"}, {"prepare_commit": "main"},
                 {"prepare_receipt_sha256": "../receipt"}, {"path": "/etc"},
                 {"schema_version": True}, {"operation": "PREPARE_SEALED_SUCCESSOR"}):
         with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
             stage._successor_activation_request(stage.dep.canonical({**selection, **bad}))
+    # Each admitted owner still needs its own reviewed preparation receipt.
+    for other in ("ENTRY_SUB", "JOB_INTAKE", "JOB_RUNNER"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
+            stage._selected_successor_preparation(
+                stage.dep.canonical({**selection, "component": other}),
+                reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
+            )
     stage._verify_successor_prepared_receipt(
         selection, prepared, receipt, manifest=b"manifest", candidate_unit=b"unit",
         prior_pid=123,
@@ -2372,3 +3487,1846 @@ def test_repaired_loaded_management_unit_keeps_exact_protections():
             stage._ws_actor_repair_loaded_unit({**row, **delta}, marker, pid=123)
     with pytest.raises(RuntimeError, match="SUCCESSOR_REPAIR_LOADED_SANDBOX_DRIFT"):
         stage._ws_actor_repair_loaded_unit({**row, "ReadWritePaths": "/"}, marker, pid=123)
+
+
+def test_sealed_private_recovery_observation_uses_verified_bundle(monkeypatch):
+    root = Path("/srv/cripta/components/private_runtime/releases") / ("a" * 40)
+    bundle = Path("/srv/cripta/components/dependencies") / ("b" * 64)
+    run = Mock(return_value=subprocess.CompletedProcess(
+        [], 0, stdout='[{"state":"NOT_VERIFIED"}]', stderr="",
+    ))
+    monkeypatch.setattr(host.subprocess, "run", run)
+    result = host._private_recovery_observation(
+        root, (("account", "connector"),), ((1, 2, 3),), sealed_dependency=bundle,
+    )
+    command = run.call_args.args[0]
+    assert command[command.index(str(bundle / "usr/bin/python")) + 1:][:3] == [
+        "-B", "-S", "-P",
+    ]
+    assert "PYTHONPATH=" + str(root / "src") + ":" + str(
+        bundle / "usr/lib/python3.12/site-packages",
+    ) in command
+    assert result["accounts"] == [{"state": "NOT_VERIFIED"}]
+    assert result["financial_readiness"] == "NOT_CHECKED"
+    assert str(root / ".venv/bin/python") not in command
+
+
+def test_controller_passes_compatibility_gate_without_request_control(monkeypatch, tmp_path):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    adapter = Mock()
+    adapter.bind_dependency.return_value = "COMPONENT_RUNTIME_ACCEPTED"
+    monkeypatch.setattr(host, "_load_dependency_prepare", Mock(return_value=adapter))
+    proof = Mock()
+    host.run_component_release(
+        b'{"schema_version":6}', reviewed_main="a" * 40, git_bytes=Mock(),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock", compatibility_check=proof,
+    )
+    assert adapter.bind_dependency.call_args.kwargs["compatibility_check"] is proof
+
+
+def test_status_request_covers_all_fixed_owners_but_no_arbitrary_scope():
+    owners = stage.registered_component_scope()
+    for component in owners:
+        raw = stage.dep.canonical({
+            "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+            "component": component, "request_commit": "a" * 40, "request_sha256": "b" * 64,
+        })
+        assert stage._component_status_request(raw)["component"] == component
+    for extra in ({"component": "UNKNOWN"}, {"path": "/etc/shadow"}, {"request_commit": "../"}):
+        with pytest.raises(RuntimeError, match="COMPONENT_STATUS_REQUEST"):
+            stage._component_status_request(stage.dep.canonical({
+                **json.loads(raw), **extra,
+            }))
+
+
+def test_status_is_observation_not_activation(tmp_path, monkeypatch):
+    component = "BYBIT_LATENCY"
+    plan = {
+        "schema_version": 6, "operation": "BIND_SEALED_DEPENDENCY",
+        "component": component, "source_commit": "c" * 40,
+        "source_sha256": "d" * 64, "dependency_digest": "e" * 64,
+    }
+    reviewed = stage.dep.canonical(plan)
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": "a" * 40,
+        "request_sha256": stage.dep.digest(reviewed),
+    })
+    unit = stage.registered_component_scope()[component][1][0]
+    monkeypatch.setattr(stage, "_COMPONENTS", tmp_path / "components")
+    monkeypatch.setattr(host, "_unit", Mock(return_value={
+        "Id": unit, "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "NRestarts": "0",
+    }))
+    ctl = Mock(return_value="")
+    monkeypatch.setattr(host, "_ctl", ctl)
+    git = Mock(side_effect=[request, b"", reviewed])
+    result = stage._component_status_locked(
+        request, reviewed_main="f" * 40, git_bytes=git,
+        state_root=tmp_path, backup_root=tmp_path, source_check=Mock(),
+    )
+    assert result["recorded_phase"] == "NOT_STARTED"
+    assert result["runtime_behavior"] == "NOT_CHECKED_HERE"
+    assert result["activation_authority"] is False
+    assert result["units"][unit]["pid"] == 0
+    ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+    assert not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize("case", [
+    "fresh", "one_verified", "two_verified", "all_verified", "pending_stopped",
+    "pending_active", "unrecorded_stop", "changed_pid", "completed_restarted",
+    "wrong_order", "wrong_direction", "foreign", "duplicate", "already_stopped",
+    "failed", "guard_denial", "stop_exception",
+])
+def test_private_member_stop_ledger(new, case):
+    members = (stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit, *stage._private_units())
+    initial = {u: {"pid": i + 100, "ticks": str(i)} for i, u in enumerate(members)}
+    if case == "already_stopped":
+        initial[members[0]] = None
+    if case == "failed":
+        initial[members[0]] = {"pid": 0, "failed": True}
+    current = initial.copy()
+    events, commands, records = [], [], []
+
+    def intent(u):
+        return {"phase": "PRIVATE_MEMBER_STOP_INTENT", "unit": u, "candidate": new,
+                "identity": initial[u]}
+
+    def verified(u):
+        return {"phase": "PRIVATE_MEMBER_STOP_VERIFIED", "unit": u, "candidate": new,
+                "already_stopped": False}
+
+    n = {"one_verified": 1, "two_verified": 2, "all_verified": 3,
+         "completed_restarted": 1, "duplicate": 1}.get(case, 0)
+    for unit in members[:n]:
+        events.extend([intent(unit), verified(unit)])
+        current[unit] = None
+    if case in ("pending_stopped", "pending_active"):
+        events.append(intent(members[0]))
+        if case == "pending_stopped":
+            current[members[0]] = None
+    if case == "unrecorded_stop":
+        current[members[1]] = None
+    if case == "changed_pid":
+        current[members[1]] = {"pid": 999}
+    if case == "completed_restarted":
+        current[members[0]] = initial[members[0]]
+    if case == "wrong_order":
+        events.append(intent(members[1]))
+    if case == "wrong_direction":
+        events.append({**intent(members[0]), "candidate": not new})
+    if case == "foreign":
+        events.append({**intent(members[0]), "unit": "foreign"})
+    if case == "duplicate":
+        events.append(intent(members[0]))
+
+    def stop(unit):
+        commands.append(unit)
+        if case == "stop_exception":
+            raise RuntimeError("stop exception")
+        current[unit] = None
+
+    def guard():
+        if case == "guard_denial":
+            raise RuntimeError("guard denied")
+
+    def run():
+        stage._private_stop_members(
+            events, new=new, members=members, initial=initial, observe=current.get,
+            guard=guard, stop=stop,
+            record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+        )
+
+    if case in ("pending_active", "unrecorded_stop", "changed_pid", "completed_restarted",
+                "wrong_order", "wrong_direction", "foreign", "duplicate", "guard_denial"):
+        with pytest.raises(RuntimeError):
+            run()
+        assert not commands and not records
+    elif case == "stop_exception":
+        with pytest.raises(RuntimeError, match="stop exception"):
+            run()
+        assert commands == [members[0]]
+        assert [r["phase"] for r in records] == ["PRIVATE_MEMBER_STOP_INTENT"]
+        events.extend(records)
+        records.clear()
+        commands.clear()
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_STOP_UNKNOWN"):
+            run()
+        assert not commands and not records
+    else:
+        run()
+        skip = {"pending_stopped": 1, "already_stopped": 1}.get(case, n)
+        assert commands == list(members[skip:])
+        assert all(v is None for v in current.values())
+
+
+@pytest.mark.parametrize("new", [True, False])
+def test_private_stop_window_requires_completed_ledger_before_next_action(new):
+    members = (stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit, *stage._private_units())
+    initial = dict.fromkeys(members)
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    events = [{"phase": prefix + "STOP_INTENT",
+               "stop_snapshot": {"boot_id": "boot", "bindings": {}, "identities": initial}}]
+    assert stage._private_stop_windows(events, protocol=True, members=members)[new][1] == []
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_INCOMPLETE"):
+        stage._private_stop_windows(
+            events + [{"phase": prefix + "BINDING_INTENT"}], protocol=True, members=members,
+        )
+    events += [{"phase": "PRIVATE_MEMBER_STOP_VERIFIED", "unit": unit,
+                "candidate": new, "already_stopped": True} for unit in members]
+    stage._private_stop_windows(
+        events + [{"phase": prefix + "BINDING_INTENT"}], protocol=True, members=members,
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_JOURNAL"):
+        stage._private_stop_windows(events, protocol=False, members=members)
+
+
+def test_private_stop_records_cannot_appear_in_start_window():
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_JOURNAL"):
+        stage._private_resume_start_route([
+            {"phase": "DEPLOY_START_INTENT"},
+            {"phase": "PRIVATE_MEMBER_STOP_INTENT", "candidate": True},
+        ])
+
+@pytest.mark.parametrize("count", range(1, 10))
+def test_native_early_route_accepts_only_exact_forward_prefix(count):
+    phases = [
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+        *stage._NATIVE_EARLY_ACTIONS, "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT",
+    ]
+    events = [{"phase": phase} for phase in phases[:count]]
+    assert stage._native_early_route(events, baseline="a"*40, commit="b"*40) == (
+        True, events[2:],
+    )
+    assert stage._native_early_route(
+        events + [{"phase": "UNREVIEWED"}], baseline="a"*40, commit="b"*40,
+    ) is None
+
+
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize("case", [
+    "before_timer", "timer_stopped", "timer_drained", "source_stopped",
+    "gap_proven", "binding_intent_old", "binding_intent_new",
+    "reload_pending", "reload_done", "timer_unknown", "unrecorded_timer",
+    "stop_unknown", "unrecorded_stop", "gap_drift", "unrecorded_binding",
+    "wrong_reload_binding", "manager_drift", "guard_denied", "stop_exception",
+])
+def test_native_early_reconciliation(case, new):
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    phases = [prefix + "STOP_INTENT", timer_intent, drained, stop_intent, gap,
+              prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"]
+    n = {
+        "before_timer": 1, "timer_stopped": 2, "timer_drained": 3,
+        "source_stopped": 4, "gap_proven": 5,
+        "binding_intent_old": 6, "binding_intent_new": 6,
+        "reload_pending": 7, "reload_done": 7,
+        "timer_unknown": 2, "unrecorded_timer": 1,
+        "stop_unknown": 4, "unrecorded_stop": 3, "gap_drift": 5,
+        "unrecorded_binding": 5, "wrong_reload_binding": 7,
+        "manager_drift": 7, "guard_denied": 1, "stop_exception": 3,
+    }[case]
+    epoch = {"session": "old", "publication": {"id": 1}}
+    terminal = {"session": "old", "publication": {"id": 2}}
+    ended = "2026-12-07T14:00:21+00:00"
+    rows = [{"phase": phase} for phase in phases[:n]]
+    if n >= 4:
+        rows[3].update(epoch=epoch, process="100")
+    if n >= 5:
+        rows[4].update(epoch=terminal, ended=ended)
+    active_timer = n < 2 or case == "timer_unknown"
+    if case == "unrecorded_timer":
+        active_timer = False
+    worker_drained = n >= 3
+    active_source = n < 4 or case == "stop_unknown"
+    if case == "unrecorded_stop":
+        active_source = False
+    disk = b"new" if case in ("binding_intent_new", "reload_pending", "reload_done",
+                             "unrecorded_binding", "manager_drift") else b"old"
+    stale = case != "reload_done"
+    commands, records = [], []
+
+    def record(phase, **fields):
+        records.append({"phase": phase, **fields})
+
+    def guard():
+        if case == "guard_denied":
+            raise RuntimeError("guard")
+
+    def running():
+        assert active_source
+        return {"pid": 100}, epoch
+
+    def drain(expected_active):
+        nonlocal active_timer, worker_drained
+        assert active_timer is expected_active
+        if active_timer:
+            record(timer_intent)
+            commands.append("timer_stop")
+            active_timer = False
+        worker_drained = True
+        record(drained)
+
+    def verify_drained():
+        assert worker_drained and not active_timer
+
+    def stop():
+        nonlocal active_source
+        assert active_source
+        commands.append("source_stop")
+        if case == "stop_exception":
+            raise RuntimeError("stop failed")
+        active_source = False
+
+    def prove_gap(before):
+        assert not active_source and worker_drained and before == epoch
+        return ({"different": True} if case == "gap_drift" else terminal), ended
+
+    def switch():
+        nonlocal disk
+        assert not active_source
+        commands.append("binding")
+        disk = b"new"
+
+    def reload():
+        nonlocal stale
+        commands.append("reload")
+        stale = False
+
+    def manager():
+        assert not stale and disk == b"new" and case != "manager_drift"
+
+    def start():
+        assert not active_source
+        commands.append("source_start")
+
+    def run():
+        stage._native_continue_early(
+            rows, new=new, guard=guard, running=running,
+            timer_active=lambda: active_timer, drain=drain, verify_drained=verify_drained,
+            stop=stop, prove_gap=prove_gap, read_binding=lambda: disk, chosen=b"new",
+            other=b"old", switch=switch, reload_needed=lambda: stale, reload=reload,
+            verify_manager=manager, start=start, record=record,
+        )
+
+    if case in ("timer_unknown", "unrecorded_timer", "stop_unknown", "unrecorded_stop",
+                "gap_drift", "unrecorded_binding", "wrong_reload_binding",
+                "manager_drift", "guard_denied", "stop_exception"):
+        with pytest.raises((RuntimeError, AssertionError)):
+            run()
+        assert "source_start" not in commands
+        if case == "stop_exception":
+            assert commands == ["source_stop"]
+            assert records[-1]["phase"] == stop_intent
+            rows.extend(records)
+            commands.clear()
+            records.clear()
+            with pytest.raises(AssertionError):
+                run()
+            assert not commands and not records
+        elif case == "manager_drift":
+            assert commands == ["reload"]
+        else:
+            assert not commands
+        return
+
+    run()
+    assert commands.count("timer_stop") == int(n == 1)
+    assert commands.count("source_stop") == int(n < 4)
+    assert commands.count("binding") == int(n < 6 or case == "binding_intent_old")
+    assert commands.count("reload") == int(case != "reload_done")
+    assert commands[-1] == "source_start"
+    assert records[-1]["phase"] == prefix + "START_INTENT"
+
+
+def test_native_retention_reconciliation_refuses_second_timer_stop(monkeypatch):
+    calls = []
+    monkeypatch.setattr(stage, "_native_retention_read",
+                        lambda: ({}, {"ActiveState": "active"}, {}))
+    monkeypatch.setattr(host, "_ctl", lambda *args: calls.append(args))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NATIVE_EARLY_TIMER_UNKNOWN"):
+        stage._native_retention_drain(lambda *a, **k: calls.append(a),
+                                      deadline=0, expected_active=False)
+    assert calls == []
+
+
+def test_native_early_rollback_from_recorded_stopped_epoch():
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    epoch, terminal = {"session": "candidate"}, {"session": "candidate", "last": 2}
+    rows = [
+        {"phase": "ROLLBACK_STOP_INTENT"}, {"phase": timer_intent}, {"phase": drained},
+        {"phase": stop_intent, "epoch": epoch, "process": "200"},
+        {"phase": gap, "epoch": terminal, "ended": "ended"},
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    calls, records = [], []
+
+    def forbidden(*args):
+        pytest.fail("completed STOP/binding/reload must not be repeated")
+
+    stage._native_continue_early(
+        rows, new=False, guard=lambda: None, running=forbidden, timer_active=forbidden,
+        drain=forbidden, verify_drained=lambda: None, stop=forbidden,
+        prove_gap=lambda e: (terminal, "ended"), read_binding=lambda: b"prior",
+        chosen=b"prior", other=b"candidate", switch=forbidden, reload_needed=lambda: False,
+        reload=forbidden, verify_manager=lambda: None, start=lambda: calls.append("start"),
+        record=lambda phase, **fields: records.append(phase),
+    )
+    assert records == ["ROLLBACK_START_INTENT"] and calls == ["start"]
+
+def _native_rollback_forward_events():
+    baseline, commit = "a" * 40, "b" * 40
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    epoch = stage._native_sample(row, commit=baseline, now=now)
+    ended = "2026-12-07T14:00:21+00:00"
+    events = [
+        {"phase": "ADMISSION"}, {"phase": "COMPONENT_PREPARED"},
+        {"phase": "DEPLOY_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_TIMER_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_DRAINED"},
+        {"phase": "NATIVE_EPOCH_STOP_INTENT", "epoch": epoch, "process": "100"},
+        {"phase": "NATIVE_TERMINAL_GAP_PROVEN", "epoch": epoch, "ended": ended},
+        {"phase": "DEPLOY_BINDING_INTENT"}, {"phase": "DEPLOY_RELOAD_INTENT"},
+    ]
+    return baseline, commit, epoch, ended, events
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_native_rollback_reuses_forward_gap_route(count):
+    baseline, commit, epoch, ended, events = _native_rollback_forward_events()
+    snapshot = {"kind": "STOPPED", "epoch": epoch, "ended": ended,
+                "binding_sha256": stage.dep.digest(b"prior")}
+    tail = [
+        {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": snapshot},
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    events.extend([{"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"}, *tail[:count]])
+    assert stage._native_early_route(events, baseline=baseline, commit=commit) == (
+        False, tail[:count],
+    )
+    if count == 3:
+        assert stage._native_early_route(
+            events + [{"phase": "ROLLBACK_START_INTENT"}], baseline=baseline, commit=commit,
+        ) is None
+        assert stage._native_resume_epoch(
+            events + [{"phase": "ROLLBACK_START_INTENT"}], baseline=baseline, commit=commit,
+        )[:4] == (False, epoch, ended, baseline)
+
+
+@pytest.mark.parametrize("count", range(1, 8))
+def test_native_running_rollback_route_starts_before_timer_stop(count):
+    baseline, commit, _, _, events = _native_rollback_forward_events()
+    events.extend([{"phase": "DEPLOY_START_INTENT"},
+                   {"phase": "DEPLOY_IDENTITY_VERIFIED"},
+                   {"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"}])
+    tail = [
+        {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": {"kind": "RUNNING"}},
+        *({"phase": p} for p in stage._NATIVE_EARLY_ACTIONS),
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    assert stage._native_early_route(
+        events + tail[:count], baseline=baseline, commit=commit,
+    ) == (False, tail[:count])
+
+
+@pytest.mark.parametrize("initial", [b"prior", b"candidate"])
+def test_native_reused_stop_rollback_uses_exact_initial_binding(initial):
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    rows = [
+        {"phase": "ROLLBACK_STOP_INTENT"}, {"phase": timer_intent}, {"phase": drained},
+        {"phase": stop_intent, "epoch": {"session": "old"}},
+        {"phase": gap, "epoch": {"session": "old"}, "ended": "ended"},
+    ]
+    disk, calls = initial, []
+
+    def forbidden(*args):
+        pytest.fail("prior physical STOP must not be repeated")
+
+    def switch():
+        nonlocal disk
+        calls.append("binding")
+        disk = b"prior"
+
+    stage._native_continue_early(
+        rows, new=False, guard=lambda: None, running=forbidden, timer_active=forbidden,
+        drain=forbidden, verify_drained=lambda: None, stop=forbidden,
+        prove_gap=lambda epoch: (epoch, "ended"), read_binding=lambda: disk,
+        chosen=b"prior", other=b"candidate", initial_binding=initial, switch=switch,
+        reload_needed=lambda: False, reload=forbidden, verify_manager=lambda: None,
+        start=lambda: calls.append("start"), record=lambda *a, **k: None,
+    )
+    assert calls == (["binding"] if initial == b"candidate" else []) + ["start"]
+
+
+@pytest.mark.parametrize("drift", ["none", "foreign_binding", "active_writer", "foreign_epoch"])
+def test_native_reused_stop_rollback_adapter(monkeypatch, tmp_path, drift):
+    import component_release_runtime as runtime
+
+    boot = stage.Path("/proc/sys/kernel/random/boot_id")
+    if not boot.exists():
+        pytest.skip("Linux boot identity")
+    baseline, commit, epoch, ended, events = _native_rollback_forward_events()
+    prior = b"[Service]\nWorkingDirectory=/prior\nExecStart=/bin/python /prior/source.py\n"
+    candidate = prior.replace(b"/prior", b"/candidate")
+    snapshot = {"kind": "STOPPED", "epoch": epoch, "ended": ended,
+                "binding_sha256": stage.dep.digest(prior)}
+    events.extend([{"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"},
+                   {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": snapshot}])
+    route = stage._native_early_route(events, baseline=baseline, commit=commit)
+    assert route is not None
+    new, rows = route
+    owner = stage.BindingOwner("MARKET_SOURCE", stage._NATIVE_UNIT, "market_source",
+                               stage._NATIVE_ENTRY, "", None)
+    timing = Mock()
+    timing.receipt.return_value = {"test": True}
+    proof = {
+        "native_early_protocol": 1, "migrations": "NONE",
+        "neighbors": {"neighbor.service": {"identity": "unchanged"}},
+        "timing": timing.receipt(), "prior_process": {"pid": 100}, "prior_epoch": epoch,
+        "boot_id": boot.read_text().strip(),
+    }
+    source, timer, job = _native_retention_fields()
+    timer = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    row = _native_sample_row()
+    db = {
+        "active_count": 0, "locks": int(drift == "active_writer"), "active": None,
+        "previous": {**row["active"], "state": "GAP", "ended": ended},
+        "previous_cursors": row["cursors"], "previous_publication": row["publication"],
+    }
+    if drift == "foreign_epoch":
+        db["previous"]["session"] = "2" * 32
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda owner: ("neighbor.service",))
+    monkeypatch.setattr(host, "_neighbor_unit", lambda unit: proof["neighbors"][unit])
+    monkeypatch.setattr(stage, "_native_retention_read", lambda: (source, timer, job))
+    monkeypatch.setattr(stage, "_native_db", lambda *a, **k: db)
+    monkeypatch.setattr(
+        stage, "_unit_file", lambda path: b"foreign" if drift == "foreign_binding" else prior,
+    )
+    monkeypatch.setattr(host, "_unit", lambda unit: {
+        "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+        "FragmentPath": str(owner.unit_path), "DropInPaths": "",
+        "WorkingDirectory": "/prior",
+        "ExecStart": ("{ path=/bin/python ; argv[]=/bin/python /prior/source.py ; "
+                      "ignore_errors=no ; }"),
+    })
+    commands = []
+
+    def ctl(*args):
+        commands.append(args)
+        if args[0] == "list-jobs":
+            return ""
+        if args[-1] == "--value":
+            return "no"
+        if args[-1] == "LoadState":
+            return "User=cripta\nGroup=cripta\nLoadState=loaded\n"
+        pytest.fail("unexpected systemd command")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_record", Mock())
+    io = Mock()
+    monkeypatch.setattr(runtime, "FullUnitComponentBindings", Mock(return_value=io))
+    loaded = Mock(return_value={"pid": 101})
+    checkpoint = Mock()
+
+    def run():
+        stage._resume_native_early(
+            events=events, proof=proof, new=new, rows=rows, baseline=baseline, commit=commit,
+            dependency=tmp_path, prior=prior, candidate=candidate, owner=owner,
+            loaded_binding=loaded, verify_checkpoint=checkpoint,
+            journal=tmp_path / "journal", timing=timing,
+        )
+
+    if drift != "none":
+        with pytest.raises(RuntimeError):
+            run()
+        io.start_owned.assert_not_called()
+        io.switch.assert_not_called()
+        return
+    run()
+    io.start_owned.assert_called_once_with(candidate=False)
+    io.switch.assert_not_called()
+    io.reload.assert_not_called()
+    assert [row["phase"] for row in events[-3:]] == [
+        "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+    ]
+    assert all(call[0] in ("list-jobs", "show") for call in commands)
+
+def _exit_window_fixture(new=True, stopped=False):
+    prior, candidate = b"prior", b"candidate"
+    before, after = (prior, candidate) if new else (candidate, prior)
+    process = None if stopped else {"pid": 100, "pid_start_ticks": 10}
+    identity = {"pid": 200, "pid_start_ticks": 20}
+    prefix = stage._exit_window_prefix(new)
+    snapshot = {"process": process, "binding_sha256": stage.dep.digest(before)}
+    rows = [{"phase": prefix + "STOP_INTENT", "snapshot": snapshot}]
+    if not stopped:
+        rows.append({"phase": prefix + "STOP_COMMAND_INTENT"})
+    rows.extend({"phase": prefix + p} for p in (
+        "STOP_PROVEN", "BINDING_INTENT", "RELOAD_INTENT", "START_INTENT",
+    ))
+    rows.append({"phase": prefix + "START_PROVEN", "process": identity})
+    return prior, candidate, before, after, process, identity, rows
+
+
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize("count", range(1, 8))
+def test_exit_resume_every_durable_boundary(new, count):
+    prior, candidate, before, after, process, identity, full = _exit_window_fixture(new)
+    rows = full[:count]
+    active = count == 1 or count >= 6
+    disk = after if count >= 4 else before
+    stale = count < 5
+    calls, records = [], []
+
+    def running(selected):
+        assert active
+        assert selected == (new if count >= 6 or "start" in calls else not new)
+        return identity if count >= 6 or "start" in calls else process
+
+    def stopped():
+        assert not active
+
+    def stop():
+        nonlocal active
+        assert active
+        calls.append("stop")
+        active = False
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert not active and disk == expected
+        calls.append("switch")
+        disk = desired
+
+    def reload():
+        nonlocal stale
+        calls.append("reload")
+        stale = False
+
+    def manager(selected):
+        assert disk == (candidate if selected else prior)
+
+    def start():
+        nonlocal active
+        assert not active and not stale and disk == after
+        calls.append("start")
+        active = True
+
+    result = stage._exit_continue_window(
+        rows, new=new, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=running, stopped=stopped, stop=stop, switch=switch,
+        reload_needed=lambda: stale, reload=reload, manager=manager, start=start,
+        record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+    )
+    assert result == identity
+    assert calls.count("stop") == int(count == 1)
+    assert calls.count("switch") == int(count < 4)
+    assert calls.count("reload") == int(count < 5)
+    assert calls.count("start") == int(count < 6)
+    stage._exit_window(rows + records, new=new, prior=prior, candidate=candidate)
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_exit_resume_pending_cas(written):
+    prior, candidate, before, after, _, identity, full = _exit_window_fixture()
+    disk = after if written else before
+    calls = []
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert expected == disk
+        disk = desired
+        calls.append("switch")
+
+    def forbidden():
+        pytest.fail("STOP must not be repeated")
+
+    assert stage._exit_continue_window(
+        full[:4], new=True, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=lambda _: identity, stopped=lambda: None,
+        stop=forbidden, switch=switch, reload_needed=lambda: True,
+        reload=lambda: calls.append("reload"), manager=lambda _: None,
+        start=lambda: calls.append("start"), record=lambda *a, **k: None,
+    ) == identity
+    assert calls == ([] if written else ["switch"]) + ["reload", "start"]
+
+
+@pytest.mark.parametrize("fault", [
+    "stop_unknown", "start_unknown", "foreign_binding", "unrecorded_binding",
+    "verified_binding_drift", "process_drift", "guard_drift", "manager_drift",
+    "wrong_order", "start_proof_drift",
+])
+def test_exit_resume_rejects_ambiguous_or_drifted_state(fault):
+    prior, candidate, before, after, process, identity, full = _exit_window_fixture()
+    count = {"stop_unknown": 2, "start_unknown": 6, "foreign_binding": 3,
+             "unrecorded_binding": 3, "verified_binding_drift": 5,
+             "process_drift": 1, "guard_drift": 1, "manager_drift": 5,
+             "wrong_order": 3, "start_proof_drift": 7}[fault]
+    rows = full[:count]
+    if fault == "wrong_order":
+        rows[-1] = {"phase": "SUCCESSOR_RELOAD_INTENT"}
+    disk = after if count >= 5 else before
+    if fault == "foreign_binding":
+        disk = b"foreign"
+    elif fault == "unrecorded_binding":
+        disk = after
+    elif fault == "verified_binding_drift":
+        disk = before
+    calls = []
+
+    def guard():
+        if fault == "guard_drift":
+            raise RuntimeError("neighbor changed")
+
+    def stopped():
+        if fault == "stop_unknown":
+            raise RuntimeError("STOP outcome unknown")
+
+    def running(new):
+        if fault == "start_unknown":
+            raise RuntimeError("no selected live process")
+        if fault in ("process_drift", "start_proof_drift"):
+            return {"pid": 999}
+        return identity if new else process
+
+    def manager(new):
+        if fault == "manager_drift":
+            raise RuntimeError("manager drift")
+
+    with pytest.raises(RuntimeError):
+        stage._exit_continue_window(
+            rows, new=True, prior=prior, candidate=candidate, guard=guard,
+            disk=lambda: disk, running=running, stopped=stopped,
+            stop=lambda: calls.append("stop"), switch=lambda *a: calls.append("switch"),
+            reload_needed=lambda: False, reload=lambda: calls.append("reload"),
+            manager=manager, start=lambda: calls.append("start"), record=lambda *a, **k: None,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("count", range(1, 7))
+def test_exit_rollback_reuses_stopped_predecessor(count):
+    prior, candidate, _, _, _, identity, full = _exit_window_fixture(False, stopped=True)
+    rows = full[:count]
+    disk = prior if count >= 3 else candidate
+    calls = []
+
+    def forbidden():
+        pytest.fail("already stopped predecessor cannot receive another STOP")
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert disk == expected
+        disk = desired
+        calls.append("switch")
+
+    result = stage._exit_continue_window(
+        rows, new=False, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=lambda _: identity, stopped=lambda: None,
+        stop=forbidden, switch=switch, reload_needed=lambda: False, reload=forbidden,
+        manager=lambda _: None, start=lambda: calls.append("start"),
+        record=lambda *a, **k: None,
+    )
+    assert result == identity
+    assert calls == (["switch"] if count < 3 else []) + (["start"] if count < 5 else [])
+
+
+@pytest.mark.parametrize("cut", [3, 4, 5, 7])
+def test_exit_recovery_route_binds_rollback_to_forward_history(cut):
+    prior, candidate, _, _, process, identity, full = _exit_window_fixture()
+    header = [{"phase": "SUCCESSOR_ADMISSION"}]
+    forward = full[:cut]
+    rollback = {"process": identity if cut == 7 else None,
+                "binding_sha256": stage.dep.digest(candidate if cut >= 4 else prior)}
+    failure = {"phase": "SUCCESSOR_FORWARD_FAILED", "rollback_snapshot": rollback}
+    assert stage._exit_recovery_route(
+        header + forward, prior=prior, candidate=candidate, prior_identity=process,
+    ) == (True, forward, full[0]["snapshot"])
+    assert stage._exit_recovery_route(
+        header + forward + [failure], prior=prior, candidate=candidate, prior_identity=process,
+    ) == (False, [], rollback)
+    tail = [{"phase": "SUCCESSOR_ROLLBACK_STOP_INTENT", "snapshot": rollback}]
+    assert stage._exit_recovery_route(
+        header + forward + [failure] + tail,
+        prior=prior, candidate=candidate, prior_identity=process,
+    ) == (False, tail, rollback)
+    tail[0] = {**tail[0], "snapshot": {"process": None, "binding_sha256": "foreign"}}
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            header + forward + [failure] + tail,
+            prior=prior, candidate=candidate, prior_identity=process,
+        )
+
+
+@pytest.mark.parametrize("cut", [1, 2, 6])
+def test_exit_recovery_route_never_replays_unknown_command_as_rollback(cut):
+    prior, candidate, _, _, process, _, full = _exit_window_fixture()
+    events = [{"phase": "SUCCESSOR_ADMISSION"}, *full[:cut],
+              {"phase": "SUCCESSOR_FORWARD_FAILED",
+               "rollback_snapshot": {"process": None, "binding_sha256": stage.dep.digest(prior)}}]
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            events, prior=prior, candidate=candidate, prior_identity=process,
+        )
+
+
+def test_exit_pending_behavior_requires_same_start_proof():
+    prior, candidate, _, _, process, identity, full = _exit_window_fixture()
+    pending = {"phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING", "evidence": {"process": identity}}
+    terminal = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "evidence": {"process": identity}}
+    header = [{"phase": "SUCCESSOR_ADMISSION"}]
+    assert stage._exit_recovery_route(
+        header + full + [pending, pending, terminal],
+        prior=prior, candidate=candidate, prior_identity=process,
+    )[0] is True
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            header + full + [{**pending, "evidence": {"process": process}}],
+            prior=prior, candidate=candidate, prior_identity=process,
+        )
+
+@pytest.mark.parametrize(("component", "prefix"), [
+    ("EXIT", "exit-successor-"),
+    ("ENTRY_OBSERVER", "observer-recovery-"),
+    ("GATEWAY", "successor-activation-"),
+])
+def test_component_status_uses_owner_activation_journal(tmp_path, monkeypatch, component, prefix):
+    activation = stage.dep.canonical({"operation": "ACTIVATE_SEALED_SUCCESSOR"})
+    key = stage.dep.digest(activation)
+    revision = "a" * 40
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": revision, "request_sha256": key,
+    })
+    monkeypatch.setattr(stage, "_selected_successor_preparation", lambda *a, **k: ({}, b"plan"))
+    monkeypatch.setattr(stage, "_successor_request",
+                        lambda _: {"component": component, "source_commit": "b" * 40})
+    monkeypatch.setattr(stage, "_COMPONENTS", tmp_path / "components")
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    unit = stage.registered_component_scope()[component][1][0]
+    monkeypatch.setattr(host, "_unit", lambda _: {
+        "Id": unit, "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "NRestarts": "0",
+    })
+    ctl = Mock(return_value="")
+    monkeypatch.setattr(host, "_ctl", ctl)
+    journal = tmp_path / (prefix + key + ".jsonl")
+    content = b"\n".join(stage.dep.canonical(row) for row in [
+        {"phase": "ADMISSION", "reviewed_main": revision, "request_sha256": key},
+        {"phase": "OWNER_BINDING_INTENT"},
+    ]) + b"\n"
+    journal.write_bytes(content)
+    (tmp_path / (prefix + key)).mkdir()
+    result = stage._component_status_locked(
+        request, reviewed_main="f" * 40, git_bytes=Mock(side_effect=[request, b"", activation]),
+        state_root=tmp_path, backup_root=tmp_path, source_check=Mock(),
+    )
+    assert result["recorded_phase"] == "OWNER_BINDING_INTENT"
+    assert result["journal_sha256"] == stage.dep.digest(content)
+    assert result["backup_present"] and not result["activation_authority"]
+    ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+
+
+@pytest.mark.parametrize("boundary", [
+    "stop", "switch", "reload", "start", "neighbor_drift", "rollback", "pending",
+])
+def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, monkeypatch, boundary):
+    from types import SimpleNamespace
+
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    if not boot.exists():
+        pytest.skip("Linux boot identity")
+    raw, prepared = b"activation", b"preparation"
+    old, root = tmp_path / ("a" * 40), tmp_path / ("b" * 40)
+    dependency = tmp_path / ("c" * 64)
+    prior, candidate = b"prior", b"candidate"
+    manifest = stage.dep.canonical({"source_sha256": "d" * 64})
+    files = {"COMPONENT_MANIFEST.json": manifest}
+    prior_plan = {"source_commit": old.name}
+    adapter = Mock()
+    monkeypatch.setattr(stage, "_exit_successor_inputs", lambda *a, **k: (
+        adapter, prior_plan, old, prior, root, files, candidate,
+    ))
+    monkeypatch.setattr(stage, "_verify_successor_prepared_receipt", Mock())
+    monkeypatch.setattr(stage, "_sealed_successor_files", Mock())
+    (tmp_path / ("successor-" + stage.dep.digest(prepared) + ".json")).write_bytes(
+        b'{"prior_pid":100}',
+    )
+    state = {"active": True, "disk": prior, "manager": prior, "pid": 100,
+             "neighbor": 700, "failed_once": False}
+    calls = []
+
+    def crash(action):
+        if action == boundary and not state["failed_once"]:
+            state["failed_once"] = True
+            raise KeyboardInterrupt("test crash")
+        if action == "switch" and boundary == "rollback" and not state["failed_once"]:
+            state["failed_once"] = True
+            raise RuntimeError("test failure after CAS")
+        if action == "stop" and boundary == "neighbor_drift" and not state["failed_once"]:
+            state["failed_once"] = True
+            raise KeyboardInterrupt("test crash before neighbor drift")
+
+    def identity():
+        return {"pid": state["pid"], "n_restarts": int(state["pid"] == 100),
+                "pid_start_ticks": state["pid"] * 10}
+
+    def loaded(plan, dep, *, new, expected_restarts=0):
+        assert new
+        assert state["active"]
+        assert state["disk"] == (candidate if plan["source_commit"] == root.name else prior)
+        assert identity()["n_restarts"] == expected_restarts
+        return identity()
+
+    adapter.loaded.side_effect = loaded
+    pending = [boundary == "pending"]
+
+    def accept(plan, dep, *, new, started, check_unit, check_neighbors):
+        assert check_unit()
+        check_neighbors()
+        deferred = pending.pop(0) if pending else False
+        return {"pid": state["pid"], "runtime_behavior_verified": not deferred}
+
+    adapter.accept.side_effect = accept
+
+    def unit_fields():
+        return {"MainPID": str(state["pid"]) if state["active"] else "0",
+                "NRestarts": str(int(state["pid"] == 100 and state["active"])),
+                "ActiveState": "active" if state["active"] else "inactive",
+                "SubState": "running" if state["active"] else "dead",
+                "NeedDaemonReload": "yes" if state["disk"] != state["manager"] else "no",
+                "FragmentPath": str(stage._EXIT_OWNER.unit_path)}
+
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: unit_fields())
+    monkeypatch.setattr(stage, "_unit_file", lambda _: state["disk"])
+    monkeypatch.setattr(host, "_unit", lambda _: unit_fields())
+    monkeypatch.setattr(host, "_neighbors", lambda *a: {"pid": state["neighbor"]})
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda _: ("neighbor.service",))
+    monkeypatch.setattr(host, "_neighbor_unit", lambda _: {"pid": state["neighbor"]})
+    import component_release_runtime as runtime
+
+    monkeypatch.setattr(runtime, "_full_unit_manager_matches",
+                        lambda fields, desired: state["manager"] == desired)
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        if args[0] == "show":
+            return "LoadState=loaded\nUnitFileState=enabled\nJob=\n"
+        if args[0] == "stop":
+            assert state["active"]
+            calls.append("stop")
+            state["active"] = False
+            crash("stop")
+        elif args[0] == "daemon-reload":
+            assert not state["active"]
+            calls.append("reload")
+            state["manager"] = state["disk"]
+            crash("reload")
+        elif args[0] == "start":
+            assert not state["active"] and state["manager"] == state["disk"]
+            calls.append("start")
+            state["active"] = True
+            state["pid"] += 100
+            crash("start")
+        else:
+            pytest.fail("unexpected systemd operation")
+        return ""
+
+    def switch(owner, expected, desired):
+        assert not state["active"] and state["disk"] == expected
+        calls.append("switch")
+        state["disk"] = desired
+        crash("switch")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(stage, "_binding_replace", switch)
+    monkeypatch.setattr(host, "_fresh_backup", lambda: {"state": "verified"})
+    monkeypatch.setattr(host, "_syncdir", lambda _: None)
+    monkeypatch.setattr(host, "_write", lambda path, data, *a: path.write_bytes(data))
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: SimpleNamespace(
+        st_gid=0, st_mode=0o600, st_size=path.stat().st_size,
+    ))
+
+    def record(path, phase, **fields):
+        with path.open("ab") as handle:
+            handle.write(stage.dep.canonical({"phase": phase, **fields}) + b"\n")
+
+    monkeypatch.setattr(host, "_record", record)
+
+    def run():
+        return stage._activate_exit_successor_locked(
+            raw, {}, prepared, reviewed_main="f" * 40, git_bytes=lambda *a: raw,
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            dependency=dependency,
+        )
+
+    if boundary == "rollback":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+            run()
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert calls == ["stop", "switch", "switch", "start"]
+        assert state["disk"] == prior and state["active"]
+    elif boundary == "pending":
+        assert run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert calls == ["stop", "switch", "reload", "start"]
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        if boundary == "neighbor_drift":
+            state["neighbor"] = 701
+            with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_NEIGHBOR_DRIFT"):
+                run()
+            assert calls == ["stop"]
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert calls == ["stop", "switch", "reload", "start"]
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+            assert calls == ["stop", "switch", "reload", "start"]
+
+@pytest.mark.parametrize("lost_step", ["stop", "verify_stopped", "start"])
+def test_schema_successor_does_not_rollback_unknown_systemd_transition(lost_step):
+    trace, hooks = _switch_hooks()
+    original = hooks[lost_step]
+
+    def lose_response():
+        original()
+        raise TimeoutError(lost_step)
+
+    hooks[lost_step] = lose_response
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RECONCILIATION_REQUIRED"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.count(("stop",)) == 1
+    assert ("record", "SUCCESSOR_ROLLBACK_STOP_INTENT") not in trace
+    assert ("schema", "reverse") not in trace
+    assert ("select", False) not in trace
+    assert trace.count(("start",)) == (1 if lost_step == "start" else 0)
+    assert trace[-1] == ("record", "SUCCESSOR_RECONCILIATION_REQUIRED")
+
+def _ws_resume_event(phase, operation=None, sha=None, **extra):
+    return {"phase": phase, **({"operation": operation, "sql_sha256": sha,
+                               "actor": "postgres"} if operation else {}), **extra}
+
+
+def _ws_resume_history():
+    return [
+        {"phase": "SUCCESSOR_ADMISSION", "ws_resume_protocol": 1},
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_prior", "p"),
+        _ws_resume_event("SCHEMA_READ_VERIFIED", "check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_STOP_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "apply", "a"),
+    ]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_resume_phase_prefix(committed, cut):
+    events = _ws_resume_history()
+    if committed:
+        events.append(_ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"))
+    else:
+        events.extend([
+            _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "apply", "a", reason="TimeoutExpired"),
+            _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+            _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED", reason="SCHEMA_OUTCOME_UNKNOWN"),
+        ])
+    events.extend([_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+                   _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t")])
+    route = ["SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT"]
+    events.extend(_ws_resume_event(phase) for phase in route[:cut])
+    assert stage._ws_resume_phases(
+        events, prior_sha="p", apply_sha="a", target_sha="t",
+    ) == route[:cut]
+
+
+@pytest.mark.parametrize("tail", [
+    [_ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "apply", "a",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "wrong")],
+    [_ws_resume_event("SUCCESSOR_BINDING_INTENT")],
+    [_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+     _ws_resume_event("SCHEMA_READ_FAILED", "check_target", "t",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+     _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t"),
+     _ws_resume_event("SUCCESSOR_ROLLBACK_STOP_INTENT")],
+])
+def test_ws_resume_rejects_denial_drift_and_rollback(tail):
+    with pytest.raises(RuntimeError, match="WS_RESUME"):
+        stage._ws_resume_phases(
+            _ws_resume_history() + tail, prior_sha="p", apply_sha="a", target_sha="t",
+        )
+
+
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_resume_continues_without_replaying_mutations(cut):
+    route = ["SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT"]
+    trace = []
+    state = {"disk": b"new" if cut >= 1 else b"old", "reload": cut < 2, "running": cut == 3}
+
+    def switch(before, after):
+        assert state["disk"] == before
+        state["disk"] = after
+        trace.append("switch")
+
+    def reload():
+        state["reload"] = False
+        trace.append("reload")
+
+    def start():
+        assert not state["running"]
+        state["running"] = True
+        trace.append("start")
+
+    def stopped():
+        assert not state["running"]
+
+    def manager():
+        assert state["disk"] == b"new" and not state["reload"]
+
+    def running():
+        assert state["running"]
+        return 42
+
+    assert stage._ws_continue_forward(
+        route[:cut], prior=b"old", candidate=b"new", guard=lambda: None,
+        verify_target=lambda: trace.append("read_target"), stopped=stopped,
+        disk=lambda: state["disk"], switch=switch, reload_needed=lambda: state["reload"],
+        reload=reload, manager=manager, start=start, running=running,
+        fresh_backup=lambda: trace.append("backup"),
+        record=lambda phase: trace.append(phase),
+    ) == 42
+    assert trace[0] == "read_target"
+    assert trace.count("switch") == (1 if cut == 0 else 0)
+    assert trace.count("reload") == (1 if cut < 2 else 0)
+    assert trace.count("start") == (1 if cut < 3 else 0)
+
+
+def test_ws_resume_target_read_failure_prevents_all_side_effects():
+    action = Mock()
+    with pytest.raises(RuntimeError, match="unknown schema"):
+        stage._ws_continue_forward(
+            [], prior=b"old", candidate=b"new", guard=lambda: None,
+            verify_target=Mock(side_effect=RuntimeError("unknown schema")), stopped=lambda: None,
+            disk=lambda: b"old", switch=action, reload_needed=lambda: True,
+            reload=action, manager=action, start=action, running=action,
+            fresh_backup=action, record=action,
+        )
+    action.assert_not_called()
+
+def test_ws_resume_lost_start_response_requires_readback_not_second_start():
+    events = _ws_resume_history() + [
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"),
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+        _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t"),
+        _ws_resume_event("SUCCESSOR_BINDING_INTENT"),
+        _ws_resume_event("SUCCESSOR_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_START_INTENT"),
+        _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+        _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED", reason="START_OUTCOME_UNKNOWN"),
+    ]
+    phases = stage._ws_resume_phases(events, prior_sha="p", apply_sha="a", target_sha="t")
+    action = Mock()
+    with pytest.raises(RuntimeError, match="unknown start"):
+        stage._ws_continue_forward(
+            phases, prior=b"old", candidate=b"new", guard=lambda: None,
+            verify_target=lambda: None, stopped=action, disk=lambda: b"new",
+            switch=action, reload_needed=lambda: False, reload=action,
+            manager=lambda: None, start=action,
+            running=Mock(side_effect=RuntimeError("unknown start")),
+            fresh_backup=action, record=action,
+        )
+    action.assert_not_called()
+    with pytest.raises(RuntimeError, match="WS_RESUME_FORWARD_HISTORY"):
+        stage._ws_resume_phases(events[:-1], prior_sha="p", apply_sha="a", target_sha="t")
+
+def _ws_prior_plan(events):
+    return stage._ws_prior_resume_phases(events, prior_sha="p", apply_sha="a",
+                                        target_sha="t", reverse_sha="r")
+
+
+def _ws_read(operation, digest):
+    return [_ws_resume_event("SCHEMA_READ_INTENT", operation, digest),
+            _ws_resume_event("SCHEMA_READ_VERIFIED", operation, digest)]
+
+
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_prior_early_prefix(cut):
+    events = _ws_resume_history()[:cut + 1]
+    state = _ws_prior_plan(events)
+    assert state.early
+    assert state.stop_intent == (cut == 3)
+    assert not state.reverse_intent and not state.start_intent
+
+
+def _ws_rollback_history():
+    return _ws_resume_history() + [
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"),
+        *_ws_read("check_target", "t"),
+        _ws_resume_event("SUCCESSOR_BINDING_INTENT"),
+        _ws_resume_event("SUCCESSOR_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_START_INTENT"),
+        _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+        *_ws_read("check_target", "t"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_STOP_INTENT"),
+    ]
+
+
+@pytest.mark.parametrize("tail,expected", [
+    ([], (False, False, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT")], (True, False, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+      _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r")], (True, True, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+      _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+      _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "reverse", "r", reason="TimeoutExpired"),
+      *_ws_read("check_prior", "p"),
+      _ws_resume_event("SUCCESSOR_ROLLBACK_RELOAD_INTENT"),
+      _ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT")], (True, True, True, True)),
+])
+def test_ws_prior_rollback_prefix(tail, expected):
+    state = _ws_prior_plan(_ws_rollback_history() + tail)
+    assert not state.early and state.stop_intent
+    assert (state.binding_intent, state.reverse_intent, state.reload_intent,
+            state.start_intent) == expected
+
+
+@pytest.mark.parametrize("tail", [
+    [_ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+     _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "wrong")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+     _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+     _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "reverse", "r",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT")],
+])
+def test_ws_prior_rollback_rejects_foreign_or_denied_transition(tail):
+    with pytest.raises(RuntimeError, match="WS_PRIOR"):
+        _ws_prior_plan(_ws_rollback_history() + tail)
+
+
+def _ws_prior_hooks(*, initial_disk=b"old", live=False, target=False):
+    trace = []
+    actual = {"disk": initial_disk, "running": live, "target": target, "reload": True}
+
+    def stopped():
+        if actual["running"]:
+            raise RuntimeError("unknown stop")
+
+    def switch(before, after):
+        assert actual["disk"] == before and not actual["running"]
+        trace.append("switch")
+        actual["disk"] = after
+
+    def schema(op):
+        trace.append(op)
+        if op == "reverse":
+            assert actual["target"] and not actual["running"]
+            actual["target"] = False
+        elif op == "check_target":
+            assert actual["target"]
+        elif op == "check_prior" and actual["target"]:
+            raise RuntimeError("unknown reverse")
+
+    def reload():
+        trace.append("reload")
+        actual["reload"] = False
+
+    def start():
+        assert not actual["running"] and actual["disk"] == b"old" and not actual["target"]
+        trace.append("start")
+        actual["running"] = True
+
+    def running():
+        if not actual["running"]:
+            raise RuntimeError("unknown start")
+        return 42
+
+    def manager():
+        assert actual["disk"] == b"old"
+
+    hooks = dict(prior=b"old", candidate=b"new", guard=lambda: None,
+                 stopped=stopped, original_running=lambda: actual["running"],
+                 disk=lambda: actual["disk"], switch=switch, schema=schema,
+                 reload_needed=lambda: actual["reload"], reload=reload, manager=manager,
+                 start=start, running=running, fresh_backup=lambda: trace.append("backup"),
+                 record=lambda phase: trace.append(phase))
+    return trace, hooks
+
+
+def test_ws_early_original_running_is_read_only():
+    state = _ws_prior_plan(_ws_resume_history()[:4])
+    trace, hooks = _ws_prior_hooks(live=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace == ["WS_EARLY_PRIOR_RESTORE_INTENT", "check_prior"]
+
+
+def test_ws_early_stopped_prior_restart_never_applies_sql():
+    state = _ws_prior_plan(_ws_resume_history()[:4])
+    trace, hooks = _ws_prior_hooks()
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace.count("start") == 1 and "reverse" not in trace and "check_target" not in trace
+
+
+def test_ws_prior_missing_stop_intent_cannot_start():
+    state = _ws_prior_plan(_ws_resume_history()[:3])
+    trace, hooks = _ws_prior_hooks()
+    with pytest.raises(RuntimeError, match="WS_PRIOR_NO_STOP_AUTHORITY"):
+        stage._ws_continue_prior(state, **hooks)
+    assert "start" not in trace and "reverse" not in trace
+
+
+def test_ws_rollback_before_reverse_intent_continues_once():
+    state = _ws_prior_plan(_ws_rollback_history())
+    trace, hooks = _ws_prior_hooks(initial_disk=b"new", target=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace.count("reverse") == trace.count("start") == 1
+    assert trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT") < trace.index("switch")
+    assert trace.index("check_target") < trace.index("reverse") < trace.index("check_prior")
+
+
+@pytest.mark.parametrize("target", [False, True])
+def test_ws_unknown_reverse_is_never_reissued(target):
+    state = _ws_prior_plan(_ws_rollback_history() + [
+        _ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+    ])
+    trace, hooks = _ws_prior_hooks(target=target)
+    if target:
+        with pytest.raises(RuntimeError, match="unknown reverse"):
+            stage._ws_continue_prior(state, **hooks)
+        assert "start" not in trace
+    else:
+        assert stage._ws_continue_prior(state, **hooks) == 42
+        assert trace.count("start") == 1
+    assert "reverse" not in trace and "switch" not in trace
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_ws_rollback_lost_start_is_readback_only(live):
+    state = _ws_prior_plan(_ws_rollback_history() + [
+        _ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "reverse", "r"),
+        *_ws_read("check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT"),
+    ])
+    trace, hooks = _ws_prior_hooks(live=live)
+    if live:
+        assert stage._ws_continue_prior(state, **hooks) == 42
+    else:
+        with pytest.raises(RuntimeError, match="unknown start"):
+            stage._ws_continue_prior(state, **hooks)
+    assert trace == ["check_prior"]
+
+
+def test_ws_rollback_already_prior_binding_still_records_required_intent():
+    state = _ws_prior_plan(_ws_rollback_history())
+    trace, hooks = _ws_prior_hooks(initial_disk=b"old", target=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert "switch" not in trace
+    assert trace.index("check_target") < trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+    assert trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT") < trace.index("reverse")
+
+
+def test_ws_prior_terminal_retains_recorded_pid_and_invocation():
+    evidence = {"pid": 42, "invocation_id": "a" * 32, "runtime_liveness_verified": True}
+    events = _ws_resume_history()[:4] + [
+        _ws_resume_event("WS_EARLY_PRIOR_RESTORE_INTENT"),
+        *_ws_read("check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence),
+        *_ws_read("check_prior", "p"),
+    ]
+    state = _ws_prior_plan(events)
+    assert state.terminal and state.terminal_pid == 42
+    assert state.terminal_invocation == "a" * 32
+    trace, hooks = _ws_prior_hooks(live=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace == ["check_prior"]
+
+
+def test_ws_prior_continuation_rejects_prior_read_denial():
+    events = _ws_resume_history()[:4] + [
+        _ws_resume_event("WS_EARLY_PRIOR_RESTORE_INTENT"),
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_prior", "p"),
+        _ws_resume_event("SCHEMA_READ_FAILED", "check_prior", "p",
+                         reason="SCHEMA_ACTOR_OR_POLICY_DENIED"),
+    ]
+    with pytest.raises(RuntimeError, match="WS_PRIOR_EARLY_HISTORY"):
+        _ws_prior_plan(events)
+
+
+def test_ws_prior_continuation_keeps_forward_unknown_start_fenced():
+    events = _ws_rollback_history()
+    failure = next(i for i, row in enumerate(events) if row["phase"] == "SUCCESSOR_FORWARD_FAILED")
+    events.insert(failure + 1, _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED",
+                                               reason="START_OUTCOME_UNKNOWN"))
+    with pytest.raises(RuntimeError, match="WS_PRIOR"):
+        _ws_prior_plan(events)
+
+def _ws_file_request():
+    return {"schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+            "component": "RUNTIME_RECOVERY_SUPERVISOR", "source_commit": "a" * 40,
+            "baseline_commit": "b" * 40, "dependency_digest": "c" * 64,
+            "prior_manifest_sha256": "d" * 64, "prior_unit_sha256": "e" * 64,
+            "prior_binding_main": "f" * 40, "prior_binding_request_sha256": "1" * 64}
+
+
+def test_ws_file_and_historical_schema_requests_are_distinct():
+    plan = _ws_file_request()
+    assert stage._successor_request(stage.dep.canonical(plan)) == plan
+    assert stage._file_successor_plan(plan)
+    historical = {key: value for key, value in plan.items()
+                  if not key.startswith("prior_binding_")}
+    assert stage._successor_request(stage.dep.canonical(historical)) == historical
+    assert not stage._file_successor_plan(historical)
+    missing = dict(plan)
+    del missing["prior_binding_main"]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(missing))
+    owner = stage._OWNERS[plan["component"]]
+    assert stage._file_successor_owner_matches(owner)
+    assert stage._file_successor_owner_matches(stage._successor_owner(owner))
+
+
+def _ws_current_sql():
+    return (Path(__file__).resolve().parents[1] / stage._WS_SQL_PATH).read_bytes()
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_ws_file_schema_check_is_read_only_and_preserves_migration_guard(granted):
+    target = _ws_current_sql()
+    old = target.replace(stage._WS_SQL_NEW_TTL.encode(), stage._WS_SQL_OLD_TTL.encode(), 1)
+    old = old.replace(stage._WS_SQL_GRANT.encode(), b"", 1)
+    source = target if granted else old
+    plan = _ws_file_request()
+    assert stage._ws_unchanged_schema_source(plan, lambda *args: source) == source
+    guard = stage._ws_unchanged_schema_program(source)
+    assert b"WS_SCHEMA_MIGRATION_FUNCTION_DRIFT" in guard
+    assert b"WS_SCHEMA_MIGRATION_ACL_DRIFT" in guard
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" not in guard
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in stage._ws_schema_programs(old, target)["apply"]
+    programs = stage._ws_schema_programs(old, target)
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in programs["reverse"]
+    assert b"CREATE OR REPLACE FUNCTION" not in guard
+    assert b"GRANT SELECT" not in guard
+
+
+def test_ws_file_schema_change_cannot_enter_file_route():
+    source = _ws_current_sql()
+    plan = _ws_file_request()
+    with pytest.raises(RuntimeError, match="WS_FILE_SCHEMA_DELTA"):
+        stage._ws_unchanged_schema_source(
+            plan,
+            lambda _, ref: source if ref.startswith(plan["baseline_commit"]) else source + b" ",
+        )
+
+
+@pytest.mark.parametrize("operation", ["apply", "reverse", "check_prior", "check_target"])
+def test_ws_identical_schema_does_not_admit_migration_operations(monkeypatch, operation):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    source = _ws_current_sql()
+    run = Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+        stage._run_ws_schema_program(source, source, operation, record=Mock())
+    run.assert_not_called()
+
+
+def test_ws_file_schema_read_only_transaction(monkeypatch):
+    source = _ws_current_sql()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    digest = stage._run_ws_schema_program(source, source, "check_unchanged", record=record)
+    sql = run.call_args.kwargs["input"]
+    assert sql.startswith(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                          b"SET TRANSACTION READ ONLY;\n")
+    assert digest == stage.dep.digest(sql)
+    assert [call.args[0] for call in record.call_args_list] == [
+        "SCHEMA_READ_INTENT", "SCHEMA_READ_VERIFIED",
+    ]
+
+
+@pytest.mark.parametrize("intent,reason", [("STOP", "STOP_OUTCOME_UNKNOWN"),
+                                         ("START", "START_OUTCOME_UNKNOWN")])
+def test_ws_file_systemd_fence_only_normalizes_exact_outcome(intent, reason):
+    rows = [{"phase": "SUCCESSOR_ADMISSION"}, {"phase": "SUCCESSOR_" + intent + "_INTENT"},
+            {"phase": "SUCCESSOR_FORWARD_FAILED"},
+            {"phase": "SUCCESSOR_RECONCILIATION_REQUIRED", "reason": reason}]
+    assert stage._ws_file_reconciled_history(rows) == rows[:2]
+    rows[-1]["reason"] = "EXPLICIT_POLICY_DENIAL"
+    with pytest.raises(RuntimeError, match="WS_FILE_RECONCILIATION_HISTORY"):
+        stage._ws_file_reconciled_history(rows)
+
+
+def _ws_file_status(technical_state, ttl):
+    stamp = int(stage.time.time() * 1000)
+    release = "f" * 40
+    evidence = {
+        "status": "OBSERVE_ONLY", "release": release,
+        "units": {str(i): {"dispatch": False} for i in range(10)},
+        "sub_ws_technical": {
+            "state": technical_state, "reason": "UNCHANGED",
+            "exchange_mutation": False, "gate_change": False, "owner_arm_change": False,
+        },
+    }
+    if ttl is not None:
+        evidence["technical_heartbeat_max_age_seconds"] = ttl
+        evidence["sub_ws_liveness"] = {"max_age_seconds": ttl, "activation_authority": False}
+    return {"file_mtime_ms": stamp, "release": release, "journal_sha256": "e" * 64,
+            "evidence": evidence}
+
+
+@pytest.mark.parametrize("state", ["BLOCKED", "NO_LATCH", "RECOVERED"])
+@pytest.mark.parametrize("ttl", [None, 60])
+def test_ws_file_observes_same_technical_state_without_claiming_recovery(state, ttl):
+    baseline = _ws_file_status(state, ttl)
+    row = json.loads(json.dumps(baseline))
+    assert stage._ws_file_observation(row, baseline, started=stage.time.time() - 1,
+                                      previous=0) == row["file_mtime_ms"]
+    row["journal_sha256"] = "c" * 64
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_DRIFT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+
+
+def test_ws_file_observation_refuses_new_activation_or_ttl_drift():
+    baseline = _ws_file_status("NO_LATCH", 60)
+    row = json.loads(json.dumps(baseline))
+    row["evidence"]["sub_ws_liveness"]["activation_authority"] = True
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_CONTRACT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+    row = json.loads(json.dumps(baseline))
+    row["evidence"]["technical_heartbeat_max_age_seconds"] = 8
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_CONTRACT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+
+def _research_file_request(component):
+    return {**_ws_file_request(), "component": component, "research_idle_digest": "9" * 64}
+
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_successor_requires_reviewed_idle_inventory(component):
+    plan = _research_file_request(component)
+    assert stage._successor_request(stage.dep.canonical(plan)) == plan
+    assert stage._file_successor_plan(plan)
+    for invalid in (None, "", "g" * 64):
+        with pytest.raises(RuntimeError, match="SUCCESSOR"):
+            stage._successor_request(stage.dep.canonical({
+                **plan, "research_idle_digest": invalid,
+            }))
+    missing = dict(plan)
+    del missing["research_idle_digest"]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(missing))
+
+
+def test_research_file_request_does_not_extend_other_owners():
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(_research_file_request("BYBIT_LATENCY")))
+
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_source_preserves_child_interpreter(component):
+    owner = stage._OWNERS[component]
+    source = (Path(__file__).resolve().parents[1] / owner.entry).read_bytes()
+    stage._research_successor_source(owner, source)
+    if component == "JOB_RUNNER":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_CHILD"):
+            stage._research_successor_source(
+                owner, source.replace(b'"/usr/bin/python3"', b'"python"'),
+            )
+
+
+def _research_successor_rows():
+    return [{"phase": "SUCCESSOR_ADMISSION"}, {"phase": "SUCCESSOR_STOP_INTENT"}]
+
+
+def _research_successor_quiesce(phase, *, pid=99, digest="9" * 64, ticks="123"):
+    return {"phase": phase, "pid": pid, "start_ticks": ticks,
+            "idle_inventory_sha256": digest}
+
+
+@pytest.mark.parametrize("cut", [0, 1, 2])
+def test_research_successor_pending_stop_preserves_quiesce_evidence(cut):
+    aux = [_research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+           _research_successor_quiesce("RESEARCH_QUIESCENT")]
+    rows = _research_successor_rows() + aux[:cut]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows()
+    assert pending is not None and pending.proven is (cut == 2)
+    assert pending.intent == (aux[0] if cut else None)
+
+
+@pytest.mark.parametrize("bad", [
+    _research_successor_quiesce("RESEARCH_QUIESCE_INTENT", pid=100),
+    _research_successor_quiesce("RESEARCH_QUIESCE_INTENT", digest="8" * 64),
+    _research_successor_quiesce("RESEARCH_QUIESCENT"),
+    {"phase": "SUCCESSOR_BINDING_INTENT"},
+])
+def test_research_successor_rejects_unproven_stop_or_foreign_pid(bad):
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH"):
+        stage._research_successor_history(
+            _research_successor_rows() + [bad], digest="9" * 64, prior_pid=99,
+        )
+
+
+def test_research_successor_quiesce_readback_precedes_binding():
+    rows = _research_successor_rows() + [
+        _research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+        _research_successor_quiesce("RESEARCH_QUIESCENT"),
+        {"phase": "SUCCESSOR_BINDING_INTENT"},
+    ]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows() + [{"phase": "SUCCESSOR_BINDING_INTENT"}]
+    assert pending is None
+
+
+def test_research_successor_lost_stop_response_is_not_new_stop_authority():
+    rows = _research_successor_rows() + [
+        _research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+        _research_successor_quiesce("RESEARCH_QUIESCENT"),
+        {"phase": "SUCCESSOR_FORWARD_FAILED"},
+        {"phase": "SUCCESSOR_RECONCILIATION_REQUIRED", "reason": "STOP_OUTCOME_UNKNOWN"},
+    ]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows()
+    assert pending is not None and pending.proven
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_successor_cas_requires_idle_and_stopped(monkeypatch, component):
+    owner = stage._OWNERS[component]
+    replace = Mock()
+    idle = Mock()
+    monkeypatch.setattr(stage, "_binding_replace", replace)
+    monkeypatch.setattr(stage, "_research_idle_inventory", idle)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_INVENTORY"):
+        stage._sealed_successor_unit_replace(owner, b"prior", b"new", template=b"template")
+    idle.assert_not_called()
+    replace.assert_not_called()
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: {
+        "MainPID": "11", "ActiveState": "active", "SubState": "running",
+    })
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_STOP_UNVERIFIED"):
+        stage._sealed_successor_unit_replace(
+            owner, b"prior", b"new", template=b"template", research_idle_digest="9" * 64,
+        )
+    idle.assert_called_once_with("9" * 64)
+    replace.assert_not_called()
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: {
+        "MainPID": "0", "ActiveState": "inactive", "SubState": "dead",
+    })
+    stage._sealed_successor_unit_replace(
+        owner, b"prior", b"new", template=b"template", research_idle_digest="9" * 64,
+    )
+    replace.assert_called_once_with(owner, b"prior", b"new")
+
+@pytest.mark.parametrize("component", sorted(stage.registered_component_scope()))
+def test_permanent_release_controller_admits_every_registered_owner(component):
+    plan = {**_ws_file_request(), "component": component}
+    if component in stage._RESEARCH_OWNERS:
+        plan["research_idle_digest"] = "9" * 64
+    raw = stage.dep.canonical(plan)
+    assert stage._successor_request(raw) == plan
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": component, "prepare_commit": "a" * 40,
+        "prepare_request_sha256": stage.dep.digest(raw),
+        "prepare_receipt_sha256": "e" * 64,
+    }
+    assert stage._successor_activation_request(stage.dep.canonical(selection)) == selection
+    status = {
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": "b" * 40,
+        "request_sha256": stage.dep.digest(stage.dep.canonical(selection)),
+    }
+    assert stage._component_status_request(stage.dep.canonical(status)) == status
+    _, units = stage.registered_component_scope()[component]
+    assert len(units) == (2 if component == "PRIVATE_RUNTIME" else 1)
+    assert all(unit.endswith(".service") for unit in units)
+    if component in stage._OWNERS:
+        assert stage._file_successor_plan(plan)
+
+def _ws_status_chain_fixture(tmp_path, monkeypatch):
+    old_sql, new_sql = _schema_fixture()
+    plan = json.loads(_activation_fixture()[1])
+    plan["prior_unit_sha256"] = stage.dep.digest(b"prior")
+    prepared = stage.dep.canonical(plan)
+    receipt = stage._successor_prepared_receipt(
+        prepared, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+    )
+    selection = {**_activation_fixture()[0],
+                 "prepare_request_sha256": stage.dep.digest(prepared),
+                 "prepare_receipt_sha256": stage.dep.digest(receipt)}
+    raw = stage.dep.canonical(selection)
+    key = stage.dep.digest(raw)
+    base = "successor-activation-" + key
+    manifest_sha = stage.dep.digest(b"manifest")
+    state, backups = tmp_path / "state", tmp_path / "backup"
+    state.mkdir()
+    backups.mkdir()
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    check_sha = stage.dep.digest(
+        b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nSET TRANSACTION READ ONLY;\n"
+        + stage._ws_schema_programs(old_sql, new_sql)["check_prior"]
+    )
+    mains = ["1" * 40, "2" * 40, "3" * 40]
+
+    def git(operation, *args):
+        if operation == "merge-base":
+            return b""
+        assert operation == "show"
+        revision, path = args[0].split(":", 1)
+        if path == stage._REQUEST:
+            return raw
+        if path == stage._WS_SQL_PATH:
+            return old_sql if revision == plan["baseline_commit"] else new_sql
+        return revision.encode()
+
+    def write(index, suffix, rows, **fields):
+        backup = backups / (base + suffix)
+        backup.mkdir(exist_ok=True)
+        for name, data in (("manifest.json", b"manifest"), ("prior.service", b"prior"),
+                           ("candidate.service", b"unit"), ("preparation.json", receipt)):
+            (backup / name).write_bytes(data)
+        header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": mains[index],
+                  "request_sha256": key, "prepare_request_sha256": stage.dep.digest(prepared),
+                  "manifest_sha256": manifest_sha, "prior_pid": 123, "backup": str(backup),
+                  **fields}
+        path = state / (base + suffix + ".jsonl")
+        path.write_bytes(b"".join(stage.dep.canonical(row) + b"\n" for row in [header, *rows]))
+        return stage.dep.digest(path.read_bytes()), backup, path
+
+    def status(*, public=False):
+        if not public:
+            return stage._ws_status_attempt_chain(
+                raw=raw, prepared=prepared, selection=selection, plan=plan,
+                reviewed_main="4" * 40, git_bytes=git, state_root=state,
+                backup_root=backups, manifest_sha=manifest_sha,
+            )
+        request = stage.dep.canonical({
+            "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+            "component": plan["component"], "request_commit": mains[0],
+            "request_sha256": key,
+        })
+        components = tmp_path / "components"
+        monkeypatch.setattr(stage, "_COMPONENTS", components)
+        owner = stage._OWNERS[plan["component"]]
+        root = components / owner.root_name / "releases" / plan["source_commit"]
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "COMPONENT_MANIFEST.json").write_bytes(b"manifest")
+
+        def status_git(operation, *args):
+            if operation == "show" and args[0] == "4" * 40 + ":" + stage._REQUEST:
+                return request
+            prepare_path = selection["prepare_commit"] + ":" + stage._REQUEST
+            if operation == "show" and args[0] == prepare_path:
+                return prepared
+            return git(operation, *args)
+
+        monkeypatch.setattr(host, "_unit", lambda _: {
+            "MainPID": "0", "ActiveState": "inactive", "SubState": "dead", "NRestarts": "0",
+        })
+        ctl = Mock(return_value="")
+        monkeypatch.setattr(host, "_ctl", ctl)
+        mutate = Mock(side_effect=AssertionError("STATUS must not mutate"))
+        monkeypatch.setattr(stage, "_run_ws_schema_program", mutate)
+        monkeypatch.setattr(stage, "_ws_actor_repair_evidence", mutate)
+        monkeypatch.setattr(host, "_write", mutate)
+        monkeypatch.setattr(host, "_record", mutate)
+        result = stage._component_status_locked(
+            request, reviewed_main="4" * 40, git_bytes=status_git,
+            state_root=state, backup_root=backups, source_check=Mock(),
+        )
+        ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+        mutate.assert_not_called()
+        assert result["runtime_behavior"] == "NOT_CHECKED_HERE"
+        assert result["activation_authority"] is False
+        return result
+
+    read = {"phase": "SCHEMA_READ_INTENT", "at": "now", "actor": "postgres",
+            "operation": "check_prior", "sql_sha256": check_sha}
+    failure = {"phase": "SCHEMA_READ_FAILED", "at": "now", "operation": "check_prior",
+               "sql_sha256": check_sha, "returncode": 1}
+    initial, _, _ = write(0, "", [read, failure])
+    return status, write, initial, read, failure, key
+
+
+def test_ws_status_selects_exact_retry_not_stale_initial(tmp_path, monkeypatch):
+    status, write, initial, read, failure, _ = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    assert [row["attempt"] for row in status()] == ["initial"]
+    retry, _, _ = write(
+        1, ".retry-1", [read, {**failure, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}],
+        prior_read_failure_journal_sha256=initial,
+    )
+    rows = status()
+    assert [row["attempt"] for row in rows] == ["initial", "retry-1"]
+    assert rows[-1]["journal_sha256"] == retry
+    assert rows[-1]["reviewed_main"] == "2" * 40
+    public = status(public=True)
+    assert public["effective_attempt"] == "retry-1"
+    assert public["journal_sha256"] == retry
+    assert public["attempts"] == rows and public["backup_present"]
+
+
+@pytest.mark.parametrize("defect", ["link", "receipt", "truncated", "orphan"])
+def test_ws_status_never_falls_back_from_unverified_retry(tmp_path, monkeypatch, defect):
+    status, write, initial, read, failure, _ = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    _, backup, journal = write(
+        1, ".retry-1", [read, failure],
+        prior_read_failure_journal_sha256="0" * 64 if defect == "link" else initial,
+    )
+    if defect == "receipt":
+        (backup / "preparation.json").write_bytes(b"unrelated")
+    if defect == "truncated":
+        journal.write_bytes(journal.read_bytes().rstrip(b"\n"))
+    if defect == "orphan":
+        journal.unlink()
+    with pytest.raises(RuntimeError, match="COMPONENT_STATUS|SUCCESSOR_ACTIVATION_RECEIPT"):
+        status()
+
+
+def test_ws_status_actor_repair_is_exact_historical_lineage(tmp_path, monkeypatch):
+    status, write, initial, read, failure, key = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    retry, _, _ = write(
+        1, ".retry-1", [read, {**failure, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}],
+        prior_read_failure_journal_sha256=initial,
+    )
+    proof = {**stage._WS_ACTOR_REPAIR, "request_sha256": key,
+             "first_failure_sha256": initial, "denial_sha256": retry,
+             "recovery_journal_sha256": stage.dep.digest(b"recovery")}
+    monkeypatch.setattr(stage, "_WS_ACTOR_REPAIR", proof)
+    final, backup, _ = write(
+        2, ".actor-repair-1", [{"phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"}],
+        prior_read_failure_journal_sha256=initial, prior_actor_denial_sha256=retry,
+        management_receipt_seal_sha256=proof["management_seal"],
+    )
+    (backup / "prior_recovery_journal.json").write_bytes(b"recovery")
+    actor = {**proof, "reviewed_main": "3" * 40,
+             "sql_executed": False, "activation_authority": False}
+    (backup / "migration_actor_repair.json").write_bytes(stage.dep.canonical(actor))
+    rows = status()
+    assert [row["attempt"] for row in rows] == ["initial", "retry-1", "actor-repair-1"]
+    assert rows[-1]["journal_sha256"] == final
+    assert rows[-1]["recorded_phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+    public = status(public=True)
+    assert public["effective_attempt"] == "actor-repair-1"
+    assert public["recorded_phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+    assert public["journal_sha256"] == final
+    (backup / "migration_actor_repair.json").write_bytes(stage.dep.canonical({
+        **actor, "activation_authority": True,
+    }))
+    with pytest.raises(RuntimeError, match="COMPONENT_STATUS_ACTOR_REPAIR_RECEIPT"):
+        status()
+
