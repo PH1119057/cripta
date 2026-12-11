@@ -149,6 +149,9 @@ def staged_publication(tmp_path):
         sums = ''.join(f"{B.file_receipt(path/n)['sha256']}  {n}\n"
                        for n in sorted(B.LEGACY_ARCHIVES))
         B.publication_write(path/'SHA256SUMS', sums.encode())
+    stamp = candidate.name.removeprefix('.candidate-')
+    B.publication_write(root/('restore-'+stamp+'.json'), raw)
+    B.publication_write(root/('files-'+stamp+'.json'), json.dumps(files).encode())
     plan = B.publication_plan(
         root, candidate, names, database_raw=raw, files_raw=json.dumps(files).encode(),
         release='f'*40, request_id='1'*32, request_sha256='2'*64,
@@ -234,6 +237,16 @@ def test_publication_drift_blocks_retirement(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_CHECKSUM_DRIFT'):
         B.publication_reconcile(root, deadline=time.monotonic()+60)
     assert all(real(root/n, deadline=time.monotonic()+60) == plan['previous'][n] for n in old)
+
+
+def test_publication_receipt_drift_preserves_both_generations(tmp_path):
+    root, candidate, plan = staged_publication(tmp_path)
+    receipt = root/('files-'+plan['generation']+'.json')
+    receipt.write_bytes(b'{"status":"different"}')
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_RESTORE_RECEIPT_DRIFT'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert candidate.is_dir()
+    assert len(list(root.glob('20*'))) == 2
 
 
 def test_publication_unexpected_old_file_preserved(tmp_path, monkeypatch):
