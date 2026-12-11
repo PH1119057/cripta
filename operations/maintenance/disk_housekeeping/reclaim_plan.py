@@ -12,11 +12,17 @@ from typing import Any
 GIB = 1024**3
 MIB = 1024**2
 
-# Initial exact heap rewrite review scope. Native event, private and financial
-# tables are deliberately not admitted to the offline heap path here.
+# Closed exact heap profiles; canonical native parent and private/financial
+# tables remain outside the offline heap path.
 HEAP_REWRITE_RELATIONS = frozenset({
     'analytics.public_market_source_seconds', 'analytics.market_publications',
+    'analytics.native_public_trade_source_events',
 })
+
+
+def heap_diagnostic_group(relation: str) -> str:
+    return ('native_source' if relation == 'analytics.native_public_trade_source_events'
+            else 'market')
 
 
 def plan(report: dict[str, Any], cfg: dict[str, Any], *, now: datetime,

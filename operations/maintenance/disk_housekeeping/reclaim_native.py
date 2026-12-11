@@ -1,6 +1,6 @@
 """Fixed native PostgreSQL worker and root-held evidence/journal bridge.
 
-This is the actuation transport for one admitted market_publications rewrite.
+This is the actuation transport for one exact admitted heap rewrite.
 It has no CLI for arbitrary SQL, root commands, service shutdown or alternate
 DB endpoints. The future installed coordinator must hold both host locks,
 supply real independent providers and establish the reviewed external fence.
@@ -371,12 +371,17 @@ def read_only_worker() -> int:
             '-c lock_timeout=1000')) as conn:
         if set(job) == {'release', 'action'} and job['action'] == 'inspect':
             value = B.reclaim_diagnostics.collect(conn, 'market')
+        elif (set(job) == {'release', 'action', 'relation'} and job['action'] == 'inspect'
+              and job['relation'] == S.THIRD_RELATION):
+            value = B.reclaim_diagnostics.collect(conn, 'native_source')
         elif set(job) == {'release', 'action', 'target', 'config', 'policy', 'monitor'} and job['action'] == 'selection':
             target = E.HeapTarget(**job['target'])
             value = B.native_heap_selection(conn, target, job['monitor'],
                                             job['config'], job['policy'])
         elif set(job) == {'release', 'action', 'proof'} and job['action'] == 'compare':
-            value = B.N.compare_current_heap(conn, job['proof'], deadline=time.monotonic()+30)
+            value = B.N.compare_current_heap(
+                conn, job['proof'], deadline=time.monotonic()+B.N.heap_compare_seconds(
+                    job['proof']['relation']))
         elif set(job) == {'release', 'action', 'target', 'baseline'} and job['action'] == 'observe':
             target = E.HeapTarget(**job['target'])
             value = E.observe_heap_attempt(conn, target, job['baseline'])
@@ -395,9 +400,12 @@ def run_read_only(dest: Path, job: dict) -> dict:
     E.need(show(unit).get('LoadState') == 'not-found', 'HEAP_NATIVE_UNIT_EXISTS')
     raw = (json.dumps(job, sort_keys=True, separators=(',', ':'), allow_nan=False)+'\n').encode()
     E.need(0 < len(raw) <= MAX_WIRE, 'HEAP_NATIVE_WIRE_SIZE')
+    third = (job['action'] == 'compare' and job['proof']['relation'] == S.THIRD_RELATION
+             or job['action'] == 'observe' and job['target']['relation'] == S.THIRD_RELATION)
     try:
         result = subprocess.run(unit_command(dest, unit, read_only=True), env=ENV,
-                                input=raw, capture_output=True, timeout=50, check=True)
+                                input=raw, capture_output=True, timeout=150 if third else 50,
+                                check=True)
         E.need(0 < len(result.stdout) <= MAX_WIRE, 'HEAP_NATIVE_READ_SIZE')
         value = json.loads(result.stdout)
         E.need(isinstance(value, dict), 'HEAP_NATIVE_READ_SCHEMA')

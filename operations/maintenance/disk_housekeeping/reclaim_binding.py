@@ -190,7 +190,7 @@ def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
         closure = conn.execute(N.heap_scope_sql(target.relation)).fetchone()[0]
         E.need(tuple(tuple(x) for x in closure['tables']) == scope
                and closure['ordinary'] is True
-               and 0 < closure['physical_bytes'] <= S.relation_limit(target.relation), 'HEAP_FRESH_SCOPE')
+               and 0 < closure['physical_bytes'] <= N.heap_scope_limit(target.relation), 'HEAP_FRESH_SCOPE')
         row = conn.execute(
             'SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) '
             'FROM pg_class WHERE oid=%s::regclass AND relkind=%s AND reltablespace=0',
@@ -271,7 +271,8 @@ class BoundGate:
     def _archive_equal(self) -> None:
         E.need(self.proof is not None, 'HEAP_BOUND_ARCHIVE_REQUIRED')
         comparison = N.compare_current_heap(self.conn, self.proof,
-                                             deadline=time.monotonic()+30,
+                                             deadline=time.monotonic()+N.heap_compare_seconds(
+                                                 self.admission.target.relation),
                                              expected_role=self.expected_role)
         E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL'
                and not comparison['drifted']
@@ -393,7 +394,8 @@ def native_heap_selection(read_conn: Any, target: E.HeapTarget, monitor_sample: 
     # before/after evidence around its own peer connection.
     paths = ('/', '/data/cripta')
     before = {path: reclaim_diagnostics.volume(path) for path in paths}
-    report = reclaim_diagnostics.collect(read_conn, 'market', expected_role=expected_role)
+    group = reclaim_cycle.reclaim_plan.heap_diagnostic_group(target.relation)
+    report = reclaim_diagnostics.collect(read_conn, group, expected_role=expected_role)
     report = {**report, 'volumes_before': before,
               'volumes_after': {path: reclaim_diagnostics.volume(path) for path in paths}}
     selection = reclaim_cycle.select_exact_heap(
