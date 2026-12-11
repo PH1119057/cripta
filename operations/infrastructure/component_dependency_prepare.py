@@ -5468,6 +5468,123 @@ def _component_status_request(raw: bytes) -> dict[str, Any]:
     return row
 
 
+def _ws_status_attempt_chain(
+    *, raw: bytes, prepared: bytes, selection: dict[str, Any], plan: dict[str, Any],
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+    backup_root: Path, manifest_sha: str | None,
+) -> list[dict[str, Any]]:
+    """Read fixed historical attempts, without acquiring any repair authority."""
+    from component_release_host import _protected
+
+    key = dep.digest(raw)
+    prepare_sha = dep.digest(prepared)
+    base = "successor-activation-" + key
+    attempts: list[dict[str, Any]] = []
+    histories: list[list[dict[str, Any]]] = []
+
+    def protected_bytes(path: Path, limit: int) -> bytes:
+        info = _protected(path)
+        _need(0 < info.st_size <= limit, "COMPONENT_STATUS_ATTEMPT_BOUNDS")
+        return path.read_bytes()
+
+    for index, suffix in enumerate(("", ".retry-1", ".actor-repair-1")):
+        journal = state_root / (base + suffix + ".jsonl")
+        backup = backup_root / (base + suffix)
+        if not os.path.lexists(journal):
+            _need(not os.path.lexists(backup), "COMPONENT_STATUS_ORPHAN_BACKUP")
+            continue
+        _need(len(attempts) == index, "COMPONENT_STATUS_ATTEMPT_GAP")
+        data = protected_bytes(journal, 1024 * 1024)
+        rows = [json.loads(line) for line in data.splitlines()]
+        _need(data.endswith(b"\n") and bool(rows)
+              and all(isinstance(row, dict) and isinstance(row.get("phase"), str)
+                      for row in rows), "COMPONENT_STATUS_ATTEMPT_JOURNAL")
+        first = rows[0]
+        main = first.get("reviewed_main")
+        pid = first.get("prior_pid")
+        _need(isinstance(main, str) and re.fullmatch(r"[a-f0-9]{40}", main) is not None
+              and first.get("phase") == "SUCCESSOR_ADMISSION"
+              and first.get("request_sha256") == key
+              and first.get("prepare_request_sha256") == prepare_sha
+              and manifest_sha is not None and first.get("manifest_sha256") == manifest_sha
+              and first.get("backup") == str(backup)
+              and type(pid) is int and pid > 0, "COMPONENT_STATUS_ATTEMPT_IDENTITY")
+        assert isinstance(main, str) and isinstance(pid, int) and manifest_sha is not None
+        git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+        git_bytes("merge-base", "--is-ancestor", selection["prepare_commit"], main)
+        _need(git_bytes("show", main + ":" + _REQUEST) == raw,
+              "COMPONENT_STATUS_ATTEMPT_SOURCE")
+        _protected(backup, directory=True)
+        manifest = protected_bytes(backup / "manifest.json", 8 * 1024 * 1024)
+        unit = protected_bytes(backup / "candidate.service", 64 * 1024)
+        receipt = protected_bytes(backup / "preparation.json", 4096)
+        _need(dep.digest(manifest) == manifest_sha
+              and dep.digest(protected_bytes(backup / "prior.service", 64 * 1024))
+              == plan["prior_unit_sha256"], "COMPONENT_STATUS_ATTEMPT_BACKUP")
+        _verify_successor_prepared_receipt(
+            selection, prepared, receipt, manifest=manifest, candidate_unit=unit, prior_pid=pid,
+        )
+        if index:
+            previous = attempts[-1]
+            git_bytes("merge-base", "--is-ancestor", previous["reviewed_main"], main)
+            _need(first.get("prior_read_failure_journal_sha256")
+                  == attempts[0]["journal_sha256"]
+                  and first.get("ws_resume_protocol") is None,
+                  "COMPONENT_STATUS_ATTEMPT_LINK")
+            old_sql = git_bytes("show", plan["baseline_commit"] + ":" + _WS_SQL_PATH)
+            new_sql = git_bytes("show", plan["source_commit"] + ":" + _WS_SQL_PATH)
+            check_sha = dep.digest(
+                b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                b"SET TRANSACTION READ ONLY;\n"
+                + _ws_schema_programs(old_sql, new_sql)["check_prior"]
+            )
+            if index == 1:
+                _need(_successor_pre_mutation_retry(
+                    histories[0], request_sha=key, prepare_sha=prepare_sha,
+                    manifest_sha=manifest_sha, prior_pid=pid, backup=backup_root / base,
+                    check_sha=check_sha, reviewed_main=main, git_bytes=git_bytes,
+                ) and "prior_actor_denial_sha256" not in first
+                    and "management_receipt_seal_sha256" not in first,
+                    "COMPONENT_STATUS_RETRY_LINEAGE")
+            else:
+                proof = _WS_ACTOR_REPAIR
+                _need(key == proof["request_sha256"]
+                      and attempts[0]["journal_sha256"] == proof["first_failure_sha256"]
+                      and previous["journal_sha256"] == proof["denial_sha256"]
+                      and first.get("prior_actor_denial_sha256") == proof["denial_sha256"]
+                      and first.get("management_receipt_seal_sha256") == proof["management_seal"]
+                      and _ws_denied_identity_diagnostic_allowed(
+                          histories[1], request_sha=key, prepare_sha=prepare_sha,
+                          manifest_sha=manifest_sha, prior_pid=pid,
+                          backup=backup_root / (base + ".retry-1"),
+                          retry_of=attempts[0]["journal_sha256"], check_sha=check_sha,
+                      ), "COMPONENT_STATUS_ACTOR_REPAIR_LINEAGE")
+                actor = json.loads(protected_bytes(
+                    backup / "migration_actor_repair.json", 64 * 1024,
+                ))
+                _need(isinstance(actor, dict)
+                      and all(actor.get(k) == v for k, v in proof.items())
+                      and actor.get("reviewed_main") == main
+                      and actor.get("sql_executed") is False
+                      and actor.get("activation_authority") is False
+                      and dep.digest(protected_bytes(
+                          backup / "prior_recovery_journal.json", 1024 * 1024,
+                      )) == proof["recovery_journal_sha256"],
+                      "COMPONENT_STATUS_ACTOR_REPAIR_RECEIPT")
+        else:
+            _need(not any(name in first for name in (
+                "prior_read_failure_journal_sha256", "prior_actor_denial_sha256",
+                "management_receipt_seal_sha256",
+            )), "COMPONENT_STATUS_ATTEMPT_LINK")
+        histories.append(rows)
+        attempts.append({
+            "attempt": suffix.lstrip(".") or "initial",
+            "reviewed_main": main, "journal_sha256": dep.digest(data),
+            "recorded_phase": rows[-1]["phase"], "backup_present": True,
+        })
+    return attempts
+
+
 def _component_status_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, source_check: Callable[[], None],
@@ -5484,9 +5601,11 @@ def _component_status_locked(
     git_bytes("merge-base", "--is-ancestor", revision, reviewed_main)
     prior = git_bytes("show", revision + ":" + _REQUEST)
     operation = json.loads(prior).get("operation")
+    selection: dict[str, Any] | None = None
+    prepared: bytes | None = None
     if operation == "ACTIVATE_SEALED_SUCCESSOR":
         _need(dep.digest(prior) == key, "COMPONENT_STATUS_REQUEST_DIGEST")
-        _, prepared = _selected_successor_preparation(
+        selection, prepared = _selected_successor_preparation(
             prior, reviewed_main=revision, git_bytes=git_bytes,
         )
         plan = _successor_request(prepared)
@@ -5521,7 +5640,20 @@ def _component_status_locked(
     phase = "NOT_STARTED"
     journal_sha = None
     backup_present = False
-    if prefix == "successor-prepare-":
+    attempts: list[dict[str, Any]] | None = None
+    if (component == "RUNTIME_RECOVERY_SUPERVISOR" and selection is not None
+            and prepared is not None and not _file_successor_plan(plan)):
+        attempts = _ws_status_attempt_chain(
+            raw=prior, prepared=prepared, selection=selection, plan=plan,
+            reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+            backup_root=backup_root, manifest_sha=manifest_sha,
+        )
+        if attempts:
+            effective = attempts[-1]
+            phase = effective["recorded_phase"]
+            journal_sha = effective["journal_sha256"]
+            backup_present = effective["backup_present"]
+    elif prefix == "successor-prepare-":
         receipt = state_root / ("successor-" + key + ".json")
         if os.path.lexists(receipt):
             _protected(receipt)
@@ -5580,6 +5712,9 @@ def _component_status_locked(
         "manifest_sha256": manifest_sha, "journal_sha256": journal_sha,
         "recorded_phase": phase, "backup_present": backup_present,
         "manager_job_pending": pending, "units": observed,
+        **({"attempts": attempts, "effective_attempt": (
+            attempts[-1]["attempt"] if attempts else None
+        )} if attempts is not None else {}),
         "runtime_behavior": "NOT_CHECKED_HERE", "activation_authority": False,
     }
 

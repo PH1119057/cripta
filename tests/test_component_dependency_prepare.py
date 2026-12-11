@@ -5158,3 +5158,127 @@ def test_permanent_release_controller_admits_every_registered_owner(component):
     if component in stage._OWNERS:
         assert stage._file_successor_plan(plan)
 
+def _ws_status_chain_fixture(tmp_path, monkeypatch):
+    old_sql, new_sql = _schema_fixture()
+    plan = json.loads(_activation_fixture()[1])
+    plan["prior_unit_sha256"] = stage.dep.digest(b"prior")
+    prepared = stage.dep.canonical(plan)
+    receipt = stage._successor_prepared_receipt(
+        prepared, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+    )
+    selection = {**_activation_fixture()[0],
+                 "prepare_request_sha256": stage.dep.digest(prepared),
+                 "prepare_receipt_sha256": stage.dep.digest(receipt)}
+    raw = stage.dep.canonical(selection)
+    key = stage.dep.digest(raw)
+    base = "successor-activation-" + key
+    manifest_sha = stage.dep.digest(b"manifest")
+    state, backups = tmp_path / "state", tmp_path / "backup"
+    state.mkdir()
+    backups.mkdir()
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    check_sha = stage.dep.digest(
+        b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nSET TRANSACTION READ ONLY;\n"
+        + stage._ws_schema_programs(old_sql, new_sql)["check_prior"]
+    )
+    mains = ["1" * 40, "2" * 40, "3" * 40]
+
+    def git(operation, *args):
+        if operation == "merge-base":
+            return b""
+        assert operation == "show"
+        revision, path = args[0].split(":", 1)
+        if path == stage._REQUEST:
+            return raw
+        if path == stage._WS_SQL_PATH:
+            return old_sql if revision == plan["baseline_commit"] else new_sql
+        return revision.encode()
+
+    def write(index, suffix, rows, **fields):
+        backup = backups / (base + suffix)
+        backup.mkdir(exist_ok=True)
+        for name, data in (("manifest.json", b"manifest"), ("prior.service", b"prior"),
+                           ("candidate.service", b"unit"), ("preparation.json", receipt)):
+            (backup / name).write_bytes(data)
+        header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": mains[index],
+                  "request_sha256": key, "prepare_request_sha256": stage.dep.digest(prepared),
+                  "manifest_sha256": manifest_sha, "prior_pid": 123, "backup": str(backup),
+                  **fields}
+        path = state / (base + suffix + ".jsonl")
+        path.write_bytes(b"".join(stage.dep.canonical(row) + b"\n" for row in [header, *rows]))
+        return stage.dep.digest(path.read_bytes()), backup, path
+
+    def status():
+        return stage._ws_status_attempt_chain(
+            raw=raw, prepared=prepared, selection=selection, plan=plan,
+            reviewed_main="4" * 40, git_bytes=git, state_root=state,
+            backup_root=backups, manifest_sha=manifest_sha,
+        )
+
+    read = {"phase": "SCHEMA_READ_INTENT", "at": "now", "actor": "postgres",
+            "operation": "check_prior", "sql_sha256": check_sha}
+    failure = {"phase": "SCHEMA_READ_FAILED", "at": "now", "operation": "check_prior",
+               "sql_sha256": check_sha, "returncode": 1}
+    initial, _, _ = write(0, "", [read, failure])
+    return status, write, initial, read, failure, key
+
+
+def test_ws_status_selects_exact_retry_not_stale_initial(tmp_path, monkeypatch):
+    status, write, initial, read, failure, _ = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    assert [row["attempt"] for row in status()] == ["initial"]
+    retry, _, _ = write(
+        1, ".retry-1", [read, {**failure, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}],
+        prior_read_failure_journal_sha256=initial,
+    )
+    rows = status()
+    assert [row["attempt"] for row in rows] == ["initial", "retry-1"]
+    assert rows[-1]["journal_sha256"] == retry
+    assert rows[-1]["reviewed_main"] == "2" * 40
+
+
+@pytest.mark.parametrize("defect", ["link", "receipt", "truncated", "orphan"])
+def test_ws_status_never_falls_back_from_unverified_retry(tmp_path, monkeypatch, defect):
+    status, write, initial, read, failure, _ = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    _, backup, journal = write(
+        1, ".retry-1", [read, failure],
+        prior_read_failure_journal_sha256="0" * 64 if defect == "link" else initial,
+    )
+    if defect == "receipt":
+        (backup / "preparation.json").write_bytes(b"unrelated")
+    if defect == "truncated":
+        journal.write_bytes(journal.read_bytes().rstrip(b"\n"))
+    if defect == "orphan":
+        journal.unlink()
+    with pytest.raises(RuntimeError, match="COMPONENT_STATUS|SUCCESSOR_ACTIVATION_RECEIPT"):
+        status()
+
+
+def test_ws_status_actor_repair_is_exact_historical_lineage(tmp_path, monkeypatch):
+    status, write, initial, read, failure, key = _ws_status_chain_fixture(tmp_path, monkeypatch)
+    retry, _, _ = write(
+        1, ".retry-1", [read, {**failure, "reason": "SCHEMA_ACTOR_OR_POLICY_DENIED"}],
+        prior_read_failure_journal_sha256=initial,
+    )
+    proof = {**stage._WS_ACTOR_REPAIR, "request_sha256": key,
+             "first_failure_sha256": initial, "denial_sha256": retry,
+             "recovery_journal_sha256": stage.dep.digest(b"recovery")}
+    monkeypatch.setattr(stage, "_WS_ACTOR_REPAIR", proof)
+    final, backup, _ = write(
+        2, ".actor-repair-1", [{"phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"}],
+        prior_read_failure_journal_sha256=initial, prior_actor_denial_sha256=retry,
+        management_receipt_seal_sha256=proof["management_seal"],
+    )
+    (backup / "prior_recovery_journal.json").write_bytes(b"recovery")
+    actor = {**proof, "reviewed_main": "3" * 40,
+             "sql_executed": False, "activation_authority": False}
+    (backup / "migration_actor_repair.json").write_bytes(stage.dep.canonical(actor))
+    rows = status()
+    assert [row["attempt"] for row in rows] == ["initial", "retry-1", "actor-repair-1"]
+    assert rows[-1]["journal_sha256"] == final
+    assert rows[-1]["recorded_phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+    (backup / "migration_actor_repair.json").write_bytes(stage.dep.canonical({
+        **actor, "activation_authority": True,
+    }))
+    with pytest.raises(RuntimeError, match="COMPONENT_STATUS_ACTOR_REPAIR_RECEIPT"):
+        status()
+
