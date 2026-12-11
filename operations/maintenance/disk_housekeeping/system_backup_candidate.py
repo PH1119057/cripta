@@ -600,6 +600,17 @@ def publication_reconcile(root: Path, *, deadline: float) -> dict:
              'BACKUP_PUBLICATION_SURVIVOR_DRIFT')
         # No destructive action before both survivor checks above.
         retiring = root/old[0]
+        retire_marker = root/('.publication-retire-'+stamp+'.json')
+        retire_raw = publication_json({
+            'status': 'RETIRE_INTENT', 'plan_sha256': hashlib.sha256(raw).hexdigest(),
+            'retiring': old[0], 'retained': [old[-1], stamp]})
+        if not publication_exists(retire_marker):
+            # A missing or partial predecessor before durable retirement intent
+            # is unexplained loss, not an interrupted deletion to resume.
+            need(publication_exists(retiring)
+                 and generation_receipt(retiring, deadline=deadline)
+                 == plan['previous'][old[0]], 'BACKUP_PUBLICATION_RETIREMENT_DRIFT')
+        publication_write(retire_marker, retire_raw)
         if publication_exists(retiring):
             publication_directory(retiring)
             with pinned_directory(retiring) as fd:
