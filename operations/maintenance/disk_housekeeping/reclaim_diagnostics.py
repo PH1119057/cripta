@@ -26,7 +26,9 @@ GROUPS = {
 }
 MAX_INDEXES = 16
 BUDGET_SECONDS = 35
-GROUP_BUDGET_SECONDS = {'market': BUDGET_SECONDS, 'native_private': 45}
+# Two observed native_private cycles exhausted 45s on the final index.
+# Keep the 12s individual SQL cap and 100s outer systemd deadline.
+GROUP_BUDGET_SECONDS = {'market': BUDGET_SECONDS, 'native_private': 55}
 QUERY_TIMEOUT_MS = 12000
 GIB = 1024**3
 

@@ -121,8 +121,9 @@ def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
 
     now = [100.0]
     monkeypatch.setattr(diag.time, 'monotonic', lambda: now[0])
-    assert diag.GROUP_BUDGET_SECONDS == {'market': 35, 'native_private': 45}
-    assert sum(diag.GROUP_BUDGET_SECONDS.values()) == 80
+    assert diag.GROUP_BUDGET_SECONDS == {'market': 35, 'native_private': 55}
+    assert sum(diag.GROUP_BUDGET_SECONDS.values()) == 90
+    assert diag.QUERY_TIMEOUT_MS == 12000
     conn = Mock()
     reader = diag.Reader(conn, seconds=diag.GROUP_BUDGET_SECONDS['native_private'])
     reader.execute('SELECT 1')
@@ -130,15 +131,21 @@ def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
         call("SELECT set_config('statement_timeout',%s,false)", ('12000',)),
         call('SELECT 1', ()),
     ]
-    now[0] = 136.0
+    now[0] = 146.0
     reader.execute('SELECT 2')
     assert conn.execute.call_args_list[-2:] == [
         call("SELECT set_config('statement_timeout',%s,false)", ('9000',)),
         call('SELECT 2', ()),
     ]
-    now[0] = 145.0
+    now[0] = 155.0
     with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
         reader.execute('SELECT 3')
+    assert conn.execute.call_count == 4
+    # The market group retains its old deadline independently.
+    market = diag.Reader(conn, seconds=diag.GROUP_BUDGET_SECONDS['market'])
+    now[0] += 35.0
+    with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
+        market.execute('SELECT 4')
     assert conn.execute.call_count == 4
 
 
