@@ -395,6 +395,12 @@ def test_prior_restore_receipts_reused_without_restore(tmp_path):
             'archive': archive, 'database_receipt_sha256': hashlib.sha256(raw).hexdigest(),
             'publication_authorized': False, 'rotation_authorized': False}}))
     manifest.chmod(0o600)
+    # More than 64 retired receipt pairs are historical audit metadata,
+    # not surviving generations or a reason to lose the current proof.
+    for i in range(65):
+        retired = f'20261211T00{i//60:02d}{i%60:02d}Z'
+        (root/('restore-'+retired+'.json')).write_bytes(b'historical')
+        (root/('files-'+retired+'.json')).write_bytes(b'historical')
     proof = ready.prior_restore_evidence(root, now)
     assert proof['status'] == 'PRIOR_DB_AND_FILES_RESTORE_RECORDED'
     assert proof['generation'] == stamp and proof['archive_hashes_rechecked'] is False
