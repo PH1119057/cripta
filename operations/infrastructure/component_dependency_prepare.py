@@ -3385,6 +3385,9 @@ def _switch_prepared_successor(
     if schema is not None:
         schema("check_prior")
     stop_attempted = False
+    stop_proven = False
+    start_attempted = False
+    start_returned = False
     schema_mutation_attempted = False
     schema_committed = False
     binding_attempted = False
@@ -3393,6 +3396,7 @@ def _switch_prepared_successor(
         stop_attempted = True
         stop()
         verify_stopped()
+        stop_proven = True
         if schema is not None:
             schema_mutation_attempted = True
             schema("apply")
@@ -3404,7 +3408,9 @@ def _switch_prepared_successor(
         record("SUCCESSOR_RELOAD_INTENT")
         reload()
         record("SUCCESSOR_START_INTENT")
+        start_attempted = True
         start()
+        start_returned = True
         evidence = accept(True)
         if schema is None and evidence.get("runtime_behavior_verified") is True:
             record("COMPONENT_RUNTIME_ACCEPTED", evidence=evidence)
@@ -3419,6 +3425,12 @@ def _switch_prepared_successor(
         record("SUCCESSOR_FORWARD_FAILED", reason=type(exc).__name__)
         if not stop_attempted:
             raise
+        # A lost systemd response is not rollback authority. The schema-bearing
+        # owner must reconcile the original transition before another command.
+        if schema is not None and (not stop_proven or (start_attempted and not start_returned)):
+            reason = "STOP_OUTCOME_UNKNOWN" if not stop_proven else "START_OUTCOME_UNKNOWN"
+            record("SUCCESSOR_RECONCILIATION_REQUIRED", reason=reason)
+            raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED") from exc
         if schema_mutation_attempted and not schema_committed:
             record("SUCCESSOR_RECONCILIATION_REQUIRED", reason="SCHEMA_OUTCOME_UNKNOWN")
             raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED") from exc

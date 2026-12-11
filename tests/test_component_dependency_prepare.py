@@ -4417,3 +4417,23 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
             assert calls == ["stop", "switch", "reload", "start"]
             assert run() == "COMPONENT_ALREADY_ACCEPTED"
             assert calls == ["stop", "switch", "reload", "start"]
+
+@pytest.mark.parametrize("lost_step", ["stop", "verify_stopped", "start"])
+def test_schema_successor_does_not_rollback_unknown_systemd_transition(lost_step):
+    trace, hooks = _switch_hooks()
+    original = hooks[lost_step]
+
+    def lose_response():
+        original()
+        raise TimeoutError(lost_step)
+
+    hooks[lost_step] = lose_response
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RECONCILIATION_REQUIRED"):
+        stage._switch_prepared_successor(**hooks)
+    assert trace.count(("stop",)) == 1
+    assert ("record", "SUCCESSOR_ROLLBACK_STOP_INTENT") not in trace
+    assert ("schema", "reverse") not in trace
+    assert ("select", False) not in trace
+    assert trace.count(("start",)) == (1 if lost_step == "start" else 0)
+    assert trace[-1] == ("record", "SUCCESSOR_RECONCILIATION_REQUIRED")
+
