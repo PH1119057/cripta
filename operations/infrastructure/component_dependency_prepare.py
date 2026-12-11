@@ -5,6 +5,7 @@ install scripts, registry/DB writes, unit switching or financial operations.
 """
 from __future__ import annotations
 
+import ast
 import fcntl
 import grp
 import importlib
@@ -1347,6 +1348,25 @@ def _research_process(owner: BindingOwner, pid: int, *, paused: bool) -> tuple[s
         raise RuntimeError("BIND_RESEARCH_PROCESS_UNVERIFIED") from exc
 
 
+def _research_successor_source(owner: BindingOwner, source: bytes) -> None:
+    """Preserve the reviewed child-interpreter contract of the job runner."""
+    _need(owner.component in _RESEARCH_OWNERS and bool(source),
+          "SUCCESSOR_RESEARCH_SOURCE")
+    tree = ast.parse(source)
+    if owner.component == "JOB_RUNNER":
+        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+                 and isinstance(node.func.value, ast.Name)
+                 and node.func.value.id == "subprocess"]
+        _need(len(calls) == 1 and bool(calls[0].args), "SUCCESSOR_RESEARCH_CHILD")
+        argv = calls[0].args[0]
+        _need(isinstance(argv, ast.List) and len(argv.elts) >= 3
+              and all(isinstance(node, ast.Constant) and node.value == expected
+                      for node, expected in zip(
+                          argv.elts[:2], ("/usr/bin/python3", "-I"), strict=True,
+                      )), "SUCCESSOR_RESEARCH_CHILD")
+
+
 def _research_idle_sample(owner: BindingOwner, pid: int, expected: str) -> int:
     _research_idle_inventory(expected)
     _, cycles = _research_process(owner, pid, paused=False)
@@ -2495,6 +2515,7 @@ def _binding_replace(owner: BindingOwner, expected: bytes, desired: bytes,
 
 def _sealed_successor_unit_replace(
     owner: BindingOwner, expected: bytes, desired: bytes, *, template: bytes,
+    research_idle_digest: str | None = None,
 ) -> None:
     """Replace only an already specialized, fixed ordinary owner unit.
 
@@ -2503,9 +2524,19 @@ def _sealed_successor_unit_replace(
     the reviewed source, prepared receipt, release lock and stopped-unit gate.
     """
     registered = _OWNERS.get(owner.component)
-    _need(registered is not None
-          and owner.component not in _RESEARCH_OWNERS, "SUCCESSOR_UNIT_OWNER")
+    _need(registered is not None, "SUCCESSOR_UNIT_OWNER")
     assert registered is not None
+    if owner.component in _RESEARCH_OWNERS:
+        _need(isinstance(research_idle_digest, str)
+              and re.fullmatch(r"[a-f0-9]{64}", research_idle_digest) is not None,
+              "SUCCESSOR_RESEARCH_INVENTORY")
+        assert research_idle_digest is not None
+        _research_idle_inventory(research_idle_digest)
+        state = _binding_unit(owner)
+        _need(state["MainPID"] == "0" and state["ActiveState"] == "inactive"
+              and state["SubState"] == "dead", "SUCCESSOR_RESEARCH_STOP_UNVERIFIED")
+    else:
+        _need(research_idle_digest is None, "SUCCESSOR_UNIT_OWNER")
     candidate_owner = (_successor_owner(registered)
                        if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else registered)
     _need(owner in (registered, candidate_owner)
@@ -2660,9 +2691,13 @@ def _ordinary_successor_predecessor(
     must independently attest protected files and the loaded process.
     """
     component = plan.get("component")
-    _need(isinstance(component, str) and component in _OWNERS
-          and component not in _RESEARCH_OWNERS, "SUCCESSOR_ORDINARY_OWNER")
+    _need(isinstance(component, str) and component in _OWNERS,
+          "SUCCESSOR_ORDINARY_OWNER")
     owner = _OWNERS[component]
+    if owner.component in _RESEARCH_OWNERS:
+        _need(isinstance(plan.get("research_idle_digest"), str)
+              and re.fullmatch(r"[a-f0-9]{64}", plan["research_idle_digest"]) is not None,
+              "SUCCESSOR_RESEARCH_INVENTORY")
     for name, size in (("baseline_commit", 40), ("source_commit", 40),
                        ("dependency_digest", 64), ("prior_manifest_sha256", 64),
                        ("prior_unit_sha256", 64)):
@@ -2744,6 +2779,9 @@ def _ordinary_successor_source_plan(
                        if owner.component in _SUCCESSOR_ADDITIONAL_SOURCES else owner)
     template = git_bytes("show", reviewed_main + ":" + owner.prior_fixture)
     entry = git_bytes("show", commit + ":" + owner.entry)
+    if owner.component in _RESEARCH_OWNERS:
+        _research_successor_source(owner, prior_entry)
+        _research_successor_source(owner, entry)
     is_entry = owner.component in _TRADING_ENTRY_OWNERS
     if is_entry:
         candidate_owner, sources = _entry_successor_sources(owner, commit, git_bytes)
@@ -3382,6 +3420,8 @@ def prepare_sealed_successor(
         dep.verify_loaded(dependency, pid)
         connector = (_entry_successor_health(prior_owner, old_root, dependency, pid)
                      if old_owner.component in _TRADING_ENTRY_OWNERS else None)
+        if old_owner.component in _RESEARCH_OWNERS:
+            _research_idle_sample(old_owner, pid, plan["research_idle_digest"])
         _stage_sealed_successor_files(root, files)
         _binding_import(prior_owner, dependency / dep._LAUNCHER,
                         old_root / prior_owner.script_name, dependency)
@@ -3394,6 +3434,8 @@ def prepare_sealed_successor(
         if connector is not None:
             _entry_successor_health(prior_owner, old_root, dependency, pid,
                                     expected_connector=connector)
+        if old_owner.component in _RESEARCH_OWNERS:
+            _research_idle_sample(old_owner, pid, plan["research_idle_digest"])
         return _persist_successor_preparation(
             state_root, raw, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=pid,
@@ -9218,6 +9260,13 @@ def _capture_binding_behavior(
             shadow_command_before = saved("shadow_command_baseline.json")
         elif owner.component == "SAFETY_OBSERVER":
             safety_before = saved("safety_baseline.json")
+        elif owner.component in _RESEARCH_OWNERS:
+            research = saved("research_idle_baseline.json")
+            _need(isinstance(research_idle, str)
+                  and research.get("sha256") == research_idle
+                  and dep.digest(dep.canonical(research.get("inventory"))) == research_idle
+                  and research.get("child_interpreter") == "/usr/bin/python3 -I",
+                  "SUCCESSOR_RESEARCH_BASELINE")
         elif owner.component in _NEXT_MONITORS:
             previous = saved("next_monitor_baseline.json")
             _need(previous["status"] == prior_status
@@ -9334,10 +9383,18 @@ def _capture_binding_behavior(
         baseline_files["safety_baseline.json"] = dep.canonical(safety_before)
         baseline_files["preserved_dns_dropin.conf"] = _unit_file(_SAFETY_DROPIN)
     if owner.component in _RESEARCH_OWNERS:
-        baseline_files["research_idle_baseline.json"] = dep.canonical({
-            "inventory": _research_inventory(), "sha256": research_idle,
-            "child_interpreter": "/usr/bin/python3 -I",
-        })
+        if saved_baselines is not None:
+            baseline_files["research_idle_baseline.json"] = saved_baselines[
+                "research_idle_baseline.json"
+            ]
+        else:
+            inventory = _research_inventory()
+            _need(dep.digest(dep.canonical(inventory)) == research_idle,
+                  "SUCCESSOR_RESEARCH_BASELINE")
+            baseline_files["research_idle_baseline.json"] = dep.canonical({
+                "inventory": inventory, "sha256": research_idle,
+                "child_interpreter": "/usr/bin/python3 -I",
+            })
     if next_before is not None:
         baseline_files["next_monitor_baseline.json"] = dep.canonical({
             "status": prior_status, "db": next_before,
@@ -9547,7 +9604,8 @@ def _ordinary_successor_admission_owner(component: object) -> bool:
 def _file_successor_admission_owner(component: object) -> bool:
     return (_ordinary_successor_admission_owner(component)
             or component == "RUNTIME_RECOVERY_SUPERVISOR"
-            or (isinstance(component, str) and component in _TRADING_ENTRY_OWNERS))
+            or (isinstance(component, str)
+                and component in (_TRADING_ENTRY_OWNERS.keys() | _RESEARCH_OWNERS)))
 
 
 def _file_successor_plan(plan: dict[str, Any]) -> bool:
@@ -9587,6 +9645,9 @@ def _file_successor_request(raw: bytes) -> dict[str, Any]:
               "dependency_digest": 64, "prior_manifest_sha256": 64,
               "prior_unit_sha256": 64, "prior_binding_main": 40,
               "prior_binding_request_sha256": 64}
+    if (isinstance(row, dict) and isinstance(row.get("component"), str)
+            and row["component"] in _RESEARCH_OWNERS):
+        fields["research_idle_digest"] = 64
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
@@ -9725,6 +9786,7 @@ def _ordinary_successor_behavior(
     prior_pid: int, prior_unit: bytes, candidate_unit: bytes, template: bytes,
     commit: str, baseline: str, check_neighbors: Callable[[], None],
     saved_baselines: dict[str, bytes] | None = None,
+    research_idle_digest: str | None = None,
 ) -> tuple[dict[str, bytes], Callable[..., dict[str, Any]]]:
     """Bind the existing behavioral adapter to the two immutable generations.
 
@@ -9742,8 +9804,10 @@ def _ordinary_successor_behavior(
               == prior_pid and prior_pid > 0, "SUCCESSOR_PRIOR_PROCESS")
     behavior = _capture_binding_behavior(
         owner, dependency=dependency, prior_pid=prior_pid, root=root,
-        legacy=old_root, commit=commit, plan={}, sealed_prior_root=old_root,
-        saved_baselines=saved_baselines,
+        legacy=old_root, commit=commit,
+        plan=({"research_idle_digest": research_idle_digest}
+              if research_idle_digest is not None else {}),
+        sealed_prior_root=old_root, saved_baselines=saved_baselines,
     )
 
     def accept(new: bool, *, started_at: float | None = None) -> dict[str, Any]:
@@ -9793,6 +9857,68 @@ def _ws_file_reconciled_history(events: list[dict[str, Any]]) -> list[dict[str, 
     return events[:i - 1] + events[i + 1:]
 
 
+@dataclass(frozen=True)
+class _ResearchSuccessorStop:
+    phase: str
+    intent: dict[str, Any] | None
+    proven: bool
+
+
+def _research_successor_history(
+    events: list[dict[str, Any]], *, digest: str, prior_pid: int,
+) -> tuple[list[dict[str, Any]], _ResearchSuccessorStop | None]:
+    """Check the exact quiesce receipt and strip only its auxiliary phases."""
+    stop_phases = ("SUCCESSOR_STOP_INTENT", "SUCCESSOR_ROLLBACK_STOP_INTENT")
+    normal: list[dict[str, Any]] = []
+    stops: dict[str, _ResearchSuccessorStop] = {}
+    for row in events:
+        phase = row.get("phase")
+        if phase in ("RESEARCH_QUIESCE_INTENT", "RESEARCH_QUIESCENT",
+                     "RESEARCH_STOP_ALREADY_INACTIVE"):
+            _need(bool(normal) and normal[-1].get("phase") in stop_phases,
+                  "SUCCESSOR_RESEARCH_HISTORY")
+            direction = normal[-1]["phase"]
+            evidence = stops[direction]
+            _need(row.get("idle_inventory_sha256") == digest and not evidence.proven,
+                  "SUCCESSOR_RESEARCH_HISTORY")
+            if phase == "RESEARCH_STOP_ALREADY_INACTIVE":
+                _need(direction == stop_phases[1] and evidence.intent is None,
+                      "SUCCESSOR_RESEARCH_HISTORY")
+                stops[direction] = _ResearchSuccessorStop(direction, None, True)
+                continue
+            _need(type(row.get("pid")) is int and row["pid"] > 0
+                  and isinstance(row.get("start_ticks"), str) and row["start_ticks"].isdigit()
+                  and (direction != stop_phases[0] or row["pid"] == prior_pid),
+                  "SUCCESSOR_RESEARCH_HISTORY")
+            if phase == "RESEARCH_QUIESCE_INTENT":
+                _need(evidence.intent is None, "SUCCESSOR_RESEARCH_HISTORY")
+                stops[direction] = _ResearchSuccessorStop(direction, row, False)
+            else:
+                intent = evidence.intent
+                _need(intent is not None and row["pid"] == intent["pid"]
+                      and row["start_ticks"] == intent["start_ticks"],
+                      "SUCCESSOR_RESEARCH_HISTORY")
+                stops[direction] = _ResearchSuccessorStop(direction, intent, True)
+            continue
+        if phase in stop_phases:
+            assert isinstance(phase, str)
+            _need(phase not in stops, "SUCCESSOR_RESEARCH_HISTORY")
+            stops[phase] = _ResearchSuccessorStop(phase, None, False)
+        normal.append(row)
+    normal = _ws_file_reconciled_history(normal)
+    pending = None
+    for i, row in enumerate(normal):
+        phase = row.get("phase")
+        if phase in stop_phases:
+            assert isinstance(phase, str)
+            evidence = stops[phase]
+            if i == len(normal) - 1:
+                pending = evidence
+            else:
+                _need(evidence.proven, "SUCCESSOR_RESEARCH_QUIESCE_UNPROVEN")
+    return normal, pending
+
+
 def _ordinary_successor_activate_locked(
     raw: bytes, prepared: bytes, receipt: bytes, *, plan: dict[str, Any],
     owner: BindingOwner, old_root: Path, root: Path,
@@ -9827,6 +9953,14 @@ def _ordinary_successor_activate_locked(
     )
     recovery_sql = (_ws_unchanged_schema_source(plan, git_bytes)
                     if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" else None)
+    research_idle = plan.get("research_idle_digest") if owner.component in _RESEARCH_OWNERS else None
+    if owner.component in _RESEARCH_OWNERS:
+        _need(isinstance(research_idle, str) and re.fullmatch(r"[a-f0-9]{64}", research_idle)
+              is not None, "SUCCESSOR_RESEARCH_INVENTORY")
+
+    def verify_research_idle() -> None:
+        if research_idle is not None:
+            _research_idle_inventory(research_idle)
 
     def verify_recovery_schema() -> None:
         if recovery_sql is not None:
@@ -9908,6 +10042,39 @@ def _ordinary_successor_activate_locked(
         return not any(owner.unit in line.split()
                        for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines())
 
+    def replace_unit(before: bytes, after: bytes) -> None:
+        if research_idle is not None:
+            _sealed_successor_unit_replace(
+                owner, before, after, template=template, research_idle_digest=research_idle,
+            )
+        else:
+            _sealed_successor_unit_replace(owner, before, after, template=template)
+
+    def stop_selected(phase: str, record_stop: Callable[..., None]) -> None:
+        if research_idle is None:
+            _ctl("stop", owner.unit)
+            return
+        verify_research_idle()
+        state = _binding_unit(owner)
+        _need(manager_idle(), "SUCCESSOR_RESEARCH_MANAGER_BUSY")
+        if state["MainPID"] == "0" and state["ActiveState"] == "inactive":
+            _need(phase == "SUCCESSOR_ROLLBACK_STOP_INTENT" and state["SubState"] == "dead",
+                  "SUCCESSOR_RESEARCH_STOP_UNVERIFIED")
+            record_stop("RESEARCH_STOP_ALREADY_INACTIVE", idle_inventory_sha256=research_idle)
+            return
+        selected = _unit_bytes(owner, template)
+        _need(selected in (prior_unit, candidate_unit), "SUCCESSOR_RESEARCH_BINDING_DRIFT")
+        selected_root = old_root if selected == prior_unit else root
+        pid = _ordinary_successor_live(owner, selected_root, dependency, selected, template)
+        _need(pid > 0 and (phase != "SUCCESSOR_STOP_INTENT"
+              or (pid == prior_pid and selected == prior_unit)), "SUCCESSOR_RESEARCH_PID_DRIFT")
+        _research_stop(owner, pid, research_idle, lambda: _ctl("stop", owner.unit),
+                       manager_idle, record_stop)
+
+    def start_selected() -> None:
+        verify_research_idle()
+        _ctl("start", owner.unit)
+
     neighbors_to_preserve = _next_monitor_neighbors(owner)
     if owner.component == "SAFETY_OBSERVER":
         neighbors_to_preserve += ("cripta-dns-override.service", "systemd-resolved.service")
@@ -9945,6 +10112,8 @@ def _ordinary_successor_activate_locked(
         verify_checkpoint()
         last = events[-1]
         _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
+        if research_idle is not None and last.get("phase") == "RESEARCH_PAUSE_RECONCILED":
+            raise RuntimeError("SUCCESSOR_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED")
         if last.get("phase") in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_ROLLBACK_VERIFIED"):
             accepted = last["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
             selected_root, selected_unit, selected_commit = (
@@ -9979,7 +10148,15 @@ def _ordinary_successor_activate_locked(
         # is not completion: every physical step is independently reconciled.
         phase = last.get("phase")
         phases = [event.get("phase") for event in events]
-        if recovery_sql is not None:
+        pending: _ResearchSuccessorStop | None = None
+        if research_idle is not None:
+            events, pending = _research_successor_history(
+                events, digest=research_idle, prior_pid=prior_pid,
+            )
+            phase = events[-1].get("phase")
+            last = events[-1]
+            phases = [event.get("phase") for event in events]
+        elif recovery_sql is not None:
             events = _ws_file_reconciled_history(events)
             phase = events[-1].get("phase")
             last = events[-1]
@@ -10002,6 +10179,28 @@ def _ordinary_successor_activate_locked(
             route.extend(("SUCCESSOR_ROLLBACK_RELOAD_INTENT", "SUCCESSOR_ROLLBACK_START_INTENT"))
             _need(phases == route[:len(phases)], "SUCCESSOR_RECONCILIATION_REQUIRED")
             new = False
+        if pending is not None:
+            current = _binding_unit(owner)
+            if current["ActiveState"] == "active":
+                _need(pending.intent is not None, "SUCCESSOR_STOP_OUTCOME_UNKNOWN")
+                assert pending.intent is not None
+                actual = _unit_bytes(owner, template)
+                _need(actual in (prior_unit, candidate_unit)
+                      and (pending.phase != "SUCCESSOR_STOP_INTENT" or actual == prior_unit),
+                      "SUCCESSOR_RESEARCH_BINDING_DRIFT")
+                selected_root = old_root if actual == prior_unit else root
+                pid = _ordinary_successor_live(
+                    owner, selected_root, dependency, actual, template,
+                )
+                _need(pid == pending.intent["pid"], "SUCCESSOR_RESEARCH_PID_DRIFT")
+                resumed = _research_reconcile_pause(
+                    owner, pending.intent, prior_unit, candidate_unit, research_idle,
+                )
+                record("RESEARCH_PAUSE_RECONCILED", pid=resumed, restart_performed=False)
+                raise RuntimeError("SUCCESSOR_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED")
+            _need(pending.proven and current["MainPID"] == "0"
+                  and current["ActiveState"] == "inactive"
+                  and current["SubState"] == "dead", "SUCCESSOR_RESEARCH_QUIESCE_UNPROVEN")
         selected_root, selected_unit = (root, candidate_unit) if new else (old_root, prior_unit)
 
         def check_saved_neighbors() -> None:
@@ -10012,6 +10211,7 @@ def _ordinary_successor_activate_locked(
             verify_checkpoint()
             check_saved_neighbors()
             verify_recovery_writer(saved)
+            verify_research_idle()
             if new:
                 compatibility_check(owner.component, baseline, commit)
             _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
@@ -10051,11 +10251,13 @@ def _ordinary_successor_activate_locked(
                     _need(pid > 0 and (not new or pid == prior_pid),
                           "SUCCESSOR_RESUME_PRIOR_DRIFT")
                     record(stop_phase)
-                    _ctl("stop", owner.unit)
+                    stop_selected(stop_phase, record)
                 else:
                     _need(not new, "SUCCESSOR_RESUME_PRIOR_DRIFT")
                     stopped_state()
                     record(stop_phase)
+                    if research_idle is not None:
+                        stop_selected(stop_phase, record)
                 phases.append(stop_phase)
             # A stop intent with a still-running/failed or ambiguous unit is
             # unknown, not permission for a second stop.
@@ -10071,9 +10273,7 @@ def _ordinary_successor_activate_locked(
                 _need(actual_unit in (other_unit, selected_unit), "SUCCESSOR_RESUME_BINDING_DRIFT")
                 if actual_unit != selected_unit:
                     stopped_state()
-                    _sealed_successor_unit_replace(
-                        owner, other_unit, selected_unit, template=template,
-                    )
+                    replace_unit(other_unit, selected_unit)
             _need(_unit_bytes(owner, template) == selected_unit, "SUCCESSOR_RESUME_BINDING_DRIFT")
             state = stopped_state()
             if reload_phase not in phases:
@@ -10090,7 +10290,7 @@ def _ordinary_successor_activate_locked(
                   ) == 0, "SUCCESSOR_RESUME_RELOAD_UNVERIFIED")
             started_at = time.time()
             record(route[-1], started_at_epoch=started_at)
-            _ctl("start", owner.unit)
+            start_selected()
 
         _need(type(started_at) in (int, float) and 0 < started_at <= time.time(),
               "SUCCESSOR_START_INTENT_CLOCK")
@@ -10106,7 +10306,7 @@ def _ordinary_successor_activate_locked(
             owner, old_root=old_root, root=root, dependency=dependency, prior_pid=prior_pid,
             prior_unit=prior_unit, candidate_unit=candidate_unit, template=template,
             commit=commit, baseline=baseline, check_neighbors=check_saved_neighbors,
-            saved_baselines=baseline_files,
+            saved_baselines=baseline_files, research_idle_digest=research_idle,
         )
         evidence = resume_accept(new, started_at=started_at)
         _need(evidence.get("runtime_behavior_verified") is True
@@ -10126,6 +10326,7 @@ def _ordinary_successor_activate_locked(
 
     # A source/proof defect must stop BEFORE the first durable mutation intent.
     compatibility_check(owner.component, baseline, commit)
+    verify_research_idle()
     initial = _binding_unit(owner)
     _need(manager_idle() and _ordinary_successor_live(
         owner, old_root, dependency, prior_unit, template,
@@ -10145,8 +10346,10 @@ def _ordinary_successor_activate_locked(
         owner, old_root=old_root, root=root, dependency=dependency, prior_pid=prior_pid,
         prior_unit=prior_unit, candidate_unit=candidate_unit, template=template,
         commit=commit, baseline=baseline, check_neighbors=check_neighbors,
+        research_idle_digest=research_idle,
     )
     verify_recovery_writer(baseline_files)
+    verify_research_idle()
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
     checkpoint["neighbors.json"] = dep.canonical(neighbors)
@@ -10160,9 +10363,12 @@ def _ordinary_successor_activate_locked(
     _syncdir(state_root)
     verify_checkpoint()
     started_at: float | None = None
+    stop_phase = "SUCCESSOR_STOP_INTENT"
 
     def record_switch(phase: str, **fields: object) -> None:
-        nonlocal started_at
+        nonlocal started_at, stop_phase
+        if phase in ("SUCCESSOR_STOP_INTENT", "SUCCESSOR_ROLLBACK_STOP_INTENT"):
+            stop_phase = phase
         if phase in ("SUCCESSOR_START_INTENT", "SUCCESSOR_ROLLBACK_START_INTENT"):
             started_at = time.time()
             fields["started_at_epoch"] = started_at
@@ -10179,6 +10385,7 @@ def _ordinary_successor_activate_locked(
               "SUCCESSOR_RECONCILIATION_REQUIRED")
         verify_checkpoint()
         verify_recovery_writer(checkpoint)
+        verify_research_idle()
 
     def admission() -> None:
         source_check()
@@ -10197,7 +10404,7 @@ def _ordinary_successor_activate_locked(
 
     def stop() -> None:
         reconcile()
-        _ctl("stop", owner.unit)
+        stop_selected(stop_phase, record_switch)
 
     def select(new: bool) -> None:
         stopped()
@@ -10209,13 +10416,13 @@ def _ordinary_successor_activate_locked(
                              else (prior_unit, candidate_unit))
         if not new and _unit_bytes(owner, template) == desired:
             return
-        _sealed_successor_unit_replace(owner, expected, desired, template=template)
+        replace_unit(expected, desired)
 
     return _switch_prepared_successor(
         record=record_switch, verify_admission=admission, stop=stop, verify_stopped=stopped,
         schema=None, select=select, reload=lambda: _ctl("daemon-reload"),
-        start=lambda: _ctl("start", owner.unit), accept=accept_selected, reconcile=reconcile,
-        strict_systemd=recovery_sql is not None,
+        start=start_selected, accept=accept_selected, reconcile=reconcile,
+        strict_systemd=recovery_sql is not None or research_idle is not None,
     )
 
 

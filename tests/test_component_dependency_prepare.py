@@ -4939,3 +4939,123 @@ def test_ws_file_observation_refuses_new_activation_or_ttl_drift():
     with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_CONTRACT"):
         stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
 
+def _research_file_request(component):
+    return {**_ws_file_request(), "component": component, "research_idle_digest": "9" * 64}
+
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_successor_requires_reviewed_idle_inventory(component):
+    plan = _research_file_request(component)
+    assert stage._successor_request(stage.dep.canonical(plan)) == plan
+    assert stage._file_successor_plan(plan)
+    for invalid in (None, "", "g" * 64):
+        with pytest.raises(RuntimeError, match="SUCCESSOR"):
+            stage._successor_request(stage.dep.canonical({
+                **plan, "research_idle_digest": invalid,
+            }))
+    missing = dict(plan)
+    del missing["research_idle_digest"]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(missing))
+
+
+def test_research_file_request_does_not_extend_other_owners():
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(_research_file_request("BYBIT_LATENCY")))
+
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_source_preserves_child_interpreter(component):
+    owner = stage._OWNERS[component]
+    source = (Path(__file__).resolve().parents[1] / owner.entry).read_bytes()
+    stage._research_successor_source(owner, source)
+    if component == "JOB_RUNNER":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_CHILD"):
+            stage._research_successor_source(
+                owner, source.replace(b'"/usr/bin/python3"', b'"python"'),
+            )
+
+
+def _research_successor_rows():
+    return [{"phase": "SUCCESSOR_ADMISSION"}, {"phase": "SUCCESSOR_STOP_INTENT"}]
+
+
+def _research_successor_quiesce(phase, *, pid=99, digest="9" * 64, ticks="123"):
+    return {"phase": phase, "pid": pid, "start_ticks": ticks,
+            "idle_inventory_sha256": digest}
+
+
+@pytest.mark.parametrize("cut", [0, 1, 2])
+def test_research_successor_pending_stop_preserves_quiesce_evidence(cut):
+    aux = [_research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+           _research_successor_quiesce("RESEARCH_QUIESCENT")]
+    rows = _research_successor_rows() + aux[:cut]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows()
+    assert pending is not None and pending.proven is (cut == 2)
+    assert pending.intent == (aux[0] if cut else None)
+
+
+@pytest.mark.parametrize("bad", [
+    _research_successor_quiesce("RESEARCH_QUIESCE_INTENT", pid=100),
+    _research_successor_quiesce("RESEARCH_QUIESCE_INTENT", digest="8" * 64),
+    _research_successor_quiesce("RESEARCH_QUIESCENT"),
+    {"phase": "SUCCESSOR_BINDING_INTENT"},
+])
+def test_research_successor_rejects_unproven_stop_or_foreign_pid(bad):
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH"):
+        stage._research_successor_history(
+            _research_successor_rows() + [bad], digest="9" * 64, prior_pid=99,
+        )
+
+
+def test_research_successor_quiesce_readback_precedes_binding():
+    rows = _research_successor_rows() + [
+        _research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+        _research_successor_quiesce("RESEARCH_QUIESCENT"),
+        {"phase": "SUCCESSOR_BINDING_INTENT"},
+    ]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows() + [{"phase": "SUCCESSOR_BINDING_INTENT"}]
+    assert pending is None
+
+
+def test_research_successor_lost_stop_response_is_not_new_stop_authority():
+    rows = _research_successor_rows() + [
+        _research_successor_quiesce("RESEARCH_QUIESCE_INTENT"),
+        _research_successor_quiesce("RESEARCH_QUIESCENT"),
+        {"phase": "SUCCESSOR_FORWARD_FAILED"},
+        {"phase": "SUCCESSOR_RECONCILIATION_REQUIRED", "reason": "STOP_OUTCOME_UNKNOWN"},
+    ]
+    normal, pending = stage._research_successor_history(rows, digest="9" * 64, prior_pid=99)
+    assert normal == _research_successor_rows()
+    assert pending is not None and pending.proven
+
+@pytest.mark.parametrize("component", ["JOB_INTAKE", "JOB_RUNNER"])
+def test_research_file_successor_cas_requires_idle_and_stopped(monkeypatch, component):
+    owner = stage._OWNERS[component]
+    replace = Mock()
+    idle = Mock()
+    monkeypatch.setattr(stage, "_binding_replace", replace)
+    monkeypatch.setattr(stage, "_research_idle_inventory", idle)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_INVENTORY"):
+        stage._sealed_successor_unit_replace(owner, b"prior", b"new", template=b"template")
+    idle.assert_not_called()
+    replace.assert_not_called()
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: {
+        "MainPID": "11", "ActiveState": "active", "SubState": "running",
+    })
+    with pytest.raises(RuntimeError, match="SUCCESSOR_RESEARCH_STOP_UNVERIFIED"):
+        stage._sealed_successor_unit_replace(
+            owner, b"prior", b"new", template=b"template", research_idle_digest="9" * 64,
+        )
+    idle.assert_called_once_with("9" * 64)
+    replace.assert_not_called()
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: {
+        "MainPID": "0", "ActiveState": "inactive", "SubState": "dead",
+    })
+    stage._sealed_successor_unit_replace(
+        owner, b"prior", b"new", template=b"template", research_idle_digest="9" * 64,
+    )
+    replace.assert_called_once_with(owner, b"prior", b"new")
+
