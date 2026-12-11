@@ -1710,6 +1710,7 @@ def activate_running_locked(
     def record(phase: str, **details: Any) -> None:
         try:
             host._record(journal, phase, **details)
+            events.append({"phase": phase, **details})
         except Exception:
             raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
 

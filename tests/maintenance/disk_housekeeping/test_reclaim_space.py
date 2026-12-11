@@ -71,7 +71,7 @@ def test_failed_stat_blocks(monkeypatch):
 
 
 @pytest.mark.parametrize('changes', [
-    {'relation': 'analytics.public_market_source_seconds'},
+    {'relation': 'analytics.native_public_trade_events'},
     {'root_device': 2065}, {'reserve_bytes': S.GIB-1},
     {'table_oid': True}, {'wal_bytes': -1}, {'old_relation_bytes': S.GIB+1},
     {'temp_limit_kib': 128}, {'stop_margin_bytes': S.GIB},
@@ -79,3 +79,12 @@ def test_failed_stat_blocks(monkeypatch):
 def test_scope_and_limits_rejected(changes):
     with pytest.raises(S.SpaceBlocked):
         replace(plan(), **changes).additional_screen_bytes()
+
+
+def test_second_profile_size_limit_and_first_limit_preserved():
+    second = replace(plan(), relation=S.SECOND_RELATION, old_relation_bytes=1118347264)
+    assert second.additional_screen_bytes() == 2*1118347264 + 167772160 + 384*S.MIB
+    with pytest.raises(S.SpaceBlocked, match='HEAP_SPACE_LIMITS'):
+        replace(second, old_relation_bytes=S.SECOND_MAX_BYTES+1).additional_screen_bytes()
+    with pytest.raises(S.SpaceBlocked, match='HEAP_SPACE_LIMITS'):
+        replace(second, relation=S.RELATION).additional_screen_bytes()
