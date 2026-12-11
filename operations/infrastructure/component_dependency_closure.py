@@ -374,6 +374,45 @@ def _ticks(proc: Path) -> str:
     return (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
 
 
+_DELETED_GLIBC_DATA = {
+    "/usr/lib/locale/locale-archive (deleted)": ("r--p", b"\x09\x01\x02\xde"),
+    "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache (deleted)": (
+        "r--s", b"\x24\x03\x01\x20"),
+}
+
+
+def _verify_deleted_glibc_mapping(proc: Path, fields: list[str]) -> None:
+    """Prove the original non-executable system data inode, never its replacement.
+
+    Only the existing privileged controller can read the kernel's map_files
+    handle. An unavailable handle, changed identity or unknown file stays
+    blocked. These two data formats are not part of the sealed ELF closure.
+    """
+    expected = _DELETED_GLIBC_DATA.get(fields[5])
+    _need(os.geteuid() == 0 and expected is not None
+          and fields[1] == expected[0] and fields[2] == "00000000"
+          and re.fullmatch(r"[0-9a-f]+-[0-9a-f]+", fields[0]) is not None,
+          "DELETED_MAPPING")
+    assert expected is not None
+    mapping = proc / "map_files" / fields[0]
+    try:
+        major, minor = (int(n, 16) for n in fields[3].split(":"))
+        _need(os.readlink(mapping) == fields[5], "DELETED_MAPPING")
+        # map_files is a kernel-generated magic link to the mapped inode.
+        # O_NOFOLLOW would reject it; do not open the ordinary pathname.
+        fd = os.open(mapping, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            _need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                  and info.st_nlink == 0 and not info.st_mode & 0o133
+                  and (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+                  == (major, minor, int(fields[4]))
+                  and handle.read(4) == expected[1], "DELETED_MAPPING")
+        _need(os.readlink(mapping) == fields[5], "DELETED_MAPPING")
+    except (OSError, ValueError):
+        raise DependencyClosureBlocked("COMPONENT_DEPENDENCY_DELETED_MAPPING") from None
+
+
 def verify_loaded(root: Path, pid: int) -> None:
     """ELF mapping readback; the controller independently verifies PID scope."""
     _need(type(pid) is int and pid > 0, "PID")
@@ -381,11 +420,15 @@ def verify_loaded(root: Path, pid: int) -> None:
     ticks = _ticks(proc)
     _need(os.readlink(proc / "exe") == str(root / _LOADER), "LOADER")
     mapped: set[Path] = set()
+    deleted_data: set[str] = set()
     for line in (proc / "maps").read_text().splitlines():
         fields = line.split(maxsplit=5)
         if len(fields) != 6 or not fields[5].startswith("/") or fields[4] == "0":
             continue
-        _need(not fields[5].endswith(" (deleted)"), "DELETED_MAPPING")
+        if fields[5].endswith(" (deleted)"):
+            _verify_deleted_glibc_mapping(proc, fields)
+            deleted_data.add(line)
+            continue
         path = Path(fields[5])
         major, minor = (int(n, 16) for n in fields[3].split(":"))
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -397,6 +440,9 @@ def verify_loaded(root: Path, pid: int) -> None:
             if handle.read(4) == b"\x7fELF":
                 _need(path.is_relative_to(root) and path.resolve() == path, "EXTERNAL_ELF")
                 mapped.add(path)
+    if deleted_data:
+        _need(deleted_data <= set((proc / "maps").read_text().splitlines()),
+              "DELETED_MAPPING")
     _need({root / _LOADER, root / _PYTHON} <= mapped
           and _ticks(proc) == ticks, "LOADED_IDENTITY")
 
