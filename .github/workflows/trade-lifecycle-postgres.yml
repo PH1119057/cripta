@@ -178,7 +178,8 @@ jobs:
           for migration in \
             operations/sql/20261112_r06_entry_publication_checkpoint_lineage.sql \
             operations/sql/20261112_r06_checkpoint_release_bridge.sql \
-            operations/sql/20261114_r07_source_epoch_transaction_guard.sql; do
+            operations/sql/20261114_r07_source_epoch_transaction_guard.sql \
+            operations/sql/20261211_r06_directed_cursor_transfer.sql; do
             psql -X -v ON_ERROR_STOP=1 -d cripta_adoption_ci -f "$migration"
           done
           CRIPTA_TRADE_LIFECYCLE_TEST_DSN=postgresql://postgres:disposable_ci_only@127.0.0.1:5432/cripta_adoption_ci \

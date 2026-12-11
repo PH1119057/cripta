@@ -75,6 +75,27 @@ def receive(stream: BinaryIO, deadline: float) -> dict:
     raise E.ReclaimBlocked('HEAP_NATIVE_WIRE_SIZE')
 
 
+# A denial frame cannot acknowledge a broker request or authorize a write.
+# Only explicit bounded reason codes from the native gate are retained.
+FAILURE_CODE = re.compile(
+    r'(?:HEAP_|SCOPED_HEAP_|RECLAIM_|PHYSICAL_RECLAIM_|PG_|MONITOR_|NO_ELIGIBLE_|'
+    r'COMPETING_|POST_HEAP_|AUTOCOMMIT_|BOUNDED_)[A-Z0-9_]{1,72}\Z')
+
+
+def worker_failure(exc: Exception) -> dict:
+    code = str(exc)
+    return {'failure': code if FAILURE_CODE.fullmatch(code) else 'HEAP_NATIVE_WORKER_BLOCKED'}
+
+
+def reject_failure(msg: dict) -> None:
+    if 'failure' not in msg:
+        return
+    code = msg['failure']
+    E.need(set(msg) == {'failure'} and isinstance(code, str)
+           and FAILURE_CODE.fullmatch(code) is not None, 'HEAP_NATIVE_FAILURE_SCHEMA')
+    raise E.ReclaimBlocked(code)
+
+
 class Peer:
     def __init__(self, reader: BinaryIO, writer: BinaryIO, deadline: float):
         self.reader, self.writer, self.deadline = reader, writer, deadline
@@ -262,6 +283,7 @@ def run_native(dest: Path, admission: B.Admission, screen: S.Screen, cfg: dict, 
                               'config': cfg, 'policy': policy, 'monitor': monitor})
             while broker.result is None:
                 msg = receive(proc.stdout, deadline)
+                reject_failure(msg)
                 send(proc.stdin, broker.handle(msg))
             E.need(proc.wait(timeout=10) == 0, 'HEAP_NATIVE_WORKER_FAILED')
         except Exception as exc:
@@ -349,6 +371,10 @@ def read_only_worker() -> int:
             '-c lock_timeout=1000')) as conn:
         if set(job) == {'release', 'action'} and job['action'] == 'inspect':
             value = B.reclaim_diagnostics.collect(conn, 'market')
+        elif set(job) == {'release', 'action', 'target', 'config', 'policy', 'monitor'} and job['action'] == 'selection':
+            target = E.HeapTarget(**job['target'])
+            value = B.native_heap_selection(conn, target, job['monitor'],
+                                            job['config'], job['policy'])
         elif set(job) == {'release', 'action', 'proof'} and job['action'] == 'compare':
             value = B.N.compare_current_heap(conn, job['proof'], deadline=time.monotonic()+30)
         elif set(job) == {'release', 'action', 'target', 'baseline'} and job['action'] == 'observe':
@@ -396,5 +422,12 @@ if __name__ == '__main__':
         raise SystemExit('HEAP_NATIVE_FIXED_WORKER_ONLY')
     try:
         raise SystemExit(worker() if sys.argv[1] == '--worker' else read_only_worker())
-    except Exception:
+    except Exception as exc:
+        # Do not send stderr, traceback, SQL values or arbitrary exception text.
+        # A pending root journal still requires reconciliation, never a retry.
+        if sys.argv[1] == '--worker':
+            try:
+                send(sys.stdout.buffer, worker_failure(exc))
+            except (OSError, ValueError):
+                pass
         raise SystemExit('HEAP_NATIVE_WORKER_BLOCKED') from None

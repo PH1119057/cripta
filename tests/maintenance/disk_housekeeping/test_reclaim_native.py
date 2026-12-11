@@ -66,3 +66,21 @@ def test_wire_roundtrip():
         value = {'seq': 1, 'ok': True, 'value': {'fixture': 1}}
         N.send(writer, value)
         assert N.receive(reader, time.monotonic()+1) == value
+
+
+@pytest.mark.parametrize(('message', 'reason'), [
+    ('HEAP_FRESH_COMPETING_ACTIVITY', 'HEAP_FRESH_COMPETING_ACTIVITY'),
+    ('NO_ELIGIBLE_FRESH_HEAP_REQUEST', 'NO_ELIGIBLE_FRESH_HEAP_REQUEST'),
+    ('private SQL values must not leave the worker', 'HEAP_NATIVE_WORKER_BLOCKED'),
+])
+def test_native_denial_frame_is_bounded_and_fail_closed(message, reason):
+    frame = N.worker_failure(RuntimeError(message))
+    assert frame == {'failure': reason}
+    with pytest.raises(E.ReclaimBlocked) as exc:
+        N.reject_failure(frame)
+    assert str(exc.value) == reason
+    with pytest.raises(E.ReclaimBlocked, match='HEAP_NATIVE_FAILURE_SCHEMA'):
+        N.reject_failure({'failure': reason, 'seq': 1, 'ok': True})
+    with pytest.raises(E.ReclaimBlocked, match='HEAP_NATIVE_FAILURE_SCHEMA'):
+        N.reject_failure({'failure': 'arbitrary private text'})
+    N.reject_failure({'seq': 1, 'action': 'pending', 'value': None})
