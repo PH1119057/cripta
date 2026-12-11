@@ -4800,4 +4800,140 @@ def test_ws_prior_continuation_keeps_forward_unknown_start_fenced():
     with pytest.raises(RuntimeError, match="WS_PRIOR"):
         _ws_prior_plan(events)
 
+def _ws_file_request():
+    return {"schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+            "component": "RUNTIME_RECOVERY_SUPERVISOR", "source_commit": "a" * 40,
+            "baseline_commit": "b" * 40, "dependency_digest": "c" * 64,
+            "prior_manifest_sha256": "d" * 64, "prior_unit_sha256": "e" * 64,
+            "prior_binding_main": "f" * 40, "prior_binding_request_sha256": "1" * 64}
+
+
+def test_ws_file_and_historical_schema_requests_are_distinct():
+    plan = _ws_file_request()
+    assert stage._successor_request(stage.dep.canonical(plan)) == plan
+    assert stage._file_successor_plan(plan)
+    historical = {key: value for key, value in plan.items()
+                  if not key.startswith("prior_binding_")}
+    assert stage._successor_request(stage.dep.canonical(historical)) == historical
+    assert not stage._file_successor_plan(historical)
+    missing = dict(plan)
+    del missing["prior_binding_main"]
+    with pytest.raises(RuntimeError, match="SUCCESSOR_ORDINARY_REQUEST"):
+        stage._successor_request(stage.dep.canonical(missing))
+    owner = stage._OWNERS[plan["component"]]
+    assert stage._file_successor_owner_matches(owner)
+    assert stage._file_successor_owner_matches(stage._successor_owner(owner))
+
+
+def _ws_current_sql():
+    return (Path(__file__).resolve().parents[1] / stage._WS_SQL_PATH).read_bytes()
+
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_ws_file_schema_check_is_read_only_and_preserves_migration_guard(granted):
+    target = _ws_current_sql()
+    old = target.replace(stage._WS_SQL_NEW_TTL.encode(), stage._WS_SQL_OLD_TTL.encode(), 1)
+    old = old.replace(stage._WS_SQL_GRANT.encode(), b"", 1)
+    source = target if granted else old
+    plan = _ws_file_request()
+    assert stage._ws_unchanged_schema_source(plan, lambda *args: source) == source
+    guard = stage._ws_unchanged_schema_program(source)
+    assert b"WS_SCHEMA_MIGRATION_FUNCTION_DRIFT" in guard
+    assert b"WS_SCHEMA_MIGRATION_ACL_DRIFT" in guard
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" not in guard
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in stage._ws_schema_programs(old, target)["apply"]
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in stage._ws_schema_programs(old, target)["reverse"]
+    assert b"CREATE OR REPLACE FUNCTION" not in guard
+    assert b"GRANT SELECT" not in guard
+
+
+def test_ws_file_schema_change_cannot_enter_file_route():
+    source = _ws_current_sql()
+    plan = _ws_file_request()
+    with pytest.raises(RuntimeError, match="WS_FILE_SCHEMA_DELTA"):
+        stage._ws_unchanged_schema_source(
+            plan, lambda _, ref: source if ref.startswith(plan["baseline_commit"]) else source + b" ",
+        )
+
+
+@pytest.mark.parametrize("operation", ["apply", "reverse", "check_prior", "check_target"])
+def test_ws_identical_schema_does_not_admit_migration_operations(monkeypatch, operation):
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    source = _ws_current_sql()
+    run = Mock()
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_SQL_DELTA"):
+        stage._run_ws_schema_program(source, source, operation, record=Mock())
+    run.assert_not_called()
+
+
+def test_ws_file_schema_read_only_transaction(monkeypatch):
+    source = _ws_current_sql()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(stage, "_require_ws_migration_capabilities", lambda: None)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"", b""))
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    record = Mock()
+    digest = stage._run_ws_schema_program(source, source, "check_unchanged", record=record)
+    sql = run.call_args.kwargs["input"]
+    assert sql.startswith(b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                          b"SET TRANSACTION READ ONLY;\n")
+    assert digest == stage.dep.digest(sql)
+    assert [call.args[0] for call in record.call_args_list] == [
+        "SCHEMA_READ_INTENT", "SCHEMA_READ_VERIFIED",
+    ]
+
+
+@pytest.mark.parametrize("intent,reason", [("STOP", "STOP_OUTCOME_UNKNOWN"),
+                                         ("START", "START_OUTCOME_UNKNOWN")])
+def test_ws_file_systemd_fence_only_normalizes_exact_outcome(intent, reason):
+    rows = [{"phase": "SUCCESSOR_ADMISSION"}, {"phase": "SUCCESSOR_" + intent + "_INTENT"},
+            {"phase": "SUCCESSOR_FORWARD_FAILED"},
+            {"phase": "SUCCESSOR_RECONCILIATION_REQUIRED", "reason": reason}]
+    assert stage._ws_file_reconciled_history(rows) == rows[:2]
+    rows[-1]["reason"] = "EXPLICIT_POLICY_DENIAL"
+    with pytest.raises(RuntimeError, match="WS_FILE_RECONCILIATION_HISTORY"):
+        stage._ws_file_reconciled_history(rows)
+
+
+def _ws_file_status(technical_state, ttl):
+    stamp = int(stage.time.time() * 1000)
+    release = "f" * 40
+    evidence = {
+        "status": "OBSERVE_ONLY", "release": release,
+        "units": {str(i): {"dispatch": False} for i in range(10)},
+        "sub_ws_technical": {
+            "state": technical_state, "reason": "UNCHANGED",
+            "exchange_mutation": False, "gate_change": False, "owner_arm_change": False,
+        },
+    }
+    if ttl is not None:
+        evidence["technical_heartbeat_max_age_seconds"] = ttl
+        evidence["sub_ws_liveness"] = {"max_age_seconds": ttl, "activation_authority": False}
+    return {"file_mtime_ms": stamp, "release": release, "journal_sha256": "e" * 64,
+            "evidence": evidence}
+
+
+@pytest.mark.parametrize("state", ["BLOCKED", "NO_LATCH", "RECOVERED"])
+@pytest.mark.parametrize("ttl", [None, 60])
+def test_ws_file_observes_same_technical_state_without_claiming_recovery(state, ttl):
+    baseline = _ws_file_status(state, ttl)
+    row = json.loads(json.dumps(baseline))
+    assert stage._ws_file_observation(row, baseline, started=stage.time.time() - 1,
+                                      previous=0) == row["file_mtime_ms"]
+    row["journal_sha256"] = "c" * 64
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_DRIFT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+
+
+def test_ws_file_observation_refuses_new_activation_or_ttl_drift():
+    baseline = _ws_file_status("NO_LATCH", 60)
+    row = json.loads(json.dumps(baseline))
+    row["evidence"]["sub_ws_liveness"]["activation_authority"] = True
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_CONTRACT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+    row = json.loads(json.dumps(baseline))
+    row["evidence"]["technical_heartbeat_max_age_seconds"] = 8
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_CONTRACT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
 

@@ -2612,7 +2612,7 @@ def _successor_owner(owner: BindingOwner) -> BindingOwner:
 
 def _successor_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
-    if isinstance(row, dict) and _file_successor_admission_owner(row.get("component")):
+    if isinstance(row, dict) and _file_successor_plan(row):
         return _file_successor_request(raw)
     fields = {"source_commit": 40, "baseline_commit": 40,
               "dependency_digest": 64, "prior_manifest_sha256": 64,
@@ -2735,6 +2735,8 @@ def _ordinary_successor_source_plan(
     _need(prior_unit == expected_unit, "SUCCESSOR_UNIT_CONTRACT")
     owner = _OWNERS[prior_owner.component]
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" and _file_successor_plan(plan):
+        _ws_unchanged_schema_source(plan, git_bytes)
     root = prior_root.parent / commit
     local = json.loads(prior_manifest).get("local_sources", {})
     prior_entry = prior_files[owner.script_name]
@@ -2814,11 +2816,20 @@ _WS_SQL_COLUMNS = (
 )
 
 
-def _ws_sql_guard(body: str, *, granted: bool) -> str:
+def _ws_sql_guard(body: str, *, granted: bool, financial_state: bool = True) -> str:
     _need("$ws_expected$" not in body and "$ws_guard$" not in body,
           "SUCCESSOR_SQL_DELIMITER")
     columns = ",".join("'" + c + "'" for c in _WS_SQL_COLUMNS)
     expected = "TRUE" if granted else "FALSE"
+    financial_guard = """
+  IF NOT EXISTS (SELECT 1 FROM control.execution_gates
+                   WHERE mode='mainnet' AND enabled=0)
+     OR EXISTS (SELECT 1 FROM strategy_entry.execution_permissions WHERE enabled=true)
+     OR EXISTS (SELECT 1 FROM control.live_arm_sessions WHERE state='ACTIVE')
+     OR EXISTS (SELECT 1 FROM control.account_live_arm_sessions WHERE state='ACTIVE')
+  THEN
+    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FINANCIAL_STATE';
+  END IF;""" if financial_state else ""
     return f"""
 DO $ws_guard$
 DECLARE f pg_catalog.pg_proc%ROWTYPE;
@@ -2854,14 +2865,7 @@ BEGIN
   THEN
     RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_ACL_DRIFT';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM control.execution_gates
-                   WHERE mode='mainnet' AND enabled=0)
-     OR EXISTS (SELECT 1 FROM strategy_entry.execution_permissions WHERE enabled=true)
-     OR EXISTS (SELECT 1 FROM control.live_arm_sessions WHERE state='ACTIVE')
-     OR EXISTS (SELECT 1 FROM control.account_live_arm_sessions WHERE state='ACTIVE')
-  THEN
-    RAISE EXCEPTION 'WS_SCHEMA_MIGRATION_FINANCIAL_STATE';
-  END IF;
+{financial_guard.lstrip(chr(10))}
 END;
 $ws_guard$;
 """
@@ -3002,6 +3006,82 @@ def _ws_schema_client_failure(stderr: bytes | None) -> str:
     return "SCHEMA_CLIENT_UNCLASSIFIED"
 
 
+def _ws_file_observation(
+    row: dict[str, Any], baseline: dict[str, Any], *, started: float, previous: int,
+) -> int:
+    """Observe the exact unchanged recovery contract, not a synthetic latch clear."""
+    old = baseline.get("evidence")
+    new = row.get("evidence")
+    _need(isinstance(old, dict) and isinstance(new, dict)
+          and isinstance(old.get("units"), dict) and len(old["units"]) == 10,
+          "WS_FILE_OBSERVATION_SCOPE")
+    old_technical = old.get("sub_ws_technical")
+    new_technical = new.get("sub_ws_technical")
+    _need(isinstance(old_technical, dict) and isinstance(new_technical, dict)
+          and all(new_technical.get(key) is False and old_technical.get(key) is False
+                  for key in ("exchange_mutation", "gate_change", "owner_arm_change"))
+          and new_technical.get("state") == old_technical.get("state")
+          and new_technical.get("reason") == old_technical.get("reason")
+          and isinstance(baseline.get("journal_sha256"), str)
+          and re.fullmatch(r"[a-f0-9]{64}", baseline["journal_sha256"]) is not None
+          and row.get("journal_sha256") == baseline["journal_sha256"],
+          "WS_FILE_OBSERVATION_DRIFT")
+    release = baseline.get("release")
+    _need(isinstance(release, str) and re.fullmatch(r"[a-f0-9]{40}", release) is not None,
+          "WS_FILE_OBSERVATION_RELEASE")
+    ttl = old.get("technical_heartbeat_max_age_seconds")
+    _need(new.get("technical_heartbeat_max_age_seconds") == ttl,
+          "WS_FILE_OBSERVATION_CONTRACT")
+    old_liveness, new_liveness = old.get("sub_ws_liveness"), new.get("sub_ws_liveness")
+    if old_liveness is not None:
+        _need(isinstance(old_liveness, dict) and isinstance(new_liveness, dict)
+              and new_liveness.get("max_age_seconds") == old_liveness.get("max_age_seconds")
+              and old_liveness.get("activation_authority") is False
+              and new_liveness.get("activation_authority") is False,
+              "WS_FILE_OBSERVATION_CONTRACT")
+    else:
+        _need(new_liveness is None, "WS_FILE_OBSERVATION_CONTRACT")
+    return _successor_observation(
+        row, release=release, expected_units=set(old["units"]), started=started,
+        previous=previous, new=ttl == 60,
+    )
+
+
+def _ws_unchanged_schema_source(
+    plan: dict[str, Any], git_bytes: Callable[..., bytes],
+) -> bytes:
+    """Bind the file-only request to one exact reviewed SQL source on both sides."""
+    _need(plan.get("component") == "RUNTIME_RECOVERY_SUPERVISOR"
+          and _file_successor_plan(plan), "WS_FILE_SUCCESSOR_SCOPE")
+    prior = git_bytes("show", plan["baseline_commit"] + ":" + _WS_SQL_PATH)
+    target = git_bytes("show", plan["source_commit"] + ":" + _WS_SQL_PATH)
+    _need(bool(prior) and prior == target, "WS_FILE_SCHEMA_DELTA")
+    # Validate the unchanged source against the same fixed schema family
+    # used by the migration adapter. Arbitrary SQL cannot be passed through.
+    _ws_unchanged_schema_program(prior)
+    return prior
+
+
+def _ws_unchanged_schema_program(source: bytes) -> bytes:
+    old_ttl, new_ttl = _WS_SQL_OLD_TTL.encode(), _WS_SQL_NEW_TTL.encode()
+    grant = _WS_SQL_GRANT.encode()
+    marker = b"GRANT INSERT ON runtime.account_ws_technical_resume_events\n"
+    if source.count(new_ttl) == source.count(grant) == 1:
+        prior = source.replace(new_ttl, old_ttl, 1).replace(grant, b"", 1)
+        _ws_schema_programs(prior, source)
+        granted = True
+    else:
+        _need(source.count(old_ttl) == source.count(marker) == 1
+              and new_ttl not in source and grant not in source, "WS_FILE_SCHEMA_FAMILY")
+        target = source.replace(old_ttl, new_ttl, 1).replace(marker, grant + marker, 1)
+        _ws_schema_programs(source, target)
+        granted = False
+    text = source.decode("utf-8")
+    body = text.split("AS $resume$", 1)[1].split("$resume$;", 1)[0]
+    return ("SET LOCAL lock_timeout = '3s';\nSET LOCAL statement_timeout = '20s';\n"
+            + _ws_sql_guard(body, granted=granted, financial_state=False)).encode()
+
+
 def _run_ws_schema_program(
     prior: bytes, target: bytes, operation: str, *,
     record: Callable[..., None],
@@ -3014,9 +3094,13 @@ def _run_ws_schema_program(
     service quiescence and independent state readback. No retry is performed here.
     """
     _need(os.geteuid() == 0, "SUCCESSOR_SQL_ROOT_ACTOR")
-    programs = _ws_schema_programs(prior, target)
+    if operation == "check_unchanged":
+        _need(prior == target, "WS_FILE_SCHEMA_DELTA")
+        programs = {"check_unchanged": _ws_unchanged_schema_program(prior)}
+    else:
+        programs = _ws_schema_programs(prior, target)
     _need(operation in programs, "SUCCESSOR_SQL_OPERATION")
-    is_read = operation in ("check_prior", "check_target")
+    is_read = operation in ("check_prior", "check_target", "check_unchanged")
     prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
     if is_read:
         prefix += b"SET TRANSACTION READ ONLY;\n"
@@ -3274,7 +3358,7 @@ def prepare_sealed_successor(
         _need(prior_root == old_root and expected_unit == prior_unit,
               "SUCCESSOR_PREDECESSOR_DRIFT")
         _sealed_successor_files(old_root, prior_files)
-        if _file_successor_admission_owner(plan["component"]):
+        if _file_successor_plan(plan):
             _need(backup_root is not None, "SUCCESSOR_ORDINARY_BACKUP_ROOT")
             assert backup_root is not None
             _ordinary_successor_prior_acceptance(
@@ -3374,6 +3458,7 @@ def _switch_prepared_successor(
     schema: Callable[[str], str] | None, select: Callable[[bool], None],
     reload: Callable[[], None], start: Callable[[], None],
     accept: Callable[[bool], dict[str, Any]], reconcile: Callable[[], None],
+    strict_systemd: bool = False,
 ) -> str:
     """Switch one sealed owner and an optional reviewed schema delta, under one lock.
 
@@ -3427,7 +3512,9 @@ def _switch_prepared_successor(
             raise
         # A lost systemd response is not rollback authority. The schema-bearing
         # owner must reconcile the original transition before another command.
-        if schema is not None and (not stop_proven or (start_attempted and not start_returned)):
+        if (schema is not None or strict_systemd) and (
+            not stop_proven or (start_attempted and not start_returned)
+        ):
             reason = "STOP_OUTCOME_UNKNOWN" if not stop_proven else "START_OUTCOME_UNKNOWN"
             record("SUCCESSOR_RECONCILIATION_REQUIRED", reason=reason)
             raise RuntimeError("SUCCESSOR_RECONCILIATION_REQUIRED") from exc
@@ -4906,7 +4993,7 @@ def activate_sealed_successor(
             selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
             candidate_unit=candidate_unit, prior_pid=receipt_pid,
         )
-        if _file_successor_admission_owner(plan["component"]):
+        if _file_successor_plan(plan):
             # The permanent controller must supply the compatibility proof,
             # not a request-provided flag or an unverified registry default.
             _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
@@ -9153,8 +9240,11 @@ def _capture_binding_behavior(
         elif owner.component in _RESEARCH_OWNERS:
             _research_idle_sample(owner, prior_pid, research_idle)
         elif owner.component in _NEXT_MONITORS:
-            _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
-                                 previous=0, baseline=prior_status)
+            if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" and sealed_prior_root is not None:
+                _ws_file_observation(prior_status, prior_status, started=time.time() - 45, previous=0)
+            else:
+                _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
+                                     previous=0, baseline=prior_status)
             next_before = _next_monitor_db(dependency, owner.component)
         elif owner.component == "BYBIT_LATENCY":
             _need(prior_status.get("state") == "connected" and
@@ -9324,8 +9414,11 @@ def _capture_binding_behavior(
                     value = _research_idle_sample(owner, pid, research_idle)
                 elif owner.component in _NEXT_MONITORS:
                     row = _next_monitor_status(owner)
-                    value = _next_monitor_sample(owner.component, row, started=started,
-                                                 previous=count, baseline=prior_status)
+                    if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" and sealed_prior_root is not None:
+                        value = _ws_file_observation(row, prior_status, started=started, previous=count)
+                    else:
+                        value = _next_monitor_sample(owner.component, row, started=started,
+                                                     previous=count, baseline=prior_status)
                 else:
                     row = _binding_status(owner)
                 if owner.component == "BYBIT_LATENCY":
@@ -9449,13 +9542,25 @@ def _ordinary_successor_admission_owner(component: object) -> bool:
 
 def _file_successor_admission_owner(component: object) -> bool:
     return (_ordinary_successor_admission_owner(component)
+            or component == "RUNTIME_RECOVERY_SUPERVISOR"
             or (isinstance(component, str) and component in _TRADING_ENTRY_OWNERS))
+
+
+def _file_successor_plan(plan: dict[str, Any]) -> bool:
+    component = plan.get("component")
+    # Historical schema migration selectors lack the predecessor journal
+    # fields. Never reinterpret them as authority for a file-only successor.
+    if component == "RUNTIME_RECOVERY_SUPERVISOR":
+        return "prior_binding_main" in plan or "prior_binding_request_sha256" in plan
+    return _file_successor_admission_owner(component)
 
 
 def _file_successor_owner_matches(owner: BindingOwner) -> bool:
     registered = _OWNERS.get(owner.component)
     if registered is None:
         return False
+    if owner.component == "RUNTIME_RECOVERY_SUPERVISOR":
+        return owner in (registered, _successor_owner(registered))
     if owner.component in _TRADING_ENTRY_OWNERS:
         return (owner == replace(registered, local_sources=owner.local_sources)
                 and tuple(sorted(set(owner.local_sources))) == owner.local_sources
@@ -9542,7 +9647,8 @@ def _ordinary_successor_prior_acceptance(
         prepared = git_bytes("show", prepare_commit + ":" + _REQUEST)
         _need(dep.digest(prepared) == selection["prepare_request_sha256"],
               "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
-        old = _file_successor_request(prepared)
+        old = (_successor_request(prepared) if plan["component"] == "RUNTIME_RECOVERY_SUPERVISOR"
+               else _file_successor_request(prepared))
         prefix, phase = "successor-activation-", "SUCCESSOR_ADMISSION"
     _need(old["component"] == plan["component"]
           and old["source_commit"] == plan["baseline_commit"]
@@ -9555,8 +9661,8 @@ def _ordinary_successor_prior_acceptance(
     _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_PRIOR_JOURNAL_BOUNDS")
     raw_journal = journal.read_bytes()
     events = [json.loads(line) for line in raw_journal.splitlines()]
-    _need(len(events) >= 2 and all(isinstance(row, dict) for row in events),
-          "SUCCESSOR_PRIOR_JOURNAL")
+    _need(raw_journal.endswith(b"\n") and len(events) >= 2
+          and all(isinstance(row, dict) for row in events), "SUCCESSOR_PRIOR_JOURNAL")
     first, last = events[0], events[-1]
     _need(first.get("phase") == phase and first.get("reviewed_main") == main
           and first.get("request_sha256") == key
@@ -9659,10 +9765,28 @@ def _ordinary_successor_behavior(
         # NOT_EXERCISED financial/position/event scenarios remain in evidence.
         return {**evidence, "source_commit": selected_commit,
                 "dependency_digest": dependency.name,
-                "runtime_behavior_verified": True, "neighbors_unchanged": True}
+                "runtime_behavior_verified": True, "neighbors_unchanged": True,
+                **({"technical_recovery": "NOT_EXERCISED"}
+                   if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" else {})}
 
     return behavior.baseline_files, accept
 
+
+
+def _ws_file_reconciled_history(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Only normalize a recorded lost systemd response, never a policy denial."""
+    indexes = [i for i, row in enumerate(events)
+               if row.get("phase") == "SUCCESSOR_RECONCILIATION_REQUIRED"]
+    if not indexes:
+        return events
+    _need(len(indexes) == 1, "WS_FILE_RECONCILIATION_HISTORY")
+    i = indexes[0]
+    _need(i >= 2 and events[i - 1].get("phase") == "SUCCESSOR_FORWARD_FAILED"
+          and (events[i - 2].get("phase"), events[i].get("reason")) in (
+              ("SUCCESSOR_STOP_INTENT", "STOP_OUTCOME_UNKNOWN"),
+              ("SUCCESSOR_START_INTENT", "START_OUTCOME_UNKNOWN"),
+          ), "WS_FILE_RECONCILIATION_HISTORY")
+    return events[:i - 1] + events[i + 1:]
 
 
 def _ordinary_successor_activate_locked(
@@ -9697,10 +9821,41 @@ def _ordinary_successor_activate_locked(
         state_root=state_root, backup_root=backup_root,
         prior_manifest=prior_files["COMPONENT_MANIFEST.json"], prior_unit=prior_unit,
     )
+    recovery_sql = (_ws_unchanged_schema_source(plan, git_bytes)
+                    if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" else None)
+
+    def verify_recovery_schema() -> None:
+        if recovery_sql is not None:
+            _run_ws_schema_program(
+                recovery_sql, recovery_sql, "check_unchanged",
+                record=lambda phase, **fields: print(
+                    "WS_FILE_SCHEMA_READ=" + dep.canonical({"phase": phase, **fields}).decode("ascii"),
+                    flush=True,
+                ),
+            )
+
+    def verify_recovery_writer(expected: dict[str, bytes]) -> None:
+        if recovery_sql is None:
+            return
+        prior_status = json.loads(expected["prior_status.json"])
+        fields = dict(line.split("=", 1) for line in _ctl(
+            "show", owner.unit, "-p", "User", "-p", "Group",
+            "-p", "ProtectSystem", "-p", "ReadWritePaths",
+        ).splitlines() if "=" in line)
+        current = _successor_writer_state(
+            fields, journal=_RECOVERY_JOURNAL, uid=pwd.getpwnam("cripta").pw_uid,
+            gid=grp.getgrnam("cripta").gr_gid,
+        )
+        _need(dep.digest(current) == prior_status.get("journal_sha256"),
+              "SUCCESSOR_RECOVERY_JOURNAL_CHANGED_RECONCILE")
+
     key = dep.digest(raw)
     journal = state_root / ("successor-activation-" + key + ".jsonl")
     backup = backup_root / ("successor-activation-" + key)
     checkpoint = {
+        **({"unchanged_schema.json": dep.canonical({"sql_sha256": dep.digest(recovery_sql),
+                                                    "operation": "check_unchanged"})}
+           if recovery_sql is not None else {}),
         "prior.service": prior_unit, "candidate.service": candidate_unit,
         "prior_manifest.json": prior_files["COMPONENT_MANIFEST.json"],
         "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
@@ -9764,6 +9919,7 @@ def _ordinary_successor_activate_locked(
             raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
 
     source_check()
+    verify_recovery_schema()
     _sealed_successor_files(old_root, prior_files)
     _sealed_successor_files(root, files)
     if os.path.lexists(journal):
@@ -9802,6 +9958,14 @@ def _ordinary_successor_activate_locked(
                 health = json.loads(baseline_files["entry_health_baseline.json"])
                 _entry_successor_health(owner, selected_root, dependency, pid,
                                         expected_connector=health["account_connector_id"])
+            if recovery_sql is not None:
+                verify_recovery_writer(saved)
+                _ws_file_observation(
+                    _next_monitor_status(owner), json.loads(saved["prior_status.json"]),
+                    started=time.time() - 25, previous=0,
+                )
+                _need(evidence.get("technical_recovery") == "NOT_EXERCISED",
+                      "WS_FILE_ACCEPTANCE_SCOPE")
             if accepted:
                 return "COMPONENT_ALREADY_ACCEPTED"
             raise RuntimeError("SUCCESSOR_ROLLED_BACK")
@@ -9809,6 +9973,11 @@ def _ordinary_successor_activate_locked(
         # is not completion: every physical step is independently reconciled.
         phase = last.get("phase")
         phases = [event.get("phase") for event in events]
+        if recovery_sql is not None:
+            events = _ws_file_reconciled_history(events)
+            phase = events[-1].get("phase")
+            last = events[-1]
+            phases = [event.get("phase") for event in events]
         forward = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
                    "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
                    "SUCCESSOR_START_INTENT"]
@@ -9836,6 +10005,7 @@ def _ordinary_successor_activate_locked(
             source_check()
             verify_checkpoint()
             check_saved_neighbors()
+            verify_recovery_writer(saved)
             if new:
                 compatibility_check(owner.component, baseline, commit)
             _need(manager_idle(), "SUCCESSOR_RECONCILIATION_REQUIRED")
@@ -9970,6 +10140,7 @@ def _ordinary_successor_activate_locked(
         prior_unit=prior_unit, candidate_unit=candidate_unit, template=template,
         commit=commit, baseline=baseline, check_neighbors=check_neighbors,
     )
+    verify_recovery_writer(baseline_files)
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
     checkpoint["neighbors.json"] = dep.canonical(neighbors)
@@ -10001,6 +10172,7 @@ def _ordinary_successor_activate_locked(
               and _unit_bytes(owner, template) in (prior_unit, candidate_unit),
               "SUCCESSOR_RECONCILIATION_REQUIRED")
         verify_checkpoint()
+        verify_recovery_writer(checkpoint)
 
     def admission() -> None:
         source_check()
@@ -10037,6 +10209,7 @@ def _ordinary_successor_activate_locked(
         record=record_switch, verify_admission=admission, stop=stop, verify_stopped=stopped,
         schema=None, select=select, reload=lambda: _ctl("daemon-reload"),
         start=lambda: _ctl("start", owner.unit), accept=accept_selected, reconcile=reconcile,
+        strict_systemd=recovery_sql is not None,
     )
 
 
