@@ -112,6 +112,168 @@ def job_fixture(tmp_path, monkeypatch):
     return root, dest, data, calls
 
 
+
+def daily_plan():
+    return {
+        'schema_version': 1, 'release': COMMIT,
+        'configuration_paths': plan()['configuration_paths'],
+        'project_paths': sorted(B.PROJECT_FIXED | {
+            'srv/cripta/runtime/releases/'+'a'*40,
+            'srv/cripta/dashboard-ui/releases/'+'b'*40,
+            'srv/cripta/components/entry_main/releases/'+'c'*40,
+            'srv/cripta/components/dependencies/'+'d'*64,
+        }),
+        'source_database_max_bytes': 10*1024**3,
+        'previous_archive_max_bytes': 2*1024**3,
+        'peak_bytes': 11*1024**3, 'reserve_bytes': B.MIN_RESERVE,
+        'margin_bytes': 1024**3, 'max_seconds': 7200,
+        'legacy_rollback': None,
+    }
+
+
+def test_daily_policy_and_exact_project_scope():
+    value = daily_plan()
+    assert J.daily_policy(raw(value), COMMIT) == value
+    for extra in ('srv/cripta', 'srv/cripta/components', 'srv/cripta-share/reports',
+                  'srv/cripta/source_checkout/.git', 'srv/cripta/source_checkout/archive',
+                  'srv/cripta-share/reports/../secrets'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            J.daily_policy(raw({**value, 'project_paths': value['project_paths']+[extra]}),
+                           COMMIT)
+    for key, bad in (('release', 'b'*40), ('reserve_bytes', 1), ('margin_bytes', 1),
+                     ('peak_bytes', 1), ('max_seconds', B.MAX_REHEARSAL_SECONDS+1)):
+        with pytest.raises(RuntimeError, match='BACKUP_DAILY_'):
+            J.daily_policy(raw({**value, key: bad}), COMMIT)
+
+
+def test_daily_project_current_targets_must_be_present(tmp_path):
+    value = daily_plan()
+    paths = value['project_paths']
+    for name in paths:
+        if name.endswith('/current'):
+            continue
+        path = tmp_path/name
+        path.mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    assert B.project_snapshot(tmp_path, paths)['srv/cripta/runtime/current'] == (
+        'releases/'+'a'*40)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_CURRENT_CLOSURE'):
+        B.project_snapshot(tmp_path, [n for n in paths if not n.endswith('a'*40)])
+
+
+@pytest.fixture
+def daily_job(job_fixture, tmp_path, monkeypatch):
+    root, dest, _, _ = job_fixture
+    backup = tmp_path/'daily-backups'
+    scratch = tmp_path/'scratch'
+    backup.mkdir(mode=0o700)
+    scratch.mkdir()
+    monkeypatch.setattr(B, 'ROOT', backup)
+    monkeypatch.setattr(J.N, 'SCRATCH', scratch)
+    policy_path = root/'daily-policy.json'
+    monkeypatch.setattr(J, 'DAILY_POLICY', policy_path)
+    # Test orchestration separately from root policy metadata and native
+    # PostgreSQL restore. No fixture touches the actual production paths.
+    previous = {'20261208T000000Z': {'candidate.json': {'bytes': 1}},
+                '20261209T000000Z': {'candidate.json': {'bytes': 1}}}
+    monkeypatch.setattr(J, 'old_generations', lambda _: previous)
+    return root, dest, backup, policy_path, previous
+
+
+def test_daily_interrupted_capture_reconciles_without_retry(daily_job, monkeypatch):
+    root, dest, backup, _, previous = daily_job
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    claim = {'release': COMMIT, 'request_id': 'b'*32, 'generation': stamp,
+             'legacy_rollback': None, 'previous': previous}
+    B.publication_write(root/J.DAILY_CLAIM, B.publication_json(claim))
+    candidate = backup/('.candidate-'+stamp)
+    candidate.mkdir()
+    (candidate/'partial').write_bytes(b'preserve')
+    monkeypatch.setattr(J.N, '_execute_rehearsal',
+                        lambda *a, **k: pytest.fail('duplicate capture'))
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_CAPTURE_INTERRUPTED_RECONCILED'):
+        J.dispatch(dest)
+    assert not (root/J.DAILY_CLAIM).exists()
+    result = json.loads((root/'history'/('daily-interrupted-'+stamp[:8]+'.json')).read_bytes())
+    assert result['candidate_preserved'] is True
+    assert result['protected_generations'] == 'UNCHANGED'
+    assert (candidate/'partial').read_bytes() == b'preserve'
+
+
+def test_daily_recovery_blocks_if_predecessor_changes(daily_job, monkeypatch):
+    root, dest, _, _, previous = daily_job
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    B.publication_write(root/J.DAILY_CLAIM, B.publication_json({
+        'release': COMMIT, 'request_id': 'b'*32, 'generation': stamp,
+        'legacy_rollback': None, 'previous': previous}))
+    monkeypatch.setattr(J, 'old_generations', lambda _: {})
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_CAPTURE_RECONCILIATION_REQUIRED'):
+        J.dispatch(dest)
+    assert (root/J.DAILY_CLAIM).exists()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='protected daily policy metadata')
+def test_daily_dispatch_binds_one_claim_to_both_restores_and_publication(
+        daily_job, monkeypatch):
+    root, dest, backup, policy, previous = daily_job
+    value = daily_plan()
+    B.publication_write(policy, raw(value))
+    monkeypatch.setattr(J, 'daily_source_snapshot', lambda _: {'projects': {}, 'units': {}})
+    monkeypatch.setattr(J, 'previous_archive_bytes', lambda: 100)
+    monkeypatch.setattr(J.N, 'source_query', lambda _: b'1000')
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *a: None)
+    calls = []
+
+    class Guard:
+        def __init__(self, *args):
+            assert args == (backup, value['peak_bytes'], value['reserve_bytes'],
+                            value['margin_bytes'])
+
+        def check(self):
+            calls.append('space')
+
+    monkeypatch.setattr(J.N, 'SpaceGuard', Guard)
+
+    def database(required, **kwargs):
+        claim = json.loads((root/J.DAILY_CLAIM).read_bytes())
+        assert claim['previous'] == previous
+        assert kwargs['stamp'] == claim['generation']
+        assert required == value['configuration_paths']
+        path = backup/('restore-'+kwargs['stamp']+'.json')
+        B.publication_write(path, b'{}')
+        calls.append('database')
+        return path
+
+    def files(_, digest, identity, candidate, *args, **kwargs):
+        claim_raw = (root/J.DAILY_CLAIM).read_bytes()
+        assert digest == Q.sha(claim_raw)
+        assert identity['request_id'] == json.loads(claim_raw)['request_id']
+        assert kwargs['project_paths'] == value['project_paths']
+        stamp = candidate.name.removeprefix('.candidate-')
+        B.publication_write(backup/('files-'+stamp+'.json'), b'{}')
+        calls.append('files')
+
+    def publication(_, candidate, required, **kwargs):
+        assert calls[:2] == ['database', 'files']
+        assert required == value['configuration_paths']
+        assert kwargs['expected_previous'] == previous
+        assert kwargs['request_sha256'] == Q.sha((root/J.DAILY_CLAIM).read_bytes())
+        assert candidate.name.startswith('.candidate-')
+        calls.append('publication')
+
+    def recover(_, **kwargs):
+        assert calls[-1] == 'publication'
+        return {'status': 'PUBLICATION_COMMITTED'}
+
+    monkeypatch.setattr(J.N, '_execute_rehearsal', database)
+    monkeypatch.setattr(J, 'restore_files', files)
+    monkeypatch.setattr(B, 'publication_plan', publication)
+    monkeypatch.setattr(J, 'daily_recover', recover)
+    assert J.dispatch(dest)['status'] == 'PUBLICATION_COMMITTED'
+    assert calls == ['database', 'files', 'space', 'publication']
+
+
 def test_authorize_and_start_separate_and_no_cancel_after_issue(job_fixture):
     root, dest, data, calls = job_fixture
     digest = Q.sha(data)
