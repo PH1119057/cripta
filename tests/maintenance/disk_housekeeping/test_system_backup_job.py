@@ -1,9 +1,12 @@
 """Backup binding and one-attempt authorization; disposable fixtures only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import time
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -73,6 +76,54 @@ def test_invalid_request_cannot_be_authorized(field, bad):
         Q.parse(raw(value), COMMIT, now=NOW)
 
 
+def test_backup_terminal_failure_recovery_is_scoped_and_fenced(tmp_path, monkeypatch):
+    stage = Path(H.__file__).parent
+    failure = {'ActiveState': 'failed', 'MainPID': '0', 'ControlPID': '0', 'Job': '',
+               'Result': 'exit-code', 'ExecMainCode': '1', 'ExecMainStatus': '1',
+               'ExecMainExitTimestamp': 'Fri 2026-12-11 03:26:23 UTC'}
+    current = dict(failure)
+    calls = []
+    fence = tmp_path/'deployment.pending'
+    fence.write_text('fixture')
+
+    class Manager(Systemctl):
+        def show(self, unit, properties):
+            if unit == H.SERVICE:
+                return {key: current[key] for key in properties}
+            assert unit == H.TIMER
+            return {'ActiveState': 'inactive', 'Job': ''}
+
+        def run(self, *args):
+            assert args == ('reset-failed', H.SERVICE)
+            calls.append(args)
+            current['ActiveState'] = 'inactive'
+            return ''
+
+    adapter = H.BackupTimerAdapter(stage, tmp_path, tmp_path, Manager())
+    monkeypatch.setattr(H.SystemdTimerAdapter, 'quiesce', lambda *_: None)
+    adapter.policy = replace(adapter.policy, fence=fence)
+    assert adapter._terminal_service() == failure
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_BASELINE_DRIFT'):
+        adapter.quiesce({})
+    current['Job'] = '42'
+    with pytest.raises(ReleaseBlocked, match='BACKUP_SERVICE_NOT_IDLE'):
+        adapter.quiesce({'prior_failure': failure})
+    current['Job'] = ''
+    current['Result'] = 'timeout'
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_OUTCOME_UNRECONCILED'):
+        adapter.quiesce({'prior_failure': failure})
+    current['Result'] = 'exit-code'
+    fence.unlink()
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_BASELINE_DRIFT'):
+        adapter.quiesce({'prior_failure': failure})
+    assert calls == []
+    fence.write_text('fixture')
+    adapter.quiesce({'prior_failure': failure})
+    assert calls == [('reset-failed', H.SERVICE)]
+    adapter.quiesce({'prior_failure': failure})
+    assert len(calls) == 1
+
+
 def test_budget_and_exact_inventory():
     value = plan()
     checked = Q.parse(raw(value), COMMIT, now=NOW)
@@ -103,6 +154,11 @@ def job_fixture(tmp_path, monkeypatch):
         def run(self, *args):
             calls.append(args)
 
+        def show(self, unit, properties):
+            assert unit == 'cripta-state-retention.service'
+            return {'LoadState': 'loaded', 'ActiveState': 'inactive',
+                    'MainPID': '0', 'ControlPID': '0', 'Job': ''}
+
     monkeypatch.setattr(J, 'Systemctl', Manager)
     monkeypatch.setattr(Q, 'read_private', lambda path: path.read_bytes())
     config = tmp_path/'config.json'
@@ -110,6 +166,655 @@ def job_fixture(tmp_path, monkeypatch):
     config.write_bytes(data)
     monkeypatch.setattr(Q, 'CONFIG', config)
     return root, dest, data, calls
+
+
+
+def daily_plan():
+    return {
+        'schema_version': 1, 'release': COMMIT,
+        'configuration_paths': plan()['configuration_paths'],
+        'project_paths': sorted(B.PROJECT_FIXED | {
+            'srv/cripta/runtime/releases/'+'a'*40,
+            'srv/cripta/dashboard-ui/releases/'+'b'*40,
+            'srv/cripta/components/entry_main/releases/'+'c'*40,
+            'srv/cripta/components/dependencies/'+'d'*64,
+        }),
+        'source_database_max_bytes': 10*1024**3,
+        'previous_archive_max_bytes': 2*1024**3,
+        'peak_bytes': 11*1024**3, 'reserve_bytes': B.MIN_RESERVE,
+        'margin_bytes': 1024**3, 'max_seconds': 7200,
+        'legacy_rollback': None,
+    }
+
+
+def test_daily_policy_and_exact_project_scope():
+    value = daily_plan()
+    assert J.daily_policy(raw(value), COMMIT) == value
+    for extra in ('srv/cripta', 'srv/cripta/components', 'srv/cripta-share/reports',
+                  'srv/cripta/source_checkout/.git', 'srv/cripta/source_checkout/archive',
+                  'srv/cripta-share/reports/../secrets'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            J.daily_policy(raw({**value, 'project_paths': value['project_paths']+[extra]}),
+                           COMMIT)
+    for key, bad in (('release', 'b'*40), ('reserve_bytes', 1), ('margin_bytes', 1),
+                     ('peak_bytes', 1), ('max_seconds', B.MAX_REHEARSAL_SECONDS+1)):
+        with pytest.raises(RuntimeError, match='BACKUP_DAILY_'):
+            J.daily_policy(raw({**value, key: bad}), COMMIT)
+
+
+def test_daily_project_current_targets_must_be_present(tmp_path):
+    value = daily_plan()
+    paths = value['project_paths']
+    for name in paths:
+        if name.endswith('/current'):
+            continue
+        path = tmp_path/name
+        path.mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    assert B.project_snapshot(tmp_path, paths)['srv/cripta/runtime/current'] == (
+        'releases/'+'a'*40)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_CURRENT_CLOSURE'):
+        B.project_snapshot(tmp_path, [n for n in paths if not n.endswith('a'*40)])
+    link = tmp_path/('srv/cripta/runtime/releases/'+'a'*40)/'dashboard'
+    link.symlink_to('/srv/cripta/dashboard-ui/current/index.html')
+    assert B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)[
+        link.relative_to(tmp_path).as_posix()] == '/srv/cripta/dashboard-ui/current/index.html'
+    link.unlink()
+    link.symlink_to('/srv/cripta/components/obsolete/releases/'+'f'*40)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_INTERNAL_LINK_COVERAGE'):
+        B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)
+
+
+
+
+def test_daily_project_component_marker_and_dependency_closure(tmp_path):
+    paths = daily_plan()['project_paths']
+    for name in paths:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    component = 'srv/cripta/components/entry_main'
+    manifest = tmp_path/component/'releases'/('c'*40)/'COMPONENT_MANIFEST.json'
+    marker_name = component+'/COMPONENT_INSTALLED_COMMIT'
+    marker = tmp_path/marker_name
+    manifest.write_bytes(raw({'dependency_digest': 'd'*64}))
+    marker.write_text('c'*40+'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_MARKER_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(marker_name)
+    before = B.project_snapshot(tmp_path, paths)
+    assert marker_name in before
+    manifest.write_bytes(raw({'dependency_digest': 'e'*64}))
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_DEPENDENCY_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    manifest.write_bytes(raw({'dependency_digest': 'd'*64, 'schema': 1}))
+    assert B.project_snapshot(tmp_path, paths) != before
+    marker.write_text('f'*40+'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_MARKER_CLOSURE'):
+        B.project_snapshot(tmp_path, paths)
+
+
+def test_daily_project_maintenance_rollback_closure(tmp_path):
+    paths = daily_plan()['project_paths']
+    for name in paths:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    prefix = B.MAINTENANCE_ROOT+'/system_backup'
+    component = tmp_path/prefix
+    selected, previous, initial = 'e'*40, 'f'*40, '1'*40
+    for commit in (selected, previous, initial):
+        (component/'releases'/commit).mkdir(parents=True)
+    (component/'current').symlink_to('releases/'+selected)
+    journal = component/'journal.json'
+    record = {'phase': 'COMMITTED', 'installed': selected, 'previous': previous,
+              'manifest': {'commit': selected}, 'previous_manifest': {'commit': previous},
+              'initial_archive': {'commit': initial}}
+    journal.write_bytes(raw(record))
+    journal.chmod(0o600)
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_SELECTION_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.extend((prefix+'/current', prefix+'/journal.json', prefix+'/releases/'+selected))
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_ROLLBACK_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(prefix+'/releases/'+previous)
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_ROLLBACK_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(prefix+'/releases/'+initial)
+    before = B.project_snapshot(tmp_path, paths)
+    assert prefix+'/journal.json' in before
+    assert B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)[
+        prefix+'/current'] == 'releases/'+selected
+    journal.write_bytes(raw({**record, 'loaded': selected}))
+    assert B.project_snapshot(tmp_path, paths) != before
+    (component/'deployment.pending').touch()
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_DEPLOYMENT_PENDING'):
+        B.project_snapshot(tmp_path, paths)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+        B.checked_project_inventory(paths+[prefix+'/history'])
+
+
+def test_daily_project_management_coverage_and_seal(tmp_path):
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    broker = 'usr/local/libexec/cripta-real-service-broker/real_service_broker.py'
+    path = tmp_path/broker
+    path.parent.mkdir(parents=True)
+    path.write_text('broker')
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_COVERAGE'):
+        B.project_snapshot(tmp_path, names)
+    names.append(broker)
+    package_name = B.MAINTENANCE_ROOT+'/first-install-controller-v8'
+    package = tmp_path/package_name
+    package.mkdir(parents=True)
+    names.append(package_name)
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_PACKAGE_SCOPE'):
+        B.project_snapshot(tmp_path, names)
+    for name in sorted(B.PROJECT_MANAGEMENT_PACKAGES[package_name]):
+        part = package/name
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_text('fixture')
+        part.chmod(0o444)
+    before = B.project_snapshot(tmp_path, names)
+    assert broker in before
+    path.write_text('new broker')
+    assert B.project_snapshot(tmp_path, names) != before
+    part = package/'operations/maintenance/host.py'
+    part.rename(part.with_name('unknown.py'))
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_PACKAGE_SCOPE'):
+        B.project_snapshot(tmp_path, names)
+    part.with_name('unknown.py').rename(part)
+    part.chmod(0o644)
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_METADATA'):
+        B.project_snapshot(tmp_path, names)
+    for extra in ('usr/local/libexec', B.MAINTENANCE_ROOT+'/first-install-controller-v6',
+                  'usr/local/libexec/cripta-real-service-broker',
+                  'usr/local/libexec/cripta-release-controller/unknown'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
+def test_daily_project_legacy_exit_rollback_closure(tmp_path):
+    selected = B.EXIT_ROOT+'/releases/'+'a'*40
+    previous = 'b'*40
+    old = B.EXIT_ROOT+'/rollback/'+previous
+    inputs = B.EXIT_ROOT+'/rollback/.input-'+previous
+    binding = B.EXIT_ROOT+'/releases/.unit-binding-'+'a'*40
+    journal = B.EXIT_ROOT+'/journal/exit-only-'+'a'*40+'-v3.jsonl'
+    names = daily_plan()['project_paths']+[selected, old, inputs, binding,
+                                           journal, B.EXIT_CONTROLLER]
+
+    def write(name, data, mode=0o640):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o750)
+        path.write_bytes(data)
+        path.chmod(mode)
+        return hashlib.sha256(data).hexdigest()
+
+    original = write(inputs+'/legacy_unit.service', b'original')
+    pinned = write(old+'/legacy_exit_pinned.service', b'pinned')
+    corrected = write(binding+'/pinned_exit_corrected.service', b'corrected')
+    archive = write(inputs+'/legacy_runtime.tar', b'archive')
+    write(old+'/INSTALLED_COMMIT', previous.encode())
+    for name in ('.venv', 'operations', 'src'):
+        (tmp_path/old/name).mkdir()
+    write(inputs+'/INPUT_SNAPSHOT.json', raw({
+        'source_commit': previous, 'archive_bytes': 7, 'archive_sha256': archive,
+        'systemd_unit_sha256': original}))
+    write(old+'/OLD_EXIT_ROLLBACK_CANDIDATE.json', raw({
+        'source_commit': previous, 'input_archive_sha256': archive,
+        'source_unit_sha256': original, 'pinned_unit_sha256': pinned}))
+    write(selected+'/EXIT_COMPONENT_PREPARED.json', raw({
+        'source_commit': 'a'*40, 'payload_sha256': 'c'*64,
+        'archive_sha256': 'd'*64, 'unit_sha256': corrected}))
+    write(binding+'/UNIT_BINDING_PREPARED.json', raw({
+        'component_source_commit': 'a'*40, 'component_payload_sha256': 'c'*64,
+        'component_archive_sha256': 'd'*64, 'original_installed_unit_sha256': original,
+        'corrected_unit_sha256': corrected}))
+    files = {name: write(B.EXIT_CONTROLLER+'/'+name, name.encode())
+             for name in B.EXIT_MODULES}
+    write(B.EXIT_CONTROLLER+'/SOURCE_MANIFEST.json', raw({
+        'schema': 'EXIT_ONLY_ROOT_OWNER_V1', 'component': 'EXIT',
+        'authorized_scope': 'UNIT_CUTOVER_NO_ARM_NO_DB_WRITES',
+        'source_commit': 'e'*40, 'files': files}), 0o600)
+    unit = 'cripta-universal-exit-consumer.service'
+    write(journal, raw({'phase': 'BASELINE', 'unit': unit, 'old_sha256': original,
+                        'new_sha256': corrected})+b'\n'+raw({
+                            'phase': 'ACCEPTANCE_PENDING', 'unit': unit})+b'\n', 0o600)
+    (tmp_path/journal).parent.chmod(0o700)
+    restored = B.project_exit_legacy_metadata(
+        tmp_path, names, selected, deadline=time.monotonic()+10)
+    assert restored[inputs+'/legacy_runtime.tar'] == archive
+    for missing in (old, inputs, journal, binding, B.EXIT_CONTROLLER):
+        with pytest.raises(RuntimeError, match='BACKUP_EXIT_ROLLBACK_COVERAGE'):
+            B.project_exit_legacy_metadata(
+                tmp_path, [n for n in names if n != missing], selected,
+                deadline=time.monotonic()+10)
+    write(binding+'/pinned_exit_corrected.service', b'tampered')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_ROLLBACK_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    write(binding+'/pinned_exit_corrected.service', b'corrected')
+    module = sorted(B.EXIT_MODULES)[0]
+    write(B.EXIT_CONTROLLER+'/'+module, b'tampered')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_CONTROLLER_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    write(B.EXIT_CONTROLLER+'/'+module, module.encode())
+    write(inputs+'/legacy_runtime.tar', b'changed')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_ARCHIVE_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    for extra in (B.EXIT_ROOT+'/rollback', B.EXIT_ROOT+'/journal',
+                  B.EXIT_ROOT+'/releases/.owner-controller-849-v2'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
+@pytest.mark.parametrize('component', ['entry_observer', 'runtime_recovery_supervisor'])
+def test_selected_predecessor_is_immediate_and_digest_bound(tmp_path, component):
+    prefix = 'srv/cripta/components/'+component+'/releases/'
+    selected, previous = prefix+'1'*40, prefix+'2'*40
+    for name in (selected, previous):
+        (tmp_path/name).mkdir(parents=True)
+    prior = tmp_path/previous/'COMPONENT_MANIFEST.json'
+    prior.write_bytes(raw({'previous_component_commit': '3'*40}))
+    expected = hashlib.sha256(prior.read_bytes()).hexdigest()
+    if component == 'entry_observer':
+        unit = tmp_path/previous/'pinned_observer.service'
+        unit.write_bytes(b'unit')
+        record = {'schema': 'ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1',
+                  'previous_component_commit': '2'*40, 'previous_manifest_sha256': expected,
+                  'previous_pinned_unit_sha256': hashlib.sha256(b'unit').hexdigest()}
+    else:
+        record = {'schema': 1, 'rollback': 'SEALED_PREDECESSOR',
+                  'baseline_commit': '2'*40, 'prior_manifest_sha256': expected}
+    (tmp_path/selected/'COMPONENT_MANIFEST.json').write_bytes(raw({
+        **record, 'source_commit': '1'*40}))
+    with pytest.raises(RuntimeError, match='BACKUP_PREDECESSOR_COVERAGE'):
+        B.project_selected_predecessor(tmp_path, [selected], selected)
+    assert B.project_selected_predecessor(
+        tmp_path, [selected, previous], selected)[previous+'/COMPONENT_MANIFEST.json'] == expected
+    prior.write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='BACKUP_PREDECESSOR_DIGEST'):
+        B.project_selected_predecessor(tmp_path, [selected, previous], selected)
+
+
+def test_market_recovery_archive_exact_scope(tmp_path):
+    selected = B.MARKET_ROOT+'/releases/'+'1'*40
+    previous = B.MARKET_ROOT+'/releases/'+'2'*40
+    journal = B.MARKET_ROOT+'/journal/market-source-recovery-'+'1'*40+'.jsonl'
+
+    def write(name, value, mode=0o440):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.chmod(0o600)
+        path.write_bytes(value)
+        path.chmod(mode)
+        return hashlib.sha256(value).hexdigest()
+
+    old_sha = write(previous+'/pinned-market-source.service', b'old')
+    new_sha = write(selected+'/pinned-market-source.service', b'new')
+    rollback = B.MARKET_ROOT+'/rollback/old-unit-'+old_sha+'.service'
+    write(rollback, b'old')
+    write(previous+'/COMPONENT_SOURCE_MANIFEST.json', raw({
+        'source_commit': '2'*40, 'candidate_unit_sha256': old_sha}))
+    write(selected+'/COMPONENT_SOURCE_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_COMPONENT_865_RECOVERY_V2', 'source_commit': '1'*40,
+        'rollback_source_commit': '2'*40, 'candidate_unit_sha256': new_sha,
+        'controller_commit': '3'*40, 'candidate_receipt_sha256': '4'*64}))
+    controller_sha = write(B.MARKET_CONTROLLER+'/'+B.MARKET_RECOVERY_FILE, b'controller')
+    write(B.MARKET_CONTROLLER+'/RECOVERY_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_RECOVERY_CONTROLLER_865_V2', 'payload_commit': '1'*40,
+        'controller_commit': '3'*40, 'receipt_sha256': '4'*64,
+        'controller_sha256': controller_sha}), 0o400)
+    files = {name: write(B.MARKET_HELPERS+'/'+name, name.encode())
+             for name in B.MARKET_HELPER_FILES}
+    write(B.MARKET_HELPERS+'/SOURCE_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_ROOT_CONTROLLER_865_V2',
+        'source_commit': '5'*40, 'files': files}), 0o400)
+    phases = ['COMPATIBILITY_REQUESTED', 'COMPATIBILITY_VERIFIED', 'CONTAINED_BASELINE',
+              'UNIT_REPLACEMENT_REQUESTED', 'NEW_START_REQUESTED', 'ACCEPTED']
+    write(journal, b'\n'.join(raw({'phase': phase}) for phase in phases)+b'\n', 0o600)
+    for name in ('', '/releases', '/rollback', '/journal'):
+        (tmp_path/(B.MARKET_ROOT+name)).chmod(0o750)
+    for name in (B.MARKET_CONTROLLER, B.MARKET_HELPERS):
+        (tmp_path/name).chmod(0o550)
+    names = daily_plan()['project_paths']+[selected, previous, rollback, journal,
+                                           B.MARKET_CONTROLLER, B.MARKET_HELPERS]
+    assert B.project_market_recovery_metadata(tmp_path, names, selected)[rollback] == old_sha
+    for missing in (previous, rollback, journal, B.MARKET_CONTROLLER, B.MARKET_HELPERS):
+        with pytest.raises(RuntimeError, match='BACKUP_MARKET_ROLLBACK_COVERAGE'):
+            B.project_market_recovery_metadata(
+                tmp_path, [n for n in names if n != missing], selected)
+    write(rollback, b'wrong')
+    with pytest.raises(RuntimeError, match='BACKUP_MARKET_UNIT_DIGEST'):
+        B.project_market_recovery_metadata(tmp_path, names, selected)
+    write(rollback, b'old')
+    write(journal, raw({'phase': 'NEW_START_REQUESTED'})+b'\n', 0o600)
+    with pytest.raises(RuntimeError, match='BACKUP_MARKET_JOURNAL_PHASE'):
+        B.project_market_recovery_metadata(tmp_path, names, selected)
+    for extra in (B.MARKET_ROOT+'/rollback', B.MARKET_ROOT+'/journal',
+                  B.MARKET_ROOT+'/.owner-controller-865-recovery-v1'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
+def project_fixture_seal(record):
+    canonical = json.dumps(record, sort_keys=True, separators=(',', ':'),
+                           ensure_ascii=True).encode()
+    return raw({**record, 'seal_sha256': hashlib.sha256(canonical).hexdigest()})
+
+
+def test_gateway_backup_binds_retained_deploy_and_config(tmp_path):
+    selected = B.GATEWAY_ROOT+'/releases/'+'1'*40
+    previous = B.GATEWAY_ROOT+'/releases/'+'2'*40
+    dependency = 'd'*64
+    # Keep an unrelated valid dependency so the Gateway-specific omission gate is exercised.
+    paths = daily_plan()['project_paths']+[selected, previous, B.GATEWAY_DEPLOY,
+                                           'srv/cripta/components/dependencies/'+'e'*64]
+    config = list(B.GATEWAY_UNITS)
+
+    def write(name, value, mode=0o440):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.chmod(0o600)
+        path.write_bytes(value)
+        path.chmod(mode)
+        return hashlib.sha256(value).hexdigest()
+
+    prior_sha = write(previous+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '2'*40}))
+    retained_sha = write(selected+'/'+B.GATEWAY_RETAINED, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_DEPLOY_V2', 'component_commit': '2'*40,
+        'loaded_path': '/'+previous, 'manifest_sha256': prior_sha}))
+    manifest_sha = write(selected+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '1'*40,
+        'prior_component_commit': '2'*40, 'dependency_digest': dependency,
+        'dependency_origin': '/srv/cripta/components/dependencies/'+dependency,
+        'dependency_fingerprint': dependency, 'retained_manifest_sha256': prior_sha,
+        'retained_deploy_sha256': retained_sha, 'global_cohort': 'a'*40}))
+    operator = selected+'/operations/infrastructure/gateway_prearm_operator.py'
+    deploy = {'schema': 'CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3', 'component_commit': '1'*40,
+              'loaded_path': '/'+selected, 'manifest_sha256': manifest_sha,
+              'dependency_digest': dependency, 'retained_deploy_sha256': retained_sha,
+              'global_cohort': 'a'*40, 'operator_sha256': write(operator, b'operator')}
+    for name, field in B.GATEWAY_UNITS.items():
+        deploy[field] = write(name, name.encode(), 0o644)
+    write(B.GATEWAY_DEPLOY, project_fixture_seal(deploy), 0o640)
+    assert B.project_gateway_metadata(
+        tmp_path, paths, config, selected)[previous+'/'+B.GATEWAY_MANIFEST] == prior_sha
+    for missing in (previous, B.GATEWAY_DEPLOY, 'srv/cripta/components/dependencies/'+dependency):
+        with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_COVERAGE'):
+            B.project_gateway_metadata(tmp_path, [n for n in paths if n != missing],
+                                       config, selected)
+    with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_COVERAGE'):
+        B.project_gateway_metadata(tmp_path, paths, config[:1], selected)
+    write(previous+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '2'*40, 'changed': True}))
+    with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_RETAINED_DIGEST'):
+        B.project_gateway_metadata(tmp_path, paths, config, selected)
+
+
+def test_release_state_exact_selectors(tmp_path):
+    paths = daily_plan()['project_paths']+sorted(B.RELEASE_STATE_FILES)
+    gateway = B.GATEWAY_ROOT+'/releases/'+'1'*40
+    previous = 'srv/cripta/dashboard-ui/releases/'+'c'*40
+    paths += [gateway, previous]
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        base = tmp_path/'srv/cripta'/prefix
+        (base/'releases'/sha).mkdir(parents=True)
+        (base/'current').symlink_to('releases/'+sha)
+    (tmp_path/previous).mkdir()
+    (tmp_path/gateway).mkdir(parents=True)
+    state = tmp_path/B.RELEASE_STATE
+    state.mkdir(parents=True)
+    values = {'INSTALLED_COMMIT': b'a'*40+b'\n', 'DASHBOARD_UI_COMMIT': b'b'*40+b'\n',
+              'DASHBOARD_UI_DEPLOY.json': raw({'dashboard_ui_commit': 'b'*40,
+                                               'previous_dashboard_ui_commit': 'c'*40}),
+              'GATEWAY_COMPONENT_DEPLOY.json': project_fixture_seal({
+                  'component_commit': '1'*40, 'loaded_path': '/'+gateway}),
+              'MANAGEMENT_CONTROLLER_DEPLOY.json': project_fixture_seal({
+                  'schema_version': 2, 'management_controller_commit': '2'*40})}
+    for name, value in values.items():
+        path = state/name
+        path.write_bytes(value)
+        path.chmod(0o640)
+    assert set(B.project_release_state_metadata(tmp_path, tuple(paths))) == B.RELEASE_STATE_FILES
+    for missing in sorted(B.RELEASE_STATE_FILES):
+        with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_COVERAGE'):
+            B.project_release_state_metadata(tmp_path, tuple(n for n in paths if n != missing))
+    with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_DASHBOARD_PREDECESSOR'):
+        B.project_release_state_metadata(tmp_path, tuple(n for n in paths if n != previous))
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+        B.checked_project_inventory(paths+[B.RELEASE_STATE])
+    (state/'INSTALLED_COMMIT').write_bytes(b'9'*40+b'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_SELECTION'):
+        B.project_release_state_metadata(tmp_path, tuple(paths))
+
+
+def test_project_tar_restores_parent_modes_without_siblings(tmp_path):
+    import subprocess
+    import tarfile
+
+    source = tmp_path/'source'
+    source.mkdir()
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (source/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (source/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    parent = source/'srv/cripta/components'
+    parent.chmod(0o750)
+    (parent/'excluded').write_bytes(b'not archived')
+    payload = source/'srv/cripta/components/entry_main/releases'/('c'*40)/'payload'
+    payload.write_bytes(b'archived')
+    archive = tmp_path/'project.tar.gz'
+    subprocess.run(['/usr/bin/tar', '-czf', str(archive), '-C', str(source),
+                    *B.project_tar_arguments(names)], check=True)
+    with tarfile.open(archive) as stream:
+        entries = {item.name: item for item in stream}
+    assert 'srv/cripta/components/excluded' not in entries
+    assert entries['srv/cripta/components'].mode == 0o750
+    target = tmp_path/'restored'
+    target.mkdir(mode=0o700)
+    B.restore_file_tree(archive, target, roots=tuple(names), required=tuple(names),
+                        parents=B.project_parent_names(names), check=lambda: None)
+    assert (target/'srv/cripta/components').stat().st_mode & 0o777 == 0o750
+    assert (target/payload.relative_to(source)).read_bytes() == b'archived'
+    refused = tmp_path/'refused'
+    refused.mkdir(mode=0o700)
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_RESTORE_MEMBER_PATH'):
+        B.restore_file_tree(archive, refused, roots=tuple(names), required=tuple(names),
+                            check=lambda: None)
+
+
+def test_daily_missing_selection_does_not_hide_pending_deployment(tmp_path):
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    component = tmp_path/B.MAINTENANCE_ROOT/'system_backup'
+    component.mkdir(parents=True)
+    (component/'deployment.pending').touch()
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_SELECTION_MISSING'):
+        B.project_snapshot(tmp_path, names)
+
+
+def test_daily_loaded_unit_configuration_coverage(monkeypatch):
+    value = daily_plan()
+    unit = 'cripta-gateway-prearm@evidence.service'
+    template = 'etc/systemd/system/cripta-gateway-prearm@.service'
+
+    class Manager:
+        def run(self, *args):
+            assert args[0] == 'list-units'
+            return unit+' loaded inactive dead fixture'
+
+        def show(self, name, properties):
+            assert name == unit
+            return {'LoadState': 'loaded', 'WorkingDirectory': '',
+                    'FragmentPath': '/'+template, 'DropInPaths': ''}
+
+    monkeypatch.setattr(J, 'Systemctl', Manager)
+    monkeypatch.setattr(B, 'project_snapshot', lambda *a: {})
+    monkeypatch.setattr(B, 'project_internal_links', lambda *a, **k: {})
+    monkeypatch.setattr(J.N, 'preflight_inventory', lambda *a: 0)
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_UNIT_CONFIG_COVERAGE'):
+        J.daily_source_snapshot(value, deadline=time.monotonic()+10)
+    value['configuration_paths'].append(template)
+    snapshot = J.daily_source_snapshot(value, deadline=time.monotonic()+10)
+    assert list(snapshot['units']) == [unit]
+
+
+@pytest.fixture
+def daily_job(job_fixture, tmp_path, monkeypatch):
+    root, dest, _, _ = job_fixture
+    backup = tmp_path/'daily-backups'
+    scratch = tmp_path/'scratch'
+    backup.mkdir(mode=0o700)
+    scratch.mkdir()
+    monkeypatch.setattr(B, 'ROOT', backup)
+    monkeypatch.setattr(J.N, 'SCRATCH', scratch)
+    policy_path = root/'daily-policy.json'
+    monkeypatch.setattr(J, 'DAILY_POLICY', policy_path)
+    # Test orchestration separately from root policy metadata and native
+    # PostgreSQL restore. No fixture touches the actual production paths.
+    previous = {'20261208T000000Z': {'candidate.json': {'bytes': 1}},
+                '20261209T000000Z': {'candidate.json': {'bytes': 1}}}
+    monkeypatch.setattr(J, 'old_generations', lambda _: previous)
+    return root, dest, backup, policy_path, previous
+
+
+@pytest.mark.parametrize('changed', [
+    {'ActiveState': 'activating', 'MainPID': '17248', 'Job': '5956548'},
+    {'ActiveState': 'active'}, {'MainPID': '1'}, {'ControlPID': '1'},
+    {'Job': '1'}, {'LoadState': 'not-found'},
+])
+def test_daily_blocks_rolling_archive_before_claim(daily_job, monkeypatch, changed):
+    root, dest, backup, _, _ = daily_job
+
+    class BusyManager(Systemctl):
+        def show(self, unit, properties):
+            assert unit == 'cripta-state-retention.service'
+            assert properties == ('LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'Job')
+            return {'LoadState': 'loaded', 'ActiveState': 'inactive',
+                    'MainPID': '0', 'ControlPID': '0', 'Job': '', **changed}
+
+    monkeypatch.setattr(J, 'Systemctl', BusyManager)
+    monkeypatch.setattr(J.N, '_execute_rehearsal',
+                        lambda *a, **kw: pytest.fail('unexpected scratch allocation'))
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_ROLLING_RESTORE_ACTIVE'):
+        J.dispatch_daily(dest)
+    assert not (root/J.DAILY_CLAIM).exists()
+    assert not list(backup.glob('.candidate-*'))
+
+
+def test_daily_interrupted_capture_reconciles_without_retry(daily_job, monkeypatch):
+    root, dest, backup, _, previous = daily_job
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    claim = {'release': COMMIT, 'request_id': 'b'*32, 'generation': stamp,
+             'legacy_rollback': None, 'previous': previous}
+    B.publication_write(root/J.DAILY_CLAIM, B.publication_json(claim))
+    candidate = backup/('.candidate-'+stamp)
+    candidate.mkdir()
+    (candidate/'partial').write_bytes(b'preserve')
+    monkeypatch.setattr(J.N, '_execute_rehearsal',
+                        lambda *a, **k: pytest.fail('duplicate capture'))
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_CAPTURE_INTERRUPTED_RECONCILED'):
+        J.dispatch(dest)
+    assert not (root/J.DAILY_CLAIM).exists()
+    result = json.loads((root/'history'/('daily-interrupted-'+stamp[:8]+'.json')).read_bytes())
+    assert result['candidate_preserved'] is True
+    assert result['protected_generations'] == 'UNCHANGED'
+    assert (candidate/'partial').read_bytes() == b'preserve'
+
+
+def test_daily_recovery_blocks_if_predecessor_changes(daily_job, monkeypatch):
+    root, dest, _, _, previous = daily_job
+    stamp = datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')
+    B.publication_write(root/J.DAILY_CLAIM, B.publication_json({
+        'release': COMMIT, 'request_id': 'b'*32, 'generation': stamp,
+        'legacy_rollback': None, 'previous': previous}))
+    monkeypatch.setattr(J, 'old_generations', lambda _: {})
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_CAPTURE_RECONCILIATION_REQUIRED'):
+        J.dispatch(dest)
+    assert (root/J.DAILY_CLAIM).exists()
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='protected daily policy metadata')
+def test_daily_dispatch_binds_one_claim_to_both_restores_and_publication(
+        daily_job, monkeypatch):
+    root, dest, backup, policy, previous = daily_job
+    value = daily_plan()
+    B.publication_write(policy, raw(value))
+    monkeypatch.setattr(J, 'daily_source_snapshot',
+                        lambda *a, **k: {'projects': {}, 'links': {}, 'units': {}})
+    monkeypatch.setattr(J, 'previous_archive_bytes', lambda: 100)
+    monkeypatch.setattr(J.N, 'source_query', lambda _: b'1000')
+    monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *a: None)
+    calls = []
+
+    class Guard:
+        def __init__(self, *args):
+            assert args == (backup, value['peak_bytes'], value['reserve_bytes'],
+                            value['margin_bytes'])
+
+        def check(self):
+            calls.append('space')
+
+    monkeypatch.setattr(J.N, 'SpaceGuard', Guard)
+
+    def database(required, **kwargs):
+        claim = json.loads((root/J.DAILY_CLAIM).read_bytes())
+        assert claim['previous'] == previous
+        assert kwargs['stamp'] == claim['generation']
+        assert required == value['configuration_paths']
+        path = backup/('restore-'+kwargs['stamp']+'.json')
+        B.publication_write(path, b'{}')
+        calls.append('database')
+        return path
+
+    def files(_, digest, identity, candidate, *args, **kwargs):
+        claim_raw = (root/J.DAILY_CLAIM).read_bytes()
+        assert digest == Q.sha(claim_raw)
+        assert identity['request_id'] == json.loads(claim_raw)['request_id']
+        assert kwargs['project_paths'] == value['project_paths']
+        stamp = candidate.name.removeprefix('.candidate-')
+        B.publication_write(backup/('files-'+stamp+'.json'), b'{}')
+        calls.append('files')
+
+    def publication(_, candidate, required, **kwargs):
+        assert calls[:2] == ['database', 'files']
+        assert required == value['configuration_paths']
+        assert kwargs['expected_previous'] == previous
+        assert kwargs['request_sha256'] == Q.sha((root/J.DAILY_CLAIM).read_bytes())
+        assert candidate.name.startswith('.candidate-')
+        calls.append('publication')
+
+    def recover(_, **kwargs):
+        assert calls[-1] == 'publication'
+        return {'status': 'PUBLICATION_COMMITTED'}
+
+    monkeypatch.setattr(J.N, '_execute_rehearsal', database)
+    monkeypatch.setattr(J, 'restore_files', files)
+    monkeypatch.setattr(B, 'publication_plan', publication)
+    monkeypatch.setattr(J, 'daily_recover', recover)
+    assert J.dispatch(dest)['status'] == 'PUBLICATION_COMMITTED'
+    assert calls == ['database', 'files', 'space', 'publication']
 
 
 def test_authorize_and_start_separate_and_no_cancel_after_issue(job_fixture):

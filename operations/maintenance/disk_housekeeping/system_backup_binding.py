@@ -146,13 +146,32 @@ class BackupTimerAdapter(SystemdTimerAdapter):
     def _service_security(self, service: dict[str, str]) -> bool:
         return service['ProtectSystem'] == 'no' and service['NoNewPrivileges'] == 'no'
 
+    def _terminal_service(self) -> dict[str, str]:
+        state = self.transport.show(SERVICE, ('ActiveState', 'MainPID', 'ControlPID', 'Job',
+                                              'Result', 'ExecMainCode', 'ExecMainStatus',
+                                              'ExecMainExitTimestamp'))
+        need(state['ActiveState'] in ('inactive', 'failed')
+             and state['MainPID'] == state['ControlPID'] == '0' and not state['Job'],
+             'BACKUP_SERVICE_NOT_IDLE')
+        if state['ActiveState'] == 'failed':
+            need(state['Result'] == 'exit-code' and state['ExecMainCode'] == '1'
+                 and state['ExecMainStatus'].isdecimal()
+                 and 0 < int(state['ExecMainStatus']) <= 255
+                 and bool(state['ExecMainExitTimestamp']),
+                 'BACKUP_FAILED_OUTCOME_UNRECONCILED')
+        return state
+
     def snapshot(self) -> dict:
-        for name in ('rehearsal.request.json', 'rehearsal.claim.json', 'rehearsal.start.json'):
+        for name in ('rehearsal.request.json', 'rehearsal.claim.json', 'rehearsal.start.json',
+                     'file-rehearsal.start.json', 'file-rehearsal.claim.json',
+                     'heap-proof.start.json', 'heap-proof.claim.json',
+                     'daily.claim.json', 'daily.claim.json.tmp'):
             p = FENCE.parent / name
             need(not p.exists() and not p.is_symlink(), 'BACKUP_REHEARSAL_PENDING')
-        current = self.transport.show(SERVICE, ('ActiveState', 'MainPID', 'ControlPID', 'Job'))
-        need(current == {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0',
-                         'Job': ''}, 'BACKUP_SERVICE_NOT_IDLE')
+        for name in ('.publication.pending.json', '.publication.pending.json.tmp'):
+            p = Path('/data/cripta/backups/system') / name
+            need(not p.exists() and not p.is_symlink(), 'BACKUP_PUBLICATION_PENDING')
+        current = self._terminal_service()
         timer = self.transport.show(TIMER, ('ActiveState', 'Job', 'NextElapseUSecRealtime'))
         need(not timer['Job'], 'BACKUP_TIMER_JOB_PENDING')
         if timer['ActiveState'] == 'active':
@@ -164,7 +183,33 @@ class BackupTimerAdapter(SystemdTimerAdapter):
                 raise RuntimeError('BACKUP_TIMER_DUE_UNKNOWN') from exc
             need(due > datetime.now(UTC) + timedelta(seconds=self.drain_seconds + 120),
                  'BACKUP_TIMER_CUTOVER_WINDOW')
-        return super().snapshot()
+        if current['ActiveState'] == 'inactive':
+            return super().snapshot()
+        # Only the fixed backup service may recover a recorded terminal failure.
+        selected = self.service_file.read_bytes() == self.policy.selected_unit
+        service, timer = self._attest(selected)
+        need(service['ActiveState'] == 'failed' and self._terminal_service() == current
+             and timer['ActiveState'] in ('active', 'inactive'),
+             'BACKUP_FAILED_BASELINE_DRIFT')
+        return {'selected': selected, 'timer_active': timer['ActiveState'] == 'active',
+                'timer_state': timer['UnitFileState'], 'service_state': service['UnitFileState'],
+                'prior_failure': current}
+
+    def quiesce(self, snapshot: dict) -> None:
+        # Rail persists the snapshot and execution fence before entering here.
+        # Never reset a newly observed failure or a running/queued job.
+        super().quiesce(snapshot)
+        state = self._terminal_service()
+        if state['ActiveState'] == 'failed':
+            need(self.policy.fence.is_file() and not self.policy.fence.is_symlink()
+                 and snapshot.get('prior_failure') == state,
+                 'BACKUP_FAILED_BASELINE_DRIFT')
+            timer = self.transport.show(TIMER, ('ActiveState', 'Job'))
+            need(timer == {'ActiveState': 'inactive', 'Job': ''},
+                 'BACKUP_TIMER_NOT_QUIESCED')
+            self.transport.run('reset-failed', SERVICE)
+            need(self._terminal_service()['ActiveState'] == 'inactive',
+                 'BACKUP_FAILED_RESET_NOT_ATTESTED')
 
 
 def provision_scratch() -> None:

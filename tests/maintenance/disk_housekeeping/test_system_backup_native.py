@@ -385,7 +385,26 @@ def test_prior_restore_receipts_reused_without_restore(tmp_path):
     assert proof['status'] == 'PRIOR_DB_AND_FILES_RESTORE_RECORDED'
     assert proof['table_count'] == 1 and proof['authorized'] is False
     assert proof['archive_hashes_rechecked'] is proof['current_scope_equal'] is False
-    (candidate/'globals.sql').write_bytes(b'drift')
+    published = root/stamp
+    candidate.rename(published)
+    manifest = published/'manifest.json'
+    manifest.write_bytes(B.publication_json({
+        'schema_version': 2, 'database': 'cripta', 'created_at_utc': stamp,
+        'restore_evidence': {
+            'status': 'PUBLICATION_EVIDENCE_VERIFIED', 'generation': stamp,
+            'archive': archive, 'database_receipt_sha256': hashlib.sha256(raw).hexdigest(),
+            'publication_authorized': False, 'rotation_authorized': False}}))
+    manifest.chmod(0o600)
+    # More than 64 retired receipt pairs are historical audit metadata,
+    # not surviving generations or a reason to lose the current proof.
+    for i in range(65):
+        retired = f'20261211T00{i//60:02d}{i%60:02d}Z'
+        (root/('restore-'+retired+'.json')).write_bytes(b'historical')
+        (root/('files-'+retired+'.json')).write_bytes(b'historical')
+    proof = ready.prior_restore_evidence(root, now)
+    assert proof['status'] == 'PRIOR_DB_AND_FILES_RESTORE_RECORDED'
+    assert proof['generation'] == stamp and proof['archive_hashes_rechecked'] is False
+    (published/'globals.sql').write_bytes(b'drift')
     assert ready.prior_restore_evidence(root, now)['status'] == (
         'PRIOR_RESTORE_EVIDENCE_UNAVAILABLE')
 

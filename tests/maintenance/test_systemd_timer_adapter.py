@@ -233,7 +233,8 @@ def test_first_migration_rollback_restores_legacy_without_starting_stopped_timer
     assert not manager.active and ('start', adapter.policy.timer) not in manager.calls
     assert not rail.current.exists() and not rail.fence.exists()
 
-def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch):
+@pytest.mark.parametrize('failed_baseline', [False, True])
+def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch, failed_baseline):
     from operations.maintenance.disk_housekeeping import system_backup_binding as H
 
     root = tmp_path/'maintenance'
@@ -258,10 +259,25 @@ def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch
             (path/name).write_bytes(data)
 
     class BackupManager(FakeManager):
+        def run(self, *args):
+            if args == ('reset-failed', H.SERVICE):
+                assert self.service_state == 'failed' and not self.active
+                assert H.FENCE.is_file()
+                self.calls.append(args)
+                self.service_state = 'inactive'
+                return ''
+            return super().run(*args)
+
         def show(self, unit, props):
-            if props == ('ActiveState', 'MainPID', 'ControlPID', 'Job'):
-                return {'ActiveState': self.service_state, 'MainPID': '0',
-                        'ControlPID': '0', 'Job': ''}
+            if unit == H.SERVICE and 'Job' in props:
+                values = {'ActiveState': self.service_state, 'MainPID': '0',
+                          'ControlPID': '0', 'Job': '',
+                          'Result': 'exit-code' if self.service_state == 'failed' else 'success',
+                          'ExecMainCode': '1', 'ExecMainStatus': '1',
+                          'ExecMainExitTimestamp': 'Fri 2026-12-11 03:26:23 UTC'}
+                return {key: values[key] for key in props}
+            if unit == H.TIMER and props == ('ActiveState', 'Job'):
+                return {'ActiveState': 'active' if self.active else 'inactive', 'Job': ''}
             if props == ('ActiveState', 'Job', 'NextElapseUSecRealtime'):
                 due = (datetime.now(UTC)+timedelta(hours=1)).strftime('%a %Y-%m-%d %H:%M:%S UTC')
                 return {'ActiveState': 'active' if self.active else 'inactive',
@@ -275,6 +291,8 @@ def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch
 
     policy = H.policy(stage)
     manager = BackupManager(units, runtime, policy)
+    if failed_baseline:
+        manager.service_state = 'failed'
     adapter = H.BackupTimerAdapter(stage, units, runtime, manager)
     rail = Rail(root, H.COMPONENT, adapter)
 
@@ -286,13 +304,21 @@ def test_existing_backup_static_timer_cutover_and_rollback(tmp_path, monkeypatch
     state = rail.install(stage, manifest(stage, 'a'*40),
                          initial_archive=(archive, manifest(archive, 'b'*40)))
     assert state['installed'] == 'a'*40 and state['loaded'] is None
+    assert manager.calls.count(('reset-failed', H.SERVICE)) == int(failed_baseline)
+    if failed_baseline:
+        assert state['service']['prior_failure']['Result'] == 'exit-code'
+        assert state['service']['prior_failure']['ExecMainStatus'] == '1'
     assert (units/H.SERVICE).read_bytes() == H.selected_unit()
     assert (units/H.TIMER).read_bytes() == H.LEGACY_TIMER and manager.active
     assert not rail.fence.exists()
-    assert all(call == ('daemon-reload',) or call[1] == H.TIMER for call in manager.calls)
+    assert all(call in (('daemon-reload',), ('reset-failed', H.SERVICE))
+               or call[1] == H.TIMER for call in manager.calls)
+    assert manager.calls.count(('reset-failed', H.SERVICE)) == int(failed_baseline)
     state = rail.rollback()
     assert state['last_outcome'] == 'INITIAL_BASELINE_RESTORED'
     assert (units/H.SERVICE).read_bytes() == H.LEGACY_SERVICE
     assert (units/H.TIMER).read_bytes() == H.LEGACY_TIMER and manager.active
     assert not rail.fence.exists() and not rail.current.exists()
-    assert all(call == ('daemon-reload',) or call[1] == H.TIMER for call in manager.calls)
+    assert all(call in (('daemon-reload',), ('reset-failed', H.SERVICE))
+               or call[1] == H.TIMER for call in manager.calls)
+    assert manager.calls.count(('reset-failed', H.SERVICE)) == int(failed_baseline)

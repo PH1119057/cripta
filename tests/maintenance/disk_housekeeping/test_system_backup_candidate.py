@@ -61,6 +61,238 @@ def test_candidate_preserves_old_backups_and_does_not_authorize_rotation(tmp_pat
         B.prepare_candidate(root, config, names, fake_capture, stamp=STAMP)
 
 
+
+def publication_fixture(tmp_path):
+    import hashlib
+    from datetime import UTC, datetime
+
+    root, config, names = fixture(tmp_path)
+    started = datetime.now(UTC).replace(microsecond=0)
+    stamp = started.strftime('%Y%m%dT%H%M%SZ')
+    candidate = B.prepare_candidate(root, config, names, fake_capture, stamp=stamp)
+    now = datetime.now(UTC)
+    archive = B.verify_recorded_candidate(candidate, names)['files']
+    db = {'status': 'DATABASE_RESTORE_VERIFIED', 'candidate_origin': 'FRESH_CAPTURE',
+          'generation': candidate.name, 'archive': archive, 'restart': 'PASS',
+          'scratch_cleanup': 'PASS', 'production_write': False,
+          'rotation_authorized': False, 'full_server_restore': False,
+          'catalog_sha256': 'a'*64, 'roles_sha256': 'b'*64,
+          'tables': {'runtime.fixture': {'rows': 1, 'sum256': 'c'*64,
+                                         'sum_square256': 'd'*64}},
+          'verified_at': now.isoformat()}
+    raw = json.dumps(db).encode()
+    project = {'files': 1, 'content_readback': 'PASS', 'metadata': 'PASS',
+               'tree_sha256': 'e'*64, 'links_followed': False}
+    files = {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED',
+             'generation': candidate.name, 'archive': archive,
+             'database_receipt_sha256': hashlib.sha256(raw).hexdigest(),
+             'release': 'f'*40, 'request_id': '1'*32, 'request_sha256': '2'*64,
+             'scratch_cleanup': 'PASS', 'rotation_authorized': False,
+             'full_server_restore': False, 'restored_code_executed': False,
+             'project': project,
+             'configuration': {**project, 'files': len(names), 'symlinks': 0},
+             'verified_at': now.isoformat()}
+
+    return root, names, candidate, started, now, db, raw, files
+
+
+def test_publication_evidence_binds_fresh_capture_and_both_restores(tmp_path):
+    from datetime import timedelta
+
+    root, names, candidate, started, now, db, raw, files = publication_fixture(tmp_path)
+    project = files['project']
+
+    def check(db_raw=raw, file_proof=None, **kwargs):
+        args = {'release': 'f'*40, 'request_id': '1'*32, 'request_sha256': '2'*64,
+                'started_at': started, 'now': now}
+        args.update(kwargs)
+        return B.publication_evidence(
+            candidate, names, database_raw=db_raw,
+            files_raw=json.dumps(files if file_proof is None else file_proof).encode(),
+            **args)
+
+    result = check()
+    assert result['status'] == 'PUBLICATION_EVIDENCE_VERIFIED'
+    assert result['publication_authorized'] is result['rotation_authorized'] is False
+    assert result['table_count'] == 1 and result['configuration_count'] == len(names)
+    for field, value in (('candidate_origin', 'REUSED_VERIFIED_BYTES'),
+                         ('restart', 'FAIL'), ('production_write', True)):
+        changed = json.dumps({**db, field: value}).encode()
+        with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_DATABASE_PROOF'):
+            check(db_raw=changed)
+    for field, value in (('database_receipt_sha256', '0'*64), ('release', '0'*40),
+                         ('request_sha256', '0'*64), ('restored_code_executed', True)):
+        with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_FILE_PROOF'):
+            check(file_proof={**files, field: value})
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_STALE_CAPTURE'):
+        check(started_at=started+timedelta(seconds=1), now=now+timedelta(seconds=2))
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_CONFIG_COVERAGE'):
+        check(file_proof={**files, 'configuration': {**project, 'files': 1, 'symlinks': 0}})
+    (candidate/'globals.sql').write_bytes(b'drift')
+    with pytest.raises(RuntimeError, match='BACKUP_RECEIPT_MISMATCH'):
+        check()
+    assert len(list(root.glob('20*'))) == 2
+    assert all((d/'protected').read_bytes() == b'old generation' for d in root.glob('20*'))
+
+
+
+def staged_publication(tmp_path):
+    root, names, candidate, started, now, _, raw, files = publication_fixture(tmp_path)
+    root.chmod(0o700)
+    for path in root.glob('20*'):
+        path.chmod(0o700)
+        (path/'protected').unlink()
+        for name in B.LEGACY_ARCHIVES:
+            B.publication_write(path/name, ('old '+path.name+name).encode())
+        B.publication_write(path/'manifest.json', B.publication_json({
+            'database': 'cripta', 'created_at_utc': path.name}))
+        sums = ''.join(f"{B.file_receipt(path/n)['sha256']}  {n}\n"
+                       for n in sorted(B.LEGACY_ARCHIVES))
+        B.publication_write(path/'SHA256SUMS', sums.encode())
+    stamp = candidate.name.removeprefix('.candidate-')
+    B.publication_write(root/('restore-'+stamp+'.json'), raw)
+    B.publication_write(root/('files-'+stamp+'.json'), json.dumps(files).encode())
+    plan = B.publication_plan(
+        root, candidate, names, database_raw=raw, files_raw=json.dumps(files).encode(),
+        release='f'*40, request_id='1'*32, request_sha256='2'*64,
+        started_at=started, now=now, deadline=time.monotonic()+60)
+    return root, candidate, plan
+
+
+def test_publication_two_generations_and_exact_manifest(tmp_path):
+    root, candidate, plan = staged_publication(tmp_path)
+    assert len(list(root.glob('20*'))) == 2
+    result = B.publication_reconcile(root, deadline=time.monotonic()+60)
+    final = root/plan['generation']
+    assert result['status'] == 'PUBLICATION_COMMITTED'
+    assert not candidate.exists()
+    assert sorted(p.name for p in root.glob('20*')) == result['retained']
+    assert B.generation_receipt(final, deadline=time.monotonic()+60) == (
+        B.publication_expected(plan))
+    assert not (root/B.PUBLICATION_PENDING).exists()
+    assert json.loads((root/('.publication-'+plan['generation']+'.json')).read_bytes()) == plan
+
+
+def test_publication_recovers_after_rename_before_retirement(tmp_path, monkeypatch):
+    root, candidate, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = B.generation_receipt
+
+    def interrupt(path, *, deadline):
+        if path.name == plan['generation']:
+            raise OSError('simulated interruption after publish')
+        return real(path, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B, 'generation_receipt', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert not candidate.exists()
+    assert len(list(root.glob('20*'))) == 3
+    assert all(real(root/n, deadline=time.monotonic()+60) == plan['previous'][n] for n in old)
+    assert B.publication_reconcile(root, deadline=time.monotonic()+60)['retained'] == [
+        old[-1], plan['generation']]
+
+
+def test_publication_recovers_partial_exact_retirement(tmp_path, monkeypatch):
+    root, _, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = os.unlink
+    removed = []
+
+    def interrupt(path, *, dir_fd=None):
+        if removed:
+            raise OSError('simulated interruption during retirement')
+        real(path, dir_fd=dir_fd)
+        removed.append(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert len(removed) == 1
+    assert (root/('.publication-retire-'+plan['generation']+'.json')).is_file()
+    assert len(list((root/old[0]).iterdir())) == len(plan['previous'][old[0]])-1
+    assert B.generation_receipt(root/old[-1], deadline=time.monotonic()+60) == (
+        plan['previous'][old[-1]])
+    assert B.publication_reconcile(root, deadline=time.monotonic()+60)['status'] == (
+        'PUBLICATION_COMMITTED')
+
+
+def test_publication_drift_blocks_retirement(tmp_path, monkeypatch):
+    root, candidate, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = B.generation_receipt
+
+    def interrupt(path, *, deadline):
+        if path.name == plan['generation']:
+            raise OSError('simulated interruption')
+        return real(path, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B, 'generation_receipt', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert not candidate.exists()
+    (root/plan['generation']/'globals.sql').write_bytes(b'tamper')
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_CHECKSUM_DRIFT'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert all(real(root/n, deadline=time.monotonic()+60) == plan['previous'][n] for n in old)
+
+
+def test_publication_receipt_drift_preserves_both_generations(tmp_path):
+    root, candidate, plan = staged_publication(tmp_path)
+    receipt = root/('files-'+plan['generation']+'.json')
+    receipt.write_bytes(b'{"status":"different"}')
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_RESTORE_RECEIPT_DRIFT'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert candidate.is_dir()
+    assert len(list(root.glob('20*'))) == 2
+
+
+def test_publication_unexpected_old_file_preserved(tmp_path, monkeypatch):
+    root, _, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = B.generation_receipt
+
+    def interrupt(path, *, deadline):
+        if path.name == plan['generation']:
+            raise OSError('simulated interruption')
+        return real(path, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B, 'generation_receipt', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    (root/old[0]/'unexpected').write_bytes(b'not admitted')
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_GENERATION_FILES'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert (root/old[0]/'unexpected').read_bytes() == b'not admitted'
+    assert len(list(root.glob('20*'))) == 3
+
+
+def test_publication_unexplained_predecessor_loss_is_not_recovery(tmp_path, monkeypatch):
+    root, _, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = B.generation_receipt
+
+    def interrupt(path, *, deadline):
+        if path.name == plan['generation']:
+            raise OSError('simulated interruption')
+        return real(path, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B, 'generation_receipt', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    (root/old[0]/'cripta.pgdump').unlink()
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_GENERATION_FILES'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert (root/old[0]/'project.tar.gz').is_file()
+    assert not (root/('.publication-retire-'+plan['generation']+'.json')).exists()
+    assert (root/B.PUBLICATION_PENDING).is_file()
+
+
 @pytest.mark.parametrize('missing', [
     SUB, 'etc/postgresql/16/main/postgresql.conf',
     'etc/systemd/system/cripta-state-retention.service',
