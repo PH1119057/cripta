@@ -1,6 +1,7 @@
 """Backup binding and one-attempt authorization; disposable fixtures only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -336,6 +337,83 @@ def test_daily_project_management_coverage_and_seal(tmp_path):
     for extra in ('usr/local/libexec', B.MAINTENANCE_ROOT+'/first-install-controller-v6',
                   'usr/local/libexec/cripta-real-service-broker',
                   'usr/local/libexec/cripta-release-controller/unknown'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
+def test_daily_project_legacy_exit_rollback_closure(tmp_path):
+    selected = B.EXIT_ROOT+'/releases/'+'a'*40
+    previous = 'b'*40
+    old = B.EXIT_ROOT+'/rollback/'+previous
+    inputs = B.EXIT_ROOT+'/rollback/.input-'+previous
+    binding = B.EXIT_ROOT+'/releases/.unit-binding-'+'a'*40
+    journal = B.EXIT_ROOT+'/journal/exit-only-'+'a'*40+'-v3.jsonl'
+    names = daily_plan()['project_paths']+[selected, old, inputs, binding,
+                                           journal, B.EXIT_CONTROLLER]
+
+    def write(name, data, mode=0o640):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o750)
+        path.write_bytes(data)
+        path.chmod(mode)
+        return hashlib.sha256(data).hexdigest()
+
+    original = write(inputs+'/legacy_unit.service', b'original')
+    pinned = write(old+'/legacy_exit_pinned.service', b'pinned')
+    corrected = write(binding+'/pinned_exit_corrected.service', b'corrected')
+    archive = write(inputs+'/legacy_runtime.tar', b'archive')
+    write(old+'/INSTALLED_COMMIT', previous.encode())
+    for name in ('.venv', 'operations', 'src'):
+        (tmp_path/old/name).mkdir()
+    write(inputs+'/INPUT_SNAPSHOT.json', raw({
+        'source_commit': previous, 'archive_bytes': 7, 'archive_sha256': archive,
+        'systemd_unit_sha256': original}))
+    write(old+'/OLD_EXIT_ROLLBACK_CANDIDATE.json', raw({
+        'source_commit': previous, 'input_archive_sha256': archive,
+        'source_unit_sha256': original, 'pinned_unit_sha256': pinned}))
+    write(selected+'/EXIT_COMPONENT_PREPARED.json', raw({
+        'source_commit': 'a'*40, 'payload_sha256': 'c'*64,
+        'archive_sha256': 'd'*64, 'unit_sha256': corrected}))
+    write(binding+'/UNIT_BINDING_PREPARED.json', raw({
+        'component_source_commit': 'a'*40, 'component_payload_sha256': 'c'*64,
+        'component_archive_sha256': 'd'*64, 'original_installed_unit_sha256': original,
+        'corrected_unit_sha256': corrected}))
+    files = {name: write(B.EXIT_CONTROLLER+'/'+name, name.encode())
+             for name in B.EXIT_MODULES}
+    write(B.EXIT_CONTROLLER+'/SOURCE_MANIFEST.json', raw({
+        'schema': 'EXIT_ONLY_ROOT_OWNER_V1', 'component': 'EXIT',
+        'authorized_scope': 'UNIT_CUTOVER_NO_ARM_NO_DB_WRITES',
+        'source_commit': 'e'*40, 'files': files}), 0o600)
+    unit = 'cripta-universal-exit-consumer.service'
+    write(journal, raw({'phase': 'BASELINE', 'unit': unit, 'old_sha256': original,
+                        'new_sha256': corrected})+b'\n'+raw({
+                            'phase': 'ACCEPTANCE_PENDING', 'unit': unit})+b'\n', 0o600)
+    (tmp_path/journal).parent.chmod(0o700)
+    assert B.project_exit_legacy_metadata(
+        tmp_path, names, selected, deadline=time.monotonic()+10)[inputs+'/legacy_runtime.tar'] == archive
+    for missing in (old, inputs, journal, binding, B.EXIT_CONTROLLER):
+        with pytest.raises(RuntimeError, match='BACKUP_EXIT_ROLLBACK_COVERAGE'):
+            B.project_exit_legacy_metadata(
+                tmp_path, [n for n in names if n != missing], selected,
+                deadline=time.monotonic()+10)
+    write(binding+'/pinned_exit_corrected.service', b'tampered')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_ROLLBACK_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    write(binding+'/pinned_exit_corrected.service', b'corrected')
+    module = sorted(B.EXIT_MODULES)[0]
+    write(B.EXIT_CONTROLLER+'/'+module, b'tampered')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_CONTROLLER_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    write(B.EXIT_CONTROLLER+'/'+module, module.encode())
+    write(inputs+'/legacy_runtime.tar', b'changed')
+    with pytest.raises(RuntimeError, match='BACKUP_EXIT_ARCHIVE_DIGEST'):
+        B.project_exit_legacy_metadata(
+            tmp_path, names, selected, deadline=time.monotonic()+10)
+    for extra in (B.EXIT_ROOT+'/rollback', B.EXIT_ROOT+'/journal',
+                  B.EXIT_ROOT+'/releases/.owner-controller-849-v2'):
         with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
             B.checked_project_inventory(names+[extra])
 

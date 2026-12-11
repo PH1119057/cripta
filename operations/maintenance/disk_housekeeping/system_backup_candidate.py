@@ -240,6 +240,17 @@ PROJECT_MANAGEMENT_PACKAGES = {
     MAINTENANCE_ROOT+'/first-install-controller-v8': _DISK_CONTROLLER,
     MAINTENANCE_ROOT+'/rolling-controller-v2': _ROLLING_CONTROLLER,
 }
+EXIT_ROOT = 'srv/cripta/components/exit'
+EXIT_CONTROLLER = EXIT_ROOT+'/releases/.owner-controller-849-v3'
+EXIT_SUPPORT = re.compile(
+    EXIT_ROOT+r'/(?:rollback/(?:\.input-)?[0-9a-f]{40}'
+    r'|releases/\.unit-binding-[0-9a-f]{40}'
+    r'|releases/\.owner-controller-849-v3|journal/exit-only-[0-9a-f]{40}-v3\.jsonl)')
+EXIT_MODULES = frozenset('component_release_exit_'+name+'.py' for name in (
+    'legacy_prepare', 'new_install', 'owner_preflight', 'process_readback',
+    'rollback_attestation', 'root_bootstrap', 'signed_preflight', 'transition',
+    'unit_binding', 'unit_spec',
+))
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -256,6 +267,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
                   or PROJECT_MARKER.fullmatch(name) is not None
                   or PROJECT_MAINTENANCE.fullmatch(name) is not None
                   or name in PROJECT_MANAGEMENT_FILES or name in PROJECT_MANAGEMENT_PACKAGES
+                  or EXIT_SUPPORT.fullmatch(name) is not None
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
                       'srv/cripta/source_checkout/') in PROJECT_SOURCE)
                   or PROJECT_REPORT.fullmatch(name) is not None),
@@ -282,6 +294,120 @@ def project_metadata_bytes(path: Path) -> bytes:
              and identity(before) == identity(os.fstat(stream.fileno()))
              == identity(path.lstat()), 'BACKUP_PROJECT_COMPONENT_METADATA_DRIFT')
     return raw
+
+
+def project_exit_legacy_metadata(root: Path, paths: list[str], selected: str, *,
+                                 deadline: float) -> dict[str, str]:
+    """Close the existing legacy Exit v3 rollback chain without running it.
+
+    The loaded unit chooses the release, not a historical directory listing.
+    The protected journal binds original and corrected unit bytes. No generic
+    rollback-directory or historical controller allowlist is granted.
+    """
+    marker = root/selected/'EXIT_COMPONENT_PREPARED.json'
+    if not marker.exists() and not marker.is_symlink():
+        return {}
+    need(re.fullmatch(EXIT_ROOT+r'/releases/[0-9a-f]{40}', selected) is not None,
+         'BACKUP_EXIT_SELECTED_IDENTITY')
+    names = set(checked_project_inventory(paths))
+    commit = Path(selected).name
+    binding = EXIT_ROOT+'/releases/.unit-binding-'+commit
+    journal = EXIT_ROOT+'/journal/exit-only-'+commit+'-v3.jsonl'
+    old = [n for n in names if re.fullmatch(EXIT_ROOT+r'/rollback/[0-9a-f]{40}', n)]
+    need(len(old) == 1, 'BACKUP_EXIT_ROLLBACK_COVERAGE')
+    previous = Path(old[0]).name
+    inputs = EXIT_ROOT+'/rollback/.input-'+previous
+    need({selected, binding, journal, EXIT_CONTROLLER, inputs} <= names,
+         'BACKUP_EXIT_ROLLBACK_COVERAGE')
+    group = (root/EXIT_ROOT/'releases').lstat().st_gid
+    out: dict[str, str] = {}
+
+    def protected(path: Path, mode: int, gid: int, *, directory: bool = False) -> None:
+        st = path.lstat()
+        need(path.resolve(strict=True) == path and st.st_uid == os.geteuid()
+             and st.st_gid == gid and stat.S_IMODE(st.st_mode) == mode
+             and (stat.S_ISDIR(st.st_mode) if directory else
+                  stat.S_ISREG(st.st_mode) and st.st_nlink == 1),
+             'BACKUP_EXIT_PROTECTED_METADATA')
+
+    def read(path: Path, mode: int = 0o640, gid: int = group) -> bytes:
+        protected(path, mode, gid)
+        data = project_metadata_bytes(path)
+        out[path.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest()
+        return data
+
+    def record(path: Path, mode: int = 0o640, gid: int = group) -> dict[str, Any]:
+        value = json.loads(read(path, mode, gid))
+        need(isinstance(value, dict), 'BACKUP_EXIT_RECORD')
+        return value
+
+    for name in (binding, EXIT_CONTROLLER, old[0], inputs):
+        protected(root/name, 0o750, group, directory=True)
+    protected((root/journal).parent, 0o700, os.getegid(), directory=True)
+    need({p.name for p in (root/binding).iterdir()}
+         == {'UNIT_BINDING_PREPARED.json', 'pinned_exit_corrected.service'}
+         and {p.name for p in (root/inputs).iterdir()}
+         == {'INPUT_SNAPSHOT.json', 'legacy_runtime.tar', 'legacy_unit.service'}
+         and {p.name for p in (root/old[0]).iterdir()}
+         == {'.venv', 'INSTALLED_COMMIT', 'OLD_EXIT_ROLLBACK_CANDIDATE.json',
+             'legacy_exit_pinned.service', 'operations', 'src'},
+         'BACKUP_EXIT_ROLLBACK_FILE_SET')
+    controller = root/EXIT_CONTROLLER
+    need({p.name for p in controller.iterdir()} == EXIT_MODULES | {'SOURCE_MANIFEST.json'},
+         'BACKUP_EXIT_CONTROLLER_FILE_SET')
+    sealed = record(controller/'SOURCE_MANIFEST.json', 0o600, os.getegid())
+    files = sealed.get('files')
+    need(sealed.get('schema') == 'EXIT_ONLY_ROOT_OWNER_V1'
+         and sealed.get('component') == 'EXIT'
+         and sealed.get('authorized_scope') == 'UNIT_CUTOVER_NO_ARM_NO_DB_WRITES'
+         and re.fullmatch(r'[0-9a-f]{40}', str(sealed.get('source_commit'))) is not None
+         and isinstance(files, dict) and set(files) == EXIT_MODULES,
+         'BACKUP_EXIT_CONTROLLER_MANIFEST')
+    for name in sorted(EXIT_MODULES):
+        path = controller/name
+        need(hashlib.sha256(read(path, 0o640, os.getegid())).hexdigest() == files[name],
+             'BACKUP_EXIT_CONTROLLER_DIGEST')
+    events = [json.loads(line) for line in read(root/journal, 0o600, os.getegid()).splitlines()]
+    need(bool(events) and all(isinstance(row, dict) for row in events)
+         and events[0].get('phase') == 'BASELINE'
+         and events[-1].get('phase') == 'ACCEPTANCE_PENDING'
+         and all(row.get('unit') == 'cripta-universal-exit-consumer.service'
+                 for row in events), 'BACKUP_EXIT_JOURNAL_PHASE')
+    prepared = record(marker)
+    bound = record(root/binding/'UNIT_BINDING_PREPARED.json')
+    candidate = record(root/old[0]/'OLD_EXIT_ROLLBACK_CANDIDATE.json')
+    snapshot = record(root/inputs/'INPUT_SNAPSHOT.json')
+    original = hashlib.sha256(read(root/inputs/'legacy_unit.service')).hexdigest()
+    corrected = hashlib.sha256(read(root/binding/'pinned_exit_corrected.service')).hexdigest()
+    pinned = hashlib.sha256(read(root/old[0]/'legacy_exit_pinned.service')).hexdigest()
+    installed = root/old[0]/'INSTALLED_COMMIT'
+    protected(installed, 0o640, group)
+    need(read(installed).strip() == previous.encode()
+         and prepared.get('source_commit') == bound.get('component_source_commit') == commit
+         and re.fullmatch(r'[0-9a-f]{64}', str(prepared.get('payload_sha256'))) is not None
+         and re.fullmatch(r'[0-9a-f]{64}', str(prepared.get('archive_sha256'))) is not None
+         and prepared.get('payload_sha256') == bound.get('component_payload_sha256')
+         and prepared.get('archive_sha256') == bound.get('component_archive_sha256')
+         and candidate.get('source_commit') == snapshot.get('source_commit') == previous
+         and original == events[0].get('old_sha256') == snapshot.get('systemd_unit_sha256')
+         == candidate.get('source_unit_sha256') == bound.get('original_installed_unit_sha256')
+         and corrected == events[0].get('new_sha256') == bound.get('corrected_unit_sha256')
+         == prepared.get('unit_sha256') and pinned == candidate.get('pinned_unit_sha256'),
+         'BACKUP_EXIT_ROLLBACK_DIGEST')
+    archive = root/inputs/'legacy_runtime.tar'
+    protected(archive, 0o640, group)
+    with open_regular(archive) as stream:
+        before = os.fstat(stream.fileno())
+        digest = hashlib.sha256()
+        while block := stream.read(1024**2):
+            need(time.monotonic() < deadline, 'BACKUP_EXIT_ARCHIVE_DEADLINE')
+            digest.update(block)
+        need(identity(before) == identity(os.fstat(stream.fileno())) == identity(archive.lstat())
+             and before.st_size == snapshot.get('archive_bytes')
+             and digest.hexdigest() == snapshot.get('archive_sha256')
+             == candidate.get('input_archive_sha256'), 'BACKUP_EXIT_ARCHIVE_DIGEST')
+    out[archive.relative_to(root).as_posix()] = digest.hexdigest()
+    return out
 
 
 def project_component_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:

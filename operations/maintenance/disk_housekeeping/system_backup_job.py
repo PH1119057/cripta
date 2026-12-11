@@ -297,6 +297,9 @@ def daily_source_snapshot(plan: dict, *, deadline: float) -> dict:
             actual = Path(cwd).resolve(strict=True).as_posix().removeprefix('/')
             B.need(any(actual == n or actual.startswith(n+'/') for n in paths),
                    'BACKUP_DAILY_COMPONENT_COVERAGE')
+            if unit == 'cripta-universal-exit-consumer.service':
+                projects.update(B.project_exit_legacy_metadata(
+                    Path('/'), plan['project_paths'], actual, deadline=deadline))
         files = [state['FragmentPath'], *state['DropInPaths'].split()]
         B.need(all(n.startswith('/') and n.removeprefix('/') in config for n in files),
                'BACKUP_DAILY_UNIT_CONFIG_COVERAGE')
