@@ -53,7 +53,7 @@ OWNER = '642:2026-12-11:ONE_TIME_R12'
 SIGNED_SOURCE = (
     'import json; from component_release_exit_signed_preflight import '
     'collect_current_signed_exit_preflight_once as collect; '
-    'print(json.dumps(collect(proof_timeout=8.0, parallel_accounts=True),sort_keys=True))'
+    'print(json.dumps(collect(),sort_keys=True))'
 )
 
 
@@ -235,6 +235,16 @@ def signed_protection() -> dict:
         state = N.show(unit)
         E.need(state.get('LoadState') == 'not-found' or F.quiet(state),
                'HEAP_JOB_SIGNED_STOP_UNKNOWN')
+
+
+def signed_preview() -> dict:
+    """Exercise the installed read-only client before any trading pause."""
+    signed = signed_protection()
+    return {'state': signed['state'],
+            'position_exit_plan_alignment': signed['position_exit_plan_alignment'],
+            'account_open_orders': signed['account_open_orders'],
+            'account_position_counts': signed['existing_position_recovery_snapshot'][
+                'account_position_counts']}
 
 
 def inspect(path: Path) -> dict:
@@ -437,7 +447,8 @@ def preview(path: Path) -> dict:
         with missing_context('PREVIEW_SCRATCH_PREFLIGHT'):
             A.heap_preflight(parent=N.PARENT)
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
-                'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS'}
+                'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS',
+                'signed_protection': signed_preview()}
 
 
 def execute(path: Path, request: dict) -> dict:
