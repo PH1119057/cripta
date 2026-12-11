@@ -4093,6 +4093,27 @@ def _activate_exit_successor_locked(
     saved = {"prior.service": prior, "candidate.service": candidate,
              "manifest.json": manifest, "preparation.json": receipt}
 
+    # This exact source-only successor has no release-owned SQL mutation.
+    # The historical accepted binding and immutable predecessor are the
+    # rollback artifact, not a fresh full-system disaster-recovery dump.
+    reference = {
+        "mode": "COMPONENT_IMMUTABLE_REFERENCE", "component": "EXIT",
+        "prior_commit": old_root.name, "prior_root": str(old_root),
+        "prior_manifest_sha256": prior_plan["manifest_sha256"],
+        "prior_payload_sha256": prior_plan["payload_sha256"],
+        "prior_archive_sha256": prior_plan["archive_sha256"],
+        "prior_unit_sha256": dep.digest(prior),
+        "dependency_digest": dependency.name,
+        "dependency_lock_sha256": prior_plan["dependency_lock_sha256"],
+        "db_scope": "NONE",
+    }
+
+    def local_rollback() -> dict[str, Any]:
+        _need(_verify_binding_dependency(state_root, dependency.name) == dependency,
+              "SUCCESSOR_EXIT_ROLLBACK_DEPENDENCY")
+        adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+        return reference
+
     def neighbors() -> dict[str, Any]:
         return {"trading": _neighbors(_TRADING_SUB, (owner.unit,)),
                 "cohort": {unit: _neighbor_unit(unit) for unit in _next_monitor_neighbors(owner)}}
@@ -4170,6 +4191,20 @@ def _activate_exit_successor_locked(
         nonlocal original_neighbors, started
         original_neighbors = proof["neighbors"]
         prior_identity = proof["prior_identity"]
+        rollback_reference = proof["backup"]
+        local = rollback_reference == reference
+        # Preserve the original contract for an already recorded legacy window.
+        _need(local or (isinstance(rollback_reference, dict)
+                        and "mode" not in rollback_reference
+                        and rollback_reference.get("state") == "verified"),
+              "SUCCESSOR_EXIT_ROLLBACK_REFERENCE")
+
+        def verify_rollback() -> None:
+            if local:
+                local_rollback()
+            else:
+                _fresh_backup()
+
         _need(proof["prior_commit"] == old_root.name and prior_identity["pid"] == receipt_pid
               and proof["binding_sha256"] == {
                   name: dep.digest(data) for name, data in saved.items()
@@ -4254,12 +4289,12 @@ def _activate_exit_successor_locked(
                   "SUCCESSOR_EXIT_SELECTED_PROCESS_DRIFT")
             return "COMPONENT_ALREADY_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
 
-        # No new command on a stale/unknown backup. Verification-only after
-        # START does not need a fresh system dump or a second service command.
+        # Reprove the original scoped rollback before new commands. Legacy
+        # windows retain their previous system-backup contract.
         if not fresh_checked and _exit_window_prefix(new) + "START_INTENT" not in [
             row["phase"] for row in rows
         ]:
-            _fresh_backup()
+            verify_rollback()
         try:
             return step(new, rows, snapshot)
         except _BindJournalUnavailable:
@@ -4288,7 +4323,7 @@ def _activate_exit_successor_locked(
             else:
                 verify_stopped()
             rollback = {"process": process, "binding_sha256": dep.digest(disk)}
-            _fresh_backup()
+            verify_rollback()
             record("SUCCESSOR_FORWARD_FAILED", reason=type(exc).__name__,
                    rollback_snapshot=rollback)
             result = step(False, [], rollback)
@@ -4374,7 +4409,7 @@ def _activate_exit_successor_locked(
     _need(prior_identity["pid"] == receipt_pid, "SUCCESSOR_EXIT_PRIOR_PID")
     adapter.sample(prior_plan, adapter.read_status(), started=time.time() - 30, previous=0)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
-    fresh = _fresh_backup()
+    fresh = local_rollback()
     original_neighbors = neighbors()
     verify_manager(False)
     proof = {
