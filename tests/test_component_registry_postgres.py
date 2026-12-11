@@ -1599,3 +1599,260 @@ def test_fixed_transition_graph_and_lazy_physical_reentry_pg16(registry_writer, 
     ) == "ACTIVATED"
     assert state["attests"] == 1 and actions == ["cutover"]
     assert writer.selected_plan() == candidate
+
+
+@pytest.mark.parametrize("component", ["BYBIT_LATENCY", "ENTRY_OBSERVER"])
+@pytest.mark.parametrize("outcome", ["forward", "rollback", "missing_evidence"])
+def test_default_registry_route_full_scope_pg16(
+    registry_writer, tmp_path, monkeypatch, component, outcome,
+):
+    """Real PG16, peer, durable receipts and default host route; OS/endpoints are fixtures."""
+    import fcntl
+    from dataclasses import replace
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_dependency_prepare as stage
+    import component_registry_backfill as backfill
+    import component_release_host as host
+    from component_dependency_closure import DependencyRegistryWriter
+    from component_registry_peer import RegistryPeer, serve_request
+    from component_registry_writer import build_plan
+
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    writer = registry_writer
+    database = writer.database
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    scope = stage.registered_component_scope()
+    stamp = datetime(2026, 12, 11, tzinfo=UTC)
+    prior_manifest, new_manifest = b"prior artifact", b"candidate artifact"
+    dependency = stage._COMPONENTS / "dependencies" / ("b"*64)
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    lock = tmp_path / "release.lock"
+    lock.touch()
+    inventory = []
+    pid = 100
+    for name, (_, units) in sorted(scope.items()):
+        processes = tuple(backfill.ProcessIdentity(u, pid+i, "1000")
+                          for i, u in enumerate(units))
+        pid += len(units)
+        inventory.append(backfill.PhysicalMember(
+            name, "a"*40, backfill.digest(prior_manifest), dependency.name,
+            stamp, "d"*64, processes,
+        ))
+    prior_inventory = tuple(inventory)
+    assert len(prior_inventory) == 23 and pid == 124
+    old_member = next(member for member in inventory if member.component == component)
+    next_member = replace(old_member, source_commit="c"*40,
+                          artifact_digest=backfill.digest(new_manifest),
+                          processes=(replace(old_member.processes[0], pid=300),))
+    after_inventory = tuple(next_member if member.component == component else member
+                            for member in prior_inventory)
+    releases = tuple(member.release() for member in prior_inventory)
+    generation = "fixed-full-prior"
+    old = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases),
+        provided=tuple(c for r in releases for c in catalogue.declared_provisions(r)),
+        required=tuple(c for r in releases for c in catalogue.declared_requirements(r)),
+        installed_at={r.component_id: stamp for r in releases},
+    )
+    writer.prepare(old)
+    writer.begin_activation(old)
+    writer.activate(old, verified_physical_index=old.index)
+    adapter = DependencyRegistryWriter(writer, Path("/unused"))
+    monkeypatch.setattr(adapter, "_roots", lambda _: {})
+    monkeypatch.setattr(adapter, "_loaded", lambda *_a: None)
+    main, prepare_main = "f"*40, "e"*40
+    prior_unit, candidate_unit = b"prior unit", b"candidate unit"
+    prepared = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": component, "baseline_commit": "a"*40, "source_commit": "c"*40,
+        "prior_manifest_sha256": backfill.digest(prior_manifest),
+        "prior_unit_sha256": backfill.digest(prior_unit),
+        "dependency_digest": dependency.name, "prior_binding_main": "d"*40,
+        "prior_binding_request_sha256": "f"*64,
+        **({"observer_successor_mode": "RUNNING"} if component == "ENTRY_OBSERVER" else {}),
+    })
+    receipt = stage._successor_prepared_receipt(
+        prepared, manifest=new_manifest, candidate_unit=candidate_unit,
+        prior_pid=old_member.processes[0].pid,
+    )
+    (state_root / ("successor-" + backfill.digest(prepared) + ".json")).write_bytes(receipt)
+    raw = stage.dep.canonical({
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", "component": component,
+        "prepare_commit": prepare_main, "prepare_request_sha256": backfill.digest(prepared),
+        "prepare_receipt_sha256": backfill.digest(receipt),
+    })
+    key = backfill.digest(raw)
+    artifact = backfill.PreparedRegistryArtifact(
+        next_member.release(), old_member.artifact_digest,
+        (old_member.processes[0].pid,), backfill.digest(receipt),
+    )
+    subject, _, _ = backfill.candidate_contract_subject(old, artifact, catalogue, key)
+    run_id = "20261211T180000Z_" + "a"*10
+    run_path = Path("/data/cripta/research/testenvs/p90_causal_candidate_865/runs") / (
+        run_id + ".json"
+    )
+    case_subjects = [backfill.digest(backfill._canonical([kind, row]))
+                     for kind, rows in (("contract", subject["contracts"]),
+                                        ("resolution", subject["affected_resolutions"]))
+                     for row in rows]
+    endpoint_fixture = {"synthetic_test": "registry integration"}
+    proof = backfill._canonical({
+        "subject": subject, "evidence_kind": "ISOLATED_ENDPOINT_TEST",
+        "runtime_behavior_verified": False,
+        "cases": [{"subject_sha256": sha, "test_case": "fixture::test",
+                   "evidence": endpoint_fixture, "evidence_sha256": backfill.digest(
+                       backfill._canonical(endpoint_fixture)), "result": "PASS"}
+                  for sha in case_subjects],
+    })
+    log = b"\n".join((
+        b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+        b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
+    ))
+    if outcome != "missing_evidence":
+        log += b"\nP90_DIRECTED_CONTRACT_ATTESTATION=" + proof
+    run_receipt = backfill._canonical({
+        "id": run_id, "expected_commit": next_member.source_commit,
+        "candidate_root": str(run_path.parent.parent / next_member.source_commit),
+        "state": "PASS", "test_cluster_stopped": True,
+        "mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+        "github_tree_inventory_sha256": "2"*64,
+        "preflight_log": str(run_path.with_suffix(".preflight.log")),
+        "preflight_log_sha256": backfill.digest(log), "prod_db_changed": False,
+        "prod_services_changed": False, "prod_symlink_changed": False,
+        "exchange_mutation": False,
+    })
+    reviewed_proof = backfill._canonical({
+        "subject": subject, "rehearsal": {"run_id": run_id,
+            "receipt_sha256": backfill.digest(run_receipt), "log_sha256": backfill.digest(log)},
+    })
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "show"
+        ref, path = args[1].split(":", 1)
+        if path.endswith("component_registry_successor_attestation.json"):
+            assert ref == main
+            return reviewed_proof
+        return raw if ref == main else prepared
+
+    for module in (host, stage):
+        proxy = Mock(wraps=os)
+        proxy.geteuid.return_value = 0
+        for flag in ("O_RDWR", "O_NOFOLLOW"):
+            setattr(proxy, flag, getattr(os, flag))
+        monkeypatch.setattr(module, "os", proxy)
+    monkeypatch.setattr(host, "_protected", lambda path, **_: path.stat())
+    monkeypatch.setattr(host, "_load_dependency_prepare", lambda *a: stage)
+    monkeypatch.setattr(stage, "_verify_binding_dependency", lambda *a: dependency)
+    root = stage._COMPONENTS / scope[component][0] / "releases" / ("c"*40)
+    old_root = root.parent / ("a"*40)
+    files = {"COMPONENT_MANIFEST.json": new_manifest}
+    monkeypatch.setattr(backfill, "_protected_read", lambda path, *a: (
+        prior_manifest if path == old_root / "COMPONENT_MANIFEST.json" else path.read_bytes()
+    ))
+    monkeypatch.setattr(stage, "_sealed_successor_files", lambda *a: None)
+    if component == "ENTRY_OBSERVER":
+        observer = SimpleNamespace(
+            _running_successor_inputs=lambda *a, **kw: {
+                "root": root, "files": files, "unit": candidate_unit,
+            },
+            _verify_recovery_artifact=lambda *a: None,
+        )
+        monkeypatch.setattr(backfill, "_verified_adapter", lambda *a: observer)
+    else:
+        owner = stage._OWNERS[component]
+        monkeypatch.setattr(stage, "_ordinary_successor_predecessor", lambda *a, **kw: (
+            owner, old_root, {"COMPONENT_MANIFEST.json": prior_manifest}, prior_unit,
+        ))
+        monkeypatch.setattr(stage, "_ordinary_successor_prior_acceptance", lambda *a, **kw: {})
+        monkeypatch.setattr(stage, "sealed_successor_plan", lambda *a, **kw: (
+            owner, root, files, candidate_unit,
+        ))
+    monkeypatch.setattr(backfill, "_rehearsal_evidence_file", lambda path, maximum: (
+        run_receipt if path == run_path else log
+    ))
+    # Default evidence path is selected by the durable active marker, not injected.
+    marker = state_root / "component-registry"
+    marker.mkdir()
+    (marker / "active.json").write_bytes(old.index)
+    state = {"inventory": prior_inventory, "actions": 0}
+    checks = []
+
+    def locked():
+        with lock.open("rb") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def load_writer(*a):
+        locked()
+        return adapter
+
+    def collect(*a):
+        locked()
+        return state["inventory"]
+
+    def load_catalogue(*a):
+        locked()
+        checks.append("candidate")
+        return catalogue
+
+    monkeypatch.setattr(host, "_load_registry_writer", load_writer)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *a: (backfill, stage))
+    monkeypatch.setattr(host, "_collect_registry_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_shadow_verifiers", load_catalogue)
+
+    def actuate(*a, **kw):
+        locked()
+        assert writer.receipts.pending() is not None
+        kw["ordinary_compatibility"](component, "a"*40, "c"*40)
+        if component == "ENTRY_OBSERVER":
+            kw["observer_admission"](
+                request_sha256=key, component=component, direction="FORWARD",
+                previous="a"*40, target="c"*40, previous_manifest_sha256=old_member.artifact_digest,
+                target_manifest_sha256=next_member.artifact_digest,
+            )
+        state["actions"] += 1
+        if outcome == "rollback":
+            raise RuntimeError("SUCCESSOR_ROLLED_BACK")
+        state["inventory"] = after_inventory
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(stage, "_activate_sealed_successor_locked", actuate)
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=locked,
+            state_root=state_root, backup_root=tmp_path, lock_path=lock,
+        )
+
+    if component == "ENTRY_OBSERVER" and outcome == "missing_evidence":
+        with pytest.raises(backfill.BackfillBlocked, match="ENDPOINT_EVIDENCE_REQUIRED"):
+            run()
+        assert writer.selected_plan() == old and writer.receipts.pending() is None
+        assert state["actions"] == 0
+    else:
+        expected = ("COMPONENT_GENERATION_ROLLED_BACK" if outcome == "rollback"
+                    else "COMPONENT_RUNTIME_ACCEPTED")
+        assert run() == expected
+        assert run() == expected
+        assert state["actions"] == 1 and writer.receipts.pending() is None
+        selected = writer.selected_plan()
+        if outcome == "rollback":
+            assert selected == old
+        else:
+            assert selected.generation_id == "successor-" + key
+            assert tuple(row for row in selected.releases if row[0] != component) == tuple(
+                row for row in old.releases if row[0] != component
+            )
+            assert len(selected.resolutions) == 28
+    assert checks == ["candidate"]

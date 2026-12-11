@@ -1015,7 +1015,8 @@ def test_special_successor_terminal_proof(component, units, rollback):
     rows.extend({"phase": prefix + phase} for phase in (
         "START_INTENT", "IDENTITY_VERIFIED", "SCOPE_VERIFIED",
     ))
-    terminal = {"phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+    terminal = {
+                "phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
                 "at": "2026-12-11T18:00:00+00:00",
                 "source_commit": prior if rollback else target, "dependency_digest": dep,
                 "neighbors_unchanged": True,
