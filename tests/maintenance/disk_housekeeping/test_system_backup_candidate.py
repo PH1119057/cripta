@@ -211,6 +211,7 @@ def test_publication_recovers_partial_exact_retirement(tmp_path, monkeypatch):
         with pytest.raises(OSError, match='simulated interruption'):
             B.publication_reconcile(root, deadline=time.monotonic()+60)
     assert len(removed) == 1
+    assert (root/('.publication-retire-'+plan['generation']+'.json')).is_file()
     assert len(list((root/old[0]).iterdir())) == len(plan['previous'][old[0]])-1
     assert B.generation_receipt(root/old[-1], deadline=time.monotonic()+60) == (
         plan['previous'][old[-1]])
@@ -264,10 +265,32 @@ def test_publication_unexpected_old_file_preserved(tmp_path, monkeypatch):
         with pytest.raises(OSError, match='simulated interruption'):
             B.publication_reconcile(root, deadline=time.monotonic()+60)
     (root/old[0]/'unexpected').write_bytes(b'not admitted')
-    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_RETIREMENT_DRIFT'):
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_GENERATION_FILES'):
         B.publication_reconcile(root, deadline=time.monotonic()+60)
     assert (root/old[0]/'unexpected').read_bytes() == b'not admitted'
     assert len(list(root.glob('20*'))) == 3
+
+
+def test_publication_unexplained_predecessor_loss_is_not_recovery(tmp_path, monkeypatch):
+    root, _, plan = staged_publication(tmp_path)
+    old = sorted(plan['previous'])
+    real = B.generation_receipt
+
+    def interrupt(path, *, deadline):
+        if path.name == plan['generation']:
+            raise OSError('simulated interruption')
+        return real(path, deadline=deadline)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B, 'generation_receipt', interrupt)
+        with pytest.raises(OSError, match='simulated interruption'):
+            B.publication_reconcile(root, deadline=time.monotonic()+60)
+    (root/old[0]/'cripta.pgdump').unlink()
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_GENERATION_FILES'):
+        B.publication_reconcile(root, deadline=time.monotonic()+60)
+    assert (root/old[0]/'project.tar.gz').is_file()
+    assert not (root/('.publication-retire-'+plan['generation']+'.json')).exists()
+    assert (root/B.PUBLICATION_PENDING).is_file()
 
 
 @pytest.mark.parametrize('missing', [
