@@ -587,7 +587,8 @@ def publication_expected(plan: dict) -> dict:
 def publication_plan(root: Path, candidate: Path, required: list[str], *,
                      database_raw: bytes, files_raw: bytes,
                      release: str, request_id: str, request_sha256: str,
-                     started_at: datetime, now: datetime, deadline: float) -> dict:
+                     started_at: datetime, now: datetime, deadline: float,
+                     expected_previous: dict | None = None) -> dict:
     """Prepare durable intent before any visible publication or retirement.
 
     Only the existing sealed backup job may call this under both locks.
@@ -608,6 +609,8 @@ def publication_plan(root: Path, candidate: Path, required: list[str], *,
          and not publication_exists(root/('.publication-'+stamp+'.json')),
          'BACKUP_PUBLICATION_GENERATION_ORDER')
     previous = {name: generation_receipt(root/name, deadline=deadline) for name in old}
+    need(expected_previous is None or previous == expected_previous,
+         'BACKUP_PUBLICATION_PREDECESSOR_DRIFT')
     core = {name: file_receipt(candidate/name, deadline=deadline)
             for name in (*FILES, 'candidate.json')}
     need({name: core[name] for name in FILES} == proof['archive'],
