@@ -411,6 +411,21 @@ def daily_recover(dest: Path, *, deadline: float) -> dict:
     return result
 
 
+def daily_storage_idle(manager: Systemctl) -> None:
+    """The rolling archive rehearsal releases host locks during scratch work.
+
+    Called with both backup interlocks held: a new rolling refresh cannot
+    pass its initial host-lock admission, and an existing one must be idle.
+    Never stop or reset that service from the backup job.
+    """
+    state = manager.show('cripta-state-retention.service',
+                         ('LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'Job'))
+    B.need(state['LoadState'] == 'loaded'
+           and state['ActiveState'] in ('inactive', 'failed')
+           and state['MainPID'] == state['ControlPID'] == '0'
+           and not state['Job'], 'BACKUP_DAILY_ROLLING_RESTORE_ACTIVE')
+
+
 def dispatch_daily(dest: Path) -> dict:
     """Existing parent service, exact root policy, both locks, one claim.
     A missing policy remains fail closed. An interrupted capture before durable
@@ -423,6 +438,7 @@ def dispatch_daily(dest: Path) -> dict:
             'BACKUP_DAILY_COMPETING_REQUEST')
         if daily_active():
             return daily_recover(dest, deadline=time.monotonic()+B.MAX_REHEARSAL_SECONDS)
+        daily_storage_idle(Systemctl())
         B.need(Q.present(DAILY_POLICY), 'BACKUP_AUTOMATIC_PUBLICATION_NOT_READY')
         parent = DAILY_POLICY.parent
         st = parent.lstat()

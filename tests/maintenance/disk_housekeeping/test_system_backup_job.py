@@ -153,6 +153,11 @@ def job_fixture(tmp_path, monkeypatch):
         def run(self, *args):
             calls.append(args)
 
+        def show(self, unit, properties):
+            assert unit == 'cripta-state-retention.service'
+            return {'LoadState': 'loaded', 'ActiveState': 'inactive',
+                    'MainPID': '0', 'ControlPID': '0', 'Job': ''}
+
     monkeypatch.setattr(J, 'Systemctl', Manager)
     monkeypatch.setattr(Q, 'read_private', lambda path: path.read_bytes())
     config = tmp_path/'config.json'
@@ -334,6 +339,30 @@ def daily_job(job_fixture, tmp_path, monkeypatch):
                 '20261209T000000Z': {'candidate.json': {'bytes': 1}}}
     monkeypatch.setattr(J, 'old_generations', lambda _: previous)
     return root, dest, backup, policy_path, previous
+
+
+@pytest.mark.parametrize('changed', [
+    {'ActiveState': 'activating', 'MainPID': '17248', 'Job': '5956548'},
+    {'ActiveState': 'active'}, {'MainPID': '1'}, {'ControlPID': '1'},
+    {'Job': '1'}, {'LoadState': 'not-found'},
+])
+def test_daily_blocks_rolling_archive_before_claim(daily_job, monkeypatch, changed):
+    root, dest, backup, _, _ = daily_job
+
+    class BusyManager(Systemctl):
+        def show(self, unit, properties):
+            assert unit == 'cripta-state-retention.service'
+            assert properties == ('LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'Job')
+            return {'LoadState': 'loaded', 'ActiveState': 'inactive',
+                    'MainPID': '0', 'ControlPID': '0', 'Job': '', **changed}
+
+    monkeypatch.setattr(J, 'Systemctl', BusyManager)
+    monkeypatch.setattr(J.N, '_execute_rehearsal',
+                        lambda *a, **kw: pytest.fail('unexpected scratch allocation'))
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_ROLLING_RESTORE_ACTIVE'):
+        J.dispatch_daily(dest)
+    assert not (root/J.DAILY_CLAIM).exists()
+    assert not list(backup.glob('.candidate-*'))
 
 
 def test_daily_interrupted_capture_reconciles_without_retry(daily_job, monkeypatch):
