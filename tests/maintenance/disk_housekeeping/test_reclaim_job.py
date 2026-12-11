@@ -205,3 +205,24 @@ def test_inventory_preserves_all_systemd_execstart_commands(monkeypatch):
     identity = J.unit_identity('cripta-test.service')
     assert identity['exec_start'] == commands
     assert set(identity['root_scripts']) == set(scripts)
+
+
+@pytest.mark.parametrize('modern', [False, True])
+def test_signed_client_uses_common_no_argument_abi(monkeypatch, capsys, modern):
+    import sys
+    import types
+
+    module = types.ModuleType('component_release_exit_signed_preflight')
+    expected = {'state': 'fixture-read-only'}
+
+    def legacy():
+        return expected
+
+    def newer(*, proof_timeout=8.0, parallel_accounts=False):
+        assert proof_timeout == 8.0 and parallel_accounts is False
+        return expected
+
+    module.collect_current_signed_exit_preflight_once = newer if modern else legacy
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    exec(J.SIGNED_SOURCE, {})
+    assert json.loads(capsys.readouterr().out) == expected
