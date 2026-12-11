@@ -137,17 +137,16 @@ def test_unit_missing_context_fails_closed(monkeypatch, stage, object_name):
 
 
 def test_missing_context_does_not_weaken_other_failures():
-    with pytest.raises(PermissionError):
-        with J.missing_context('UNIT_FRAGMENT', 'cripta-test.service'):
-            raise PermissionError('fixture')
+    with pytest.raises(PermissionError), J.missing_context('UNIT_FRAGMENT', 'cripta-test.service'):
+        raise PermissionError('fixture')
     assert J.failure_result(RuntimeError('HEAP_JOB_CONSUMER_DRIFT')) == {
         'status': 'HEAP_JOB_BLOCKED', 'reason': 'HEAP_JOB_CONSUMER_DRIFT',
         'completion_verified': False}
 
 
 def test_missing_context_keeps_innermost_phase():
-    with pytest.raises(J.MissingObject) as caught:
-        with J.missing_context('PREVIEW_INTERLOCK'):
-            with J.missing_context('PREVIEW_INSPECT'):
-                raise FileNotFoundError('fixture')
+    with (pytest.raises(J.MissingObject) as caught,
+          J.missing_context('PREVIEW_INTERLOCK'),
+          J.missing_context('PREVIEW_INSPECT')):
+        raise FileNotFoundError('fixture')
     assert caught.value.details == {'stage': 'PREVIEW_INSPECT'}
