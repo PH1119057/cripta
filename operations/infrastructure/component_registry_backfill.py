@@ -1339,10 +1339,21 @@ def exit_successor_selection(
          "EXIT_SUCCESSOR_JOURNAL")
     first, last = rows[0], rows[-1]
     phases = [row.get("phase") for row in rows]
-    need(phases[:5] == ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
-                        "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
-                        "SUCCESSOR_START_INTENT"]
-         and all(phase == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING" for phase in phases[5:-1])
+    if "exit_early_protocol" in first:
+        need(type(first["exit_early_protocol"]) is int and first["exit_early_protocol"] == 1
+             and isinstance(first.get("checkpoint_sha256"), str)
+             and _DIGEST.fullmatch(first["checkpoint_sha256"]) is not None,
+             "EXIT_SUCCESSOR_EARLY_PROTOCOL")
+        prefix = ["SUCCESSOR_ADMISSION",
+                  *("SUCCESSOR_" + step for step in stage._EXIT_WINDOW_STEPS)]
+    else:
+        prefix = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
+                  "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
+                  "SUCCESSOR_START_INTENT"]
+    need(phases[:len(prefix)] == prefix
+         and len(phases) > len(prefix)
+         and all(phase == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+                 for phase in phases[len(prefix):-1])
          and phases[-1] == "COMPONENT_RUNTIME_ACCEPTED", "EXIT_SUCCESSOR_JOURNAL_SEQUENCE")
     main, manifest, prior_pid = (first.get(k) for k in
                                  ("reviewed_main", "manifest_sha256", "prior_pid"))
@@ -1379,7 +1390,7 @@ def exit_successor_selection(
          and type(process.get("pid")) is int and process["pid"] > 0
          and process["pid"] == evidence.get("pid") and process["pid"] != prior_pid
          and process.get("n_restarts") == 0, "EXIT_SUCCESSOR_PROCESS")
-    for pending in rows[5:-1]:
+    for pending in rows[len(prefix):-1]:
         previous = pending.get("evidence")
         need(pending.get("source_commit") == expected[0]
              and pending.get("dependency_digest") == expected[1]
@@ -1422,6 +1433,54 @@ def _exit_successor_history(
     return matches[0] if matches else None
 
 
+def _verify_exit_early_checkpoint(
+    stage: Any, selected: AcceptedExitSuccessor, state_root: Path,
+    *, prior: bytes, unit: bytes, manifest: bytes, receipt: bytes,
+) -> None:
+    """Reconcile the newer actuator's proved command history and sealed checkpoint.
+
+    Legacy receipts retain their original reader. New receipts must prove the
+    original predecessor snapshot, not simply omit the additional phases.
+    """
+    journal = _protected_read(
+        state_root / ("exit-successor-" + selected.request_digest + ".jsonl"), 1024 * 1024,
+    )
+    need(digest(journal) == selected.journal_digest, "EXIT_SUCCESSOR_JOURNAL_DRIFT")
+    rows = [json.loads(line) for line in journal.splitlines()]
+    first = rows[0]
+    if "exit_early_protocol" not in first:
+        return
+    need(type(first["exit_early_protocol"]) is int and first["exit_early_protocol"] == 1,
+         "EXIT_SUCCESSOR_EARLY_PROTOCOL")
+    raw = _protected_read(selected.backup / "checkpoint.json", 8 * 1024 * 1024)
+    need(digest(raw) == first.get("checkpoint_sha256"), "EXIT_SUCCESSOR_CHECKPOINT_HASH")
+    proof = json.loads(raw)
+    need(isinstance(proof, dict) and set(proof) == {
+        "prior_identity", "prior_commit", "boot_id", "manager_policy", "neighbors",
+        "backup", "binding_sha256",
+    }, "EXIT_SUCCESSOR_CHECKPOINT_FORMAT")
+    identity = proof["prior_identity"]
+    need(isinstance(identity, dict) and identity.get("pid") == selected.prior_pid
+         and identity.get("loaded_exit_component_commit") == selected.plan["baseline_commit"]
+         and identity.get("expected_dependency_digest") == selected.plan["dependency_digest"]
+         and proof["prior_commit"] == selected.plan["baseline_commit"]
+         and proof["binding_sha256"] == {
+             name: digest(data) for name, data in {
+                 "prior.service": prior, "candidate.service": unit,
+                 "manifest.json": manifest, "preparation.json": receipt,
+             }.items()
+         }, "EXIT_SUCCESSOR_CHECKPOINT_IDENTITY")
+    for name, value in (("backup.json", proof["backup"]), ("neighbors.json", proof["neighbors"])):
+        need(_protected_read(selected.backup / name, 8 * 1024 * 1024) == _canonical(value),
+             "EXIT_SUCCESSOR_CHECKPOINT_DRIFT")
+    new, history, _ = stage._exit_recovery_route(
+        rows, prior=prior, candidate=unit, prior_identity=identity,
+    )
+    need(new and history[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+         and history[-1]["evidence"]["process"] == selected.process,
+         "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
+
+
 def _exit_successor_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedExitSuccessor,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
@@ -1453,6 +1512,9 @@ def _exit_successor_artifact(
     for name, data in (("prior.service", prior), ("candidate.service", unit),
                        ("manifest.json", manifest), ("preparation.json", receipt)):
         need(_protected_read(selected.backup / name) == data, "EXIT_SUCCESSOR_BACKUP")
+    _verify_exit_early_checkpoint(
+        stage, selected, state_root, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
+    )
     fields = stage._binding_unit(stage._EXIT_OWNER)
     need(stage._unit_file(stage._EXIT_OWNER.unit_path) == unit, "EXIT_SUCCESSOR_UNIT")
     current = adapter.loaded({**prior_plan, "source_commit": root.name}, dependency, new=True)
