@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -99,10 +101,44 @@ def validate_request(path: Path, value: dict, *, fresh: bool) -> dict:
     return value
 
 
+class MissingObject(RuntimeError):
+    """Fail closed with bounded, non-secret diagnostic context."""
+
+    def __init__(self, stage: str, unit: str = '', object_name: str = ''):
+        super().__init__('HEAP_JOB_MISSING_OBJECT')
+        self.details = {'stage': stage}
+        for key, value in (('unit', unit), ('object', object_name)):
+            if value:
+                self.details[key] = (value if re.fullmatch(r'[A-Za-z0-9_.@-]{1,255}', value)
+                                     else 'REDACTED')
+
+
+@contextmanager
+def missing_context(stage: str, unit: str = '', object_name: str = '') -> Iterator[None]:
+    try:
+        yield
+    except FileNotFoundError as exc:
+        # Do not publish the exception's raw path or arbitrary message.
+        raise MissingObject(stage, unit, object_name) from exc
+
+
+def component_manifest_name(root: Path) -> str:
+    """Use the existing provider's sealed marker, never a file-existence fallback."""
+    component = root.relative_to('/srv/cripta/components').parts[0]
+    return {
+        'gateway': 'GATEWAY_COMPONENT_MANIFEST.json',
+        'exit': 'EXIT_COMPONENT_PREPARED.json',
+        'market_source': 'COMPONENT_SOURCE_MANIFEST.json',
+    }.get(component, 'COMPONENT_MANIFEST.json')
+
+
 def unit_identity(unit: str) -> dict:
     raw = F.command('show', unit, '-pFragmentPath', '-pDropInPaths',
                     '-pWorkingDirectory', '-pExecStart', '-pMainPID')
     row = dict(x.split('=', 1) for x in raw.splitlines() if '=' in x)
+    # systemd 255 emits one ExecStart= line per command in multi-command units.
+    exec_start = '\n'.join(line.removeprefix('ExecStart=') for line in raw.splitlines()
+                           if line.startswith('ExecStart='))
     if unit.endswith('.timer'):
         row.setdefault('WorkingDirectory', '')
         row.setdefault('ExecStart', '')
@@ -110,22 +146,31 @@ def unit_identity(unit: str) -> dict:
            'HEAP_JOB_UNIT_IDENTITY')
     paths = [row['FragmentPath'], *row['DropInPaths'].split()]
     E.need(bool(paths[0]), 'HEAP_JOB_UNIT_FRAGMENT')
-    files = {name: hashlib.sha256(protected_bytes(Path(name))).hexdigest() for name in paths}
+    files = {}
+    for index, name in enumerate(paths):
+        stage = 'UNIT_FRAGMENT' if index == 0 else 'UNIT_DROPIN'
+        with missing_context(stage, unit, Path(name).name):
+            files[name] = hashlib.sha256(protected_bytes(Path(name))).hexdigest()
     cwd = row['WorkingDirectory']
     manifest = None
     if cwd.startswith('/srv/cripta/components/'):
         root = Path(cwd)
-        C.component_directory(root)
-        manifest = C.source_hash(root/'COMPONENT_MANIFEST.json')
+        with missing_context('COMPONENT_DIRECTORY', unit, root.name):
+            C.component_directory(root)
+        name = component_manifest_name(root)
+        with missing_context('COMPONENT_MANIFEST', unit, name):
+            manifest = C.source_hash(root/name)
         if int(row.get('MainPID', '0')):
-            E.need(os.readlink('/proc/'+row['MainPID']+'/cwd') == cwd,
-                   'HEAP_JOB_LOADED_COMPONENT')
-    commands = list(loaded_commands(row.get('ExecStart', '')))
+            with missing_context('LOADED_PROCESS_CWD', unit, row['MainPID']):
+                E.need(os.readlink('/proc/'+row['MainPID']+'/cwd') == cwd,
+                       'HEAP_JOB_LOADED_COMPONENT')
+    commands = list(loaded_commands(exec_start))
     scripts = {}
     for command in commands:
         for token in command.split():
             if token.startswith('/usr/local/libexec/cripta-') and token.endswith(('.py', '.sh')):
-                scripts[token] = hashlib.sha256(protected_bytes(Path(token))).hexdigest()
+                with missing_context('ROOT_SCRIPT', unit, Path(token).name):
+                    scripts[token] = hashlib.sha256(protected_bytes(Path(token))).hexdigest()
     return {'files': files, 'working_directory': cwd, 'manifest_sha256': manifest,
             'exec_start': commands, 'root_scripts': scripts}
 
@@ -371,18 +416,26 @@ def recover_existing(path: Path) -> dict:
 
 def preview(path: Path) -> dict:
     """No request: read-only first invocation of the installed manual service."""
-    with A.backup_interlock():
-        installed(path)
-        listing = F.command('list-units', 'cripta-*', '--type=service,timer', '--all',
-                            '--no-legend', '--plain', '--no-pager')
+    with missing_context('PREVIEW_INTERLOCK'), A.backup_interlock():
+        with missing_context('PREVIEW_INSTALLED'):
+            installed(path)
+        with missing_context('PREVIEW_LIST_UNITS'):
+            listing = F.command('list-units', 'cripta-*', '--type=service,timer', '--all',
+                                '--no-legend', '--plain', '--no-pager')
         names = {line.split()[0] for line in listing.splitlines()
                  if len(line.split()) >= 4 and line.split()[1] == 'loaded'}
         names.update(F.REQUIRED)
         names.update(PRIVATE_UNITS)
         names.discard(N.PARENT)
+        with missing_context('PREVIEW_INVENTORY'):
+            units = {}
+            for unit in sorted(names):
+                with missing_context('UNIT_IDENTITY', unit):
+                    units[unit] = unit_identity(unit)
+        with missing_context('PREVIEW_INSPECT'):
+            diagnostics = inspect(path)
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
-                'units': {unit: unit_identity(unit) for unit in sorted(names)},
-                'diagnostics': inspect(path)}
+                'units': units, 'diagnostics': diagnostics}
 
 
 def execute(path: Path, request: dict) -> dict:
@@ -465,8 +518,11 @@ def execute(path: Path, request: dict) -> dict:
 def main() -> int:
     E.need(sys.argv == [sys.argv[0]], 'HEAP_JOB_NO_ARGUMENTS')
     path = Path(__file__).resolve(strict=True).parents[3]
-    installed(path)
-    if recovery_needed():
+    with missing_context('INSTALLED'):
+        installed(path)
+    with missing_context('RECOVERY_CHECK'):
+        recovering = recovery_needed()
+    if recovering:
         result = recover_existing(path)
     elif not os.path.lexists(REQUEST):
         result = preview(path)
@@ -476,12 +532,19 @@ def main() -> int:
     return 0
 
 
+def failure_result(exc: Exception) -> dict:
+    reason = str(exc)
+    result = {'status': 'HEAP_JOB_BLOCKED',
+              'reason': reason if re.fullmatch('[A-Z][A-Z0-9_]{1,80}', reason)
+              else type(exc).__name__, 'completion_verified': False}
+    if isinstance(exc, MissingObject):
+        result['missing_context'] = exc.details
+    return result
+
+
 if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except Exception as exc:
-        reason = str(exc)
-        print(json.dumps({'status': 'HEAP_JOB_BLOCKED',
-                          'reason': reason if re.fullmatch('[A-Z][A-Z0-9_]{1,80}', reason)
-                          else type(exc).__name__, 'completion_verified': False}))
+        print(json.dumps(failure_result(exc)))
         raise SystemExit(1) from None

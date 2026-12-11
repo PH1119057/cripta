@@ -88,3 +88,120 @@ def test_installed_payload_import_closure(tmp_path):
         cwd=tmp_path, capture_output=True, text=True, timeout=20, check=True)
     assert all(str(payload) in row for row in result.stdout.splitlines())
     assert len(result.stdout.splitlines()) == 2
+
+
+@pytest.mark.parametrize(('stage', 'object_name'), [
+    ('UNIT_FRAGMENT', 'cripta-test.service'),
+    ('UNIT_DROPIN', '99-release.conf'),
+    ('COMPONENT_DIRECTORY', 'fixture'),
+    ('COMPONENT_MANIFEST', 'COMPONENT_MANIFEST.json'),
+    ('LOADED_PROCESS_CWD', '123'),
+    ('ROOT_SCRIPT', 'fixture.py'),
+])
+def test_unit_missing_context_fails_closed(monkeypatch, stage, object_name):
+    unit = 'cripta-test.service'
+    cwd = '/srv/cripta/components/test/releases/fixture'
+    fragment = '/etc/systemd/system/'+unit
+    dropin = fragment+'.d/99-release.conf'
+    script = '/usr/local/libexec/cripta-test/fixture.py'
+    monkeypatch.setattr(J.F, 'command', lambda *args: '\n'.join((
+        'FragmentPath='+fragment, 'DropInPaths='+dropin,
+        'WorkingDirectory='+cwd, 'MainPID=123', 'ExecStart=fixture')))
+    monkeypatch.setattr(J, 'loaded_commands', lambda _: ['/usr/bin/python3 '+script])
+
+    def missing():
+        raise FileNotFoundError('PRIVATE_EXCEPTION_TEXT')
+
+    def read(p):
+        if ((stage == 'UNIT_FRAGMENT' and str(p) == fragment)
+                or (stage == 'UNIT_DROPIN' and str(p) == dropin)
+                or (stage == 'ROOT_SCRIPT' and str(p) == script)):
+            missing()
+        return b'fixture'
+
+    monkeypatch.setattr(J, 'protected_bytes', read)
+    monkeypatch.setattr(J.C, 'component_directory',
+                        lambda _: missing() if stage == 'COMPONENT_DIRECTORY' else None)
+    monkeypatch.setattr(J.C, 'source_hash',
+                        lambda _: missing() if stage == 'COMPONENT_MANIFEST' else 'hash')
+    monkeypatch.setattr(J.os, 'readlink',
+                        lambda _: missing() if stage == 'LOADED_PROCESS_CWD' else cwd)
+
+    with pytest.raises(J.MissingObject) as caught:
+        J.unit_identity(unit)
+    report = J.failure_result(caught.value)
+    assert report == {'status': 'HEAP_JOB_BLOCKED', 'reason': 'HEAP_JOB_MISSING_OBJECT',
+                      'completion_verified': False, 'missing_context': {
+                          'stage': stage, 'unit': unit, 'object': object_name}}
+    assert 'PRIVATE_EXCEPTION_TEXT' not in json.dumps(report)
+
+
+def test_missing_context_does_not_weaken_other_failures():
+    with pytest.raises(PermissionError), J.missing_context('UNIT_FRAGMENT', 'cripta-test.service'):
+        raise PermissionError('fixture')
+    assert J.failure_result(RuntimeError('HEAP_JOB_CONSUMER_DRIFT')) == {
+        'status': 'HEAP_JOB_BLOCKED', 'reason': 'HEAP_JOB_CONSUMER_DRIFT',
+        'completion_verified': False}
+
+
+def test_missing_context_keeps_innermost_phase():
+    with (pytest.raises(J.MissingObject) as caught,
+          J.missing_context('PREVIEW_INTERLOCK'),
+          J.missing_context('PREVIEW_INSPECT')):
+        raise FileNotFoundError('fixture')
+    assert caught.value.details == {'stage': 'PREVIEW_INSPECT'}
+
+
+@pytest.mark.parametrize(('component', 'name'), [
+    ('gateway', 'GATEWAY_COMPONENT_MANIFEST.json'),
+    ('exit', 'EXIT_COMPONENT_PREPARED.json'),
+    ('market_source', 'COMPONENT_SOURCE_MANIFEST.json'),
+    ('private_runtime', 'COMPONENT_MANIFEST.json'),
+])
+def test_inventory_uses_exact_provider_marker(monkeypatch, component, name):
+    unit = 'cripta-test.service'
+    root = Path('/srv/cripta/components')/component/'releases'/('a'*40)
+    monkeypatch.setattr(J.F, 'command', lambda *args: '\n'.join((
+        'FragmentPath=/etc/systemd/system/'+unit, 'DropInPaths=',
+        'WorkingDirectory='+str(root), 'MainPID=123', 'ExecStart=')))
+    monkeypatch.setattr(J, 'protected_bytes', lambda _: b'unit')
+    monkeypatch.setattr(J.C, 'component_directory', lambda p: None)
+    monkeypatch.setattr(J.os, 'readlink', lambda _: str(root))
+    reads = []
+
+    def source_hash(p):
+        reads.append(p)
+        assert p == root/name
+        return 'a'*64
+
+    monkeypatch.setattr(J.C, 'source_hash', source_hash)
+    assert J.unit_identity(unit)['manifest_sha256'] == 'a'*64
+    assert reads == [root/name]
+
+    def absent(p):
+        reads.append(p)
+        raise FileNotFoundError('fixture')
+
+    monkeypatch.setattr(J.C, 'source_hash', absent)
+    with pytest.raises(J.MissingObject) as caught:
+        J.unit_identity(unit)
+    assert caught.value.details == {'stage': 'COMPONENT_MANIFEST', 'unit': unit, 'object': name}
+    assert reads == [root/name, root/name]  # no alternate-marker fallback
+
+
+def test_inventory_preserves_all_systemd_execstart_commands(monkeypatch):
+    scripts = [
+        '/usr/local/libexec/cripta-test/first.py',
+        '/usr/local/libexec/cripta-test/second.py',
+        '/usr/local/libexec/cripta-test/third.py',
+    ]
+    commands = ['/usr/bin/python3 '+p for p in scripts]
+    records = ['ExecStart={ path=/usr/bin/python3 ; argv[]='+cmd
+               +' ; ignore_errors=no ; pid=0 ; }' for cmd in commands]
+    monkeypatch.setattr(J.F, 'command', lambda *args: '\n'.join((
+        'FragmentPath=/etc/systemd/system/cripta-test.service', 'DropInPaths=',
+        'WorkingDirectory=', 'MainPID=0', *records)))
+    monkeypatch.setattr(J, 'protected_bytes', lambda p: str(p).encode())
+    identity = J.unit_identity('cripta-test.service')
+    assert identity['exec_start'] == commands
+    assert set(identity['root_scripts']) == set(scripts)
