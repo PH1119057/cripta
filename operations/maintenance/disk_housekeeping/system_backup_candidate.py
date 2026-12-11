@@ -251,6 +251,18 @@ EXIT_MODULES = frozenset('component_release_exit_'+name+'.py' for name in (
     'rollback_attestation', 'root_bootstrap', 'signed_preflight', 'transition',
     'unit_binding', 'unit_spec',
 ))
+MARKET_ROOT = 'srv/cripta/components/market_source'
+MARKET_CONTROLLER = MARKET_ROOT+'/.owner-controller-865-recovery-v2'
+MARKET_HELPERS = MARKET_ROOT+'/.owner-controller-865-v2'
+MARKET_RECOVERY_FILE = 'component_release_market_source_recovery_v2_865.py'
+MARKET_HELPER_FILES = frozenset({
+    'component_release_market_source_stage.py',
+    'component_release_market_source_transition.py',
+})
+MARKET_SUPPORT = re.compile(
+    MARKET_ROOT+r'/(?:\.owner-controller-865-(?:v2|recovery-v2)'
+    r'|rollback/old-unit-[0-9a-f]{64}\.service'
+    r'|journal/market-source-recovery-[0-9a-f]{40}\.jsonl)')
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -268,6 +280,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
                   or PROJECT_MAINTENANCE.fullmatch(name) is not None
                   or name in PROJECT_MANAGEMENT_FILES or name in PROJECT_MANAGEMENT_PACKAGES
                   or EXIT_SUPPORT.fullmatch(name) is not None
+                  or MARKET_SUPPORT.fullmatch(name) is not None
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
                       'srv/cripta/source_checkout/') in PROJECT_SOURCE)
                   or PROJECT_REPORT.fullmatch(name) is not None),
@@ -407,6 +420,136 @@ def project_exit_legacy_metadata(root: Path, paths: list[str], selected: str, *,
              and digest.hexdigest() == snapshot.get('archive_sha256')
              == candidate.get('input_archive_sha256'), 'BACKUP_EXIT_ARCHIVE_DIGEST')
     out[archive.relative_to(root).as_posix()] = digest.hexdigest()
+    return out
+
+
+def project_selected_predecessor(root: Path, paths: list[str], selected: str) -> dict[str, str]:
+    """Check the immediate sealed predecessor of the selected component only.
+
+    Historical manifests do not recursively impose retention of all releases.
+    The two reviewed legacy contracts use different predecessor fields.
+    """
+    match = re.fullmatch(
+        r'(srv/cripta/components/(entry_observer|runtime_recovery_supervisor))'
+        r'/releases/([0-9a-f]{40})', selected)
+    if match is None:
+        return {}
+    prefix, component, commit = match.groups()
+    relative = selected+'/COMPONENT_MANIFEST.json'
+    raw = project_metadata_bytes(root/relative)
+    record = json.loads(raw)
+    need(isinstance(record, dict) and record.get('source_commit') == commit,
+         'BACKUP_PREDECESSOR_SELECTION')
+    if component == 'entry_observer':
+        need(record.get('schema') == 'ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1',
+             'BACKUP_PREDECESSOR_CONTRACT')
+        previous = record.get('previous_component_commit')
+        expected = record.get('previous_manifest_sha256')
+    else:
+        need(record.get('schema') == 1 and record.get('rollback') == 'SEALED_PREDECESSOR',
+             'BACKUP_PREDECESSOR_CONTRACT')
+        previous = record.get('baseline_commit')
+        expected = record.get('prior_manifest_sha256')
+    need(isinstance(previous, str) and re.fullmatch(r'[0-9a-f]{40}', previous)
+         is not None and previous != commit and isinstance(expected, str)
+         and re.fullmatch(r'[0-9a-f]{64}', expected) is not None,
+         'BACKUP_PREDECESSOR_IDENTITY')
+    prior = prefix+'/releases/'+str(previous)
+    need(selected in paths and prior in paths, 'BACKUP_PREDECESSOR_COVERAGE')
+    prior_manifest = prior+'/COMPONENT_MANIFEST.json'
+    digest = hashlib.sha256(project_metadata_bytes(root/prior_manifest)).hexdigest()
+    need(digest == expected, 'BACKUP_PREDECESSOR_DIGEST')
+    out = {relative: hashlib.sha256(raw).hexdigest(), prior_manifest: digest}
+    if component == 'entry_observer':
+        unit = prior+'/pinned_observer.service'
+        digest = hashlib.sha256(project_metadata_bytes(root/unit)).hexdigest()
+        need(digest == record.get('previous_pinned_unit_sha256'),
+             'BACKUP_PREDECESSOR_UNIT_DIGEST')
+        out[unit] = digest
+    return out
+
+
+def project_market_recovery_metadata(root: Path, paths: list[str], selected: str) -> dict[str, str]:
+    """Bind the current Market Source recovery-v2 chain; no controller execution."""
+    need(re.fullmatch(MARKET_ROOT+r'/releases/[0-9a-f]{40}', selected) is not None,
+         'BACKUP_MARKET_SELECTION')
+    commit = Path(selected).name
+    names = set(checked_project_inventory(paths))
+    group = (root/MARKET_ROOT).lstat().st_gid
+    out: dict[str, str] = {}
+
+    def protected(path: Path, mode: int, gid: int, *, directory: bool = False) -> None:
+        st = path.lstat()
+        need(path.resolve(strict=True) == path and st.st_uid == os.geteuid()
+             and st.st_gid == gid and stat.S_IMODE(st.st_mode) == mode
+             and (stat.S_ISDIR(st.st_mode) if directory else
+                  stat.S_ISREG(st.st_mode) and st.st_nlink == 1),
+             'BACKUP_MARKET_PROTECTED_METADATA')
+
+    def read(name: str, mode: int = 0o440, gid: int = group) -> bytes:
+        path = root/name
+        protected(path, mode, gid)
+        raw = project_metadata_bytes(path)
+        out[name] = hashlib.sha256(raw).hexdigest()
+        return raw
+
+    def record(name: str, mode: int = 0o440, gid: int = group) -> dict[str, Any]:
+        value = json.loads(read(name, mode, gid))
+        need(isinstance(value, dict), 'BACKUP_MARKET_RECORD')
+        return value
+
+    for name in (MARKET_ROOT, MARKET_ROOT+'/releases', MARKET_ROOT+'/rollback',
+                 MARKET_ROOT+'/journal'):
+        protected(root/name, 0o750, group, directory=True)
+    manifest = record(selected+'/COMPONENT_SOURCE_MANIFEST.json')
+    previous = manifest.get('rollback_source_commit')
+    need(manifest.get('schema') == 'MARKET_SOURCE_COMPONENT_865_RECOVERY_V2'
+         and manifest.get('source_commit') == commit and isinstance(previous, str)
+         and re.fullmatch(r'[0-9a-f]{40}', previous) is not None and previous != commit,
+         'BACKUP_MARKET_PREDECESSOR')
+    prior = MARKET_ROOT+'/releases/'+str(previous)
+    journal = MARKET_ROOT+'/journal/market-source-recovery-'+commit+'.jsonl'
+    need({selected, prior, MARKET_CONTROLLER, MARKET_HELPERS, journal} <= names,
+         'BACKUP_MARKET_ROLLBACK_COVERAGE')
+    prior_manifest = record(prior+'/COMPONENT_SOURCE_MANIFEST.json')
+    old = read(prior+'/pinned-market-source.service')
+    old_sha = hashlib.sha256(old).hexdigest()
+    rollback = MARKET_ROOT+'/rollback/old-unit-'+old_sha+'.service'
+    need(rollback in names, 'BACKUP_MARKET_ROLLBACK_COVERAGE')
+    need(prior_manifest.get('source_commit') == previous
+         and prior_manifest.get('candidate_unit_sha256') == old_sha
+         and read(rollback, 0o440, os.getegid()) == old
+         and hashlib.sha256(read(selected+'/pinned-market-source.service')).hexdigest()
+         == manifest.get('candidate_unit_sha256'), 'BACKUP_MARKET_UNIT_DIGEST')
+    for name, expected_files in (
+        (MARKET_CONTROLLER, {MARKET_RECOVERY_FILE, 'RECOVERY_MANIFEST.json'}),
+        (MARKET_HELPERS, MARKET_HELPER_FILES | {'SOURCE_MANIFEST.json'}),
+    ):
+        protected(root/name, 0o550, group, directory=True)
+        need({p.name for p in (root/name).iterdir()} == expected_files,
+             'BACKUP_MARKET_CONTROLLER_SCOPE')
+    seal = record(MARKET_CONTROLLER+'/RECOVERY_MANIFEST.json', 0o400, os.getegid())
+    need(seal.get('schema') == 'MARKET_SOURCE_RECOVERY_CONTROLLER_865_V2'
+         and seal.get('payload_commit') == commit
+         and seal.get('controller_commit') == manifest.get('controller_commit')
+         and seal.get('receipt_sha256') == manifest.get('candidate_receipt_sha256')
+         and hashlib.sha256(read(MARKET_CONTROLLER+'/'+MARKET_RECOVERY_FILE)).hexdigest()
+         == seal.get('controller_sha256'), 'BACKUP_MARKET_CONTROLLER_DIGEST')
+    helpers = record(MARKET_HELPERS+'/SOURCE_MANIFEST.json', 0o400, os.getegid())
+    files = helpers.get('files')
+    need(helpers.get('schema') == 'MARKET_SOURCE_ROOT_CONTROLLER_865_V2'
+         and re.fullmatch(r'[0-9a-f]{40}', str(helpers.get('source_commit'))) is not None
+         and isinstance(files, dict) and set(files) == MARKET_HELPER_FILES,
+         'BACKUP_MARKET_CONTROLLER_SCOPE')
+    for name in sorted(MARKET_HELPER_FILES):
+        need(hashlib.sha256(read(MARKET_HELPERS+'/'+name)).hexdigest() == files[name],
+             'BACKUP_MARKET_CONTROLLER_DIGEST')
+    events = [json.loads(line) for line in read(journal, 0o600, os.getegid()).splitlines()]
+    need(bool(events) and all(isinstance(row, dict) for row in events)
+         and [row.get('phase') for row in events] == [
+             'COMPATIBILITY_REQUESTED', 'COMPATIBILITY_VERIFIED', 'CONTAINED_BASELINE',
+             'UNIT_REPLACEMENT_REQUESTED', 'NEW_START_REQUESTED', 'ACCEPTED'],
+         'BACKUP_MARKET_JOURNAL_PHASE')
     return out
 
 

@@ -300,6 +300,12 @@ def daily_source_snapshot(plan: dict, *, deadline: float) -> dict:
             if unit == 'cripta-universal-exit-consumer.service':
                 projects.update(B.project_exit_legacy_metadata(
                     Path('/'), plan['project_paths'], actual, deadline=deadline))
+            if unit == 'cripta-native-public-trade-source.service' and actual.startswith(
+                    B.MARKET_ROOT+'/releases/'):
+                projects.update(B.project_market_recovery_metadata(
+                    Path('/'), plan['project_paths'], actual))
+            projects.update(B.project_selected_predecessor(
+                Path('/'), plan['project_paths'], actual))
         files = [state['FragmentPath'], *state['DropInPaths'].split()]
         B.need(all(n.startswith('/') and n.removeprefix('/') in config for n in files),
                'BACKUP_DAILY_UNIT_CONFIG_COVERAGE')

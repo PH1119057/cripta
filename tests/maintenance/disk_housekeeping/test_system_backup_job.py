@@ -419,6 +419,96 @@ def test_daily_project_legacy_exit_rollback_closure(tmp_path):
             B.checked_project_inventory(names+[extra])
 
 
+@pytest.mark.parametrize('component', ['entry_observer', 'runtime_recovery_supervisor'])
+def test_selected_predecessor_is_immediate_and_digest_bound(tmp_path, component):
+    prefix = 'srv/cripta/components/'+component+'/releases/'
+    selected, previous = prefix+'1'*40, prefix+'2'*40
+    for name in (selected, previous):
+        (tmp_path/name).mkdir(parents=True)
+    prior = tmp_path/previous/'COMPONENT_MANIFEST.json'
+    prior.write_bytes(raw({'previous_component_commit': '3'*40}))
+    expected = hashlib.sha256(prior.read_bytes()).hexdigest()
+    if component == 'entry_observer':
+        unit = tmp_path/previous/'pinned_observer.service'
+        unit.write_bytes(b'unit')
+        record = {'schema': 'ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1',
+                  'previous_component_commit': '2'*40, 'previous_manifest_sha256': expected,
+                  'previous_pinned_unit_sha256': hashlib.sha256(b'unit').hexdigest()}
+    else:
+        record = {'schema': 1, 'rollback': 'SEALED_PREDECESSOR',
+                  'baseline_commit': '2'*40, 'prior_manifest_sha256': expected}
+    (tmp_path/selected/'COMPONENT_MANIFEST.json').write_bytes(raw({
+        **record, 'source_commit': '1'*40}))
+    with pytest.raises(RuntimeError, match='BACKUP_PREDECESSOR_COVERAGE'):
+        B.project_selected_predecessor(tmp_path, [selected], selected)
+    assert B.project_selected_predecessor(
+        tmp_path, [selected, previous], selected)[previous+'/COMPONENT_MANIFEST.json'] == expected
+    prior.write_bytes(b'changed')
+    with pytest.raises(RuntimeError, match='BACKUP_PREDECESSOR_DIGEST'):
+        B.project_selected_predecessor(tmp_path, [selected, previous], selected)
+
+
+def test_market_recovery_archive_exact_scope(tmp_path):
+    selected = B.MARKET_ROOT+'/releases/'+'1'*40
+    previous = B.MARKET_ROOT+'/releases/'+'2'*40
+    journal = B.MARKET_ROOT+'/journal/market-source-recovery-'+'1'*40+'.jsonl'
+
+    def write(name, value, mode=0o440):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.chmod(0o600)
+        path.write_bytes(value)
+        path.chmod(mode)
+        return hashlib.sha256(value).hexdigest()
+
+    old_sha = write(previous+'/pinned-market-source.service', b'old')
+    new_sha = write(selected+'/pinned-market-source.service', b'new')
+    rollback = B.MARKET_ROOT+'/rollback/old-unit-'+old_sha+'.service'
+    write(rollback, b'old')
+    write(previous+'/COMPONENT_SOURCE_MANIFEST.json', raw({
+        'source_commit': '2'*40, 'candidate_unit_sha256': old_sha}))
+    write(selected+'/COMPONENT_SOURCE_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_COMPONENT_865_RECOVERY_V2', 'source_commit': '1'*40,
+        'rollback_source_commit': '2'*40, 'candidate_unit_sha256': new_sha,
+        'controller_commit': '3'*40, 'candidate_receipt_sha256': '4'*64}))
+    controller_sha = write(B.MARKET_CONTROLLER+'/'+B.MARKET_RECOVERY_FILE, b'controller')
+    write(B.MARKET_CONTROLLER+'/RECOVERY_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_RECOVERY_CONTROLLER_865_V2', 'payload_commit': '1'*40,
+        'controller_commit': '3'*40, 'receipt_sha256': '4'*64,
+        'controller_sha256': controller_sha}), 0o400)
+    files = {name: write(B.MARKET_HELPERS+'/'+name, name.encode())
+             for name in B.MARKET_HELPER_FILES}
+    write(B.MARKET_HELPERS+'/SOURCE_MANIFEST.json', raw({
+        'schema': 'MARKET_SOURCE_ROOT_CONTROLLER_865_V2',
+        'source_commit': '5'*40, 'files': files}), 0o400)
+    phases = ['COMPATIBILITY_REQUESTED', 'COMPATIBILITY_VERIFIED', 'CONTAINED_BASELINE',
+              'UNIT_REPLACEMENT_REQUESTED', 'NEW_START_REQUESTED', 'ACCEPTED']
+    write(journal, b'\n'.join(raw({'phase': phase}) for phase in phases)+b'\n', 0o600)
+    for name in ('', '/releases', '/rollback', '/journal'):
+        (tmp_path/(B.MARKET_ROOT+name)).chmod(0o750)
+    for name in (B.MARKET_CONTROLLER, B.MARKET_HELPERS):
+        (tmp_path/name).chmod(0o550)
+    names = daily_plan()['project_paths']+[selected, previous, rollback, journal,
+                                           B.MARKET_CONTROLLER, B.MARKET_HELPERS]
+    assert B.project_market_recovery_metadata(tmp_path, names, selected)[rollback] == old_sha
+    for missing in (previous, rollback, journal, B.MARKET_CONTROLLER, B.MARKET_HELPERS):
+        with pytest.raises(RuntimeError, match='BACKUP_MARKET_ROLLBACK_COVERAGE'):
+            B.project_market_recovery_metadata(
+                tmp_path, [n for n in names if n != missing], selected)
+    write(rollback, b'wrong')
+    with pytest.raises(RuntimeError, match='BACKUP_MARKET_UNIT_DIGEST'):
+        B.project_market_recovery_metadata(tmp_path, names, selected)
+    write(rollback, b'old')
+    write(journal, raw({'phase': 'NEW_START_REQUESTED'})+b'\n', 0o600)
+    with pytest.raises(RuntimeError, match='BACKUP_MARKET_JOURNAL_PHASE'):
+        B.project_market_recovery_metadata(tmp_path, names, selected)
+    for extra in (B.MARKET_ROOT+'/rollback', B.MARKET_ROOT+'/journal',
+                  B.MARKET_ROOT+'/.owner-controller-865-recovery-v1'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
 def test_daily_missing_selection_does_not_hide_pending_deployment(tmp_path):
     names = daily_plan()['project_paths']
     for name in names:
