@@ -431,6 +431,21 @@ def publication_directory(path: Path) -> None:
          'BACKUP_PUBLICATION_DIRECTORY')
 
 
+def publication_restore_receipts(root: Path, proof: dict) -> None:
+    stamp = proof['generation']
+    need(STAMP.fullmatch(stamp) is not None, 'BACKUP_PUBLICATION_GENERATION')
+    database_raw = publication_read(root/('restore-'+stamp+'.json'))
+    files_raw = publication_read(root/('files-'+stamp+'.json'), limit=128*1024)
+    database, files = json.loads(database_raw), json.loads(files_raw)
+    need(hashlib.sha256(database_raw).hexdigest() == proof['database_receipt_sha256']
+         and hashlib.sha256(files_raw).hexdigest() == proof['files_receipt_sha256']
+         and database['generation'] == files['generation'] == '.candidate-'+stamp
+         and database['archive'] == files['archive'] == proof['archive']
+         and database['status'] == 'DATABASE_RESTORE_VERIFIED'
+         and files['status'] == 'ARCHIVE_FILE_RESTORE_VERIFIED',
+         'BACKUP_PUBLICATION_RESTORE_RECEIPT_DRIFT')
+
+
 def generation_receipt(path: Path, *, deadline: float) -> dict[str, Any]:
     """Rehash a canonical legacy or restore-verified published generation."""
     need(STAMP.fullmatch(path.name) is not None, 'BACKUP_PUBLICATION_GENERATION')
@@ -467,6 +482,7 @@ def generation_receipt(path: Path, *, deadline: float) -> dict[str, Any]:
                  and proof['rotation_authorized'] is False
                  and proof['full_server_restore'] is False,
                  'BACKUP_PUBLICATION_MANIFEST_PROOF')
+            publication_restore_receipts(path.parent, proof)
         need(directory_matches(path, fd), 'BACKUP_DIRECTORY_DRIFT')
     return receipts
 
@@ -506,6 +522,7 @@ def publication_plan(root: Path, candidate: Path, required: list[str], *,
         release=release, request_id=request_id, request_sha256=request_sha256,
         started_at=started_at, now=now)
     stamp = proof['generation']
+    publication_restore_receipts(root, proof)
     old = sorted(p.name for p in root.iterdir() if STAMP.fullmatch(p.name))
     need(len(old) == 2 and old[-1] < stamp
          and not publication_exists(root/('.publication-'+stamp+'.json')),
@@ -547,6 +564,7 @@ def publication_reconcile(root: Path, *, deadline: float) -> dict:
     stage, final = root/('.candidate-'+stamp), root/stamp
     terminal = root/('.publication-'+stamp+'.json')
     need(not publication_exists(terminal), 'BACKUP_PUBLICATION_TERMINAL_EXISTS')
+    publication_restore_receipts(root, plan['evidence'])
     expected = publication_expected(plan)
     with pinned_directory(root) as root_fd:
         actual = {p.name for p in root.iterdir() if STAMP.fullmatch(p.name)}
