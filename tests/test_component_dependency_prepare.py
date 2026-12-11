@@ -5208,12 +5208,52 @@ def _ws_status_chain_fixture(tmp_path, monkeypatch):
         path.write_bytes(b"".join(stage.dep.canonical(row) + b"\n" for row in [header, *rows]))
         return stage.dep.digest(path.read_bytes()), backup, path
 
-    def status():
-        return stage._ws_status_attempt_chain(
-            raw=raw, prepared=prepared, selection=selection, plan=plan,
-            reviewed_main="4" * 40, git_bytes=git, state_root=state,
-            backup_root=backups, manifest_sha=manifest_sha,
+    def status(*, public=False):
+        if not public:
+            return stage._ws_status_attempt_chain(
+                raw=raw, prepared=prepared, selection=selection, plan=plan,
+                reviewed_main="4" * 40, git_bytes=git, state_root=state,
+                backup_root=backups, manifest_sha=manifest_sha,
+            )
+        request = stage.dep.canonical({
+            "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+            "component": plan["component"], "request_commit": mains[0],
+            "request_sha256": key,
+        })
+        components = tmp_path / "components"
+        monkeypatch.setattr(stage, "_COMPONENTS", components)
+        owner = stage._OWNERS[plan["component"]]
+        root = components / owner.root_name / "releases" / plan["source_commit"]
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "COMPONENT_MANIFEST.json").write_bytes(b"manifest")
+
+        def status_git(operation, *args):
+            if operation == "show" and args[0] == "4" * 40 + ":" + stage._REQUEST:
+                return request
+            prepare_path = selection["prepare_commit"] + ":" + stage._REQUEST
+            if operation == "show" and args[0] == prepare_path:
+                return prepared
+            return git(operation, *args)
+
+        monkeypatch.setattr(host, "_unit", lambda _: {
+            "MainPID": "0", "ActiveState": "inactive", "SubState": "dead", "NRestarts": "0",
+        })
+        ctl = Mock(return_value="")
+        monkeypatch.setattr(host, "_ctl", ctl)
+        mutate = Mock(side_effect=AssertionError("STATUS must not mutate"))
+        monkeypatch.setattr(stage, "_run_ws_schema_program", mutate)
+        monkeypatch.setattr(stage, "_ws_actor_repair_evidence", mutate)
+        monkeypatch.setattr(host, "_write", mutate)
+        monkeypatch.setattr(host, "_record", mutate)
+        result = stage._component_status_locked(
+            request, reviewed_main="4" * 40, git_bytes=status_git,
+            state_root=state, backup_root=backups, source_check=Mock(),
         )
+        ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+        mutate.assert_not_called()
+        assert result["runtime_behavior"] == "NOT_CHECKED_HERE"
+        assert result["activation_authority"] is False
+        return result
 
     read = {"phase": "SCHEMA_READ_INTENT", "at": "now", "actor": "postgres",
             "operation": "check_prior", "sql_sha256": check_sha}
@@ -5234,6 +5274,10 @@ def test_ws_status_selects_exact_retry_not_stale_initial(tmp_path, monkeypatch):
     assert [row["attempt"] for row in rows] == ["initial", "retry-1"]
     assert rows[-1]["journal_sha256"] == retry
     assert rows[-1]["reviewed_main"] == "2" * 40
+    public = status(public=True)
+    assert public["effective_attempt"] == "retry-1"
+    assert public["journal_sha256"] == retry
+    assert public["attempts"] == rows and public["backup_present"]
 
 
 @pytest.mark.parametrize("defect", ["link", "receipt", "truncated", "orphan"])
@@ -5276,6 +5320,10 @@ def test_ws_status_actor_repair_is_exact_historical_lineage(tmp_path, monkeypatc
     assert [row["attempt"] for row in rows] == ["initial", "retry-1", "actor-repair-1"]
     assert rows[-1]["journal_sha256"] == final
     assert rows[-1]["recorded_phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+    public = status(public=True)
+    assert public["effective_attempt"] == "actor-repair-1"
+    assert public["recorded_phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+    assert public["journal_sha256"] == final
     (backup / "migration_actor_repair.json").write_bytes(stage.dep.canonical({
         **actor, "activation_authority": True,
     }))
