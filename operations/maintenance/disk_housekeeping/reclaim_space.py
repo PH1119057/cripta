@@ -16,6 +16,8 @@ GIB = 1024**3
 RELATION = 'analytics.market_publications'
 SECOND_RELATION = 'analytics.public_market_source_seconds'
 SECOND_MAX_BYTES = 1152*MIB
+THIRD_RELATION = 'analytics.native_public_trade_source_events'
+THIRD_MAX_BYTES = 1536*MIB
 
 
 def relation_limit(relation: str) -> int:
@@ -24,6 +26,8 @@ def relation_limit(relation: str) -> int:
         return GIB
     if relation == SECOND_RELATION:
         return SECOND_MAX_BYTES
+    if relation == THIRD_RELATION:
+        return THIRD_MAX_BYTES
     return 0
 
 

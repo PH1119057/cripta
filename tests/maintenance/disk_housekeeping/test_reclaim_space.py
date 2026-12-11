@@ -88,3 +88,13 @@ def test_second_profile_size_limit_and_first_limit_preserved():
         replace(second, old_relation_bytes=S.SECOND_MAX_BYTES+1).additional_screen_bytes()
     with pytest.raises(S.SpaceBlocked, match='HEAP_SPACE_LIMITS'):
         replace(second, relation=S.RELATION).additional_screen_bytes()
+
+
+def test_third_profile_has_separate_size_cap():
+    third = replace(plan(), relation=S.THIRD_RELATION, old_relation_bytes=1418321920)
+    third.validate()
+    with pytest.raises(S.SpaceBlocked, match='HEAP_SPACE_LIMITS'):
+        replace(third, old_relation_bytes=S.THIRD_MAX_BYTES+1).validate()
+    for relation in (S.RELATION, S.SECOND_RELATION):
+        with pytest.raises(S.SpaceBlocked, match='HEAP_SPACE_LIMITS'):
+            replace(third, relation=relation).validate()

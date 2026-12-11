@@ -605,8 +605,17 @@ SECOND_HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
     SECOND_HEAP_RELATION, 'analytics.native_public_trade_source_sessions',
     'identity.instruments', 'identity.market_sources', 'identity.venues',
 )))
+THIRD_HEAP_RELATION = 'analytics.native_public_trade_source_events'
+THIRD_HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
+    THIRD_HEAP_RELATION, 'analytics.native_public_trade_events',
+    'analytics.native_public_trade_source_sessions',
+)))
 HEAP_PEAK = 2*1024**3
 HEAP_SECONDS = 1800
+THIRD_SCOPE_MAX_BYTES = 3584*1024**2
+THIRD_HEAP_PEAK = 6*1024**3
+THIRD_HEAP_SECONDS = 900
+THIRD_FINGERPRINT_BYTES = 2*1024**3
 
 
 HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
@@ -630,8 +639,10 @@ HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
 def heap_scope(relation: str) -> tuple[tuple[str, str], ...]:
     if relation == HEAP_RELATION:
         return HEAP_SCOPE
-    B.need(relation == SECOND_HEAP_RELATION, 'SCOPED_HEAP_RELATION')
-    return SECOND_HEAP_SCOPE
+    if relation == SECOND_HEAP_RELATION:
+        return SECOND_HEAP_SCOPE
+    B.need(relation == THIRD_HEAP_RELATION, 'SCOPED_HEAP_RELATION')
+    return THIRD_HEAP_SCOPE
 
 
 def heap_scope_limit(relation: str) -> int:
@@ -642,16 +653,33 @@ def heap_scope_limit(relation: str) -> int:
     # component retains its first-profile-only sealed import closure.
     from . import reclaim_space as S
 
-    B.need(relation == S.SECOND_RELATION, 'SCOPED_HEAP_RELATION')
-    return S.SECOND_MAX_BYTES
+    if relation == S.SECOND_RELATION:
+        return S.SECOND_MAX_BYTES
+    B.need(relation == S.THIRD_RELATION, 'SCOPED_HEAP_RELATION')
+    return THIRD_SCOPE_MAX_BYTES
 
 
 def heap_scope_sql(relation: str) -> str:
     heap_scope(relation)
     if relation == HEAP_RELATION:
         return HEAP_SCOPE_SQL
-    # Both literal relation names are from the sealed source, never request SQL.
-    return HEAP_SCOPE_SQL.replace('analytics.market_publications', SECOND_HEAP_RELATION)
+    # Only the exact sealed profile names above may enter this fixed SQL.
+    return HEAP_SCOPE_SQL.replace('analytics.market_publications', relation)
+
+
+def heap_peak(relation: str) -> int:
+    heap_scope(relation)
+    return THIRD_HEAP_PEAK if relation == THIRD_HEAP_RELATION else HEAP_PEAK
+
+
+def heap_seconds(relation: str) -> int:
+    heap_scope(relation)
+    return THIRD_HEAP_SECONDS if relation == THIRD_HEAP_RELATION else HEAP_SECONDS
+
+
+def heap_compare_seconds(relation: str) -> int:
+    heap_scope(relation)
+    return 90 if relation == THIRD_HEAP_RELATION else 30
 
 
 def heap_source_scope(*, parent: str = PARENT,
@@ -808,11 +836,13 @@ def scratch_rewrite_measurement(target: NativeTarget, dump: Path, proof: dict, *
             'production_peak_bound_verified': False, 'physical_reclaim_authorized': False}
 
 
-def heap_preflight(*, parent: str) -> None:
+def heap_preflight(*, parent: str, relation: str = HEAP_RELATION) -> None:
     """Prove actual scratch actor and headroom without creating a scratch archive."""
-    require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE,
-                      max_seconds=HEAP_SECONDS, parent=parent)
-    _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE, parent=parent)
+    B.need(parent == RECLAIM_PARENT or relation == HEAP_RELATION, 'SCOPED_HEAP_PARENT_SCOPE')
+    peak = heap_peak(relation)
+    require_job_scope(peak_bytes=peak, reserve=B.MIN_RESERVE,
+                      max_seconds=heap_seconds(relation), parent=parent)
+    _filesystem_preflight(peak, B.MIN_RESERVE, parent=parent)
 
 
 def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT,
@@ -821,8 +851,8 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT,
     B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
     scope = heap_scope(relation)
     B.need(parent == RECLAIM_PARENT or relation == HEAP_RELATION, 'SCOPED_HEAP_PARENT_SCOPE')
-    heap_preflight(parent=parent)
-    guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
+    heap_preflight(parent=parent, relation=relation)
+    guard = SpaceGuard(B.ROOT, heap_peak(relation), B.MIN_RESERVE, 512*1024**2)
     bootstrap, catalog, roles = source_identity(parent=parent)
     inventory = heap_source_scope(parent=parent, relation=relation)
     archive = B.ROOT/('.heap-proof-'+request_id)
@@ -935,7 +965,8 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
         for key, val in (('timezone', 'UTC'), ('datestyle', 'ISO,YMD'),
                          ('intervalstyle', 'postgres'), ('extra_float_digits', '3'),
                          ('bytea_output', 'hex'), ('client_encoding', 'UTF8'),
-                         ('statement_timeout', '20s'), ('lock_timeout', '1s'),
+                         ('statement_timeout', '60s' if relation == THIRD_HEAP_RELATION else '20s'),
+                         ('lock_timeout', '1s'),
                          ('idle_in_transaction_session_timeout', '30s'), ('row_security', 'off')):
             conn.execute('SELECT set_config(%s,%s,true)', (key, val))
         identity = conn.execute(
@@ -960,7 +991,8 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
             B.need(R.json_sha(json.dumps(value).encode()) == proof[key],
                    'SCOPED_HEAP_CATALOG_DRIFT')
         actual = R.live_scope_fingerprints(conn, scope, deadline=deadline,
-                                           max_bytes=1024**3)
+                                           max_bytes=(THIRD_FINGERPRINT_BYTES if
+                                                      relation == THIRD_HEAP_RELATION else 1024**3))
         B.need(time.monotonic() < deadline, 'SCOPED_LIVE_DEADLINE')
         return R.scope_comparison(proof['tables'], actual)
 

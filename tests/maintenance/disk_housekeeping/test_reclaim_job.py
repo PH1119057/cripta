@@ -284,3 +284,19 @@ def test_legacy_backup_payload_import_closure(tmp_path):
          'assert N.heap_scope(N.HEAP_RELATION) == N.HEAP_SCOPE; print(N.__file__)',
          str(payload)], cwd=tmp_path, capture_output=True, text=True, timeout=20, check=True)
     assert str(payload) in result.stdout
+
+
+def test_third_inspect_uses_only_exact_read_only_group(monkeypatch):
+    calls = []
+
+    def read(path, job):
+        calls.append(job)
+        return {'complete': True, 'group': 'native_source',
+                'local_financial': {'status': 'LOCAL_GATES_ZERO'}}
+
+    monkeypatch.setattr(J.N, 'run_read_only', read)
+    assert J.inspect(Path('/fixture'), S.THIRD_RELATION)['group'] == 'native_source'
+    assert calls == [{'release': 'fixture', 'action': 'inspect', 'relation': S.THIRD_RELATION}]
+    with pytest.raises(RuntimeError, match='HEAP_JOB_TARGET'):
+        J.inspect(Path('/fixture'), 'analytics.native_public_trade_events')
+    assert len(calls) == 1
