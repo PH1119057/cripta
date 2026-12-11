@@ -139,7 +139,7 @@ def _bootstrap(root: Path, manifest: dict):
 def _check_empty_registry_roundtrip(root: Path, manifest: dict):
     """Actual PG16 committed DDL via the same guarded SQL as the controller."""
     from operations.infrastructure.component_registry_schema import (
-        CATALOG_DIGEST, FORWARD, REVERSE, program,
+        CATALOG_DIGEST, FORWARD, REVERSE, _READ, program,
     )
 
     if FORWARD not in _migration_list(root) or not (root / REVERSE).is_file():
@@ -162,6 +162,9 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
 
     forward, reverse = (root / FORWARD).read_bytes(), (root / REVERSE).read_bytes()
     expected = catalog()
+    with _admin(_TEST_DB) as admin:
+        admin.execute("SET search_path=pg_catalog")
+        financial_before = admin.execute(_READ).fetchone()[0]["financial"]
     wrong = "0" * 64 if expected != "0" * 64 else "1" * 64
 
     def apply(source, *, reversing, expected_digest=expected):
@@ -270,6 +273,12 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
                 "WHERE generation_id='c2-reverse-guard'"
             ).fetchone() != (1,):
                 raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_DATA_DRIFT")
+    with _admin(_TEST_DB) as admin:
+        admin.execute("SET search_path=pg_catalog")
+        after = admin.execute(_READ).fetchone()[0]
+        if after["financial"] != financial_before or after["catalog_sha256"] != expected:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_FINANCIAL_OR_CATALOG_DRIFT")
+    manifest["registry_schema_financial_preserved"] = "PASS"
     manifest["registry_schema_roundtrip"] = "PASS"
     manifest["registry_reverse_nonempty"] = "PASS"
     manifest["registry_schema_catalog_guard"] = "PASS"
@@ -378,15 +387,20 @@ def run_full_schema(
             try:
                 _create_db_and_role()
                 _bootstrap(code_root, manifest)
-                suite = unittest.defaultTestLoader.discover(
-                    str(code_root / "tests"), pattern="test_component_registry_schema.py",
-                )
-                if suite.countTestCases() != 8:
-                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TEST_INVENTORY")
-                result = unittest.TextTestRunner(verbosity=2).run(suite)
-                if not result.wasSuccessful() or result.testsRun != 8:
-                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TESTS")
-                manifest["registry_schema_controller_tests"] = "8/8 PASS"
+                # The management-schema receipt is admitted only from the
+                # exact offline candidate archive. Legacy installed-release
+                # C2 callers keep the real SQL checks without adding test files
+                # to the production runtime package.
+                if candidate_archive:
+                    suite = unittest.defaultTestLoader.discover(
+                        str(code_root / "tests"), pattern="test_component_registry_schema.py",
+                    )
+                    if suite.countTestCases() != 8:
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TEST_INVENTORY")
+                    result = unittest.TextTestRunner(verbosity=2).run(suite)
+                    if not result.wasSuccessful() or result.testsRun != 8:
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TESTS")
+                    manifest["registry_schema_controller_tests"] = "8/8 PASS"
                 _check_empty_registry_roundtrip(code_root, manifest)
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"

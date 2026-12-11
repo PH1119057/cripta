@@ -79,6 +79,9 @@ WITH ns AS (
     SELECT * FROM pg_authid WHERE rolname IN {_ROLES}
 ), cls AS (
     SELECT c.* FROM pg_class c JOIN ns ON c.relnamespace=ns.oid
+), readers AS (
+    SELECT oid,rolname FROM pg_roles
+    WHERE rolname IN ('cripta','cripta_component_registry_writer','cripta_component_registry_reader')
 )
 SELECT jsonb_build_object(
  'schema',(SELECT jsonb_build_array(nspname,pg_get_userbyid(nspowner),nspacl::text) FROM ns),
@@ -140,6 +143,29 @@ SELECT jsonb_build_object(
  'rules',coalesce((SELECT jsonb_agg(jsonb_build_array(
     c.relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))
     ORDER BY c.relname,r.rulename) FROM pg_rewrite r JOIN cls c ON c.oid=r.ev_class),'[]'::jsonb),
+ 'effective_schema',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    r.rolname,has_schema_privilege(r.oid,n.oid,'USAGE'),has_schema_privilege(r.oid,n.oid,'CREATE'))
+    ORDER BY r.rolname) FROM readers r CROSS JOIN ns n),'[]'::jsonb),
+ 'effective_tables',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    r.rolname,c.relname,has_table_privilege(r.oid,c.oid,'SELECT'),
+    has_table_privilege(r.oid,c.oid,'INSERT'),has_table_privilege(r.oid,c.oid,'UPDATE'),
+    has_table_privilege(r.oid,c.oid,'DELETE'),has_table_privilege(r.oid,c.oid,'TRUNCATE'),
+    has_table_privilege(r.oid,c.oid,'REFERENCES'),has_table_privilege(r.oid,c.oid,'TRIGGER'))
+    ORDER BY r.rolname,c.relname) FROM readers r CROSS JOIN cls c
+    WHERE c.relkind IN ('r','v')),'[]'::jsonb),
+ 'effective_columns',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    r.rolname,c.relname,a.attname,has_column_privilege(r.oid,c.oid,a.attnum,'SELECT'),
+    has_column_privilege(r.oid,c.oid,a.attnum,'INSERT'),
+    has_column_privilege(r.oid,c.oid,a.attnum,'UPDATE'),
+    has_column_privilege(r.oid,c.oid,a.attnum,'REFERENCES'))
+    ORDER BY r.rolname,c.relname,a.attnum)
+    FROM readers r CROSS JOIN cls c JOIN pg_attribute a ON a.attrelid=c.oid
+    WHERE c.relkind IN ('r','v') AND a.attnum>0 AND NOT a.attisdropped),'[]'::jsonb),
+ 'effective_functions',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    r.rolname,p.proname,pg_get_function_identity_arguments(p.oid),
+    has_function_privilege(r.oid,p.oid,'EXECUTE'))
+    ORDER BY r.rolname,p.proname,pg_get_function_identity_arguments(p.oid))
+    FROM readers r CROSS JOIN pg_proc p JOIN ns ON p.pronamespace=ns.oid),'[]'::jsonb),
  'types',coalesce((SELECT jsonb_agg(jsonb_build_array(
     typname,typtype,typcategory,pg_get_userbyid(typowner),typacl::text)
     ORDER BY typname) FROM pg_type t JOIN ns ON t.typnamespace=ns.oid),'[]'::jsonb)
@@ -244,7 +270,8 @@ def _absent(row: dict[str, Any]) -> bool:
     cat = row["catalog"]
     required = {"schema", "roles", "memberships", "settings", "default_acl", "relations",
                 "columns", "constraints", "indexes", "functions", "triggers", "types",
-                "policies", "rules"}
+                "policies", "rules", "effective_schema", "effective_tables",
+                "effective_columns", "effective_functions"}
     return (set(cat) == required and cat["schema"] is None
             and all(v == [] for k, v in cat.items() if k != "schema"))
 
@@ -274,6 +301,9 @@ def _reviewed_bytes(plan: dict[str, Any], reviewed_main: str, git_bytes: Any) ->
          and row.get("registry_schema_roundtrip") == "PASS"
          and row.get("registry_reverse_nonempty") == "PASS"
          and row.get("registry_schema_catalog_guard") == "PASS"
+         and row.get("registry_schema_controller_tests") == "8/8 PASS"
+         and row.get("registry_schema_negative_cases") == "PASS"
+         and row.get("registry_schema_financial_preserved") == "PASS"
          and row.get("registry_schema_catalog_sha256") == plan["catalog_sha256"],
          "REHEARSAL_RECEIPT_STATE")
     return forward, reverse

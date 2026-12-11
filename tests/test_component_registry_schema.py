@@ -15,6 +15,7 @@ ABSENT = {
     "catalog": {**{k: [] for k in (
         "roles", "memberships", "settings", "default_acl", "relations", "columns",
         "constraints", "indexes", "functions", "triggers", "types", "policies", "rules",
+        "effective_schema", "effective_tables", "effective_columns", "effective_functions",
     )}, "schema": None},
     "catalog_sha256": "b" * 64,
     "financial": {"gates": [["mainnet", False]], "permissions": "unchanged", "arms": 0},
