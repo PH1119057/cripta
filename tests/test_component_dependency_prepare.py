@@ -662,13 +662,21 @@ def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monk
         verify()
 
 
+@pytest.mark.parametrize("component", [
+    "BYBIT_LATENCY", "RUNTIME_RECOVERY_SUPERVISOR", "JOB_INTAKE", "JOB_RUNNER",
+])
 @pytest.mark.parametrize("failure", [
     None, "compatibility", "candidate", "resume", "seal_drift",
     "resume_stop", "resume_binding", "resume_reload", "resume_stop_unknown",
     "resume_reload_drift", "rollback_stop", "rollback_binding", "rollback_reload",
 ])
-def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch, failure):
-    owner = stage._OWNERS["BYBIT_LATENCY"]
+def test_ordinary_successor_transaction_is_component_local(
+    tmp_path, monkeypatch, failure, component,
+):
+    owner = stage._OWNERS[component]
+    research = component in stage._RESEARCH_OWNERS
+    recovery = component == "RUNTIME_RECOVERY_SUPERVISOR"
+    idle_digest = "9" * 64 if research else None
     baseline, commit, main = "a" * 40, "b" * 40, "c" * 40
     components = tmp_path / "components"
     monkeypatch.setattr(stage, "_COMPONENTS", components)
@@ -681,10 +689,22 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
     prior_unit, candidate_unit = b"prior", b"candidate"
     raw, prepared, receipt = b"activation", b"preparation", b"receipt"
     plan = {"component": owner.component, "baseline_commit": baseline, "source_commit": commit}
+    if research:
+        plan["research_idle_digest"] = idle_digest
     prior_files, files = ({"COMPONENT_MANIFEST.json": b"old"},
                          {"COMPONENT_MANIFEST.json": b"new"})
     actual = {"unit": prior_unit, "manager_unit": prior_unit, "pid": 99, "active": True}
     commands = []
+    schema_calls = []
+    quiesce_calls = []
+    pause_reconciles = []
+    journal_bytes = b"{}"
+    status = _ws_file_status("NO_LATCH", 60) if recovery else None
+    if status is not None:
+        status["journal_sha256"] = stage.dep.digest(journal_bytes)
+    behavior_files = {"behavior.json": b"baseline"}
+    if recovery:
+        behavior_files["prior_status.json"] = stage.dep.canonical(status)
     interrupted = False
 
     def interrupt(point):
@@ -696,6 +716,8 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
     def ctl(*args):
         if args[0] == "list-jobs":
             return ""
+        if args[0] == "show" and recovery:
+            return "User=cripta\nGroup=cripta\nProtectSystem=strict\nReadWritePaths=/state\n"
         commands.append(args)
         if args[0] == "stop":
             assert args[1:] == (owner.unit,)
@@ -731,8 +753,9 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         assert selected_root == (root if expected == candidate_unit else old_root)
         return actual["pid"]
 
-    def replace_unit(selected, expected, desired, *, template):
+    def replace_unit(selected, expected, desired, *, template, research_idle_digest=None):
         assert selected == owner and template == b"template"
+        assert research_idle_digest == idle_digest
         assert actual["unit"] == expected and not actual["active"]
         actual["unit"] = desired
         interrupt("resume_binding" if desired == candidate_unit else "rollback_binding")
@@ -740,7 +763,7 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
     def behavior(*args, **kwargs):
         restored = kwargs.get("saved_baselines")
         if restored is not None:
-            assert restored == {"behavior.json": b"baseline"}
+            assert restored == behavior_files
 
         def accept(new, *, started_at=None):
             assert started_at is not None
@@ -754,8 +777,12 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
             assert actual["unit"] == (candidate_unit if new else prior_unit)
             return {"runtime_behavior_verified": True, "neighbors_unchanged": True,
                     "source_commit": commit if new else baseline,
-                    "dependency_digest": dependency.name, "pid": actual["pid"]}
-        return {"behavior.json": b"baseline"}, accept
+                    "dependency_digest": dependency.name, "pid": actual["pid"],
+                    **({"technical_recovery": "NOT_EXERCISED"} if recovery else {}),
+                    **({"idle_inventory_sha256": idle_digest,
+                        "child_interpreter": "/usr/bin/python3 -I",
+                        "new_production_job": "NOT_EXERCISED"} if research else {})}
+        return behavior_files, accept
 
     def compatibility(*args):
         assert args == (owner.component, baseline, commit)
@@ -782,6 +809,41 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
     monkeypatch.setattr(stage, "_binding_import", lambda *a: None)
     monkeypatch.setattr(stage, "_sealed_successor_unit_replace", replace_unit)
     monkeypatch.setattr(stage, "_ordinary_successor_behavior", behavior)
+    if research:
+        def quiesce(selected, pid, digest, stop, no_pending_job, record_stop):
+            assert selected == owner and pid == actual["pid"] and actual["active"]
+            assert digest == idle_digest and no_pending_job()
+            quiesce_calls.append(pid)
+            evidence = {"pid": pid, "start_ticks": str(pid * 100),
+                        "idle_inventory_sha256": digest}
+            record_stop("RESEARCH_QUIESCE_INTENT", **evidence)
+            record_stop("RESEARCH_QUIESCENT", **evidence)
+            stop()
+
+        def resume_pause(selected, intent, before, after, digest):
+            assert selected == owner and actual["active"]
+            assert intent["pid"] == actual["pid"] and digest == idle_digest
+            assert (before, after) == (prior_unit, candidate_unit)
+            pause_reconciles.append(intent["pid"])
+            return intent["pid"]
+
+        monkeypatch.setattr(stage, "_research_idle_inventory",
+                            lambda digest: digest == idle_digest)
+        monkeypatch.setattr(stage, "_research_stop", quiesce)
+        monkeypatch.setattr(stage, "_research_reconcile_pause", resume_pause)
+    if recovery:
+        monkeypatch.setattr(stage, "_ws_unchanged_schema_source", lambda *a: b"sql")
+
+        def read_schema(before, after, operation, *, record):
+            assert before == after == b"sql" and operation == "check_unchanged"
+            schema_calls.append(operation)
+            return "a" * 64
+
+        monkeypatch.setattr(stage, "_run_ws_schema_program", read_schema)
+        monkeypatch.setattr(stage, "_successor_writer_state", lambda *a, **kw: journal_bytes)
+        monkeypatch.setattr(stage, "_next_monitor_status", lambda _: status)
+        monkeypatch.setattr(stage.pwd, "getpwnam", lambda _: Mock(pw_uid=123))
+        monkeypatch.setattr(stage.grp, "getgrnam", lambda _: Mock(gr_gid=123))
 
     def run():
         return stage._ordinary_successor_activate_locked(
@@ -816,10 +878,17 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         with pytest.raises(KeyboardInterrupt):
             run()
         if failure == "resume_stop_unknown":
-            with pytest.raises(RuntimeError, match="SUCCESSOR_STOP_OUTCOME_UNKNOWN"):
+            reason = ("SUCCESSOR_RESEARCH_PAUSE_RECONCILED_REVIEW_REQUIRED" if research
+                      else "SUCCESSOR_STOP_OUTCOME_UNKNOWN")
+            with pytest.raises(RuntimeError, match=reason):
                 run()
             assert commands == [("stop", owner.unit)]
             assert actual["pid"] == 99
+            if research:
+                assert pause_reconciles == [99]
+                with pytest.raises(RuntimeError, match=reason):
+                    run()
+                assert pause_reconciles == [99] and len(commands) == 1
         elif failure == "resume_reload_drift":
             # Manager claims it has no pending reload but exposes the wrong command.
             original = fields
@@ -855,6 +924,10 @@ def test_ordinary_successor_transaction_is_component_local(tmp_path, monkeypatch
         assert len(commands) == 3
     journal = next(state.iterdir())
     assert b"SCHEMA_MUTATION" not in journal.read_bytes()
+    if research:
+        assert len(quiesce_calls) == sum(command[0] == "stop" for command in commands)
+    if recovery:
+        assert schema_calls and set(schema_calls) == {"check_unchanged"}
 
 
 def test_account_position_sample_and_history_guard(monkeypatch):
@@ -2960,18 +3033,18 @@ def test_activation_selector_and_preparation_receipt_are_exact():
     assert git.call_args_list[0].args == (
         "merge-base", "--is-ancestor", selection["prepare_commit"], "1" * 40,
     )
-    for bad in ({"component": "JOB_RUNNER"}, {"prepare_commit": "main"},
+    for bad in ({"component": "UNREGISTERED_OWNER"}, {"prepare_commit": "main"},
                 {"prepare_receipt_sha256": "../receipt"}, {"path": "/etc"},
                 {"schema_version": True}, {"operation": "PREPARE_SEALED_SUCCESSOR"}):
         with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
             stage._successor_activation_request(stage.dep.canonical({**selection, **bad}))
-    # Entry is now a fixed eligible owner, but a Recovery receipt cannot
-    # authorize Entry's activation.
-    with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
-        stage._selected_successor_preparation(
-            stage.dep.canonical({**selection, "component": "ENTRY_SUB"}),
-            reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
-        )
+    # Each admitted owner still needs its own reviewed preparation receipt.
+    for other in ("ENTRY_SUB", "JOB_INTAKE", "JOB_RUNNER"):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PREPARATION_DRIFT"):
+            stage._selected_successor_preparation(
+                stage.dep.canonical({**selection, "component": other}),
+                reviewed_main="1" * 40, git_bytes=Mock(side_effect=[b"", prepared]),
+            )
     stage._verify_successor_prepared_receipt(
         selection, prepared, receipt, manifest=b"manifest", candidate_unit=b"unit",
         prior_pid=123,
@@ -5058,4 +5131,30 @@ def test_research_file_successor_cas_requires_idle_and_stopped(monkeypatch, comp
         owner, b"prior", b"new", template=b"template", research_idle_digest="9" * 64,
     )
     replace.assert_called_once_with(owner, b"prior", b"new")
+
+@pytest.mark.parametrize("component", sorted(stage.registered_component_scope()))
+def test_permanent_release_controller_admits_every_registered_owner(component):
+    plan = {**_ws_file_request(), "component": component}
+    if component in stage._RESEARCH_OWNERS:
+        plan["research_idle_digest"] = "9" * 64
+    raw = stage.dep.canonical(plan)
+    assert stage._successor_request(raw) == plan
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": component, "prepare_commit": "a" * 40,
+        "prepare_request_sha256": stage.dep.digest(raw),
+        "prepare_receipt_sha256": "e" * 64,
+    }
+    assert stage._successor_activation_request(stage.dep.canonical(selection)) == selection
+    status = {
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": "b" * 40,
+        "request_sha256": stage.dep.digest(stage.dep.canonical(selection)),
+    }
+    assert stage._component_status_request(stage.dep.canonical(status)) == status
+    _, units = stage.registered_component_scope()[component]
+    assert len(units) == (2 if component == "PRIVATE_RUNTIME" else 1)
+    assert all(unit.endswith(".service") for unit in units)
+    if component in stage._OWNERS:
+        assert stage._file_successor_plan(plan)
 
