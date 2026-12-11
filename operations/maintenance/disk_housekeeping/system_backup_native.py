@@ -497,7 +497,8 @@ def isolated_target(*, deadline: float, reserve: int,
 def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
                        config_root: Path, capture: Callable[[Path], None],
                        space_guard: SpaceGuard | None = None,
-                       reuse_candidate: Path | None = None) -> Path:
+                       reuse_candidate: Path | None = None,
+                       stamp: str | None = None) -> Path:
     """Private coordinator; production caller must establish the host gates first."""
     preflight_inventory(config_root, required)
     bootstrap, catalog, roles = source_identity()
@@ -506,7 +507,7 @@ def _execute_rehearsal(required: list[str], *, deadline: float, reserve: int,
             space_guard.checkpoint('candidate_capture')
         candidate = B.prepare_candidate(
             B.ROOT, config_root, required, capture,
-            stamp=datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+            stamp=stamp or datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
         )
     else:
         candidate = reuse_candidate
