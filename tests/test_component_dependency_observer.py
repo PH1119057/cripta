@@ -1095,3 +1095,107 @@ def test_running_observer_directed_admission_checks_both_directions():
     assert calls[0]["component"] == calls[1]["component"] == "ENTRY_OBSERVER"
     with pytest.raises(RuntimeError, match="RUNNING_DIRECTED_ADMISSION"):
         obs._directed_specs(admit=lambda **_: {}, **args)
+
+def _failed_start_fields():
+    return dict(Id=obs._UNIT, ActiveState="failed", SubState="failed", MainPID="0",
+                NRestarts="0", Job="", InvocationID="b"*32, ExecMainPID="13",
+                ExecMainCode="1", ExecMainStatus="44", ExecMainStartTimestampMonotonic="101",
+                ExecMainExitTimestampMonotonic="102")
+
+
+@pytest.mark.parametrize("patch", [
+    {}, {"InvocationID": "a"*32}, {"Job": "123"}, {"NRestarts": "1"},
+    {"ExecMainStartTimestampMonotonic": "99"}, {"ExecMainExitTimestampMonotonic": "104"},
+    {"ExecMainStatus": "0"}, {"ActiveState": "activating"}, {"MainPID": "13"},
+])
+def test_running_start_failure_requires_exact_new_terminal_invocation(patch):
+    marker = {"invocation": "a"*32, "started_us": 100}
+    fields = {**_failed_start_fields(), **patch}
+    assert obs.known_running_start_failure(marker, fields, now_us=103) is (not patch)
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_running_start_failure_rolls_back_stopped_candidate_without_second_stop(lost):
+    before, adopted = _running_switch_fixture()
+    current = {"db": before, "unit": b"prior", "reload": False, "process": {"pid": 12}}
+    events, calls = [], []
+    fields = _failed_start_fields()
+    marker = {"invocation": "a"*32, "started_us": 100}
+
+    def capture(commit):
+        assert current["process"] is not None
+        return current["process"], {**current["db"], "owners": [2]}
+
+    def start_failed():
+        calls.append("candidate_start")
+        current["process"] = None
+        raise OSError("lost") if lost else RuntimeError("known failure")
+
+    def switch(unit):
+        current.update(unit=unit, reload=True)
+
+    def record(phase, **details):
+        events.append({"phase": phase, **details})
+
+    def failure(saved):
+        assert saved == marker
+        return obs._RunningStartFailed(fields, current["db"])
+
+    def verify(expected, actual):
+        assert expected == actual
+
+    common = dict(guard=lambda: None, capture=capture, stopped=lambda: current["db"],
+                  disk=lambda: current["unit"], reload_needed=lambda: current["reload"],
+                  reload=lambda: current.update(reload=False), manager=lambda: None,
+                  record=record)
+    with pytest.raises(obs._RunningStartFailed):
+        obs._continue_running_switch(
+            [], prefix="RUNNING_", previous="c", target="next", reference=before,
+            prior_process={"pid": 12}, prior_unit=b"prior", target_unit=b"candidate",
+            stop=lambda: (calls.append("stop"), current.update(process=None)),
+            transfer=lambda _: current.update(db=adopted),
+            reconcile=lambda expected: verify(expected, before),
+            switch=lambda: switch(b"candidate"), start=start_failed,
+            start_marker=lambda: marker, failed_start=failure, **common,
+        )
+    assert len(events) == 9
+    with pytest.raises(obs._RunningStartFailed):
+        obs._continue_running_switch(
+            list(events), prefix="RUNNING_", previous="c", target="next", reference=before,
+            prior_process={"pid": 12}, prior_unit=b"prior", target_unit=b"candidate",
+            stop=lambda: pytest.fail("repeat stop"), transfer=lambda _: pytest.fail("repeat CAS"),
+            reconcile=lambda _: None, switch=lambda: pytest.fail("repeat binding"),
+            start=lambda: pytest.fail("repeat start"), start_marker=lambda: marker,
+            failed_start=failure, **common,
+        )
+
+    def prior_start():
+        calls.append("prior_start")
+        current["process"] = {"pid": 14}
+
+    identity, _ = obs._continue_running_switch(
+        [], prefix="RUNNING_ROLLBACK_", previous="next", target="c", reference=adopted,
+        prior_process={"pid": 13}, prior_unit=b"candidate", target_unit=b"prior",
+        stop=lambda: pytest.fail("already stopped"), transfer=lambda _: current.update(db=before),
+        reconcile=lambda expected: verify(expected, adopted), switch=lambda: switch(b"prior"),
+        start=prior_start, stopped_prior=lambda: current["db"], **common,
+    )
+    assert identity == {"pid": 14}
+    assert calls == ["stop", "candidate_start", "prior_start"]
+    assert current["db"] == before
+
+
+def test_running_no_progress_requires_fresh_advancing_upstream():
+    initial, _ = _running_switch_fixture()
+    initial["publication_head"] = dict(source_session_id="old", producer_release_commit="p",
+                                       publication_id=11, as_of_second="2026-12-08T01:00:01+00:00")
+    current = copy.deepcopy(initial)
+    now = obs.stamp(initial["publication_head"]["as_of_second"])
+    with pytest.raises(RuntimeError, match="UPSTREAM_PROGRESS_UNVERIFIED"):
+        obs.running_progress(initial, current, now=now)
+    current["publication_head"]["publication_id"] = 12
+    with pytest.raises(RuntimeError, match="RUNNING_NO_PROGRESS"):
+        obs.running_progress(initial, current, now=now)
+    for item in current["rows"]:
+        item["last_publication_id"] = 12
+    obs.running_progress(initial, current, now=now)

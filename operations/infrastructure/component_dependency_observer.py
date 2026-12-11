@@ -1270,6 +1270,81 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
 print(json.dumps({"state":mode,"request_sha256":spec.request_sha256,
                   "direction":spec.direction},sort_keys=True))
 '''
+# Independent source publication proof, read in the same transaction as cursors.
+_RUNNING_DB = _DB.replace(
+    '    print(json.dumps({"source":source,',
+    '''    publications=docs("""SELECT to_jsonb(p) FROM (
+        SELECT publication_id,source_session_id,producer_release_commit,as_of_second
+        FROM analytics.market_publications WHERE source_session_id=%s
+        AND producer_release_commit=%s AND publication_status='WATERMARKS_ONLY'
+        ORDER BY publication_id DESC LIMIT 1) p""",
+        (source["source_session_id"],source["producer_release_commit"])) if source else []
+    print(json.dumps({"publication_head":publications[0] if publications else None,
+        "source":source,''',
+)
+_START_FIELDS = (
+    "Id", "ActiveState", "SubState", "MainPID", "NRestarts", "Job",
+    "InvocationID", "ExecMainPID", "ExecMainCode", "ExecMainStatus",
+    "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic",
+)
+
+
+def _running_start_fields() -> dict[str, str]:
+    args = ["show", _UNIT]
+    for key in _START_FIELDS:
+        args.extend(("-p", key))
+    values = dict(line.split("=", 1) for line in host._ctl(*args).splitlines() if "=" in line)
+    need(set(values) == set(_START_FIELDS) and values["Id"] == _UNIT, "RUNNING_START_FIELDS")
+    return values
+
+
+def known_running_start_failure(
+    intent: dict[str, Any], fields: dict[str, str], *, now_us: int,
+) -> bool:
+    """Require a new terminal non-restarting invocation, not a lost reply."""
+    numbers = ("ExecMainPID", "ExecMainStartTimestampMonotonic",
+               "ExecMainExitTimestampMonotonic")
+    if (set(fields) != set(_START_FIELDS) or fields["Id"] != _UNIT
+            or fields["ActiveState"] != "failed" or fields["SubState"] != "failed"
+            or fields["MainPID"] != "0" or fields["NRestarts"] != "0"
+            or fields["Job"] not in ("", "0") or fields["ExecMainCode"] != "1"
+            or fields["ExecMainStatus"] not in ("42", "44")
+            or re.fullmatch(r"[a-f0-9]{32}", fields["InvocationID"]) is None
+            or fields["InvocationID"] in ("0"*32, intent.get("invocation"))
+            or not all(fields[key].isdigit() for key in numbers)
+            or type(intent.get("started_us")) is not int):
+        return False
+    return (int(fields["ExecMainPID"]) > 0
+            and 0 < intent["started_us"] <= int(fields["ExecMainStartTimestampMonotonic"])
+            <= int(fields["ExecMainExitTimestampMonotonic"]) <= now_us)
+
+
+class _RunningStartFailed(RuntimeError):
+    def __init__(self, fields: dict[str, str], snapshot: dict[str, Any]):
+        super().__init__("COMPONENT_DEPENDENCY_OBSERVER_RUNNING_START_FAILED")
+        self.fields = fields
+        self.snapshot = snapshot
+
+
+def running_progress(initial: dict[str, Any], current: dict[str, Any], *, now: float) -> None:
+    session = initial["source"]["source_session_id"]
+    rows, active = keyed(initial["rows"]), keyed(current["rows"])
+    need(current["source"]["source_session_id"] == session, "RUNNING_PROGRESS_EPOCH")
+    if all(active[(session, s)]["last_publication_id"] >
+           rows[(session, s)]["last_publication_id"] for s in _SCOPES):
+        return
+    before, after = initial.get("publication_head"), current.get("publication_head")
+    need(isinstance(before, dict) and isinstance(after, dict)
+         and before["source_session_id"] == after["source_session_id"] == session
+         and before["producer_release_commit"] == after["producer_release_commit"]
+         == initial["source"]["producer_release_commit"]
+         and type(before["publication_id"]) is int and type(after["publication_id"]) is int
+         and after["publication_id"] > before["publication_id"]
+         and -2 <= now - stamp(after["as_of_second"]) < 5,
+         "RUNNING_UPSTREAM_PROGRESS_UNVERIFIED")
+    need(False, "RUNNING_NO_PROGRESS")
+
+
 _RUNNING_STEPS = (
     "STOP_INTENT", "STOP_PROVEN", "CURSOR_INTENT", "CURSOR_PROVEN", "BINDING_INTENT",
     "BINDING_PROVEN", "RELOAD_INTENT", "RELOAD_PROVEN", "START_INTENT", "START_PROVEN",
@@ -1313,6 +1388,9 @@ def _continue_running_switch(
     reconcile: Callable[[dict[str, Any]], None], disk: Callable[[], bytes],
     switch: Callable[[], None], reload_needed: Callable[[], bool], reload: Callable[[], None],
     manager: Callable[[], None], start: Callable[[], None], record: Callable[..., None],
+    start_marker: Callable[[], dict[str, Any]] | None = None,
+    failed_start: Callable[[dict[str, Any]], _RunningStartFailed | None] | None = None,
+    stopped_prior: Callable[[], dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Continue a durable prefix. Unknown STOP, cursor DML and START never replay."""
     rows = list(rows)
@@ -1326,17 +1404,25 @@ def _continue_running_switch(
 
     guard()
     if not rows:
-        identity, snapshot = capture(previous)
-        need(identity == prior_process and disk() == prior_unit, "RUNNING_STOP_IDENTITY")
+        if stopped_prior is None:
+            identity, snapshot = capture(previous)
+            need(identity == prior_process, "RUNNING_STOP_IDENTITY")
+        else:
+            identity, snapshot = prior_process, stopped_prior()
+        need(disk() == prior_unit, "RUNNING_STOP_IDENTITY")
         manager()
         preserve(reference, snapshot)
-        mark("STOP_INTENT", process=identity, snapshot=snapshot)
+        mark("STOP_INTENT", process=identity, snapshot=snapshot,
+             already_stopped=stopped_prior is not None)
         guard()
-        need(capture(previous)[0] == identity, "RUNNING_PRESTOP_PROCESS_DRIFT")
-        stop()
-    need(rows[0]["process"] == prior_process, "RUNNING_STOP_RECEIPT")
+        if stopped_prior is None:
+            need(capture(previous)[0] == identity, "RUNNING_PRESTOP_PROCESS_DRIFT")
+            stop()
+    need(rows[0]["process"] == prior_process
+         and rows[0].get("already_stopped", False) == (stopped_prior is not None),
+         "RUNNING_STOP_RECEIPT")
     if len(rows) == 1:
-        current = stopped()
+        current = stopped_prior() if stopped_prior is not None else stopped()
         need(disk() == prior_unit, "RUNNING_STOP_BINDING")
         preserve(rows[0]["snapshot"], current)
         need(current["source"]["source_session_id"] ==
@@ -1388,12 +1474,25 @@ def _continue_running_switch(
             mark("RELOAD_PROVEN")
         manager()
         need(not reload_needed(), "RUNNING_MANAGER_DRIFT")
-        mark("START_INTENT")
+        mark("START_INTENT", marker=start_marker() if start_marker else {})
         guard()
-        start()
+        try:
+            start()
+        except (RuntimeError, OSError):
+            if failed_start is not None:
+                failure = failed_start(rows[8]["marker"])
+                if failure is not None:
+                    preserve(adopted, failure.snapshot)
+                    raise failure
+            raise
     guard()
     manager()
     need(disk() == target_unit and not reload_needed(), "RUNNING_START_BINDING")
+    if len(rows) == 9 and failed_start is not None:
+        failure = failed_start(rows[8]["marker"])
+        if failure is not None:
+            preserve(adopted, failure.snapshot)
+            raise failure
     identity, snapshot = capture(target)
     need(identity["pid"] != rows[0]["process"]["pid"], "RUNNING_START_PID")
     preserve(adopted, snapshot)
@@ -1489,7 +1588,7 @@ def activate_running_locked(
         return stage._unit_file(_OWNER.unit_path)
 
     def probe() -> dict[str, Any]:
-        return run_probe(dependency, root, _DB)
+        return run_probe(dependency, root, _RUNNING_DB)
 
     def observed_plan(commit: str) -> dict[str, Any]:
         return {"source_commit": commit, "producer_commit": package["producer_commit"]}
@@ -1656,11 +1755,40 @@ def activate_running_locked(
         stopped_check=stopped, before_stop_check=guard, sealed_successor=True,
     )
 
+    def start_marker() -> dict[str, Any]:
+        fields = _running_start_fields()
+        need(fields["MainPID"] == "0" and fields["ActiveState"] in ("inactive", "failed")
+             and fields["Job"] in ("", "0"), "RUNNING_START_PRESTATE")
+        return {"invocation": fields["InvocationID"], "started_us": time.monotonic_ns() // 1000}
+
+    def failed_start(marker: dict[str, Any]) -> _RunningStartFailed | None:
+        guard()
+        fields = _running_start_fields()
+        if not known_running_start_failure(marker, fields, now_us=time.monotonic_ns() // 1000):
+            return None
+        need(disk() == unit, "RUNNING_FAILED_START_BINDING")
+        io._verify_observer_recovery_manager()
+        snapshot = stopped()
+        need(_running_start_fields() == fields, "RUNNING_FAILED_INVOCATION_DRIFT")
+        active_rows(observed_plan(root.name), snapshot, now=time.time(), owner=False)
+        return _RunningStartFailed(fields, snapshot)
+
     def direction(new: bool, rows: list[dict[str, Any]], reference: dict[str, Any],
-                  process: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+                  process: dict[str, Any], *, start_failure: dict[str, Any] | None = None,
+                  ) -> tuple[dict[str, Any], dict[str, Any]]:
         previous, target = (old.name, root.name) if new else (root.name, old.name)
         spec = proof["directed"]["FORWARD" if new else "ROLLBACK"]
         io._verify_stop_scope()
+
+        def failed_prior() -> dict[str, Any]:
+            assert start_failure is not None
+            found = failed_start(start_failure["marker"])
+            need(found is not None and found.fields == start_failure["fields"],
+                 "RUNNING_FAILED_PRIOR_DRIFT")
+            assert found is not None
+            need(found.snapshot["rows"] == reference["rows"], "RUNNING_FAILED_PRIOR_CURSOR")
+            return found.snapshot
+
         return _continue_running_switch(
             rows, prefix="RUNNING_" if new else "RUNNING_ROLLBACK_",
             previous=previous, target=target, reference=reference, prior_process=process,
@@ -1672,6 +1800,8 @@ def activate_running_locked(
             reload_needed=lambda: stage._binding_unit(_OWNER)["NeedDaemonReload"] == "yes",
             reload=io.reload, manager=io._verify_observer_recovery_manager,
             start=lambda: io.start_owned(candidate=new), record=record,
+            start_marker=start_marker, failed_start=failed_start if new else None,
+            stopped_prior=failed_prior if start_failure is not None else None,
         )
 
     def stability(commit: str, process: dict[str, Any], initial: dict[str, Any]) -> dict[str, Any]:
@@ -1702,12 +1832,7 @@ def activate_running_locked(
             previous = now
             samples += 1
             if now-begin >= timing.stability_seconds:
-                prior_rows = keyed(initial["rows"])
-                active = active_rows(observed_plan(commit), row, now=time.time(), owner=True)
-                need(row["source"]["source_session_id"] == session
-                     and all(active[s]["last_publication_id"] >
-                             prior_rows[(session, s)]["last_publication_id"] for s in _SCOPES),
-                     "RUNNING_NO_PROGRESS")
+                running_progress(initial, row, now=time.time())
                 return {"seconds": now-begin, "samples": samples,
                         "process": process, "snapshot": row}
             time.sleep(timing.sample_seconds)
@@ -1717,11 +1842,22 @@ def activate_running_locked(
     failed = [i for i, event in enumerate(rows) if event["phase"] == "RUNNING_FAILURE"]
     need(len(failed) <= 1, "RUNNING_JOURNAL_FAILURE")
     terminal = rows[-1]["phase"] if rows else ""
+    start_failure = None
     if failed:
         cut = failed[0]
-        need([event["phase"] for event in rows[:cut]] ==
-             ["RUNNING_" + step for step in _RUNNING_STEPS], "RUNNING_ROLLBACK_PREFIX")
         failure = rows[cut]
+        start_failure = failure.get("start_failure")
+        forward = ["RUNNING_" + step for step in _RUNNING_STEPS]
+        need([event["phase"] for event in rows[:cut]] ==
+             (forward[:-1] if start_failure is not None else forward),
+             "RUNNING_ROLLBACK_PREFIX")
+        if start_failure is not None:
+            need(start_failure["marker"] == rows[8]["marker"]
+                 and known_running_start_failure(
+                     start_failure["marker"], start_failure["fields"],
+                     now_us=time.monotonic_ns() // 1000),
+                 "RUNNING_FAILED_START_RECEIPT")
+            preserve(rows[3]["snapshot"], failure["snapshot"])
         new, window = False, rows[cut+1:]
         reference, process = failure["snapshot"], failure["process"]
     else:
@@ -1749,7 +1885,30 @@ def activate_running_locked(
     stable = window[-1] if window and window[-1]["phase"] == stable_phase else None
     if stable is not None:
         window = window[:-1]
-    current, initial = direction(new, window, reference, process)
+    try:
+        current, initial = direction(new, window, reference, process, start_failure=start_failure)
+    except _RunningStartFailed as exc:
+        # Candidate already stopped; reverse the verified cursor before restoring
+        # the predecessor. Never repeat START or issue another STOP.
+        need(new and stable is None, "RUNNING_FAILED_START_SCOPE")
+        forward = events[1:]
+        need([r["phase"] for r in forward] ==
+             ["RUNNING_" + s for s in _RUNNING_STEPS[:-1]], "RUNNING_FAILED_START_PREFIX")
+        marker = forward[-1]["marker"]
+        need(known_running_start_failure(marker, exc.fields, now_us=time.monotonic_ns() // 1000),
+             "RUNNING_FAILED_START_RECEIPT")
+        checked = {"pid": int(exc.fields["ExecMainPID"]), "invocation": exc.fields["InvocationID"]}
+        start_failure = {"marker": marker, "fields": exc.fields}
+        record("RUNNING_FAILURE", process=checked, snapshot=exc.snapshot,
+               reason=str(exc), start_failure=start_failure)
+        restored, baseline = direction(
+            False, [], exc.snapshot, checked, start_failure=start_failure,
+        )
+        record("OBSERVER_ROLLBACK_STABILITY_PROVEN", **stability(old.name, restored, baseline))
+        guard()
+        record("COMPONENT_ROLLBACK_VERIFIED", source_commit=old.name,
+               dependency_digest=dependency.name, neighbors_unchanged=True)
+        raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from exc
     try:
         if stable is None:
             record(stable_phase, **stability(selected, current, initial))
