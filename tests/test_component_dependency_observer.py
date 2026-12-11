@@ -716,3 +716,206 @@ def test_retained_protocol_unknown_adoption_never_calls_legacy_admission(tmp_pat
     assert run() == "COMPONENT_RUNTIME_ACCEPTED"
     retained.assert_called_once()
     old.assert_not_called()
+
+@pytest.mark.parametrize("boundary", [
+    "adopted_file_only", "binding", "reload", "start", "neighbor_drift", "rollback",
+])
+def test_retained_observer_adapter_resumes_without_adopting_again(tmp_path, monkeypatch, boundary):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    if not boot.exists():
+        pytest.skip("Linux boot identity")
+    raw, prepared, receipt = b"activate", b"prepare", b"receipt"
+    key = obs.dep.digest(raw)
+    prior, root, dependency = (tmp_path / s for s in ("a"*40, "b"*40, "c"*64))
+    main = "d"*40
+    bound, unit = b"prior", b"candidate"
+    adapter = Mock()
+    files = {"COMPONENT_MANIFEST.json": b"candidate manifest"}
+    manager = {"InvocationID": "old-invocation", "ExecMainPID": "100"}
+    old_status = {"source_commit": prior.name}
+    state = {"active": False, "disk": bound, "loaded": bound,
+             "neighbor": 700, "crashed": False}
+    snapshot_rows = [{**row(), "strategy_id": scope, "consumer_release_commit": root.name}
+                     for scope in sorted(obs._SCOPES)]
+    before = {"rows": [{**r, "consumer_release_commit": prior.name} for r in snapshot_rows],
+              "registrations": [[prior.name, "digest", "prior"]]}
+    adopted = {"rows": snapshot_rows, "source": ["old", "p", "ACTIVE"],
+               "owner_count": 0, "observer_locks": 0, "owner_pids": [],
+               "financial": {"mainnet": 0}}
+    adapter._db.return_value = copy.deepcopy(adopted)
+    adopted_raw = obs.dep.canonical(adopted)
+    neighbor_names = ("neighbor.service", "cripta-gateway-prearm@evidence.service")
+    proof = {"request_sha256": key, "prepared_sha256": obs.dep.digest(prepared),
+             "reviewed_main": main, "receipt_sha256": obs.dep.digest(receipt),
+             "baseline": before, "neighbors": {n: {"pid": 700} for n in neighbor_names},
+             "manager": manager, "prior_status": old_status,
+             "boot_id": boot.read_text().strip(), "boot_policy": "enabled"}
+    proof_raw = obs.dep.canonical(proof)
+    journal = tmp_path / ("observer-recovery-" + key + ".jsonl")
+    backup = tmp_path / ("observer-recovery-" + key)
+    backup.mkdir()
+    for name, data in {
+        "manifest.json": proof_raw, "adopted.json": adopted_raw, "prior.service": bound,
+        "candidate.service": unit, "preparation.json": receipt,
+    }.items():
+        (backup / name).write_bytes(data)
+    (tmp_path / ("successor-" + obs.dep.digest(prepared) + ".json")).write_bytes(receipt)
+    events = [
+        {"phase": "ADMISSION", "retained_cutover_protocol": 1,
+         "request_sha256": key, "manifest_sha256": obs.dep.digest(proof_raw),
+         "reviewed_main": main},
+        {"phase": "SUCCESSOR_ADOPTION_INTENT",
+         "baseline_sha256": obs.dep.digest(obs.dep.canonical(before))},
+    ]
+    if boundary != "adopted_file_only":
+        events.append({"phase": "SUCCESSOR_ADOPTED", "adopted_sha256": obs.dep.digest(adopted_raw)})
+    journal.write_bytes(b"".join(obs.dep.canonical(e) + b"\n" for e in events))
+    admitted = {"previous": {"producer_commit": "p"}, "prior": prior, "root": root,
+                "bound": bound, "unit": unit, "files": files, "adapter": adapter}
+    admission = Mock(return_value=admitted)
+    monkeypatch.setattr(obs, "_recovery_admission", admission)
+    monkeypatch.setattr(obs.stage, "_successor_request", lambda _: {"component": "ENTRY_OBSERVER"})
+    monkeypatch.setattr(obs.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(obs.stage, "_verify_successor_prepared_receipt", Mock())
+    monkeypatch.setattr(obs, "_verify_recovery_artifact", Mock())
+    monkeypatch.setattr(obs.host, "_protected", lambda path, **kw: SimpleNamespace(
+        st_gid=0, st_mode=0o600, st_size=path.stat().st_size,
+    ))
+    monkeypatch.setattr(obs.host, "_syncdir", lambda _: None)
+    monkeypatch.setattr(obs.host, "_write", lambda path, data, *a: path.write_bytes(data))
+    monkeypatch.setattr(obs.stage, "_next_monitor_neighbors", lambda _: (neighbor_names[0],))
+    monkeypatch.setattr(obs.host, "_neighbor_unit", lambda _: {"pid": state["neighbor"]})
+    monkeypatch.setattr(obs, "stopped_recovery_manager", lambda _: manager)
+    monkeypatch.setattr(obs.stage, "_binding_status", lambda _: old_status)
+    monkeypatch.setattr(obs.stage, "_unit_file", lambda _: state["disk"])
+    monkeypatch.setattr(obs.stage, "_binding_unit", lambda _: {
+        "FragmentPath": str(obs._OWNER.unit_path),
+        "MainPID": "200" if state["active"] else "0",
+        "ActiveState": "active" if state["active"] else "failed",
+        "NeedDaemonReload": "yes" if state["disk"] != state["loaded"] else "no",
+    })
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        if "--value" in args:
+            return "enabled"
+        if "InvocationID" in args:
+            return "InvocationID=old-invocation\nExecMainPID=100\n"
+        pytest.fail("unexpected systemd call")
+
+    monkeypatch.setattr(obs.host, "_ctl", ctl)
+    monkeypatch.setattr(obs, "_recovery_actor_preflight", Mock())
+    monkeypatch.setattr(obs, "socket_preflight", Mock())
+    monkeypatch.setattr(obs, "prove_owner", lambda owner, pid: owner == pid == 200)
+    identity = {"pid": 200, "ticks": "2000"}
+
+    def loaded(*a, **k):
+        assert state["active"] and state["disk"] == state["loaded"] == unit
+        return identity
+
+    monkeypatch.setattr(obs, "loaded", loaded)
+
+    def read(*a):
+        values = copy.deepcopy(snapshot_rows)
+        if state["active"] or "stop" in calls:
+            for r in values:
+                r["last_publication_id"] += 1
+        return {"source_count": 1, "source_owners": [700],
+                "owners": [200] if state["active"] else [],
+                "source": {"source_session_id": "old", "producer_release_commit": "p",
+                           "state": "ACTIVE"},
+                "rows": values, "transitions": [], "bridges": "same", "registrations": "same",
+                "cursors": [{"external_symbol": sym,
+                             "accepted_at": datetime.now(UTC).isoformat()} for sym in obs._SYMBOLS]}
+
+    monkeypatch.setattr(obs, "run_probe", read)
+    monkeypatch.setattr(obs, "ReleaseTiming", lambda: SimpleNamespace(
+        startup_seconds=120, startup_poll_seconds=2, sample_seconds=1,
+        total_seconds=100, stability_seconds=1, max_sample_gap_seconds=45,
+    ))
+    monkeypatch.setattr(obs.time, "monotonic", Mock(side_effect=range(1000)))
+    monkeypatch.setattr(obs.time, "sleep", Mock())
+    monkeypatch.setattr(obs, "sample", Mock(side_effect=(
+        RuntimeError("test acceptance failure") if boundary == "rollback" else None
+    )))
+    calls = []
+
+    def crash(action):
+        if not state["crashed"] and (
+            boundary == action or (boundary == "neighbor_drift" and action == "binding")
+        ):
+            state["crashed"] = True
+            raise KeyboardInterrupt("test controller interruption")
+
+    def switch(*, to_candidate):
+        assert not state["active"]
+        calls.append("binding" if to_candidate else "restore")
+        state["disk"] = unit if to_candidate else bound
+        crash("binding")
+
+    def reload():
+        assert not state["active"]
+        calls.append("reload")
+        state["loaded"] = state["disk"]
+        crash("reload")
+
+    def start(*, candidate):
+        assert candidate and not state["active"] and state["disk"] == state["loaded"] == unit
+        calls.append("start")
+        state["active"] = True
+        crash("start")
+
+    def stop():
+        assert state["active"]
+        calls.append("stop")
+        state["active"] = False
+
+    io = Mock()
+    io.switch.side_effect = switch
+    io.reload.side_effect = reload
+    io.start_owned.side_effect = start
+    io.stop_owned.side_effect = stop
+    monkeypatch.setattr(obs, "FullUnitComponentBindings", Mock(return_value=io))
+
+    def record(path, phase, **details):
+        with path.open("ab") as handle:
+            handle.write(obs.dep.canonical({"phase": phase, **details}) + b"\n")
+
+    monkeypatch.setattr(obs.host, "_record", record)
+
+    def run():
+        return obs.activate_recovery_locked(
+            raw, {"prepare_commit": main}, prepared, reviewed_main=main,
+            git_bytes=lambda *a: raw, source_check=Mock(), state_root=tmp_path,
+            backup_root=tmp_path, dependency=dependency,
+        )
+
+    if boundary == "rollback":
+        with pytest.raises(RuntimeError, match="ROLLBACK_VERIFIED"):
+            run()
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert calls == ["binding", "reload", "start", "stop", "restore", "reload"]
+        assert not state["active"] and state["disk"] == bound
+    elif boundary == "adopted_file_only":
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert calls == ["binding", "reload", "start"]
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        if boundary == "neighbor_drift":
+            state["neighbor"] = 701
+            with pytest.raises(RuntimeError, match="RETAINED_NEIGHBOR_OR_BOOT_DRIFT"):
+                run()
+            assert calls == ["binding"]
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+            assert calls == ["binding", "reload", "start"]
+    adapter._adopt_successor_with_retry.assert_not_called()
+    assert (backup / "adopted.json").read_bytes() == adopted_raw
+    assert all(call.kwargs["retained_bound"] == bound for call in admission.call_args_list)
