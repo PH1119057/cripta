@@ -1133,9 +1133,8 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, tmp_path, mon
     from pathlib import Path
 
     from component_dependency_closure import DependencyRegistryWriter
-    from component_registry_writer import RegistryWriteBlocked
-
     from component_registry_receipts import ReceiptBlocked, RuntimeReceiptDirectory
+    from component_registry_writer import RegistryWriteBlocked
 
     writer = registry_writer
     runtime = None
