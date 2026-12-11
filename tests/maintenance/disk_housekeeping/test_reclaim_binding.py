@@ -182,7 +182,8 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, profile, tmp_path
             conn.execute('INSERT INTO heap_binding_fixture.bound_child VALUES (1)')
             conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
                          '(id int PRIMARY KEY, payload text NOT NULL, '
-                         'parent_id int NOT NULL DEFAULT 1 REFERENCES heap_binding_fixture.bound_child(id))')
+                         'parent_id int NOT NULL DEFAULT 1 '
+                         'REFERENCES heap_binding_fixture.bound_child(id))')
         else:
             conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
                          '(id int PRIMARY KEY, payload text NOT NULL)')
@@ -191,7 +192,8 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, profile, tmp_path
                 conn.execute('CREATE TABLE heap_binding_fixture.bound_child '
                              '(id int PRIMARY KEY, publication_id int '
                              'REFERENCES heap_binding_fixture.market_publications(id))')
-            conn.execute("INSERT INTO heap_binding_fixture.market_publications (id,payload) SELECT i, "
+            "conn.execute("INSERT INTO heap_binding_fixture.market_publications (id,payload) "
+                         "SELECT i, "
                          "repeat(md5(i::text),16) FROM generate_series(1,2000) i")
             conn.execute('DELETE FROM heap_binding_fixture.market_publications WHERE id<1900')
             if profile != 'third':
