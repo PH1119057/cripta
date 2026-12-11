@@ -9241,7 +9241,9 @@ def _capture_binding_behavior(
             _research_idle_sample(owner, prior_pid, research_idle)
         elif owner.component in _NEXT_MONITORS:
             if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" and sealed_prior_root is not None:
-                _ws_file_observation(prior_status, prior_status, started=time.time() - 45, previous=0)
+                _ws_file_observation(
+                    prior_status, prior_status, started=time.time() - 45, previous=0,
+                )
             else:
                 _next_monitor_sample(owner.component, prior_status, started=time.time() - 45,
                                      previous=0, baseline=prior_status)
@@ -9415,7 +9417,9 @@ def _capture_binding_behavior(
                 elif owner.component in _NEXT_MONITORS:
                     row = _next_monitor_status(owner)
                     if owner.component == "RUNTIME_RECOVERY_SUPERVISOR" and sealed_prior_root is not None:
-                        value = _ws_file_observation(row, prior_status, started=started, previous=count)
+                        value = _ws_file_observation(
+                            row, prior_status, started=started, previous=count,
+                        )
                     else:
                         value = _next_monitor_sample(owner.component, row, started=started,
                                                      previous=count, baseline=prior_status)
@@ -9829,7 +9833,9 @@ def _ordinary_successor_activate_locked(
             _run_ws_schema_program(
                 recovery_sql, recovery_sql, "check_unchanged",
                 record=lambda phase, **fields: print(
-                    "WS_FILE_SCHEMA_READ=" + dep.canonical({"phase": phase, **fields}).decode("ascii"),
+                    "WS_FILE_SCHEMA_READ=" + dep.canonical(
+                        {"phase": phase, **fields},
+                    ).decode("ascii"),
                     flush=True,
                 ),
             )

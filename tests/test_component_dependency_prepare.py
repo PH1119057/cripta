@@ -4842,7 +4842,8 @@ def test_ws_file_schema_check_is_read_only_and_preserves_migration_guard(granted
     assert b"WS_SCHEMA_MIGRATION_ACL_DRIFT" in guard
     assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" not in guard
     assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in stage._ws_schema_programs(old, target)["apply"]
-    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in stage._ws_schema_programs(old, target)["reverse"]
+    programs = stage._ws_schema_programs(old, target)
+    assert b"WS_SCHEMA_MIGRATION_FINANCIAL_STATE" in programs["reverse"]
     assert b"CREATE OR REPLACE FUNCTION" not in guard
     assert b"GRANT SELECT" not in guard
 
@@ -4852,7 +4853,8 @@ def test_ws_file_schema_change_cannot_enter_file_route():
     plan = _ws_file_request()
     with pytest.raises(RuntimeError, match="WS_FILE_SCHEMA_DELTA"):
         stage._ws_unchanged_schema_source(
-            plan, lambda _, ref: source if ref.startswith(plan["baseline_commit"]) else source + b" ",
+            plan,
+            lambda _, ref: source if ref.startswith(plan["baseline_commit"]) else source + b" ",
         )
 
 
