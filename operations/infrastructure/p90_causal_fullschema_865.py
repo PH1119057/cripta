@@ -136,10 +136,12 @@ def _bootstrap(root: Path, manifest: dict):
 
 
 def _check_empty_registry_roundtrip(root: Path, manifest: dict):
-    """Exercise actual committed forward/reverse/forward on the isolated PG only."""
-    forward = "operations/sql/20261205_directed_component_registry_expand.sql"
-    reverse = "operations/sql/rollback/20261205_directed_component_registry_expand.sql"
-    if forward not in _migration_list(root) or not (root / reverse).is_file():
+    """Actual PG16 committed DDL via the same guarded SQL as the controller."""
+    from operations.infrastructure.component_registry_schema import (
+        CATALOG_DIGEST, FORWARD, REVERSE, program,
+    )
+
+    if FORWARD not in _migration_list(root) or not (root / REVERSE).is_file():
         raise C2Blocked("FULL_SCHEMA_REGISTRY_ROUNDTRIP_SOURCE")
     with _admin("postgres") as admin:
         _prove_isolated_cluster(admin)
@@ -152,17 +154,48 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
                 "('cripta_component_registry_writer','cripta_component_registry_reader'))"
             ).fetchone()
 
+    def catalog():
+        with _admin(_TEST_DB) as admin:
+            admin.execute("SET search_path=pg_catalog")
+            return admin.execute(CATALOG_DIGEST).fetchone()[0]
+
+    forward, reverse = (root / FORWARD).read_bytes(), (root / REVERSE).read_bytes()
+    expected = catalog()
+    wrong = "0" * 64 if expected != "0" * 64 else "1" * 64
+
+    def apply(source, *, reversing, expected_digest=expected):
+        with _admin(_TEST_DB) as admin:
+            admin.execute(program(source, expected_digest, reverse=reversing, production=False),
+                          prepare=False)
+
+    def reject(source, *, reversing, expected_digest, reason):
+        try:
+            apply(source, reversing=reversing, expected_digest=expected_digest)
+        except psycopg.errors.RaiseException as exc:
+            if reason not in str(exc):
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REFUSAL") from None
+        else:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_UNSAFE_PROGRAM")
+
     with _admin(_TEST_DB) as admin:
         preserved = admin.execute(
             "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
         ).fetchall()
     if observation() != (True, 2):
         raise C2Blocked("FULL_SCHEMA_REGISTRY_INITIAL_STATE")
-    _sql_client(root, reverse)
+    reject(reverse, reversing=True, expected_digest=wrong,
+           reason="COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT")
+    if observation() != (True, 2) or catalog() != expected:
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REVERSE_DRIFT")
+    apply(reverse, reversing=True)
     if observation() != (False, 0):
         raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_READBACK")
-    _sql_client(root, forward)
-    if observation() != (True, 2):
+    reject(forward, reversing=False, expected_digest=wrong,
+           reason="COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT")
+    if observation() != (False, 0):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_FORWARD_COMMITTED")
+    apply(forward, reversing=False)
+    if observation() != (True, 2) or catalog() != expected:
         raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_READBACK")
     with _admin(_TEST_DB) as admin:
         if admin.execute(
@@ -182,11 +215,8 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
         ).fetchone()
         if acl != (False, True, False, True, False):
             raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_ACL")
-        text = (root / reverse).read_text(encoding="utf-8")
-        _, separator, body = text.partition("BEGIN;\n")
-        body, end, tail = body.rpartition("COMMIT;")
-        if not separator or not end or tail.strip():
-            raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_ENVELOPE")
+        sql = program(reverse, expected, reverse=True, production=False).decode("utf-8")
+        body = sql.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
         with admin.transaction(force_rollback=True):
             admin.execute(
                 "INSERT INTO component_registry.deployment_generation(generation_id,state) "
@@ -196,10 +226,10 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
                 with admin.transaction():
                     admin.execute(body, prepare=False)
             except psycopg.errors.RaiseException as exc:
-                if "COMPONENT_REGISTRY_REVERSE_NOT_EMPTY" not in str(exc):
-                    raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_WRONG_REFUSAL") from None
+                if "COMPONENT_REGISTRY_SCHEMA_NOT_EMPTY" not in str(exc):
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REFUSAL") from None
             else:
-                raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_UNSAFE")
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_UNSAFE_PROGRAM")
             if admin.execute(
                 "SELECT count(*) FROM component_registry.deployment_generation "
                 "WHERE generation_id='c2-reverse-guard'"
@@ -207,7 +237,9 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
                 raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_DATA_DRIFT")
     manifest["registry_schema_roundtrip"] = "PASS"
     manifest["registry_reverse_nonempty"] = "PASS"
-    print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS", flush=True)
+    manifest["registry_schema_catalog_guard"] = "PASS"
+    manifest["registry_schema_catalog_sha256"] = expected
+    print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS catalog=" + expected, flush=True)
 
 
 def _check_real_schema(root: Path, manifest: dict):
