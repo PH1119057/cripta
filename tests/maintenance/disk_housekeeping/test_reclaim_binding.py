@@ -392,4 +392,20 @@ def test_exact_second_scope_and_cross_target_denial():
     second = replace(admission(), target=E.HeapTarget(S.SECOND_RELATION, 123, 456, 1118347264))
     second.validate(now=datetime.now(UTC))
     with pytest.raises(E.ReclaimBlocked, match='HEAP_ADMISSION_TARGET'):
-        replace(second, target=replace(second.target, relation=S.RELATION)).validate(now=datetime.now(UTC))
+        wrong = replace(second, target=replace(second.target, relation=S.RELATION))
+        wrong.validate(now=datetime.now(UTC))
+
+
+def test_second_profile_rejects_first_profile_archive_before_fingerprint(tmp_path):
+    proof = archive()
+    second = replace(admission(), target=E.HeapTarget(S.SECOND_RELATION, 123, 456, 1118347264),
+                     archive_proof_sha256=B.digest(proof))
+    second_screen = replace(screen(), relation=S.SECOND_RELATION,
+                            old_relation_bytes=second.target.current_bytes)
+    root = tmp_path/'journal'
+    root.mkdir(mode=0o700)
+    with Journal(root).locked() as journal:
+        gate = B.BoundGate(second, FixtureProviders(None), object(), journal, second_screen)
+        with pytest.raises(E.ReclaimBlocked, match='HEAP_BOUND_ARCHIVE_IDENTITY'):
+            gate.before(second.target, B.LIMITS, second.target.current_bytes)
+        assert not journal.pending()
