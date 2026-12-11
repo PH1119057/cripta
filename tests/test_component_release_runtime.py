@@ -1071,3 +1071,65 @@ def test_observer_recovery_manager_requires_atomic_policy_readback():
         ("RestartUSec", "0"), ("WorkingDirectory", "/wrong"),
     ):
         assert not runtime.observer_recovery_manager_matches({**fields, key: value}, new)
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_running_observer_sealed_successor_preserves_policy_and_dependency(monkeypatch, recovered):
+    monkeypatch.setattr(runtime.os, "geteuid", lambda: 0)
+    baseline, target, digest = "a" * 40, "b" * 40, "c" * 64
+    old = _observer_recovery_prior_unit(baseline, digest)
+    if recovered:
+        old = runtime.observer_recovery_successor_binding(
+            _observer_recovery_prior_unit("d" * 40, digest), "d" * 40, baseline, digest,
+        )
+    new = runtime.observer_sealed_successor_binding(old, baseline, target, digest)
+    assert new == old.replace(baseline.encode(), target.encode())
+    assert runtime.observer_sealed_successor_binding(new, target, baseline, digest) == old
+    assert old.count(digest.encode()) == new.count(digest.encode()) == 2
+    assert b".venv/bin/python" not in new
+    calls = []
+    args = dict(
+        component="ENTRY_OBSERVER", commit=target, prior_commit=baseline,
+        old=old, new=new, previous_running=True, dependency_digest=digest,
+        preflight=lambda: {}, loaded_check=lambda *_: None, signed_check=None,
+        neighbor_check=lambda _: None, scope_check=lambda: None,
+        stopped_check=lambda: calls.append("stopped"),
+        before_stop_check=lambda: calls.append("captured"),
+        sealed_successor=True,
+    )
+    actor = runtime.FullUnitComponentBindings(**args)
+    assert actor.bindings == (runtime.UnitBinding(runtime._FULL_UNIT_OWNERS["ENTRY_OBSERVER"],
+                                                  old, new),)
+    monkeypatch.setattr(actor, "_verify_stop_scope", lambda: None)
+    monkeypatch.setattr(actor, "_ctl", lambda *_: calls.append("stop"))
+    actor.stop_owned()
+    assert calls == ["captured", "stop"]
+    actor._state = lambda _: {"ActiveState": "inactive", "MainPID": "0"}
+    actor.prove_stopped()
+    assert calls[-1] == "stopped"
+    for fault, reason in (
+        ({"before_stop_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"stopped_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"previous_running": False}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"scope_check": None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"signed_check": lambda: None}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"observer_recovery": True}, "SEALED_FULL_UNIT_PROOF_REQUIRED"),
+        ({"new": new + b"Restart=no\n"}, "SEALED_FULL_UNIT_DELTA"),
+    ):
+        with pytest.raises(runtime.ComponentTransitionBlocked, match=reason):
+            runtime.FullUnitComponentBindings(**{**args, **fault})
+
+
+@pytest.mark.parametrize("mutation", [
+    lambda raw: raw.replace(b"RestartSec=5", b"RestartSec=0"),
+    lambda raw: raw.replace(b"RestartPreventExitStatus=42\n", b"RestartPreventExitStatus=0\n"),
+    lambda raw: raw + b"RestartPreventExitStatus=42\n",
+    lambda raw: raw.replace(b" -B -S -P ", b" -B "),
+    lambda raw: raw + b"ExecStart=/bin/false\n",
+])
+def test_running_observer_successor_refuses_unreviewed_unit(mutation):
+    baseline, target, digest = "a" * 40, "b" * 40, "c" * 64
+    with pytest.raises(runtime.ComponentTransitionBlocked):
+        runtime.observer_sealed_successor_binding(
+            mutation(_observer_recovery_prior_unit(baseline, digest)), baseline, target, digest,
+        )
