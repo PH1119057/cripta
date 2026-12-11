@@ -4217,3 +4217,203 @@ def test_exit_pending_behavior_requires_same_start_proof():
             header + full + [{**pending, "evidence": {"process": process}}],
             prior=prior, candidate=candidate, prior_identity=process,
         )
+
+@pytest.mark.parametrize(("component", "prefix"), [
+    ("EXIT", "exit-successor-"),
+    ("ENTRY_OBSERVER", "observer-recovery-"),
+    ("GATEWAY", "successor-activation-"),
+])
+def test_component_status_uses_owner_activation_journal(tmp_path, monkeypatch, component, prefix):
+    activation = stage.dep.canonical({"operation": "ACTIVATE_SEALED_SUCCESSOR"})
+    key = stage.dep.digest(activation)
+    revision = "a" * 40
+    request = stage.dep.canonical({
+        "schema_version": 6, "operation": "STATUS_SEALED_COMPONENT",
+        "component": component, "request_commit": revision, "request_sha256": key,
+    })
+    monkeypatch.setattr(stage, "_selected_successor_preparation", lambda *a, **k: ({}, b"plan"))
+    monkeypatch.setattr(stage, "_successor_request",
+                        lambda _: {"component": component, "source_commit": "b" * 40})
+    monkeypatch.setattr(stage, "_COMPONENTS", tmp_path / "components")
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    unit = stage.registered_component_scope()[component][1][0]
+    monkeypatch.setattr(host, "_unit", lambda _: {
+        "Id": unit, "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "NRestarts": "0",
+    })
+    ctl = Mock(return_value="")
+    monkeypatch.setattr(host, "_ctl", ctl)
+    journal = tmp_path / (prefix + key + ".jsonl")
+    content = b"\n".join(stage.dep.canonical(row) for row in [
+        {"phase": "ADMISSION", "reviewed_main": revision, "request_sha256": key},
+        {"phase": "OWNER_BINDING_INTENT"},
+    ]) + b"\n"
+    journal.write_bytes(content)
+    (tmp_path / (prefix + key)).mkdir()
+    result = stage._component_status_locked(
+        request, reviewed_main="f" * 40, git_bytes=Mock(side_effect=[request, b"", activation]),
+        state_root=tmp_path, backup_root=tmp_path, source_check=Mock(),
+    )
+    assert result["recorded_phase"] == "OWNER_BINDING_INTENT"
+    assert result["journal_sha256"] == stage.dep.digest(content)
+    assert result["backup_present"] and not result["activation_authority"]
+    ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
+
+
+@pytest.mark.parametrize("boundary", [
+    "stop", "switch", "reload", "start", "neighbor_drift", "rollback", "pending",
+])
+def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, monkeypatch, boundary):
+    from types import SimpleNamespace
+
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    if not boot.exists():
+        pytest.skip("Linux boot identity")
+    raw, prepared = b"activation", b"preparation"
+    old, root = tmp_path / ("a" * 40), tmp_path / ("b" * 40)
+    dependency = tmp_path / ("c" * 64)
+    prior, candidate = b"prior", b"candidate"
+    manifest = stage.dep.canonical({"source_sha256": "d" * 64})
+    files = {"COMPONENT_MANIFEST.json": manifest}
+    prior_plan = {"source_commit": old.name}
+    adapter = Mock()
+    monkeypatch.setattr(stage, "_exit_successor_inputs", lambda *a, **k: (
+        adapter, prior_plan, old, prior, root, files, candidate,
+    ))
+    monkeypatch.setattr(stage, "_verify_successor_prepared_receipt", Mock())
+    monkeypatch.setattr(stage, "_sealed_successor_files", Mock())
+    (tmp_path / ("successor-" + stage.dep.digest(prepared) + ".json")).write_bytes(
+        b'{"prior_pid":100}',
+    )
+    state = {"active": True, "disk": prior, "manager": prior, "pid": 100,
+             "neighbor": 700, "failed_once": False}
+    calls = []
+
+    def crash(action):
+        if action == boundary and not state["failed_once"]:
+            state["failed_once"] = True
+            raise KeyboardInterrupt("test crash")
+        if action == "switch" and boundary == "rollback" and not state["failed_once"]:
+            state["failed_once"] = True
+            raise RuntimeError("test failure after CAS")
+        if action == "stop" and boundary == "neighbor_drift" and not state["failed_once"]:
+            state["failed_once"] = True
+            raise KeyboardInterrupt("test crash before neighbor drift")
+
+    def identity():
+        return {"pid": state["pid"], "n_restarts": int(state["pid"] == 100),
+                "pid_start_ticks": state["pid"] * 10}
+
+    def loaded(plan, dep, *, new, expected_restarts=0):
+        assert new
+        assert state["active"]
+        assert state["disk"] == (candidate if plan["source_commit"] == root.name else prior)
+        assert identity()["n_restarts"] == expected_restarts
+        return identity()
+
+    adapter.loaded.side_effect = loaded
+    pending = [boundary == "pending"]
+
+    def accept(plan, dep, *, new, started, check_unit, check_neighbors):
+        assert check_unit()
+        check_neighbors()
+        deferred = pending.pop(0) if pending else False
+        return {"pid": state["pid"], "runtime_behavior_verified": not deferred}
+
+    adapter.accept.side_effect = accept
+
+    def unit_fields():
+        return {"MainPID": str(state["pid"]) if state["active"] else "0",
+                "NRestarts": str(int(state["pid"] == 100 and state["active"])),
+                "ActiveState": "active" if state["active"] else "inactive",
+                "SubState": "running" if state["active"] else "dead",
+                "NeedDaemonReload": "yes" if state["disk"] != state["manager"] else "no",
+                "FragmentPath": str(stage._EXIT_OWNER.unit_path)}
+
+    monkeypatch.setattr(stage, "_binding_unit", lambda _: unit_fields())
+    monkeypatch.setattr(stage, "_unit_file", lambda _: state["disk"])
+    monkeypatch.setattr(host, "_unit", lambda _: unit_fields())
+    monkeypatch.setattr(host, "_neighbors", lambda *a: {"pid": state["neighbor"]})
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda _: ("neighbor.service",))
+    monkeypatch.setattr(host, "_neighbor_unit", lambda _: {"pid": state["neighbor"]})
+    import component_release_runtime as runtime
+
+    monkeypatch.setattr(runtime, "_full_unit_manager_matches",
+                        lambda fields, desired: state["manager"] == desired)
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        if args[0] == "show":
+            return "LoadState=loaded\nUnitFileState=enabled\nJob=\n"
+        if args[0] == "stop":
+            assert state["active"]
+            calls.append("stop")
+            state["active"] = False
+            crash("stop")
+        elif args[0] == "daemon-reload":
+            assert not state["active"]
+            calls.append("reload")
+            state["manager"] = state["disk"]
+            crash("reload")
+        elif args[0] == "start":
+            assert not state["active"] and state["manager"] == state["disk"]
+            calls.append("start")
+            state["active"] = True
+            state["pid"] += 100
+            crash("start")
+        else:
+            pytest.fail("unexpected systemd operation")
+        return ""
+
+    def switch(owner, expected, desired):
+        assert not state["active"] and state["disk"] == expected
+        calls.append("switch")
+        state["disk"] = desired
+        crash("switch")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(stage, "_binding_replace", switch)
+    monkeypatch.setattr(host, "_fresh_backup", lambda: {"state": "verified"})
+    monkeypatch.setattr(host, "_syncdir", lambda _: None)
+    monkeypatch.setattr(host, "_write", lambda path, data, *a: path.write_bytes(data))
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: SimpleNamespace(
+        st_gid=0, st_mode=0o600, st_size=path.stat().st_size,
+    ))
+
+    def record(path, phase, **fields):
+        with path.open("ab") as handle:
+            handle.write(stage.dep.canonical({"phase": phase, **fields}) + b"\n")
+
+    monkeypatch.setattr(host, "_record", record)
+
+    def run():
+        return stage._activate_exit_successor_locked(
+            raw, {}, prepared, reviewed_main="f" * 40, git_bytes=lambda *a: raw,
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            dependency=dependency,
+        )
+
+    if boundary == "rollback":
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
+            run()
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert calls == ["stop", "switch", "switch", "start"]
+        assert state["disk"] == prior and state["active"]
+    elif boundary == "pending":
+        assert run() == "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert calls == ["stop", "switch", "reload", "start"]
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        if boundary == "neighbor_drift":
+            state["neighbor"] = 701
+            with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_NEIGHBOR_DRIFT"):
+                run()
+            assert calls == ["stop"]
+        else:
+            assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+            assert calls == ["stop", "switch", "reload", "start"]
+            assert run() == "COMPONENT_ALREADY_ACCEPTED"
+            assert calls == ["stop", "switch", "reload", "start"]

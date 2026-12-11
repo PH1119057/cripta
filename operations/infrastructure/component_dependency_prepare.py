@@ -4756,7 +4756,10 @@ def _component_status_locked(
             prior, reviewed_main=revision, git_bytes=git_bytes,
         )
         plan = _successor_request(prepared)
-        prefix = "successor-activation-"
+        prefix = {"EXIT": "exit-successor-",
+                  "ENTRY_OBSERVER": "observer-recovery-"}.get(
+                      plan["component"], "successor-activation-",
+                  )
     elif operation == "PREPARE_SEALED_SUCCESSOR":
         _need(dep.digest(prior) == key, "COMPONENT_STATUS_REQUEST_DIGEST")
         plan = _successor_request(prior)
