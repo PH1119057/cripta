@@ -1478,3 +1478,107 @@ def test_selected_graph_readback_and_scoped_successor_pg16(registry_writer):
         assert db.execute(
             "SELECT count(*) FROM component_registry.compatibility_event"
         ).fetchone() == (4,)
+
+
+def test_fixed_transition_graph_and_lazy_physical_reentry_pg16(registry_writer, monkeypatch):
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    import component_registry_backfill as backfill
+    from component_dependency_closure import DependencyRegistryWriter
+    from component_registry_peer import RegistryPeer, serve_request
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import (
+        ActiveSelection,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    writer = registry_writer
+    database = writer.database
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    stamp = datetime(2026, 12, 11, tzinfo=UTC)
+
+    def member(component, revision, pid, dependency):
+        return backfill.PhysicalMember(
+            component, revision*40, revision*64, dependency*64, stamp, "f"*64,
+            (backfill.ProcessIdentity(component + ".service", pid, "1000"),),
+        )
+
+    provider = member("provider", "a", 12, "a")
+    prior_observer = member("ENTRY_OBSERVER", "b", 13, "b")
+    successor = member("ENTRY_OBSERVER", "c", 14, "b")
+    g = "fixed-g1"
+    version, end = ContractVersion(1, 0, 0), ContractVersion(2, 0, 0)
+    pr, old, new = (x.release() for x in (provider, prior_observer, successor))
+
+    def requirement(release):
+        return RequiredContract(
+            "ENTRY_OBSERVER", release.release_id, "input", "provider", "facts",
+            ContractRange(version, end), "1"*64,
+        )
+
+    old_plan = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in (pr, old)),
+        provided=(ProvidedContract("provider", pr.release_id, "facts", version, "1"*64),),
+        required=(requirement(old),),
+        installed_at={r.component_id: stamp for r in (pr, old)},
+    )
+    writer.prepare(old_plan)
+    writer.begin_activation(old_plan)
+    writer.activate(old_plan, verified_physical_index=old_plan.index)
+    adapter = DependencyRegistryWriter(writer, Path("/unused"))
+    monkeypatch.setattr(adapter, "_roots", lambda _: {})
+    monkeypatch.setattr(adapter, "_loaded", lambda *_a: None)
+    state = {"inventory": (provider, prior_observer), "collects": 0, "attests": 0}
+
+    def collect():
+        state["collects"] += 1
+        return state["inventory"]
+
+    def attest(**fields):
+        state["attests"] += 1
+        assert fields["selected"] == old_plan
+        assert fields["inventory"] == (provider, prior_observer)
+        return new, (), (requirement(new),)
+
+    key = "a"*64
+    scope = {"component": "ENTRY_OBSERVER", "baseline_commit": "b"*40,
+             "source_commit": "c"*40, "prior_manifest_sha256": "b"*64,
+             "manifest_sha256": "c"*64, "dependency_digest": "b"*64}
+
+    def evidence(saved=None, attestor=None):
+        return backfill.build_transition_evidence(
+            adapter=adapter, scope=scope, request_sha256=key, collect=collect,
+            saved_transition=saved, attest_candidate=attestor,
+        )
+
+    with pytest.raises(backfill.BackfillBlocked, match="CONTRACT_ATTESTATION_REQUIRED"):
+        evidence()
+    assert writer.selected_plan() == old_plan and writer.receipts.pending() is None
+    candidate, readback = evidence(attestor=attest)
+    assert readback()[0] == old_plan.index
+    actions = []
+
+    def actuator(_tx):
+        actions.append("cutover")
+        state["inventory"] = (provider, successor)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    assert adapter.transition_activation(candidate, readback).run(
+        request_sha256=key, scope=scope, source_check=lambda: None, actuate=actuator,
+    ) == "ACTIVATED"
+    saved = adapter.saved_transition(key, scope)
+    assert saved == (candidate, old_plan.index)
+    before = state["collects"]
+    restored, readback = evidence(saved)
+    assert restored == candidate and state["collects"] == before
+    assert adapter.transition_activation(restored, readback).run(
+        request_sha256=key, scope=scope, source_check=lambda: None, actuate=actuator,
+    ) == "ACTIVATED"
+    assert state["attests"] == 1 and actions == ["cutover"]
+    assert writer.selected_plan() == candidate

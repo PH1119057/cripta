@@ -1939,6 +1939,50 @@ def transition_readback(
     return initial_readback(matches[0], inventory, receipts)
 
 
+def build_transition_evidence(
+    *, adapter: Any, scope: Mapping[str, str], request_sha256: str,
+    collect: Callable[[], tuple[PhysicalMember, ...]],
+    saved_transition: tuple[Any, bytes] | None,
+    attest_candidate: Callable[..., Any] | None = None,
+) -> tuple[Any, Callable[[], tuple[bytes, dict[str, tuple[int, ...]]]]]:
+    """Compose graph and physical evidence under the caller's existing release lock.
+
+    A fresh candidate needs an independent, trusted artifact/endpoint attestor.
+    Reentry uses only the durable plan and never recollects semantic evidence.
+    Physical collection is lazy on reentry: an interrupted actuator may still
+    have a stopped unit and must reconcile its mechanical journal first.
+    """
+    from component_registry_writer import build_successor_plan
+
+    need(_DIGEST.fullmatch(request_sha256) is not None, "TRANSITION_REQUEST")
+    store = adapter._writer.receipts
+    if saved_transition is not None:
+        candidate, prior = saved_transition
+    else:
+        selected = adapter._writer.selected_plan()
+        prior = selected.index
+        inventory = collect()
+        index, pids = initial_readback(prior, inventory, store)
+        adapter._loaded(index, pids)
+        need(attest_candidate is not None, "TRANSITION_CONTRACT_ATTESTATION_REQUIRED")
+        assert attest_candidate is not None
+        release, provided, required = attest_candidate(selected=selected, inventory=inventory)
+        need((release.component_id, release.source_commit, release.artifact_digest,
+              release.dependency_closure_digest) == (
+                  scope["component"], scope["source_commit"], scope["manifest_sha256"],
+                  scope["dependency_digest"],
+              ), "TRANSITION_ATTESTED_SCOPE")
+        candidate = build_successor_plan(
+            prior=selected, generation_id="successor-" + request_sha256, candidate=release,
+            provided=provided, required=required, installed_at=datetime.now(UTC),
+        )
+
+    def readback() -> tuple[bytes, dict[str, tuple[int, ...]]]:
+        return transition_readback(prior, candidate.index, collect(), store)
+
+    return candidate, readback
+
+
 def activate_initial_registry(
     *, adapter: Any, generation_id: str,
     collect: Callable[[], tuple[PhysicalMember, ...]],

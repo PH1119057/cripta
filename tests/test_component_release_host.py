@@ -1111,3 +1111,20 @@ def test_registry_inventory_reuses_verified_dependency_pair(tmp_path, monkeypatc
     finally:
         os.close(fd)
         sys.modules.pop(names[2], None)
+
+
+def test_registry_transition_required_only_after_actual_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    raw = b"reviewed request"
+    root = tmp_path / "component-registry"
+    assert not host._registry_transition_required(tmp_path, raw)
+    root.mkdir()
+    assert not host._registry_transition_required(tmp_path, raw)
+    for name in ("active.json", "pending.json",
+                 "transition-" + host._hash(raw) + "-intent.json"):
+        path = root / name
+        path.touch()
+        assert host._registry_transition_required(tmp_path, raw)
+        path.unlink()
+    (root / ("transition-" + "0"*64 + "-intent.json")).touch()
+    assert not host._registry_transition_required(tmp_path, raw)

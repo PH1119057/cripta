@@ -4962,7 +4962,10 @@ def activate_sealed_successor(
     Preparation and activation have different reviewed selectors. This path
     never creates a candidate, writes a recovery journal or clears a latch.
     """
-    from component_release_host import _protected, _run_registry_successor_locked
+    from component_release_host import (
+        _protected, _registry_successor_evidence, _registry_transition_required,
+        _run_registry_successor_locked,
+    )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
     for directory in (state_root, backup_root):
@@ -4994,6 +4997,8 @@ def activate_sealed_successor(
                 observer_admission=admission,
             )
 
+        if registry_evidence is None and _registry_transition_required(state_root, raw):
+            registry_evidence = _registry_successor_evidence
         if registry_evidence is not None:
             _need(ordinary_compatibility is None and observer_admission is None,
                   "SUCCESSOR_REGISTRY_AUTHORITY_SCOPE")

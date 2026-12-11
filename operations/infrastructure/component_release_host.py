@@ -1301,10 +1301,10 @@ def _load_registry_writer(
         raise
 
 
-def _collect_registry_inventory(
+def _load_registry_inventory(
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
-    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
-) -> Any:
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> tuple[Any, Any]:
     """Read-only backfill helper inside the existing verified management closure.
 
     No selector or standalone privileged command is introduced. The controller
@@ -1350,6 +1350,16 @@ def _collect_registry_inventory(
         _write(path, data, 0, 0o400)
         module = importlib.import_module(name)
         _need(Path(module.__file__).resolve() == path, "REGISTRY_MODULE_IDENTITY")
+    return module, stage
+
+
+def _collect_registry_inventory(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    module, stage = _load_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
     return module.collect_inventory(
         stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
         source_check=source_check, state_root=state_root, backup_root=backup_root,
@@ -1903,6 +1913,42 @@ def _load_dependency_prepare(
         _need(Path(module.__file__).resolve() == closure / (name + ".py"),
               "DEPENDENCY_MODULE_IDENTITY")
     return sys.modules[names[-1]]
+
+
+def _registry_transition_required(state_root: Path, raw: bytes) -> bool:
+    """The old mechanical route cannot bypass an existing registry selection/fence."""
+    root = state_root / "component-registry"
+    if not os.path.lexists(root):
+        return False
+    _protected(root, directory=True)
+    return any(os.path.lexists(root / name) for name in (
+        "active.json", "pending.json", "transition-" + _hash(raw) + "-intent.json",
+    ))
+
+
+def _registry_successor_evidence(
+    *, adapter: Any, scope: dict[str, str], request_sha256: str, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+    backup_root: Path, lock_path: Path, lock_fd: int, saved_transition: Any,
+) -> Any:
+    """Permanent route: actual inventory and saved graph, never a request-supplied plan.
+
+    Fresh endpoint attestation is a separate prerequisite. Missing evidence
+    cannot be replaced by semantic declarations or legacy commit equality.
+    """
+    module, _ = _load_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+
+    def collect() -> Any:
+        return _collect_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+        )
+
+    return module.build_transition_evidence(
+        adapter=adapter, scope=scope, request_sha256=request_sha256, collect=collect,
+        saved_transition=saved_transition,
+    )
 
 
 def _run_registry_successor_locked(
