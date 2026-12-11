@@ -270,13 +270,14 @@ def daily_policy(raw: bytes, commit: str) -> dict:
     return value
 
 
-def daily_source_snapshot(plan: dict) -> dict:
+def daily_source_snapshot(plan: dict, *, deadline: float) -> dict:
     """Coverage of loaded project working directories and exact unit configs.
     No secret values or command lines are queried or emitted.
     """
     paths = set(plan['project_paths'])
     config = set(plan['configuration_paths'])
     projects = B.project_snapshot(Path('/'), plan['project_paths'])
+    links = B.project_internal_links(Path('/'), plan['project_paths'], deadline=deadline)
     N.preflight_inventory(Path('/'), plan['configuration_paths'])
     manager = Systemctl()
     listing = manager.run('list-units', '--all', '--type=service', '--no-legend',
@@ -300,7 +301,7 @@ def daily_source_snapshot(plan: dict) -> dict:
         B.need(all(n.startswith('/') and n.removeprefix('/') in config for n in files),
                'BACKUP_DAILY_UNIT_CONFIG_COVERAGE')
         loaded[unit] = state
-    return {'projects': projects, 'units': loaded}
+    return {'projects': projects, 'links': links, 'units': loaded}
 
 
 def daily_rollback(proof: dict | None, *, deadline: float) -> None:
@@ -447,7 +448,7 @@ def dispatch_daily(dest: Path) -> dict:
         B.need(all(p.name == allowed_candidate for p in B.ROOT.glob('.candidate-*')),
                'BACKUP_DAILY_UNRESOLVED_CANDIDATE')
         daily_rollback(rollback, deadline=deadline)
-        source = daily_source_snapshot(plan)
+        source = daily_source_snapshot(plan, deadline=deadline)
         actual = int(N.source_query('SELECT pg_database_size(current_database())'))
         B.need(0 < actual <= plan['source_database_max_bytes']
                and 0 < previous_archive_bytes() <= plan['previous_archive_max_bytes'],
@@ -477,10 +478,9 @@ def dispatch_daily(dest: Path) -> dict:
         restore_files(dest, Q.sha(raw), identity, candidate, receipt_path, receipt_raw,
                       json.loads(receipt_raw), deadline=deadline, guard=guard,
                       project_paths=plan['project_paths'],
-                      project_links={k: v for k, v in source['projects'].items()
-                                     if isinstance(v, str)})
+                      project_links=source['links'])
         guard.check()
-        B.need(daily_source_snapshot(plan) == source and installed(dest) == commit
+        B.need(daily_source_snapshot(plan, deadline=deadline) == source and installed(dest) == commit
                and Q.read_private(DAILY_POLICY) == raw_policy
                and Q.read_private(claim_path) == raw and not any(N.SCRATCH.iterdir()),
                'BACKUP_DAILY_SOURCE_DRIFT')
