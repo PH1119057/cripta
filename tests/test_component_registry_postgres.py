@@ -1071,7 +1071,8 @@ def observer_registry_plan(generation, previous=None, consumer_revision="b"):
         selected=tuple(ActiveSelection(generation, r, generation, r)
                        for r in (provider, consumer)),
         provided=(ProvidedContract("provider", "a", "facts", first, "1"*64),),
-        required=(RequiredContract("ENTRY_OBSERVER", consumer_revision, "input", "provider", "facts",
+        required=(RequiredContract("ENTRY_OBSERVER", consumer_revision, "input",
+                                   "provider", "facts",
                                    ContractRange(first, end), "1"*64),),
         installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
                       for r in (provider, consumer)},
