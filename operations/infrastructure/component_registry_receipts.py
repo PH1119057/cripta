@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -369,6 +370,18 @@ class ReceiptDirectory(_ReceiptFiles):
         key = digest(raw)
         self._write("initial-shadow-" + key + ".json", raw, immutable=True)
         return key
+
+    def transition_phase(self, request: str, phase: str) -> bytes | None:
+        """Immutable controller journal, separate from runtime receipt delivery."""
+        need(re.fullmatch(r"[0-9a-f]{64}", request) is not None
+             and phase in ("intent", "fenced", "physical", "commit-intent", "terminal"),
+             "TRANSITION_JOURNAL_SCOPE")
+        return self._read("transition-" + request + "-" + phase + ".json")
+
+    def record_transition_phase(self, request: str, phase: str, value: bytes) -> None:
+        self.transition_phase(request, phase)
+        parse(value)
+        self._write("transition-" + request + "-" + phase + ".json", value, immutable=True)
 
     def stage(self, index: bytes, receipts: dict[str, bytes]) -> None:
         need(self.pending() is None, "RECONCILE_REQUIRED")

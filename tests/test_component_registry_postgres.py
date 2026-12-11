@@ -1123,3 +1123,131 @@ def test_observer_handoff_uses_real_precommit_registry_receipts(registry_writer)
         admit()
     assert writer.receipts.active() == old.index
     print("OBSERVER_PRECOMMIT_DIRECTED_RECEIPTS_PG16=PASS", flush=True)
+
+@pytest.mark.parametrize("boundary", [
+    "accepted", "rollback", "lost_prepare", "lost_fence", "lost_physical",
+    "lost_commit", "lost_terminal", "before_commit", "foreign_fence",
+])
+def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, boundary):
+    """Actual PG transactions and receipt files; only process proof is synthetic."""
+    from pathlib import Path
+
+    from component_dependency_closure import DependencyRegistryWriter
+    from component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    old = observer_registry_plan("durable-g1")
+    plan = observer_registry_plan("durable-g2", "durable-g1", "c")
+    writer.prepare(old)
+    writer.begin_activation(old)
+    writer.activate(old, verified_physical_index=old.index)
+    adapter = DependencyRegistryWriter(writer, Path("/unused"))
+    monkeypatch.setattr(adapter, "_roots", lambda _: {})
+    monkeypatch.setattr(adapter, "_loaded", lambda index, pids: None)
+    state = {"index": old.index, "actuated": False}
+    calls = []
+    pids = {"provider": (12,), "ENTRY_OBSERVER": (13,)}
+    key = "a"*64
+
+    def readback():
+        return state["index"], pids
+
+    def run():
+        return adapter.transition_activation(plan, readback).run(
+            request_sha256=key, source_check=lambda: None, actuate=actuate,
+        )
+
+    def actuate(tx):
+        proof = tx.observer_admission(key)(
+            request_sha256=key, component="ENTRY_OBSERVER", direction="FORWARD",
+            previous="b"*40, target="c"*40,
+            previous_manifest_sha256="b"*64, target_manifest_sha256="c"*64,
+        )
+        assert proof["target_generation"] == plan.generation_id
+        if state["actuated"]:
+            return "COMPONENT_ALREADY_ACCEPTED"
+        calls.append("physical")
+        state["actuated"] = True
+        if boundary == "rollback":
+            return "COMPONENT_GENERATION_ROLLED_BACK"
+        state["index"] = plan.index
+        if boundary == "lost_physical":
+            raise OSError("lost physical")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    original_prepare = writer.database.prepare
+    original_begin = writer.receipts.begin
+    original_activate = writer.database.activate
+    original_record = writer.receipts.record_transition_phase
+    original_reconcile = writer.reconcile
+
+    def prepare(*args, **kw):
+        calls.append("prepare")
+        result = original_prepare(*args, **kw)
+        if boundary == "lost_prepare":
+            raise OSError("lost prepare")
+        return result
+
+    def begin(*args, **kw):
+        calls.append("fence")
+        result = original_begin(*args, **kw)
+        if boundary == "lost_fence":
+            raise OSError("lost fence")
+        return result
+
+    def activate(*args, **kw):
+        calls.append("commit")
+        if boundary == "before_commit":
+            raise OSError("before commit")
+        result = original_activate(*args, **kw)
+        if boundary == "lost_commit":
+            raise OSError("lost commit")
+        return result
+
+    def reconcile(**kw):
+        if boundary == "lost_commit":
+            raise OSError("lost readback")
+        return original_reconcile(**kw)
+
+    def record(request, phase, value):
+        if boundary == "lost_terminal" and phase == "terminal":
+            raise OSError("lost terminal")
+        original_record(request, phase, value)
+
+    monkeypatch.setattr(writer.database, "prepare", prepare)
+    monkeypatch.setattr(writer.receipts, "begin", begin)
+    monkeypatch.setattr(writer.database, "activate", activate)
+    monkeypatch.setattr(writer, "reconcile", reconcile)
+    monkeypatch.setattr(writer.receipts, "record_transition_phase", record)
+    if boundary == "foreign_fence":
+        writer.prepare(plan)
+        writer.begin_activation(plan)
+        with pytest.raises(RuntimeError, match="RECONCILE_FIRST"):
+            run()
+        assert "physical" not in calls
+        return
+    if boundary not in ("accepted", "rollback"):
+        with pytest.raises((OSError, RegistryWriteBlocked)):
+            run()
+        monkeypatch.setattr(writer.database, "prepare", original_prepare)
+        monkeypatch.setattr(writer.receipts, "begin", original_begin)
+        monkeypatch.setattr(writer.database, "activate", original_activate)
+        monkeypatch.setattr(writer, "reconcile", original_reconcile)
+        monkeypatch.setattr(writer.receipts, "record_transition_phase", original_record)
+    if boundary == "before_commit":
+        with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_DB_DIVERGENCE"):
+            run()
+        assert writer.receipts.pending() is not None
+        assert writer.receipts.active() == old.index
+        assert calls.count("commit") == 1
+        return
+    expected = "NOT_ACTIVATED" if boundary == "rollback" else "ACTIVATED"
+    assert run() == expected
+    assert run() == expected
+    assert calls.count("physical") == 1
+    assert calls.count("commit") <= 1
+    assert calls.count("prepare") <= 1 and calls.count("fence") <= 1
+    assert writer.receipts.pending() is None
+    assert writer.receipts.active() == (old.index if boundary == "rollback" else plan.index)
+    assert writer.database.observe(plan.generation_id).candidate[0] == (
+        "PREPARED" if boundary == "rollback" else "ACTIVE")
