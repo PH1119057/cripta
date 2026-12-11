@@ -1,6 +1,6 @@
 """Root-held one-time #642 repair, using the existing native backup/DDL rails.
 
-Only a protected exact request can select one of two reviewed relations.
+Only a protected exact request can select a sealed reviewed relation.
 This module never executes Exchange mutations, starts an automatic FULL
 timer, creates a generic SQL endpoint, or restores the whole production DB.
 """
@@ -249,9 +249,14 @@ def signed_preview() -> dict:
                 'account_position_counts']}
 
 
-def inspect(path: Path) -> dict:
-    value = N.run_read_only(path, {'release': path.name, 'action': 'inspect'})
-    E.need(value['complete'] is True and value['group'] == 'market'
+def inspect(path: Path, relation: str = S.RELATION) -> dict:
+    E.need(S.relation_limit(relation) > 0, 'HEAP_JOB_TARGET')
+    job = {'release': path.name, 'action': 'inspect'}
+    if relation == S.THIRD_RELATION:
+        job['relation'] = relation
+    value = N.run_read_only(path, job)
+    group = B.reclaim_cycle.reclaim_plan.heap_diagnostic_group(relation)
+    E.need(value['complete'] is True and value['group'] == group
            and value['local_financial']['status'] == 'LOCAL_GATES_ZERO',
            'HEAP_JOB_DIAGNOSTICS')
     return value
@@ -329,6 +334,12 @@ def no_native_workers() -> None:
         E.need(F.quiet(N.show(line.split()[0])), 'HEAP_JOB_NATIVE_WORKER_PRESENT')
 
 
+def require_third_scope(comparison: dict) -> None:
+    E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL' and not comparison['drifted']
+           and set(comparison['matched']) == {'.'.join(x) for x in A.heap_scope(S.THIRD_RELATION)},
+           'HEAP_JOB_PRESERVATION_UNKNOWN')
+
+
 def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
                   start: tuple[S.Volume, S.Volume], result: dict | None) -> dict:
     """Persist independent DB outcome before restoring any consumer."""
@@ -343,10 +354,13 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
         evidence = protected_json(outcome_path)
         E.need(evidence['request_sha256'] == B.digest(request)
                and evidence['request_id'] == rid, 'HEAP_JOB_OUTCOME_DRIFT')
+        if request['target']['relation'] == S.THIRD_RELATION and evidence['observation']:
+            require_third_scope(evidence['scope_comparison'])
         if pending:
             journal.seal_reconciled(rid, evidence['observation'], B.digest(evidence))
         return evidence
     observation = None
+    scope_comparison = None
     if pending:
         intent = journal.intent(rid)
         if os.path.lexists(observation_path):
@@ -367,7 +381,18 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
             saved = {'intent_sha256': B.digest(intent), 'request_sha256': B.digest(request),
                      'observation': observed, 'volumes': [asdict(v) for v in S.read_volumes()],
                      'worker_result': result}
+            if request['target']['relation'] == S.THIRD_RELATION:
+                proof = A.verify_heap_archive(rid, path.name, B.digest(request),
+                                              deadline=time.monotonic()+30, owner='disk_reclaim',
+                                              relation=S.THIRD_RELATION)
+                comparison = N.run_read_only(path, {'release': path.name, 'action': 'compare',
+                                                    'proof': proof})
+                require_third_scope(comparison)
+                saved['scope_comparison'] = comparison
             record(observation_path, saved)
+        if request['target']['relation'] == S.THIRD_RELATION:
+            scope_comparison = saved['scope_comparison']
+            require_third_scope(scope_comparison)
         observation = saved['observation']
         after = [S.Volume(**v) for v in saved['volumes']]
         result = saved['worker_result']
@@ -385,6 +410,8 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
         'root_delta_bytes': after[0].available_bytes-start[0].available_bytes,
         'trading_recovery_verified': False, 'runtime_behavior_verified': False,
     }
+    if scope_comparison is not None:
+        evidence['scope_comparison'] = scope_comparison
     record(outcome_path, evidence)
     if pending:
         journal.seal_reconciled(rid, observation, B.digest(evidence))
@@ -452,8 +479,10 @@ def preview(path: Path) -> dict:
         signed = signed_preview()
         cfg, policy = R.settings()
         selections = {}
-        for relation in (A.HEAP_RELATION, S.SECOND_RELATION):
-            row = next(x for x in diagnostics['tables'] if x['relation'] == relation)
+        third_diagnostics = inspect(path, S.THIRD_RELATION)
+        for relation in (A.HEAP_RELATION, S.SECOND_RELATION, S.THIRD_RELATION):
+            report = third_diagnostics if relation == S.THIRD_RELATION else diagnostics
+            row = next(x for x in report['tables'] if x['relation'] == relation)
             target = E.HeapTarget(row['relation'], row['oid'], row['relfilenode'], row['total_bytes'])
             with missing_context('PREVIEW_NATIVE_SELECTION'):
                 if target.current_bytes > S.relation_limit(relation):
@@ -465,6 +494,7 @@ def preview(path: Path) -> dict:
                         'config': cfg, 'policy': policy, 'monitor': R.read_monitor()})
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
                 'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS',
+                'third_diagnostics': third_diagnostics,
                 'signed_protection': signed, 'native_selection': selections[A.HEAP_RELATION],
                 'native_selections': selections}
 
@@ -493,8 +523,8 @@ def execute(path: Path, request: dict) -> dict:
                and not os.path.lexists(history/('outcome-'+rid+'.json')),
                'HEAP_JOB_RECONCILE_REQUIRED')
         verify_review(request)
-        screen_for(inspect(path), target, cfg, policy)
-        A.heap_preflight(parent=N.PARENT)
+        screen_for(inspect(path, target.relation), target, cfg, policy)
+        A.heap_preflight(parent=N.PARENT, relation=target.relation)
         start = S.read_volumes()
         record(history/('request-'+rid+'.json'), {
             'request': request, 'volumes': [asdict(v) for v in start]})
@@ -519,13 +549,13 @@ def execute(path: Path, request: dict) -> dict:
             # Fresh small scoped archive only: the old scoped archive drifted.
             # The independently verified whole DB/files restore is retained.
             phase = 'SCOPED_ARCHIVE'
-            proof = A.scoped_heap_proof(rid, deadline=time.monotonic()+A.HEAP_SECONDS,
+            proof = A.scoped_heap_proof(rid, deadline=time.monotonic()+A.heap_seconds(target.relation),
                                         parent=N.PARENT, relation=target.relation)
             proof.update(request_id=rid, release=path.name, request_sha256=request_sha)
             F.write_once(history/('heap-proof-'+rid+'.json'), json.dumps(proof, sort_keys=True).encode())
             # All evidence now binds the exact frozen current relation.
             phase = 'FROZEN_DIAGNOSTICS'
-            screen = screen_for(inspect(path), target, cfg, policy)
+            screen = screen_for(inspect(path, target.relation), target, cfg, policy)
             phase = 'ADMISSION_AND_PEAK'
             identities = pause['snapshot']['account_position_identity_and_protection_sha256']
             admission = B.Admission(rid, path.name, target, rid, path.name, request_sha,

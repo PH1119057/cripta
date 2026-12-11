@@ -431,6 +431,33 @@ class ReceiptDirectory(_ReceiptFiles):
         self.verify_delivery_fence(previous, candidate)
         return marker
 
+    def resume_begin(self, previous: bytes, candidate: bytes) -> None:
+        """Finish interrupted delivery before any physical activation.
+
+        The caller must hold the release lock and have independently verified
+        the PREPARED DB candidate, unchanged physical prior and lack of a
+        durable fenced phase. Never use this after actuator admission.
+        """
+        marker = canonical({
+            "schema": 1, "previous_generation": parse(previous)["generation_id"],
+            "previous_index_digest": digest(previous),
+            "candidate_generation": parse(candidate)["generation_id"],
+            "candidate_index_digest": digest(candidate),
+        })
+        need(self.active() == previous and self.pending() == marker,
+             "RESUME_FENCE_IDENTITY")
+        self.verify_index(previous)
+        self.verify_index(candidate)
+        try:
+            self.verify_delivery_fence(previous, candidate)
+        except ReceiptBlocked as exc:
+            if str(exc) != "COMPONENT_REGISTRY_RECEIPT_DELIVERY_FENCE_INCOMPLETE":
+                raise
+            self._publish_projection(previous, candidate, selected=previous, pending=True)
+            self.verify_delivery_fence(previous, candidate)
+        need(self.active() == previous and self.pending() == marker,
+             "RESUME_FENCE_IDENTITY")
+
     def _clear(self, marker: bytes) -> None:
         need(os.geteuid() == self.owner_uid and self.pending() == marker, "FENCE_DRIFT")
         with self._directory() as directory:

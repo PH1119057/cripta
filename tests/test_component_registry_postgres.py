@@ -1126,16 +1126,25 @@ def test_observer_handoff_uses_real_precommit_registry_receipts(registry_writer)
 
 @pytest.mark.parametrize("boundary", [
     "accepted", "rollback", "lost_prepare", "lost_fence", "lost_physical",
-    "lost_commit", "lost_terminal", "before_commit", "foreign_fence",
+    "lost_commit", "lost_terminal", "before_commit", "foreign_fence", "partial_fence",
 ])
-def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, boundary):
+def test_durable_registry_activation_reentry_pg16(registry_writer, tmp_path, monkeypatch, boundary):
     """Actual PG transactions and receipt files; only process proof is synthetic."""
     from pathlib import Path
 
     from component_dependency_closure import DependencyRegistryWriter
     from component_registry_writer import RegistryWriteBlocked
 
+    from component_registry_receipts import ReceiptBlocked, RuntimeReceiptDirectory
+
     writer = registry_writer
+    runtime = None
+    if boundary == "partial_fence":
+        root = tmp_path / "runtime-projection"
+        root.mkdir(mode=0o750)
+        root.chmod(0o750)
+        runtime = RuntimeReceiptDirectory(root, owner_uid=os.geteuid(), reader_gid=os.getegid())
+        writer.receipts.delivery = runtime
     old = observer_registry_plan("durable-g1")
     plan = observer_registry_plan("durable-g2", "durable-g1", "c")
     writer.prepare(old)
@@ -1152,13 +1161,18 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, 
     def readback():
         return state["index"], pids
 
+    scope = {
+        "component": "ENTRY_OBSERVER", "baseline_commit": "b"*40,
+        "source_commit": "c"*40, "prior_manifest_sha256": "b"*64,
+        "manifest_sha256": "c"*64, "dependency_digest": "b"*64,
+    }
+
     def run():
-        return adapter.transition_activation(plan, readback).run(
-            request_sha256=key, scope={
-                "component": "ENTRY_OBSERVER", "baseline_commit": "b"*40,
-                "source_commit": "c"*40, "prior_manifest_sha256": "b"*64,
-                "manifest_sha256": "c"*64, "dependency_digest": "b"*64,
-            }, source_check=lambda: None, actuate=actuate,
+        saved = adapter.saved_transition(key, scope)
+        if saved is not None:
+            assert saved == (plan, old.index)
+        return adapter.transition_activation(saved[0] if saved else plan, readback).run(
+            request_sha256=key, scope=scope, source_check=lambda: None, actuate=actuate,
         )
 
     def actuate(tx):
@@ -1184,6 +1198,15 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, 
     original_activate = writer.database.activate
     original_record = writer.receipts.record_transition_phase
     original_reconcile = writer.reconcile
+    if runtime is not None:
+        original_publish = runtime.publish
+
+        def publish(component, raw):
+            if component == "provider":
+                raise OSError("partial delivery fence")
+            original_publish(component, raw)
+
+        monkeypatch.setattr(runtime, "publish", publish)
 
     def prepare(*args, **kw):
         calls.append("prepare")
@@ -1238,6 +1261,12 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, 
         monkeypatch.setattr(writer.database, "activate", original_activate)
         monkeypatch.setattr(writer, "reconcile", original_reconcile)
         monkeypatch.setattr(writer.receipts, "record_transition_phase", original_record)
+        if runtime is not None:
+            assert calls.count("physical") == 0
+            assert writer.receipts.pending() is not None
+            with pytest.raises(ReceiptBlocked, match="DELIVERY_FENCE_INCOMPLETE"):
+                writer.receipts.verify_delivery_fence(old.index, plan.index)
+            monkeypatch.setattr(runtime, "publish", original_publish)
     if boundary == "before_commit":
         with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_DB_DIVERGENCE"):
             run()
@@ -1341,6 +1370,13 @@ def test_registry_successor_permanent_lock_route_pg16(
         assert_locked()
         assert fields["adapter"] is adapter
         assert fields["request_sha256"] == stage.dep.digest(raw)
+        saved = fields["saved_transition"]
+        if state["actions"]:
+            assert saved == (candidate, old.index)
+            if state.get("drift"):
+                return observer_registry_plan("drift-g2", "route-g1", "c"), physical
+            return saved[0], physical
+        assert saved is None
         return (registry_plan("foreign-g2", "route-g1", "c")
                 if fault == "foreign_component" else candidate), physical
 
@@ -1374,6 +1410,11 @@ def test_registry_successor_permanent_lock_route_pg16(
     else:
         assert run() == "COMPONENT_RUNTIME_ACCEPTED"
         assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert state["actions"] == 1 and writer.receipts.active() == candidate.index
+        assert writer.receipts.pending() is None
+        state["drift"] = True
+        with pytest.raises(RuntimeError, match="REGISTRY_SUCCESSOR_SAVED_PLAN_DRIFT"):
+            run()
         assert state["actions"] == 1 and writer.receipts.active() == candidate.index
         assert writer.receipts.pending() is None
     with lock.open("rb") as fd:

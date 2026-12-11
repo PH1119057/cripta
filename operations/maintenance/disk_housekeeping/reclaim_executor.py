@@ -369,7 +369,9 @@ def observe_heap_attempt(conn: Any, target: HeapTarget, baseline: dict[str, Any]
          'HEAP_RECONCILE_TARGET')
     with conn.transaction():
         conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
-        for key, value in (('statement_timeout', '20s'), ('lock_timeout', '1s'),
+        for key, value in (('statement_timeout', '60s' if target.relation ==
+                            'analytics.native_public_trade_source_events' else '20s'),
+                           ('lock_timeout', '1s'),
                            ('row_security', 'off'), ('search_path', 'pg_catalog')):
             conn.execute('SELECT set_config(%s,%s,true)', (key, value))
         identity = conn.execute(

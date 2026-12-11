@@ -1934,11 +1934,16 @@ def _run_registry_successor_locked(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
     key = _hash(raw)
+    saved_transition = adapter.saved_transition(key, scope)
     candidate, readback = evidence(
         adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
         git_bytes=git_bytes, source_check=source_check, state_root=state_root,
         backup_root=backup_root, lock_path=lock_path, lock_fd=lock_fd,
+        saved_transition=saved_transition,
     )
+    if saved_transition is not None:
+        _need(candidate == saved_transition[0], "REGISTRY_SUCCESSOR_SAVED_PLAN_DRIFT")
+        candidate = saved_transition[0]
 
     def guard() -> None:
         source_check()

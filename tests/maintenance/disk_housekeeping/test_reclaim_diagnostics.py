@@ -121,8 +121,10 @@ def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
 
     now = [100.0]
     monkeypatch.setattr(diag.time, 'monotonic', lambda: now[0])
-    assert diag.GROUP_BUDGET_SECONDS == {'market': 35, 'native_private': 45}
-    assert sum(diag.GROUP_BUDGET_SECONDS.values()) == 80
+    assert diag.GROUP_BUDGET_SECONDS == {'market': 35, 'native_private': 55,
+                                         'native_source': 35}
+    assert sum(diag.GROUP_BUDGET_SECONDS[g] for g in ('market', 'native_private')) == 90
+    assert diag.QUERY_TIMEOUT_MS == 12000
     conn = Mock()
     reader = diag.Reader(conn, seconds=diag.GROUP_BUDGET_SECONDS['native_private'])
     reader.execute('SELECT 1')
@@ -130,15 +132,21 @@ def test_native_private_group_budget_keeps_individual_query_cap(monkeypatch):
         call("SELECT set_config('statement_timeout',%s,false)", ('12000',)),
         call('SELECT 1', ()),
     ]
-    now[0] = 136.0
+    now[0] = 146.0
     reader.execute('SELECT 2')
     assert conn.execute.call_args_list[-2:] == [
         call("SELECT set_config('statement_timeout',%s,false)", ('9000',)),
         call('SELECT 2', ()),
     ]
-    now[0] = 145.0
+    now[0] = 155.0
     with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
         reader.execute('SELECT 3')
+    assert conn.execute.call_count == 4
+    # The market group retains its old deadline independently.
+    market = diag.Reader(conn, seconds=diag.GROUP_BUDGET_SECONDS['market'])
+    now[0] += 35.0
+    with pytest.raises(diag.BudgetExhausted, match='DIAGNOSTIC_BUDGET_EXHAUSTED'):
+        market.execute('SELECT 4')
     assert conn.execute.call_count == 4
 
 
@@ -177,3 +185,28 @@ def test_heap_selection_does_not_authorize_offline_ddl():
     assert result['status'] == 'HEAP_GATE_PROVIDER_REQUIRED'
     assert result['heap_candidate']['relation'] == table['relation']
     assert result['candidate'] is None and not result['authorized']
+
+
+def test_third_exact_selection_never_substitutes_parent_or_market():
+    from operations.maintenance.disk_housekeeping import reclaim_cycle as cycle
+    from operations.maintenance.disk_housekeeping.reclaim_executor import HeapTarget
+
+    now = datetime.now(UTC)
+    report = fixture_report(now)
+    name = 'analytics.native_public_trade_source_events'
+    report['group'] = 'native_source'
+    report['tables'][0].update(relation=name, oid=100, relfilenode=123,
+                               tablespace=0, total_bytes=diag.GIB, indexes=[])
+    cfg = {'emergency_reserve_mib': 1024}
+    policy = {'min_unused_mib': 128, 'min_unused_pct': 20, 'growth_margin_mib': 256}
+    signal = {'requested': True, 'monitor_status': 'FRESH_ADVISORY'}
+    target = HeapTarget(name, 100, 123, diag.GIB)
+    result = cycle.select_exact_heap(report, cfg, policy, signal, target, now=now)
+    assert result['status'] == 'HEAP_GATE_PROVIDER_REQUIRED' and not result['authorized']
+    report['group'] = 'market'
+    assert cycle.select_exact_heap(report, cfg, policy, signal, target,
+                                   now=now)['status'] == 'EXACT_HEAP_NOT_ELIGIBLE'
+    report['group'] = 'native_source'
+    report['tables'][0]['relation'] = 'analytics.native_public_trade_events'
+    assert cycle.select_exact_heap(report, cfg, policy, signal, target,
+                                   now=now)['status'] == 'EXACT_HEAP_NOT_ELIGIBLE'

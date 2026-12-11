@@ -112,7 +112,7 @@ def select_exact_heap(report: dict[str, Any], cfg: dict[str, Any], policy: dict[
     result: dict[str, Any] = {'status': 'EXACT_HEAP_NOT_ELIGIBLE', 'heap_candidate': None,
                               'authorized': False}
     if (not signal.get('requested') or signal.get('monitor_status') != 'FRESH_ADVISORY'
-            or report.get('group') != 'market'):
+            or report.get('group') != reclaim_plan.heap_diagnostic_group(target.relation)):
         return result
     plan = reclaim_plan.plan(report, cfg, now=now, maintenance_requested=True,
                              min_unused_bytes=policy['min_unused_mib']*MIB,

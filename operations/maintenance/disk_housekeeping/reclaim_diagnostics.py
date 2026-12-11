@@ -19,6 +19,7 @@ GROUPS = {
         'analytics.public_market_source_seconds', 'analytics.market_minutes',
         'analytics.market_publications', 'mayak_v2.snapshots',
     ),
+    'native_source': ('analytics.native_public_trade_source_events',),
     'native_private': (
         'analytics.native_public_trade_events', 'analytics.native_public_trade_source_events',
         'runtime.account_state_generations', 'runtime.position_mode_states',
@@ -26,7 +27,10 @@ GROUPS = {
 }
 MAX_INDEXES = 16
 BUDGET_SECONDS = 35
-GROUP_BUDGET_SECONDS = {'market': BUDGET_SECONDS, 'native_private': 45}
+# Two observed native_private cycles exhausted 45s on the final index.
+# Keep the 12s individual SQL cap and 100s outer systemd deadline.
+GROUP_BUDGET_SECONDS = {'market': BUDGET_SECONDS, 'native_private': 55,
+                        'native_source': BUDGET_SECONDS}
 QUERY_TIMEOUT_MS = 12000
 GIB = 1024**3
 

@@ -489,6 +489,32 @@ class DependencyRegistryWriter:
             verified_physical_index=verified_physical_index,
         )
 
+    def saved_transition(
+        self, request_sha256: str, scope: Mapping[str, str],
+    ) -> tuple[Any, bytes] | None:
+        """Recover the exact reviewed plan, not a new plan from current state."""
+        from component_registry_peer import decode_plan, wire_plan
+        from component_registry_receipts import canonical, digest, parse
+
+        store = self._writer.receipts
+        raw = store.transition_phase(request_sha256, "intent")
+        if raw is None:
+            return None
+        intent = parse(raw)
+        _need(set(intent) == {"schema", "request_sha256", "scope", "plan_sha256",
+                             "prior", "plan"}
+              and intent["schema"] == 1 and intent["request_sha256"] == request_sha256
+              and intent["scope"] == dict(scope), "TRANSITION_INTENT")
+        plan = decode_plan(intent["plan"])
+        _need(digest(canonical(wire_plan(plan))) == intent["plan_sha256"]
+              and plan.previous_generation is not None and plan.rollback_of is None,
+              "TRANSITION_SAVED_PLAN")
+        prior = canonical(intent["prior"])
+        _need(parse(prior)["generation_id"] == plan.previous_generation,
+              "TRANSITION_PRIOR")
+        store.verify_index(prior)
+        return plan, prior
+
     def transition_activation(
         self, plan: Any, readback: Callable[[], tuple[bytes, Mapping[str, tuple[int, ...]]]],
     ) -> RegistryActivation:
@@ -676,13 +702,13 @@ class RegistryActivation:
             self.adapter._loaded(prior, pids)
             store.verify_index(prior)
             self._verify_scope(prior, scope)
-            put("intent", prior=parse(prior))
+            put("intent", prior=parse(prior), plan=wire_plan(plan))
         else:
-            _need(set(intent) == {*identity, "prior"}, "TRANSITION_INTENT")
-            prior = canonical(intent["prior"])
-            _need(parse(prior)["generation_id"] == plan.previous_generation,
-                  "TRANSITION_PRIOR")
-            store.verify_index(prior)
+            saved_transition = self.adapter.saved_transition(request_sha256, scope)
+            _need(saved_transition is not None, "TRANSITION_INTENT")
+            assert saved_transition is not None
+            saved_plan, prior = saved_transition
+            _need(saved_plan == plan, "TRANSITION_SAVED_PLAN")
             self._verify_scope(prior, scope)
         self.prior = prior
         fence = canonical({
@@ -757,6 +783,7 @@ class RegistryActivation:
                 _need(pending == fence, "TRANSITION_FENCE_IDENTITY")
                 store.verify_index(plan.index)
                 db.verify_candidate(plan, prior)
+                store.resume_begin(prior, plan.index)
             _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
             store.verify_delivery_fence(prior, plan.index)
             put("fenced", fence_sha256=digest(fence))

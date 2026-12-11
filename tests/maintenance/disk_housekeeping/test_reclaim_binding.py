@@ -147,8 +147,8 @@ def test_combined_gate_requires_every_proof_and_preserves_intent(tmp_path, monke
 
 
 @pytest.mark.parametrize('changed', [False, True])
-@pytest.mark.parametrize('second', [False, True])
-def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path, monkeypatch):
+@pytest.mark.parametrize('profile', ['first', 'second', 'third'])
+def test_pg16_combined_binding_real_scope_and_rewrite(changed, profile, tmp_path, monkeypatch):
     dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
     if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
         pytest.skip('disposable PG16 fixture only')
@@ -160,7 +160,10 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path,
     # Independent namespace: the full CI suite also creates the real-name fixture.
     # Repoint only the selected sealed profile in this isolated fixture.
     relation = 'heap_binding_fixture.market_publications'
-    if second:
+    if profile == 'third':
+        monkeypatch.setattr(S, 'THIRD_RELATION', relation)
+        monkeypatch.setattr(B.N, 'THIRD_HEAP_RELATION', relation)
+    elif profile == 'second':
         monkeypatch.setattr(S, 'SECOND_RELATION', relation)
         monkeypatch.setattr(B.N, 'SECOND_HEAP_RELATION', relation)
     else:
@@ -174,16 +177,27 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path,
     root.mkdir(mode=0o700)
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute('CREATE SCHEMA heap_binding_fixture')
-        conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
-                     '(id int PRIMARY KEY, payload text NOT NULL)')
+        if profile == 'third':
+            conn.execute('CREATE TABLE heap_binding_fixture.bound_child (id int PRIMARY KEY)')
+            conn.execute('INSERT INTO heap_binding_fixture.bound_child VALUES (1)')
+            conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
+                         '(id int PRIMARY KEY, payload text NOT NULL, '
+                         'parent_id int NOT NULL DEFAULT 1 '
+                         'REFERENCES heap_binding_fixture.bound_child(id))')
+        else:
+            conn.execute('CREATE TABLE heap_binding_fixture.market_publications '
+                         '(id int PRIMARY KEY, payload text NOT NULL)')
         try:
-            conn.execute('CREATE TABLE heap_binding_fixture.bound_child '
-                         '(id int PRIMARY KEY, publication_id int '
-                         'REFERENCES heap_binding_fixture.market_publications(id))')
-            conn.execute("INSERT INTO heap_binding_fixture.market_publications SELECT i, "
+            if profile != 'third':
+                conn.execute('CREATE TABLE heap_binding_fixture.bound_child '
+                             '(id int PRIMARY KEY, publication_id int '
+                             'REFERENCES heap_binding_fixture.market_publications(id))')
+            conn.execute("INSERT INTO heap_binding_fixture.market_publications (id,payload) "
+                         "SELECT i, "
                          "repeat(md5(i::text),16) FROM generate_series(1,2000) i")
             conn.execute('DELETE FROM heap_binding_fixture.market_publications WHERE id<1900')
-            conn.execute('INSERT INTO heap_binding_fixture.bound_child VALUES (1,1900)')
+            if profile != 'third':
+                conn.execute('INSERT INTO heap_binding_fixture.bound_child VALUES (1,1900)')
             conn.execute("SET search_path='pg_catalog'")
             oid, node, size = conn.execute(
                 "SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) "
@@ -192,7 +206,9 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path,
             target = E.HeapTarget(relation, oid, node, size)
             scope = (('heap_binding_fixture', 'bound_child'),
                      ('heap_binding_fixture', 'market_publications'))
-            monkeypatch.setattr(B.N, 'SECOND_HEAP_SCOPE' if second else 'HEAP_SCOPE', scope)
+            scope_name = {'first': 'HEAP_SCOPE', 'second': 'SECOND_HEAP_SCOPE',
+                          'third': 'THIRD_HEAP_SCOPE'}[profile]
+            monkeypatch.setattr(B.N, scope_name, scope)
             monkeypatch.setattr(S, 'read_volumes',
                                 lambda: (S.Volume(1, 4*S.GIB), S.Volume(2, 12*S.GIB)))
             with conn.transaction():
@@ -242,8 +258,12 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path,
                 "'heap_binding_fixture.market_publications'::regclass").fetchone()[0]
             assert (after_node == node) == changed
         finally:
-            conn.execute('DROP TABLE IF EXISTS heap_binding_fixture.bound_child')
-            conn.execute('DROP TABLE heap_binding_fixture.market_publications')
+            if profile == 'third':
+                conn.execute('DROP TABLE heap_binding_fixture.market_publications')
+                conn.execute('DROP TABLE heap_binding_fixture.bound_child')
+            else:
+                conn.execute('DROP TABLE IF EXISTS heap_binding_fixture.bound_child')
+                conn.execute('DROP TABLE heap_binding_fixture.market_publications')
             conn.execute('DROP SCHEMA heap_binding_fixture')
 
 
@@ -409,3 +429,23 @@ def test_second_profile_rejects_first_profile_archive_before_fingerprint(tmp_pat
         with pytest.raises(E.ReclaimBlocked, match='HEAP_BOUND_ARCHIVE_IDENTITY'):
             gate.before(second.target, B.LIMITS, second.target.current_bytes)
         assert not journal.pending()
+
+
+def test_third_profile_scope_and_preserved_budgets():
+    n = B.N
+    assert n.heap_scope(S.THIRD_RELATION) == (
+        ('analytics', 'native_public_trade_events'),
+        ('analytics', 'native_public_trade_source_events'),
+        ('analytics', 'native_public_trade_source_sessions'))
+    assert n.heap_scope_limit(S.THIRD_RELATION) == 3584*S.MIB
+    assert n.heap_scope_limit(S.RELATION) == S.GIB
+    assert n.heap_scope_limit(S.SECOND_RELATION) == S.SECOND_MAX_BYTES
+    assert n.heap_peak(S.THIRD_RELATION) == 6*S.GIB
+    assert n.heap_peak(S.RELATION) == n.heap_peak(S.SECOND_RELATION) == 2*S.GIB
+    assert n.heap_compare_seconds(S.THIRD_RELATION) == 90
+    assert n.heap_compare_seconds(S.RELATION) == n.heap_compare_seconds(S.SECOND_RELATION) == 30
+    assert n.heap_seconds(S.THIRD_RELATION) == 900
+    assert n.heap_seconds(S.RELATION) == n.heap_seconds(S.SECOND_RELATION) == 1800
+    assert S.THIRD_RELATION in n.heap_scope_sql(S.THIRD_RELATION)
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_RELATION'):
+        n.heap_scope('analytics.native_public_trade_events')
