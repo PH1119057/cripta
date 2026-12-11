@@ -334,6 +334,12 @@ def no_native_workers() -> None:
         E.need(F.quiet(N.show(line.split()[0])), 'HEAP_JOB_NATIVE_WORKER_PRESENT')
 
 
+def require_third_scope(comparison: dict) -> None:
+    E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL' and not comparison['drifted']
+           and set(comparison['matched']) == {'.'.join(x) for x in A.heap_scope(S.THIRD_RELATION)},
+           'HEAP_JOB_PRESERVATION_UNKNOWN')
+
+
 def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
                   start: tuple[S.Volume, S.Volume], result: dict | None) -> dict:
     """Persist independent DB outcome before restoring any consumer."""
@@ -348,10 +354,13 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
         evidence = protected_json(outcome_path)
         E.need(evidence['request_sha256'] == B.digest(request)
                and evidence['request_id'] == rid, 'HEAP_JOB_OUTCOME_DRIFT')
+        if request['target']['relation'] == S.THIRD_RELATION and evidence['observation']:
+            require_third_scope(evidence['scope_comparison'])
         if pending:
             journal.seal_reconciled(rid, evidence['observation'], B.digest(evidence))
         return evidence
     observation = None
+    scope_comparison = None
     if pending:
         intent = journal.intent(rid)
         if os.path.lexists(observation_path):
@@ -378,18 +387,12 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
                                               relation=S.THIRD_RELATION)
                 comparison = N.run_read_only(path, {'release': path.name, 'action': 'compare',
                                                     'proof': proof})
-                E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL' and not comparison['drifted']
-                       and set(comparison['matched']) == {'.'.join(x) for x in
-                                                         A.heap_scope(S.THIRD_RELATION)},
-                       'HEAP_JOB_PRESERVATION_UNKNOWN')
+                require_third_scope(comparison)
                 saved['scope_comparison'] = comparison
             record(observation_path, saved)
         if request['target']['relation'] == S.THIRD_RELATION:
-            comparison = saved['scope_comparison']
-            E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL' and not comparison['drifted']
-                   and set(comparison['matched']) == {'.'.join(x) for x in
-                                                     A.heap_scope(S.THIRD_RELATION)},
-                   'HEAP_JOB_PRESERVATION_UNKNOWN')
+            scope_comparison = saved['scope_comparison']
+            require_third_scope(scope_comparison)
         observation = saved['observation']
         after = [S.Volume(**v) for v in saved['volumes']]
         result = saved['worker_result']
@@ -407,6 +410,8 @@ def finish_window(path: Path, request: dict, window: F.Window, journal: Journal,
         'root_delta_bytes': after[0].available_bytes-start[0].available_bytes,
         'trading_recovery_verified': False, 'runtime_behavior_verified': False,
     }
+    if scope_comparison is not None:
+        evidence['scope_comparison'] = scope_comparison
     record(outcome_path, evidence)
     if pending:
         journal.seal_reconciled(rid, observation, B.digest(evidence))

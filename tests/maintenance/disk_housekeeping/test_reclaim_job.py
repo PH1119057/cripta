@@ -300,3 +300,69 @@ def test_third_inspect_uses_only_exact_read_only_group(monkeypatch):
     with pytest.raises(RuntimeError, match='HEAP_JOB_TARGET'):
         J.inspect(Path('/fixture'), 'analytics.native_public_trade_events')
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('drift', [False, True])
+def test_third_frozen_scope_reconciliation_before_recovery(tmp_path, monkeypatch, drift):
+    from dataclasses import replace
+
+    monkeypatch.setattr(J, 'ROOT', tmp_path)
+    monkeypatch.setattr(J, 'no_native_workers', lambda: None)
+    (tmp_path/'history').mkdir()
+    root = tmp_path/'attempts'
+    root.mkdir(mode=0o700)
+    a = admission()
+    target = replace(a.target, relation=S.THIRD_RELATION)
+    a = replace(a, target=target)
+    original = {**baseline(), 'relation': S.THIRD_RELATION}
+    request = {'request_id': a.request_id, 'target': asdict(target)}
+    start = (S.Volume(1, 5*S.GIB), S.Volume(2, 15*S.GIB))
+    monkeypatch.setattr(S, 'read_volumes', lambda: start)
+    monkeypatch.setattr(J, 'record', lambda p, v: p.write_text(json.dumps(v)))
+    monkeypatch.setattr(J, 'protected_json', lambda p: json.loads(p.read_text()))
+    monkeypatch.setattr(J.A, 'verify_heap_archive', lambda *args, **kw: {'fixture': True})
+    calls = []
+    matched = ['.'.join(x) for x in J.A.heap_scope(S.THIRD_RELATION)]
+
+    class Window:
+        marker = tmp_path/'marker'
+        record = tmp_path/'window'
+        terminal = tmp_path/'terminal'
+        original: dict = {}
+
+        def check(self):
+            assert self.marker.exists()
+
+        def recover(self):
+            calls.append('recover')
+            assert (tmp_path/'history'/('observation-'+a.request_id+'.json')).exists()
+            return {'status': 'ORIGINAL_UNIT_LIVENESS_RESTORED'}
+
+    w = Window()
+    w.marker.touch()
+    w.record.write_text(json.dumps({'before': {}}))
+
+    def read(path, job):
+        calls.append(job['action'])
+        if job['action'] == 'observe':
+            return {'status': 'REWRITE_IDENTITY_OBSERVED',
+                    'actual': {**original, 'relfilenode': target.relfilenode+1},
+                    'retry_authorized': False, 'physical_reclaim_verified': False}
+        assert job['action'] == 'compare'
+        return {'status': 'SCOPED_LIVE_DRIFT' if drift else 'SCOPED_LIVE_EQUAL',
+                'matched': matched[1:] if drift else matched,
+                'drifted': matched[:1] if drift else []}
+
+    monkeypatch.setattr(J.N, 'run_read_only', read)
+    with Journal(root).locked() as journal:
+        journal.begin(a.request_id, a.release, a.sha256, original)
+        if drift:
+            with pytest.raises(RuntimeError, match='HEAP_JOB_PRESERVATION_UNKNOWN'):
+                J.finish_window(Path(a.release), request, w, journal, start, None)
+            assert journal.pending() == (a.request_id,)
+            assert calls == ['observe', 'compare']
+        else:
+            result = J.finish_window(Path(a.release), request, w, journal, start, None)
+            assert result['scope_comparison']['matched'] == matched
+            assert calls == ['observe', 'compare', 'recover']
+            assert not journal.pending()
