@@ -206,6 +206,10 @@ def prior_restore_evidence(root: Path, now: datetime) -> dict[str, Any]:
         if published.exists() or published.is_symlink():
             if candidate.exists() or candidate.is_symlink():
                 raise ValueError('RESTORE_GENERATION_AMBIGUOUS')
+            st = published.lstat()
+            if (published.resolve(strict=True) != published or not stat.S_ISDIR(st.st_mode)
+                    or st.st_uid != 0 or st.st_gid != 0 or stat.S_IMODE(st.st_mode) != 0o700):
+                raise ValueError('RESTORE_CANDIDATE_IDENTITY')
             manifest = protected_json(published/'manifest.json', 0, MAX_JSON)
             evidence = manifest['restore_evidence']
             if (manifest['schema_version'] != 2 or manifest['database'] != 'cripta'
