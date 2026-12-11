@@ -1956,7 +1956,10 @@ def _registry_successor_evidence(
         catalogue = _load_registry_shadow_verifiers(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
         )
-        return module.attest_contract_neutral_component(selected, artifact, catalogue)
+        return module.attest_reviewed_candidate(
+            selected, artifact, catalogue, request_sha256=request_sha256,
+            reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
 
     return module.build_transition_evidence(
         adapter=adapter, scope=scope, request_sha256=request_sha256, collect=collect,

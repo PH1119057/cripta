@@ -910,3 +910,81 @@ def test_file_successor_receipt_requires_exact_reviewed_terminal(tmp_path, rollb
             select([*rows[:-1], {**rows[-1], "evidence": {**rows[-1]["evidence"], **value}}])
     with pytest.raises(backfill.BackfillBlocked, match="FILE_SUCCESSOR_SEQUENCE"):
         select([rows[0], rows[-1]])
+
+
+def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_path):
+    from component_registry_writer import build_plan
+
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    components = {component for component, _ in catalogue.declared_lane_scope()} | {"MARKET_SOURCE"}
+    releases = tuple(member(component, pid=i+100).release()
+                     for i, component in enumerate(sorted(components)))
+    g = "prior"
+    selected = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in releases),
+        provided=tuple(c for r in releases for c in catalogue.declared_provisions(r)),
+        required=tuple(c for r in releases for c in catalogue.declared_requirements(r)),
+        installed_at={r.component_id: datetime(2026, 12, 11, tzinfo=UTC) for r in releases},
+    )
+    release = member("ENTRY_OBSERVER", digest="f"*64).release()
+    artifact = backfill.PreparedRegistryArtifact(release, "a"*64, (100,), "d"*64)
+    subject, provided, required = backfill.candidate_contract_subject(
+        selected, artifact, catalogue, "e"*64,
+    )
+    assert len(provided) == len(required) == 2
+    assert len(subject["affected_resolutions"]) == 6
+    subjects = [backfill.digest(backfill._canonical([kind, row]))
+                for kind, rows in (("contract", subject["contracts"]),
+                                   ("resolution", subject["affected_resolutions"]))
+                for row in rows]
+    # Synthetic protocol fixture, not an actual candidate endpoint receipt.
+    evidence = {"fixture": "isolated"}
+    proof = {
+        "subject": subject, "evidence_kind": "ISOLATED_ENDPOINT_TEST",
+        "runtime_behavior_verified": False,
+        "cases": [{"subject_sha256": key, "test_case": "fixture::case_" + str(i),
+                   "evidence": evidence, "evidence_sha256": backfill.digest(
+                       backfill._canonical(evidence)),
+                   "result": "PASS"} for i, key in enumerate(subjects)],
+    }
+    run_id = "20261211T180000Z_" + "a"*10
+    path = tmp_path / "runs" / (run_id + ".json")
+    tokens = (
+        b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+        b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
+    )
+
+    def check(value, *, missing=False):
+        log = b"\n".join(tokens)
+        if not missing:
+            log += b"\nP90_DIRECTED_CONTRACT_ATTESTATION=" + backfill._canonical(value)
+        log_sha = backfill.digest(log)
+        receipt = backfill._canonical({
+            "id": run_id, "expected_commit": release.source_commit,
+            "candidate_root": str(path.parent.parent / release.source_commit),
+            "state": "PASS", "test_cluster_stopped": True,
+            "mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+            "github_tree_inventory_sha256": "2"*64,
+            "preflight_log": str(path.with_suffix(".preflight.log")),
+            "preflight_log_sha256": log_sha, "prod_db_changed": False,
+            "prod_services_changed": False, "prod_symlink_changed": False,
+            "exchange_mutation": False,
+        })
+        backfill.verify_candidate_contract_rehearsal(
+            subject, {"run_id": run_id, "receipt_sha256": backfill.digest(receipt),
+                      "log_sha256": log_sha}, receipt, log, receipt_path=path,
+        )
+
+    check(proof)
+    for value in ({**proof, "cases": proof["cases"][:-1]},
+                  {**proof, "runtime_behavior_verified": True},
+                  {**proof, "subject": {**subject, "prior_index_sha256": "0"*64}}):
+        with pytest.raises(backfill.BackfillBlocked, match="CANDIDATE_CONTRACT_ENDPOINT"):
+            check(value)
+    with pytest.raises(backfill.BackfillBlocked, match="ENDPOINT_EVIDENCE_REQUIRED"):
+        check(proof, missing=True)

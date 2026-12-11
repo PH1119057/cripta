@@ -2270,6 +2270,150 @@ def attest_contract_neutral_component(
     return candidate, (), ()
 
 
+def candidate_contract_subject(
+    selected: Any, artifact: PreparedRegistryArtifact, catalogue: Any, request_sha256: str,
+) -> tuple[dict[str, Any], tuple[Any, ...], tuple[Any, ...]]:
+    """Exact subject of independent candidate tests, not a test verdict."""
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+    from component_registry_writer import build_successor_plan, contracts_from_rows
+
+    candidate = artifact.release
+    component = candidate.component_id
+    provided = catalogue.declared_provisions(candidate)
+    required = catalogue.declared_requirements(candidate)
+    need(_DIGEST.fullmatch(request_sha256) is not None
+         and component in {row[0] for row in selected.releases}, "CANDIDATE_CONTRACT_SCOPE")
+    prior_time = next(row[2] for row in selected.members if row[0] == component)
+    plan = build_successor_plan(
+        prior=selected, generation_id="candidate-proof-" + request_sha256,
+        candidate=candidate, provided=provided, required=required, installed_at=prior_time,
+    )
+    all_provided, all_required = contracts_from_rows(plan.contracts)
+    catalogue.require_declared_graph(
+        tuple(ComponentRelease(*row[:5]) for row in plan.releases),
+        all_provided, all_required, catalogue.declared_lane_scope(),
+    )
+    subject = {
+        "schema": 1, "request_sha256": request_sha256,
+        "prior_index_sha256": digest(selected.index),
+        "prepared_receipt_sha256": artifact.receipt_digest,
+        "candidate_release": asdict(candidate),
+        "contracts": [list(row) for row in plan.contracts if row[0] == component],
+        "affected_resolutions": [list(row) for row in plan.resolutions
+                                 if row[0] == component or row[3] == component],
+    }
+    return subject, provided, required
+
+
+def _rehearsal_evidence_file(path: Path, maximum: int) -> bytes:
+    """Read only the existing offline candidate runner's bounded artifacts."""
+    import stat
+
+    info = path.lstat()
+    need(path.resolve() == path and stat.S_ISREG(info.st_mode)
+         and info.st_uid == 107 and info.st_nlink == 1 and not info.st_mode & 0o022
+         and 0 < info.st_size <= maximum, "CANDIDATE_CONTRACT_REHEARSAL_FILE")
+    raw = path.read_bytes()
+    after = path.lstat()
+    need(len(raw) == info.st_size and (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_size,
+        info.st_mtime_ns, info.st_ctime_ns,
+    ) == (
+        after.st_dev, after.st_ino, after.st_mode, after.st_uid, after.st_size,
+        after.st_mtime_ns, after.st_ctime_ns,
+    ), "CANDIDATE_CONTRACT_REHEARSAL_DRIFT")
+    return raw
+
+
+def verify_candidate_contract_rehearsal(
+    subject: dict[str, Any], reference: dict[str, Any], receipt_raw: bytes, log_raw: bytes,
+    *, receipt_path: Path,
+) -> None:
+    """The ordinary C0-C2 receipt alone is not a directed endpoint proof."""
+    need(set(reference) == {"run_id", "receipt_sha256", "log_sha256"}
+         and digest(receipt_raw) == reference["receipt_sha256"]
+         and digest(log_raw) == reference["log_sha256"], "CANDIDATE_CONTRACT_REHEARSAL_HASH")
+    receipt = json.loads(receipt_raw)
+    commit = subject["candidate_release"]["source_commit"]
+    log_path = receipt_path.with_suffix(".preflight.log")
+    need(receipt.get("id") == reference["run_id"]
+         and receipt.get("expected_commit") == commit
+         and receipt.get("candidate_root") == str(receipt_path.parent.parent / commit)
+         and receipt.get("state") == "PASS" and receipt.get("test_cluster_stopped") is True
+         and receipt.get("mode") in (
+             "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+             "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+         )
+         and isinstance(receipt.get("github_tree_inventory_sha256"), str)
+         and _DIGEST.fullmatch(receipt["github_tree_inventory_sha256"]) is not None
+         and receipt.get("preflight_log") == str(log_path)
+         and receipt.get("preflight_log_sha256") == reference["log_sha256"]
+         and all(receipt.get(k) is False for k in (
+             "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+             "exchange_mutation",
+         )), "CANDIDATE_CONTRACT_REHEARSAL_IDENTITY")
+    need(all(token in log_raw for token in (
+        b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
+        b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
+        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
+    )), "CANDIDATE_CONTRACT_REHEARSAL_LEVELS")
+    prefix = b"P90_DIRECTED_CONTRACT_ATTESTATION="
+    records = [line[len(prefix):] for line in log_raw.splitlines() if line.startswith(prefix)]
+    need(len(records) == 1, "CANDIDATE_CONTRACT_ENDPOINT_EVIDENCE_REQUIRED")
+    proof = json.loads(records[0])
+    need(_canonical(proof) == records[0]
+         and set(proof) == {"subject", "cases", "evidence_kind", "runtime_behavior_verified"}
+         and proof["subject"] == subject and proof["evidence_kind"] == "ISOLATED_ENDPOINT_TEST"
+         and proof["runtime_behavior_verified"] is False
+         and isinstance(proof["cases"], list), "CANDIDATE_CONTRACT_ENDPOINT_SUBJECT")
+    expected = {digest(_canonical(["contract", row])) for row in subject["contracts"]}
+    expected.update(digest(_canonical(["resolution", row]))
+                    for row in subject["affected_resolutions"])
+    actual = set()
+    for case in proof["cases"]:
+        need(isinstance(case, dict) and set(case) == {
+            "subject_sha256", "test_case", "evidence", "evidence_sha256", "result",
+        } and case["subject_sha256"] in expected and case["subject_sha256"] not in actual
+             and isinstance(case["test_case"], str) and bool(case["test_case"])
+             and isinstance(case["evidence"], dict) and bool(case["evidence"])
+             and digest(_canonical(case["evidence"])) == case["evidence_sha256"]
+             and case["result"] == "PASS", "CANDIDATE_CONTRACT_ENDPOINT_CASE")
+        actual.add(case["subject_sha256"])
+    need(actual == expected, "CANDIDATE_CONTRACT_ENDPOINT_COVERAGE")
+
+
+def attest_reviewed_candidate(
+    selected: Any, artifact: PreparedRegistryArtifact, catalogue: Any, *,
+    request_sha256: str, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> tuple[ComponentRelease, tuple[Any, ...], tuple[Any, ...]]:
+    """Fixed reviewed proof input; no verdict or test path from a request."""
+    from component_registry_receipts import parse
+
+    subject, provided, required = candidate_contract_subject(
+        selected, artifact, catalogue, request_sha256,
+    )
+    if not subject["contracts"] and not subject["affected_resolutions"]:
+        return attest_contract_neutral_component(selected, artifact, catalogue)
+    path = "operations/infrastructure/component_registry_successor_attestation.json"
+    raw = git_bytes("show", reviewed_main + ":" + path)
+    need(0 < len(raw) <= 1024 * 1024, "CANDIDATE_CONTRACT_REVIEW_BOUNDS")
+    review = parse(raw)
+    need(set(review) == {"subject", "rehearsal"} and review["subject"] == subject
+         and isinstance(review["rehearsal"], dict), "CANDIDATE_CONTRACT_REVIEW_SCOPE")
+    reference = review["rehearsal"]
+    run_id = reference.get("run_id")
+    need(isinstance(run_id, str)
+         and re.fullmatch(r"[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}", run_id) is not None,
+         "CANDIDATE_CONTRACT_REHEARSAL_RUN")
+    parent = Path("/data/cripta/research/testenvs/p90_causal_candidate_865/runs")
+    receipt_path = parent / (run_id + ".json")
+    receipt = _rehearsal_evidence_file(receipt_path, 65536)
+    log = _rehearsal_evidence_file(receipt_path.with_suffix(".preflight.log"), 4*1024*1024)
+    verify_candidate_contract_rehearsal(subject, reference, receipt, log, receipt_path=receipt_path)
+    return artifact.release, provided, required
+
+
 def build_transition_evidence(
     *, adapter: Any, scope: Mapping[str, str], request_sha256: str,
     collect: Callable[[], tuple[PhysicalMember, ...]],
