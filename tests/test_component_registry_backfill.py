@@ -836,9 +836,10 @@ def test_prepared_registry_artifact_rejects_prior_process_drift():
 
 
 def test_neutral_candidate_does_not_inherit_directed_contracts():
+    from component_registry_writer import build_plan
+
     from bybit_workbench import p90_component_contracts as catalogue
     from bybit_workbench.component_compatibility_registry import ActiveSelection
-    from component_registry_writer import build_plan
 
     components = {component for component, _ in catalogue.declared_lane_scope()} | {
         "MARKET_SOURCE", "BYBIT_LATENCY",
