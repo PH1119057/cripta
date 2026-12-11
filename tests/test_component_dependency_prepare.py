@@ -3932,12 +3932,15 @@ def test_native_reused_stop_rollback_adapter(monkeypatch, tmp_path, drift):
     monkeypatch.setattr(host, "_neighbor_unit", lambda unit: proof["neighbors"][unit])
     monkeypatch.setattr(stage, "_native_retention_read", lambda: (source, timer, job))
     monkeypatch.setattr(stage, "_native_db", lambda *a, **k: db)
-    monkeypatch.setattr(stage, "_unit_file", lambda path: b"foreign" if drift == "foreign_binding" else prior)
+    monkeypatch.setattr(
+        stage, "_unit_file", lambda path: b"foreign" if drift == "foreign_binding" else prior,
+    )
     monkeypatch.setattr(host, "_unit", lambda unit: {
         "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
         "FragmentPath": str(owner.unit_path), "DropInPaths": "",
         "WorkingDirectory": "/prior",
-        "ExecStart": "{ path=/bin/python ; argv[]=/bin/python /prior/source.py ; ignore_errors=no ; }",
+        "ExecStart": ("{ path=/bin/python ; argv[]=/bin/python /prior/source.py ; "
+                      "ignore_errors=no ; }"),
     })
     commands = []
 
