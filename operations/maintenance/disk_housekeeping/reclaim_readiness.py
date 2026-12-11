@@ -160,8 +160,15 @@ def prior_restore_evidence(root: Path, now: datetime) -> dict[str, Any]:
             if (parent.resolve(strict=True) != parent or not stat.S_ISDIR(st.st_mode)
                     or st.st_uid != 0 or st.st_mode & 0o022):
                 raise ValueError('RESTORE_RECEIPT_ROOT')
-        stamps = sorted((x.name[8:-5] for x in root.glob('restore-*.json')
-                         if STAMP.fullmatch(x.name[8:-5])), reverse=True)
+        # Historical retired receipts remain audit evidence, not current
+        # restore candidates. Only still-present generation roots can qualify.
+        stamps = sorted({p.name.removeprefix('.candidate-') for p in root.iterdir()
+                         if STAMP.fullmatch(p.name.removeprefix('.candidate-'))
+                         and (p.name.startswith('.candidate-') or STAMP.fullmatch(p.name))
+                         and (root/('restore-'+p.name.removeprefix('.candidate-')+'.json'))
+                         .is_file()
+                         and (root/('files-'+p.name.removeprefix('.candidate-')+'.json'))
+                         .is_file()}, reverse=True)
         if len(stamps) > 64:
             raise ValueError('RESTORE_RECEIPT_INVENTORY')
         if not stamps:
