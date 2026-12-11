@@ -228,7 +228,8 @@ def test_signed_client_uses_common_no_argument_abi(monkeypatch, capsys, modern):
     assert json.loads(capsys.readouterr().out) == expected
 
 
-def test_primary_failure_is_preserved_and_sanitized(tmp_path, capsys):
+def test_primary_failure_is_preserved_and_sanitized(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(J, 'record', lambda p, v: p.write_text(json.dumps(v)))
     rid = 'a'*32
     J.record_primary_failure(tmp_path, rid, 'FROZEN_DIAGNOSTICS',
                              RuntimeError('HEAP_JOB_DIAGNOSTICS'))
