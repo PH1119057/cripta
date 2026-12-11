@@ -252,6 +252,7 @@ def test_exact_worker_collects_fresh_before_dispatch(monkeypatch):
     policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
               'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
     monkeypatch.setattr(B.audit, 'filesystem', lambda _: {})
+    monkeypatch.setattr(B.reclaim_diagnostics, 'volume', lambda _: {})
     monkeypatch.setattr(B.reclaim_cycle, 'request', lambda *args: {'requested': True})
 
     def collect(conn, group, *, expected_role):
@@ -299,3 +300,74 @@ def test_one_time_protected_open_does_not_require_flat():
     a = replace(a, pause_proof_sha256=B.digest(proof))
     with pytest.raises(E.ReclaimBlocked, match='PAUSE_PROTECTION'):
         B.validate_account_safety(a, proof, now)
+
+
+def test_native_selection_preview_never_dispatches(monkeypatch):
+    a = admission()
+    conn = object()
+    cfg = B.audit.load_settings()
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    monkeypatch.setattr(B.audit, 'filesystem', lambda _: {})
+    monkeypatch.setattr(B.reclaim_diagnostics, 'volume', lambda _: {})
+    monkeypatch.setattr(B.reclaim_cycle, 'request',
+                        lambda *args: {'requested': True, 'monitor_status': 'FRESH_ADVISORY'})
+    monkeypatch.setattr(B.reclaim_diagnostics, 'collect',
+                        lambda c, g, **kw: {'group': 'market'} if c is conn else None)
+    monkeypatch.setattr(B.reclaim_cycle, 'select_exact_heap',
+                        lambda *args, **kw: {'status': 'HEAP_GATE_PROVIDER_REQUIRED'})
+    monkeypatch.setattr(B.reclaim_cycle, 'execute_heap_selected',
+                        lambda *args, **kw: pytest.fail('preview reached execution'))
+    assert B.native_heap_selection(conn, a.target, {}, cfg, policy) == {
+        'selection': {'status': 'HEAP_GATE_PROVIDER_REQUIRED'},
+        'monitor_status': 'FRESH_ADVISORY', 'requested': True, 'authorized': False}
+
+
+@pytest.mark.parametrize('drift', [False, True])
+def test_native_selection_supplies_actual_planner_volume_contract(monkeypatch, drift):
+    # The connection-scoped collect() result deliberately lacks the volume
+    # envelope. Do not mock the real request, selector or planner here.
+    cfg = B.audit.load_settings()
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    now = datetime.now(UTC).isoformat()
+    root = {'path': '/', 'total_bytes': 20*S.GIB, 'used_bytes': 16*S.GIB+S.MIB,
+            'available_bytes': 4*S.GIB-S.MIB, 'device': 1}
+    monitor = {'schema_version': 1, 'utc': now, 'mode': 'READ_ONLY_MONITOR',
+               'system_ssd_settings': cfg,
+               'filesystems': [{**root, 'system_policy': {
+                   'authorized': False, 'maintenance_requested': True}}]}
+    events = []
+
+    def volume(path):
+        events.append(path)
+        device = 1 if path == '/' else 2
+        if drift and len(events) > 3 and path == '/':
+            device = 3
+        return {'device': device, 'available_bytes': 4*S.GIB, 'used_bytes': 16*S.GIB}
+
+    def collect(conn, group, *, expected_role):
+        assert group == 'market' and expected_role == 'postgres'
+        events.append('collect')
+        return {'group': group, 'mode': 'READ_ONLY_PHYSICAL_DIAGNOSTICS',
+                'complete': True, 'utc': now, 'finished_utc': now,
+                'wal_bytes': 80*S.MIB, 'active_index_jobs': 0, 'active_vacuum_jobs': 0,
+                'tables': [{'relation': TARGET.relation, 'oid': TARGET.table_oid,
+                            'relfilenode': TARGET.relfilenode, 'complete': True,
+                            'tablespace': 0, 'total_bytes': TARGET.current_bytes,
+                            'heaps': [{'approx_free_bytes': 400*S.MIB}], 'indexes': []}]}
+
+    monkeypatch.setattr(B.audit, 'filesystem', lambda _: root)
+    monkeypatch.setattr(B.reclaim_diagnostics, 'volume', volume)
+    monkeypatch.setattr(B.reclaim_diagnostics, 'collect', collect)
+    result = B.native_heap_selection(object(), TARGET, monitor, cfg, policy)
+    assert events == ['/', '/data/cripta', 'collect', '/', '/data/cripta']
+    assert result['monitor_status'] == 'FRESH_ADVISORY' and not result['authorized']
+    selected = result['selection']
+    if drift:
+        assert selected['status'] == 'EXACT_HEAP_NOT_ELIGIBLE'
+        assert selected['plan_status'] == 'VOLUME_IDENTITY_UNVERIFIED'
+    else:
+        assert selected['status'] == 'HEAP_GATE_PROVIDER_REQUIRED'
+        assert selected['heap_candidate']['relfilenode'] == TARGET.relfilenode
+    assert not selected['authorized']
