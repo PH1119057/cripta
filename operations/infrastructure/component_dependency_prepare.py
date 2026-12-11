@@ -4954,6 +4954,7 @@ def activate_sealed_successor(
     source_check: Callable[[], None], state_root: Path,
     backup_root: Path, lock_path: Path,
     ordinary_compatibility: Callable[[str, str, str], None] | None = None,
+    observer_admission: Callable[..., dict[str, str]] | None = None,
 ) -> str:
     """Activate a receipt-bound sealed successor without a global cutover.
 
@@ -4986,7 +4987,14 @@ def activate_sealed_successor(
         if plan["component"] == "ENTRY_OBSERVER":
             adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
             if plan.get("observer_successor_mode") == "RUNNING":
-                raise RuntimeError("SUCCESSOR_OBSERVER_DIRECTED_HANDOFF_REQUIRED")
+                _need(observer_admission is not None,
+                      "SUCCESSOR_OBSERVER_DIRECTED_HANDOFF_REQUIRED")
+                assert observer_admission is not None
+                return str(adapter.activate_running_locked(
+                    raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                    dependency=dependency, admit=observer_admission,
+                ))
             return str(adapter.activate_recovery_locked(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
@@ -5763,7 +5771,8 @@ def component_status(
 def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path,
-                    compatibility_check: Callable[[str, str, str], None] | None = None) -> str:
+                    compatibility_check: Callable[[str, str, str], None] | None = None,
+                    observer_admission: Callable[..., dict[str, str]] | None = None) -> str:
     """One reviewed group, one lock and immutable dependency proof.
 
     Child scopes remain separate transactions. On interruption, the existing
@@ -5790,6 +5799,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             source_check=source_check, state_root=state_root,
             backup_root=backup_root, lock_path=lock_path,
             **({"ordinary_compatibility": compatibility_check} if compatibility_check else {}),
+            **({"observer_admission": observer_admission} if observer_admission else {}),
         )
     members = _binding_members(raw)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")

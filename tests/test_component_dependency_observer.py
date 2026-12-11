@@ -996,3 +996,102 @@ def test_running_observer_package_uses_exact_git_closure(monkeypatch, fault):
     assert meta["migrations"] == "NONE"
     assert meta["unit_sha256"] == obs.dep.digest(unit)
     assert meta["producer_commit"] == "d"*40
+
+def _running_switch_fixture(previous="c", target="next"):
+    before = dict(source={"source_session_id": "old", "producer_release_commit": "p",
+                          "state": "ACTIVE"}, source_count=1, source_owners=[1],
+                  owners=[], rows=[{**row(), "strategy_id": s,
+                                    "consumer_release_commit": previous}
+                                   for s in sorted(obs._SCOPES)],
+                  transitions=[], registrations="unchanged", bridges="historical")
+    after = copy.deepcopy(before)
+    for item in after["rows"]:
+        item["consumer_release_commit"] = target
+    return before, after
+
+
+@pytest.mark.parametrize("fault", ["none", "legacy", "history", "cursor", "owner", "epoch"])
+def test_running_transfer_readback_preserves_legacy_and_exact_cursor(fault):
+    before, after = _running_switch_fixture()
+    if fault == "legacy":
+        after["registrations"] = "changed"
+    elif fault == "history":
+        after["bridges"] = "new"
+    elif fault == "cursor":
+        after["rows"][0]["frame_index"] += 1
+    elif fault == "owner":
+        after["owners"] = [2]
+    elif fault == "epoch":
+        after["source"]["source_session_id"] = "new"
+    if fault == "none":
+        obs.verify_running_handoff(before, after, previous="c", target="next")
+    else:
+        with pytest.raises(RuntimeError, match="RUNNING_HANDOFF"):
+            obs.verify_running_handoff(before, after, previous="c", target="next")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("interrupt", ["none", "stop", "transfer", "switch", "reload", "start"])
+def test_running_observer_switch_reconciles_without_replaying_side_effects(interrupt, reverse):
+    previous, target = ("next", "c") if reverse else ("c", "next")
+    before, adopted = _running_switch_fixture(previous, target)
+    identity, candidate = {"pid": 12}, {"pid": 13}
+    current = {"process": identity, "db": before, "unit": b"prior", "reload": False}
+    calls, events = [], []
+    live_before = {**before, "owners": [2]}
+
+    def effect(name, **changes):
+        calls.append(name)
+        current.update(changes)
+        if interrupt == name:
+            raise OSError("lost response")
+
+    def capture(commit):
+        assert current["process"] == (candidate if commit == target else identity)
+        return current["process"], {**current["db"], "owners": [2]}
+
+    def record(phase, **details):
+        events.append({"phase": phase, **details})
+
+    def reconcile(expected):
+        assert expected == before and current["db"] == adopted
+
+    args = dict(prefix="RUNNING_ROLLBACK_" if reverse else "RUNNING_", previous=previous,
+                target=target, reference=live_before, prior_process=identity,
+                prior_unit=b"prior", target_unit=b"candidate",
+                guard=lambda: None, capture=capture, stopped=lambda: current["db"],
+                stop=lambda: effect("stop", process=None),
+                transfer=lambda _: effect("transfer", db=adopted), reconcile=reconcile,
+                disk=lambda: current["unit"],
+                switch=lambda: effect("switch", unit=b"candidate", reload=True),
+                reload_needed=lambda: current["reload"],
+                reload=lambda: effect("reload", reload=False), manager=lambda: None,
+                start=lambda: effect("start", process=candidate), record=record)
+    if interrupt != "none":
+        with pytest.raises(OSError):
+            obs._continue_running_switch([], **args)
+    assert obs._continue_running_switch(list(events), **args)[0] == candidate
+    assert calls == ["stop", "transfer", "switch", "reload", "start"]
+    assert len(events) == len(obs._RUNNING_STEPS)
+    assert obs._continue_running_switch(list(events), **args)[0] == candidate
+    assert len(calls) == 5
+
+
+def test_running_observer_directed_admission_checks_both_directions():
+    calls = []
+
+    def admit(**kwargs):
+        calls.append(kwargs)
+        forward = kwargs["direction"] == "FORWARD"
+        return dict(previous_generation="a" if forward else "b",
+                    target_generation="b" if forward else "a",
+                    previous_receipt_sha256=("1" if forward else "2")*64,
+                    target_receipt_sha256=("2" if forward else "1")*64)
+
+    args = dict(key="c"*64, old="a"*40, target="b"*40,
+                manifests={"a"*40: b"old", "b"*40: b"new"}, session="d"*32, producer="e"*40)
+    specs = obs._directed_specs(admit=admit, **args)
+    assert specs["FORWARD"]["previous"] == specs["ROLLBACK"]["target"] == "a"*40
+    assert calls[0]["component"] == calls[1]["component"] == "ENTRY_OBSERVER"
+    with pytest.raises(RuntimeError, match="RUNNING_DIRECTED_ADMISSION"):
+        obs._directed_specs(admit=lambda **_: {}, **args)

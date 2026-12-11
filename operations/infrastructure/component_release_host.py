@@ -1902,6 +1902,7 @@ def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
     compatibility_check: Callable[[str, str, str], None] | None = None,
+    observer_admission: Callable[..., dict[str, str]] | None = None,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
@@ -1912,6 +1913,7 @@ def run_component_release(
             source_check=source_check, state_root=state_root,
             backup_root=backup_root, lock_path=lock_path,
             **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+            **({"observer_admission": observer_admission} if observer_admission else {}),
         ))
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
