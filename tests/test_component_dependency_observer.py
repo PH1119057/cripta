@@ -433,3 +433,286 @@ def test_retained_adoption_branch_never_replays_registration_or_bridge():
                    and n.func.attr in ("_adopt_successor_with_retry", "_write")
                    for item in selection.body for n in ast.walk(item))
     compile(obs._ACTOR_PROBE, "<actor-contract>", "exec")
+
+def retained_fixture():
+    prior, candidate = b"prior", b"candidate"
+    identity = {"pid": 200, "ticks": "10"}
+    forward = [{"phase": p} for p in obs._CUTOVER_FORWARD]
+    forward[4]["process"] = identity
+    rollback = [{"phase": p} for p in obs._CUTOVER_ROLLBACK]
+    rollback[0]["process"] = identity
+    return prior, candidate, identity, forward, rollback
+
+
+@pytest.mark.parametrize("count", range(1, 8))
+def test_retained_observer_forward_each_boundary(count):
+    prior, candidate, identity, full, _ = retained_fixture()
+    rows = full[:count]
+    active = count >= 4
+    disk = candidate if count >= 2 else prior
+    stale = count < 3
+    calls, records = [], []
+
+    def stopped():
+        assert not active
+
+    def running():
+        assert active
+        return identity
+
+    def switch(new):
+        nonlocal disk
+        assert new and not active
+        calls.append("switch")
+        disk = candidate
+
+    def reload():
+        nonlocal stale
+        calls.append("reload")
+        stale = False
+
+    def manager():
+        assert disk == candidate and not stale
+
+    def start():
+        nonlocal active
+        assert not active and disk == candidate and not stale
+        calls.append("start")
+        active = True
+
+    def forbidden():
+        pytest.fail("stopped predecessor must never receive a STOP command")
+
+    assert obs._continue_retained_cutover(
+        rows, new=True, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, stopped=stopped, running=running, stop=forbidden, switch=switch,
+        reload_needed=lambda: stale, reload=reload, manager=manager, start=start,
+        record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+    ) == identity
+    assert calls == (["switch"] if count == 1 else []) + (
+        ["reload"] if count < 3 else []
+    ) + (["start"] if count < 4 else [])
+    obs._retained_cutover_route(rows + records)
+
+
+@pytest.mark.parametrize("count", range(1, 8))
+def test_retained_observer_rollback_never_starts_old_writer(count):
+    prior, candidate, identity, forward, rollback = retained_fixture()
+    rows = rollback[:count]
+    active = count == 1
+    disk = prior if count >= 4 else candidate
+    stale = count < 5
+    calls, records = [], []
+
+    def stopped():
+        assert not active
+
+    def running():
+        assert active
+        return identity
+
+    def stop():
+        nonlocal active
+        assert active
+        calls.append("stop")
+        active = False
+
+    def switch(new):
+        nonlocal disk
+        assert not new and not active
+        calls.append("switch")
+        disk = prior
+
+    def reload():
+        nonlocal stale
+        calls.append("reload")
+        stale = False
+
+    def manager():
+        assert disk == prior and not stale
+
+    def forbidden():
+        pytest.fail("old writer must never restart after adoption")
+
+    assert obs._retained_cutover_route(forward[:5] + rows) == (False, rows)
+    assert obs._continue_retained_cutover(
+        rows, new=False, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, stopped=stopped, running=running, stop=stop, switch=switch,
+        reload_needed=lambda: stale, reload=reload, manager=manager, start=forbidden,
+        record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+    ) is None
+    assert calls == (["stop"] if count == 1 else []) + (
+        ["switch"] if count < 4 else []
+    ) + (["reload"] if count < 5 else [])
+    obs._retained_cutover_route(forward[:5] + rows + records)
+
+
+@pytest.mark.parametrize("written", [True, False])
+@pytest.mark.parametrize("new", [True, False])
+def test_retained_observer_cas_readback(new, written):
+    prior, candidate, identity, forward, rollback = retained_fixture()
+    before, target = (prior, candidate) if new else (candidate, prior)
+    rows = forward[:2] if new else rollback[:4]
+    disk = target if written else before
+    calls = []
+
+    def switch(selected):
+        nonlocal disk
+        assert selected == new and disk == before
+        disk = target
+        calls.append("switch")
+
+    result = obs._continue_retained_cutover(
+        rows, new=new, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, stopped=lambda: None, running=lambda: identity,
+        stop=lambda: pytest.fail("repeat stop"), switch=switch,
+        reload_needed=lambda: True, reload=lambda: calls.append("reload"),
+        manager=lambda: None, start=lambda: calls.append("start"), record=lambda *a, **k: None,
+    )
+    assert result == (identity if new else None)
+    assert calls == ([] if written else ["switch"]) + ["reload"] + (["start"] if new else [])
+
+
+@pytest.mark.parametrize("fault", [
+    "unknown_start", "unknown_stop", "foreign_disk", "unrecorded_binding",
+    "completed_binding_drift", "guard_drift", "manager_drift", "changed_process",
+    "wrong_order", "rollback_wrong_process", "terminal_reload",
+])
+def test_retained_observer_unknown_outcome_or_drift_is_not_a_retry(fault):
+    prior, candidate, identity, forward, rollback = retained_fixture()
+    new = fault not in ("unknown_stop", "rollback_wrong_process", "terminal_reload")
+    count = {"unknown_start": 4, "unknown_stop": 2, "foreign_disk": 2,
+             "unrecorded_binding": 1, "completed_binding_drift": 3,
+             "guard_drift": 1, "manager_drift": 3, "changed_process": 5,
+             "wrong_order": 3, "rollback_wrong_process": 1, "terminal_reload": 7}[fault]
+    rows = (forward if new else rollback)[:count]
+    if fault == "wrong_order":
+        rows[-1] = {"phase": "RECOVERY_START_INTENT"}
+    disk = candidate if (new and count >= 2) or not new else prior
+    if fault == "foreign_disk":
+        disk = b"foreign"
+    elif fault == "unrecorded_binding":
+        disk = candidate
+    elif fault in ("completed_binding_drift", "terminal_reload"):
+        disk = prior
+    calls = []
+
+    def guard():
+        if fault == "guard_drift":
+            raise RuntimeError("neighbor changed")
+
+    def stopped():
+        if fault == "unknown_stop":
+            raise RuntimeError("STOP unknown")
+
+    def running():
+        if fault == "unknown_start":
+            raise RuntimeError("START unknown")
+        return {"pid": 999} if fault in ("changed_process", "rollback_wrong_process") else identity
+
+    def manager():
+        if fault == "manager_drift":
+            raise RuntimeError("manager changed")
+
+    with pytest.raises(RuntimeError):
+        obs._continue_retained_cutover(
+            rows, new=new, prior=prior, candidate=candidate, guard=guard,
+            disk=lambda: disk, stopped=stopped, running=running,
+            stop=lambda: calls.append("stop"), switch=lambda _: calls.append("switch"),
+            reload_needed=lambda: fault == "terminal_reload",
+            reload=lambda: calls.append("reload"), manager=manager,
+            start=lambda: calls.append("start"), record=lambda *a, **k: None,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "no_adopted_record", "serialization_retry", "bad_retry", "wrong_receipt",
+    "wrong_baseline", "wrong_request", "wrong_preparation", "unknown_phase",
+])
+def test_retained_adoption_prefix_proves_exact_receipt_before_cutover(fault):
+    proof = {"request_sha256": "a", "reviewed_main": "b", "prepared_sha256": "c",
+             "receipt_sha256": "d", "baseline": {"rows": ["old"]}}
+    proof_raw = obs.dep.canonical(proof)
+    adopted = obs.dep.canonical({"rows": ["new"]})
+    events = [
+        {"phase": "ADMISSION", "retained_cutover_protocol": 1,
+         "manifest_sha256": obs.dep.digest(proof_raw), "request_sha256": "a",
+         "reviewed_main": "b"},
+        {"phase": "SUCCESSOR_ADOPTION_INTENT",
+         "baseline_sha256": obs.dep.digest(obs.dep.canonical(proof["baseline"]))},
+        {"phase": "SUCCESSOR_ADOPTED", "adopted_sha256": obs.dep.digest(adopted)},
+    ]
+    kwargs = {"proof_raw": proof_raw, "adopted_raw": adopted, "request_sha": "a",
+              "prepared_sha": "c", "receipt_sha": "d"}
+    if fault == "no_adopted_record":
+        events.pop()
+    elif fault in ("serialization_retry", "bad_retry"):
+        events.insert(2, {"phase": "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY", "retry_number": 1,
+                          "reason": (
+                              "COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+                              "COMMIT:SerializationFailure:40001:NONE"
+                              if fault == "serialization_retry" else "unknown commit"
+                          )})
+    elif fault == "wrong_receipt":
+        events[-1]["adopted_sha256"] = "foreign"
+    elif fault == "wrong_baseline":
+        events[1]["baseline_sha256"] = "foreign"
+    elif fault == "wrong_request":
+        kwargs["request_sha"] = "foreign"
+    elif fault == "wrong_preparation":
+        kwargs["prepared_sha"] = "foreign"
+    elif fault == "unknown_phase":
+        events[-1]["phase"] = "SUCCESSOR_ADOPTION_FAILED"
+    if fault in ("none", "no_adopted_record", "serialization_retry"):
+        assert obs._retained_cutover_prefix(events, **kwargs) == []
+    else:
+        with pytest.raises(RuntimeError):
+            obs._retained_cutover_prefix(events, **kwargs)
+
+
+def test_retained_adoption_rollback_requires_proved_candidate_process():
+    _, _, _, forward, rollback = retained_fixture()
+    for count in range(1, 5):
+        with pytest.raises(RuntimeError, match="RETAINED_ROLLBACK_PROCESS"):
+            obs._retained_cutover_route(forward[:count] + rollback[:1])
+    with pytest.raises(RuntimeError, match="RETAINED_ROLLBACK_PROCESS"):
+        obs._retained_cutover_route(forward[:5] + [
+            {**rollback[0], "process": {"pid": 999}},
+        ])
+
+
+def test_retained_protocol_unknown_adoption_never_calls_legacy_admission(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    raw = b"activation"
+    key = obs.dep.digest(raw)
+    journal = tmp_path / ("observer-recovery-" + key + ".jsonl")
+    journal.write_bytes(obs.dep.canonical({
+        "phase": "ADMISSION", "retained_cutover_protocol": 1,
+    }) + b"\n")
+    backup = tmp_path / ("observer-recovery-" + key)
+    backup.mkdir()
+    monkeypatch.setattr(obs.stage, "_successor_request",
+                        lambda _: {"component": "ENTRY_OBSERVER"})
+    monkeypatch.setattr(obs.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(obs.host, "_protected", lambda path, **kw: path.stat())
+    old, retained = Mock(), Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(obs, "_recovery_admission", old)
+    monkeypatch.setattr(obs, "_retained_cutover_locked", retained)
+
+    def run():
+        return obs.activate_recovery_locked(
+            raw, {}, b"prepare", reviewed_main="a"*40, git_bytes=Mock(),
+            source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+            dependency=tmp_path / "dependencies",
+        )
+
+    with pytest.raises(RuntimeError, match="RECOVERY_ADOPTION_OUTCOME_UNKNOWN"):
+        run()
+    retained.assert_not_called()
+    old.assert_not_called()
+    (backup / "adopted.json").write_bytes(b"{}")
+    assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+    retained.assert_called_once()
+    old.assert_not_called()

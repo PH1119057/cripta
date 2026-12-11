@@ -734,9 +734,14 @@ def stopped_recovery_manager(bound: bytes, *, exit_status: str = "42") -> dict[s
 def _recovery_admission(
     raw: bytes, *, prepare_main: str, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
-    already_adopted: bool = False,
+    already_adopted: bool = False, retained_bound: bytes | None = None,
 ) -> dict[str, Any]:
-    """Read-only prior/target admission under the existing release lock."""
+    """Read-only prior/target admission under the existing release lock.
+
+    A retained cutover reconstructs the original binding from its sealed
+    backup, not from the currently selected unit. Live admission is then
+    performed by the versioned cutover reader, never by the adoption child.
+    """
     plan = stage._successor_request(raw)
     need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
     source_check()
@@ -752,7 +757,7 @@ def _recovery_admission(
     prior = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
     root = prior.parent / plan["source_commit"]
     pinned = artifact(previous, prior, dependency, git_bytes, reviewed_main)
-    bound = stage._unit_file(_OWNER.unit_path)
+    bound = stage._unit_file(_OWNER.unit_path) if retained_bound is None else retained_bound
     journal = state_root / ("dependency-bind-" + key + ".jsonl")
     backup = backup_root / ("dependency-bind-" + key)
     info = host._protected(journal)
@@ -768,15 +773,17 @@ def _recovery_admission(
         plan, prior_raw, journal_raw=journal_raw, backup_raw=backup_raw,
         pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
     )
-    manager = stopped_recovery_manager(bound, exit_status="44" if already_adopted else "42")
-    initial = run_probe(dependency, prior, _DB)
-    active_rows({**previous, "source_commit": root.name} if already_adopted else previous,
-                initial, now=time.time(), owner=False)
-    if not already_adopted:
-        preserve(accepted, initial)
-    # The retained-adoption route must separately verify the complete saved
-    # adoption and rollback evidence before any metadata or service change.
-    need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    manager, initial = None, None
+    if retained_bound is None:
+        manager = stopped_recovery_manager(bound, exit_status="44" if already_adopted else "42")
+        initial = run_probe(dependency, prior, _DB)
+        active_rows({**previous, "source_commit": root.name} if already_adopted else previous,
+                    initial, now=time.time(), owner=False)
+        if not already_adopted:
+            preserve(accepted, initial)
+        need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    else:
+        need(already_adopted, "RECOVERY_RETAINED_ADMISSION_SCOPE")
     # The controller's fixed reviewed Observer adapter owns source planning
     # and exact archive rehearsal evidence. No second release controller.
     adapter = host._load_observer_adapter(reviewed_main, git_bytes, state_root)
@@ -1173,6 +1180,503 @@ def recovery_adopted_evidence(
             "candidate_failure": failure}
 
 
+
+_CUTOVER_FORWARD = (
+    "RECOVERY_CUTOVER_ADMITTED", "RECOVERY_BINDING_INTENT", "RECOVERY_RELOAD_INTENT",
+    "RECOVERY_START_INTENT", "RECOVERY_START_PROVEN", "OBSERVER_RECOVERY_STABILITY_PROVEN",
+    "COMPONENT_RUNTIME_ACCEPTED",
+)
+_CUTOVER_ROLLBACK = (
+    "RECOVERY_CUTOVER_FAILED", "RECOVERY_ROLLBACK_STOP_INTENT",
+    "RECOVERY_ROLLBACK_STOP_PROVEN", "RECOVERY_ROLLBACK_BINDING_INTENT",
+    "RECOVERY_ROLLBACK_RELOAD_INTENT", "RECOVERY_ROLLBACK_ADOPTION_RETAINED",
+    "COMPONENT_ROLLBACK_VERIFIED",
+)
+
+
+def _retained_cutover_prefix(
+    events: list[dict[str, Any]], *, proof_raw: bytes, adopted_raw: bytes,
+    request_sha: str, prepared_sha: str, receipt_sha: str,
+) -> list[dict[str, Any]]:
+    """Only a durable, independently validated adoption can select this rail."""
+    proof = json.loads(proof_raw)
+    need(bool(events) and events[0].get("phase") == "ADMISSION"
+         and events[0].get("retained_cutover_protocol") == 1
+         and events[0].get("manifest_sha256") == dep.digest(proof_raw)
+         and events[0].get("request_sha256") == proof["request_sha256"] == request_sha
+         and events[0].get("reviewed_main") == proof["reviewed_main"]
+         and proof["prepared_sha256"] == prepared_sha and proof["receipt_sha256"] == receipt_sha
+         and dep.canonical(json.loads(adopted_raw)) == adopted_raw, "RETAINED_RECEIPT")
+    need(len(events) >= 2 and events[1].get("phase") == "SUCCESSOR_ADOPTION_INTENT"
+         and events[1].get("baseline_sha256") == dep.digest(dep.canonical(proof["baseline"])),
+         "RETAINED_ADOPTION_INTENT")
+    index = 2
+    while (index < len(events)
+           and events[index]["phase"] == "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY"):
+        need(index <= 4 and events[index].get("retry_number") == index - 1
+             and re.fullmatch(
+                 r"COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+                 r"(?:TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|CURSOR_COMPARE|EPOCH|"
+                 r"BASELINE_COMPATIBILITY|REGISTER_BASELINE|REGISTER|BRIDGE|COMMIT):"
+                 r"SerializationFailure:40001:NONE", str(events[index].get("reason")),
+             ) is not None, "RETAINED_ADOPTION_RETRY")
+        index += 1
+    if index == len(events):
+        return []  # adopted.json is durable; independently prove DB before recording receipt
+    need(events[index]["phase"] == "SUCCESSOR_ADOPTED"
+         and events[index].get("adopted_sha256") == dep.digest(adopted_raw),
+         "RETAINED_ADOPTION_RECEIPT")
+    return events[index+1:]
+
+
+def _retained_cutover_route(rows: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    phases = [row["phase"] for row in rows]
+    failures = [i for i, phase in enumerate(phases) if phase == _CUTOVER_ROLLBACK[0]]
+    need(len(failures) <= 1, "RETAINED_WINDOW_FAILURE")
+    cut = failures[0] if failures else len(rows)
+    forward = phases[:cut]
+    need(forward == list(_CUTOVER_FORWARD[:cut]), "RETAINED_WINDOW_ORDER")
+    if not failures:
+        return True, rows
+    need(forward == list(_CUTOVER_FORWARD[:5])
+         and rows[cut].get("process") == rows[4].get("process"),
+         "RETAINED_ROLLBACK_PROCESS")
+    rollback = phases[cut:]
+    need(rollback == list(_CUTOVER_ROLLBACK[:len(rollback)]), "RETAINED_ROLLBACK_ORDER")
+    return False, rows[cut:]
+
+
+def _continue_retained_cutover(
+    rows: list[dict[str, Any]], *, new: bool, prior: bytes, candidate: bytes,
+    guard: Callable[[], None], disk: Callable[[], bytes],
+    stopped: Callable[[], None], running: Callable[[], dict[str, Any]],
+    stop: Callable[[], None], switch: Callable[[bool], None],
+    reload_needed: Callable[[], bool], reload: Callable[[], None],
+    manager: Callable[[], None], start: Callable[[], None], record: Callable[..., None],
+) -> dict[str, Any] | None:
+    """No adoption callback and no start of the predecessor exist on this rail."""
+    phases = [row["phase"] for row in rows]
+    if new:
+        need(bool(rows) and phases == list(_CUTOVER_FORWARD[:len(phases)]),
+             "RETAINED_WINDOW_ORDER")
+        allowed = (prior,) if len(rows) == 1 else (
+            (prior, candidate) if len(rows) == 2 else (candidate,)
+        )
+    else:
+        need(bool(rows) and phases == list(_CUTOVER_ROLLBACK[:len(phases)]),
+             "RETAINED_ROLLBACK_ORDER")
+        allowed = (candidate,) if len(rows) <= 3 else (
+            (prior, candidate) if len(rows) == 4 else (prior,)
+        )
+    guard()
+    need(disk() in allowed, "RETAINED_BINDING_DRIFT")
+    if new:
+        if "RECOVERY_START_INTENT" not in phases:
+            stopped()
+            if "RECOVERY_BINDING_INTENT" not in phases:
+                record("RECOVERY_BINDING_INTENT")
+            stopped()
+            if disk() != candidate:
+                need("RECOVERY_RELOAD_INTENT" not in phases and disk() == prior,
+                     "RETAINED_BINDING_DRIFT")
+                switch(True)
+            need(disk() == candidate, "RETAINED_BINDING_DRIFT")
+            if "RECOVERY_RELOAD_INTENT" not in phases:
+                record("RECOVERY_RELOAD_INTENT")
+            stopped()
+            if reload_needed():
+                reload()
+            stopped()
+            manager()
+            record("RECOVERY_START_INTENT")
+            stopped()
+            manager()
+            start()
+        guard()
+        manager()
+        identity = running()
+        if "RECOVERY_START_PROVEN" in phases:
+            need(rows[4].get("process") == identity, "RETAINED_START_PROCESS_DRIFT")
+        else:
+            record("RECOVERY_START_PROVEN", process=identity)
+        return identity
+    if "RECOVERY_ROLLBACK_STOP_INTENT" not in phases:
+        need(running() == rows[0]["process"], "RETAINED_ROLLBACK_PROCESS")
+        record("RECOVERY_ROLLBACK_STOP_INTENT")
+        stop()
+    stopped()  # unknown STOP is never issued again
+    if "RECOVERY_ROLLBACK_STOP_PROVEN" not in phases:
+        record("RECOVERY_ROLLBACK_STOP_PROVEN")
+    if "RECOVERY_ROLLBACK_BINDING_INTENT" not in phases:
+        record("RECOVERY_ROLLBACK_BINDING_INTENT")
+    stopped()
+    if disk() != prior:
+        need("RECOVERY_ROLLBACK_RELOAD_INTENT" not in phases and disk() == candidate,
+             "RETAINED_BINDING_DRIFT")
+        switch(False)
+    need(disk() == prior, "RETAINED_BINDING_DRIFT")
+    if "RECOVERY_ROLLBACK_RELOAD_INTENT" not in phases:
+        record("RECOVERY_ROLLBACK_RELOAD_INTENT")
+    stopped()
+    if reload_needed():
+        need("RECOVERY_ROLLBACK_ADOPTION_RETAINED" not in phases, "RETAINED_TERMINAL_DRIFT")
+        reload()
+    stopped()
+    manager()
+    return None
+
+
+def _retained_cutover_locked(
+    *, raw: bytes, prepared: bytes, selection: dict[str, Any], reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+    backup_root: Path, dependency: Path, journal: Path, backup: Path,
+    admitted: dict[str, Any] | None = None,
+) -> str:
+    """Continue physical selection from the original, immutable adoption evidence."""
+    def protected_bytes(path: Path, limit: int) -> bytes:
+        info = host._protected(path)
+        need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+             and 0 < info.st_size <= limit, "RETAINED_CHECKPOINT_MODE")
+        return path.read_bytes()
+
+    host._protected(backup, directory=True)
+    journal_raw = protected_bytes(journal, 8 * 1024 * 1024)
+    need(journal_raw.endswith(b"\n"), "RETAINED_JOURNAL_INCOMPLETE")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need(all(isinstance(row, dict) for row in events), "RETAINED_JOURNAL")
+    proof_raw = protected_bytes(backup / "manifest.json", 4 * 1024 * 1024)
+    adopted_raw = protected_bytes(backup / "adopted.json", 4 * 1024 * 1024)
+    proof, adopted = map(json.loads, (proof_raw, adopted_raw))
+    receipt = protected_bytes(backup / "preparation.json", 4096)
+    key = dep.digest(raw)
+    rows = _retained_cutover_prefix(
+        events, proof_raw=proof_raw, adopted_raw=adopted_raw, request_sha=key,
+        prepared_sha=dep.digest(prepared), receipt_sha=dep.digest(receipt),
+    )
+    git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
+    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == raw,
+         "RETAINED_REQUEST_DRIFT")
+    prior_unit = protected_bytes(backup / "prior.service", 16384)
+    if admitted is None:
+        admitted = _recovery_admission(
+            prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            backup_root=backup_root, dependency=dependency, already_adopted=True,
+            retained_bound=prior_unit,
+        )
+    previous, prior, root = admitted["previous"], admitted["prior"], admitted["root"]
+    bound, unit, files, adapter = (
+        admitted["bound"], admitted["unit"], admitted["files"], admitted["adapter"],
+    )
+    bindings = {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt}
+    need(bound == prior_unit, "RETAINED_PRIOR_BINDING")
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    host._protected(receipt_path)
+    need(receipt_path.read_bytes() == receipt, "RETAINED_PREPARATION_DRIFT")
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=unit, prior_pid=0,
+    )
+    adapter._validate_successor_adoption(
+        proof["baseline"], adopted, prior.name, root.name, technical_retained=True,
+        registered_predecessor=prior.name not in {r[0] for r in proof["baseline"]["registrations"]},
+    )
+    need(adopted["owner_count"] == adopted["observer_locks"] == 0
+         and adopted["owner_pids"] == [] and all(v == 0 for v in adopted["financial"].values()),
+         "RETAINED_ADOPTED_OWNER")
+    session, producer, state = adopted["source"]
+    need(producer == previous["producer_commit"] and state == "ACTIVE", "RETAINED_SOURCE")
+    plan = {**previous, "source_commit": root.name}
+    expected_neighbors = set(stage._next_monitor_neighbors(_OWNER))
+    expected_neighbors.add("cripta-gateway-prearm@evidence.service")
+    need(set(proof["neighbors"]) == expected_neighbors, "RETAINED_NEIGHBOR_SCOPE")
+    timing = ReleaseTiming()
+    cutover_files: dict[str, bytes] = {}
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+            events.append({"phase": phase, **details})
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def guard() -> None:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof_raw, {**bindings, **cutover_files})
+        for name, data in {**bindings, **cutover_files}.items():
+            need(protected_bytes(backup / name, 4 * 1024 * 1024) == data,
+                 "RETAINED_CHECKPOINT_DRIFT")
+        need(protected_bytes(backup / "adopted.json", 4 * 1024 * 1024) == adopted_raw
+             and receipt_path.read_bytes() == receipt, "RETAINED_CHECKPOINT_DRIFT")
+        _verify_recovery_artifact(root, files)
+        need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == proof["boot_id"]
+             and host._ctl("show", _UNIT, "--value", "-p", "UnitFileState").strip()
+                 == proof["boot_policy"]
+             and {name: host._neighbor_unit(name) for name in expected_neighbors}
+                 == proof["neighbors"], "RETAINED_NEIGHBOR_OR_BOOT_DRIFT")
+        need(not any(_UNIT in line.split() for line in
+                     host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+             "RETAINED_MANAGER_BUSY")
+        fields = stage._binding_unit(_OWNER)
+        need(fields["FragmentPath"] == str(_OWNER.unit_path)
+             and stage._unit_file(_OWNER.unit_path) in (bound, unit), "RETAINED_UNIT_SCOPE")
+
+    def read_adopted() -> dict[str, Any]:
+        return adapter._db(
+            root, session, include_bridges=True,
+            probe=lambda location, program: run_probe(dependency, location, program),
+        )
+
+    def initial_stopped() -> dict[str, Any]:
+        guard()
+        need(stopped_recovery_manager(bound) == proof["manager"]
+             and stage._binding_status(_OWNER) == proof["prior_status"],
+             "RETAINED_PRIOR_INVOCATION")
+        need(read_adopted() == adopted, "RETAINED_ADOPTED_DB_DRIFT")
+        row = run_probe(dependency, root, _DB)
+        current = active_rows(plan, row, now=time.time(), owner=False)
+        need(sorted(current.values(), key=lambda r: r["strategy_id"]) == adopted["rows"],
+             "RETAINED_ADOPTED_READBACK")
+        return row
+
+    new, window = _retained_cutover_route(rows)
+    if not rows:
+        first_sample = initial_stopped()
+        # The file can outlive a crash before its digest is journaled. Verify
+        # its exact stopped checkpoints against the independently read DB.
+        path = backup / "cutover.json"
+        if os.path.lexists(path):
+            sample_raw = protected_bytes(path, 4 * 1024 * 1024)
+            saved_sample = json.loads(sample_raw)
+            need(saved_sample["owners"] == [] and saved_sample["rows"] == first_sample["rows"],
+                 "RETAINED_CUTOVER_BASELINE")
+            preserve(saved_sample, first_sample)
+        else:
+            sample_raw = dep.canonical(first_sample)
+            host._write(path, sample_raw, 0, 0o600)
+            host._syncdir(backup)
+        if not any(row["phase"] == "SUCCESSOR_ADOPTED" for row in events):
+            record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(adopted_raw))
+        record("RECOVERY_CUTOVER_ADMITTED", snapshot_sha256=dep.digest(sample_raw))
+        rows = window = [events[-1]]
+    sample_raw = protected_bytes(backup / "cutover.json", 4 * 1024 * 1024)
+    need(rows[0].get("snapshot_sha256") == dep.digest(sample_raw), "RETAINED_CUTOVER_RECEIPT")
+    cutover_files["cutover.json"] = sample_raw
+    first_sample = json.loads(sample_raw)
+    need(first_sample["owners"] == [] and first_sample["source"]["source_session_id"] == session
+         and sorted(active_rows(plan, first_sample, now=time.time(), owner=False).values(),
+                    key=lambda r: r["strategy_id"]) == adopted["rows"],
+         "RETAINED_CUTOVER_BASELINE")
+    last = first_sample
+    if not new:
+        failure = window[0]
+        rollback_raw = protected_bytes(backup / "rollback.json", 4 * 1024 * 1024)
+        need(failure.get("snapshot_sha256") == dep.digest(rollback_raw),
+             "RETAINED_ROLLBACK_RECEIPT")
+        cutover_files["rollback.json"] = rollback_raw
+        last = json.loads(rollback_raw)
+        preserve(first_sample, last)
+
+    def read_live() -> dict[str, Any]:
+        nonlocal last
+        guard()
+        identity = loaded(plan, root, dependency, candidate=True)
+        row = run_probe(dependency, root, _DB)
+        current = active_rows(plan, row, now=time.time(), owner=True)
+        need(set(current) == _SCOPES, "RETAINED_OWNER_SCOPE")
+        prove_owner(row["owners"][0], identity["pid"])
+        preserve(last, row)
+        last = row
+        return identity
+
+    def stopped() -> None:
+        guard()
+        fields = stage._binding_unit(_OWNER)
+        need(fields["MainPID"] == "0" and fields["ActiveState"] in ("inactive", "failed"),
+             "RETAINED_STOP_UNKNOWN")
+        if new:
+            raw = host._ctl("show", _UNIT, "-p", "InvocationID", "-p", "ExecMainPID")
+            invocation = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+            need(invocation == {k: proof["manager"][k] for k in ("InvocationID", "ExecMainPID")},
+                 "RETAINED_PRIOR_INVOCATION")
+        row = run_probe(dependency, root, _DB)
+        need(row["owners"] == [], "RETAINED_STOP_OWNER")
+        if new:
+            need(read_adopted() == adopted and row["rows"] == first_sample["rows"],
+                 "RETAINED_ADOPTED_DB_DRIFT")
+            preserve(first_sample, row)
+        else:
+            retained_baseline(last, row)
+
+    def check_loaded(name: str, candidate: bool) -> None:
+        need(name == _UNIT and candidate, "RETAINED_LOADED_SCOPE")
+        try:
+            loaded(plan, root, dependency, candidate=True)
+        except dep.DependencyClosureBlocked as exc:
+            if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                raise
+            raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+
+    io = FullUnitComponentBindings(
+        component="ENTRY_OBSERVER", commit=root.name, prior_commit=prior.name,
+        old=bound, new=unit, previous_running=False, preflight=guard, loaded_check=check_loaded,
+        signed_check=None, neighbor_check=lambda _: guard(), scope_check=guard,
+        dependency_digest=dependency.name, observer_recovery=True,
+    )
+
+    def manager() -> None:
+        guard()
+        io._verify_observer_recovery_manager()
+
+    def start() -> None:
+        stopped()
+        io.start_owned(candidate=True)
+
+    def stop() -> None:
+        need(read_live() == window[0]["process"], "RETAINED_ROLLBACK_PROCESS")
+        io.stop_owned()
+
+    def running() -> dict[str, Any]:
+        # The loaded process can precede its DB advisory owner. Wait only
+        # on this same process; never restart on a pending observation.
+        identity = loaded(plan, root, dependency, candidate=True)
+        deadline = time.monotonic() + timing.startup_seconds
+        while True:
+            need(loaded(plan, root, dependency, candidate=True) == identity,
+                 "RETAINED_START_PROCESS_DRIFT")
+            try:
+                need(read_live() == identity, "RETAINED_START_PROCESS_DRIFT")
+                return identity
+            except RuntimeError as exc:
+                if str(exc) not in {
+                    "COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_FRESHNESS",
+                } or time.monotonic() >= deadline:
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+
+    def continue_window() -> dict[str, Any] | None:
+        io._verify_stop_scope()
+        if new and not any(row["phase"] == "RECOVERY_START_INTENT" for row in window):
+            stopped()
+            _recovery_actor_preflight(dependency, root)
+            socket_preflight()
+        return _continue_retained_cutover(
+            window, new=new, prior=bound, candidate=unit, guard=guard,
+            disk=lambda: stage._unit_file(_OWNER.unit_path), stopped=stopped,
+            running=running, stop=stop,
+            switch=lambda candidate: io.switch(to_candidate=candidate),
+            reload_needed=lambda: stage._binding_unit(_OWNER)["NeedDaemonReload"] == "yes",
+            reload=io.reload, manager=manager, start=start, record=record,
+        )
+
+    if rows[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED":
+        # No restart of an accepted owner. Identity and fresh source-only
+        # behavior are still independently checked, not inherited from CI.
+        identity = read_live()
+        manager()
+        need(rows[-1].get("source_commit") == root.name
+             and rows[-1].get("dependency_digest") == dependency.name
+             and rows[4]["process"] == identity, "RETAINED_TERMINAL_IDENTITY")
+        sample(plan, last, stage._binding_status(_OWNER), started=time.time()-30, now=time.time())
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    def rollback_finish() -> str:
+        retained = [row for row in window if row["phase"] == "RECOVERY_ROLLBACK_ADOPTION_RETAINED"]
+        if retained:
+            need(retained[0].get("adopted_sha256") == dep.digest(adopted_raw),
+                 "RETAINED_ROLLBACK_RECEIPT")
+        else:
+            record("RECOVERY_ROLLBACK_ADOPTION_RETAINED", adopted_sha256=dep.digest(adopted_raw))
+        if window[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED":
+            need(window[-1].get("source_commit") == prior.name
+                 and window[-1].get("dependency_digest") == dependency.name
+                 and window[-1].get("old_writer_started") is False, "RETAINED_ROLLBACK_RECEIPT")
+        else:
+            record("COMPONENT_ROLLBACK_VERIFIED", source_commit=prior.name,
+                   dependency_digest=dependency.name, old_writer_started=False)
+        return "COMPONENT_GENERATION_ROLLED_BACK"
+
+    if not new:
+        continue_window()
+        return rollback_finish()
+    identity = continue_window()
+    assert identity is not None
+    try:
+        # A durable stability receipt can survive a crash before terminal
+        # acceptance. Recheck its process and current history before closing.
+        suffix = [row for row in events if row["phase"] == "OBSERVER_RECOVERY_STABILITY_PROVEN"]
+        if suffix:
+            need(len(suffix) == 1 and suffix[0]["process"] == identity,
+                 "RETAINED_STABILITY_RECEIPT")
+            preserve(suffix[0]["snapshot"], last)
+            sample(plan, last, stage._binding_status(_OWNER),
+                   started=time.time()-30, now=time.time())
+        else:
+            begin = prev = time.monotonic()
+            started = time.time()
+            samples = 0
+            while time.monotonic() - begin < timing.total_seconds:
+                time.sleep(timing.sample_seconds)
+                manager()
+                need(read_live() == identity, "RETAINED_STABILITY_PROCESS")
+                try:
+                    sample(plan, last, stage._binding_status(_OWNER),
+                           started=started, now=time.time())
+                except RuntimeError as exc:
+                    if str(exc) not in {
+                        "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING",
+                        "COMPONENT_DEPENDENCY_OBSERVER_STATUS_STALE",
+                    }:
+                        raise
+                    continue
+                now = time.monotonic()
+                need(now-prev <= timing.max_sample_gap_seconds, "SAMPLE_GAP")
+                prev = now
+                samples += 1
+                if now-begin >= timing.stability_seconds:
+                    before = keyed(first_sample["rows"])
+                    current = active_rows(plan, last, now=time.time(), owner=True)
+                    need(last["source"]["source_session_id"] == session
+                         and all(current[k]["last_publication_id"] >
+                                 before[(session, k)]["last_publication_id"] for k in _SCOPES),
+                         "RECOVERY_NO_PROGRESS")
+                    record("OBSERVER_RECOVERY_STABILITY_PROVEN", seconds=now-begin, samples=samples,
+                           process=identity, snapshot=last, financial_readiness="NOT_CHECKED_HERE")
+                    break
+            else:
+                raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RECOVERY_STABILITY_TIMEOUT")
+        need(read_live() == identity, "RETAINED_FINAL_PROCESS")
+        record("COMPONENT_RUNTIME_ACCEPTED", source_commit=root.name,
+               dependency_digest=dependency.name, neighbors_unchanged=True, trading_effect="NONE")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+    except _JournalUnavailable:
+        raise
+    except Exception as exc:
+        # A proved candidate, not an uncertain START, may be stopped.
+        # Do not roll back a recorded stability proof or a foreign owner.
+        if any(row["phase"] == "OBSERVER_RECOVERY_STABILITY_PROVEN" for row in events):
+            raise
+        need(read_live() == identity, "RETAINED_ROLLBACK_PROCESS")
+        rollback_raw = dep.canonical(last)
+        rollback_path = backup / "rollback.json"
+        if os.path.lexists(rollback_path):
+            need(protected_bytes(rollback_path, 4 * 1024 * 1024) == rollback_raw,
+                 "RETAINED_ROLLBACK_CHECKPOINT_DRIFT")
+        else:
+            host._write(rollback_path, rollback_raw, 0, 0o600)
+            host._syncdir(backup)
+        cutover_files["rollback.json"] = rollback_raw
+        record("RECOVERY_CUTOVER_FAILED", process=identity, reason=type(exc).__name__,
+               snapshot_sha256=dep.digest(rollback_raw))
+        new, window = False, [events[-1]]
+        continue_window()
+        rollback_finish()
+        raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from exc
+
+
 def activate_recovery_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -1193,6 +1697,18 @@ def activate_recovery_locked(
     retry = os.path.lexists(journal) or os.path.lexists(backup)
     need(not retry or (os.path.lexists(journal) and os.path.lexists(backup)),
          "RECOVERY_OUTCOME_RECONCILE_FIRST")
+    if retry:
+        host._protected(journal)
+        need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "RECOVERY_JOURNAL_BOUNDS")
+        first = json.loads(journal.read_bytes().splitlines()[0])
+        if first.get("retained_cutover_protocol") == 1:
+            # Unknown adoption outcome without a durable receipt is fenced.
+            need(os.path.lexists(backup / "adopted.json"), "RECOVERY_ADOPTION_OUTCOME_UNKNOWN")
+            return _retained_cutover_locked(
+                raw=raw, prepared=prepared, selection=selection, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+                backup_root=backup_root, dependency=dependency, journal=journal, backup=backup,
+            )
     resume = retry and os.path.lexists(backup / "adopted.json")
     admitted = _recovery_admission(
         prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
@@ -1262,10 +1778,19 @@ def activate_recovery_locked(
         need({name: host._neighbor_unit(name) for name in neighbors} == expected, "NEIGHBOR_DRIFT")
 
     bindings = {"prior.service": bound, "candidate.service": unit}
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if not retry else ""
     proof = dep.canonical({"request_sha256": key, "prepared_sha256": dep.digest(prepared),
                            "reviewed_main": reviewed_main, "receipt_sha256": dep.digest(receipt),
                            "baseline": baseline, "neighbors": neighbors, "reason": reason,
-                           "manager": manager, "rollback_reference": reference})
+                           "manager": manager, "rollback_reference": reference,
+                           **({"boot_id": boot_id,
+                               "boot_policy": host._ctl(
+                                   "show", _UNIT, "--value", "-p", "UnitFileState",
+                               ).strip(), "prior_status": old_status} if not retry else {})})
+    if not retry:
+        need(json.loads(proof)["boot_policy"] in (
+            "enabled", "enabled-runtime", "disabled", "static", "indirect",
+        ), "RECOVERY_BOOT_POLICY")
     retry_evidence = None
     adopted_evidence = None
     if resume:
@@ -1313,8 +1838,8 @@ def activate_recovery_locked(
         host._syncdir(backup)
         host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
         host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
-                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main}) + b"\n",
-                    0, 0o600)
+                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main,
+                    "retained_cutover_protocol": 1}) + b"\n", 0, 0o600)
         host._syncdir(state_root)
 
     def record(phase: str, **details: Any) -> None:
@@ -1325,6 +1850,9 @@ def activate_recovery_locked(
 
     def recheck(*, directory_mode: int = 0o550) -> None:
         source_check()
+        if not retry:
+            need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == boot_id,
+                 "RECOVERY_BOOT_DRIFT")
         actuator._verify_stop_scope()
         need(stopped_recovery_manager(bound, exit_status="44" if resume else "42") == manager
              and stage._binding_status(_OWNER) == old_status, "RECOVERY_PRIOR_DRIFT")
@@ -1483,6 +2011,13 @@ def activate_recovery_locked(
         host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
         host._syncdir(backup)
         record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(dep.canonical(adopted)))
+    if not retry:
+        return _retained_cutover_locked(
+            raw=raw, prepared=prepared, selection=selection, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            backup_root=backup_root, dependency=dependency, journal=journal, backup=backup,
+            admitted=admitted,
+        )
     last = run_probe(dependency, root, _DB)
     current = active_rows(candidate_plan, last, now=time.time(), owner=False)
     need(list(sorted(current.values(), key=lambda r: r["strategy_id"])) == adopted["rows"],
