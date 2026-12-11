@@ -61,6 +61,71 @@ def test_candidate_preserves_old_backups_and_does_not_authorize_rotation(tmp_pat
         B.prepare_candidate(root, config, names, fake_capture, stamp=STAMP)
 
 
+
+def test_publication_evidence_binds_fresh_capture_and_both_restores(tmp_path):
+    from datetime import UTC, datetime, timedelta
+    import hashlib
+
+    root, config, names = fixture(tmp_path)
+    started = datetime.now(UTC).replace(microsecond=0)
+    stamp = started.strftime('%Y%m%dT%H%M%SZ')
+    candidate = B.prepare_candidate(root, config, names, fake_capture, stamp=stamp)
+    now = datetime.now(UTC)
+    archive = B.verify_recorded_candidate(candidate, names)['files']
+    db = {'status': 'DATABASE_RESTORE_VERIFIED', 'candidate_origin': 'FRESH_CAPTURE',
+          'generation': candidate.name, 'archive': archive, 'restart': 'PASS',
+          'scratch_cleanup': 'PASS', 'production_write': False,
+          'rotation_authorized': False, 'full_server_restore': False,
+          'catalog_sha256': 'a'*64, 'roles_sha256': 'b'*64,
+          'tables': {'runtime.fixture': {'rows': 1, 'sum256': 'c'*64,
+                                         'sum_square256': 'd'*64}},
+          'verified_at': now.isoformat()}
+    raw = json.dumps(db).encode()
+    project = {'files': 1, 'content_readback': 'PASS', 'metadata': 'PASS',
+               'tree_sha256': 'e'*64, 'links_followed': False}
+    files = {'status': 'ARCHIVE_FILE_RESTORE_VERIFIED',
+             'generation': candidate.name, 'archive': archive,
+             'database_receipt_sha256': hashlib.sha256(raw).hexdigest(),
+             'release': 'f'*40, 'request_id': '1'*32, 'request_sha256': '2'*64,
+             'scratch_cleanup': 'PASS', 'rotation_authorized': False,
+             'full_server_restore': False, 'restored_code_executed': False,
+             'project': project,
+             'configuration': {**project, 'files': len(names), 'symlinks': 0},
+             'verified_at': now.isoformat()}
+
+    def check(db_raw=raw, file_proof=None, **kwargs):
+        args = {'release': 'f'*40, 'request_id': '1'*32, 'request_sha256': '2'*64,
+                'started_at': started, 'now': now}
+        args.update(kwargs)
+        return B.publication_evidence(
+            candidate, names, database_raw=db_raw,
+            files_raw=json.dumps(files if file_proof is None else file_proof).encode(),
+            **args)
+
+    result = check()
+    assert result['status'] == 'PUBLICATION_EVIDENCE_VERIFIED'
+    assert result['publication_authorized'] is result['rotation_authorized'] is False
+    assert result['table_count'] == 1 and result['configuration_count'] == len(names)
+    for field, value in (('candidate_origin', 'REUSED_VERIFIED_BYTES'),
+                         ('restart', 'FAIL'), ('production_write', True)):
+        changed = json.dumps({**db, field: value}).encode()
+        with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_DATABASE_PROOF'):
+            check(db_raw=changed)
+    for field, value in (('database_receipt_sha256', '0'*64), ('release', '0'*40),
+                         ('request_sha256', '0'*64), ('restored_code_executed', True)):
+        with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_FILE_PROOF'):
+            check(file_proof={**files, field: value})
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_STALE_CAPTURE'):
+        check(started_at=started+timedelta(seconds=1), now=now+timedelta(seconds=2))
+    with pytest.raises(RuntimeError, match='BACKUP_PUBLICATION_CONFIG_COVERAGE'):
+        check(file_proof={**files, 'configuration': {**project, 'files': 1, 'symlinks': 0}})
+    (candidate/'globals.sql').write_bytes(b'drift')
+    with pytest.raises(RuntimeError, match='BACKUP_RECEIPT_MISMATCH'):
+        check()
+    assert len(list(root.glob('20*'))) == 2
+    assert all((d/'protected').read_bytes() == b'old generation' for d in root.glob('20*'))
+
+
 @pytest.mark.parametrize('missing', [
     SUB, 'etc/postgresql/16/main/postgresql.conf',
     'etc/systemd/system/cripta-state-retention.service',
