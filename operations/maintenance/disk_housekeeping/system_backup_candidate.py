@@ -189,8 +189,80 @@ def run_capture(args: list[str], destination: Path, *, deadline: float,
         space_check()
 
 
+
+# Exact project roots for the reviewed automatic backup. No whole component
+# store, source history, report store, arbitrary filesystem, or wildcard.
+PROJECT_SOURCE = frozenset({
+    'operations', 'src', 'production', 'config', 'docs', 'scripts', 'tests',
+    '.github', 'research/server', 'README.md', 'AGENTS.md', 'pyproject.toml',
+    'uv.lock', '.python-version', '.gitignore', '.gitattributes',
+})
+PROJECT_FIXED = frozenset({
+    'srv/cripta/runtime/current', 'srv/cripta/dashboard-ui/current',
+    'srv/cripta/source_checkout/operations', 'srv/cripta/source_checkout/src',
+    'srv/cripta/source_checkout/config', 'srv/cripta/source_checkout/pyproject.toml',
+})
+PROJECT_RELEASE = re.compile(
+    r'srv/cripta/(?:runtime|dashboard-ui|components/[a-z0-9_]+)/releases/[0-9a-f]{40}')
+PROJECT_DEPENDENCY = re.compile(r'srv/cripta/components/dependencies/[0-9a-f]{64}')
+PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
+
+
+def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
+    need(isinstance(paths, list) and 0 < len(paths) <= 512
+         and all(isinstance(n, str) for n in paths)
+         and len(set(paths)) == len(paths), 'BACKUP_PROJECT_INVENTORY')
+    for name in paths:
+        need(name == Path(name).as_posix() and not name.startswith('/')
+             and all(p not in ('..', '.') for p in Path(name).parts)
+             and '\\x00' not in name
+             and (name in PROJECT_FIXED or PROJECT_RELEASE.fullmatch(name) is not None
+                  or PROJECT_DEPENDENCY.fullmatch(name) is not None
+                  or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
+                      'srv/cripta/source_checkout/') in PROJECT_SOURCE)
+                  or PROJECT_REPORT.fullmatch(name) is not None),
+             'BACKUP_PROJECT_PATH')
+    need(PROJECT_FIXED <= set(paths)
+         and any(PROJECT_DEPENDENCY.fullmatch(n) for n in paths)
+         and any(n.startswith('srv/cripta/components/') and PROJECT_RELEASE.fullmatch(n)
+                 for n in paths), 'BACKUP_PROJECT_REQUIRED_MISSING')
+    need(not any(b.startswith(a+'/') for a in paths for b in paths if a != b),
+         'BACKUP_PROJECT_OVERLAP')
+    return tuple(sorted(paths))
+
+
+def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] | str]:
+    """Check named source identities and current-link closure, without following
+    a link to an unlisted archive root. Root-reviewed policy owns report scope.
+    """
+    names = checked_project_inventory(paths)
+    out: dict[str, tuple[int, ...] | str] = {}
+    for name in names:
+        path = root/name
+        st = path.lstat()
+        need(path.parent.resolve(strict=True) == path.parent, 'BACKUP_PROJECT_PARENT_LINK')
+        if name in ('srv/cripta/runtime/current', 'srv/cripta/dashboard-ui/current'):
+            need(stat.S_ISLNK(st.st_mode), 'BACKUP_PROJECT_CURRENT_LINK')
+            target = path.resolve(strict=True)
+            expected = name.removesuffix('/current')+'/releases/'
+            relative = target.relative_to(root).as_posix()
+            need(relative.startswith(expected) and relative in names
+                 and PROJECT_RELEASE.fullmatch(relative) is not None,
+                 'BACKUP_PROJECT_CURRENT_CLOSURE')
+            out[name] = os.readlink(path)
+        else:
+            need(path.resolve(strict=True) == path
+                 and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),
+                 'BACKUP_PROJECT_SOURCE_IDENTITY')
+            # A directory's mtime may legitimately change while services run.
+            # Bind the directory identity; file capture and restore check bytes.
+            out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    return out
+
+
 def production_capture(candidate: Path, *, deadline: float, reserve: int,
-                       space_check: Callable[[], None] | None = None) -> None:
+                       space_check: Callable[[], None] | None = None,
+                       project_paths: list[str] | None = None) -> None:
     """Called by an authorized native job, never by the advisory monitor."""
     actual = candidate.resolve(strict=True)
     need(os.geteuid() == os.getegid() == 0 and candidate.parent == Path('/proc/self/fd')
@@ -209,12 +281,20 @@ def production_capture(candidate: Path, *, deadline: float, reserve: int,
     run_capture([*prefix, str(PG/'pg_dumpall'), *target, '--globals-only'],
                 candidate/'globals.sql', deadline=deadline, reserve=reserve,
                 space_check=space_check)
-    run_capture(['/usr/bin/tar', '--create', '--gzip', '--file=-', '--directory=/',
-                 '--exclude=*/cripta_project_trading_3d_202608*.zip',
-                 '--exclude=*/аналитика_сигналов_72_часа_202609*.zip',
-                 'srv/cripta', 'srv/cripta-share/reports'],
+    if project_paths is None:
+        # Preserve the explicit historical rehearsal, not the scheduled path.
+        args = ['--exclude=*/cripta_project_trading_3d_202608*.zip',
+                '--exclude=*/аналитика_сигналов_72_часа_202609*.zip',
+                'srv/cripta', 'srv/cripta-share/reports']
+    else:
+        before = project_snapshot(Path('/'), project_paths)
+        args = ['--hard-dereference', '--', *checked_project_inventory(project_paths)]
+    run_capture(['/usr/bin/tar', '--create', '--gzip', '--file=-', '--directory=/', *args],
                 candidate/'project.tar.gz', deadline=deadline, reserve=reserve,
                 space_check=space_check)
+    if project_paths is not None:
+        need(project_snapshot(Path('/'), project_paths) == before,
+             'BACKUP_PROJECT_SOURCE_DRIFT')
 
 
 def file_receipt(path: Path, *, deadline: float | None = None) -> dict[str, Any]:
