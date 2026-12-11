@@ -47,6 +47,10 @@ class Backend:
         self.calls.append(("observe", generation_id))
         return RegistryObservation(None, None, ())
 
+    def active_plan(self, expected):
+        self.calls.append(("active_plan", expected))
+        return plan()
+
     def prepare(self, candidate, previous):
         self.calls.append(("prepare", candidate, previous))
         return "PREPARED"
@@ -64,11 +68,12 @@ def test_peer_round_trip_uses_only_fixed_typed_operations():
     candidate = plan()
     assert decode_plan(wire_plan(candidate)) == candidate
     assert client.observe("g1") == RegistryObservation(None, None, ())
+    assert client.active_plan(candidate.index) == candidate
     assert client.prepare(candidate, None) == "PREPARED"
     client.verify_candidate(candidate, None)
     client.activate(candidate, None)
     assert backend.calls == [
-        ("observe", "g1"), ("prepare", candidate, None),
+        ("observe", "g1"), ("active_plan", candidate.index), ("prepare", candidate, None),
         ("verify", candidate, None), ("activate", candidate, None),
     ]
 
@@ -141,3 +146,17 @@ def test_verified_child_program_has_exact_module_closure():
     assert reply["code"] in (
         "COMPONENT_REGISTRY_PEER_OS_ACTOR", "DB_OR_TRANSPORT_OUTCOME_UNVERIFIED",
     )
+
+
+def test_active_plan_rejects_extra_fields_and_foreign_reply():
+    backend = Backend()
+    candidate = plan()
+    with pytest.raises(RegistryWriteBlocked, match="REQUEST_SCOPE"):
+        serve_request(canonical({"schema": 1, "op": "ACTIVE_PLAN",
+                                 "expected_index": receipts.parse(candidate.index),
+                                 "sql": "foreign"}), backend)
+    assert backend.calls == []
+    foreign = receipts.parse(candidate.index)
+    foreign["generation_id"] = "foreign"
+    with pytest.raises(RegistryWriteBlocked, match="ACTIVE_PLAN_DRIFT"):
+        RegistryPeer(lambda raw: serve_request(raw, backend)).active_plan(canonical(foreign))

@@ -1418,3 +1418,63 @@ def test_registry_successor_permanent_lock_route_pg16(
         assert writer.receipts.pending() is None
     with lock.open("rb") as fd:
         fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_selected_graph_readback_and_scoped_successor_pg16(registry_writer):
+    from datetime import UTC, datetime
+
+    from component_registry_peer import RegistryPeer, serve_request
+    from component_registry_writer import RegistryWriteBlocked, build_successor_plan
+
+    from bybit_workbench.component_compatibility_registry import (
+        ComponentRelease,
+        ContractVersion,
+        ProvidedContract,
+    )
+
+    writer = registry_writer
+    database = writer.database
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    with pytest.raises(RegistryWriteBlocked, match="SELECTED_GRAPH_UNAVAILABLE"):
+        writer.selected_plan()
+    first = registry_plan("selected-g1")
+    writer.prepare(first)
+    writer.begin_activation(first)
+    writer.activate(first, verified_physical_index=first.index)
+    selected = writer.selected_plan()
+    assert selected == first
+    source = ComponentRelease("provider", "c", "c"*40, "c"*64, "c"*64)
+    contract = ProvidedContract("provider", "c", "facts", ContractVersion(1, 0, 0), "1"*64)
+    candidate = build_successor_plan(
+        prior=selected, generation_id="selected-g2", candidate=source,
+        provided=(contract,), required=(), installed_at=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    assert candidate == registry_plan("selected-g2", "selected-g1", "c")
+    with pytest.raises(RegistryWriteBlocked, match="REQUIRED_INPUT_BLOCKED"):
+        build_successor_plan(
+            prior=selected, generation_id="blocked-g2", candidate=source,
+            provided=(), required=(), installed_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+    with pytest.raises(RegistryWriteBlocked, match="SUCCESSOR_SCOPE"):
+        build_successor_plan(
+            prior=selected, generation_id="foreign-g2", candidate=source,
+            provided=(ProvidedContract("consumer", "b", "facts",
+                                       ContractVersion(1, 0, 0), "1"*64),),
+            required=(), installed_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+    assert writer.selected_plan() == first
+    writer.prepare(candidate)
+    writer.begin_activation(candidate)
+    with pytest.raises(RegistryWriteBlocked, match="SELECTED_GRAPH_UNAVAILABLE"):
+        writer.selected_plan()
+    writer.activate(candidate, verified_physical_index=candidate.index)
+    assert writer.selected_plan() == candidate
+    with pytest.raises(RegistryWriteBlocked, match="ACTIVE_GRAPH_DRIFT"):
+        database.active_plan(first.index)
+    with database._transaction() as db:
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.deployment_generation"
+        ).fetchone() == (2,)
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.compatibility_event"
+        ).fetchone() == (4,)

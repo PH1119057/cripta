@@ -42,7 +42,7 @@ _MODULES = (
 )
 _MAX_REQUEST = 4 * 1024 * 1024
 _CODE = re.compile(r"[A-Z0-9_]{1,120}\Z")
-_ACTIONS = frozenset({"OBSERVE", "PREPARE", "VERIFY", "ACTIVATE"})
+_ACTIONS = frozenset({"OBSERVE", "ACTIVE_PLAN", "PREPARE", "VERIFY", "ACTIVATE"})
 
 
 def _need(ok: bool, code: str) -> None:
@@ -133,6 +133,10 @@ def serve_request(raw: bytes, database: RegistryBackend) -> bytes:
             "candidate": observation.candidate,
             "activation_evidence": observation.activation_evidence,
         }
+    elif op == "ACTIVE_PLAN":
+        _need(set(request) == {"schema", "op", "expected_index"}
+              and isinstance(request["expected_index"], dict), "REQUEST_SCOPE")
+        result = wire_plan(database.active_plan(canonical(request["expected_index"])))
     else:
         _need(set(request) == {"schema", "op", "plan", "previous_index"}, "REQUEST_SCOPE")
         plan = decode_plan(request["plan"])
@@ -186,6 +190,11 @@ class RegistryPeer:
         return RegistryObservation(canonical(active) if active is not None else None,
                                    tuple(candidate) if candidate is not None else None,
                                    tuple(evidence))
+
+    def active_plan(self, expected: bytes) -> RegistryPlan:
+        plan = decode_plan(self._call("ACTIVE_PLAN", expected_index=parse(expected)))
+        _need(plan.index == expected, "ACTIVE_PLAN_DRIFT")
+        return plan
 
     def _plan(self, op: str, plan: RegistryPlan, previous: bytes | None) -> Any:
         return self._call(op, plan=wire_plan(plan),

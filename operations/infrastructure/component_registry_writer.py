@@ -20,6 +20,8 @@ from typing import Any, Protocol
 from bybit_workbench.component_compatibility_registry import (
     ActiveSelection,
     ComponentRelease,
+    ContractRange,
+    ContractVersion,
     ProvidedContract,
     RequiredContract,
     ResolutionState,
@@ -157,6 +159,65 @@ def build_plan(
     )
 
 
+def contracts_from_rows(
+    rows: tuple[tuple[Any, ...], ...],
+) -> tuple[tuple[ProvidedContract, ...], tuple[RequiredContract, ...]]:
+    """Decode normalized contract rows without assigning new semantic meaning."""
+    provided, required = [], []
+    for row in rows:
+        _need(len(row) == 11, "CONTRACT_ROW")
+        if row[3] == "PROVIDES":
+            provided.append(ProvidedContract(
+                row[0], row[1], row[4], ContractVersion.parse(row[5]), row[9],
+            ))
+        elif row[3] == "REQUIRES":
+            required.append(RequiredContract(
+                row[0], row[1], row[2], row[8], row[4],
+                ContractRange(ContractVersion.parse(row[6]),
+                              ContractVersion.parse(row[7])), row[9], row[10],
+            ))
+        else:
+            raise RegistryWriteBlocked("COMPONENT_REGISTRY_WRITER_CONTRACT_DIRECTION")
+    return tuple(provided), tuple(required)
+
+
+def build_successor_plan(
+    *, prior: RegistryPlan, generation_id: str, candidate: ComponentRelease,
+    provided: tuple[ProvidedContract, ...], required: tuple[RequiredContract, ...],
+    installed_at: datetime,
+) -> RegistryPlan:
+    """Replace one independently attested release, preserving all other contracts.
+
+    The supplied candidate contracts require separate endpoint review; no
+    inference from a commit, prior release, declaration or shared dependency.
+    """
+    old = {row[0]: ComponentRelease(*row[:5]) for row in prior.releases}
+    component = candidate.component_id
+    _need(component in old and old[component] != candidate
+          and old[component].release_id != candidate.release_id
+          and all((c.component_id, c.release_id) == (component, candidate.release_id)
+                  for c in (*provided, *required)), "SUCCESSOR_SCOPE")
+    keep_p, keep_r = contracts_from_rows(tuple(row for row in prior.contracts
+                                               if row[0] != component))
+    old[component] = candidate
+    times = {row[0]: row[2] for row in prior.members}
+    times[component] = installed_at
+    plan = build_plan(
+        generation_id=generation_id, previous_generation=prior.generation_id,
+        selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                       for release in old.values()),
+        provided=(*keep_p, *provided), required=(*keep_r, *required), installed_at=times,
+    )
+    _need(tuple(row for row in plan.releases if row[0] != component)
+          == tuple(row for row in prior.releases if row[0] != component)
+          and tuple(row for row in plan.contracts if row[0] != component)
+          == tuple(row for row in prior.contracts if row[0] != component),
+          "SUCCESSOR_UNCHANGED_CONTRACT")
+    _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
+              for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
+    return plan
+
+
 @dataclass(frozen=True, slots=True)
 class RegistryObservation:
     active: bytes | None
@@ -168,6 +229,7 @@ class RegistryBackend(Protocol):
     """Fixed typed operations; never arbitrary SQL from the root controller."""
 
     def observe(self, generation_id: str) -> RegistryObservation: ...
+    def active_plan(self, expected: bytes) -> RegistryPlan: ...
     def prepare(self, plan: RegistryPlan, previous: bytes | None) -> str: ...
     def verify_candidate(self, plan: RegistryPlan, previous: bytes | None) -> None: ...
     def activate(self, plan: RegistryPlan, previous: bytes | None) -> None: ...
@@ -268,6 +330,9 @@ class RegistryDatabase:
     def _verify_prepared(self, db: Any, plan: RegistryPlan) -> None:
         _need(self._generation(db, plan.generation_id)
               == ("PREPARED", plan.previous_generation, plan.rollback_of), "PREPARED_IDENTITY")
+        self._verify_generation_rows(db, plan)
+
+    def _verify_generation_rows(self, db: Any, plan: RegistryPlan) -> None:
         for row in plan.releases:
             self._verify_release(db, row, plan.contracts)
         actual = db.execute(
@@ -390,6 +455,47 @@ class RegistryDatabase:
             _need(self._active_index(db) == plan.index, "ACTIVE_GRAPH_DRIFT")
             self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE")
 
+    def active_plan(self, expected: bytes) -> RegistryPlan:
+        """Reconstruct the actual selected graph from normalized DB rows.
+
+        Fixed SELECTs under the existing registry transaction/actor; no
+        new generation or DML. The expected index comes from sealed receipts.
+        """
+        with self._transaction() as db:
+            _need(self._active_index(db) == expected, "ACTIVE_GRAPH_DRIFT")
+            generation = parse(expected)["generation_id"]
+            state = self._generation(db, generation)
+            _need(state is not None and state[0] == "ACTIVE", "ACTIVE_GRAPH_STATE")
+            assert state is not None
+            members = db.execute(
+                "SELECT " + _MEMBER_COLUMNS + " FROM "
+                "component_registry.deployment_generation_component WHERE generation_id=%s",
+                (generation,),
+            ).fetchall()
+            releases, contracts = [], []
+            for component, release_id, _, _ in members:
+                row = db.execute(
+                    "SELECT " + _RELEASE_COLUMNS + " FROM component_registry.component_release "
+                    "WHERE component_id=%s AND release_id=%s", (component, release_id),
+                ).fetchone()
+                _need(row is not None, "ACTIVE_RELEASE_MISSING")
+                releases.append(ComponentRelease(*row[:5]))
+                contracts.extend(db.execute(
+                    "SELECT " + _CONTRACT_COLUMNS + " FROM component_registry.component_contract "
+                    "WHERE component_id=%s AND release_id=%s", (component, release_id),
+                ).fetchall())
+            provided, required = contracts_from_rows(tuple(contracts))
+            plan = build_plan(
+                generation_id=generation, previous_generation=state[1], rollback_of=state[2],
+                selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases),
+                provided=provided, required=required,
+                installed_at={row[0]: row[2] for row in members},
+            )
+            _need(plan.index == expected, "ACTIVE_GRAPH_DERIVATION")
+            self._verify_generation_rows(db, plan)
+            self._event(db, plan, "ROLLBACK" if plan.rollback_of else "ACTIVATE", verify_only=True)
+            return plan
+
     def observe(self, generation_id: str) -> RegistryObservation:
         with self._transaction() as db:
             active = self._active_index(db)
@@ -415,6 +521,23 @@ class RegistryWriter:
     def __init__(self, database: RegistryBackend, receipts: ReceiptDirectory):
         self.database = database
         self.receipts = receipts
+
+    def selected_plan(self) -> RegistryPlan:
+        """Read the selected DB graph and independently compare every sealed receipt."""
+        store = self.receipts
+        prior = store.active()
+        _need(prior is not None and store.pending() is None, "SELECTED_GRAPH_UNAVAILABLE")
+        assert prior is not None
+        store.verify_index(prior)
+        plan = self.database.active_plan(prior)
+        _need(plan.index == prior, "SELECTED_GRAPH_DRIFT")
+        index = parse(prior)
+        for component, raw in plan.receipts:
+            member = index["members"][component]
+            _need(canonical(store._pending_member(index, component, member["release"])) == raw,
+                  "SELECTED_RECEIPT_DRIFT")
+        _need(store.active() == prior and store.pending() is None, "SELECTED_GRAPH_DRIFT")
+        return plan
 
     def _previous(self, plan: RegistryPlan) -> bytes | None:
         active = self.database.observe(plan.generation_id).active
