@@ -1898,11 +1898,74 @@ def _load_dependency_prepare(
     return sys.modules[names[-1]]
 
 
+def _run_registry_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    evidence: Callable[..., Any], actuate: Callable[..., str],
+) -> str:
+    """Fixed integration under the actuator's existing lock.
+
+    Trusted controller code independently attests the reviewed graph and
+    physical readback. The request cannot substitute a plan or a writer.
+    """
+    source_check()
+    receipt_path = state_root / ("successor-" + _hash(prepared) + ".json")
+    info = _protected(receipt_path)
+    _need(0 < info.st_size <= 4096, "REGISTRY_SUCCESSOR_RECEIPT_BOUNDS")
+    receipt_raw = receipt_path.read_bytes()
+    receipt = json.loads(receipt_raw)
+    _need(_hash(receipt_raw) == selection["prepare_receipt_sha256"]
+          and receipt.get("state") == "SEALED_SUCCESSOR_PREPARED"
+          and receipt.get("request_sha256") == _hash(prepared)
+          and receipt.get("component") == plan["component"]
+          and receipt.get("source_commit") == plan["source_commit"]
+          and receipt.get("prior_manifest_sha256") == plan["prior_manifest_sha256"]
+          and receipt.get("dependency_digest") == plan["dependency_digest"]
+          and receipt.get("activation_authority") is False
+          and receipt.get("runtime_behavior_verified") is False
+          and isinstance(receipt.get("manifest_sha256"), str)
+          and _DIGEST.fullmatch(receipt["manifest_sha256"]) is not None,
+          "REGISTRY_SUCCESSOR_RECEIPT")
+    scope = {k: plan[k] for k in ("component", "baseline_commit", "source_commit",
+                                  "prior_manifest_sha256", "dependency_digest")}
+    scope["manifest_sha256"] = receipt["manifest_sha256"]
+    adapter = _load_registry_writer(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    key = _hash(raw)
+    candidate, readback = evidence(
+        adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
+        git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+        backup_root=backup_root, lock_path=lock_path, lock_fd=lock_fd,
+    )
+
+    def guard() -> None:
+        source_check()
+        held, current = os.fstat(lock_fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+              and receipt_path.read_bytes() == receipt_raw, "REGISTRY_SUCCESSOR_DRIFT")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def apply(tx: Any) -> str:
+        return actuate(tx.scoped_compatibility(scope), tx.observer_admission(key)
+                       if scope["component"] == "ENTRY_OBSERVER" else None)
+
+    guard()
+    result = adapter.transition_activation(candidate, readback).run(
+        request_sha256=key, scope=scope, source_check=guard, actuate=apply,
+    )
+    _need(result in ("ACTIVATED", "NOT_ACTIVATED"), "REGISTRY_SUCCESSOR_TERMINAL")
+    return ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
+            else "COMPONENT_GENERATION_ROLLED_BACK")
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
     compatibility_check: Callable[[str, str, str], None] | None = None,
     observer_admission: Callable[..., dict[str, str]] | None = None,
+    registry_evidence: Callable[..., Any] | None = None,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
@@ -1914,7 +1977,9 @@ def run_component_release(
             backup_root=backup_root, lock_path=lock_path,
             **({"compatibility_check": compatibility_check} if compatibility_check else {}),
             **({"observer_admission": observer_admission} if observer_admission else {}),
+            **({"registry_evidence": registry_evidence} if registry_evidence else {}),
         ))
+    _need(registry_evidence is None, "REGISTRY_SUCCESSOR_OPERATION_SCOPE")
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,

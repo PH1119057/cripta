@@ -4955,15 +4955,14 @@ def activate_sealed_successor(
     backup_root: Path, lock_path: Path,
     ordinary_compatibility: Callable[[str, str, str], None] | None = None,
     observer_admission: Callable[..., dict[str, str]] | None = None,
+    registry_evidence: Callable[..., Any] | None = None,
 ) -> str:
     """Activate a receipt-bound sealed successor without a global cutover.
 
     Preparation and activation have different reviewed selectors. This path
     never creates a candidate, writes a recovery journal or clears a latch.
     """
-    from component_release_host import (
-        _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _record, _syncdir, _write,
-    )
+    from component_release_host import _protected, _run_registry_successor_locked
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
     for directory in (state_root, backup_root):
@@ -4984,251 +4983,161 @@ def activate_sealed_successor(
         )
         plan = _successor_request(prepared)
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
-        if plan["component"] == "ENTRY_OBSERVER":
-            adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
-            if plan.get("observer_successor_mode") == "RUNNING":
-                _need(observer_admission is not None,
-                      "SUCCESSOR_OBSERVER_DIRECTED_HANDOFF_REQUIRED")
-                assert observer_admission is not None
-                return str(adapter.activate_running_locked(
-                    raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                    source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                    dependency=dependency, admit=observer_admission,
-                ))
-            return str(adapter.activate_recovery_locked(
-                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                dependency=dependency,
-            ))
-        if plan["component"] == "EXIT":
-            return _activate_exit_successor_locked(
-                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                dependency=dependency,
+        def actuate(
+            compatibility: Callable[[str, str, str], None] | None,
+            admission: Callable[..., dict[str, str]] | None,
+        ) -> str:
+            return _activate_sealed_successor_locked(
+                raw, selection, prepared, plan, dependency=dependency, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, reviewed_check=reviewed_check, state_root=state_root,
+                backup_root=backup_root, ordinary_compatibility=compatibility,
+                observer_admission=admission,
             )
-        if plan["component"] == "PRIVATE_RUNTIME":
-            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
-            assert ordinary_compatibility is not None
-            return _activate_private_successor_locked(
-                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                dependency=dependency, compatibility_check=ordinary_compatibility,
-            )
-        if plan["component"] == "GATEWAY":
-            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
-            assert ordinary_compatibility is not None
-            adapter = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
-            return str(adapter.activate_successor_locked(
-                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                dependency=dependency, compatibility_check=ordinary_compatibility,
-            ))
-        if plan["component"] == "MARKET_SOURCE":
-            return _activate_native_successor_locked(
-                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
-                dependency=dependency,
-            )
-        old_owner = _OWNERS[plan["component"]]
-        baseline, commit = plan["baseline_commit"], plan["source_commit"]
-        old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
-        _protected(old_root, directory=True)
-        old_manifest_path = old_root / "COMPONENT_MANIFEST.json"
-        _protected(old_manifest_path)
-        prior_manifest = old_manifest_path.read_bytes()
-        prior_owner, prior_root, prior_files, prior_unit = _ordinary_successor_predecessor(
-            plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            prior_manifest=prior_manifest, dependency=dependency,
-        )
-        _need(prior_root == old_root, "SUCCESSOR_PREDECESSOR_DRIFT")
-        owner, root, files, candidate_unit = sealed_successor_plan(
-            prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
-        )
-        _sealed_successor_files(old_root, prior_files)
-        _sealed_successor_files(root, files)
-        receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
-        _protected(receipt_path)
-        receipt = receipt_path.read_bytes()
-        _need(0 < len(receipt) <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
-        receipt_pid = json.loads(receipt)["prior_pid"]
-        _verify_successor_prepared_receipt(
-            selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
-            candidate_unit=candidate_unit, prior_pid=receipt_pid,
-        )
-        if _file_successor_plan(plan):
-            # The permanent controller must supply the compatibility proof,
-            # not a request-provided flag or an unverified registry default.
-            _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
-            assert ordinary_compatibility is not None
-            return _ordinary_successor_activate_locked(
-                raw, prepared, receipt, plan=plan, owner=owner, old_root=old_root,
-                root=root, prior_files=prior_files, files=files,
-                prior_unit=prior_unit, candidate_unit=candidate_unit,
-                prior_pid=receipt_pid, dependency=dependency, reviewed_main=reviewed_main,
-                git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
-                backup_root=backup_root, compatibility_check=ordinary_compatibility,
-                prior_owner=prior_owner,
-            )
-        _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_SCHEMA_OWNER")
-        old_sql = git_bytes("show", baseline + ":" + _WS_SQL_PATH)
-        new_sql = git_bytes("show", commit + ":" + _WS_SQL_PATH)
-        up, down = ws_recovery_schema_successor(old_sql, new_sql)
-        key = dep.digest(raw)
-        journal = state_root / ("successor-activation-" + key + ".jsonl")
-        backup = backup_root / ("successor-activation-" + key)
-        # A proven read-only client failure is not an uncertain mutation.
-        # Preserve that attempt and permit one reviewed repaired admission.
-        # All later attempts (including any mutation intent) remain fenced.
-        retry_of: str | None = None
-        if journal.exists():
-            _protected(journal)
-            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
-            original = journal.read_bytes()
-            old_events = [json.loads(line) for line in original.splitlines()]
-            check_sha = dep.digest(
-                b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
-                b"SET TRANSACTION READ ONLY;\n"
-                + _ws_schema_programs(old_sql, new_sql)["check_prior"]
-            )
-            _need(bool(old_events) and all(isinstance(row, dict) for row in old_events),
-                  "SUCCESSOR_JOURNAL_ROWS")
-            if old_events[0].get("ws_resume_protocol") != 1 and _successor_pre_mutation_retry(
-                old_events, request_sha=key, prepare_sha=dep.digest(prepared),
-                manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
-                prior_pid=receipt_pid, backup=backup, check_sha=check_sha,
-                reviewed_main=reviewed_main, git_bytes=git_bytes,
-            ):
-                _protected(backup, directory=True)
-                for name, data in (("prior.service", prior_unit),
-                                   ("candidate.service", candidate_unit),
-                                   ("manifest.json", files["COMPONENT_MANIFEST.json"]),
-                                   ("preparation.json", receipt), ("forward.sql", up),
-                                   ("reverse.sql", down)):
-                    _protected(backup / name)
-                    _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
-                retry_of = dep.digest(original)
-                journal = state_root / ("successor-activation-" + key + ".retry-1.jsonl")
-                backup = backup_root / ("successor-activation-" + key + ".retry-1")
-        # A new, owner-approved management contract is now independently
-        # attested on the actual host. Admit only the exact historical
-        # pre-mutation denial into a new single-attempt journal. Never edit or
-        # remove either old journal or admit any different rejected operation.
-        actor_repair: dict[str, str] | None = None
-        if retry_of is not None and journal.exists():
-            _protected(journal)
-            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
-            denied = journal.read_bytes()
-            if dep.digest(denied) == _WS_ACTOR_REPAIR["denial_sha256"]:
-                events = [json.loads(line) for line in denied.splitlines()]
-                _need(retry_of == _WS_ACTOR_REPAIR["first_failure_sha256"]
-                      and key == _WS_ACTOR_REPAIR["request_sha256"]
-                      and _ws_denied_identity_diagnostic_allowed(
-                          events, request_sha=key, prepare_sha=dep.digest(prepared),
-                          manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
-                          prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
-                          check_sha=check_sha,
-                      ), "SUCCESSOR_REPAIR_PREMUTATION_EVIDENCE")
-                _protected(backup, directory=True)
-                for name, data in (("prior.service", prior_unit),
-                                   ("candidate.service", candidate_unit),
-                                   ("manifest.json", files["COMPONENT_MANIFEST.json"]),
-                                   ("preparation.json", receipt), ("forward.sql", up),
-                                   ("reverse.sql", down)):
-                    _protected(backup / name)
-                    _need((backup / name).read_bytes() == data,
-                          "SUCCESSOR_REPAIR_PRIOR_CHECKPOINT_DRIFT")
-                _protected(backup / "prior_recovery_journal.json")
-                _need(dep.digest((backup / "prior_recovery_journal.json").read_bytes())
-                      == _WS_ACTOR_REPAIR["recovery_journal_sha256"],
-                      "SUCCESSOR_REPAIR_PRIOR_RECOVERY_DRIFT")
-                actor_repair = _ws_actor_repair_evidence(
-                    denied, state_root=state_root, reviewed_main=reviewed_main,
-                    git_bytes=git_bytes, ctl=_ctl,
-                )
-                journal = state_root / ("successor-activation-" + key + ".actor-repair-1.jsonl")
-                backup = backup_root / ("successor-activation-" + key + ".actor-repair-1")
-        # Never repeat an uncertain or failed mutation. A selected generation
-        # may only be read back, not executed a second time.
-        if journal.exists():
-            _protected(journal)
-            _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
-            denied_bytes = journal.read_bytes()
-            events = [json.loads(line) for line in denied_bytes.splitlines()]
-            if actor_repair is None and retry_of is not None and _ws_denied_identity_diagnostic_allowed(
-                events, request_sha=key, prepare_sha=dep.digest(prepared),
-                manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
-                prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
-                check_sha=dep.digest(
-                    b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
-                    b"SET TRANSACTION READ ONLY;\n"
-                    + _ws_schema_programs(old_sql, new_sql)["check_prior"]
-                ),
-            ):
-                # Only read-only evidence after an explicit denial. This branch
-                # always stops below; no SQL or unit selection is reachable.
-                current = _binding_unit(old_owner)
-                _need(int(current["MainPID"]) == receipt_pid
-                      and current["ActiveState"] == "active"
-                      and current["SubState"] == "running"
-                      and _unit_file(old_owner.unit_path) == prior_unit,
-                      "SUCCESSOR_DIAGNOSTIC_PRIOR_DRIFT")
-                reviewed_check()
-                diagnostic = state_root / (
-                    "successor-actor-diagnostic-" + dep.digest(denied_bytes) + ".json"
-                )
-                if not diagnostic.exists():
-                    # Record a one-shot intent before even the identity probe.
-                    intent_path = diagnostic.with_suffix(".intent")
-                    _need(not os.path.lexists(intent_path), "SUCCESSOR_DIAGNOSTIC_ALREADY_ATTEMPTED")
-                    _write(intent_path, dep.canonical({
-                        "reviewed_main": reviewed_main, "denial_sha256": dep.digest(denied_bytes),
-                        "operation": "IDENTITY_ONLY", "sql_executed": False,
-                    }), 0, 0o600)
-                    _syncdir(state_root)
-                    result = _ws_actor_identity_diagnostic()
-                    _write(diagnostic, dep.canonical({
-                        **result, "reviewed_main": reviewed_main,
-                        "denial_sha256": dep.digest(denied_bytes),
-                        "sql_executed": False, "activation_authority": False,
-                    }), 0, 0o600)
-                    _syncdir(state_root)
-                _protected(diagnostic)
-                print("SUCCESSOR_ACTOR_DIAGNOSTIC=" + diagnostic.read_text(), flush=True)
-            _need(bool(events) and all(isinstance(row, dict) for row in events),
-                  "SUCCESSOR_JOURNAL_ROWS")
-            if (events[0].get("ws_resume_protocol") == 1
-                    and events[-1]["phase"] != "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"):
-                first = events[0]
-                _need(denied_bytes.endswith(b"\n") and first.get("request_sha256") == key
-                      and first.get("prepare_request_sha256") == dep.digest(prepared)
-                      and first.get("manifest_sha256") == dep.digest(files["COMPONENT_MANIFEST.json"])
-                      and first.get("prior_pid") == receipt_pid and first.get("backup") == str(backup)
-                      and retry_of is None and actor_repair is None, "WS_RESUME_ADMISSION")
-                git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
-                _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
-                      "WS_RESUME_REQUEST_DRIFT")
 
-                def resume_record(phase: str, **kw: object) -> None:
-                    try:
-                        _record(journal, phase, **kw)
-                    except Exception as exc:
-                        raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+        if registry_evidence is not None:
+            _need(ordinary_compatibility is None and observer_admission is None,
+                  "SUCCESSOR_REGISTRY_AUTHORITY_SCOPE")
+            _need(not (plan["component"] == "ENTRY_OBSERVER"
+                       and plan.get("observer_successor_mode") != "RUNNING")
+                  and (plan["component"] not in _SUCCESSOR_ADDITIONAL_SOURCES
+                       or _file_successor_plan(plan)), "SUCCESSOR_REGISTRY_LEGACY_SCOPE")
+            return _run_registry_successor_locked(
+                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
+            )
+        return actuate(ordinary_compatibility, observer_admission)
+    finally:
+        os.close(fd)
 
-                return _resume_ws_successor_locked(
-                    events, backup=backup, checkpoint={
-                        "prior.service": prior_unit, "candidate.service": candidate_unit,
-                        "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
-                        "forward.sql": up, "reverse.sql": down,
-                    }, owner=owner, root=root, old_owner=old_owner, old_root=old_root,
-                    prior_unit=prior_unit, candidate_unit=candidate_unit,
-                    dependency=dependency, prior_pid=receipt_pid,
-                    old_sql=old_sql, new_sql=new_sql, reviewed_check=reviewed_check,
-                    template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
-                    record=resume_record,
-                )
-            _need(events[-1]["phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
-                  "SUCCESSOR_RECONCILIATION_REQUIRED")
+
+def _activate_sealed_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
+    dependency: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_check: Callable[[], None], state_root: Path, backup_root: Path,
+    ordinary_compatibility: Callable[[str, str, str], None] | None,
+    observer_admission: Callable[..., dict[str, str]] | None,
+) -> str:
+    """Existing mechanical dispatch; caller already owns the release lock."""
+    from component_release_host import (
+        _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _record, _syncdir, _write,
+    )
+
+    if plan["component"] == "ENTRY_OBSERVER":
+        adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
+        if plan.get("observer_successor_mode") == "RUNNING":
+            _need(observer_admission is not None,
+                  "SUCCESSOR_OBSERVER_DIRECTED_HANDOFF_REQUIRED")
+            assert observer_admission is not None
+            return str(adapter.activate_running_locked(
+                raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                dependency=dependency, admit=observer_admission,
+            ))
+        return str(adapter.activate_recovery_locked(
+            raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+            dependency=dependency,
+        ))
+    if plan["component"] == "EXIT":
+        return _activate_exit_successor_locked(
+            raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+            dependency=dependency,
+        )
+    if plan["component"] == "PRIVATE_RUNTIME":
+        _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+        assert ordinary_compatibility is not None
+        return _activate_private_successor_locked(
+            raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+            dependency=dependency, compatibility_check=ordinary_compatibility,
+        )
+    if plan["component"] == "GATEWAY":
+        _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+        assert ordinary_compatibility is not None
+        adapter = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
+        return str(adapter.activate_successor_locked(
+            raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+            dependency=dependency, compatibility_check=ordinary_compatibility,
+        ))
+    if plan["component"] == "MARKET_SOURCE":
+        return _activate_native_successor_locked(
+            raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+            dependency=dependency,
+        )
+    old_owner = _OWNERS[plan["component"]]
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    old_root = _COMPONENTS / old_owner.root_name / "releases" / baseline
+    _protected(old_root, directory=True)
+    old_manifest_path = old_root / "COMPONENT_MANIFEST.json"
+    _protected(old_manifest_path)
+    prior_manifest = old_manifest_path.read_bytes()
+    prior_owner, prior_root, prior_files, prior_unit = _ordinary_successor_predecessor(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, dependency=dependency,
+    )
+    _need(prior_root == old_root, "SUCCESSOR_PREDECESSOR_DRIFT")
+    owner, root, files, candidate_unit = sealed_successor_plan(
+        prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+    )
+    _sealed_successor_files(old_root, prior_files)
+    _sealed_successor_files(root, files)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    _protected(receipt_path)
+    receipt = receipt_path.read_bytes()
+    _need(0 < len(receipt) <= 4096, "SUCCESSOR_RECEIPT_BOUNDS")
+    receipt_pid = json.loads(receipt)["prior_pid"]
+    _verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=candidate_unit, prior_pid=receipt_pid,
+    )
+    if _file_successor_plan(plan):
+        # The permanent controller must supply the compatibility proof,
+        # not a request-provided flag or an unverified registry default.
+        _need(ordinary_compatibility is not None, "SUCCESSOR_COMPATIBILITY_ADMISSION_REQUIRED")
+        assert ordinary_compatibility is not None
+        return _ordinary_successor_activate_locked(
+            raw, prepared, receipt, plan=plan, owner=owner, old_root=old_root,
+            root=root, prior_files=prior_files, files=files,
+            prior_unit=prior_unit, candidate_unit=candidate_unit,
+            prior_pid=receipt_pid, dependency=dependency, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=reviewed_check, state_root=state_root,
+            backup_root=backup_root, compatibility_check=ordinary_compatibility,
+            prior_owner=prior_owner,
+        )
+    _need(plan["component"] in _SUCCESSOR_ADDITIONAL_SOURCES, "SUCCESSOR_SCHEMA_OWNER")
+    old_sql = git_bytes("show", baseline + ":" + _WS_SQL_PATH)
+    new_sql = git_bytes("show", commit + ":" + _WS_SQL_PATH)
+    up, down = ws_recovery_schema_successor(old_sql, new_sql)
+    key = dep.digest(raw)
+    journal = state_root / ("successor-activation-" + key + ".jsonl")
+    backup = backup_root / ("successor-activation-" + key)
+    # A proven read-only client failure is not an uncertain mutation.
+    # Preserve that attempt and permit one reviewed repaired admission.
+    # All later attempts (including any mutation intent) remain fenced.
+    retry_of: str | None = None
+    if journal.exists():
+        _protected(journal)
+        _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+        original = journal.read_bytes()
+        old_events = [json.loads(line) for line in original.splitlines()]
+        check_sha = dep.digest(
+            b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+            b"SET TRANSACTION READ ONLY;\n"
+            + _ws_schema_programs(old_sql, new_sql)["check_prior"]
+        )
+        _need(bool(old_events) and all(isinstance(row, dict) for row in old_events),
+              "SUCCESSOR_JOURNAL_ROWS")
+        if old_events[0].get("ws_resume_protocol") != 1 and _successor_pre_mutation_retry(
+            old_events, request_sha=key, prepare_sha=dep.digest(prepared),
+            manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+            prior_pid=receipt_pid, backup=backup, check_sha=check_sha,
+            reviewed_main=reviewed_main, git_bytes=git_bytes,
+        ):
             _protected(backup, directory=True)
             for name, data in (("prior.service", prior_unit),
                                ("candidate.service", candidate_unit),
@@ -5237,241 +5146,370 @@ def activate_sealed_successor(
                                ("reverse.sql", down)):
                 _protected(backup / name)
                 _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
-            current = _binding_unit(owner)
-            pid = int(current["MainPID"])
-            _need(pid > 0 and current["ActiveState"] == "active"
-                  and current["SubState"] == "running" and current["NeedDaemonReload"] == "no"
-                  and current["NRestarts"] == "0"
-                  and _unit_file(owner.unit_path) == candidate_unit,
-                  "SUCCESSOR_SELECTED_RUNTIME_DRIFT")
-            proc = Path("/proc") / str(pid)
-            _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
-                                        root / owner.script_name, owner.argv)
-                  and (proc / "cwd").resolve() == root, "SUCCESSOR_SELECTED_LOADED_DRIFT")
-            dep.verify_loaded(dependency, pid)
-            _run_ws_schema_program(old_sql, new_sql, "check_target",
-                                   record=lambda phase, **kw: None)
-            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+            retry_of = dep.digest(original)
+            journal = state_root / ("successor-activation-" + key + ".retry-1.jsonl")
+            backup = backup_root / ("successor-activation-" + key + ".retry-1")
+    # A new, owner-approved management contract is now independently
+    # attested on the actual host. Admit only the exact historical
+    # pre-mutation denial into a new single-attempt journal. Never edit or
+    # remove either old journal or admit any different rejected operation.
+    actor_repair: dict[str, str] | None = None
+    if retry_of is not None and journal.exists():
+        _protected(journal)
+        _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+        denied = journal.read_bytes()
+        if dep.digest(denied) == _WS_ACTOR_REPAIR["denial_sha256"]:
+            events = [json.loads(line) for line in denied.splitlines()]
+            _need(retry_of == _WS_ACTOR_REPAIR["first_failure_sha256"]
+                  and key == _WS_ACTOR_REPAIR["request_sha256"]
+                  and _ws_denied_identity_diagnostic_allowed(
+                      events, request_sha=key, prepare_sha=dep.digest(prepared),
+                      manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+                      prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
+                      check_sha=check_sha,
+                  ), "SUCCESSOR_REPAIR_PREMUTATION_EVIDENCE")
+            _protected(backup, directory=True)
+            for name, data in (("prior.service", prior_unit),
+                               ("candidate.service", candidate_unit),
+                               ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                               ("preparation.json", receipt), ("forward.sql", up),
+                               ("reverse.sql", down)):
+                _protected(backup / name)
+                _need((backup / name).read_bytes() == data,
+                      "SUCCESSOR_REPAIR_PRIOR_CHECKPOINT_DRIFT")
+            _protected(backup / "prior_recovery_journal.json")
+            _need(dep.digest((backup / "prior_recovery_journal.json").read_bytes())
+                  == _WS_ACTOR_REPAIR["recovery_journal_sha256"],
+                  "SUCCESSOR_REPAIR_PRIOR_RECOVERY_DRIFT")
+            actor_repair = _ws_actor_repair_evidence(
+                denied, state_root=state_root, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, ctl=_ctl,
+            )
+            journal = state_root / ("successor-activation-" + key + ".actor-repair-1.jsonl")
+            backup = backup_root / ("successor-activation-" + key + ".actor-repair-1")
+    # Never repeat an uncertain or failed mutation. A selected generation
+    # may only be read back, not executed a second time.
+    if journal.exists():
+        _protected(journal)
+        _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_JOURNAL_BOUNDS")
+        denied_bytes = journal.read_bytes()
+        events = [json.loads(line) for line in denied_bytes.splitlines()]
+        if actor_repair is None and retry_of is not None and _ws_denied_identity_diagnostic_allowed(
+            events, request_sha=key, prepare_sha=dep.digest(prepared),
+            manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
+            prior_pid=receipt_pid, backup=backup, retry_of=retry_of,
+            check_sha=dep.digest(
+                b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+                b"SET TRANSACTION READ ONLY;\n"
+                + _ws_schema_programs(old_sql, new_sql)["check_prior"]
+            ),
+        ):
+            # Only read-only evidence after an explicit denial. This branch
+            # always stops below; no SQL or unit selection is reachable.
+            current = _binding_unit(old_owner)
+            _need(int(current["MainPID"]) == receipt_pid
+                  and current["ActiveState"] == "active"
+                  and current["SubState"] == "running"
+                  and _unit_file(old_owner.unit_path) == prior_unit,
+                  "SUCCESSOR_DIAGNOSTIC_PRIOR_DRIFT")
+            reviewed_check()
+            diagnostic = state_root / (
+                "successor-actor-diagnostic-" + dep.digest(denied_bytes) + ".json"
+            )
+            if not diagnostic.exists():
+                # Record a one-shot intent before even the identity probe.
+                intent_path = diagnostic.with_suffix(".intent")
+                _need(not os.path.lexists(intent_path), "SUCCESSOR_DIAGNOSTIC_ALREADY_ATTEMPTED")
+                _write(intent_path, dep.canonical({
+                    "reviewed_main": reviewed_main, "denial_sha256": dep.digest(denied_bytes),
+                    "operation": "IDENTITY_ONLY", "sql_executed": False,
+                }), 0, 0o600)
+                _syncdir(state_root)
+                result = _ws_actor_identity_diagnostic()
+                _write(diagnostic, dep.canonical({
+                    **result, "reviewed_main": reviewed_main,
+                    "denial_sha256": dep.digest(denied_bytes),
+                    "sql_executed": False, "activation_authority": False,
+                }), 0, 0o600)
+                _syncdir(state_root)
+            _protected(diagnostic)
+            print("SUCCESSOR_ACTOR_DIAGNOSTIC=" + diagnostic.read_text(), flush=True)
+        _need(bool(events) and all(isinstance(row, dict) for row in events),
+              "SUCCESSOR_JOURNAL_ROWS")
+        if (events[0].get("ws_resume_protocol") == 1
+                and events[-1]["phase"] != "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"):
+            first = events[0]
+            _need(denied_bytes.endswith(b"\n") and first.get("request_sha256") == key
+                  and first.get("prepare_request_sha256") == dep.digest(prepared)
+                  and first.get("manifest_sha256") == dep.digest(files["COMPONENT_MANIFEST.json"])
+                  and first.get("prior_pid") == receipt_pid and first.get("backup") == str(backup)
+                  and retry_of is None and actor_repair is None, "WS_RESUME_ADMISSION")
+            git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
+            _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
+                  "WS_RESUME_REQUEST_DRIFT")
 
-        # Fresh admission: actual UID/GID capability and identity must be
-        # proved before import probes, backup admission, or any stop intent.
-        # Existing denial journals are handled above and never unlocked here.
-        identity = _ws_actor_identity_diagnostic()
-        print("SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT=" + dep.canonical({
-            **identity, "sql_executed": False, "activation_authority": False,
-        }).decode("ascii"), flush=True)
-        _need(identity["result"] == "POSTGRES_UID_PROVEN",
-              "SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT_FAILED")
-        if actor_repair is not None:
-            _need(identity.get("no_new_privs") == 1 and identity.get("seccomp") == 2
-                  and _ws_migration_capabilities_proven(identity),
-                  "SUCCESSOR_REPAIR_ACTUAL_ACTOR_OR_SANDBOX")
-        initial = _binding_unit(old_owner)
-        pid = int(initial["MainPID"])
-        _need(pid == receipt_pid and initial["ActiveState"] == "active"
-              and initial["SubState"] == "running" and initial["NeedDaemonReload"] == "no"
-              and initial["NRestarts"] == "0"
-              and initial["FragmentPath"] == str(old_owner.unit_path)
-              and _unit_file(old_owner.unit_path) == prior_unit,
-              "SUCCESSOR_PRIOR_PROCESS_DRIFT")
+            def resume_record(phase: str, **kw: object) -> None:
+                try:
+                    _record(journal, phase, **kw)
+                except Exception as exc:
+                    raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
+            return _resume_ws_successor_locked(
+                events, backup=backup, checkpoint={
+                    "prior.service": prior_unit, "candidate.service": candidate_unit,
+                    "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
+                    "forward.sql": up, "reverse.sql": down,
+                }, owner=owner, root=root, old_owner=old_owner, old_root=old_root,
+                prior_unit=prior_unit, candidate_unit=candidate_unit,
+                dependency=dependency, prior_pid=receipt_pid,
+                old_sql=old_sql, new_sql=new_sql, reviewed_check=reviewed_check,
+                template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
+                record=resume_record,
+            )
+        _need(events[-1]["phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+              "SUCCESSOR_RECONCILIATION_REQUIRED")
+        _protected(backup, directory=True)
+        for name, data in (("prior.service", prior_unit),
+                           ("candidate.service", candidate_unit),
+                           ("manifest.json", files["COMPONENT_MANIFEST.json"]),
+                           ("preparation.json", receipt), ("forward.sql", up),
+                           ("reverse.sql", down)):
+            _protected(backup / name)
+            _need((backup / name).read_bytes() == data, "SUCCESSOR_CHECKPOINT_DRIFT")
+        current = _binding_unit(owner)
+        pid = int(current["MainPID"])
+        _need(pid > 0 and current["ActiveState"] == "active"
+              and current["SubState"] == "running" and current["NeedDaemonReload"] == "no"
+              and current["NRestarts"] == "0"
+              and _unit_file(owner.unit_path) == candidate_unit,
+              "SUCCESSOR_SELECTED_RUNTIME_DRIFT")
         proc = Path("/proc") / str(pid)
         _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
-                                    old_root / old_owner.script_name, old_owner.argv)
-              and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
+                                    root / owner.script_name, owner.argv)
+              and (proc / "cwd").resolve() == root, "SUCCESSOR_SELECTED_LOADED_DRIFT")
         dep.verify_loaded(dependency, pid)
-        _binding_import(prior_owner, dependency / dep._LAUNCHER,
-                        old_root / prior_owner.script_name, dependency)
-        _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
-        prior_status = _next_monitor_status(old_owner)
-        release = prior_status.get("release")
-        evidence = prior_status.get("evidence")
-        _need(isinstance(release, str) and re.fullmatch(r"[a-f0-9]{40}", release) is not None
-              and isinstance(evidence, dict) and isinstance(evidence.get("units"), dict)
-              and len(evidence["units"]) == 10, "SUCCESSOR_PRIOR_OBSERVATION")
-        expected_units = set(evidence["units"])
-        _successor_observation(prior_status, release=release, expected_units=expected_units,
-                               started=time.time() - 25, previous=0, new=False)
-        writer_fields = dict(line.split("=", 1) for line in _ctl(
-            "show", owner.unit, "-p", "User", "-p", "Group",
-            "-p", "ProtectSystem", "-p", "ReadWritePaths",
-        ).splitlines() if "=" in line)
-        original_journal = _successor_writer_state(
-            writer_fields, journal=_RECOVERY_JOURNAL, uid=pwd.getpwnam("cripta").pw_uid,
-            gid=grp.getgrnam("cripta").gr_gid,
+        _run_ws_schema_program(old_sql, new_sql, "check_target",
+                               record=lambda phase, **kw: None)
+        return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+
+    # Fresh admission: actual UID/GID capability and identity must be
+    # proved before import probes, backup admission, or any stop intent.
+    # Existing denial journals are handled above and never unlocked here.
+    identity = _ws_actor_identity_diagnostic()
+    print("SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT=" + dep.canonical({
+        **identity, "sql_executed": False, "activation_authority": False,
+    }).decode("ascii"), flush=True)
+    _need(identity["result"] == "POSTGRES_UID_PROVEN",
+          "SUCCESSOR_MIGRATION_ACTOR_PREFLIGHT_FAILED")
+    if actor_repair is not None:
+        _need(identity.get("no_new_privs") == 1 and identity.get("seccomp") == 2
+              and _ws_migration_capabilities_proven(identity),
+              "SUCCESSOR_REPAIR_ACTUAL_ACTOR_OR_SANDBOX")
+    initial = _binding_unit(old_owner)
+    pid = int(initial["MainPID"])
+    _need(pid == receipt_pid and initial["ActiveState"] == "active"
+          and initial["SubState"] == "running" and initial["NeedDaemonReload"] == "no"
+          and initial["NRestarts"] == "0"
+          and initial["FragmentPath"] == str(old_owner.unit_path)
+          and _unit_file(old_owner.unit_path) == prior_unit,
+          "SUCCESSOR_PRIOR_PROCESS_DRIFT")
+    proc = Path("/proc") / str(pid)
+    _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                old_root / old_owner.script_name, old_owner.argv)
+          and (proc / "cwd").resolve() == old_root, "SUCCESSOR_PRIOR_LOADED")
+    dep.verify_loaded(dependency, pid)
+    _binding_import(prior_owner, dependency / dep._LAUNCHER,
+                    old_root / prior_owner.script_name, dependency)
+    _binding_import(owner, dependency / dep._LAUNCHER, root / owner.script_name, dependency)
+    prior_status = _next_monitor_status(old_owner)
+    release = prior_status.get("release")
+    evidence = prior_status.get("evidence")
+    _need(isinstance(release, str) and re.fullmatch(r"[a-f0-9]{40}", release) is not None
+          and isinstance(evidence, dict) and isinstance(evidence.get("units"), dict)
+          and len(evidence["units"]) == 10, "SUCCESSOR_PRIOR_OBSERVATION")
+    expected_units = set(evidence["units"])
+    _successor_observation(prior_status, release=release, expected_units=expected_units,
+                           started=time.time() - 25, previous=0, new=False)
+    writer_fields = dict(line.split("=", 1) for line in _ctl(
+        "show", owner.unit, "-p", "User", "-p", "Group",
+        "-p", "ProtectSystem", "-p", "ReadWritePaths",
+    ).splitlines() if "=" in line)
+    original_journal = _successor_writer_state(
+        writer_fields, journal=_RECOVERY_JOURNAL, uid=pwd.getpwnam("cripta").pw_uid,
+        gid=grp.getgrnam("cripta").gr_gid,
+    )
+    _need(dep.digest(original_journal) == prior_status["journal_sha256"],
+          "SUCCESSOR_STATE_JOURNAL_DRIFT")
+    if actor_repair is not None:
+        _need(dep.digest(original_journal) == actor_repair["recovery_journal_sha256"],
+              "SUCCESSOR_REPAIR_RECOVERY_EPOCH_DRIFT")
+    fresh = _fresh_backup()
+
+    def snapshot_neighbors() -> dict[str, Any]:
+        return {
+            "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+            "component_cohort": {unit: _neighbor_unit(unit)
+                                 for unit in _next_monitor_neighbors(owner)},
+        }
+
+    neighbors = snapshot_neighbors()
+    backup.mkdir(mode=0o700)
+    _syncdir(backup_root)
+    for name, data in (
+        ("prior.service", prior_unit), ("candidate.service", candidate_unit),
+        ("manifest.json", files["COMPONENT_MANIFEST.json"]), ("preparation.json", receipt),
+        ("forward.sql", up), ("reverse.sql", down),
+        ("backup.json", dep.canonical(fresh)), ("neighbors.json", dep.canonical(neighbors)),
+        ("prior_observation.json", dep.canonical(prior_status)),
+        ("prior_recovery_journal.json", original_journal),
+    ):
+        _write(backup / name, data, 0, 0o600)
+    if actor_repair is not None:
+        _write(backup / "migration_actor_repair.json", dep.canonical({
+            **actor_repair, "actual_identity": identity, "reviewed_main": reviewed_main,
+            "sql_executed": False, "activation_authority": False,
+        }), 0, 0o600)
+    resume_header: dict[str, Any] = {}
+    if retry_of is None and actor_repair is None:
+        invocation = _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
+        policy = _ctl("show", owner.unit, "-p", "UnitFileState", "--value").strip()
+        _need(re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
+              and invocation != "0" * 32 and policy in ("enabled", "enabled-runtime", "disabled")
+              and _binding_unit(old_owner) == initial, "WS_RESUME_INITIAL_IDENTITY")
+        _write(backup / "resume_context.json", dep.canonical({
+            "prior_pid": pid, "invocation_id": invocation, "unit_file_state": policy,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        }), 0, 0o600)
+        resume_header = {"ws_resume_protocol": 1, "checkpoint_sha256": {
+            path.name: dep.digest(path.read_bytes()) for path in backup.iterdir()
+        }}
+    _syncdir(backup)
+    _write(journal, dep.canonical({
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
+        "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
+        "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
+        "prior_pid": pid, "backup": str(backup), **resume_header,
+        **({"prior_read_failure_journal_sha256": retry_of} if retry_of else {}),
+        **({"prior_actor_denial_sha256": actor_repair["denial_sha256"],
+            "management_receipt_seal_sha256": actor_repair["management_seal"]}
+           if actor_repair else {}),
+    }) + b"\n", 0, 0o600)
+    _syncdir(state_root)
+
+    def record(phase: str, **kw: object) -> None:
+        try:
+            _record(journal, phase, **kw)
+        except Exception as exc:
+            raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
+    def check_neighbors() -> None:
+        _need(snapshot_neighbors() == neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
+
+    def reconcile() -> None:
+        current = _binding_unit(owner)
+        _need(current["ActiveState"] in ("active", "inactive", "failed")
+              and _unit_file(owner.unit_path) in (prior_unit, candidate_unit)
+              and not any(owner.unit in line.split()
+                          for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "SUCCESSOR_RECONCILIATION_REQUIRED")
+        # The candidate can reconcile/clear a technical latch independently.
+        # Do not automatically reverse a schema/binding across an unknown
+        # changed runtime journal. Preserve the original backup and reconcile.
+        _need(_RECOVERY_JOURNAL.read_bytes() == original_journal,
+              "SUCCESSOR_RECOVERY_JOURNAL_CHANGED_RECONCILE")
+
+    def admission() -> None:
+        reviewed_check()
+        reconcile()
+        _need(_binding_unit(old_owner) == initial
+              and _unit_file(old_owner.unit_path) == prior_unit,
+              "SUCCESSOR_ADMISSION_DRIFT")
+        dep.verify_loaded(dependency, pid)
+        check_neighbors()
+
+    def stopped() -> None:
+        reconcile()
+        current = _binding_unit(owner)
+        _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
+              "SUCCESSOR_STOP_UNVERIFIED")
+
+    def select(new: bool) -> None:
+        stopped()
+        desired, expected = ((candidate_unit, prior_unit) if new
+                             else (prior_unit, candidate_unit))
+        actual = _unit_file(owner.unit_path)
+        if not new and actual == desired:
+            return  # Already proven predecessor binding; no second write.
+        _sealed_successor_unit_replace(
+            owner, expected, desired,
+            template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
         )
-        _need(dep.digest(original_journal) == prior_status["journal_sha256"],
-              "SUCCESSOR_STATE_JOURNAL_DRIFT")
-        if actor_repair is not None:
-            _need(dep.digest(original_journal) == actor_repair["recovery_journal_sha256"],
-                  "SUCCESSOR_REPAIR_RECOVERY_EPOCH_DRIFT")
-        fresh = _fresh_backup()
 
-        def snapshot_neighbors() -> dict[str, Any]:
-            return {
-                "trading": _neighbors(_TRADING_SUB, (owner.unit,)),
-                "component_cohort": {unit: _neighbor_unit(unit)
-                                     for unit in _next_monitor_neighbors(owner)},
-            }
-
-        neighbors = snapshot_neighbors()
-        backup.mkdir(mode=0o700)
-        _syncdir(backup_root)
-        for name, data in (
-            ("prior.service", prior_unit), ("candidate.service", candidate_unit),
-            ("manifest.json", files["COMPONENT_MANIFEST.json"]), ("preparation.json", receipt),
-            ("forward.sql", up), ("reverse.sql", down),
-            ("backup.json", dep.canonical(fresh)), ("neighbors.json", dep.canonical(neighbors)),
-            ("prior_observation.json", dep.canonical(prior_status)),
-            ("prior_recovery_journal.json", original_journal),
-        ):
-            _write(backup / name, data, 0, 0o600)
-        if actor_repair is not None:
-            _write(backup / "migration_actor_repair.json", dep.canonical({
-                **actor_repair, "actual_identity": identity, "reviewed_main": reviewed_main,
-                "sql_executed": False, "activation_authority": False,
-            }), 0, 0o600)
-        resume_header: dict[str, Any] = {}
-        if retry_of is None and actor_repair is None:
-            invocation = _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
-            policy = _ctl("show", owner.unit, "-p", "UnitFileState", "--value").strip()
-            _need(re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
-                  and invocation != "0" * 32 and policy in ("enabled", "enabled-runtime", "disabled")
-                  and _binding_unit(old_owner) == initial, "WS_RESUME_INITIAL_IDENTITY")
-            _write(backup / "resume_context.json", dep.canonical({
-                "prior_pid": pid, "invocation_id": invocation, "unit_file_state": policy,
-                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-            }), 0, 0o600)
-            resume_header = {"ws_resume_protocol": 1, "checkpoint_sha256": {
-                path.name: dep.digest(path.read_bytes()) for path in backup.iterdir()
-            }}
-        _syncdir(backup)
-        _write(journal, dep.canonical({
-            "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
-            "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
-            "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
-            "prior_pid": pid, "backup": str(backup), **resume_header,
-            **({"prior_read_failure_journal_sha256": retry_of} if retry_of else {}),
-            **({"prior_actor_denial_sha256": actor_repair["denial_sha256"],
-                "management_receipt_seal_sha256": actor_repair["management_seal"]}
-               if actor_repair else {}),
-        }) + b"\n", 0, 0o600)
-        _syncdir(state_root)
-
-        def record(phase: str, **kw: object) -> None:
-            try:
-                _record(journal, phase, **kw)
-            except Exception as exc:
-                raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
-
-        def check_neighbors() -> None:
-            _need(snapshot_neighbors() == neighbors, "SUCCESSOR_NEIGHBOR_DRIFT")
-
-        def reconcile() -> None:
-            current = _binding_unit(owner)
-            _need(current["ActiveState"] in ("active", "inactive", "failed")
-                  and _unit_file(owner.unit_path) in (prior_unit, candidate_unit)
-                  and not any(owner.unit in line.split()
-                              for line in _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
-                  "SUCCESSOR_RECONCILIATION_REQUIRED")
-            # The candidate can reconcile/clear a technical latch independently.
-            # Do not automatically reverse a schema/binding across an unknown
-            # changed runtime journal. Preserve the original backup and reconcile.
-            _need(_RECOVERY_JOURNAL.read_bytes() == original_journal,
-                  "SUCCESSOR_RECOVERY_JOURNAL_CHANGED_RECONCILE")
-
-        def admission() -> None:
-            reviewed_check()
-            reconcile()
-            _need(_binding_unit(old_owner) == initial
-                  and _unit_file(old_owner.unit_path) == prior_unit,
-                  "SUCCESSOR_ADMISSION_DRIFT")
-            dep.verify_loaded(dependency, pid)
-            check_neighbors()
-
-        def stopped() -> None:
-            reconcile()
-            current = _binding_unit(owner)
-            _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
-                  "SUCCESSOR_STOP_UNVERIFIED")
-
-        def select(new: bool) -> None:
+    def schema(operation: str) -> str:
+        if operation in ("apply", "reverse"):
             stopped()
-            desired, expected = ((candidate_unit, prior_unit) if new
-                                 else (prior_unit, candidate_unit))
-            actual = _unit_file(owner.unit_path)
-            if not new and actual == desired:
-                return  # Already proven predecessor binding; no second write.
-            _sealed_successor_unit_replace(
-                owner, expected, desired,
-                template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
-            )
-
-        def schema(operation: str) -> str:
-            if operation in ("apply", "reverse"):
-                stopped()
-                if operation == "apply":
-                    reviewed_check()
-                    check_neighbors()
-            return _run_ws_schema_program(old_sql, new_sql, operation, record=record)
-
-        def accept(new: bool) -> dict[str, Any]:
-            expected = candidate_unit if new else prior_unit
-            selected_root = root if new else old_root
-            selected_owner = owner if new else old_owner
-            started = time.time() - 1
-            deadline = time.monotonic() + 120
-            window: float | None = None
-            selected_pid = 0
-            last, samples = 0, 0
-            while time.monotonic() < deadline:
-                time.sleep(2)
-                current = _binding_unit(selected_owner)
-                _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
-                      and current["FragmentPath"] == str(selected_owner.unit_path)
-                      and _unit_file(selected_owner.unit_path) == expected,
-                      "SUCCESSOR_RUNTIME_DRIFT")
-                if current["ActiveState"] != "active" or current["SubState"] != "running":
-                    continue
-                observed = int(current["MainPID"])
-                _need(observed > 0 and selected_pid in (0, observed), "SUCCESSOR_PID_DRIFT")
-                selected_pid = observed
-                process = Path("/proc") / str(observed)
-                _need(_loaded_entry_matches((process / "cmdline").read_bytes(),
-                                            selected_root / selected_owner.script_name,
-                                            selected_owner.argv)
-                      and (process / "cwd").resolve() == selected_root,
-                      "SUCCESSOR_RUNTIME_LOADED")
-                dep.verify_loaded(dependency, observed)
+            if operation == "apply":
+                reviewed_check()
                 check_neighbors()
-                try:
-                    stamp = _successor_observation(
-                        _next_monitor_status(selected_owner), release=release,
-                        expected_units=expected_units, started=started, previous=last, new=new,
-                    )
-                except RuntimeError:
-                    window, samples = None, 0
-                    continue
-                if stamp > last:
-                    samples += 1
-                    last = stamp
-                now = time.monotonic()
-                if window is None:
-                    window = now
-                if now - window >= 30 and samples >= 3:
-                    return {"pid": observed, "samples": samples, "seconds": now - window,
-                            "source_commit": commit if new else baseline,
-                            "runtime_liveness_verified": True,
-                            "runtime_behavior_verified": False}
-            raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
+        return _run_ws_schema_program(old_sql, new_sql, operation, record=record)
 
-        return _switch_prepared_successor(
-            record=record, verify_admission=admission, stop=lambda: _ctl("stop", owner.unit),
-            verify_stopped=stopped, schema=schema, select=select,
-            reload=lambda: _ctl("daemon-reload"), start=lambda: _ctl("start", owner.unit),
-            accept=accept, reconcile=reconcile,
-        )
-    finally:
-        os.close(fd)
+    def accept(new: bool) -> dict[str, Any]:
+        expected = candidate_unit if new else prior_unit
+        selected_root = root if new else old_root
+        selected_owner = owner if new else old_owner
+        started = time.time() - 1
+        deadline = time.monotonic() + 120
+        window: float | None = None
+        selected_pid = 0
+        last, samples = 0, 0
+        while time.monotonic() < deadline:
+            time.sleep(2)
+            current = _binding_unit(selected_owner)
+            _need(current["NRestarts"] == "0" and current["NeedDaemonReload"] == "no"
+                  and current["FragmentPath"] == str(selected_owner.unit_path)
+                  and _unit_file(selected_owner.unit_path) == expected,
+                  "SUCCESSOR_RUNTIME_DRIFT")
+            if current["ActiveState"] != "active" or current["SubState"] != "running":
+                continue
+            observed = int(current["MainPID"])
+            _need(observed > 0 and selected_pid in (0, observed), "SUCCESSOR_PID_DRIFT")
+            selected_pid = observed
+            process = Path("/proc") / str(observed)
+            _need(_loaded_entry_matches((process / "cmdline").read_bytes(),
+                                        selected_root / selected_owner.script_name,
+                                        selected_owner.argv)
+                  and (process / "cwd").resolve() == selected_root,
+                  "SUCCESSOR_RUNTIME_LOADED")
+            dep.verify_loaded(dependency, observed)
+            check_neighbors()
+            try:
+                stamp = _successor_observation(
+                    _next_monitor_status(selected_owner), release=release,
+                    expected_units=expected_units, started=started, previous=last, new=new,
+                )
+            except RuntimeError:
+                window, samples = None, 0
+                continue
+            if stamp > last:
+                samples += 1
+                last = stamp
+            now = time.monotonic()
+            if window is None:
+                window = now
+            if now - window >= 30 and samples >= 3:
+                return {"pid": observed, "samples": samples, "seconds": now - window,
+                        "source_commit": commit if new else baseline,
+                        "runtime_liveness_verified": True,
+                        "runtime_behavior_verified": False}
+        raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
+
+    return _switch_prepared_successor(
+        record=record, verify_admission=admission, stop=lambda: _ctl("stop", owner.unit),
+        verify_stopped=stopped, schema=schema, select=select,
+        reload=lambda: _ctl("daemon-reload"), start=lambda: _ctl("start", owner.unit),
+        accept=accept, reconcile=reconcile,
+    )
+
 
 
 def _component_status_request(raw: bytes) -> dict[str, Any]:
@@ -5772,7 +5810,8 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
                     source_check: Callable[[], None], state_root: Path,
                     backup_root: Path, lock_path: Path,
                     compatibility_check: Callable[[str, str, str], None] | None = None,
-                    observer_admission: Callable[..., dict[str, str]] | None = None) -> str:
+                    observer_admission: Callable[..., dict[str, str]] | None = None,
+                    registry_evidence: Callable[..., Any] | None = None) -> str:
     """One reviewed group, one lock and immutable dependency proof.
 
     Child scopes remain separate transactions. On interruption, the existing
@@ -5782,6 +5821,9 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
     from component_release_host import _protected
 
     selection = json.loads(raw)
+    _need(registry_evidence is None or (
+        isinstance(selection, dict) and selection.get("operation") == "ACTIVATE_SEALED_SUCCESSOR"
+    ), "BIND_REGISTRY_OPERATION_SCOPE")
     if isinstance(selection, dict) and selection.get("operation") == "STATUS_SEALED_COMPONENT":
         return component_status(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
@@ -5800,6 +5842,7 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
             backup_root=backup_root, lock_path=lock_path,
             **({"ordinary_compatibility": compatibility_check} if compatibility_check else {}),
             **({"observer_admission": observer_admission} if observer_admission else {}),
+            **({"registry_evidence": registry_evidence} if registry_evidence else {}),
         )
     members = _binding_members(raw)
     _need(os.geteuid() == 0, "BIND_ROOT_ACTOR")

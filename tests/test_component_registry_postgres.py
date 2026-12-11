@@ -1154,7 +1154,11 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, 
 
     def run():
         return adapter.transition_activation(plan, readback).run(
-            request_sha256=key, source_check=lambda: None, actuate=actuate,
+            request_sha256=key, scope={
+                "component": "ENTRY_OBSERVER", "baseline_commit": "b"*40,
+                "source_commit": "c"*40, "prior_manifest_sha256": "b"*64,
+                "manifest_sha256": "c"*64, "dependency_digest": "b"*64,
+            }, source_check=lambda: None, actuate=actuate,
         )
 
     def actuate(tx):
@@ -1251,3 +1255,127 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, monkeypatch, 
     assert writer.receipts.active() == (old.index if boundary == "rollback" else plan.index)
     assert writer.database.observe(plan.generation_id).candidate[0] == (
         "PREPARED" if boundary == "rollback" else "ACTIVE")
+
+@pytest.mark.parametrize("fault", ["none", "foreign_manifest", "foreign_component"])
+def test_registry_successor_permanent_lock_route_pg16(
+    registry_writer, tmp_path, monkeypatch, fault,
+):
+    """The permanent host selector owns one real flock across PG and actuator phases."""
+    import fcntl
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    import component_dependency_prepare as stage
+    import component_release_host as host
+    from component_dependency_closure import DependencyRegistryWriter
+
+    writer = registry_writer
+    old = observer_registry_plan("route-g1")
+    candidate = observer_registry_plan("route-g2", "route-g1", "c")
+    writer.prepare(old)
+    writer.begin_activation(old)
+    writer.activate(old, verified_physical_index=old.index)
+    adapter = DependencyRegistryWriter(writer, Path("/unused"))
+    monkeypatch.setattr(adapter, "_roots", lambda _: {})
+    monkeypatch.setattr(adapter, "_loaded", lambda index, pids: None)
+    dependency = tmp_path / ("b"*64)
+    lock = tmp_path / "release.lock"
+    lock.touch()
+    main = "f"*40
+    prepared = stage.dep.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "ENTRY_OBSERVER", "baseline_commit": "b"*40, "source_commit": "c"*40,
+        "prior_manifest_sha256": "b"*64, "prior_unit_sha256": "d"*64,
+        "dependency_digest": dependency.name, "prior_binding_main": "e"*40,
+        "prior_binding_request_sha256": "f"*64, "observer_successor_mode": "RUNNING",
+    })
+    receipt = stage.dep.canonical({
+        "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": stage.dep.digest(prepared),
+        "component": "ENTRY_OBSERVER", "source_commit": "c"*40,
+        "prior_manifest_sha256": "b"*64, "manifest_sha256": (
+            "d"*64 if fault == "foreign_manifest" else "c"*64),
+        "dependency_digest": dependency.name, "activation_authority": False,
+        "runtime_behavior_verified": False,
+    })
+    (tmp_path / ("successor-" + stage.dep.digest(prepared) + ".json")).write_bytes(receipt)
+    raw = stage.dep.canonical({
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "ENTRY_OBSERVER", "prepare_commit": "a"*40,
+        "prepare_request_sha256": stage.dep.digest(prepared),
+        "prepare_receipt_sha256": stage.dep.digest(receipt),
+    })
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "show"
+        return raw if args[1].startswith(main + ":") else prepared
+
+    # The PG fixture retains its actual OS owner; only host admission is mocked.
+    for module in (host, stage):
+        os_proxy = Mock(wraps=os)
+        os_proxy.geteuid.return_value = 0
+        for name in ("O_RDWR", "O_NOFOLLOW"):
+            setattr(os_proxy, name, getattr(os, name))
+        monkeypatch.setattr(module, "os", os_proxy)
+    monkeypatch.setattr(host, "_protected", lambda path, **_: path.stat())
+    monkeypatch.setattr(host, "_load_dependency_prepare", lambda *a: stage)
+    monkeypatch.setattr(stage, "_verify_binding_dependency", lambda *a: dependency)
+    state = {"index": old.index, "actions": 0}
+
+    def assert_locked():
+        with lock.open("rb") as other:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def load(*args):
+        assert_locked()
+        return adapter
+
+    monkeypatch.setattr(host, "_load_registry_writer", load)
+
+    def physical():
+        assert_locked()
+        return state["index"], {"provider": (12,), "ENTRY_OBSERVER": (13,)}
+
+    def evidence(**fields):
+        assert_locked()
+        assert fields["adapter"] is adapter
+        assert fields["request_sha256"] == stage.dep.digest(raw)
+        return (registry_plan("foreign-g2", "route-g1", "c")
+                if fault == "foreign_component" else candidate), physical
+
+    def actuator(*args, **kw):
+        assert_locked()
+        assert writer.receipts.pending() is not None
+        kw["ordinary_compatibility"]("ENTRY_OBSERVER", "b"*40, "c"*40)
+        proof = kw["observer_admission"](
+            component="ENTRY_OBSERVER", direction="FORWARD", request_sha256=stage.dep.digest(raw),
+            previous="b"*40, target="c"*40, previous_manifest_sha256="b"*64,
+            target_manifest_sha256="c"*64,
+        )
+        assert proof["target_generation"] == "route-g2"
+        state.update(index=candidate.index, actions=state["actions"]+1)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(stage, "_activate_sealed_successor_locked", actuator)
+
+    def run():
+        return host.run_component_release(
+            raw, reviewed_main=main, git_bytes=git, source_check=assert_locked,
+            state_root=tmp_path, backup_root=tmp_path, lock_path=lock, registry_evidence=evidence,
+        )
+
+    if fault != "none":
+        reason = "ARTIFACT_SCOPE" if fault == "foreign_manifest" else "RELEASE_SCOPE"
+        with pytest.raises(RuntimeError, match=reason):
+            run()
+        assert state["actions"] == 0 and writer.receipts.pending() is None
+        assert writer.receipts.active() == old.index
+    else:
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert state["actions"] == 1 and writer.receipts.active() == candidate.index
+        assert writer.receipts.pending() is None
+    with lock.open("rb") as fd:
+        fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)

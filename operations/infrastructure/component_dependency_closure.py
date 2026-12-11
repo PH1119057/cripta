@@ -561,8 +561,72 @@ class RegistryActivation:
         result = self.adapter.reconcile(verified_physical_index=index, loaded_pids=pids)
         _need(result == "NOT_ACTIVATED", "TRANSITION_ROLLBACK_UNVERIFIED")
 
+    def scoped_compatibility(self, scope: Mapping[str, str]) -> Callable[[str, str, str], None]:
+        """Recheck the exact fenced graph at each mechanical admission."""
+        from component_registry_receipts import canonical, digest
+
+        def check(component: str, previous: str, target: str) -> None:
+            _need((component, previous, target) ==
+                  (scope["component"], scope["baseline_commit"], scope["source_commit"]),
+                  "TRANSITION_COMPATIBILITY_SCOPE")
+            prior = self.prior
+            _need(prior is not None, "TRANSITION_NOT_BEGUN")
+            assert prior is not None
+            writer = self.adapter._writer
+            marker = canonical({
+                "schema": 1, "previous_generation": self.plan.previous_generation,
+                "previous_index_digest": digest(prior),
+                "candidate_generation": self.plan.generation_id,
+                "candidate_index_digest": digest(self.plan.index),
+            })
+            _need(writer.receipts.active() == prior and writer.receipts.pending() == marker,
+                  "TRANSITION_COMPATIBILITY_FENCE")
+            writer.receipts.verify_index(self.plan.index)
+            writer.receipts.verify_delivery_fence(prior, self.plan.index)
+            writer.database.verify_candidate(self.plan, prior)
+
+        return check
+
+    def _verify_scope(self, prior: bytes, scope: Mapping[str, str]) -> None:
+        from component_registry_receipts import parse
+
+        fields = {"component", "baseline_commit", "source_commit", "prior_manifest_sha256",
+                  "manifest_sha256", "dependency_digest"}
+        _need(set(scope) == fields
+              and all(isinstance(v, str) and bool(v) for v in scope.values())
+              and all(_SHA.fullmatch(scope[k]) is not None for k in (
+                  "prior_manifest_sha256", "manifest_sha256", "dependency_digest",
+              ))
+              and all(re.fullmatch(r"[a-f0-9]{40}", scope[k]) is not None for k in (
+                  "baseline_commit", "source_commit",
+              ))
+              and scope["baseline_commit"] != scope["source_commit"], "TRANSITION_SCOPE")
+        old, new = parse(prior), parse(self.plan.index)
+        a, b = old["members"], new["members"]
+        component = scope["component"]
+        _need(a.keys() == b.keys() and component in a
+              and all(a[k]["release"] == b[k]["release"] for k in a if k != component),
+              "TRANSITION_RELEASE_SCOPE")
+        for member, commit, manifest in (
+            (a[component], scope["baseline_commit"], scope["prior_manifest_sha256"]),
+            (b[component], scope["source_commit"], scope["manifest_sha256"]),
+        ):
+            release = member["release"]
+            _need(release["component_id"] == component and release["source_commit"] == commit
+                  and release["artifact_digest"] == manifest
+                  and release["dependency_closure_digest"] == scope["dependency_digest"],
+                  "TRANSITION_ARTIFACT_SCOPE")
+        store = self.adapter._writer.receipts
+        receipts = dict(self.plan.receipts)
+        for other in a.keys() - {component}:
+            saved = store._pending_member(old, other, a[other]["release"])
+            candidate = parse(receipts[other])
+            _need(all(saved[k] == candidate[k] for k in (
+                "release", "installed_at", "contract_manifest_digest",
+            )), "TRANSITION_UNCHANGED_RECEIPT")
+
     def run(
-        self, *, request_sha256: str, source_check: Callable[[], None],
+        self, *, request_sha256: str, scope: Mapping[str, str], source_check: Callable[[], None],
         actuate: Callable[[RegistryActivation], str],
     ) -> str:
         """Durable scoped registry transaction under the existing release lock.
@@ -583,7 +647,7 @@ class RegistryActivation:
               "TRANSITION_PLAN_SCOPE")
         source_check()
         identity = {"schema": 1, "request_sha256": request_sha256,
-                    "plan_sha256": digest(canonical(wire_plan(plan)))}
+                    "scope": dict(scope), "plan_sha256": digest(canonical(wire_plan(plan)))}
 
         def get(phase: str) -> dict[str, Any] | None:
             raw = store.transition_phase(request_sha256, phase)
@@ -611,6 +675,7 @@ class RegistryActivation:
                   and observed.candidate is None, "TRANSITION_PRIOR")
             self.adapter._loaded(prior, pids)
             store.verify_index(prior)
+            self._verify_scope(prior, scope)
             put("intent", prior=parse(prior))
         else:
             _need(set(intent) == {*identity, "prior"}, "TRANSITION_INTENT")
@@ -618,6 +683,7 @@ class RegistryActivation:
             _need(parse(prior)["generation_id"] == plan.previous_generation,
                   "TRANSITION_PRIOR")
             store.verify_index(prior)
+            self._verify_scope(prior, scope)
         self.prior = prior
         fence = canonical({
             "schema": 1, "previous_generation": plan.previous_generation,
@@ -633,10 +699,13 @@ class RegistryActivation:
                   physical == {**identity, "selection": "CANDIDATE"}
                   and commit_intent == identity))
               and (terminal is None or (
-                  physical is not None and terminal in (
-                      {**identity, "result": "ACTIVATED"},
-                      {**identity, "result": "NOT_ACTIVATED"},
-                  ))), "TRANSITION_JOURNAL_ORDER")
+                  (physical == {**identity, "selection": "CANDIDATE"}
+                   and commit_intent is not None
+                   and terminal == {**identity, "result": "ACTIVATED"})
+                  or (physical == {**identity, "selection": "PRIOR"}
+                      and commit_intent is None
+                      and terminal == {**identity, "result": "NOT_ACTIVATED"})
+              )), "TRANSITION_JOURNAL_ORDER")
 
         def verify_physical(expected: bytes) -> Mapping[str, tuple[int, ...]]:
             source_check()
