@@ -244,10 +244,21 @@ def test_review_cli_dispatches_without_installer_or_rollback(monkeypatch, capsys
     assert json.loads(capsys.readouterr().out) == {'commit': commit, 'authorized': False}
 
 
-def test_rolling_auth_is_fixed_repository_get_only(monkeypatch):
+@pytest.fixture(params=['rolling', 'disk'])
+def github_read_controller(request):
+    if request.param == 'rolling':
+        from operations.maintenance.storage_retention import rolling_entrypoint
+
+        return rolling_entrypoint
+    from operations.maintenance.disk_housekeeping import entrypoint as disk
+
+    return disk
+
+
+def test_maintenance_auth_is_fixed_repository_get_only(monkeypatch, github_read_controller):
     import urllib.request
 
-    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+    rolling = github_read_controller
 
     # Synthetic token. No host credential or live network access in tests.
     monkeypatch.setattr(rolling, 'read_credential', lambda: 'github_pat_'+'A'*40)
@@ -266,8 +277,9 @@ def test_rolling_auth_is_fixed_repository_get_only(monkeypatch):
         assert not bad.has_header('Authorization')
 
 
-def test_rolling_authenticated_api_retains_base_endpoint_guard(monkeypatch):
-    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+def test_maintenance_authenticated_api_retains_base_endpoint_guard(
+        monkeypatch, github_read_controller):
+    rolling = github_read_controller
 
     monkeypatch.setattr(rolling, 'read_credential', lambda: pytest.fail('invalid endpoint'))
     api = rolling.authenticated_api()
@@ -277,8 +289,9 @@ def test_rolling_authenticated_api_retains_base_endpoint_guard(monkeypatch):
         api('/user')
 
 
-def test_rolling_credential_metadata_and_no_fallback(tmp_path, monkeypatch):
-    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+def test_maintenance_credential_metadata_and_no_fallback(
+        tmp_path, monkeypatch, github_read_controller):
+    rolling = github_read_controller
 
     # Synthetic root fixture; exercise protected file checks without secrets.
     monkeypatch.setattr(rolling, 'credential_directory', lambda _: None)
@@ -319,9 +332,9 @@ def test_authenticated_rolling_controller_has_separate_sealed_generation():
     (107, 109, 0o40750, False),
     (0, 109, 0o120750, False),
 ])
-def test_rolling_auth_directory_exact_protected_host_contract(
-        monkeypatch, uid, gid, mode, valid):
-    from operations.maintenance.storage_retention import rolling_entrypoint as rolling
+def test_maintenance_auth_directory_exact_protected_host_contract(
+        monkeypatch, uid, gid, mode, valid, github_read_controller):
+    rolling = github_read_controller
 
     path = Path('/etc/cripta')
     original_lstat = Path.lstat
@@ -465,3 +478,29 @@ def test_reclaim_cache_first_install_and_wrong_component(tmp_path):
         disk.seed_reclaim_blobs(api, tmp_path, Component(
             'system_backup', (), 'workflow', 'job'))
     assert not api.cache
+
+
+def test_disk_install_requires_authenticated_api_before_actuation(tmp_path, monkeypatch):
+    from operations.maintenance.disk_housekeeping import entrypoint as disk
+
+    monkeypatch.setattr(disk, 'ROOT', tmp_path)
+    monkeypatch.setattr(disk.os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(disk.os, 'getegid', lambda: 0)
+    monkeypatch.setattr(disk, 'protected_directory', lambda _: None)
+    monkeypatch.setattr(disk, 'Systemctl', lambda: pytest.fail('unexpected host actuator'))
+    monkeypatch.setattr(disk, 'GitHub', lambda: pytest.fail('unexpected anonymous API'))
+
+    def unavailable():
+        raise ReleaseBlocked('DISK_GITHUB_AUTH_UNAVAILABLE')
+
+    monkeypatch.setattr(disk, 'authenticated_api', unavailable)
+    with pytest.raises(ReleaseBlocked, match='DISK_GITHUB_AUTH_UNAVAILABLE'):
+        disk.install('disk_reclaim', 'a'*40, 1, {})
+    assert not list(tmp_path.iterdir())
+
+
+def test_disk_controller_new_seal_preserves_rolling_generation():
+    from operations.maintenance.disk_housekeeping import entrypoint as disk
+
+    assert disk.PACKAGE.name == 'first-install-controller-v7'
+    assert disk.CONTROLLER_FILES[-1].endswith('/disk_housekeeping/entrypoint.py')
