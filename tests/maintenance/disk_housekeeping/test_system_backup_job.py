@@ -173,6 +173,34 @@ def test_daily_project_current_targets_must_be_present(tmp_path):
 
 
 
+def test_daily_project_component_marker_and_dependency_closure(tmp_path):
+    paths = daily_plan()['project_paths']
+    for name in paths:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    component = 'srv/cripta/components/entry_main'
+    manifest = tmp_path/component/'releases'/('c'*40)/'COMPONENT_MANIFEST.json'
+    marker_name = component+'/COMPONENT_INSTALLED_COMMIT'
+    marker = tmp_path/marker_name
+    manifest.write_bytes(raw({'dependency_digest': 'd'*64}))
+    marker.write_text('c'*40+'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_MARKER_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(marker_name)
+    before = B.project_snapshot(tmp_path, paths)
+    assert marker_name in before
+    manifest.write_bytes(raw({'dependency_digest': 'e'*64}))
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_DEPENDENCY_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    manifest.write_bytes(raw({'dependency_digest': 'd'*64, 'schema': 1}))
+    assert B.project_snapshot(tmp_path, paths) != before
+    marker.write_text('f'*40+'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_COMPONENT_MARKER_CLOSURE'):
+        B.project_snapshot(tmp_path, paths)
+
+
 def test_daily_loaded_unit_configuration_coverage(monkeypatch):
     value = daily_plan()
     unit = 'cripta-gateway-prearm@evidence.service'
