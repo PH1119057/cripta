@@ -1856,3 +1856,86 @@ def test_default_registry_route_full_scope_pg16(
             )
             assert len(selected.resolutions) == 28
     assert checks == ["candidate"]
+
+
+def _registry_migration_body(*, reverse: bool) -> str:
+    from pathlib import Path
+
+    sql_root = Path(__file__).resolve().parents[1] / "operations" / "sql"
+    path = sql_root / "20261205_directed_component_registry_expand.sql"
+    if reverse:
+        path = sql_root / "rollback" / path.name
+    source = path.read_text(encoding="utf-8")
+    # Only the transaction delimiters are removed: the disposable test owns
+    # the outer transaction so shared CI schema/role fixtures are preserved.
+    before, separator, rest = source.partition("BEGIN;\n")
+    assert separator and all(line.startswith("--") or not line for line in before.splitlines())
+    body, separator, after = rest.rpartition("COMMIT;")
+    assert separator and not after.strip()
+    return body
+
+
+def _registry_schema_and_roles(db):
+    return db.execute(
+        "SELECT to_regnamespace('component_registry') IS NOT NULL,"
+        "(SELECT count(*) FROM pg_roles WHERE rolname IN "
+        "('cripta_component_registry_writer','cripta_component_registry_reader'))"
+    ).fetchone()
+
+
+def test_empty_registry_reverse_and_reapply_actual_pg(admin):
+    """Reverse only the empty additive schema, then reapply exact forward SQL."""
+    before = admin.execute(
+        "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+    ).fetchall()
+    assert _registry_schema_and_roles(admin) == (True, 2)
+    admin.execute(_registry_migration_body(reverse=True), prepare=False)
+    assert _registry_schema_and_roles(admin) == (False, 0)
+    assert admin.execute(
+        "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+    ).fetchall() == before
+    admin.execute(_registry_migration_body(reverse=False), prepare=False)
+    assert _registry_schema_and_roles(admin) == (True, 2)
+    assert admin.execute(
+        "SELECT has_schema_privilege('cripta','component_registry','USAGE'),"
+        "has_table_privilege('cripta_component_registry_reader',"
+        "'component_registry.runtime_selected_member','SELECT'),"
+        "has_table_privilege('cripta_component_registry_reader',"
+        "'component_registry.component_release','SELECT'),"
+        "has_table_privilege('cripta_component_registry_writer',"
+        "'component_registry.component_release','INSERT'),"
+        "has_table_privilege('cripta_component_registry_writer',"
+        "'component_registry.component_release','DELETE')"
+    ).fetchone() == (False, True, False, True, False)
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [
+    ("INSERT INTO component_registry.deployment_generation(generation_id,state) "
+     "VALUES ('rollback-guard','PREPARED')", "COMPONENT_REGISTRY_REVERSE_NOT_EMPTY"),
+    ("CREATE TABLE component_registry.unexpected_rollback_guard(id integer)",
+     "COMPONENT_REGISTRY_REVERSE_OBJECT_DRIFT"),
+    ("CREATE INDEX unexpected_rollback_guard ON "
+     "component_registry.component_release(source_commit)", "COMPONENT_REGISTRY_REVERSE_OBJECT_DRIFT"),
+    ("GRANT cripta_component_registry_reader TO cripta",
+     "COMPONENT_REGISTRY_REVERSE_ROLE_DRIFT"),
+])
+def test_registry_reverse_rejects_changed_state_actual_pg(admin, mutation, reason):
+    import psycopg
+
+    admin.execute(mutation)
+    with pytest.raises(psycopg.errors.RaiseException, match=reason), admin.transaction():
+        admin.execute(_registry_migration_body(reverse=True), prepare=False)
+    assert _registry_schema_and_roles(admin) == (True, 2)
+
+
+def test_registry_reverse_rejects_external_dependencies_actual_pg(admin):
+    import psycopg
+
+    admin.execute(
+        "CREATE VIEW public.registry_rollback_guard AS "
+        "SELECT component_id FROM component_registry.component_release"
+    )
+    with pytest.raises(psycopg.errors.DependentObjectsStillExist), admin.transaction():
+        admin.execute(_registry_migration_body(reverse=True), prepare=False)
+    assert _registry_schema_and_roles(admin) == (True, 2)
+    assert admin.execute("SELECT * FROM public.registry_rollback_guard").fetchall() == []
