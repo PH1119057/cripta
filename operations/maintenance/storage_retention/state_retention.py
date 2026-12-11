@@ -276,9 +276,9 @@ def page_sql(family: str, *, keyset: bool = False, indexed_mode: bool = False) -
     if keyset:
         boundary = (f"({boundary} OR (x.{spec.time}=%(before)s "
                     f"AND x.{spec.key}<%(before_id)s))")
-        if family == "generation":
-            # A necessary, redundant time bound lets the existing
-            # account/started index seek to the cursor. Keep the original
+        if family in ("generation", "capacity"):
+            # A necessary, redundant time bound lets existing time indexes
+            # seek to the cursor. Keep the original
             # strict timestamp/ID predicate, including tied-time handling.
             boundary = f"x.{spec.time}<=%(before)s AND {boundary}"
     return f"""
