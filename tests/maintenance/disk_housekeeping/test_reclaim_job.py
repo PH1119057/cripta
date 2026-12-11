@@ -226,3 +226,15 @@ def test_signed_client_uses_common_no_argument_abi(monkeypatch, capsys, modern):
     monkeypatch.setitem(sys.modules, module.__name__, module)
     exec(J.SIGNED_SOURCE, {})
     assert json.loads(capsys.readouterr().out) == expected
+
+
+def test_primary_failure_is_preserved_and_sanitized(tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(J, 'record', lambda p, v: p.write_text(json.dumps(v)))
+    rid = 'a'*32
+    J.record_primary_failure(tmp_path, rid, 'FROZEN_DIAGNOSTICS',
+                             RuntimeError('HEAP_JOB_DIAGNOSTICS'))
+    expected = {'request_id': rid, 'stage': 'FROZEN_DIAGNOSTICS',
+                'status': 'HEAP_JOB_BLOCKED', 'reason': 'HEAP_JOB_DIAGNOSTICS',
+                'completion_verified': False}
+    assert json.loads(capsys.readouterr().out) == expected
+    assert json.loads((tmp_path/('failure-'+rid+'.json')).read_text()) == expected

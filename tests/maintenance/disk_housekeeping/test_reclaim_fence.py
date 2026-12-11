@@ -103,3 +103,47 @@ def test_native_fence_drains_oneshot_and_restores_timer(monkeypatch):
                 (F.RUN/(unit+'.d')/F.NAME).unlink(missing_ok=True)
                 fragment.unlink(missing_ok=True)
             F.command('daemon-reload')
+
+
+@pytest.mark.skipif(os.environ.get('CRIPTA_NATIVE_RESTORE_CI') != '1',
+                    reason='isolated native systemd CI only')
+def test_native_recovery_holds_wanted_timer_until_service_verification(monkeypatch):
+    assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.geteuid() == 0
+    source = 'cripta-reclaim-ci-source.service'
+    timer = 'cripta-reclaim-ci-source-work.timer'
+    work = 'cripta-reclaim-ci-source-work.service'
+    units = (timer, work, source)
+    fragments = {u: Path('/etc/systemd/system')/u for u in units}
+    assert not any(p.exists() for p in fragments.values())
+    fragments[source].write_text('[Unit]\nWants='+timer+'\n[Service]\nType=simple\n'
+                                 'ExecStart=/usr/bin/sleep 600\nExecStartPost=/usr/bin/sleep 1\n')
+    fragments[timer].write_text('[Unit]\nPartOf='+source+'\n[Timer]\nOnActiveSec=100ms\nUnit='+work+'\n')
+    fragments[work].write_text('[Service]\nType=oneshot\nExecStart=/usr/bin/sleep 2\n')
+    with tempfile.TemporaryDirectory(prefix='cripta-timer-ci-', dir='/run') as directory:
+        monkeypatch.setattr(F, 'ROOT', Path(directory))
+        monkeypatch.setattr(F, 'ALLOWED', frozenset(units))
+        monkeypatch.setattr(F, 'REQUIRED', frozenset(units))
+        a = admission()
+        review = {'relation': a.target.relation, 'release': a.release,
+                  'stop_order': list(units), 'dependency_review_sha256': 'a'*64}
+        a = replace(a, consumer_review_sha256=B.digest(review))
+        try:
+            F.command('daemon-reload')
+            F.command('start', source)
+            w = F.Window(a, review)
+            w.enter()
+            # Simulate interruption after the timer barrier was removed.
+            w.dropin(timer).unlink()
+            F.command('daemon-reload')
+            proof = w.recover()
+            assert proof['status'] == 'ORIGINAL_UNIT_LIVENESS_RESTORED'
+            assert proof['after'][source]['ActiveState'] == 'active'
+            assert proof['after'][timer]['ActiveState'] == 'active'
+            assert not w.marker.exists() and not any(w.dropin(u).exists() for u in units)
+            assert w.recover() == proof
+        finally:
+            subprocess.run(['/usr/bin/systemctl', 'stop', *units], check=False, timeout=15)
+            for unit, fragment in fragments.items():
+                (F.RUN/(unit+'.d')/F.NAME).unlink(missing_ok=True)
+                fragment.unlink(missing_ok=True)
+            F.command('daemon-reload')

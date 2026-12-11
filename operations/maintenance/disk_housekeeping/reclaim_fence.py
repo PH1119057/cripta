@@ -301,27 +301,74 @@ class Window:
             path = self.dropin(unit)
             if os.path.lexists(path):
                 E.need(read_exact(path, 0o644) == self.payload, 'HEAP_FENCE_FOREIGN_DROPIN')
+        # Keep scheduled work excluded while restoring long-lived services.
+        # MarketSource Wants= its retention timer; removing every barrier
+        # first races the service verification with a newly triggered job.
+        timers = tuple(u for u in self.units if u.endswith('.timer'))
+        # Resume safely even if an earlier recovery removed timer barriers.
+        for unit in timers:
+            path = self.dropin(unit)
+            path.parent.mkdir(mode=0o755, exist_ok=True)
+            protected_dir(path.parent)
+            if not os.path.lexists(path):
+                write_once(path, self.payload, 0o644)
+        command('daemon-reload', timeout=30)
+        after = states(self.units)
+        E.need(all(row['NeedDaemonReload'] == 'no'
+                   and row['FragmentPath'] == self.original[unit]['FragmentPath']
+                   and (unit not in timers or (
+                       str(self.dropin(unit)) in row['DropInPaths'].split()
+                       and all(Path(p).name < NAME or p == str(self.dropin(unit))
+                               for p in row['DropInPaths'].split())))
+                   for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_TIMER_BARRIER')
+        for unit in timers:
+            if not quiet(states((unit,))[unit]):
+                command('stop', unit, timeout=30)
+        deadline = time.monotonic()+120
         for unit in self.units:
+            if self.original[unit]['Type'] != 'oneshot':
+                continue
+            row = states((unit,))[unit]
+            while not quiet(row):
+                E.need(row['ActiveState'] == 'activating' and time.monotonic() < deadline,
+                       'HEAP_FENCE_ONESHOT_DRAIN_TIMEOUT')
+                time.sleep(0.2)
+                row = states((unit,))[unit]
+        for unit in self.units:
+            if unit in timers:
+                continue
             path = self.dropin(unit)
             if os.path.lexists(path):
+                E.need(read_exact(path, 0o644) == self.payload, 'HEAP_FENCE_FOREIGN_DROPIN')
                 path.unlink()
                 sync(path.parent)
+        command('daemon-reload', timeout=30)
+        after = states(self.units)
+        E.need(all((str(self.dropin(unit)) in row['DropInPaths'].split()) == (unit in timers)
+                   and row['NeedDaemonReload'] == 'no'
+                   and row['FragmentPath'] == self.original[unit]['FragmentPath']
+                   for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_RELOAD')
+        for unit in reversed(self.units):
+            if unit not in timers and self.original[unit]['ActiveState'] == 'active':
+                if states((unit,))[unit]['ActiveState'] != 'active':
+                    command('start', unit, timeout=30)
+        # A timer dependency must not launch an oneshot during this check.
+        after = states(self.units)
+        E.need(all((quiet(row) if unit in timers else
+                    row['ActiveState'] == 'active' if self.original[unit]['ActiveState']
+                    == 'active' else quiet(row)) and not row['Job']
+                   for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_SERVICES')
+        for unit in timers:
+            path = self.dropin(unit)
+            E.need(read_exact(path, 0o644) == self.payload, 'HEAP_FENCE_FOREIGN_DROPIN')
+            path.unlink()
+            sync(path.parent)
         command('daemon-reload', timeout=30)
         after = states(self.units)
         E.need(all(str(self.dropin(unit)) not in row['DropInPaths'].split()
                    and row['NeedDaemonReload'] == 'no'
                    and row['FragmentPath'] == self.original[unit]['FragmentPath']
                    for unit, row in after.items()), 'HEAP_FENCE_RECOVERY_RELOAD')
-        for unit in reversed(self.units):
-            if not unit.endswith('.timer') and self.original[unit]['ActiveState'] == 'active':
-                if states((unit,))[unit]['ActiveState'] != 'active':
-                    command('start', unit, timeout=30)
-        # Verify services before re-enabling their scheduled work.
-        after = states(self.units)
-        E.need(all((row['ActiveState'] == 'active' if self.original[unit]['ActiveState']
-                    == 'active' else quiet(row)) and not row['Job']
-                   for unit, row in after.items() if not unit.endswith('.timer')),
-               'HEAP_FENCE_RECOVERY_SERVICES')
         for unit in reversed(self.units):
             if unit.endswith('.timer') and self.original[unit]['ActiveState'] == 'active':
                 if states((unit,))[unit]['ActiveState'] != 'active':
