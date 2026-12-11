@@ -955,12 +955,16 @@ def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_p
     tokens = (
         b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
         b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
-        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"C2_FULL_SCHEMA_CI_67=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
     )
 
-    def check(value, *, missing=False):
+    def check(value, *, missing=False, old_schema=False, failure=False):
         log = b"\n".join(tokens)
+        if old_schema:
+            log = log.replace(b"C2_FULL_SCHEMA_CI_67=PASS", b"C2_FULL_SCHEMA_CI_66=PASS")
+        if failure:
+            log += b"\nC2_FULL_SCHEMA_CI_67=FAIL:fixture"
         if not missing:
             log += b"\nP90_DIRECTED_CONTRACT_ATTESTATION=" + backfill._canonical(value)
         log_sha = backfill.digest(log)
@@ -981,6 +985,9 @@ def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_p
         )
 
     check(proof)
+    for options in ({"old_schema": True}, {"failure": True}):
+        with pytest.raises(backfill.BackfillBlocked, match="REHEARSAL_LEVELS"):
+            check(proof, **options)
     for value in ({**proof, "cases": proof["cases"][:-1]},
                   {**proof, "runtime_behavior_verified": True},
                   {**proof, "subject": {**subject, "prior_index_sha256": "0"*64}}):

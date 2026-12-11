@@ -1715,7 +1715,7 @@ def test_default_registry_route_full_scope_pg16(
     log = b"\n".join((
         b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
         b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
-        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"C2_FULL_SCHEMA_CI_67=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
     ))
     if outcome != "missing_evidence":

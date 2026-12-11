@@ -2571,6 +2571,7 @@ def verify_candidate_contract_rehearsal(
          and receipt.get("mode") in (
              "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
              "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+             "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL",
          )
          and isinstance(receipt.get("github_tree_inventory_sha256"), str)
          and _DIGEST.fullmatch(receipt["github_tree_inventory_sha256"]) is not None
@@ -2580,12 +2581,22 @@ def verify_candidate_contract_rehearsal(
              "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
              "exchange_mutation",
          )), "CANDIDATE_CONTRACT_REHEARSAL_IDENTITY")
-    need(all(token in log_raw for token in (
+    # The exact current archive runner executes the canonical 67-migration
+    # lifecycle CI list. The obsolete 66 marker is not a current schema proof.
+    # Only standalone output tokens count, not embedded JSON evidence strings.
+    tokens = frozenset(token for line in log_raw.splitlines()
+                       if not line.startswith(b"P90_DIRECTED_CONTRACT_ATTESTATION=")
+                       for token in line.split())
+    need(all(token in tokens for token in (
         b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
         b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
-        b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+        b"C2_FULL_SCHEMA_CI_67=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL",
-    )), "CANDIDATE_CONTRACT_REHEARSAL_LEVELS")
+    )) and not any(token.startswith((
+        b"C0_CANDIDATE_GRAPH=FAIL", b"C1_CAUSAL_SIMULATED=FAIL",
+        b"C2_PG16_SOURCE_LOCK_ROLE=FAIL", b"C2_FULL_SCHEMA_CI_67=FAIL",
+        b"P90_CANDIDATE_PREFLIGHT=FAIL",
+    )) for token in tokens), "CANDIDATE_CONTRACT_REHEARSAL_LEVELS")
     prefix = b"P90_DIRECTED_CONTRACT_ATTESTATION="
     records = [line[len(prefix):] for line in log_raw.splitlines() if line.startswith(prefix)]
     need(len(records) == 1, "CANDIDATE_CONTRACT_ENDPOINT_EVIDENCE_REQUIRED")
