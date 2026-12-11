@@ -1,12 +1,7 @@
 {
   "schema_version": 6,
-  "operation": "PREPARE_SEALED_SUCCESSOR",
-  "component": "EXIT",
-  "baseline_commit": "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869",
-  "source_commit": "5e78d833afaea34493af37db796a4ce148d36ab9",
-  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "prior_manifest_sha256": "8ed8daf1354ecf9ffd9680d1c79ba9ac4f25ecf254edf65ddf33b2c8247ef137",
-  "prior_unit_sha256": "2da19dabc650821e4a51af8e20cbacd600e1cc69af1ca7ae33c5b34005d2aba6",
-  "prior_binding_main": "f5313d8867c6491bfd84dff402fdebe64c6dcc19",
-  "prior_binding_request_sha256": "534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a"
+  "operation": "STATUS_SEALED_COMPONENT",
+  "component": "GATEWAY",
+  "request_commit": "f8ea8cfa0313dc2111fc96da8cf6103481235169",
+  "request_sha256": "93274f7f49cf64cf835de9e5137d6a0ec051fbaf5fc3528864a2108045c9e683"
 }
