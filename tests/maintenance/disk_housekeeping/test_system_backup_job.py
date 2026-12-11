@@ -250,6 +250,47 @@ def test_daily_project_component_marker_and_dependency_closure(tmp_path):
         B.project_snapshot(tmp_path, paths)
 
 
+def test_daily_project_maintenance_rollback_closure(tmp_path):
+    paths = daily_plan()['project_paths']
+    for name in paths:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    prefix = B.MAINTENANCE_ROOT+'/system_backup'
+    component = tmp_path/prefix
+    selected, previous, initial = 'e'*40, 'f'*40, '1'*40
+    for commit in (selected, previous, initial):
+        (component/'releases'/commit).mkdir(parents=True)
+    (component/'current').symlink_to('releases/'+selected)
+    journal = component/'journal.json'
+    record = {'phase': 'COMMITTED', 'installed': selected, 'previous': previous,
+              'manifest': {'commit': selected}, 'previous_manifest': {'commit': previous},
+              'initial_archive': {'commit': initial}}
+    journal.write_bytes(raw(record))
+    journal.chmod(0o600)
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_SELECTION_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.extend((prefix+'/current', prefix+'/journal.json', prefix+'/releases/'+selected))
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_ROLLBACK_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(prefix+'/releases/'+previous)
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_ROLLBACK_COVERAGE'):
+        B.project_snapshot(tmp_path, paths)
+    paths.append(prefix+'/releases/'+initial)
+    before = B.project_snapshot(tmp_path, paths)
+    assert prefix+'/journal.json' in before
+    assert B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)[
+        prefix+'/current'] == 'releases/'+selected
+    journal.write_bytes(raw({**record, 'loaded': selected}))
+    assert B.project_snapshot(tmp_path, paths) != before
+    (component/'deployment.pending').touch()
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_DEPLOYMENT_PENDING'):
+        B.project_snapshot(tmp_path, paths)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+        B.checked_project_inventory(paths+[prefix+'/history'])
+
+
 def test_daily_loaded_unit_configuration_coverage(monkeypatch):
     value = daily_plan()
     unit = 'cripta-gateway-prearm@evidence.service'
