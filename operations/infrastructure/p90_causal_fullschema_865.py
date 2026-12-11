@@ -184,6 +184,14 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
         ).fetchall()
     if observation() != (True, 2):
         raise C2Blocked("FULL_SCHEMA_REGISTRY_INITIAL_STATE")
+    try:
+        with _admin(_TEST_DB) as admin:
+            admin.execute(program(reverse, expected, reverse=True, production=True), prepare=False)
+    except psycopg.errors.RaiseException as exc:
+        if "COMPONENT_REGISTRY_SCHEMA_DB_ACTOR" not in str(exc):
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_PRODUCTION_GUARD_REASON") from None
+    else:
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_PRODUCTION_GUARD")
     reject(reverse, reversing=True, expected_digest=wrong,
            reason="COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT")
     if observation() != (True, 2) or catalog() != expected:
@@ -218,6 +226,32 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
             raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_ACL")
         sql = program(reverse, expected, reverse=True, production=False).decode("utf-8")
         body = sql.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
+        for statement in (
+            "CREATE TABLE component_registry.unexpected_rollback_guard(id integer)",
+            "CREATE INDEX unexpected_rollback_guard ON component_registry.component_release(source_commit)",
+            "GRANT cripta_component_registry_reader TO cripta",
+            "CREATE POLICY unexpected_rollback_guard ON component_registry.component_release USING (true)",
+        ):
+            with admin.transaction(force_rollback=True):
+                admin.execute(statement)
+                try:
+                    with admin.transaction():
+                        admin.execute(body, prepare=False)
+                except psycopg.errors.RaiseException as exc:
+                    if "COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT" not in str(exc):
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CATALOG_REFUSAL_REASON") from None
+                else:
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CATALOG_DRIFT_NOT_REJECTED")
+        with admin.transaction(force_rollback=True):
+            admin.execute("CREATE VIEW public.registry_rollback_guard AS "
+                          "SELECT component_id FROM component_registry.component_release")
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.DependentObjectsStillExist:
+                pass
+            else:
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_EXTERNAL_DEPENDENCY_NOT_REJECTED")
         with admin.transaction(force_rollback=True):
             admin.execute(
                 "INSERT INTO component_registry.deployment_generation(generation_id,state) "
@@ -239,6 +273,7 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
     manifest["registry_schema_roundtrip"] = "PASS"
     manifest["registry_reverse_nonempty"] = "PASS"
     manifest["registry_schema_catalog_guard"] = "PASS"
+    manifest["registry_schema_negative_cases"] = "PASS"
     manifest["registry_schema_catalog_sha256"] = expected
     print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS catalog=" + expected, flush=True)
 
