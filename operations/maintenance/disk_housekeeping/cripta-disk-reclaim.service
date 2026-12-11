@@ -1,0 +1,29 @@
+[Unit]
+Description=CRIPTA explicitly admitted one-time PostgreSQL physical repair
+ConditionPathExists=!/usr/local/libexec/cripta-maintenance/disk_reclaim/deployment.pending
+After=postgresql@16-main.service data-cripta.mount
+Requires=data-cripta.mount
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecCondition=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/disk_reclaim/current/execution_guard.py /usr/local/libexec/cripta-maintenance/disk_reclaim/deployment.pending
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/cripta-maintenance/disk_reclaim/current/operations/maintenance/disk_housekeeping/reclaim_job.py
+TimeoutStartSec=2500
+TimeoutStopSec=45
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+ReadWritePaths=/usr/local/libexec/cripta-maintenance/disk_reclaim
+ReadWritePaths=/run/systemd/system
+ReadWritePaths=/run/lock/cripta-install-verified-release.lock
+ReadWritePaths=/usr/local/libexec/cripta-maintenance/deploy.lock
+ReadWritePaths=/data/cripta/backups/system
+ReadWritePaths=/data/cripta/system_backup_restore_scratch
+UMask=0077

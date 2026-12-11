@@ -101,6 +101,35 @@ def execute_selected(conn: Any, selection: dict[str, Any], limits: Any, gate: An
     return reindex_one(conn, target, limits, gate, expected_role=expected_role)
 
 
+def select_exact_heap(report: dict[str, Any], cfg: dict[str, Any], policy: dict[str, Any],
+                      signal: dict[str, Any], target: Any, *, now: datetime) -> dict[str, Any]:
+    """On-demand fresh selection for one already reviewed heap target.
+
+    Periodic readiness may rank other relations. It must not substitute them
+    for a fixed job. The report is freshly collected by the postgres actor;
+    this function is advisory and never supplies the actual gate.
+    """
+    result: dict[str, Any] = {'status': 'EXACT_HEAP_NOT_ELIGIBLE', 'heap_candidate': None,
+                              'authorized': False}
+    if (not signal.get('requested') or signal.get('monitor_status') != 'FRESH_ADVISORY'
+            or report.get('group') != 'market'):
+        return result
+    plan = reclaim_plan.plan(report, cfg, now=now, maintenance_requested=True,
+                             min_unused_bytes=policy['min_unused_mib']*MIB,
+                             min_unused_pct=policy['min_unused_pct'],
+                             growth_margin_bytes=policy['growth_margin_mib']*MIB)
+    result['plan_status'] = plan['status']
+    if plan['status'] != 'REVIEW_REQUIRED':
+        return result
+    items = [x for x in plan['heap_candidates'] if
+             (x['relation'], x['table_oid'], x['relfilenode'], x['current_bytes']) ==
+             (target.relation, target.table_oid, target.relfilenode, target.current_bytes)
+             and x['screen'] == 'ADDITIONAL_GATES_REQUIRED']
+    if len(items) == 1:
+        result.update(status='HEAP_GATE_PROVIDER_REQUIRED', heap_candidate=items[0])
+    return result
+
+
 def execute_heap_selected(conn: Any, selection: dict[str, Any], limits: Any, gate: Any,
                           *, expected_role: str = 'postgres') -> dict[str, Any]:
     """Separate offline heap path; the trusted gate, not selection, authorizes it."""

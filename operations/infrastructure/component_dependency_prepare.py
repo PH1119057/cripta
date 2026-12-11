@@ -6474,8 +6474,117 @@ def _activate_private_successor_locked(
     )
 
 
-_PRIVATE_MEMBER_PHASES = frozenset({"PRIVATE_MEMBER_START_INTENT",
-                                    "PRIVATE_MEMBER_START_VERIFIED"})
+_PRIVATE_STOP_PHASES = frozenset({"PRIVATE_MEMBER_STOP_INTENT",
+                                  "PRIVATE_MEMBER_STOP_VERIFIED"})
+_PRIVATE_START_PHASES = frozenset({"PRIVATE_MEMBER_START_INTENT",
+                                   "PRIVATE_MEMBER_START_VERIFIED"})
+_PRIVATE_MEMBER_PHASES = _PRIVATE_STOP_PHASES | _PRIVATE_START_PHASES
+
+
+def _private_stop_progress(
+    events: list[dict[str, Any]], *, new: bool, members: tuple[str, ...],
+    initial: dict[str, dict[str, Any] | None],
+) -> tuple[int, str | None]:
+    _need(set(initial) == set(members) and all(
+        value is None or (isinstance(value, dict) and type(value.get("pid")) is int
+                          and (value["pid"] > 0 or (value["pid"] == 0
+                                                   and value.get("failed") is True)))
+        for value in initial.values()), "SUCCESSOR_PRIVATE_STOP_BASELINE")
+    complete = 0
+    pending: str | None = None
+    for row in events:
+        _need(complete < len(members), "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+        unit = members[complete]
+        _need(row.get("unit") == unit and row.get("candidate") is new,
+              "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+        if pending is None and initial[unit] is not None:
+            _need(row.get("phase") == "PRIVATE_MEMBER_STOP_INTENT"
+                  and row.get("identity") == initial[unit], "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+            pending = unit
+        else:
+            _need(row.get("phase") == "PRIVATE_MEMBER_STOP_VERIFIED"
+                  and row.get("already_stopped") is (initial[unit] is None),
+                  "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+            complete += 1
+            pending = None
+    return complete, pending
+
+
+def _private_stop_members(
+    events: list[dict[str, Any]], *, new: bool, members: tuple[str, ...],
+    initial: dict[str, dict[str, Any] | None],
+    observe: Callable[[str], dict[str, Any] | None], guard: Callable[[], None],
+    stop: Callable[[str], None], record: Callable[..., None],
+) -> None:
+    """Continue a dependent-first stop prefix; never replay an uncertain command."""
+    _need(members == (_TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit, *_private_units()),
+          "SUCCESSOR_PRIVATE_STOP_SCOPE")
+    complete, pending = _private_stop_progress(events, new=new, members=members, initial=initial)
+
+    def snapshot() -> None:
+        guard()
+        states = {unit: observe(unit) for unit in members}
+        guard()
+        _need(all(states[u] is None for u in members[:complete]),
+              "SUCCESSOR_PRIVATE_STOP_COMPLETED_DRIFT")
+        _need(pending is None or states[pending] is None,
+              "SUCCESSOR_PRIVATE_MEMBER_STOP_UNKNOWN")
+        _need(all(states[u] == initial[u] for u in members[complete:] if u != pending),
+              "SUCCESSOR_PRIVATE_STOP_UNRECORDED_DRIFT")
+
+    snapshot()
+    if pending is not None:
+        record("PRIVATE_MEMBER_STOP_VERIFIED", unit=pending, candidate=new, already_stopped=False)
+        complete += 1
+        pending = None
+    for unit in members[complete:]:
+        snapshot()
+        if initial[unit] is None:
+            record("PRIVATE_MEMBER_STOP_VERIFIED", unit=unit, candidate=new, already_stopped=True)
+        else:
+            record("PRIVATE_MEMBER_STOP_INTENT", unit=unit, candidate=new, identity=initial[unit])
+            stop(unit)
+            pending = unit
+            snapshot()
+            record("PRIVATE_MEMBER_STOP_VERIFIED", unit=unit, candidate=new, already_stopped=False)
+            pending = None
+        complete += 1
+    snapshot()
+
+
+def _private_stop_windows(
+    events: list[dict[str, Any]], *, protocol: bool, members: tuple[str, ...],
+) -> dict[bool, tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Validate every STOP window, including completed predecessors of rollback."""
+    windows: dict[bool, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    active: bool | None = None
+    for row in events:
+        phase = row["phase"]
+        if phase in _PRIVATE_STOP_PHASES:
+            _need(protocol and active is not None, "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+            assert active is not None
+            windows[active][1].append(row)
+            continue
+        if active is not None:
+            initial, records = windows[active]
+            _need(_private_stop_progress(records, new=active, members=members,
+                                         initial=initial["identities"]) == (len(members), None),
+                  "SUCCESSOR_PRIVATE_STOP_INCOMPLETE")
+            active = None
+        if protocol and phase in ("DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT"):
+            active = phase == "DEPLOY_STOP_INTENT"
+            saved = row.get("stop_snapshot")
+            _need(active not in windows and isinstance(saved, dict)
+                  and set(saved) == {"boot_id", "bindings", "identities"}
+                  and isinstance(saved["identities"], dict)
+                  and isinstance(saved["bindings"], dict)
+                  and isinstance(saved["boot_id"], str),
+                  "SUCCESSOR_PRIVATE_STOP_SNAPSHOT")
+            windows[active] = (saved, [])
+    if active is not None:
+        initial, records = windows[active]
+        _private_stop_progress(records, new=active, members=members, initial=initial["identities"])
+    return windows
 
 
 def _private_start_members(
@@ -6539,19 +6648,21 @@ def _private_start_members(
 
 def _private_resume_start_route(events: list[dict[str, Any]]) -> tuple[bool, str] | None:
     """Select only the exact early transaction prefix, never an unknown failure."""
-    # Member records belong strictly to one contiguous START_INTENT window.
+    # Member records belong strictly to their direction and action window.
     active: bool | None = None
+    allowed: frozenset[str] = frozenset()
     for row in events:
         phase = row["phase"]
         if phase in _PRIVATE_MEMBER_PHASES:
-            _need(active is not None and row.get("candidate") is active,
+            _need(active is not None and row.get("candidate") is active and phase in allowed,
                   "SUCCESSOR_PRIVATE_MEMBER_JOURNAL")
-        elif phase == "DEPLOY_START_INTENT":
-            active = True
-        elif phase == "ROLLBACK_START_INTENT":
-            active = False
+        elif phase in ("DEPLOY_START_INTENT", "ROLLBACK_START_INTENT",
+                       "DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT"):
+            active = phase.startswith("DEPLOY_")
+            allowed = _PRIVATE_STOP_PHASES if phase.endswith("STOP_INTENT") else _PRIVATE_START_PHASES
         else:
             active = None
+            allowed = frozenset()
     common = [row["phase"] for row in events if row["phase"] not in _PRIVATE_MEMBER_PHASES]
     forward = ["ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
                "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT", "DEPLOY_START_INTENT"]
@@ -7010,8 +7121,24 @@ def _bind_private_dependency_locked(
         return observed
 
     member_start_callback: Callable[[bool], None] | None = None
+    member_stop_callback: Callable[[], None] | None = None
+    stop_snapshot_callback: Callable[[bool], dict[str, Any]] | None = None
+    stop_incomplete = False
 
     class PrivateDependencyBindings(SystemdComponentBindings):
+        def stop_owned(self) -> None:
+            nonlocal stop_incomplete
+            if member_stop_callback is None:
+                super().stop_owned()
+            else:
+                stop_incomplete = True
+                member_stop_callback()
+                stop_incomplete = False
+
+        def reconcile(self) -> bool:
+            # A lost STOP outcome is not authorization to issue rollback STOPs.
+            return not stop_incomplete and super().reconcile()
+
         def start_owned(self, *, candidate: bool) -> None:
             if member_start_callback is None:
                 super().start_owned(candidate=candidate)
@@ -7139,6 +7266,84 @@ def _bind_private_dependency_locked(
 
         return guard, verify_manager, reload_needed, start_members
 
+    def stop_operations(
+        saved: dict[str, Any], *, new: bool, actuator: SystemdComponentBindings,
+        guard: Callable[[], None], record: Callable[..., None],
+        snapshot: dict[str, Any] | None = None, events: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        members = (dependent, *units)
+
+        def boot_id() -> str:
+            return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+        def read_bindings() -> dict[str, bytes]:
+            observed: dict[str, bytes] = {}
+            for unit in units:
+                raw_unit = actuator._read(actuator._path(unit))
+                _need(raw_unit in (previous[unit], candidate[unit]),
+                      "SUCCESSOR_PRIVATE_STOP_BINDING")
+                assert raw_unit is not None
+                observed[unit] = raw_unit
+            _need(not new or observed == previous, "SUCCESSOR_PRIVATE_STOP_BINDING")
+            return observed
+
+        guard()
+        disk = read_bindings()
+        boot = boot_id()
+        _need(saved.get("member_stop_protocol") == 1
+              and boot == saved["stop_boot_id"], "SUCCESSOR_PRIVATE_STOP_BOOT")
+
+        def check() -> None:
+            guard()
+            _need(boot_id() == boot and read_bindings() == disk,
+                  "SUCCESSOR_PRIVATE_STOP_SCOPE_DRIFT")
+
+        def observe(unit: str) -> dict[str, Any] | None:
+            state = actuator._state(unit)
+            pid = int(state["MainPID"])
+            if state["ActiveState"] == "inactive" and state["SubState"] == "dead" and pid == 0:
+                return None
+            if not new and state["ActiveState"] == "failed" and pid == 0:
+                return {"pid": 0, "failed": True, "state": state}
+            _need(state["ActiveState"] == "active" and state["SubState"] == "running"
+                  and pid > 0, "SUCCESSOR_PRIVATE_STOP_STATE")
+            raw_unit = entry_unit if unit == dependent else disk[unit]
+            _need(_private_manager_command(raw_unit, host._unit(unit)),
+                  "SUCCESSOR_PRIVATE_STOP_MANAGER")
+            if unit == dependent:
+                actuator._check_dependent(unit)
+                identity = host._loaded(unit, entry_root, _TRADING_ENTRY, commit=entry_commit)
+            else:
+                is_candidate = disk[unit] == candidate[unit]
+                identity = _private_dependency_loaded(
+                    unit, root if is_candidate else prior_root, commit if is_candidate else baseline,
+                    dependency, candidate=True,
+                )
+            _need(identity["pid"] == pid and actuator._state(unit) == state,
+                  "SUCCESSOR_PRIVATE_STOP_IDENTITY")
+            return identity
+
+        hashes = {unit: dep.digest(raw_unit) for unit, raw_unit in disk.items()}
+        if snapshot is None:
+            initial = {unit: observe(unit) for unit in members}
+            check()
+            _need(not new or initial == saved["stop_prior_identities"],
+                  "SUCCESSOR_PRIVATE_STOP_PRIOR_DRIFT")
+            return {"boot_id": boot, "bindings": hashes, "identities": initial}
+        _need(snapshot["boot_id"] == boot and snapshot["bindings"] == hashes
+              and (not new or snapshot["identities"] == saved["stop_prior_identities"]),
+              "SUCCESSOR_PRIVATE_STOP_SNAPSHOT_DRIFT")
+        assert events is not None
+
+        def stop_unit(unit: str) -> None:
+            actuator._ctl("stop", unit)
+
+        _private_stop_members(
+            events, new=new, members=members, initial=snapshot["identities"],
+            observe=observe, guard=check, stop=stop_unit, record=record,
+        )
+        return snapshot
+
     if journal.exists() or journal.is_symlink():
         host._protected(journal)
         _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_PRIVATE_JOURNAL")
@@ -7181,6 +7386,9 @@ def _bind_private_dependency_locked(
             # Aggregate-only historical START intents keep their original
             # verification-only path. Only the new sealed member protocol
             # authorizes a missing action, based on exact physical evidence.
+            stop_protocol = saved.get("member_stop_protocol") == 1
+            windows = _private_stop_windows(events, protocol=stop_protocol,
+                                            members=(dependent, *units))
             route = _private_resume_start_route(events)
             if route is not None and saved.get("member_start_protocol") == 1:
                 new, phase = route
@@ -7211,6 +7419,11 @@ def _bind_private_dependency_locked(
                 )
                 start_phase = ("DEPLOY_" if new else "ROLLBACK_") + "START_INTENT"
                 if phase != start_phase:
+                    if stop_protocol and phase == ("DEPLOY_" if new else "ROLLBACK_") + "STOP_INTENT":
+                        snapshot, records = windows[new]
+                        stop_operations(saved, new=new, actuator=resume_actuator, guard=guard,
+                                        record=record_resume, snapshot=snapshot, events=records)
+
                     def stopped() -> None:
                         for unit in (*units, dependent):
                             state = resume_actuator._state(unit)
@@ -7277,6 +7490,20 @@ def _bind_private_dependency_locked(
     # removed to make an apparently independent Private stop succeed.
     before_dependent = dependent_identity(dependent)
     current_health(accounts)
+    stop_prior: dict[str, Any] = {}
+    if successor is not None:
+        assert prepared_pids is not None
+        stop_prior = {
+            unit: _private_dependency_loaded(unit, prior_root, baseline, dependency, candidate=True)
+            for unit in units
+        }
+        _need({unit: row["pid"] for unit, row in stop_prior.items()} == prepared_pids,
+              "SUCCESSOR_PRIVATE_STOP_PRIOR_DRIFT")
+        stop_prior[dependent] = host._loaded(
+            dependent, entry_root, _TRADING_ENTRY, commit=entry_commit,
+        )
+        _need(dependent_identity(dependent) == before_dependent,
+              "SUCCESSOR_PRIVATE_STOP_PRIOR_DRIFT")
     neighbors = {unit: host._neighbor_unit(unit)
                  for unit in _next_monitor_neighbors(entry_owner) if unit not in units}
     _need(len(neighbors) == 22, "BIND_PRIVATE_NEIGHBOR_SCOPE")
@@ -7295,7 +7522,10 @@ def _bind_private_dependency_locked(
         **({"prior_manifest_sha256": dep.digest(successor.prior_manifest),
             "prior_commit": baseline, "dependent_commit": entry_commit,
             "member_start_protocol": 1, "member_configs": _private_member_configs(),
-            "dependent_prior_pid": int(host._unit(dependent)["MainPID"]),
+            "member_stop_protocol": 1,
+            "stop_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "stop_prior_identities": stop_prior,
+            "dependent_prior_pid": stop_prior[dependent]["pid"],
             "bindings_sha256": {name: dep.digest(data) for name, data in bindings.items()}}
            if successor is not None else {}),
         "dependency_digest": dependency.name, "neighbors": neighbors,
@@ -7367,7 +7597,36 @@ def _bind_private_dependency_locked(
             )
             start_members([])
 
+        def stop_snapshot(new: bool) -> dict[str, Any]:
+            saved = json.loads(proof)
+            guard, _, _, _ = member_operations(
+                saved, new=new, actuator=actuator,
+                verify_checkpoint=verify_start_checkpoint, record=record_member,
+            )
+            return stop_operations(saved, new=new, actuator=actuator, guard=guard,
+                                   record=record_member)
+
+        def stop_with_ledger() -> None:
+            host._protected(journal)
+            raw_events = journal.read_bytes()
+            _need(raw_events.endswith(b"\n"), "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+            events = [json.loads(line) for line in raw_events.splitlines()]
+            _need(events[-1]["phase"] in ("DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT"),
+                  "SUCCESSOR_PRIVATE_STOP_JOURNAL")
+            new = events[-1]["phase"] == "DEPLOY_STOP_INTENT"
+            windows = _private_stop_windows(events, protocol=True, members=(dependent, *units))
+            snapshot, records = windows[new]
+            saved = json.loads(proof)
+            guard, _, _, _ = member_operations(
+                saved, new=new, actuator=actuator,
+                verify_checkpoint=verify_start_checkpoint, record=record_member,
+            )
+            stop_operations(saved, new=new, actuator=actuator, guard=guard,
+                            record=record_member, snapshot=snapshot, events=records)
+
         member_start_callback = start_with_ledger
+        member_stop_callback = stop_with_ledger
+        stop_snapshot_callback = stop_snapshot
 
     def accept() -> None:
         def verify() -> dict[str, Any]:
@@ -7384,6 +7643,9 @@ def _bind_private_dependency_locked(
         host._record(journal, "PRIVATE_DEPENDENCY_STABILITY_PROVEN", **result)
 
     def record(phase: str) -> None:
+        if stop_snapshot_callback is not None and phase in ("DEPLOY_STOP_INTENT", "ROLLBACK_STOP_INTENT"):
+            host._record(journal, phase, stop_snapshot=stop_snapshot_callback(phase == "DEPLOY_STOP_INTENT"))
+            return
         if phase == "COMPONENT_RUNTIME_ACCEPTED" and successor is not None:
             # Marker update belongs to the accepted pair, never a half-switch.
             # transition_component treats a failed journal callback as unknown,

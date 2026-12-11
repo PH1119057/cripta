@@ -9,6 +9,10 @@ The isolated PostgreSQL integration test exercises the real SQL operation.
 from __future__ import annotations
 
 import hashlib
+import json
+from collections.abc import Callable
+from contextlib import contextmanager
+from threading import Event, Thread
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -75,8 +79,11 @@ class HeapGate(Protocol):
     def verify_quiesced(self, target: HeapTarget) -> None:
         """Require externally held writer/reader exclusion until after() returns."""
 
-    def record_attempt(self, target: HeapTarget) -> None:
-        """Persist exact intent before physical DDL."""
+    def record_attempt(self, target: HeapTarget, baseline: dict[str, Any]) -> None:
+        """Durably persist exact pre-DDL identity, contract and row fingerprints."""
+
+    def monitor(self, target: HeapTarget) -> None:
+        """Sample independent held fence and space; never use the DDL connection."""
 
     def after(self, target: HeapTarget, evidence: dict[str, Any]) -> None:
         """Verify independent restore/preservation, disk and service recovery evidence."""
@@ -334,6 +341,158 @@ def inbound_fingerprints(conn: Any, target: HeapTarget) -> list[dict[str, Any]]:
     return result
 
 
+def heap_baseline(target: HeapTarget, state: dict[str, Any], proof: tuple[int, str],
+                  linked: list[dict[str, Any]]) -> dict[str, Any]:
+    """Serializable exact pre-DDL evidence, including unaffected linked rows."""
+    encoded = json.dumps(heap_contract(state), sort_keys=True, separators=(',', ':'),
+                         ensure_ascii=True).encode('ascii')
+    return {
+        'relation': target.relation, 'table_oid': target.table_oid,
+        'relfilenode': state['table_node'], 'relation_bytes': state['total_bytes'],
+        'database_bytes': state['database_bytes'], 'catalog_sha256': hashlib.sha256(encoded).hexdigest(),
+        'row_count': proof[0], 'row_sha256': proof[1], 'linked_tables': linked,
+    }
+
+
+def observe_heap_attempt(conn: Any, target: HeapTarget, baseline: dict[str, Any], *,
+                         expected_role: str = 'postgres') -> dict[str, Any]:
+    """Independent, read-only reconciliation. Never retries DDL or releases a fence.
+
+    Caller must hold the reviewed external exclusion and verify service,
+    signed account, archive and filesystem evidence independently.
+    """
+    need(target.relation in HEAP_REWRITE_RELATIONS and conn.autocommit
+         and conn.info.transaction_status == 0, 'HEAP_RECONCILE_CONNECTION')
+    need((baseline['relation'], baseline['table_oid'], baseline['relfilenode'],
+          baseline['relation_bytes']) == (target.relation, target.table_oid,
+                                          target.relfilenode, target.current_bytes),
+         'HEAP_RECONCILE_TARGET')
+    with conn.transaction():
+        conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+        for key, value in (('statement_timeout', '20s'), ('lock_timeout', '1s'),
+                           ('row_security', 'off'), ('search_path', 'pg_catalog')):
+            conn.execute('SELECT set_config(%s,%s,true)', (key, value))
+        identity = conn.execute(
+            "SELECT current_database(),current_user,session_user,"
+            "current_setting('transaction_read_only'),"
+            "current_setting('server_version_num')::int,pg_is_in_recovery()"
+        ).fetchone()
+        need(identity is not None and identity[:4] == ('cripta', expected_role,
+                                                        expected_role, 'on')
+             and 160000 <= identity[4] < 170000 and not identity[5],
+             'HEAP_RECONCILE_ACTOR')
+        need(conn.execute('SELECT pg_try_advisory_xact_lock(%s)', (LOCK_KEY,)).fetchone()
+             == (True,), 'HEAP_RECONCILE_LOCKED')
+        state = heap_snapshot(conn, target)
+        proof = heap_fingerprint(conn, target, state['pk'])
+        linked = inbound_fingerprints(conn, target)
+        actual = heap_baseline(target, state, proof, linked)
+        matches = all(baseline[key] == actual[key] for key in (
+            'relation', 'table_oid', 'catalog_sha256', 'row_count', 'row_sha256', 'linked_tables'))
+        if not matches:
+            status = 'PRESERVATION_DIVERGED'
+        elif actual['relfilenode'] != baseline['relfilenode']:
+            status = 'REWRITE_IDENTITY_OBSERVED'
+        elif actual['relation_bytes'] == baseline['relation_bytes']:
+            status = 'ORIGINAL_IDENTITY_OBSERVED'
+        else:
+            status = 'PHYSICAL_IDENTITY_AMBIGUOUS'
+        return {'status': status, 'actual': actual, 'retry_authorized': False,
+                'physical_reclaim_verified': False}
+
+
+@contextmanager
+def own_session_cancel(conn: Any, statement: str):
+    """PG16 + psycopg 3.1 compatible, fixed own-session cancellation.
+
+    Prefer the native bounded cancel API when available. Otherwise use a
+    separate connection to the SAME server/role/database and require the
+    original backend's PID, start time, role, database and exact active DDL.
+    Never take a PID from a request. No later SQL may run until join().
+    """
+    native = getattr(conn, 'cancel_safe', None)
+    if callable(native):
+        yield lambda: native(timeout=2.0)
+        return
+
+    import psycopg
+
+    identity_sql = ("SELECT pg_postmaster_start_time(),current_database(),"
+                    "current_user,session_user,inet_server_addr(),inet_server_port(),"
+                    "current_setting('server_version_num')::int,pg_is_in_recovery()")
+    identity = conn.execute(identity_sql).fetchone()
+    need(identity is not None and identity[2] == identity[3]
+         and 160000 <= identity[6] < 170000 and not identity[7], 'HEAP_CANCEL_IDENTITY')
+    pid, started = conn.execute(
+        'SELECT pid,backend_start FROM pg_stat_activity WHERE pid=pg_backend_pid()'
+    ).fetchone()
+    need(pid == conn.info.backend_pid and started is not None, 'HEAP_CANCEL_BACKEND')
+    # libpq connection parameters are derived from the already authenticated
+    # session; credentials never enter receipts/logs or caller input.
+    with psycopg.connect(conn.info.dsn, password=conn.info.password,
+                         connect_timeout=3, autocommit=True,
+                         options='-c default_transaction_read_only=on '
+                                 '-c statement_timeout=2000 -c lock_timeout=500 '
+                                 '-c search_path=pg_catalog') as observer:
+        need(observer.execute(identity_sql).fetchone() == identity
+             and observer.info.backend_pid != pid, 'HEAP_CANCEL_OBSERVER_IDENTITY')
+
+        def cancel() -> None:
+            observer.execute(
+                "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                "WHERE pid=%s AND backend_start=%s AND datname=current_database() "
+                "AND usename=current_user AND backend_type='client backend' "
+                "AND state='active' AND query=%s AND pid<>pg_backend_pid()",
+                (pid, started, statement)).fetchall()
+
+        yield cancel
+
+
+def guarded_heap_sql(conn: Any, query: Any, check: Callable[[], None]) -> None:
+    """Monitor one SQL command and cancel only its own PostgreSQL session.
+
+    No subsequent SQL may run until the monitor has stopped. A cancellation
+    race (including successful SQL before cancellation arrived) is UNKNOWN,
+    never a retry or successful terminal. The caller sets statement_timeout.
+    """
+    statement = query if isinstance(query, str) else query.as_string(conn)
+    # This helper is deliberately restricted to the physical heap command,
+    # not a generic backend-cancellation or arbitrary-SQL interface.
+    need(statement.startswith('VACUUM (FULL, ANALYZE) '), 'HEAP_MONITOR_SQL_SCOPE')
+    check()
+    done = Event()
+    errors: list[Exception] = []
+
+    with own_session_cancel(conn, statement) as cancel:
+        def watch() -> None:
+            while not done.wait(0.25):
+                if not errors:
+                    try:
+                        check()
+                    except Exception as exc:
+                        errors.append(exc)
+                if errors and not done.is_set():
+                    try:
+                        # The same statement is still outstanding. A cancel
+                        # can race initial command dispatch.
+                        cancel()
+                    except Exception:
+                        # Statement timeout remains the independent backstop.
+                        # Never report success if cancel delivery failed.
+                        pass
+
+        worker = Thread(target=watch, name='heap-space-watch', daemon=False)
+        worker.start()
+        try:
+            conn.execute(query)
+        finally:
+            done.set()
+            worker.join()
+            if errors:
+                raise ReclaimBlocked('HEAP_MONITOR_STOP_RECONCILE') from errors[0]
+    check()
+
+
 def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGate, *,
                      expected_role: str = 'postgres') -> dict[str, Any]:
     """Offline physical-only rewrite; no DELETE, automatic retry or online fallback.
@@ -372,6 +531,7 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
             ('statement_timeout', f'{limits.statement_ms}ms'),
             ('temp_file_limit', f'{limits.temp_kib}kB'),
             ('maintenance_work_mem', f'{limits.work_mem_kib}kB'),
+            ('max_parallel_maintenance_workers', '0'),
             ('search_path', 'pg_catalog'),
             ('row_security', 'off'),
         ):
@@ -393,10 +553,10 @@ def rewrite_heap_one(conn: Any, target: HeapTarget, limits: Limits, gate: HeapGa
             '(SELECT count(*) FROM pg_stat_progress_cluster)').fetchone() == (0,),
             'COMPETING_PHYSICAL_JOB')
         gate.verify_quiesced(target)
-        gate.record_attempt(target)
+        gate.record_attempt(target, heap_baseline(target, fresh, proof, linked_before))
         attempted = True
-        conn.execute(sql.SQL('VACUUM (FULL, ANALYZE) {}').format(
-            sql.Identifier(*target.relation.split('.'))))
+        guarded_heap_sql(conn, sql.SQL('VACUUM (FULL, ANALYZE) {}').format(
+            sql.Identifier(*target.relation.split('.'))), lambda: gate.monitor(target))
         gate.verify_quiesced(target)
         after = heap_snapshot(conn, target)
         after_proof = heap_fingerprint(conn, target, after['pk'])

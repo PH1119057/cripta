@@ -1,9 +1,11 @@
 import os
+from threading import current_thread
 
 import pytest
 
 from operations.maintenance.disk_housekeeping import reclaim_cycle as cycle
 from operations.maintenance.disk_housekeeping import reclaim_executor as engine
+from operations.maintenance.disk_housekeeping.reclaim_journal import Journal
 
 
 class FixtureGate:
@@ -81,9 +83,23 @@ def test_pg16_concurrent_reindex_primitive(scenario):
 
 
 class FixtureHeapGate(FixtureGate):
-    def __init__(self, *, mutate_after=None, **kwargs):
+    def __init__(self, *, journal_root, mutate_after=None, **kwargs):
         super().__init__(**kwargs)
         self.mutate_after = mutate_after
+        self.baseline = None
+        self.journal_root = journal_root
+
+    def record_attempt(self, target, baseline):
+        super().record_attempt(target)
+        self.baseline = baseline
+        assert baseline['table_oid'] == target.table_oid
+        assert baseline['relfilenode'] == target.relfilenode
+        assert len(baseline['catalog_sha256']) == 64
+        with Journal(self.journal_root).locked() as journal:
+            journal.begin('a'*32, 'b'*40, 'c'*64, baseline)
+
+    def monitor(self, target):
+        pass
 
     def verify_quiesced(self, target):
         self.calls.append('quiesced')
@@ -94,7 +110,7 @@ class FixtureHeapGate(FixtureGate):
 @pytest.mark.parametrize('scenario', [
     'success', 'denied', 'postcheck_failed', 'linked_changed', 'linked_no_pk',
 ])
-def test_pg16_offline_heap_rewrite_primitive(scenario):
+def test_pg16_offline_heap_rewrite_primitive(scenario, tmp_path):
     dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
     if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
         pytest.skip('isolated PostgreSQL fixture only')
@@ -133,7 +149,10 @@ def test_pg16_offline_heap_rewrite_primitive(scenario):
         def mutate_child():
             conn.execute("UPDATE analytics.fixture_source_child SET payload='changed' WHERE id=1")
 
-        gate = FixtureHeapGate(denied=scenario=='denied', fail_after=scenario=='postcheck_failed',
+        journal_root = tmp_path/'heap-journal'
+        journal_root.mkdir(mode=0o700)
+        gate = FixtureHeapGate(journal_root=journal_root, denied=scenario=='denied',
+                               fail_after=scenario=='postcheck_failed',
                                mutate_after=mutate_child if scenario=='linked_changed' else None)
         limits = engine.Limits(1000, 30000, 128*1024, 64*1024)
         if scenario == 'denied':
@@ -177,3 +196,58 @@ def test_pg16_offline_heap_rewrite_primitive(scenario):
         child_after = conn.execute(
             'SELECT * FROM analytics.fixture_source_child ORDER BY id,kind').fetchall()
         assert (child_after == child_before) == (scenario != 'linked_changed')
+        if gate.baseline is not None:
+            target = engine.HeapTarget(relation, oid, node, size)
+            with Journal(journal_root).locked() as journal:
+                assert journal.pending() == ('a'*32,)
+                saved = journal.intent('a'*32)['baseline']
+                assert saved == gate.baseline
+                observation = engine.observe_heap_attempt(
+                    conn, target, saved, expected_role='cripta')
+                if scenario == 'success':
+                    # Fixture-only independent postcheck receipt; production
+                    # binding must verify the actual external evidence.
+                    journal.seal_reconciled('a'*32, observation, 'd'*64)
+                    assert journal.pending() == ()
+                else:
+                    assert journal.pending() == ('a'*32,)
+            assert observation['retry_authorized'] is False
+            assert observation['physical_reclaim_verified'] is False
+            assert observation['status'] == (
+                'PRESERVATION_DIVERGED' if scenario == 'linked_changed'
+                else 'REWRITE_IDENTITY_OBSERVED')
+
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_pg16_guarded_heap_cancels_only_own_statement(legacy, monkeypatch):
+    dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
+    if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
+        pytest.skip('isolated PostgreSQL fixture only')
+    import psycopg
+
+    if legacy:
+        monkeypatch.setattr(psycopg.Connection, 'cancel_safe', None, raising=False)
+    with (psycopg.connect(dsn, autocommit=True) as conn,
+          psycopg.connect(dsn, autocommit=True) as holder):
+        conn.execute('CREATE TABLE analytics.cancel_heap_fixture (id int PRIMARY KEY)')
+        try:
+            conn.execute('INSERT INTO analytics.cancel_heap_fixture VALUES (1)')
+            node = conn.execute("SELECT relfilenode FROM pg_class WHERE oid="
+                                "'analytics.cancel_heap_fixture'::regclass").fetchone()[0]
+            conn.execute("SET statement_timeout='5s'")
+            with holder.transaction():
+                holder.execute('LOCK TABLE analytics.cancel_heap_fixture IN ACCESS EXCLUSIVE MODE')
+                def check():
+                    if current_thread().name == 'heap-space-watch':
+                        raise RuntimeError('fixture free space exhausted')
+
+                with pytest.raises(engine.ReclaimBlocked, match='HEAP_MONITOR_STOP_RECONCILE'):
+                    engine.guarded_heap_sql(
+                        conn, 'VACUUM (FULL, ANALYZE) analytics.cancel_heap_fixture', check)
+                assert holder.execute('SELECT 1').fetchone() == (1,)
+            assert conn.execute('SELECT * FROM analytics.cancel_heap_fixture').fetchall() == [(1,)]
+            assert conn.execute("SELECT relfilenode FROM pg_class WHERE oid="
+                                "'analytics.cancel_heap_fixture'::regclass").fetchone()[0] == node
+        finally:
+            conn.execute('DROP TABLE analytics.cancel_heap_fixture')

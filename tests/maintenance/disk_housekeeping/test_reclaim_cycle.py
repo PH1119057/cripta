@@ -67,6 +67,7 @@ def test_readiness_uses_fresh_groups_and_restore_capacity(monkeypatch):
     monkeypatch.setattr(ready.audit, 'filesystem', lambda path: r if path == '/' else data)
     monkeypatch.setattr(ready, 'read_monitor', lambda: sample(now, cfg, r, True))
     monkeypatch.setattr(ready, 'backup_metadata', lambda *_: {'restore_status': 'NOT_VERIFIED'})
+    monkeypatch.setattr(ready, 'prior_restore_evidence', lambda *_: {'status': 'NO_PROOF'})
     calls = []
 
     def collect(group):
@@ -125,3 +126,28 @@ def test_native_monitor_remeasures_on_transition_and_preserves_partial(monkeypat
     usage[0] = 81
     third = pg.cycle(cfg, policy, second, now=now+timedelta(seconds=120))
     assert len(calls) == 4 and third['requested'] and not third['authorized']
+
+
+
+def test_exact_heap_selection_does_not_substitute_larger_relation(monkeypatch):
+    from operations.maintenance.disk_housekeeping.reclaim_executor import HeapTarget
+    cfg = audit.load_settings()
+    now = datetime.now(UTC)
+    signal = cycle.request(sample(now, cfg, root(81), True), cfg, root(81), now)
+    target = HeapTarget('analytics.market_publications', 11, 12, 512*1024**2)
+    item = {'relation': target.relation, 'table_oid': 11, 'relfilenode': 12,
+            'current_bytes': target.current_bytes, 'screen': 'ADDITIONAL_GATES_REQUIRED'}
+    other = {**item, 'relation': 'analytics.public_market_source_seconds',
+             'internal_approx_free_bytes': 1024**3}
+    plan = {'status': 'REVIEW_REQUIRED', 'heap_candidates': [other, item]}
+    monkeypatch.setattr(cycle.reclaim_plan, 'plan', lambda *a, **kw: plan)
+    policy = {'min_unused_mib': 128, 'min_unused_pct': 20, 'growth_margin_mib': 256}
+    selected = cycle.select_exact_heap({'group': 'market'}, cfg, policy, signal, target, now=now)
+    assert selected['heap_candidate'] == item and not selected['authorized']
+    plan['heap_candidates'] = [other, {**item, 'relfilenode': 13}]
+    selected = cycle.select_exact_heap({'group': 'market'}, cfg, policy, signal, target, now=now)
+    assert selected['heap_candidate'] is None
+    plan['status'] = 'STALE_DIAGNOSTICS'
+    plan['heap_candidates'] = [item]
+    selected = cycle.select_exact_heap({'group': 'market'}, cfg, policy, signal, target, now=now)
+    assert selected['heap_candidate'] is None

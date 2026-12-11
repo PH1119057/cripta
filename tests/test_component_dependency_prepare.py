@@ -3499,3 +3499,120 @@ def test_status_is_observation_not_activation(tmp_path, monkeypatch):
     assert result["units"][unit]["pid"] == 0
     ctl.assert_called_once_with("list-jobs", "--no-legend", "--plain")
     assert not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize("case", [
+    "fresh", "one_verified", "two_verified", "all_verified", "pending_stopped",
+    "pending_active", "unrecorded_stop", "changed_pid", "completed_restarted",
+    "wrong_order", "wrong_direction", "foreign", "duplicate", "already_stopped",
+    "failed", "guard_denial", "stop_exception",
+])
+def test_private_member_stop_ledger(new, case):
+    members = (stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit, *stage._private_units())
+    initial = {u: {"pid": i + 100, "ticks": str(i)} for i, u in enumerate(members)}
+    if case == "already_stopped":
+        initial[members[0]] = None
+    if case == "failed":
+        initial[members[0]] = {"pid": 0, "failed": True}
+    current = initial.copy()
+    events, commands, records = [], [], []
+
+    def intent(u):
+        return {"phase": "PRIVATE_MEMBER_STOP_INTENT", "unit": u, "candidate": new,
+                "identity": initial[u]}
+
+    def verified(u):
+        return {"phase": "PRIVATE_MEMBER_STOP_VERIFIED", "unit": u, "candidate": new,
+                "already_stopped": False}
+
+    n = {"one_verified": 1, "two_verified": 2, "all_verified": 3,
+         "completed_restarted": 1, "duplicate": 1}.get(case, 0)
+    for unit in members[:n]:
+        events.extend([intent(unit), verified(unit)])
+        current[unit] = None
+    if case in ("pending_stopped", "pending_active"):
+        events.append(intent(members[0]))
+        if case == "pending_stopped":
+            current[members[0]] = None
+    if case == "unrecorded_stop":
+        current[members[1]] = None
+    if case == "changed_pid":
+        current[members[1]] = {"pid": 999}
+    if case == "completed_restarted":
+        current[members[0]] = initial[members[0]]
+    if case == "wrong_order":
+        events.append(intent(members[1]))
+    if case == "wrong_direction":
+        events.append({**intent(members[0]), "candidate": not new})
+    if case == "foreign":
+        events.append({**intent(members[0]), "unit": "foreign"})
+    if case == "duplicate":
+        events.append(intent(members[0]))
+
+    def stop(unit):
+        commands.append(unit)
+        if case == "stop_exception":
+            raise RuntimeError("stop exception")
+        current[unit] = None
+
+    def guard():
+        if case == "guard_denial":
+            raise RuntimeError("guard denied")
+
+    def run():
+        stage._private_stop_members(
+            events, new=new, members=members, initial=initial, observe=current.get,
+            guard=guard, stop=stop,
+            record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+        )
+
+    if case in ("pending_active", "unrecorded_stop", "changed_pid", "completed_restarted",
+                "wrong_order", "wrong_direction", "foreign", "duplicate", "guard_denial"):
+        with pytest.raises(RuntimeError):
+            run()
+        assert not commands and not records
+    elif case == "stop_exception":
+        with pytest.raises(RuntimeError, match="stop exception"):
+            run()
+        assert commands == [members[0]]
+        assert [r["phase"] for r in records] == ["PRIVATE_MEMBER_STOP_INTENT"]
+        events.extend(records)
+        records.clear()
+        commands.clear()
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_STOP_UNKNOWN"):
+            run()
+        assert not commands and not records
+    else:
+        run()
+        skip = {"pending_stopped": 1, "already_stopped": 1}.get(case, n)
+        assert commands == list(members[skip:])
+        assert all(v is None for v in current.values())
+
+
+@pytest.mark.parametrize("new", [True, False])
+def test_private_stop_window_requires_completed_ledger_before_next_action(new):
+    members = (stage._TRADING_ENTRY_OWNERS["ENTRY_SUB"].unit, *stage._private_units())
+    initial = dict.fromkeys(members)
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    events = [{"phase": prefix + "STOP_INTENT",
+               "stop_snapshot": {"boot_id": "boot", "bindings": {}, "identities": initial}}]
+    assert stage._private_stop_windows(events, protocol=True, members=members)[new][1] == []
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_INCOMPLETE"):
+        stage._private_stop_windows(
+            events + [{"phase": prefix + "BINDING_INTENT"}], protocol=True, members=members,
+        )
+    events += [{"phase": "PRIVATE_MEMBER_STOP_VERIFIED", "unit": unit,
+                "candidate": new, "already_stopped": True} for unit in members]
+    stage._private_stop_windows(
+        events + [{"phase": prefix + "BINDING_INTENT"}], protocol=True, members=members,
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_STOP_JOURNAL"):
+        stage._private_stop_windows(events, protocol=False, members=members)
+
+
+def test_private_stop_records_cannot_appear_in_start_window():
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIVATE_MEMBER_JOURNAL"):
+        stage._private_resume_start_route([
+            {"phase": "DEPLOY_START_INTENT"},
+            {"phase": "PRIVATE_MEMBER_STOP_INTENT", "candidate": True},
+        ])

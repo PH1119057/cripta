@@ -247,3 +247,76 @@ def restore_scoped(dump: Path, globals_path: Path, target: Target, *,
             'production_write': False, 'rotation_authorized': False,
             'full_database_restore': False, 'full_server_restore': False,
             'physical_reclaim_authorized': False}
+
+
+def copy_stream_rows(blocks: Iterable[bytes], *, deadline: float,
+                     max_bytes: int) -> Iterator[bytes]:
+    """Split COPY text blocks without materializing the complete relation."""
+    import time
+
+    pending = bytearray()
+    size = 0
+    for block in blocks:
+        B.need(time.monotonic() < deadline, 'SCOPED_LIVE_DEADLINE')
+        size += len(block)
+        B.need(size <= max_bytes, 'SCOPED_LIVE_BYTE_BUDGET')
+        pending.extend(block)
+        while (end := pending.find(b'\n')) >= 0:
+            B.need(end+1 <= MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
+            yield bytes(pending[:end+1])
+            del pending[:end+1]
+        B.need(len(pending) <= MAX_ROW, 'BACKUP_RESTORE_ROW_SIZE')
+    B.need(not pending, 'BACKUP_RESTORE_ROW_INCOMPLETE')
+
+
+def live_scope_fingerprints(conn, scope: tuple[tuple[str, str], ...], *,
+                            deadline: float, max_bytes: int) -> dict:
+    """Read exact pg_dump data columns in the caller's read-only snapshot.
+
+    Generated columns are not COPY data in pg_dump; their definitions are
+    bound separately by the catalog digest. No production authorization.
+    """
+    from psycopg import sql
+
+    B.need(conn.execute("SELECT current_setting('transaction_read_only'),"
+                        "current_setting('transaction_isolation')").fetchone()
+           == ('on', 'repeatable read'), 'SCOPED_LIVE_SNAPSHOT_REQUIRED')
+    B.need(bool(scope) and scope == tuple(sorted(set(scope))),
+           'SCOPED_LIVE_SCOPE')
+    remaining = max_bytes
+    result = {}
+    for schema, table in scope:
+        names(schema, table)
+        columns = conn.execute(
+            "SELECT a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid "
+            "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s "
+            "AND c.relname=%s AND a.attnum>0 AND NOT a.attisdropped "
+            "AND a.attgenerated='' ORDER BY a.attnum", (schema, table)
+        ).fetchall()
+        B.need(bool(columns) and all(IDENT.fullmatch(x[0]) for x in columns),
+               'SCOPED_LIVE_COLUMNS')
+        query = sql.SQL('COPY (SELECT {} FROM {}) TO STDOUT').format(
+            sql.SQL(',').join(sql.Identifier(x[0]) for x in columns),
+            sql.Identifier(schema, table))
+        with conn.cursor() as cursor, cursor.copy(query) as copy:
+            def blocks():
+                nonlocal remaining
+                for block in copy:
+                    remaining -= len(block)
+                    B.need(remaining >= 0, 'SCOPED_LIVE_BYTE_BUDGET')
+                    yield bytes(block)
+
+            result[schema+'.'+table] = fingerprint(
+                copy_stream_rows(blocks(), deadline=deadline, max_bytes=max_bytes))
+    return result
+
+
+def scope_comparison(expected: dict, actual: dict) -> dict:
+    """Exact fingerprints, not counts alone. Never returns write authority."""
+    B.need(set(expected) == set(actual) and bool(expected), 'SCOPED_LIVE_SCOPE')
+    matches = sorted(name for name in expected if expected[name] == actual[name])
+    drift = sorted(set(expected)-set(matches))
+    return {'status': 'SCOPED_LIVE_EQUAL' if not drift else 'SCOPED_LIVE_DRIFT',
+            'matched': matches, 'drifted': drift,
+            'physical_reclaim_authorized': False}
+

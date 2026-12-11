@@ -184,3 +184,26 @@ def test_initial_absence_preserved_after_second_install(setup):
     result = rail.rollback()
     assert result['installed'] == manifest['commit']
     assert result['initial_absence_snapshot']['initial_absence'] is True
+
+
+
+def test_manual_service_install_never_activates_or_schedules(setup):
+    from dataclasses import replace
+
+    rail, adapter, manager, source, manifest = setup
+    policy = replace(adapter.policy, timer=None, timer_bytes=None)
+    manager.policy = policy
+    (source/adapter.policy.timer).unlink()
+    del manifest['files'][adapter.policy.timer]
+    manual = NewTimerAdapter(policy, adapter.unit_dir, manager)
+    rail.adapter = manual
+    state = rail.install(source, manifest)
+    assert state['installed'] == manifest['commit']
+    assert set(manager.loaded) == {policy.service}
+    assert manager.calls == [('daemon-reload',), ('daemon-reload',)]
+    with pytest.raises(ReleaseBlocked, match='MANUAL_SERVICE_NO_TIMER'):
+        manual.activate()
+    with pytest.raises(ReleaseBlocked, match='MANUAL_SERVICE_NO_TIMER'):
+        manual.deactivate()
+    assert rail.rollback()['installed'] is None
+    assert not manager.loaded
