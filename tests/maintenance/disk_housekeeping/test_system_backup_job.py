@@ -390,8 +390,9 @@ def test_daily_project_legacy_exit_rollback_closure(tmp_path):
                         'new_sha256': corrected})+b'\n'+raw({
                             'phase': 'ACCEPTANCE_PENDING', 'unit': unit})+b'\n', 0o600)
     (tmp_path/journal).parent.chmod(0o700)
-    assert B.project_exit_legacy_metadata(
-        tmp_path, names, selected, deadline=time.monotonic()+10)[inputs+'/legacy_runtime.tar'] == archive
+    restored = B.project_exit_legacy_metadata(
+        tmp_path, names, selected, deadline=time.monotonic()+10)
+    assert restored[inputs+'/legacy_runtime.tar'] == archive
     for missing in (old, inputs, journal, binding, B.EXIT_CONTROLLER):
         with pytest.raises(RuntimeError, match='BACKUP_EXIT_ROLLBACK_COVERAGE'):
             B.project_exit_legacy_metadata(
