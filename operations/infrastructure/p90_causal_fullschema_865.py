@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -135,6 +136,157 @@ def _bootstrap(root: Path, manifest: dict):
             )
 
 
+def _check_empty_registry_roundtrip(root: Path, manifest: dict):
+    """Actual PG16 committed DDL via the same guarded SQL as the controller."""
+    from operations.infrastructure.component_registry_schema import (
+        CATALOG_DIGEST, FORWARD, REVERSE, _READ, program,
+    )
+
+    if FORWARD not in _migration_list(root) or not (root / REVERSE).is_file():
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_ROUNDTRIP_SOURCE")
+    with _admin("postgres") as admin:
+        _prove_isolated_cluster(admin)
+
+    def observation():
+        with _admin(_TEST_DB) as admin:
+            return admin.execute(
+                "SELECT to_regnamespace('component_registry') IS NOT NULL,"
+                "(SELECT count(*) FROM pg_roles WHERE rolname IN "
+                "('cripta_component_registry_writer','cripta_component_registry_reader'))"
+            ).fetchone()
+
+    def catalog():
+        with _admin(_TEST_DB) as admin:
+            admin.execute("SET search_path=pg_catalog")
+            return admin.execute(CATALOG_DIGEST).fetchone()[0]
+
+    forward, reverse = (root / FORWARD).read_bytes(), (root / REVERSE).read_bytes()
+    expected = catalog()
+    with _admin(_TEST_DB) as admin:
+        admin.execute("SET search_path=pg_catalog")
+        financial_before = admin.execute(_READ).fetchone()[0]["financial"]
+    wrong = "0" * 64 if expected != "0" * 64 else "1" * 64
+
+    def apply(source, *, reversing, expected_digest=expected):
+        with _admin(_TEST_DB) as admin:
+            admin.execute(program(source, expected_digest, reverse=reversing, production=False),
+                          prepare=False)
+
+    def reject(source, *, reversing, expected_digest, reason):
+        try:
+            apply(source, reversing=reversing, expected_digest=expected_digest)
+        except psycopg.errors.RaiseException as exc:
+            if reason not in str(exc):
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REFUSAL") from None
+        else:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_UNSAFE_PROGRAM")
+
+    with _admin(_TEST_DB) as admin:
+        preserved = admin.execute(
+            "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+        ).fetchall()
+    if observation() != (True, 2):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_INITIAL_STATE")
+    try:
+        with _admin(_TEST_DB) as admin:
+            admin.execute(program(reverse, expected, reverse=True, production=True), prepare=False)
+    except psycopg.errors.RaiseException as exc:
+        if "COMPONENT_REGISTRY_SCHEMA_DB_ACTOR" not in str(exc):
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_PRODUCTION_GUARD_REASON") from None
+    else:
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_PRODUCTION_GUARD")
+    reject(reverse, reversing=True, expected_digest=wrong,
+           reason="COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT")
+    if observation() != (True, 2) or catalog() != expected:
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REVERSE_DRIFT")
+    apply(reverse, reversing=True)
+    if observation() != (False, 0):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_READBACK")
+    reject(forward, reversing=False, expected_digest=wrong,
+           reason="COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT")
+    if observation() != (False, 0):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_FORWARD_COMMITTED")
+    apply(forward, reversing=False)
+    if observation() != (True, 2) or catalog() != expected:
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_READBACK")
+    with _admin(_TEST_DB) as admin:
+        if admin.execute(
+            "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+        ).fetchall() != preserved:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_NEIGHBOR_DRIFT")
+        acl = admin.execute(
+            "SELECT has_schema_privilege('cripta','component_registry','USAGE'),"
+            "has_table_privilege('cripta_component_registry_reader',"
+            "'component_registry.runtime_selected_member','SELECT'),"
+            "has_table_privilege('cripta_component_registry_reader',"
+            "'component_registry.component_release','SELECT'),"
+            "has_table_privilege('cripta_component_registry_writer',"
+            "'component_registry.component_release','INSERT'),"
+            "has_table_privilege('cripta_component_registry_writer',"
+            "'component_registry.component_release','DELETE')"
+        ).fetchone()
+        if acl != (False, True, False, True, False):
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_ACL")
+        sql = program(reverse, expected, reverse=True, production=False).decode("utf-8")
+        body = sql.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
+        for statement in (
+            "CREATE TABLE component_registry.unexpected_rollback_guard(id integer)",
+            "CREATE INDEX unexpected_rollback_guard ON component_registry.component_release(source_commit)",
+            "GRANT cripta_component_registry_reader TO cripta",
+            "CREATE POLICY unexpected_rollback_guard ON component_registry.component_release USING (true)",
+        ):
+            with admin.transaction(force_rollback=True):
+                admin.execute(statement)
+                try:
+                    with admin.transaction():
+                        admin.execute(body, prepare=False)
+                except psycopg.errors.RaiseException as exc:
+                    if "COMPONENT_REGISTRY_SCHEMA_CATALOG_DRIFT" not in str(exc):
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CATALOG_REFUSAL_REASON") from None
+                else:
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CATALOG_DRIFT_NOT_REJECTED")
+        with admin.transaction(force_rollback=True):
+            admin.execute("CREATE VIEW public.registry_rollback_guard AS "
+                          "SELECT component_id FROM component_registry.component_release")
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.DependentObjectsStillExist:
+                pass
+            else:
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_EXTERNAL_DEPENDENCY_NOT_REJECTED")
+        with admin.transaction(force_rollback=True):
+            admin.execute(
+                "INSERT INTO component_registry.deployment_generation(generation_id,state) "
+                "VALUES ('c2-reverse-guard','PREPARED')"
+            )
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.RaiseException as exc:
+                if "COMPONENT_REGISTRY_SCHEMA_NOT_EMPTY" not in str(exc):
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_WRONG_REFUSAL") from None
+            else:
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_UNSAFE_PROGRAM")
+            if admin.execute(
+                "SELECT count(*) FROM component_registry.deployment_generation "
+                "WHERE generation_id='c2-reverse-guard'"
+            ).fetchone() != (1,):
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_DATA_DRIFT")
+    with _admin(_TEST_DB) as admin:
+        admin.execute("SET search_path=pg_catalog")
+        after = admin.execute(_READ).fetchone()[0]
+        if after["financial"] != financial_before or after["catalog_sha256"] != expected:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_FINANCIAL_OR_CATALOG_DRIFT")
+    manifest["registry_schema_financial_preserved"] = "PASS"
+    manifest["registry_schema_roundtrip"] = "PASS"
+    manifest["registry_reverse_nonempty"] = "PASS"
+    manifest["registry_schema_catalog_guard"] = "PASS"
+    manifest["registry_schema_negative_cases"] = "PASS"
+    manifest["registry_schema_catalog_sha256"] = expected
+    print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS catalog=" + expected, flush=True)
+
+
 def _check_real_schema(root: Path, manifest: dict):
     with _admin(_TEST_DB) as admin:
         for target in (
@@ -235,6 +387,21 @@ def run_full_schema(
             try:
                 _create_db_and_role()
                 _bootstrap(code_root, manifest)
+                # The management-schema receipt is admitted only from the
+                # exact offline candidate archive. Legacy installed-release
+                # C2 callers keep the real SQL checks without adding test files
+                # to the production runtime package.
+                if candidate_archive:
+                    suite = unittest.defaultTestLoader.discover(
+                        str(code_root / "tests"), pattern="test_component_registry_schema.py",
+                    )
+                    if suite.countTestCases() != 8:
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TEST_INVENTORY")
+                    result = unittest.TextTestRunner(verbosity=2).run(suite)
+                    if not result.wasSuccessful() or result.testsRun != 8:
+                        raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TESTS")
+                    manifest["registry_schema_controller_tests"] = "8/8 PASS"
+                _check_empty_registry_roundtrip(code_root, manifest)
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"
                 print(

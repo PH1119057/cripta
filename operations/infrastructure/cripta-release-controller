@@ -1078,7 +1078,9 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
                               "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
                               "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED",
                               "COMPONENT_GENERATION_ROLLED_BACK",
-                              "COMPONENT_STATUS_OBSERVED"):
+                              "COMPONENT_STATUS_OBSERVED",
+                              "COMPONENT_REGISTRY_SCHEMA_ACCEPTED",
+                              "COMPONENT_REGISTRY_SCHEMA_ROLLED_BACK"):
                 raise ControllerError("COMPONENT_ACCEPTANCE_NOT_TERMINAL")
             return str(result)
         finally:

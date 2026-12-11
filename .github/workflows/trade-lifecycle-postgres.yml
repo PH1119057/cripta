@@ -177,6 +177,7 @@ jobs:
             research/server/backup research/server/connectivity research/server/monitoring \
             research/server/control pyproject.toml \
             tests/test_p90_causal_release_preflight_865.py tests/test_p90_causal_pg16_865.py \
+            tests/test_component_registry_schema.py \
             tests/postgres_trade_lifecycle_bootstrap.sql .github/workflows/trade-lifecycle-postgres.yml \
             | sudo -u "$actor" tar -xf - -C "$candidate"
           printf '%s\n' "$sha" | sudo -u "$actor" tee "$candidate/INSTALLED_COMMIT" >/dev/null

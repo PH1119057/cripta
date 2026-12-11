@@ -1,7 +1,10 @@
 {
   "schema_version": 6,
-  "operation": "STATUS_SEALED_COMPONENT",
-  "component": "GATEWAY",
-  "request_commit": "f8ea8cfa0313dc2111fc96da8cf6103481235169",
-  "request_sha256": "93274f7f49cf64cf835de9e5137d6a0ec051fbaf5fc3528864a2108045c9e683"
+  "operation": "INSTALL_COMPONENT_REGISTRY_SCHEMA",
+  "forward_sha256": "6679beecbfab3eb8e2721bb184d806deeac775080d33b0a6bb5190ac3e8d0eff",
+  "reverse_sha256": "37bce7ba387611a4416fec64c078ec25bf842100fd731f96e5d8049221df53fa",
+  "catalog_sha256": "e6e8446225f1071dcf9c77f3110c3c382a1893679b0938f74f853bbbbce92af8",
+  "rehearsal_commit": "b5226fb6545340cb4bd5b269e214a01e9ef3cb7f",
+  "rehearsal_run_id": "20261211T203153Z_21191bd324",
+  "rehearsal_sha256": "362a1ba57c386db99dc2ec497982cc80f6d9a7e3533c757b503f9b9d0d6ddeef"
 }
