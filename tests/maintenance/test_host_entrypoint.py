@@ -502,5 +502,5 @@ def test_disk_install_requires_authenticated_api_before_actuation(tmp_path, monk
 def test_disk_controller_new_seal_preserves_rolling_generation():
     from operations.maintenance.disk_housekeeping import entrypoint as disk
 
-    assert disk.PACKAGE.name == 'first-install-controller-v7'
+    assert disk.PACKAGE.name == 'first-install-controller-v8'
     assert disk.CONTROLLER_FILES[-1].endswith('/disk_housekeeping/entrypoint.py')

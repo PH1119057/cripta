@@ -20,7 +20,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v7')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v8')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',

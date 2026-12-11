@@ -214,6 +214,19 @@ MAINTENANCE_COMPONENTS = frozenset({
 PROJECT_MAINTENANCE = re.compile(
     MAINTENANCE_ROOT + '/(?:' + '|'.join(sorted(MAINTENANCE_COMPONENTS))
     + r')/(?:current|journal\.json|releases/[0-9a-f]{40})')
+# Exact currently needed management and release rails. Older controller
+# generations and unrelated root scripts are not a blanket backup scope.
+PROJECT_MANAGEMENT_FILES = frozenset({
+    'usr/local/libexec/cripta-real-service-broker/real_service_broker.py',
+    'usr/local/libexec/cripta-release-controller/cripta-release-controller',
+    'usr/local/libexec/cripta-release-controller/release_controller_gate.py',
+    'usr/local/libexec/cripta-release-controller/release_controller_github.py',
+})
+PROJECT_MANAGEMENT_PACKAGES = {
+    MAINTENANCE_ROOT+'/first-install-controller-v7': 11,
+    MAINTENANCE_ROOT+'/first-install-controller-v8': 11,
+    MAINTENANCE_ROOT+'/rolling-controller-v2': 7,
+}
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -229,6 +242,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
                   or PROJECT_DEPENDENCY.fullmatch(name) is not None
                   or PROJECT_MARKER.fullmatch(name) is not None
                   or PROJECT_MAINTENANCE.fullmatch(name) is not None
+                  or name in PROJECT_MANAGEMENT_FILES or name in PROJECT_MANAGEMENT_PACKAGES
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
                       'srv/cripta/source_checkout/') in PROJECT_SOURCE)
                   or PROJECT_REPORT.fullmatch(name) is not None),
@@ -291,6 +305,46 @@ def project_component_metadata(root: Path, names: tuple[str, ...]) -> dict[str, 
     return out
 
 
+def project_management_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Bind protected host management inputs, not arbitrary /usr/local content."""
+    out = {}
+
+    def protected(path: Path, *, directory: bool = False, sealed: bool = False) -> None:
+        st = path.lstat()
+        need(path.resolve(strict=True) == path and st.st_uid == os.geteuid()
+             and st.st_gid == os.getegid() and not st.st_mode & 0o022
+             and (stat.S_ISDIR(st.st_mode) if directory else
+                  stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+             and (not sealed or stat.S_IMODE(st.st_mode) == 0o444),
+             'BACKUP_MANAGEMENT_METADATA')
+
+    def record(path: Path, *, sealed: bool = False) -> None:
+        protected(path, sealed=sealed)
+        out[path.relative_to(root).as_posix()] = hashlib.sha256(
+            project_metadata_bytes(path)).hexdigest()
+
+    for name in sorted(PROJECT_MANAGEMENT_FILES | set(PROJECT_MANAGEMENT_PACKAGES)):
+        path = root/name
+        if not path.exists() and not path.is_symlink():
+            continue
+        need(name in names, 'BACKUP_MANAGEMENT_COVERAGE')
+        if name in PROJECT_MANAGEMENT_FILES:
+            protected(path.parent, directory=True)
+            record(path)
+            continue
+        protected(path, directory=True)
+        files = 0
+        for child in path.rglob('*'):
+            if child.is_dir() and not child.is_symlink():
+                protected(child, directory=True)
+                continue
+            files += 1
+            need(files <= PROJECT_MANAGEMENT_PACKAGES[name], 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
+            record(child, sealed=True)
+        need(files == PROJECT_MANAGEMENT_PACKAGES[name], 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
+    return out
+
+
 def project_maintenance_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
     """Cover the selected maintenance releases and their durable rollback roots.
 
@@ -308,6 +362,10 @@ def project_maintenance_metadata(root: Path, names: tuple[str, ...]) -> dict[str
     for component in entries:
         current = component/'current'
         if not current.exists() and not current.is_symlink():
+            if component.name in MAINTENANCE_COMPONENTS:
+                need(not any(p.exists() or p.is_symlink() for p in (
+                    component/'journal.json', component/'deployment.pending')),
+                    'BACKUP_MAINTENANCE_SELECTION_MISSING')
             continue
         need(component.name in MAINTENANCE_COMPONENTS
              and component.resolve(strict=True) == component and current.is_symlink(),
@@ -387,6 +445,7 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
             out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     out.update(project_component_metadata(root, names))
     out.update(project_maintenance_metadata(root, names))
+    out.update(project_management_metadata(root, names))
     return out
 
 
@@ -411,7 +470,9 @@ def project_internal_links(root: Path, paths: list[str], *,
         normalized = os.path.normpath(os.path.join('/'+str(Path(name).parent), target))
         if (normalized in ('/srv/cripta', '/srv/cripta-share/reports', '/'+MAINTENANCE_ROOT)
                 or normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/',
-                                          '/'+MAINTENANCE_ROOT+'/'))):
+                                          '/'+MAINTENANCE_ROOT+'/',
+                                          '/usr/local/libexec/cripta-real-service-broker/',
+                                          '/usr/local/libexec/cripta-release-controller/'))):
             relative = normalized.removeprefix('/')
             need(any(relative == n or relative.startswith(n+'/') for n in names),
                  'BACKUP_PROJECT_INTERNAL_LINK_COVERAGE')

@@ -296,6 +296,58 @@ def test_daily_project_maintenance_rollback_closure(tmp_path):
         B.checked_project_inventory(paths+[prefix+'/history'])
 
 
+def test_daily_project_management_coverage_and_seal(tmp_path):
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    broker = 'usr/local/libexec/cripta-real-service-broker/real_service_broker.py'
+    path = tmp_path/broker
+    path.parent.mkdir(parents=True)
+    path.write_text('broker')
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_COVERAGE'):
+        B.project_snapshot(tmp_path, names)
+    names.append(broker)
+    package_name = B.MAINTENANCE_ROOT+'/first-install-controller-v8'
+    package = tmp_path/package_name
+    package.mkdir(parents=True)
+    names.append(package_name)
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_PACKAGE_SCOPE'):
+        B.project_snapshot(tmp_path, names)
+    for i in range(B.PROJECT_MANAGEMENT_PACKAGES[package_name]):
+        part = package/f'fixture-{i}.py'
+        part.write_text('fixture')
+        part.chmod(0o444)
+    before = B.project_snapshot(tmp_path, names)
+    assert broker in before
+    path.write_text('new broker')
+    assert B.project_snapshot(tmp_path, names) != before
+    (package/'fixture-0.py').chmod(0o644)
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_METADATA'):
+        B.project_snapshot(tmp_path, names)
+    for extra in ('usr/local/libexec', B.MAINTENANCE_ROOT+'/first-install-controller-v6',
+                  'usr/local/libexec/cripta-real-service-broker',
+                  'usr/local/libexec/cripta-release-controller/unknown'):
+        with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+            B.checked_project_inventory(names+[extra])
+
+
+def test_daily_missing_selection_does_not_hide_pending_deployment(tmp_path):
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (tmp_path/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (tmp_path/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    component = tmp_path/B.MAINTENANCE_ROOT/'system_backup'
+    component.mkdir(parents=True)
+    (component/'deployment.pending').touch()
+    with pytest.raises(RuntimeError, match='BACKUP_MAINTENANCE_SELECTION_MISSING'):
+        B.project_snapshot(tmp_path, names)
+
+
 def test_daily_loaded_unit_configuration_coverage(monkeypatch):
     value = daily_plan()
     unit = 'cripta-gateway-prearm@evidence.service'
