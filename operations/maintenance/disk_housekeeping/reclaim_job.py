@@ -434,8 +434,10 @@ def preview(path: Path) -> dict:
                     units[unit] = unit_identity(unit)
         with missing_context('PREVIEW_INSPECT'):
             diagnostics = inspect(path)
+        with missing_context('PREVIEW_SCRATCH_PREFLIGHT'):
+            A.heap_preflight(parent=N.PARENT)
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
-                'units': units, 'diagnostics': diagnostics}
+                'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS'}
 
 
 def execute(path: Path, request: dict) -> dict:
@@ -463,6 +465,7 @@ def execute(path: Path, request: dict) -> dict:
                'HEAP_JOB_RECONCILE_REQUIRED')
         verify_review(request)
         screen_for(inspect(path), target, cfg, policy)
+        A.heap_preflight(parent=N.PARENT)
         start = S.read_volumes()
         record(history/('request-'+rid+'.json'), {
             'request': request, 'volumes': [asdict(v) for v in start]})

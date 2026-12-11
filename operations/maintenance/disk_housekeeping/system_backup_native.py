@@ -322,10 +322,12 @@ def production_actor(argv: list[str], *, parent: str, deadline: float):
     """
     B.need(parent in (PARENT, RECLAIM_PARENT), 'BACKUP_NATIVE_PARENT')
     binary = Path(argv[0])
-    B.need(binary.parent == B.PG and binary.name in ('psql', 'pg_dump', 'pg_dumpall')
-           and all(x in argv for x in ('--host=/var/run/postgresql', '--port=5432',
-                                      '--username=postgres', '--no-password')),
-           'BACKUP_SOURCE_COMMAND')
+    scratch_probe = argv == ['/usr/bin/test', '-x', str(SCRATCH)]
+    B.need(scratch_probe or (
+        binary.parent == B.PG and binary.name in ('psql', 'pg_dump', 'pg_dumpall')
+        and all(x in argv for x in ('--host=/var/run/postgresql', '--port=5432',
+                                   '--username=postgres', '--no-password'))),
+        'BACKUP_SOURCE_COMMAND')
     if parent == PARENT:
         yield ['/usr/sbin/runuser', '-u', 'postgres', '--', *argv]
         return
@@ -423,7 +425,16 @@ def preflight_inventory(config_root: Path, required: list[str]) -> int:
     return total
 
 
-def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
+def _scratch_actor_traverse(*, parent: str = PARENT) -> None:
+    # Reclaim runs with a hardened root parent lacking effective CAP_SETUID.
+    # Reuse the exact native postgres child rail; never relax that sandbox.
+    with production_actor(['/usr/bin/test', '-x', str(SCRATCH)], parent=parent,
+                          deadline=time.monotonic()+15) as cmd:
+        actor = subprocess.run(cmd, check=False, capture_output=True, timeout=15, env=ENV)
+    B.need(actor.returncode == 0, 'BACKUP_SCRATCH_ACTOR_TRAVERSE')
+
+
+def _filesystem_preflight(peak_bytes: int, reserve: int, *, parent: str = PARENT) -> None:
     root = B.ROOT.lstat()
     scratch = SCRATCH.lstat()
     B.need(B.ROOT.resolve(strict=True) == B.ROOT and stat.S_ISDIR(root.st_mode)
@@ -434,11 +445,7 @@ def _filesystem_preflight(peak_bytes: int, reserve: int) -> None:
            and scratch.st_dev == root.st_dev != Path('/').stat().st_dev
            and not any(SCRATCH.iterdir()), 'BACKUP_SCRATCH_SCOPE')
     # Read-only test as the real scratch database actor, not root's access.
-    actor = subprocess.run(
-        ['/usr/sbin/runuser', '-u', 'postgres', '--', '/usr/bin/test', '-x', str(SCRATCH)],
-        check=False, capture_output=True, timeout=15, env=ENV,
-    )
-    B.need(actor.returncode == 0, 'BACKUP_SCRATCH_ACTOR_TRAVERSE')
+    _scratch_actor_traverse(parent=parent)
     B.need(B.available(B.ROOT) >= peak_bytes+reserve, 'BACKUP_PEAK_HEADROOM')
 
 
@@ -767,12 +774,17 @@ def scratch_rewrite_measurement(target: NativeTarget, dump: Path, proof: dict, *
             'production_peak_bound_verified': False, 'physical_reclaim_authorized': False}
 
 
-def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT) -> dict:
-    """Read-only production capture; all restore SQL stays on isolated Data SSD."""
+def heap_preflight(*, parent: str) -> None:
+    """Prove actual scratch actor and headroom without creating a scratch archive."""
     require_job_scope(peak_bytes=HEAP_PEAK, reserve=B.MIN_RESERVE,
                       max_seconds=HEAP_SECONDS, parent=parent)
+    _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE, parent=parent)
+
+
+def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT) -> dict:
+    """Read-only production capture; all restore SQL stays on isolated Data SSD."""
     B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
-    _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE)
+    heap_preflight(parent=parent)
     guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
     bootstrap, catalog, roles = source_identity(parent=parent)
     inventory = heap_source_scope(parent=parent)
