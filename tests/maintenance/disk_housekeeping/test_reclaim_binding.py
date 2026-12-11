@@ -299,3 +299,23 @@ def test_one_time_protected_open_does_not_require_flat():
     a = replace(a, pause_proof_sha256=B.digest(proof))
     with pytest.raises(E.ReclaimBlocked, match='PAUSE_PROTECTION'):
         B.validate_account_safety(a, proof, now)
+
+
+def test_native_selection_preview_never_dispatches(monkeypatch):
+    a = admission()
+    conn = object()
+    cfg = B.audit.load_settings()
+    policy = {'schema_version': 1, 'min_unused_mib': 128, 'min_unused_pct': 20,
+              'growth_margin_mib': 256, 'diagnostics_interval_seconds': 900}
+    monkeypatch.setattr(B.audit, 'filesystem', lambda _: {})
+    monkeypatch.setattr(B.reclaim_cycle, 'request',
+                        lambda *args: {'requested': True, 'monitor_status': 'FRESH_ADVISORY'})
+    monkeypatch.setattr(B.reclaim_diagnostics, 'collect',
+                        lambda c, g, **kw: {'group': 'market'} if c is conn else None)
+    monkeypatch.setattr(B.reclaim_cycle, 'select_exact_heap',
+                        lambda *args, **kw: {'status': 'HEAP_GATE_PROVIDER_REQUIRED'})
+    monkeypatch.setattr(B.reclaim_cycle, 'execute_heap_selected',
+                        lambda *args, **kw: pytest.fail('preview reached execution'))
+    assert B.native_heap_selection(conn, a.target, {}, cfg, policy) == {
+        'selection': {'status': 'HEAP_GATE_PROVIDER_REQUIRED'},
+        'monitor_status': 'FRESH_ADVISORY', 'requested': True, 'authorized': False}

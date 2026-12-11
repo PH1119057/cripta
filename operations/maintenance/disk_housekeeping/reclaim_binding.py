@@ -368,10 +368,23 @@ def execute_exact_heap(gate: BoundGate, read_conn: Any, monitor_sample: dict,
     gate.admission.validate(now=datetime.now(UTC))
     gate.providers.verify_authorization(gate.admission)
     gate.providers.verify_fence(gate.admission)
-    cfg_policy = reclaim_cycle.validate_policy(policy)
-    signal = reclaim_cycle.request(monitor_sample, cfg, audit.filesystem('/'), datetime.now(UTC))
-    report = reclaim_diagnostics.collect(read_conn, 'market', expected_role=gate.expected_role)
-    selection = reclaim_cycle.select_exact_heap(
-        report, cfg, cfg_policy, signal, gate.admission.target, now=datetime.now(UTC))
+    selection = native_heap_selection(read_conn, gate.admission.target, monitor_sample, cfg,
+                                      policy, expected_role=gate.expected_role)['selection']
     return reclaim_cycle.execute_heap_selected(
         gate.conn, selection, LIMITS, gate, expected_role=gate.expected_role)
+
+
+def native_heap_selection(read_conn: Any, target: E.HeapTarget, monitor_sample: dict,
+                          cfg: dict, policy: dict, *, expected_role: str = 'postgres') -> dict:
+    """Same advisory selector for the native executor and read-only preview.
+
+    It supplies neither writer exclusion nor execution authorization.
+    """
+    E.need(target.relation == N.HEAP_RELATION, 'HEAP_NATIVE_SELECTION_SCOPE')
+    cfg_policy = reclaim_cycle.validate_policy(policy)
+    signal = reclaim_cycle.request(monitor_sample, cfg, audit.filesystem('/'), datetime.now(UTC))
+    report = reclaim_diagnostics.collect(read_conn, 'market', expected_role=expected_role)
+    selection = reclaim_cycle.select_exact_heap(
+        report, cfg, cfg_policy, signal, target, now=datetime.now(UTC))
+    return {'selection': selection, 'monitor_status': signal.get('monitor_status'),
+            'requested': signal['requested'], 'authorized': False}

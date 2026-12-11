@@ -446,9 +446,17 @@ def preview(path: Path) -> dict:
             diagnostics = inspect(path)
         with missing_context('PREVIEW_SCRATCH_PREFLIGHT'):
             A.heap_preflight(parent=N.PARENT)
+        signed = signed_preview()
+        cfg, policy = R.settings()
+        row = next(x for x in diagnostics['tables'] if x['relation'] == A.HEAP_RELATION)
+        target = E.HeapTarget(row['relation'], row['oid'], row['relfilenode'], row['total_bytes'])
+        with missing_context('PREVIEW_NATIVE_SELECTION'):
+            selection = N.run_read_only(path, {
+                'release': path.name, 'action': 'selection', 'target': asdict(target),
+                'config': cfg, 'policy': policy, 'monitor': R.read_monitor()})
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
                 'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS',
-                'signed_protection': signed_preview()}
+                'signed_protection': signed, 'native_selection': selection}
 
 
 def execute(path: Path, request: dict) -> dict:
