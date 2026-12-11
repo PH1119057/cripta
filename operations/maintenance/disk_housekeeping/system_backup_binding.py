@@ -147,9 +147,15 @@ class BackupTimerAdapter(SystemdTimerAdapter):
         return service['ProtectSystem'] == 'no' and service['NoNewPrivileges'] == 'no'
 
     def snapshot(self) -> dict:
-        for name in ('rehearsal.request.json', 'rehearsal.claim.json', 'rehearsal.start.json'):
+        for name in ('rehearsal.request.json', 'rehearsal.claim.json', 'rehearsal.start.json',
+                     'file-rehearsal.start.json', 'file-rehearsal.claim.json',
+                     'heap-proof.start.json', 'heap-proof.claim.json',
+                     'daily.claim.json', 'daily.claim.json.tmp'):
             p = FENCE.parent / name
             need(not p.exists() and not p.is_symlink(), 'BACKUP_REHEARSAL_PENDING')
+        for name in ('.publication.pending.json', '.publication.pending.json.tmp'):
+            p = Path('/data/cripta/backups/system') / name
+            need(not p.exists() and not p.is_symlink(), 'BACKUP_PUBLICATION_PENDING')
         current = self.transport.show(SERVICE, ('ActiveState', 'MainPID', 'ControlPID', 'Job'))
         need(current == {'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0',
                          'Job': ''}, 'BACKUP_SERVICE_NOT_IDLE')
