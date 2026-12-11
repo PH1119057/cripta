@@ -383,7 +383,10 @@ def test_file_only_schema_guard_reads_real_pg16_without_mutation() -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
     try:
         from component_dependency_prepare import (  # noqa: PLC0415
-            _WS_SQL_GRANT, _WS_SQL_NEW_TTL, _WS_SQL_OLD_TTL, _WS_SQL_PATH,
+            _WS_SQL_GRANT,
+            _WS_SQL_NEW_TTL,
+            _WS_SQL_OLD_TTL,
+            _WS_SQL_PATH,
             _ws_unchanged_schema_program,
         )
     finally:
