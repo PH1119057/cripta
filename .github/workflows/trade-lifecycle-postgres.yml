@@ -16,7 +16,8 @@ permissions:
 
 jobs:
   lifecycle-58:
-    runs-on: ubuntu-latest
+    # Exact local PG16 binaries are part of the candidate-rehearsal contract.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -183,6 +184,7 @@ jobs:
           sudo chown -R "107:$gid" "$candidate/.venv"
           echo "CI_EXACT_ARCHIVE_COMMIT=$sha"
           sudo -u "$actor" env -i HOME="$candidate" PATH=/usr/bin:/bin \
+            LD_LIBRARY_PATH="$Python_ROOT_DIR/lib" \
             PYTHONPATH="$candidate:$candidate/src" PYTHONDONTWRITEBYTECODE=1 \
             "$candidate/.venv/bin/python" -B \
             "$candidate/operations/infrastructure/p90_causal_release_preflight.py" \
