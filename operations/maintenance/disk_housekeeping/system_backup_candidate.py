@@ -206,6 +206,14 @@ PROJECT_RELEASE = re.compile(
     r'srv/cripta/(?:runtime|dashboard-ui|components/[a-z0-9_]+)/releases/[0-9a-f]{40}')
 PROJECT_DEPENDENCY = re.compile(r'srv/cripta/components/dependencies/[0-9a-f]{64}')
 PROJECT_MARKER = re.compile(r'srv/cripta/components/[a-z0-9_]+/COMPONENT_INSTALLED_COMMIT')
+MAINTENANCE_ROOT = 'usr/local/libexec/cripta-maintenance'
+MAINTENANCE_COMPONENTS = frozenset({
+    'disk_housekeeping', 'disk_reclaim', 'disk_reclaim_pg_diagnostics',
+    'disk_reclaim_readiness', 'rolling_state_retention', 'storage_retention', 'system_backup',
+})
+PROJECT_MAINTENANCE = re.compile(
+    MAINTENANCE_ROOT + '/(?:' + '|'.join(sorted(MAINTENANCE_COMPONENTS))
+    + r')/(?:current|journal\.json|releases/[0-9a-f]{40})')
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -220,6 +228,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
              and (name in PROJECT_FIXED or PROJECT_RELEASE.fullmatch(name) is not None
                   or PROJECT_DEPENDENCY.fullmatch(name) is not None
                   or PROJECT_MARKER.fullmatch(name) is not None
+                  or PROJECT_MAINTENANCE.fullmatch(name) is not None
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
                       'srv/cripta/source_checkout/') in PROJECT_SOURCE)
                   or PROJECT_REPORT.fullmatch(name) is not None),
@@ -282,6 +291,69 @@ def project_component_metadata(root: Path, names: tuple[str, ...]) -> dict[str, 
     return out
 
 
+def project_maintenance_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Cover the selected maintenance releases and their durable rollback roots.
+
+    Only committed installation journals and their exact referenced releases
+    belong here. Never capture deployment fences, active claims or all history.
+    """
+    base = root/MAINTENANCE_ROOT
+    if not base.exists() and not base.is_symlink():
+        return {}
+    need(base.resolve(strict=True) == base and base.is_dir(),
+         'BACKUP_MAINTENANCE_ROOT_IDENTITY')
+    entries = sorted(base.iterdir())
+    need(len(entries) <= 128, 'BACKUP_MAINTENANCE_INVENTORY_LIMIT')
+    out: dict[str, str] = {}
+    for component in entries:
+        current = component/'current'
+        if not current.exists() and not current.is_symlink():
+            continue
+        need(component.name in MAINTENANCE_COMPONENTS
+             and component.resolve(strict=True) == component and current.is_symlink(),
+             'BACKUP_MAINTENANCE_COMPONENT_SCOPE')
+        prefix = component.relative_to(root).as_posix()
+        relative = prefix+'/journal.json'
+        need(prefix+'/current' in names and relative in names,
+             'BACKUP_MAINTENANCE_SELECTION_COVERAGE')
+        fence = component/'deployment.pending'
+        need(not fence.exists() and not fence.is_symlink(),
+             'BACKUP_MAINTENANCE_DEPLOYMENT_PENDING')
+        journal = root/relative
+        st = journal.lstat()
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+             and st.st_gid == os.getegid() and stat.S_IMODE(st.st_mode) == 0o600,
+             'BACKUP_MAINTENANCE_JOURNAL_IDENTITY')
+        raw = project_metadata_bytes(journal)
+        record = json.loads(raw)
+        need(isinstance(record, dict) and record.get('phase') == 'COMMITTED',
+             'BACKUP_MAINTENANCE_JOURNAL_PHASE')
+        selected = record.get('installed')
+        need(isinstance(selected, str) and re.fullmatch(r'[0-9a-f]{40}', selected) is not None
+             and os.readlink(current) == 'releases/'+selected
+             and isinstance(record.get('manifest'), dict)
+             and record['manifest'].get('commit') == selected,
+             'BACKUP_MAINTENANCE_SELECTION_DRIFT')
+        refs = [selected]
+        previous = record.get('previous')
+        if previous is not None:
+            need(isinstance(previous, str) and re.fullmatch(r'[0-9a-f]{40}', previous) is not None
+                 and isinstance(record.get('previous_manifest'), dict)
+                 and record['previous_manifest'].get('commit') == previous,
+                 'BACKUP_MAINTENANCE_ROLLBACK_IDENTITY')
+            refs.append(previous)
+        initial = record.get('initial_archive')
+        if initial is not None:
+            need(isinstance(initial, dict) and isinstance(initial.get('commit'), str)
+                 and re.fullmatch(r'[0-9a-f]{40}', initial['commit']) is not None,
+                 'BACKUP_MAINTENANCE_ROLLBACK_IDENTITY')
+            refs.append(initial['commit'])
+        need(all(prefix+'/releases/'+commit in names for commit in refs),
+             'BACKUP_MAINTENANCE_ROLLBACK_COVERAGE')
+        out[relative] = hashlib.sha256(raw).hexdigest()
+    return out
+
+
 def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] | str]:
     """Check named source identities and current-link closure, without following
     a link to an unlisted archive root. Root-reviewed policy owns report scope.
@@ -292,25 +364,29 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
         path = root/name
         st = path.lstat()
         need(path.parent.resolve(strict=True) == path.parent, 'BACKUP_PROJECT_PARENT_LINK')
-        if name in ('srv/cripta/runtime/current', 'srv/cripta/dashboard-ui/current'):
+        if (name in ('srv/cripta/runtime/current', 'srv/cripta/dashboard-ui/current')
+                or (PROJECT_MAINTENANCE.fullmatch(name) is not None and name.endswith('/current'))):
             need(stat.S_ISLNK(st.st_mode), 'BACKUP_PROJECT_CURRENT_LINK')
             target = path.resolve(strict=True)
             expected = name.removesuffix('/current')+'/releases/'
             relative = target.relative_to(root).as_posix()
             need(relative.startswith(expected) and relative in names
-                 and PROJECT_RELEASE.fullmatch(relative) is not None,
+                 and (PROJECT_RELEASE.fullmatch(relative) is not None
+                      or PROJECT_MAINTENANCE.fullmatch(relative) is not None),
                  'BACKUP_PROJECT_CURRENT_CLOSURE')
             out[name] = os.readlink(path)
         else:
             need(path.resolve(strict=True) == path
                  and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),
                  'BACKUP_PROJECT_SOURCE_IDENTITY')
-            if PROJECT_RELEASE.fullmatch(name) or PROJECT_DEPENDENCY.fullmatch(name):
+            if (PROJECT_RELEASE.fullmatch(name) or PROJECT_DEPENDENCY.fullmatch(name)
+                    or (PROJECT_MAINTENANCE.fullmatch(name) and '/releases/' in name)):
                 need(stat.S_ISDIR(st.st_mode), 'BACKUP_PROJECT_RELEASE_NOT_DIRECTORY')
             # A directory's mtime may legitimately change while services run.
             # Bind the directory identity; file capture and restore check bytes.
             out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
     out.update(project_component_metadata(root, names))
+    out.update(project_maintenance_metadata(root, names))
     return out
 
 
@@ -333,8 +409,9 @@ def project_internal_links(root: Path, paths: list[str], *,
         name = path.relative_to(root).as_posix()
         target = os.readlink(path)
         normalized = os.path.normpath(os.path.join('/'+str(Path(name).parent), target))
-        if (normalized in ('/srv/cripta', '/srv/cripta-share/reports')
-                or normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/'))):
+        if (normalized in ('/srv/cripta', '/srv/cripta-share/reports', '/'+MAINTENANCE_ROOT)
+                or normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/',
+                                          '/'+MAINTENANCE_ROOT+'/'))):
             relative = normalized.removeprefix('/')
             need(any(relative == n or relative.startswith(n+'/') for n in names),
                  'BACKUP_PROJECT_INTERNAL_LINK_COVERAGE')
