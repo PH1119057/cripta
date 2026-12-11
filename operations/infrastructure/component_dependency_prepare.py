@@ -5154,10 +5154,15 @@ def _native_retention_read() -> tuple[dict[str, str], dict[str, str], dict[str, 
     return source, timer, job
 
 
-def _native_retention_drain(record: Callable[..., None], *, deadline: float) -> None:
+def _native_retention_drain(
+    record: Callable[..., None], *, deadline: float, expected_active: bool | None = None,
+) -> None:
     from component_release_host import _ctl
 
     _, timer, _ = _native_retention_read()
+    if expected_active is not None:
+        _need((timer["ActiveState"] == "active") is expected_active,
+              "SUCCESSOR_NATIVE_EARLY_TIMER_UNKNOWN")
     if timer["ActiveState"] == "active":
         record("NATIVE_RETENTION_TIMER_STOP_INTENT")
         _ctl("stop", _NATIVE_RETENTION_TIMER)
@@ -5632,6 +5637,279 @@ def _native_resume_epoch(
     return new, terminal, ended, prior_commit, first
 
 
+
+_NATIVE_EARLY_ACTIONS = (
+    "NATIVE_RETENTION_TIMER_STOP_INTENT", "NATIVE_RETENTION_DRAINED",
+    "NATIVE_EPOCH_STOP_INTENT", "NATIVE_TERMINAL_GAP_PROVEN",
+)
+
+
+def _native_early_route(
+    events: list[dict[str, Any]], *, baseline: str, commit: str,
+) -> tuple[bool, list[dict[str, Any]]] | None:
+    """Recognize exact pre-START prefixes, not arbitrary sets of journal phases."""
+    phases = [row["phase"] for row in events]
+
+    def prefix(direction: str) -> list[str]:
+        return [direction + "STOP_INTENT", *_NATIVE_EARLY_ACTIONS,
+                direction + "BINDING_INTENT", direction + "RELOAD_INTENT"]
+
+    forward = ["ADMISSION", "COMPONENT_PREPARED", *prefix("DEPLOY_")]
+    if phases and phases == forward[:len(phases)]:
+        return True, events[2:]
+    failures = [i for i, phase in enumerate(phases) if phase.startswith("COMPONENT_FAILURE_CAUSE:")]
+    if len(failures) != 1:
+        return None
+    cut = failures[0]
+    tail = phases[cut+1:]
+    rollback = ["COMPONENT_FAILURE_RECONCILED", *prefix("ROLLBACK_")]
+    # An earlier running candidate is not a sealed rollback stop snapshot.
+    # Resume rollback only after the exact epoch STOP intent, with stopped
+    # writer/GAP evidence independently checked by the caller.
+    if len(tail) < 5 or tail != rollback[:len(tail)]:
+        return None
+    new, _, _, _, first = _native_resume_epoch(events[:cut], baseline=baseline, commit=commit)
+    _need(new and first is not None, "SUCCESSOR_NATIVE_EARLY_ROLLBACK_HISTORY")
+    return False, events[cut+2:]
+
+
+def _native_continue_early(
+    rows: list[dict[str, Any]], *, new: bool, guard: Callable[[], None],
+    running: Callable[[], tuple[dict[str, Any], dict[str, Any]]],
+    timer_active: Callable[[], bool], drain: Callable[[bool], None],
+    verify_drained: Callable[[], None], stop: Callable[[], None],
+    prove_gap: Callable[[dict[str, Any]], tuple[dict[str, Any], str]],
+    read_binding: Callable[[], bytes], chosen: bytes, other: bytes,
+    switch: Callable[[], None], reload_needed: Callable[[], bool],
+    reload: Callable[[], None], verify_manager: Callable[[], None],
+    start: Callable[[], None], record: Callable[..., None],
+) -> None:
+    """Continue only unissued actions; physical readback resolves recorded ones."""
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
+    expected = [prefix + "STOP_INTENT", *_NATIVE_EARLY_ACTIONS,
+                prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"]
+    phases = [row["phase"] for row in rows]
+    _need(bool(phases) and phases == expected[:len(phases)], "SUCCESSOR_NATIVE_EARLY_JOURNAL")
+    saved = {row["phase"]: row for row in rows}
+    timer_intent, drained, stop_intent, gap = _NATIVE_EARLY_ACTIONS
+
+    guard()
+    if stop_intent not in saved:
+        _need(new and read_binding() == other, "SUCCESSOR_NATIVE_EARLY_PRESTOP_BINDING")
+        running()
+        if drained not in saved:
+            # An active timer with a recorded STOP intent is an unknown
+            # outcome, never authorization to issue a second STOP.
+            _need(timer_active() == (timer_intent not in saved),
+                  "SUCCESSOR_NATIVE_EARLY_TIMER_UNKNOWN")
+            drain(timer_intent not in saved)
+        verify_drained()
+        guard()
+        identity, epoch = running()
+        record(stop_intent, epoch=epoch, process=str(identity["pid"]))
+        stop()
+    else:
+        verify_drained()
+        epoch = saved[stop_intent]["epoch"]
+    # Never retry a source STOP from a journaled intent. The callback must
+    # prove both systemd stopped and the retained terminal epoch/zero writer.
+    guard()
+    terminal, ended = prove_gap(epoch)
+    if gap in saved:
+        _need(saved[gap]["epoch"] == terminal and saved[gap]["ended"] == ended,
+              "SUCCESSOR_NATIVE_EARLY_GAP_DRIFT")
+    else:
+        record(gap, epoch=terminal, ended=ended)
+
+    def stopped() -> None:
+        guard()
+        verify_drained()
+        _need(prove_gap(epoch) == (terminal, ended), "SUCCESSOR_NATIVE_EARLY_GAP_DRIFT")
+
+    stopped()
+    disk = read_binding()
+    _need(disk in (chosen, other), "SUCCESSOR_NATIVE_EARLY_BINDING_DRIFT")
+    binding, reload_phase = prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"
+    if binding not in saved:
+        _need(disk == other, "SUCCESSOR_NATIVE_EARLY_UNRECORDED_BINDING")
+        record(binding)
+    if reload_phase not in saved:
+        if disk != chosen:
+            stopped()
+            switch()
+        _need(read_binding() == chosen, "SUCCESSOR_NATIVE_EARLY_BINDING_DRIFT")
+        record(reload_phase)
+    else:
+        _need(disk == chosen, "SUCCESSOR_NATIVE_EARLY_BINDING_DRIFT")
+    stopped()
+    if reload_needed():
+        reload()
+    stopped()
+    verify_manager()
+    record(prefix + "START_INTENT")
+    start()
+
+
+def _resume_native_early(
+    *, events: list[dict[str, Any]], proof: dict[str, Any], new: bool,
+    rows: list[dict[str, Any]], baseline: str, commit: str, dependency: Path,
+    prior: bytes, candidate: bytes, owner: BindingOwner,
+    loaded_binding: Callable[..., dict[str, Any]], verify_checkpoint: Callable[[], None],
+    journal: Path, timing: Any,
+) -> None:
+    """Use the existing sealed full-unit actuator, never mutate retention policy."""
+    import component_release_host as host
+    from component_release_runtime import FullUnitComponentBindings, _full_unit_manager_matches
+
+    expected_neighbors = set(_next_monitor_neighbors(owner))
+    _need(proof.get("native_early_protocol") == 1 and proof.get("migrations") == "NONE"
+          and set(proof["neighbors"]) == expected_neighbors and proof["timing"] == timing.receipt(),
+          "SUCCESSOR_NATIVE_EARLY_SCOPE")
+    selected, other = (candidate, prior) if new else (prior, candidate)
+    stopped_commit = baseline if new else commit
+
+    def record(phase: str, **fields: Any) -> None:
+        host._record(journal, phase, **fields)
+        events.append({"phase": phase, **fields})
+
+    def guard() -> None:
+        verify_checkpoint()
+        _need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == proof["boot_id"]
+              and {u: host._neighbor_unit(u) for u in expected_neighbors} == proof["neighbors"]
+              and not any(set(line.split()) & {_NATIVE_UNIT, _NATIVE_RETENTION_TIMER}
+                          for line in host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "SUCCESSOR_NATIVE_EARLY_GUARD")
+        _native_retention_read()
+
+    def binding() -> bytes:
+        raw_unit = _unit_file(owner.unit_path)
+        _need(raw_unit in (prior, candidate), "SUCCESSOR_NATIVE_EARLY_BINDING_DRIFT")
+        return raw_unit
+
+    def running() -> tuple[dict[str, Any], dict[str, Any]]:
+        guard()
+        _need(new and binding() == prior, "SUCCESSOR_NATIVE_EARLY_RUNNING_SCOPE")
+        identity = loaded_binding(False)
+        _need(identity == proof["prior_process"], "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
+        before = proof["prior_epoch"]
+        epoch = _native_sample(_native_db(dependency), commit=baseline, now=time.time(),
+                               session=before["session"])
+        _native_progress(before, epoch)
+        _need(loaded_binding(False) == identity, "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
+        return identity, epoch
+
+    def verify_drained() -> None:
+        _, timer, job = _native_retention_read()
+        _native_retention_drained(timer, job)
+
+    def timer_active() -> bool:
+        _, timer, _ = _native_retention_read()
+        return timer["ActiveState"] == "active"
+
+    if not rows:
+        guard()
+        running()
+        _native_retention_restored()
+        if len(events) == 1:
+            record("COMPONENT_PREPARED")
+        record("DEPLOY_STOP_INTENT")
+        rows = [events[-1]]
+
+    stop_phase = "NATIVE_EPOCH_STOP_INTENT"
+    stop_rows = [row for row in rows if row["phase"] == stop_phase]
+    if stop_rows:
+        intent = stop_rows[0]
+        _need(isinstance(intent.get("process"), str) and intent["process"].isdigit()
+              and int(intent["process"]) > 0
+              and (int(intent["process"]) == proof["prior_process"]["pid"]) is new
+              and intent["epoch"]["publication"]["commit"] == stopped_commit,
+              "SUCCESSOR_NATIVE_EARLY_STOP_IDENTITY")
+        if new:
+            _native_progress(proof["prior_epoch"], intent["epoch"])
+        else:
+            cut = next(i for i, row in enumerate(events)
+                       if row["phase"].startswith("COMPONENT_FAILURE_CAUSE:"))
+            _, _, _, _, first = _native_resume_epoch(events[:cut], baseline=baseline, commit=commit)
+            assert first is not None
+            _native_progress(first, intent["epoch"])
+
+    def prove_gap(epoch: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        guard()
+        fields = host._unit(_NATIVE_UNIT)
+        _need(fields["ActiveState"] == "inactive" and fields["SubState"] == "dead"
+              and fields["MainPID"] == "0", "SUCCESSOR_NATIVE_EARLY_STOP_UNKNOWN")
+        verify_drained()
+        row = _native_db(dependency, epoch["session"])
+        terminal = _native_gap(row, epoch, commit=stopped_commit, require_stopped=True)
+        _need(host._unit(_NATIVE_UNIT)["MainPID"] == "0", "SUCCESSOR_NATIVE_EARLY_STOP_DRIFT")
+        return terminal, row["previous"]["ended"]
+
+    def stopped_check() -> None:
+        stop = [row for row in events if row["phase"] == stop_phase][-1]
+        gap = [row for row in events if row["phase"] == "NATIVE_TERMINAL_GAP_PROVEN"][-1]
+        _need(prove_gap(stop["epoch"]) == (gap["epoch"], gap["ended"]),
+              "SUCCESSOR_NATIVE_EARLY_GAP_DRIFT")
+
+    def check_loaded(unit: str, target: bool) -> None:
+        _need(unit == _NATIVE_UNIT, "SUCCESSOR_NATIVE_EARLY_UNIT")
+        try:
+            identity = loaded_binding(target)
+        except dep.DependencyClosureBlocked as exc:
+            if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                raise
+            raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+        stopped_pid = next(row["process"] for row in reversed(events)
+                           if row["phase"] == stop_phase)
+        _need(identity["pid"] != proof["prior_process"]["pid"]
+              and identity["pid"] != int(stopped_pid), "SUCCESSOR_NATIVE_EARLY_START_IDENTITY")
+
+    io = FullUnitComponentBindings(
+        component="MARKET_SOURCE", commit=commit, prior_commit=baseline,
+        old=prior, new=candidate, previous_running=True, preflight=guard,
+        loaded_check=check_loaded, signed_check=None, neighbor_check=lambda _: guard(),
+        scope_check=_native_retention_restored, stopped_check=stopped_check,
+        dependency_digest=dependency.name, before_stop_check=guard, sealed_successor=True,
+    )
+
+    def reload_needed() -> bool:
+        value = host._ctl("show", _NATIVE_UNIT, "-p", "NeedDaemonReload", "--value").strip()
+        _need(value in ("yes", "no"), "SUCCESSOR_NATIVE_EARLY_MANAGER")
+        return value == "yes"
+
+    def verify_manager() -> None:
+        fields = host._unit(_NATIVE_UNIT)
+        raw = host._ctl("show", _NATIVE_UNIT, "-p", "User", "-p", "Group", "-p", "LoadState")
+        actor = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        _need(binding() == selected and not reload_needed()
+              and fields["FragmentPath"] == str(owner.unit_path) and not fields["DropInPaths"]
+              and actor == {"User": "cripta", "Group": "cripta", "LoadState": "loaded"}
+              and _full_unit_manager_matches(fields, selected), "SUCCESSOR_NATIVE_EARLY_MANAGER")
+
+    def stop_source() -> None:
+        identity, epoch = running()
+        intent = events[-1]
+        _need(intent["phase"] == stop_phase and str(identity["pid"]) == intent["process"],
+              "SUCCESSOR_NATIVE_EARLY_STOP_IDENTITY")
+        _native_progress(intent["epoch"], epoch)
+        verify_drained()
+        host._ctl("stop", _NATIVE_UNIT)
+
+    def drain_timer(expected_active: bool) -> None:
+        _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds,
+                                expected_active=expected_active)
+
+    _native_continue_early(
+        rows, new=new, guard=guard, running=running, timer_active=timer_active,
+        drain=drain_timer,
+        verify_drained=verify_drained, stop=stop_source, prove_gap=prove_gap,
+        read_binding=binding, chosen=selected, other=other,
+        switch=lambda: io.switch(to_candidate=new), reload_needed=reload_needed,
+        reload=io.reload, verify_manager=verify_manager,
+        start=lambda: io.start_owned(candidate=new), record=record,
+    )
+
+
 def _resume_native_successor(
     *, events: list[dict[str, Any]], proof: dict[str, Any], baseline: str, commit: str,
     dependency: Path, prior: bytes, candidate: bytes, owner: BindingOwner,
@@ -5677,14 +5955,32 @@ def _resume_native_successor(
         return "COMPONENT_ALREADY_ACCEPTED" if accepted else "COMPONENT_GENERATION_ROLLED_BACK"
     _need(process["pid"] != proof["prior_process"]["pid"],
           "SUCCESSOR_NATIVE_RESUME_PROCESS")
+    if proof.get("native_early_protocol") == 1:
+        stop_pid = next(row["process"] for row in reversed(events)
+                        if row["phase"] == "NATIVE_EPOCH_STOP_INTENT")
+        _need(isinstance(stop_pid, str) and stop_pid.isdigit()
+              and process["pid"] != int(stop_pid)
+              and Path("/proc/sys/kernel/random/boot_id").read_text().strip() == proof["boot_id"],
+              "SUCCESSOR_NATIVE_RESUME_PROCESS")
     # A previous publication may have aged out only after a recorded strict
     # successor proof. Otherwise require the original live terminal row.
     if first is None:
-        first = _native_successor(
-            _native_db(dependency, terminal["session"]), terminal,
-            commit=selected, prior_commit=prior_commit, now=time.time(),
-        )
-        host._record(journal, "NATIVE_SUCCESSOR_PROVEN", epoch=first)
+        deadline = time.monotonic() + timing.startup_seconds
+        while time.monotonic() < deadline:
+            _need(verify() == process, "SUCCESSOR_NATIVE_RESUME_PROCESS_DRIFT")
+            try:
+                first = _native_successor(
+                    _native_db(dependency, terminal["session"]), terminal,
+                    commit=selected, prior_commit=prior_commit, now=time.time(),
+                )
+                host._record(journal, "NATIVE_SUCCESSOR_PROVEN", epoch=first)
+                break
+            except RuntimeError as exc:
+                if str(exc) not in _NATIVE_STARTUP_PENDING:
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+        _need(first is not None, "BIND_NATIVE_STARTUP_TIMEOUT")
+    assert first is not None
     current = first
     start = last = time.monotonic()
     samples = 0
@@ -5804,6 +6100,21 @@ def _bind_native_dependency_locked(
                 verify_artifacts()
                 host._verify_rollback_checkpoint(backup, saved_proof, saved_bindings)
 
+            if saved_row.get("native_early_protocol") == 1:
+                _need(saved_row.get("prior_manifest_sha256") == dep.digest(successor.prior_manifest)
+                      and saved_row.get("bindings_sha256") == {
+                          name: dep.digest(value) for name, value in saved_bindings.items()
+                      } and saved_row.get("prior_process", {}).get("pid") == prepared_pid,
+                      "SUCCESSOR_NATIVE_EARLY_CHECKPOINT")
+                route = _native_early_route(events, baseline=baseline, commit=commit)
+                if route is not None:
+                    new, rows = route
+                    _resume_native_early(
+                        events=events, proof=saved_row, new=new, rows=rows, baseline=baseline,
+                        commit=commit, dependency=dependency, prior=prior, candidate=candidate,
+                        owner=owner, loaded_binding=loaded_binding, verify_checkpoint=verify_checkpoint,
+                        journal=journal, timing=timing,
+                    )
             return _resume_native_successor(
                 events=events, proof=saved_row, baseline=baseline, commit=commit,
                 dependency=dependency, prior=prior, candidate=candidate, owner=owner,
@@ -5850,7 +6161,9 @@ def _bind_native_dependency_locked(
         "retry_journal_sha256": retry_journal,
         "timing": timing.receipt(), "migrations": "NONE",
         **({"prior_manifest_sha256": dep.digest(successor.prior_manifest),
-            "prior_commit": baseline, "bindings_sha256": {
+            "prior_commit": baseline, "native_early_protocol": 1,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "bindings_sha256": {
                 name: dep.digest(data) for name, data in bindings.items()
             }} if successor is not None else {}),
     })
@@ -5888,6 +6201,7 @@ def _bind_native_dependency_locked(
     first: dict[str, Any] | None = None
     current: dict[str, Any] | None = None
     stop_attempted = False
+    start_pending = False
     stopped_commit = baseline
 
     def check_loaded(unit: str, new: bool) -> None:
@@ -5897,14 +6211,20 @@ def _bind_native_dependency_locked(
     def before_stop() -> None:
         nonlocal before, terminal, terminal_ended, first, current, stop_attempted, stopped_commit
         fields = host._unit(_NATIVE_UNIT)
-        _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds)
+        expected_active = (True if successor is not None and fields["ActiveState"] == "active"
+                           else None)
+        _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds,
+                                expected_active=expected_active)
         if fields["ActiveState"] in ("inactive", "failed"):
             _need(fields["MainPID"] == "0" and terminal is not None and before is not None,
                   "BIND_NATIVE_STOPPED_PREDECESSOR_UNKNOWN")
             return
         disk = _unit_file(owner.unit_path)
         _need(disk in (prior, candidate), "BIND_NATIVE_STOP_BINDING")
-        check_loaded(_NATIVE_UNIT, disk == candidate)
+        observed = loaded_binding(disk == candidate, pid=pid)
+        if successor is not None:
+            _need(str(observed["pid"]) == fields["MainPID"]
+                  and (stop_attempted or observed == identity), "SUCCESSOR_NATIVE_STOP_PROCESS_DRIFT")
         stopped_commit = commit if disk == candidate else baseline
         before = _native_sample(_native_db(dependency), commit=stopped_commit, now=time.time())
         if not stop_attempted:
@@ -6003,7 +6323,22 @@ def _bind_native_dependency_locked(
                     raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
             super()._await_started(unit, same_pid_check)
 
+        def stop_owned(self) -> None:
+            # A proven stopped predecessor does not require a second STOP.
+            if successor is not None and self._state(_NATIVE_UNIT)["ActiveState"] == "inactive":
+                self.prove_stopped()
+                return
+            super().stop_owned()
+
+        def start_owned(self, *, candidate: bool) -> None:
+            nonlocal start_pending
+            start_pending = True
+            super().start_owned(candidate=candidate)
+            start_pending = False
+
         def reconcile(self) -> bool:
+            if successor is not None and (start_pending or (stop_attempted and terminal is None)):
+                return False
             # A failed drain before the source stop must not restart the
             # unchanged producer just to exercise rollback.
             if not stop_attempted:
@@ -6061,9 +6396,10 @@ def _bind_native_dependency_locked(
 
     def phase_record(phase: str) -> None:
         record(phase, **({
-            "dependency_digest": dependency.name, "source_commit": commit,
+            "dependency_digest": dependency.name,
+            "source_commit": commit if phase == "COMPONENT_RUNTIME_ACCEPTED" else baseline,
             "neighbors_unchanged": True,
-        } if phase == "COMPONENT_RUNTIME_ACCEPTED" else {}))
+        } if phase in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED") else {}))
 
     return transition_component(actuator, record=phase_record, accept=accept,
                                 exercise_rollback=False, scope_only=True)

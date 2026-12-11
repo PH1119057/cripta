@@ -3616,3 +3616,188 @@ def test_private_stop_records_cannot_appear_in_start_window():
             {"phase": "DEPLOY_START_INTENT"},
             {"phase": "PRIVATE_MEMBER_STOP_INTENT", "candidate": True},
         ])
+
+@pytest.mark.parametrize("count", range(1, 10))
+def test_native_early_route_accepts_only_exact_forward_prefix(count):
+    phases = [
+        "ADMISSION", "COMPONENT_PREPARED", "DEPLOY_STOP_INTENT",
+        *stage._NATIVE_EARLY_ACTIONS, "DEPLOY_BINDING_INTENT", "DEPLOY_RELOAD_INTENT",
+    ]
+    events = [{"phase": phase} for phase in phases[:count]]
+    assert stage._native_early_route(events, baseline="a"*40, commit="b"*40) == (
+        True, events[2:],
+    )
+    assert stage._native_early_route(
+        events + [{"phase": "UNREVIEWED"}], baseline="a"*40, commit="b"*40,
+    ) is None
+
+
+@pytest.mark.parametrize("case", [
+    "before_timer", "timer_stopped", "timer_drained", "source_stopped",
+    "gap_proven", "binding_intent_old", "binding_intent_new",
+    "reload_pending", "reload_done", "timer_unknown", "unrecorded_timer",
+    "stop_unknown", "unrecorded_stop", "gap_drift", "unrecorded_binding",
+    "wrong_reload_binding", "manager_drift", "guard_denied", "stop_exception",
+])
+def test_native_early_reconciliation(case):
+    prefix = "DEPLOY_"
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    phases = [prefix + "STOP_INTENT", timer_intent, drained, stop_intent, gap,
+              prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"]
+    n = {
+        "before_timer": 1, "timer_stopped": 2, "timer_drained": 3,
+        "source_stopped": 4, "gap_proven": 5,
+        "binding_intent_old": 6, "binding_intent_new": 6,
+        "reload_pending": 7, "reload_done": 7,
+        "timer_unknown": 2, "unrecorded_timer": 1,
+        "stop_unknown": 4, "unrecorded_stop": 3, "gap_drift": 5,
+        "unrecorded_binding": 5, "wrong_reload_binding": 7,
+        "manager_drift": 7, "guard_denied": 1, "stop_exception": 3,
+    }[case]
+    epoch = {"session": "old", "publication": {"id": 1}}
+    terminal = {"session": "old", "publication": {"id": 2}}
+    ended = "2026-12-07T14:00:21+00:00"
+    rows = [{"phase": phase} for phase in phases[:n]]
+    if n >= 4:
+        rows[3].update(epoch=epoch, process="100")
+    if n >= 5:
+        rows[4].update(epoch=terminal, ended=ended)
+    active_timer = n < 2 or case == "timer_unknown"
+    if case == "unrecorded_timer":
+        active_timer = False
+    worker_drained = n >= 3
+    active_source = n < 4 or case == "stop_unknown"
+    if case == "unrecorded_stop":
+        active_source = False
+    disk = b"new" if case in ("binding_intent_new", "reload_pending", "reload_done",
+                             "unrecorded_binding", "manager_drift") else b"old"
+    stale = case != "reload_done"
+    commands, records = [], []
+
+    def record(phase, **fields):
+        records.append({"phase": phase, **fields})
+
+    def guard():
+        if case == "guard_denied":
+            raise RuntimeError("guard")
+
+    def running():
+        assert active_source
+        return {"pid": 100}, epoch
+
+    def drain(expected_active):
+        nonlocal active_timer, worker_drained
+        assert active_timer is expected_active
+        if active_timer:
+            record(timer_intent)
+            commands.append("timer_stop")
+            active_timer = False
+        worker_drained = True
+        record(drained)
+
+    def verify_drained():
+        assert worker_drained and not active_timer
+
+    def stop():
+        nonlocal active_source
+        assert active_source
+        commands.append("source_stop")
+        if case == "stop_exception":
+            raise RuntimeError("stop failed")
+        active_source = False
+
+    def prove_gap(before):
+        assert not active_source and worker_drained and before == epoch
+        return ({"different": True} if case == "gap_drift" else terminal), ended
+
+    def switch():
+        nonlocal disk
+        assert not active_source
+        commands.append("binding")
+        disk = b"new"
+
+    def reload():
+        nonlocal stale
+        commands.append("reload")
+        stale = False
+
+    def manager():
+        assert not stale and disk == b"new" and case != "manager_drift"
+
+    def start():
+        assert not active_source
+        commands.append("source_start")
+
+    def run():
+        stage._native_continue_early(
+            rows, new=True, guard=guard, running=running,
+            timer_active=lambda: active_timer, drain=drain, verify_drained=verify_drained,
+            stop=stop, prove_gap=prove_gap, read_binding=lambda: disk, chosen=b"new",
+            other=b"old", switch=switch, reload_needed=lambda: stale, reload=reload,
+            verify_manager=manager, start=start, record=record,
+        )
+
+    if case in ("timer_unknown", "unrecorded_timer", "stop_unknown", "unrecorded_stop",
+                "gap_drift", "unrecorded_binding", "wrong_reload_binding",
+                "manager_drift", "guard_denied", "stop_exception"):
+        with pytest.raises((RuntimeError, AssertionError)):
+            run()
+        assert "source_start" not in commands
+        if case == "stop_exception":
+            assert commands == ["source_stop"]
+            assert records[-1]["phase"] == stop_intent
+            rows.extend(records)
+            commands.clear()
+            records.clear()
+            with pytest.raises(AssertionError):
+                run()
+            assert not commands and not records
+        elif case == "manager_drift":
+            assert commands == ["reload"]
+        else:
+            assert not commands
+        return
+
+    run()
+    assert commands.count("timer_stop") == int(n == 1)
+    assert commands.count("source_stop") == int(n < 4)
+    assert commands.count("binding") == int(n < 6 or case == "binding_intent_old")
+    assert commands.count("reload") == int(case != "reload_done")
+    assert commands[-1] == "source_start"
+    assert records[-1]["phase"] == prefix + "START_INTENT"
+
+
+def test_native_retention_reconciliation_refuses_second_timer_stop(monkeypatch):
+    calls = []
+    monkeypatch.setattr(stage, "_native_retention_read",
+                        lambda: ({}, {"ActiveState": "active"}, {}))
+    monkeypatch.setattr(host, "_ctl", lambda *args: calls.append(args))
+    with pytest.raises(RuntimeError, match="SUCCESSOR_NATIVE_EARLY_TIMER_UNKNOWN"):
+        stage._native_retention_drain(lambda *a, **k: calls.append(a),
+                                      deadline=0, expected_active=False)
+    assert calls == []
+
+
+def test_native_early_rollback_from_recorded_stopped_epoch():
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    epoch, terminal = {"session": "candidate"}, {"session": "candidate", "last": 2}
+    rows = [
+        {"phase": "ROLLBACK_STOP_INTENT"}, {"phase": timer_intent}, {"phase": drained},
+        {"phase": stop_intent, "epoch": epoch, "process": "200"},
+        {"phase": gap, "epoch": terminal, "ended": "ended"},
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    calls, records = [], []
+
+    def forbidden(*args):
+        pytest.fail("completed STOP/binding/reload must not be repeated")
+
+    stage._native_continue_early(
+        rows, new=False, guard=lambda: None, running=forbidden, timer_active=forbidden,
+        drain=forbidden, verify_drained=lambda: None, stop=forbidden,
+        prove_gap=lambda e: (terminal, "ended"), read_binding=lambda: b"prior",
+        chosen=b"prior", other=b"candidate", switch=forbidden, reload_needed=lambda: False,
+        reload=forbidden, verify_manager=lambda: None, start=lambda: calls.append("start"),
+        record=lambda phase, **fields: records.append(phase),
+    )
+    assert records == ["ROLLBACK_START_INTENT"] and calls == ["start"]
