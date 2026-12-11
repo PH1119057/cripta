@@ -154,7 +154,7 @@ class WindowKey:
                and B.HEX40.fullmatch(self.release) is not None
                and B.HEX64.fullmatch(self.consumer_review_sha256) is not None
                and B.HEX64.fullmatch(self.sha256) is not None
-               and self.target.relation == B.N.HEAP_RELATION
+               and B.S.relation_limit(self.target.relation) >= self.target.current_bytes > 0
                and 0 < (expiry-now).total_seconds() <= 600, 'HEAP_WINDOW_KEY')
 
 

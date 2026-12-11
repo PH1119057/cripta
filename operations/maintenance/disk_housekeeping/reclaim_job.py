@@ -1,6 +1,6 @@
 """Root-held one-time #642 repair, using the existing native backup/DDL rails.
 
-Only a protected exact request can select the first reviewed relation.
+Only a protected exact request can select one of two reviewed relations.
 This module never executes Exchange mutations, starts an automatic FULL
 timer, creates a generic SQL endpoint, or restores the whole production DB.
 """
@@ -91,7 +91,8 @@ def validate_request(path: Path, value: dict, *, fresh: bool) -> dict:
                       B.digest(value), value['not_after_utc'])
     if fresh:
         key.validate(now=datetime.now(UTC))
-    E.need(target.relation == A.HEAP_RELATION and target.current_bytes <= S.GIB
+    E.need(S.relation_limit(target.relation) >= target.current_bytes > 0
+           and value['dependencies']['relation'] == target.relation
            and all(type(x) is int and x > 0 for x in (
                target.table_oid, target.relfilenode, target.current_bytes)),
            'HEAP_JOB_TARGET')
@@ -179,7 +180,8 @@ def verify_review(value: dict) -> None:
     """Compare independently reviewed loaded identities; never infer no writers."""
     dep = value['dependencies']
     E.need(set(dep) == {'units', 'relation', 'external_writer_review_sha256'}
-           and dep['relation'] == A.HEAP_RELATION
+           and dep['relation'] == value['target']['relation']
+           and S.relation_limit(dep['relation']) > 0
            and B.HEX64.fullmatch(dep['external_writer_review_sha256']) is not None,
            'HEAP_JOB_REVIEW_SCOPE')
     reviewed = dep['units']
@@ -287,7 +289,8 @@ class Providers:
     def verify_archive(self, admission):
         proof = A.verify_heap_archive(admission.backup_request_id, admission.backup_release,
                                       admission.backup_request_sha256,
-                                      deadline=time.monotonic()+30, owner='disk_reclaim')
+                                      deadline=time.monotonic()+30, owner='disk_reclaim',
+                                      relation=admission.target.relation)
         E.need(proof == self.proof, 'HEAP_JOB_ARCHIVE_DRIFT')
         return proof
 
@@ -448,15 +451,22 @@ def preview(path: Path) -> dict:
             A.heap_preflight(parent=N.PARENT)
         signed = signed_preview()
         cfg, policy = R.settings()
-        row = next(x for x in diagnostics['tables'] if x['relation'] == A.HEAP_RELATION)
-        target = E.HeapTarget(row['relation'], row['oid'], row['relfilenode'], row['total_bytes'])
-        with missing_context('PREVIEW_NATIVE_SELECTION'):
-            selection = N.run_read_only(path, {
-                'release': path.name, 'action': 'selection', 'target': asdict(target),
-                'config': cfg, 'policy': policy, 'monitor': R.read_monitor()})
+        selections = {}
+        for relation in (A.HEAP_RELATION, S.SECOND_RELATION):
+            row = next(x for x in diagnostics['tables'] if x['relation'] == relation)
+            target = E.HeapTarget(row['relation'], row['oid'], row['relfilenode'], row['total_bytes'])
+            with missing_context('PREVIEW_NATIVE_SELECTION'):
+                if target.current_bytes > S.relation_limit(relation):
+                    selections[relation] = {'selection': {'status': 'EXACT_HEAP_SIZE_LIMIT',
+                                                          'authorized': False}}
+                else:
+                    selections[relation] = N.run_read_only(path, {
+                        'release': path.name, 'action': 'selection', 'target': asdict(target),
+                        'config': cfg, 'policy': policy, 'monitor': R.read_monitor()})
         return {'status': 'READ_ONLY_JOB_PREVIEW', 'release': path.name, 'authorized': False,
                 'units': units, 'diagnostics': diagnostics, 'scratch_preflight': 'PASS',
-                'signed_protection': signed, 'native_selection': selection}
+                'signed_protection': signed, 'native_selection': selections[A.HEAP_RELATION],
+                'native_selections': selections}
 
 
 def execute(path: Path, request: dict) -> dict:
@@ -510,7 +520,7 @@ def execute(path: Path, request: dict) -> dict:
             # The independently verified whole DB/files restore is retained.
             phase = 'SCOPED_ARCHIVE'
             proof = A.scoped_heap_proof(rid, deadline=time.monotonic()+A.HEAP_SECONDS,
-                                        parent=N.PARENT)
+                                        parent=N.PARENT, relation=target.relation)
             proof.update(request_id=rid, release=path.name, request_sha256=request_sha)
             F.write_once(history/('heap-proof-'+rid+'.json'), json.dumps(proof, sort_keys=True).encode())
             # All evidence now binds the exact frozen current relation.

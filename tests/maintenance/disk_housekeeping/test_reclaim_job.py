@@ -238,3 +238,49 @@ def test_primary_failure_is_preserved_and_sanitized(tmp_path, capsys, monkeypatc
                 'completion_verified': False}
     assert json.loads(capsys.readouterr().out) == expected
     assert json.loads((tmp_path/('failure-'+rid+'.json')).read_text()) == expected
+
+
+def test_second_exact_request_binds_dependency_review_to_same_target():
+    from datetime import UTC, datetime, timedelta
+
+    a = admission()
+    dep = {'relation': S.SECOND_RELATION, 'units': {}, 'external_writer_review_sha256': '1'*64}
+    request = {'owner': J.OWNER, 'request_id': a.request_id, 'release': a.release,
+               'target': {'relation': S.SECOND_RELATION, 'table_oid': 4678022,
+                          'relfilenode': 5652786, 'current_bytes': 1118347264},
+               'not_after_utc': (datetime.now(UTC)+timedelta(minutes=5)).isoformat(),
+               'review': {'dependency_review_sha256': J.B.digest(dep)},
+               'dependencies': dep,
+               'peak_review': {'relation_copy_bytes': 1118347264,
+                               'additional_wal_bytes': 1118347264,
+                               'sort_bytes': 128*S.MIB, 'unobserved_growth_bytes': 256*S.MIB}}
+    path = Path(a.release)
+    assert J.validate_request(path, request, fresh=True) == request
+    dep['relation'] = S.RELATION
+    request['review']['dependency_review_sha256'] = J.B.digest(dep)
+    for fresh in (True, False):
+        with pytest.raises(RuntimeError, match='HEAP_JOB_TARGET'):
+            J.validate_request(path, request, fresh=fresh)
+
+
+def test_legacy_backup_payload_import_closure(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    from operations.maintenance.disk_housekeeping import system_backup_binding as binding
+
+    source = Path(binding.__file__).resolve().parents[3]
+    payload = tmp_path/'payload'
+    for src, dst in binding.SPEC.files:
+        target = payload/dst
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source/src, target)
+    result = subprocess.run(
+        [sys.executable, '-I', '-B', '-c',
+         'import sys; sys.path.insert(0,sys.argv[1]); '
+         'from operations.maintenance.disk_housekeeping import system_backup_native as N; '
+         'assert N.heap_scope_limit(N.HEAP_RELATION) == 1024**3; '
+         'assert N.heap_scope(N.HEAP_RELATION) == N.HEAP_SCOPE; print(N.__file__)',
+         str(payload)], cwd=tmp_path, capture_output=True, text=True, timeout=20, check=True)
+    assert str(payload) in result.stdout
