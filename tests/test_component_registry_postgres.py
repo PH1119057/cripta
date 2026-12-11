@@ -1324,9 +1324,8 @@ def test_registry_successor_permanent_lock_route_pg16(
     state = {"index": old.index, "actions": 0}
 
     def assert_locked():
-        with lock.open("rb") as other:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with lock.open("rb") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def load(*args):
         assert_locked()
