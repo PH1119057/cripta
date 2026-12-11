@@ -202,6 +202,22 @@ def prior_restore_evidence(root: Path, now: datetime) -> dict[str, Any]:
         if not db_at <= files_at <= now:
             raise ValueError('RESTORE_RECEIPT_CLOCK')
         candidate = root/generation
+        published = root/stamp
+        if published.exists() or published.is_symlink():
+            if candidate.exists() or candidate.is_symlink():
+                raise ValueError('RESTORE_GENERATION_AMBIGUOUS')
+            manifest = protected_json(published/'manifest.json', 0, MAX_JSON)
+            evidence = manifest['restore_evidence']
+            if (manifest['schema_version'] != 2 or manifest['database'] != 'cripta'
+                    or manifest['created_at_utc'] != stamp
+                    or evidence['status'] != 'PUBLICATION_EVIDENCE_VERIFIED'
+                    or evidence['generation'] != stamp or evidence['archive'] != archive
+                    or evidence['database_receipt_sha256'] != hashlib.sha256(raw).hexdigest()
+                    or evidence['publication_authorized'] is not False
+                    or evidence['rotation_authorized'] is not False):
+                raise ValueError('RESTORE_PUBLISHED_MANIFEST')
+            candidate = published
+            generation = stamp
         st = candidate.lstat()
         if (candidate.resolve(strict=True) != candidate or not stat.S_ISDIR(st.st_mode)
                 or st.st_uid != 0 or st.st_gid != 0 or stat.S_IMODE(st.st_mode) != 0o700):
