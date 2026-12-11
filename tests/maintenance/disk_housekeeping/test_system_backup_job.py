@@ -5,6 +5,7 @@ import json
 import os
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -72,6 +73,54 @@ def test_invalid_request_cannot_be_authorized(field, bad):
     value[field] = bad
     with pytest.raises(RuntimeError, match='BACKUP_REQUEST'):
         Q.parse(raw(value), COMMIT, now=NOW)
+
+
+def test_backup_terminal_failure_recovery_is_scoped_and_fenced(tmp_path, monkeypatch):
+    stage = Path(H.__file__).parent
+    failure = {'ActiveState': 'failed', 'MainPID': '0', 'ControlPID': '0', 'Job': '',
+               'Result': 'exit-code', 'ExecMainCode': '1', 'ExecMainStatus': '1',
+               'ExecMainExitTimestamp': 'Fri 2026-12-11 03:26:23 UTC'}
+    current = dict(failure)
+    calls = []
+    fence = tmp_path/'deployment.pending'
+    fence.write_text('fixture')
+
+    class Manager(Systemctl):
+        def show(self, unit, properties):
+            if unit == H.SERVICE:
+                return {key: current[key] for key in properties}
+            assert unit == H.TIMER
+            return {'ActiveState': 'inactive', 'Job': ''}
+
+        def run(self, *args):
+            assert args == ('reset-failed', H.SERVICE)
+            calls.append(args)
+            current['ActiveState'] = 'inactive'
+            return ''
+
+    adapter = H.BackupTimerAdapter(stage, tmp_path, tmp_path, Manager())
+    monkeypatch.setattr(H.SystemdTimerAdapter, 'quiesce', lambda *_: None)
+    adapter.policy = replace(adapter.policy, fence=fence)
+    assert adapter._terminal_service() == failure
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_BASELINE_DRIFT'):
+        adapter.quiesce({})
+    current['Job'] = '42'
+    with pytest.raises(ReleaseBlocked, match='BACKUP_SERVICE_NOT_IDLE'):
+        adapter.quiesce({'prior_failure': failure})
+    current['Job'] = ''
+    current['Result'] = 'timeout'
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_OUTCOME_UNRECONCILED'):
+        adapter.quiesce({'prior_failure': failure})
+    current['Result'] = 'exit-code'
+    fence.unlink()
+    with pytest.raises(ReleaseBlocked, match='BACKUP_FAILED_BASELINE_DRIFT'):
+        adapter.quiesce({'prior_failure': failure})
+    assert calls == []
+    fence.write_text('fixture')
+    adapter.quiesce({'prior_failure': failure})
+    assert calls == [('reset-failed', H.SERVICE)]
+    adapter.quiesce({'prior_failure': failure})
+    assert len(calls) == 1
 
 
 def test_budget_and_exact_inventory():
