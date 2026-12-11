@@ -22,6 +22,14 @@ def test_fixed_families_and_bounds():
         M.parameters("not_a_table", t, t, 100, None)
 
 
+def test_keyset_time_bound_scope():
+    for family, field in (("generation", "started_at"), ("capacity", "observed_at")):
+        bound = f"x.{field}<=%(before)s AND "
+        assert bound in M.page_sql(family, keyset=True)
+        assert bound not in M.page_sql(family)
+    assert "x.observed_at<=%(before)s AND " not in M.page_sql("mode", keyset=True)
+
+
 class FixtureGate:
     def __init__(self, fail_after=False):
         self.fail_after = fail_after
@@ -173,6 +181,12 @@ def test_postgres_parent_and_direct_pin_selection():
             before, before_id = cutoff, None
             found = []
             for _ in range(3):
+                query = M.page_sql("capacity", keyset=before_id is not None)
+                baseline = query.replace("x.observed_at<=%(before)s AND ", "", 1)
+                assert (baseline != query) == (before_id is not None)
+                args = M.parameters("capacity", cutoff, before, 3, None, before_id)
+                assert conn.execute(query, args).fetchall() == conn.execute(
+                    baseline, args).fetchall()
                 batch, rows = M.make_batch(conn, "capacity", cutoff=cutoff, before=before,
                                            limit=3, before_id=before_id)
                 assert batch.before_id == before_id
