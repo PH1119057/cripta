@@ -4264,6 +4264,271 @@ def _activate_exit_successor_locked(
     return run_window(proof, snapshot_files, fresh_checked=True)
 
 
+
+def _ws_resume_phases(
+    events: list[dict[str, Any]], *, prior_sha: str, apply_sha: str, target_sha: str,
+) -> list[str]:
+    """Admit only the original forward SQL intent and its ordered physical prefix."""
+    _need(len(events) >= 5 and events[0].get("phase") == "SUCCESSOR_ADMISSION"
+          and events[0].get("ws_resume_protocol") == 1, "WS_RESUME_ADMISSION")
+    prefix = (
+        ("SCHEMA_READ_INTENT", "check_prior", prior_sha),
+        ("SCHEMA_READ_VERIFIED", "check_prior", prior_sha),
+        ("SUCCESSOR_STOP_INTENT", None, None),
+        ("SCHEMA_MUTATION_INTENT", "apply", apply_sha),
+    )
+    for row, (phase, operation, sha) in zip(events[1:5], prefix, strict=True):
+        _need(row.get("phase") == phase and (operation is None or (
+            row.get("operation") == operation and row.get("sql_sha256") == sha
+            and row.get("actor") == "postgres"
+        )), "WS_RESUME_SQL_HISTORY")
+    tail = events[5:]
+    committed = bool(tail and tail[0].get("phase") == "SCHEMA_TRANSACTION_COMMITTED")
+    if committed:
+        row = tail.pop(0)
+        _need(row.get("operation") == "apply" and row.get("sql_sha256") == apply_sha
+              and row.get("actor") == "postgres", "WS_RESUME_SQL_HISTORY")
+    elif tail and tail[0].get("phase") == "SCHEMA_OUTCOME_UNKNOWN":
+        row = tail.pop(0)
+        _need(row.get("operation") == "apply" and row.get("sql_sha256") == apply_sha
+              and row.get("reason") in ("TimeoutExpired", "OSError",
+                                        "SCHEMA_CLIENT_CONNECTION_FAILED"),
+              "WS_RESUME_SQL_DENIAL_FENCED")
+    if not committed and tail and tail[0].get("phase") == "SUCCESSOR_FORWARD_FAILED":
+        tail.pop(0)
+        if tail and tail[0].get("phase") == "SUCCESSOR_RECONCILIATION_REQUIRED":
+            _need(tail.pop(0).get("reason") == "SCHEMA_OUTCOME_UNKNOWN",
+                  "WS_RESUME_SQL_HISTORY")
+    # The old actuator records a two-row fence when START's response is lost.
+    # Recognize only that exact fence after START, never a rollback prefix.
+    failure_indexes = [i for i, row in enumerate(tail)
+                       if row.get("phase") == "SUCCESSOR_FORWARD_FAILED"]
+    if failure_indexes:
+        _need(len(failure_indexes) == 1, "WS_RESUME_FORWARD_HISTORY")
+        index = failure_indexes[0]
+        _need(index > 0 and tail[index - 1].get("phase") == "SUCCESSOR_START_INTENT"
+              and index + 1 < len(tail)
+              and tail[index + 1].get("phase") == "SUCCESSOR_RECONCILIATION_REQUIRED"
+              and tail[index + 1].get("reason") == "START_OUTCOME_UNKNOWN",
+              "WS_RESUME_FORWARD_HISTORY")
+        tail = tail[:index] + tail[index + 2:]
+    physical: list[str] = []
+    pending_read = False
+    target_verified = False
+    for row in tail:
+        phase = row.get("phase")
+        if phase in ("SCHEMA_READ_INTENT", "SCHEMA_READ_VERIFIED"):
+            _need(row.get("operation") == "check_target"
+                  and row.get("sql_sha256") == target_sha and row.get("actor") == "postgres",
+                  "WS_RESUME_TARGET_READ")
+            if phase == "SCHEMA_READ_VERIFIED":
+                _need(pending_read, "WS_RESUME_TARGET_READ")
+                pending_read, target_verified = False, True
+            else:
+                pending_read, target_verified = True, False
+            continue
+        _need(target_verified and not pending_read and isinstance(phase, str),
+              "WS_RESUME_TARGET_READ")
+        physical.append(phase)
+    route = ["SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT"]
+    _need(physical == route[:len(physical)], "WS_RESUME_FORWARD_HISTORY")
+    return physical
+
+
+def _ws_continue_forward(
+    phases: list[str], *, prior: bytes, candidate: bytes,
+    guard: Callable[[], None], verify_target: Callable[[], None],
+    stopped: Callable[[], None], disk: Callable[[], bytes],
+    switch: Callable[[bytes, bytes], None], reload_needed: Callable[[], bool],
+    reload: Callable[[], None], manager: Callable[[], None],
+    start: Callable[[], None], running: Callable[[], int],
+    fresh_backup: Callable[[], Any], record: Callable[..., None],
+) -> int:
+    """No STOP, apply, reverse or repeated START is available in this continuation."""
+    guard()
+    if "SUCCESSOR_START_INTENT" not in phases:
+        stopped()
+    verify_target()
+    guard()
+    if "SUCCESSOR_START_INTENT" not in phases:
+        fresh_backup()
+        stopped()
+        actual = disk()
+        _need(actual in (prior, candidate) and (
+            "SUCCESSOR_BINDING_INTENT" in phases or actual == prior
+        ) and ("SUCCESSOR_RELOAD_INTENT" not in phases or actual == candidate),
+              "WS_RESUME_BINDING_DRIFT")
+        if "SUCCESSOR_BINDING_INTENT" not in phases:
+            record("SUCCESSOR_BINDING_INTENT")
+        if actual != candidate:
+            stopped()
+            switch(prior, candidate)
+        _need(disk() == candidate, "WS_RESUME_BINDING_DRIFT")
+        if "SUCCESSOR_RELOAD_INTENT" not in phases:
+            record("SUCCESSOR_RELOAD_INTENT")
+        stopped()
+        if reload_needed():
+            reload()
+        stopped()
+        manager()
+        record("SUCCESSOR_START_INTENT")
+        stopped()
+        manager()
+        start()
+    guard()
+    manager()
+    return running()
+
+
+def _resume_ws_successor_locked(
+    events: list[dict[str, Any]], *, backup: Path, checkpoint: dict[str, bytes],
+    owner: BindingOwner, root: Path, prior_unit: bytes, candidate_unit: bytes,
+    dependency: Path, prior_pid: int, old_sql: bytes, new_sql: bytes,
+    reviewed_check: Callable[[], None], template: bytes, record: Callable[..., None],
+) -> str:
+    from component_release_host import (
+        _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _unit,
+    )
+    from component_release_runtime import _full_unit_manager_matches
+
+    sealed = events[0].get("checkpoint_sha256")
+    required = set(checkpoint) | {"backup.json", "neighbors.json", "prior_observation.json",
+                                  "prior_recovery_journal.json", "resume_context.json"}
+    _protected(backup, directory=True)
+    _need(isinstance(sealed, dict) and set(sealed) == required
+          and set(path.name for path in backup.iterdir()) == required, "WS_RESUME_CHECKPOINT_SET")
+    saved: dict[str, bytes] = {}
+    for name in required:
+        info = _protected(backup / name)
+        _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+              and 0 < info.st_size <= 8 * 1024 * 1024, "WS_RESUME_CHECKPOINT_MODE")
+        data = (backup / name).read_bytes()
+        _need(dep.digest(data) == sealed[name]
+              and (name not in checkpoint or data == checkpoint[name]), "WS_RESUME_CHECKPOINT_DRIFT")
+        saved[name] = data
+    context = json.loads(saved["resume_context.json"])
+    neighbors = json.loads(saved["neighbors.json"])
+    observation = json.loads(saved["prior_observation.json"])
+    _need(context.get("prior_pid") == prior_pid
+          and isinstance(context.get("invocation_id"), str)
+          and re.fullmatch(r"[0-9a-f]{32}", context["invocation_id"]) is not None
+          and context["invocation_id"] != "0" * 32
+          and observation.get("journal_sha256") == dep.digest(saved["prior_recovery_journal.json"]),
+          "WS_RESUME_ORIGINAL_IDENTITY")
+    programs = _ws_schema_programs(old_sql, new_sql)
+    prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
+    read_prefix = prefix + b"SET TRANSACTION READ ONLY;\n"
+    phases = _ws_resume_phases(
+        events, prior_sha=dep.digest(read_prefix + programs["check_prior"]),
+        apply_sha=dep.digest(prefix + programs["apply"]),
+        target_sha=dep.digest(read_prefix + programs["check_target"]),
+    )
+
+    def guard() -> None:
+        reviewed_check()
+        _need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == context["boot_id"]
+              and not any(owner.unit in line.split() for line in
+                          _ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+              "WS_RESUME_MANAGER_DRIFT")
+        _need(_ctl("show", owner.unit, "-p", "UnitFileState", "--value").strip()
+              == context["unit_file_state"], "WS_RESUME_MANAGER_POLICY")
+        _need({"trading": _neighbors(_TRADING_SUB, (owner.unit,)),
+               "component_cohort": {unit: _neighbor_unit(unit)
+                                    for unit in _next_monitor_neighbors(owner)}} == neighbors,
+              "SUCCESSOR_NEIGHBOR_DRIFT")
+        for name, data in saved.items():
+            _protected(backup / name)
+            _need((backup / name).read_bytes() == data, "WS_RESUME_CHECKPOINT_DRIFT")
+
+    def stopped() -> None:
+        guard()
+        current = _binding_unit(owner)
+        _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive"
+              and current["SubState"] == "dead" and current["NRestarts"] == "0",
+              "WS_RESUME_STOP_UNKNOWN")
+        fields = dict(line.split("=", 1) for line in _ctl(
+            "show", owner.unit, "-p", "User", "-p", "Group",
+            "-p", "ProtectSystem", "-p", "ReadWritePaths",
+        ).splitlines() if "=" in line)
+        _need(_successor_writer_state(fields, journal=_RECOVERY_JOURNAL,
+              uid=pwd.getpwnam("cripta").pw_uid, gid=grp.getgrnam("cripta").gr_gid)
+              == saved["prior_recovery_journal.json"], "SUCCESSOR_RECOVERY_JOURNAL_CHANGED_RECONCILE")
+
+    def manager() -> None:
+        guard()
+        current = _binding_unit(owner)
+        _need(current["NeedDaemonReload"] == "no"
+              and current["FragmentPath"] == str(owner.unit_path)
+              and _unit_file(owner.unit_path) == candidate_unit
+              and _full_unit_manager_matches(_unit(owner.unit), candidate_unit),
+              "WS_RESUME_MANAGER_BINDING")
+
+    selected_invocation: str | None = None
+
+    def running() -> int:
+        nonlocal selected_invocation
+        manager()
+        current = _binding_unit(owner)
+        pid = int(current["MainPID"])
+        invocation = _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
+        _need(current["ActiveState"] == "active" and current["SubState"] == "running"
+              and current["NRestarts"] == "0" and pid > 0 and pid != prior_pid
+              and re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
+              and invocation not in (context["invocation_id"], "0" * 32)
+              and selected_invocation in (None, invocation), "WS_RESUME_START_UNKNOWN")
+        selected_invocation = invocation
+        proc = Path("/proc") / str(pid)
+        _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / owner.script_name,
+                                    owner.argv) and (proc / "cwd").resolve() == root,
+              "WS_RESUME_LOADED_DRIFT")
+        dep.verify_loaded(dependency, pid)
+        return pid
+
+    def verify_target() -> None:
+        _run_ws_schema_program(old_sql, new_sql, "check_target", record=record)
+
+    pid = _ws_continue_forward(
+        phases, prior=prior_unit, candidate=candidate_unit, guard=guard,
+        verify_target=verify_target, stopped=stopped, disk=lambda: _unit_file(owner.unit_path),
+        switch=lambda before, after: _sealed_successor_unit_replace(
+            owner, before, after, template=template),
+        reload_needed=lambda: _binding_unit(owner)["NeedDaemonReload"] == "yes",
+        reload=lambda: _ctl("daemon-reload"), manager=manager,
+        start=lambda: _ctl("start", owner.unit), running=running,
+        fresh_backup=_fresh_backup, record=record,
+    )
+    started = time.time() - 1
+    deadline = time.monotonic() + 120
+    window: float | None = None
+    last, samples = 0, 0
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        _need(running() == pid, "WS_RESUME_PID_DRIFT")
+        try:
+            stamp = _successor_observation(
+                _next_monitor_status(owner), release=observation["release"],
+                expected_units=set(observation["evidence"]["units"]),
+                started=started, previous=last, new=True,
+            )
+        except RuntimeError:
+            window, samples = None, 0
+            continue
+        if stamp > last:
+            samples += 1
+            last = stamp
+        now = time.monotonic()
+        if window is None:
+            window = now
+        if now - window >= 30 and samples >= 3:
+            record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence={
+                "pid": pid, "samples": samples, "seconds": now - window,
+                "source_commit": root.name, "runtime_liveness_verified": True,
+                "runtime_behavior_verified": False,
+            }, runtime_behavior_verified=False)
+            return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
+    raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -4396,7 +4661,9 @@ def activate_sealed_successor(
                 b"SET TRANSACTION READ ONLY;\n"
                 + _ws_schema_programs(old_sql, new_sql)["check_prior"]
             )
-            if _successor_pre_mutation_retry(
+            _need(bool(old_events) and all(isinstance(row, dict) for row in old_events),
+                  "SUCCESSOR_JOURNAL_ROWS")
+            if old_events[0].get("ws_resume_protocol") != 1 and _successor_pre_mutation_retry(
                 old_events, request_sha=key, prepare_sha=dep.digest(prepared),
                 manifest_sha=dep.digest(files["COMPONENT_MANIFEST.json"]),
                 prior_pid=receipt_pid, backup=backup, check_sha=check_sha,
@@ -4498,6 +4765,37 @@ def activate_sealed_successor(
                     _syncdir(state_root)
                 _protected(diagnostic)
                 print("SUCCESSOR_ACTOR_DIAGNOSTIC=" + diagnostic.read_text(), flush=True)
+            _need(bool(events) and all(isinstance(row, dict) for row in events),
+                  "SUCCESSOR_JOURNAL_ROWS")
+            if (events[0].get("ws_resume_protocol") == 1
+                    and events[-1]["phase"] != "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"):
+                first = events[0]
+                _need(denied_bytes.endswith(b"\n") and first.get("request_sha256") == key
+                      and first.get("prepare_request_sha256") == dep.digest(prepared)
+                      and first.get("manifest_sha256") == dep.digest(files["COMPONENT_MANIFEST.json"])
+                      and first.get("prior_pid") == receipt_pid and first.get("backup") == str(backup)
+                      and retry_of is None and actor_repair is None, "WS_RESUME_ADMISSION")
+                git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
+                _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
+                      "WS_RESUME_REQUEST_DRIFT")
+
+                def resume_record(phase: str, **kw: object) -> None:
+                    try:
+                        _record(journal, phase, **kw)
+                    except Exception as exc:
+                        raise _BindJournalUnavailable("SUCCESSOR_JOURNAL_UNAVAILABLE") from exc
+
+                return _resume_ws_successor_locked(
+                    events, backup=backup, checkpoint={
+                        "prior.service": prior_unit, "candidate.service": candidate_unit,
+                        "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
+                        "forward.sql": up, "reverse.sql": down,
+                    }, owner=owner, root=root, prior_unit=prior_unit,
+                    candidate_unit=candidate_unit, dependency=dependency, prior_pid=receipt_pid,
+                    old_sql=old_sql, new_sql=new_sql, reviewed_check=reviewed_check,
+                    template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
+                    record=resume_record,
+                )
             _need(events[-1]["phase"] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
                   "SUCCESSOR_RECONCILIATION_REQUIRED")
             _protected(backup, directory=True)
@@ -4601,12 +4899,26 @@ def activate_sealed_successor(
                 **actor_repair, "actual_identity": identity, "reviewed_main": reviewed_main,
                 "sql_executed": False, "activation_authority": False,
             }), 0, 0o600)
+        resume_header: dict[str, Any] = {}
+        if retry_of is None and actor_repair is None:
+            invocation = _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
+            policy = _ctl("show", owner.unit, "-p", "UnitFileState", "--value").strip()
+            _need(re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
+                  and invocation != "0" * 32 and policy in ("enabled", "enabled-runtime", "disabled")
+                  and _binding_unit(old_owner) == initial, "WS_RESUME_INITIAL_IDENTITY")
+            _write(backup / "resume_context.json", dep.canonical({
+                "prior_pid": pid, "invocation_id": invocation, "unit_file_state": policy,
+                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            }), 0, 0o600)
+            resume_header = {"ws_resume_protocol": 1, "checkpoint_sha256": {
+                path.name: dep.digest(path.read_bytes()) for path in backup.iterdir()
+            }}
         _syncdir(backup)
         _write(journal, dep.canonical({
             "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
             "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
             "manifest_sha256": dep.digest(files["COMPONENT_MANIFEST.json"]),
-            "prior_pid": pid, "backup": str(backup),
+            "prior_pid": pid, "backup": str(backup), **resume_header,
             **({"prior_read_failure_journal_sha256": retry_of} if retry_of else {}),
             **({"prior_actor_denial_sha256": actor_repair["denial_sha256"],
                 "management_receipt_seal_sha256": actor_repair["management_seal"]}

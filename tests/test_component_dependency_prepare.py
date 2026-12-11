@@ -4437,3 +4437,140 @@ def test_schema_successor_does_not_rollback_unknown_systemd_transition(lost_step
     assert trace.count(("start",)) == (1 if lost_step == "start" else 0)
     assert trace[-1] == ("record", "SUCCESSOR_RECONCILIATION_REQUIRED")
 
+def _ws_resume_event(phase, operation=None, sha=None, **extra):
+    return {"phase": phase, **({"operation": operation, "sql_sha256": sha,
+                               "actor": "postgres"} if operation else {}), **extra}
+
+
+def _ws_resume_history():
+    return [
+        {"phase": "SUCCESSOR_ADMISSION", "ws_resume_protocol": 1},
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_prior", "p"),
+        _ws_resume_event("SCHEMA_READ_VERIFIED", "check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_STOP_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "apply", "a"),
+    ]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_resume_phase_prefix(committed, cut):
+    events = _ws_resume_history()
+    if committed:
+        events.append(_ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"))
+    else:
+        events.extend([
+            _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "apply", "a", reason="TimeoutExpired"),
+            _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+            _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED", reason="SCHEMA_OUTCOME_UNKNOWN"),
+        ])
+    events.extend([_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+                   _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t")])
+    route = ["SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT"]
+    events.extend(_ws_resume_event(phase) for phase in route[:cut])
+    assert stage._ws_resume_phases(
+        events, prior_sha="p", apply_sha="a", target_sha="t",
+    ) == route[:cut]
+
+
+@pytest.mark.parametrize("tail", [
+    [_ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "apply", "a",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "wrong")],
+    [_ws_resume_event("SUCCESSOR_BINDING_INTENT")],
+    [_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+     _ws_resume_event("SCHEMA_READ_FAILED", "check_target", "t",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+     _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t"),
+     _ws_resume_event("SUCCESSOR_ROLLBACK_STOP_INTENT")],
+])
+def test_ws_resume_rejects_denial_drift_and_rollback(tail):
+    with pytest.raises(RuntimeError, match="WS_RESUME"):
+        stage._ws_resume_phases(
+            _ws_resume_history() + tail, prior_sha="p", apply_sha="a", target_sha="t",
+        )
+
+
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_resume_continues_without_replaying_mutations(cut):
+    route = ["SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT"]
+    trace = []
+    state = {"disk": b"new" if cut >= 1 else b"old", "reload": cut < 2, "running": cut == 3}
+
+    def switch(before, after):
+        assert state["disk"] == before
+        state["disk"] = after
+        trace.append("switch")
+
+    def reload():
+        state["reload"] = False
+        trace.append("reload")
+
+    def start():
+        assert not state["running"]
+        state["running"] = True
+        trace.append("start")
+
+    def stopped():
+        assert not state["running"]
+
+    def manager():
+        assert state["disk"] == b"new" and not state["reload"]
+
+    def running():
+        assert state["running"]
+        return 42
+
+    assert stage._ws_continue_forward(
+        route[:cut], prior=b"old", candidate=b"new", guard=lambda: None,
+        verify_target=lambda: trace.append("read_target"), stopped=stopped,
+        disk=lambda: state["disk"], switch=switch, reload_needed=lambda: state["reload"],
+        reload=reload, manager=manager, start=start, running=running,
+        fresh_backup=lambda: trace.append("backup"),
+        record=lambda phase: trace.append(phase),
+    ) == 42
+    assert trace[0] == "read_target"
+    assert trace.count("switch") == (1 if cut == 0 else 0)
+    assert trace.count("reload") == (1 if cut < 2 else 0)
+    assert trace.count("start") == (1 if cut < 3 else 0)
+
+
+def test_ws_resume_target_read_failure_prevents_all_side_effects():
+    action = Mock()
+    with pytest.raises(RuntimeError, match="unknown schema"):
+        stage._ws_continue_forward(
+            [], prior=b"old", candidate=b"new", guard=lambda: None,
+            verify_target=Mock(side_effect=RuntimeError("unknown schema")), stopped=lambda: None,
+            disk=lambda: b"old", switch=action, reload_needed=lambda: True,
+            reload=action, manager=action, start=action, running=action,
+            fresh_backup=action, record=action,
+        )
+    action.assert_not_called()
+
+def test_ws_resume_lost_start_response_requires_readback_not_second_start():
+    events = _ws_resume_history() + [
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"),
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_target", "t"),
+        _ws_resume_event("SCHEMA_READ_VERIFIED", "check_target", "t"),
+        _ws_resume_event("SUCCESSOR_BINDING_INTENT"),
+        _ws_resume_event("SUCCESSOR_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_START_INTENT"),
+        _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+        _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED", reason="START_OUTCOME_UNKNOWN"),
+    ]
+    phases = stage._ws_resume_phases(events, prior_sha="p", apply_sha="a", target_sha="t")
+    action = Mock()
+    with pytest.raises(RuntimeError, match="unknown start"):
+        stage._ws_continue_forward(
+            phases, prior=b"old", candidate=b"new", guard=lambda: None,
+            verify_target=lambda: None, stopped=action, disk=lambda: b"new",
+            switch=action, reload_needed=lambda: False, reload=action,
+            manager=lambda: None, start=action,
+            running=Mock(side_effect=RuntimeError("unknown start")),
+            fresh_backup=action, record=action,
+        )
+    action.assert_not_called()
+    with pytest.raises(RuntimeError, match="WS_RESUME_FORWARD_HISTORY"):
+        stage._ws_resume_phases(events[:-1], prior_sha="p", apply_sha="a", target_sha="t")
+
