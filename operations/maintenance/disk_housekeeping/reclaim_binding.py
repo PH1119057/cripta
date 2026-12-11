@@ -383,7 +383,14 @@ def native_heap_selection(read_conn: Any, target: E.HeapTarget, monitor_sample: 
     E.need(target.relation == N.HEAP_RELATION, 'HEAP_NATIVE_SELECTION_SCOPE')
     cfg_policy = reclaim_cycle.validate_policy(policy)
     signal = reclaim_cycle.request(monitor_sample, cfg, audit.filesystem('/'), datetime.now(UTC))
+    # collect() is connection-scoped; only production_collect() adds the
+    # filesystem envelope. The native consumer must capture that same
+    # before/after evidence around its own peer connection.
+    paths = ('/', '/data/cripta')
+    before = {path: reclaim_diagnostics.volume(path) for path in paths}
     report = reclaim_diagnostics.collect(read_conn, 'market', expected_role=expected_role)
+    report = {**report, 'volumes_before': before,
+              'volumes_after': {path: reclaim_diagnostics.volume(path) for path in paths}}
     selection = reclaim_cycle.select_exact_heap(
         report, cfg, cfg_policy, signal, target, now=datetime.now(UTC))
     return {'selection': selection, 'monitor_status': signal.get('monitor_status'),
