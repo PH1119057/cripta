@@ -2006,8 +2006,19 @@ def _run_registry_successor_locked(
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def apply(tx: Any) -> str:
-        return actuate(tx.scoped_compatibility(scope), tx.observer_admission(key)
-                       if scope["component"] == "ENTRY_OBSERVER" else None)
+        try:
+            return actuate(tx.scoped_compatibility(scope), tx.observer_admission(key)
+                           if scope["component"] == "ENTRY_OBSERVER" else None)
+        except RuntimeError as exc:
+            # Fixed mechanical owners emit these codes only after durable,
+            # independently verified rollback. The registry transaction still
+            # requires exact physical prior and DB/receipt reconciliation.
+            if str(exc) not in (
+                "SUCCESSOR_ROLLED_BACK", "COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED",
+                "COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED",
+            ):
+                raise
+            return "COMPONENT_GENERATION_ROLLED_BACK"
 
     guard()
     result = adapter.transition_activation(candidate, readback).run(

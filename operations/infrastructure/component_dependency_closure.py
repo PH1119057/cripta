@@ -827,8 +827,21 @@ class RegistryActivation:
                 self.commit()
             elif store.pending() is not None:
                 _need(store.pending() == fence, "TRANSITION_FENCE_IDENTITY")
-                _need(self.adapter.reconcile(verified_physical_index=plan.index, loaded_pids=pids)
-                      == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
+                observed = db.observe(plan.generation_id)
+                if (observed.active == store.active() == prior
+                        and observed.candidate == ("PREPARED", plan.previous_generation, None)
+                        and not observed.activation_evidence):
+                    # A durable COMMIT intent is not proof that COMMIT occurred.
+                    # The exact DB transaction is known NOT to have committed.
+                    # Re-admit its sealed plan; never repeat the physical actuator.
+                    store.verify_delivery_fence(prior, plan.index)
+                    db.verify_candidate(plan, prior)
+                    source_check()
+                    self.commit()
+                else:
+                    _need(self.adapter.reconcile(
+                        verified_physical_index=plan.index, loaded_pids=pids,
+                    ) == "ACTIVATED", "TRANSITION_ACTIVATION_UNVERIFIED")
             result = verify_terminal("ACTIVATED")
         put("terminal", result=result)
         return result

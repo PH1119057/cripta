@@ -1267,12 +1267,12 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, tmp_path, mon
                 writer.receipts.verify_delivery_fence(old.index, plan.index)
             monkeypatch.setattr(runtime, "publish", original_publish)
     if boundary == "before_commit":
-        with pytest.raises(RegistryWriteBlocked, match="PHYSICAL_DB_DIVERGENCE"):
-            run()
         assert writer.receipts.pending() is not None
         assert writer.receipts.active() == old.index
         assert calls.count("commit") == 1
-        return
+        assert writer.database.observe(plan.generation_id).candidate == (
+            "PREPARED", plan.previous_generation, None,
+        )
     expected = "NOT_ACTIVATED" if boundary == "rollback" else "ACTIVATED"
     assert run() == expected
     assert run() == expected
@@ -1284,7 +1284,9 @@ def test_durable_registry_activation_reentry_pg16(registry_writer, tmp_path, mon
     assert writer.database.observe(plan.generation_id).candidate[0] == (
         "PREPARED" if boundary == "rollback" else "ACTIVE")
 
-@pytest.mark.parametrize("fault", ["none", "foreign_manifest", "foreign_component"])
+@pytest.mark.parametrize("fault", [
+    "none", "foreign_manifest", "foreign_component", "known_rollback", "unknown_failure",
+])
 def test_registry_successor_permanent_lock_route_pg16(
     registry_writer, tmp_path, monkeypatch, fault,
 ):
@@ -1389,6 +1391,11 @@ def test_registry_successor_permanent_lock_route_pg16(
             target_manifest_sha256="c"*64,
         )
         assert proof["target_generation"] == "route-g2"
+        if fault in ("known_rollback", "unknown_failure"):
+            state["actions"] += 1
+            if fault == "known_rollback":
+                raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED")
+            raise RuntimeError("OUTCOME_UNKNOWN")
         state.update(index=candidate.index, actions=state["actions"]+1)
         return "COMPONENT_RUNTIME_ACCEPTED"
 
@@ -1400,7 +1407,17 @@ def test_registry_successor_permanent_lock_route_pg16(
             state_root=tmp_path, backup_root=tmp_path, lock_path=lock, registry_evidence=evidence,
         )
 
-    if fault != "none":
+    if fault == "known_rollback":
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert state["actions"] == 1 and writer.receipts.pending() is None
+        assert writer.receipts.active() == old.index
+    elif fault == "unknown_failure":
+        with pytest.raises(RuntimeError, match="OUTCOME_UNKNOWN"):
+            run()
+        assert state["actions"] == 1 and writer.receipts.pending() is not None
+        assert writer.receipts.active() == old.index
+    elif fault != "none":
         reason = "ARTIFACT_SCOPE" if fault == "foreign_manifest" else "RELEASE_SCOPE"
         with pytest.raises(RuntimeError, match=reason):
             run()
