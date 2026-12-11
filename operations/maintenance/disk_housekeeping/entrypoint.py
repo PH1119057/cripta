@@ -6,6 +6,8 @@ whose exact file set remains unchanged. No DB or trading service actuator.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import grp
 import json
 import os
@@ -15,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v5')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v6')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
@@ -54,9 +56,9 @@ if __name__ == '__main__' and not __package__:
     sys.path.insert(0, str(PACKAGE))
     __package__ = 'operations.maintenance.disk_housekeeping'
 
-from ..candidate import API, QUALITY, RAIL, SCOPE, prepare  # noqa: E402
+from ..candidate import API, QUALITY, RAIL, REPOSITORY, SCOPE, Component, prepare  # noqa: E402
 from ..host import (  # noqa: E402
-    GitHub, global_interlock, mirror_identity, protected_directory, verify_controller,
+    GitHub, global_interlock, mirror_identity, protected_bytes, protected_directory, verify_controller,
 )
 from ..new_timer_adapter import NewTimerAdapter  # noqa: E402
 from ..release_transaction import (  # noqa: E402
@@ -114,6 +116,63 @@ def checked_main(api: GitHub, expected: str) -> None:
     need(mirror_identity() == (expected, True), 'SOURCE_MIRROR_NOT_CURRENT_CLEAN')
 
 
+def seed_reclaim_blobs(api: GitHub, root: Path, spec: Component) -> int:
+    """Reuse only content-addressed bytes of the committed sealed baseline.
+
+    Caller holds the existing global interlock. Remote tree, current main,
+    merged PR, CI and candidate verification still run unmodified. No cache
+    of mutable API responses, no credential access or new persistent writes.
+    """
+    need(spec.name == 'disk_reclaim', 'BLOB_CACHE_COMPONENT')
+    base = root/spec.name
+    journal = base/'journal.json'
+    current = base/'current'
+    fence = base/'deployment.pending'
+    need(not os.path.lexists(fence), 'RECOVERY_REQUIRED')
+    if not os.path.lexists(journal):
+        need(not os.path.lexists(current), 'CURRENT_JOURNAL_MISMATCH')
+        return 0
+    protected_directory(base)
+    need(stat.S_IMODE(journal.lstat().st_mode) == 0o600, 'UNSAFE_JOURNAL')
+    state = json.loads(protected_bytes(journal))
+    need(state['phase'] == 'COMMITTED', 'RECOVERY_REQUIRED')
+    if state['installed'] is None:
+        need(not os.path.lexists(current), 'CURRENT_JOURNAL_MISMATCH')
+        return 0
+    commit = identity(state['installed'])
+    need(current.is_symlink() and os.readlink(current) == 'releases/'+commit,
+         'CURRENT_JOURNAL_MISMATCH')
+    prior = base/'releases'/commit
+    protected_directory(prior)
+    manifest = state['manifest']
+    need(manifest['commit'] == commit, 'BASELINE_MANIFEST_MISMATCH')
+    validate(prior, manifest, installed=True)
+    proof = json.loads(protected_bytes(prior/'SOURCE_PROOF.json', immutable=True))
+    need(proof['repository'] == REPOSITORY and proof['component'] == spec.name
+         and proof['commit'] == commit and isinstance(proof['source_blobs'], dict),
+         'BLOB_CACHE_SOURCE_PROOF')
+    cached = {}
+    for source, name in spec.files:
+        if source not in proof['source_blobs'] or name not in manifest['files']:
+            continue  # newly introduced source/destination: fetch from GitHub
+        file = prior/name
+        size = file.lstat().st_size
+        need(0 < size <= 1024*1024, 'GIT_PAYLOAD_SIZE_LIMIT')
+        data = protected_bytes(file, immutable=True)
+        sha = hashlib.sha1(f'blob {len(data)}\0'.encode()+data,
+                           usedforsecurity=False).hexdigest()
+        need(size == len(data) and sha == identity(proof['source_blobs'][source])
+             and hashlib.sha256(data).hexdigest() == manifest['files'][name]['sha256'],
+             'BLOB_CACHE_DIGEST_MISMATCH')
+        cached[f'{API}/git/blobs/{sha}'] = {
+            'sha': sha, 'size': size, 'encoding': 'base64',
+            'content': base64.b64encode(data).decode('ascii'),
+        }
+    # No partially verified cache is published if any prior object fails.
+    api.cache.update(cached)
+    return len(cached)
+
+
 def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
     binding = BINDINGS[component]
     need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
@@ -122,6 +181,8 @@ def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
     api = GitHub()
     manager = Systemctl()
     with global_interlock(manager):
+        if component == 'disk_reclaim':
+            seed_reclaim_blobs(api, ROOT, binding.SPEC)
         legacy = (system_backup_binding.legacy_preflight(UNIT_DIR)
                   if component == 'system_backup' else None)
         with tempfile.TemporaryDirectory(prefix='prepare-', dir=ROOT) as directory:
