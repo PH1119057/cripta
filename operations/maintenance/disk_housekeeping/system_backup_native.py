@@ -24,7 +24,6 @@ from uuid import uuid4
 
 from ..host import global_interlock
 from ..systemd_timer_adapter import Systemctl
-from . import reclaim_space as S
 from . import system_backup_candidate as B
 from . import system_backup_restore as R
 
@@ -601,8 +600,9 @@ HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
     'strategy_entry.p90_r06_publication_observations',
     'strategy_entry.p90_scoped_native_consumer_checkpoints',
 )))
+SECOND_HEAP_RELATION = 'analytics.public_market_source_seconds'
 SECOND_HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
-    S.SECOND_RELATION, 'analytics.native_public_trade_source_sessions',
+    SECOND_HEAP_RELATION, 'analytics.native_public_trade_source_sessions',
     'identity.instruments', 'identity.market_sources', 'identity.venues',
 )))
 HEAP_PEAK = 2*1024**3
@@ -628,11 +628,22 @@ HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
 
 
 def heap_scope(relation: str) -> tuple[tuple[str, str], ...]:
-    B.need(S.relation_limit(relation) > 0, 'SCOPED_HEAP_RELATION')
     if relation == HEAP_RELATION:
         return HEAP_SCOPE
-    B.need(relation == S.SECOND_RELATION, 'SCOPED_HEAP_RELATION')
+    B.need(relation == SECOND_HEAP_RELATION, 'SCOPED_HEAP_RELATION')
     return SECOND_HEAP_SCOPE
+
+
+def heap_scope_limit(relation: str) -> int:
+    heap_scope(relation)
+    if relation == HEAP_RELATION:
+        return 1024**3
+    # Only the reclaim component contains this module. The existing backup
+    # component retains its first-profile-only sealed import closure.
+    from . import reclaim_space as S
+
+    B.need(relation == S.SECOND_RELATION, 'SCOPED_HEAP_RELATION')
+    return S.SECOND_MAX_BYTES
 
 
 def heap_scope_sql(relation: str) -> str:
@@ -640,7 +651,7 @@ def heap_scope_sql(relation: str) -> str:
     if relation == HEAP_RELATION:
         return HEAP_SCOPE_SQL
     # Both literal relation names are from the sealed source, never request SQL.
-    return HEAP_SCOPE_SQL.replace('analytics.market_publications', S.SECOND_RELATION)
+    return HEAP_SCOPE_SQL.replace('analytics.market_publications', SECOND_HEAP_RELATION)
 
 
 def heap_source_scope(*, parent: str = PARENT,
@@ -651,7 +662,7 @@ def heap_source_scope(*, parent: str = PARENT,
     B.need(tuple(tuple(x) for x in proof['tables']) == scope
            and proof['ordinary'] is True
            and type(proof['physical_bytes']) is int
-           and 0 < proof['physical_bytes'] <= S.relation_limit(relation), 'SCOPED_HEAP_SOURCE_DRIFT')
+           and 0 < proof['physical_bytes'] <= heap_scope_limit(relation), 'SCOPED_HEAP_SOURCE_DRIFT')
     inventory = tuple(R.names(*x) for x in json.loads(source_query(R.TABLE_SQL, parent=parent)))
     B.need(inventory == tuple(sorted(set(inventory))) and set(scope) <= set(inventory)
            and len(inventory) <= 1024, 'SCOPED_HEAP_INVENTORY')
@@ -836,7 +847,8 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT,
             files = {x.name: B.file_receipt(x, deadline=deadline) for x in (dump, globals_path)}
             os.fsync(fd)
             B.need(source_identity(parent=parent) == (bootstrap, catalog, roles)
-                   and heap_source_scope(parent=parent, relation=relation) == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
+                   and heap_source_scope(parent=parent, relation=relation) == inventory,
+                   'SCOPED_HEAP_SOURCE_DRIFT')
             with isolated_target(deadline=deadline, reserve=B.MIN_RESERVE,
                                  space_guard=guard, parent=parent) as target:
                 proof = R.restore_scoped(dump, globals_path, target, scope=scope,
@@ -936,7 +948,7 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
         closure = conn.execute(heap_scope_sql(relation)).fetchone()[0]
         B.need(tuple(tuple(x) for x in closure['tables']) == scope
                and closure['ordinary'] is True
-               and 0 < closure['physical_bytes'] <= S.relation_limit(relation),
+               and 0 < closure['physical_bytes'] <= heap_scope_limit(relation),
                'SCOPED_HEAP_SOURCE_DRIFT')
         inventory = tuple(tuple(x) for x in conn.execute(R.TABLE_SQL).fetchone()[0])
         B.need(inventory == tuple(sorted(set(inventory)))

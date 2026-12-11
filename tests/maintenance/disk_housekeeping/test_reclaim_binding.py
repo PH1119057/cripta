@@ -162,6 +162,7 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path,
     relation = 'heap_binding_fixture.market_publications'
     if second:
         monkeypatch.setattr(S, 'SECOND_RELATION', relation)
+        monkeypatch.setattr(B.N, 'SECOND_HEAP_RELATION', relation)
     else:
         monkeypatch.setattr(S, 'RELATION', relation)
         monkeypatch.setattr(B.N, 'HEAP_RELATION', relation)

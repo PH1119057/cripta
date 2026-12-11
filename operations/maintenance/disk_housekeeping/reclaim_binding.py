@@ -275,7 +275,8 @@ class BoundGate:
                                              expected_role=self.expected_role)
         E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL'
                and not comparison['drifted']
-               and set(comparison['matched']) == {'.'.join(x) for x in N.heap_scope(self.admission.target.relation)},
+               and set(comparison['matched']) == {
+                   '.'.join(x) for x in N.heap_scope(self.admission.target.relation)},
                'HEAP_BOUND_ARCHIVE_LIVE_DRIFT')
 
     def before(self, target: E.HeapTarget, limits: E.Limits, current_bytes: int) -> None:
