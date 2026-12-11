@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from ..host import global_interlock
 from ..systemd_timer_adapter import Systemctl
+from . import reclaim_space as S
 from . import system_backup_candidate as B
 from . import system_backup_restore as R
 
@@ -588,7 +589,7 @@ def run_backup(required: list[str], *, peak_bytes: int, reserve: int,
 
 
 
-# First physical-reclaim target only. Whole direct FK children and the
+# Exact physical-reclaim profiles. Whole direct FK children and the
 # transitive outbound FK parent closure, observed and reviewed on #642.
 HEAP_RELATION = 'analytics.market_publications'
 HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
@@ -599,6 +600,10 @@ HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
     'strategy_entry.p90_r06_fresh_epoch_transitions',
     'strategy_entry.p90_r06_publication_observations',
     'strategy_entry.p90_scoped_native_consumer_checkpoints',
+)))
+SECOND_HEAP_SCOPE = tuple(sorted(tuple(x.split('.')) for x in (
+    S.SECOND_RELATION, 'analytics.native_public_trade_source_sessions',
+    'identity.instruments', 'identity.market_sources', 'identity.venues',
 )))
 HEAP_PEAK = 2*1024**3
 HEAP_SECONDS = 1800
@@ -622,15 +627,33 @@ HEAP_SCOPE_SQL = """WITH RECURSIVE seed(oid) AS (
         JOIN pg_namespace n ON n.oid=t.relnamespace"""
 
 
-def heap_source_scope(*, parent: str = PARENT) -> tuple[tuple[str, str], ...]:
+def heap_scope(relation: str) -> tuple[tuple[str, str], ...]:
+    B.need(S.relation_limit(relation) > 0, 'SCOPED_HEAP_RELATION')
+    if relation == HEAP_RELATION:
+        return HEAP_SCOPE
+    B.need(relation == S.SECOND_RELATION, 'SCOPED_HEAP_RELATION')
+    return SECOND_HEAP_SCOPE
+
+
+def heap_scope_sql(relation: str) -> str:
+    heap_scope(relation)
+    if relation == HEAP_RELATION:
+        return HEAP_SCOPE_SQL
+    # Both literal relation names are from the sealed source, never request SQL.
+    return HEAP_SCOPE_SQL.replace('analytics.market_publications', S.SECOND_RELATION)
+
+
+def heap_source_scope(*, parent: str = PARENT,
+                      relation: str = HEAP_RELATION) -> tuple[tuple[str, str], ...]:
     """Fixed scope; a changed FK closure or excessive size blocks the trial."""
-    proof = json.loads(source_query(HEAP_SCOPE_SQL, parent=parent))
-    B.need(tuple(tuple(x) for x in proof['tables']) == HEAP_SCOPE
+    scope = heap_scope(relation)
+    proof = json.loads(source_query(heap_scope_sql(relation), parent=parent))
+    B.need(tuple(tuple(x) for x in proof['tables']) == scope
            and proof['ordinary'] is True
            and type(proof['physical_bytes']) is int
-           and 0 < proof['physical_bytes'] <= 1024**3, 'SCOPED_HEAP_SOURCE_DRIFT')
+           and 0 < proof['physical_bytes'] <= S.relation_limit(relation), 'SCOPED_HEAP_SOURCE_DRIFT')
     inventory = tuple(R.names(*x) for x in json.loads(source_query(R.TABLE_SQL, parent=parent)))
-    B.need(inventory == tuple(sorted(set(inventory))) and set(HEAP_SCOPE) <= set(inventory)
+    B.need(inventory == tuple(sorted(set(inventory))) and set(scope) <= set(inventory)
            and len(inventory) <= 1024, 'SCOPED_HEAP_INVENTORY')
     return inventory
 
@@ -781,13 +804,16 @@ def heap_preflight(*, parent: str) -> None:
     _filesystem_preflight(HEAP_PEAK, B.MIN_RESERVE, parent=parent)
 
 
-def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT) -> dict:
+def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT,
+                      relation: str = HEAP_RELATION) -> dict:
     """Read-only production capture; all restore SQL stays on isolated Data SSD."""
     B.need(re.fullmatch(r'[0-9a-f]{32}', request_id) is not None, 'SCOPED_HEAP_REQUEST_ID')
+    scope = heap_scope(relation)
+    B.need(parent == RECLAIM_PARENT or relation == HEAP_RELATION, 'SCOPED_HEAP_PARENT_SCOPE')
     heap_preflight(parent=parent)
     guard = SpaceGuard(B.ROOT, HEAP_PEAK, B.MIN_RESERVE, 512*1024**2)
     bootstrap, catalog, roles = source_identity(parent=parent)
-    inventory = heap_source_scope(parent=parent)
+    inventory = heap_source_scope(parent=parent, relation=relation)
     archive = B.ROOT/('.heap-proof-'+request_id)
     with B.pinned_directory(B.ROOT) as root_fd:
         os.mkdir(archive.name, mode=0o700, dir_fd=root_fd)
@@ -802,7 +828,7 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
                     '--no-password']
             guard.checkpoint('scoped_capture')
             for argv, output in (([str(B.PG/'pg_dump'), *args, '--format=custom',
-                                    *scoped_dump_args(inventory, HEAP_SCOPE), 'cripta'], dump),
+                                    *scoped_dump_args(inventory, scope), 'cripta'], dump),
                                  ([str(B.PG/'pg_dumpall'), *args, '--globals-only'], globals_path)):
                 with production_actor(argv, parent=parent, deadline=deadline) as cmd:
                     B.run_capture(cmd, output, deadline=deadline, reserve=B.MIN_RESERVE,
@@ -810,28 +836,29 @@ def scoped_heap_proof(request_id: str, *, deadline: float, parent: str = PARENT)
             files = {x.name: B.file_receipt(x, deadline=deadline) for x in (dump, globals_path)}
             os.fsync(fd)
             B.need(source_identity(parent=parent) == (bootstrap, catalog, roles)
-                   and heap_source_scope(parent=parent) == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
+                   and heap_source_scope(parent=parent, relation=relation) == inventory, 'SCOPED_HEAP_SOURCE_DRIFT')
             with isolated_target(deadline=deadline, reserve=B.MIN_RESERVE,
                                  space_guard=guard, parent=parent) as target:
-                proof = R.restore_scoped(dump, globals_path, target, scope=HEAP_SCOPE,
+                proof = R.restore_scoped(dump, globals_path, target, scope=scope,
                                          inventory=inventory, bootstrap=bootstrap,
                                          source_catalog_sha256=catalog, source_roles_sha256=roles)
                 guard.checkpoint('scratch_heap_rewrite')
                 proof['scratch_rewrite'] = scratch_rewrite_measurement(
-                    target, dump, proof, relation=tuple(HEAP_RELATION.split('.')), scope=HEAP_SCOPE)
+                    target, dump, proof, relation=tuple(relation.split('.')), scope=scope)
             B.need(not any(SCRATCH.iterdir()) and source_identity(parent=parent) == (bootstrap, catalog, roles)
-                   and heap_source_scope(parent=parent) == inventory
+                   and heap_source_scope(parent=parent, relation=relation) == inventory
                    and files == {x.name: B.file_receipt(x, deadline=deadline)
                                  for x in (dump, globals_path)}
                    and B.directory_matches(B.ROOT, root_fd)
                    and B.directory_matches(archive, fd), 'SCOPED_HEAP_ARCHIVE_DRIFT')
-    return {**proof, 'relation': HEAP_RELATION, 'archive_directory': archive.name,
+    return {**proof, 'relation': relation, 'archive_directory': archive.name,
             'archive': files, 'scratch_cleanup': 'PASS',
             'data_ssd_samples': guard.evidence(), 'verified_at': datetime.now(UTC).isoformat()}
 
 
 def verify_heap_archive(request_id: str, release: str, request_sha256: str, *,
-                        deadline: float, owner: str = 'system_backup') -> dict:
+                        deadline: float, owner: str = 'system_backup',
+                        relation: str = HEAP_RELATION) -> dict:
     """Rehash protected terminal evidence. Does not approve a physical rewrite."""
     from . import system_backup_request as Q
 
@@ -841,19 +868,21 @@ def verify_heap_archive(request_id: str, release: str, request_sha256: str, *,
            and re.fullmatch(r'[0-9a-f]{64}', request_sha256) is not None,
            'SCOPED_HEAP_PROOF_IDENTITY')
     B.need(owner in ('system_backup', 'disk_reclaim'), 'SCOPED_HEAP_PROOF_OWNER')
+    scope = heap_scope(relation)
+    B.need(owner == 'disk_reclaim' or relation == HEAP_RELATION, 'SCOPED_HEAP_PARENT_SCOPE')
     history = LOCK.parent/owner/'history'
     terminal = history/('heap-proof-'+request_id+'.json')
     raw = Q.read_private(terminal)
     proof = json.loads(raw)
     B.need(proof['request_id'] == request_id and proof['release'] == release
            and proof['request_sha256'] == request_sha256
-           and proof['relation'] == HEAP_RELATION
+           and proof['relation'] == relation
            and proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
            and proof['restart'] == proof['scratch_cleanup'] == 'PASS'
            and all(proof[key] is False for key in (
                'production_write', 'rotation_authorized', 'full_database_restore',
                'full_server_restore', 'physical_reclaim_authorized'))
-           and set(proof['tables']) == {'.'.join(x) for x in HEAP_SCOPE},
+           and set(proof['tables']) == {'.'.join(x) for x in scope},
            'SCOPED_HEAP_PROOF_IDENTITY')
     archive = B.ROOT/('.heap-proof-'+request_id)
     B.need(proof['archive_directory'] == archive.name
@@ -883,7 +912,9 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
     """
     B.need(conn.autocommit and conn.info.transaction_status == 0,
            'SCOPED_HEAP_LIVE_CONNECTION')
-    B.need(proof['relation'] == HEAP_RELATION
+    relation = proof['relation']
+    scope = heap_scope(relation)
+    B.need(set(proof['tables']) == {'.'.join(x) for x in scope}
            and proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
            and proof['physical_reclaim_authorized'] is False,
            'SCOPED_HEAP_PROOF_IDENTITY')
@@ -902,21 +933,21 @@ def compare_current_heap(conn, proof: dict, *, deadline: float,
         B.need(identity[:3] == (expected_role, expected_role, 'cripta')
                and 160000 <= identity[3] < 170000 and identity[4] is False,
                'SCOPED_HEAP_LIVE_ACTOR')
-        closure = conn.execute(HEAP_SCOPE_SQL).fetchone()[0]
-        B.need(tuple(tuple(x) for x in closure['tables']) == HEAP_SCOPE
+        closure = conn.execute(heap_scope_sql(relation)).fetchone()[0]
+        B.need(tuple(tuple(x) for x in closure['tables']) == scope
                and closure['ordinary'] is True
-               and 0 < closure['physical_bytes'] <= 1024**3,
+               and 0 < closure['physical_bytes'] <= S.relation_limit(relation),
                'SCOPED_HEAP_SOURCE_DRIFT')
         inventory = tuple(tuple(x) for x in conn.execute(R.TABLE_SQL).fetchone()[0])
         B.need(inventory == tuple(sorted(set(inventory)))
-               and set(HEAP_SCOPE) <= set(inventory)
+               and set(scope) <= set(inventory)
                and len(inventory) == proof['schema_table_count'],
                'SCOPED_HEAP_INVENTORY_DRIFT')
         for key, query in (('catalog_sha256', R.CATALOG_SQL), ('roles_sha256', R.ROLE_SQL)):
             value = conn.execute(query).fetchone()[0]
             B.need(R.json_sha(json.dumps(value).encode()) == proof[key],
                    'SCOPED_HEAP_CATALOG_DRIFT')
-        actual = R.live_scope_fingerprints(conn, HEAP_SCOPE, deadline=deadline,
+        actual = R.live_scope_fingerprints(conn, scope, deadline=deadline,
                                            max_bytes=1024**3)
         B.need(time.monotonic() < deadline, 'SCOPED_LIVE_DEADLINE')
         return R.scope_comparison(proof['tables'], actual)

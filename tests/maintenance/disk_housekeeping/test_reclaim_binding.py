@@ -17,6 +17,7 @@ TARGET = E.HeapTarget(S.RELATION, 123, 456, 500*S.MIB)
 def archive():
     return {'request_id': 'b'*32, 'release': 'c'*40, 'request_sha256': 'd'*64,
             'status': 'SCOPED_HEAP_RESTORE_VERIFIED', 'restart': 'PASS', 'scratch_cleanup': 'PASS',
+            'relation': TARGET.relation,
             'production_write': False, 'rotation_authorized': False,
             'physical_reclaim_authorized': False, 'full_database_restore': False,
             'full_server_restore': False, 'scratch_rewrite': {
@@ -146,7 +147,8 @@ def test_combined_gate_requires_every_proof_and_preserves_intent(tmp_path, monke
 
 
 @pytest.mark.parametrize('changed', [False, True])
-def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeypatch):
+@pytest.mark.parametrize('second', [False, True])
+def test_pg16_combined_binding_real_scope_and_rewrite(changed, second, tmp_path, monkeypatch):
     dsn = os.getenv('CRIPTA_DISK_AUDIT_TEST_DSN')
     if not dsn or not os.getenv('CRIPTA_DISK_AUDIT_EXPECT_EXTENSION'):
         pytest.skip('disposable PG16 fixture only')
@@ -156,12 +158,15 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
     from operations.maintenance.disk_housekeeping import system_backup_restore as R
 
     # Independent namespace: the full CI suite also creates the real-name fixture.
-    # Repoint only test constants; production remains fixed to market_publications.
+    # Repoint only the selected sealed profile in this isolated fixture.
     relation = 'heap_binding_fixture.market_publications'
-    monkeypatch.setattr(S, 'RELATION', relation)
-    monkeypatch.setattr(B.N, 'HEAP_RELATION', relation)
-    monkeypatch.setattr(B.N, 'HEAP_SCOPE_SQL', B.N.HEAP_SCOPE_SQL.replace(
-        'analytics.market_publications', relation))
+    if second:
+        monkeypatch.setattr(S, 'SECOND_RELATION', relation)
+    else:
+        monkeypatch.setattr(S, 'RELATION', relation)
+        monkeypatch.setattr(B.N, 'HEAP_RELATION', relation)
+        monkeypatch.setattr(B.N, 'HEAP_SCOPE_SQL', B.N.HEAP_SCOPE_SQL.replace(
+            'analytics.market_publications', relation))
     monkeypatch.setattr(E, 'HEAP_REWRITE_RELATIONS', {relation})
     monkeypatch.setattr(J, 'HEAP_REWRITE_RELATIONS', {relation})
     root = tmp_path/'journal'
@@ -183,10 +188,10 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                 "SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) "
                 "FROM pg_class WHERE oid='heap_binding_fixture.market_publications'::regclass"
             ).fetchone()
-            target = E.HeapTarget(S.RELATION, oid, node, size)
+            target = E.HeapTarget(relation, oid, node, size)
             scope = (('heap_binding_fixture', 'bound_child'),
                      ('heap_binding_fixture', 'market_publications'))
-            monkeypatch.setattr(B.N, 'HEAP_SCOPE', scope)
+            monkeypatch.setattr(B.N, 'SECOND_HEAP_SCOPE' if second else 'HEAP_SCOPE', scope)
             monkeypatch.setattr(S, 'read_volumes',
                                 lambda: (S.Volume(1, 4*S.GIB), S.Volume(2, 12*S.GIB)))
             with conn.transaction():
@@ -194,7 +199,7 @@ def test_pg16_combined_binding_real_scope_and_rewrite(changed, tmp_path, monkeyp
                 fingerprints = R.live_scope_fingerprints(
                     conn, scope, deadline=time.monotonic()+5, max_bytes=1024**2)
                 value = archive()
-                value.update(relation=S.RELATION, tables=fingerprints,
+                value.update(relation=relation, tables=fingerprints,
                              schema_table_count=len(conn.execute(R.TABLE_SQL).fetchone()[0]))
                 for key, query in (('catalog_sha256', R.CATALOG_SQL), ('roles_sha256', R.ROLE_SQL)):
                     value[key] = R.json_sha(json.dumps(conn.execute(query).fetchone()[0]).encode())
@@ -371,3 +376,19 @@ def test_native_selection_supplies_actual_planner_volume_contract(monkeypatch, d
         assert selected['status'] == 'HEAP_GATE_PROVIDER_REQUIRED'
         assert selected['heap_candidate']['relfilenode'] == TARGET.relfilenode
     assert not selected['authorized']
+
+
+def test_exact_second_scope_and_cross_target_denial():
+    scope = B.N.heap_scope(S.SECOND_RELATION)
+    assert set(scope) == {('analytics', 'public_market_source_seconds'),
+                          ('analytics', 'native_public_trade_source_sessions'),
+                          ('identity', 'instruments'), ('identity', 'market_sources'),
+                          ('identity', 'venues')}
+    assert 'analytics.market_publications' not in B.N.heap_scope_sql(S.SECOND_RELATION)
+    assert B.N.heap_scope(S.RELATION) == B.N.HEAP_SCOPE
+    with pytest.raises(RuntimeError, match='SCOPED_HEAP_RELATION'):
+        B.N.heap_scope('runtime.position_mode_states')
+    second = replace(admission(), target=E.HeapTarget(S.SECOND_RELATION, 123, 456, 1118347264))
+    second.validate(now=datetime.now(UTC))
+    with pytest.raises(E.ReclaimBlocked, match='HEAP_ADMISSION_TARGET'):
+        replace(second, target=replace(second.target, relation=S.RELATION)).validate(now=datetime.now(UTC))

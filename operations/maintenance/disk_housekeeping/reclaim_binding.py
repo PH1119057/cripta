@@ -63,7 +63,7 @@ class Admission:
             E.need(isinstance(value, str) and pattern.fullmatch(value) is not None,
                    'HEAP_ADMISSION_IDENTITY')
         E.need(self.main_identity != self.sub_identity
-               and self.target.relation == N.HEAP_RELATION
+               and S.relation_limit(self.target.relation) >= self.target.current_bytes > 0
                and all(type(x) is int and x > 0 for x in (
                    self.target.table_oid, self.target.relfilenode, self.target.current_bytes)),
                'HEAP_ADMISSION_TARGET')
@@ -170,7 +170,8 @@ def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
     must still prove durable writer/reader exclusion and finance inhibition.
     """
     E.need(conn.autocommit and conn.info.transaction_status == 0
-           and target.relation == N.HEAP_RELATION, 'HEAP_FRESH_CONNECTION')
+           and S.relation_limit(target.relation) >= target.current_bytes > 0,
+           'HEAP_FRESH_CONNECTION')
     with conn.transaction():
         conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
         conn.execute("SET LOCAL statement_timeout='5s'")
@@ -185,10 +186,11 @@ def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
                                                         expected_role, 'on')
                and 160000 <= identity[4] < 170000 and not identity[5],
                'HEAP_FRESH_ACTOR')
-        closure = conn.execute(N.HEAP_SCOPE_SQL).fetchone()[0]
-        E.need(tuple(tuple(x) for x in closure['tables']) == N.HEAP_SCOPE
+        scope = N.heap_scope(target.relation)
+        closure = conn.execute(N.heap_scope_sql(target.relation)).fetchone()[0]
+        E.need(tuple(tuple(x) for x in closure['tables']) == scope
                and closure['ordinary'] is True
-               and 0 < closure['physical_bytes'] <= S.GIB, 'HEAP_FRESH_SCOPE')
+               and 0 < closure['physical_bytes'] <= S.relation_limit(target.relation), 'HEAP_FRESH_SCOPE')
         row = conn.execute(
             'SELECT oid::bigint,relfilenode::bigint,pg_total_relation_size(oid) '
             'FROM pg_class WHERE oid=%s::regclass AND relkind=%s AND reltablespace=0',
@@ -200,7 +202,7 @@ def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
             'AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) '
             'AND pid IS DISTINCT FROM pg_backend_pid() '
             'AND relation IN (SELECT to_regclass(x)::oid FROM unnest(%s::text[]) x)',
-            ('relation', ['.'.join(x) for x in N.HEAP_SCOPE])).fetchone()[0]
+            ('relation', ['.'.join(x) for x in scope])).fetchone()[0]
         competing = conn.execute(
             'SELECT (SELECT count(*) FROM pg_stat_progress_create_index) + '
             '(SELECT count(*) FROM pg_stat_progress_vacuum) + '
@@ -213,7 +215,7 @@ def fresh_target_preflight(conn: Any, target: E.HeapTarget, screen: S.Screen, *,
         E.need((root.device, data.device) == (screen.root_device, screen.data_device)
                and root.available_bytes >= screen.reserve_bytes+screen.additional_screen_bytes(),
                'HEAP_FRESH_SPACE_DRIFT')
-        return {'status': 'EXACT_READ_ONLY_PREFLIGHT', 'scope_relations': len(N.HEAP_SCOPE),
+        return {'status': 'EXACT_READ_ONLY_PREFLIGHT', 'scope_relations': len(scope),
                 'table_oid': row[0], 'relfilenode': row[1], 'relation_bytes': row[2],
                 'wal_bytes': wal, 'root_available_bytes': root.available_bytes,
                 'data_available_bytes': data.available_bytes, 'competing_locks': locks,
@@ -273,7 +275,7 @@ class BoundGate:
                                              expected_role=self.expected_role)
         E.need(comparison['status'] == 'SCOPED_LIVE_EQUAL'
                and not comparison['drifted']
-               and set(comparison['matched']) == {'.'.join(x) for x in N.HEAP_SCOPE},
+               and set(comparison['matched']) == {'.'.join(x) for x in N.heap_scope(self.admission.target.relation)},
                'HEAP_BOUND_ARCHIVE_LIVE_DRIFT')
 
     def before(self, target: E.HeapTarget, limits: E.Limits, current_bytes: int) -> None:
@@ -292,6 +294,7 @@ class BoundGate:
                and (proof['request_id'], proof['release'], proof['request_sha256']) ==
                (self.admission.backup_request_id, self.admission.backup_release,
                 self.admission.backup_request_sha256)
+               and proof['relation'] == target.relation
                and proof['status'] == 'SCOPED_HEAP_RESTORE_VERIFIED'
                and proof['restart'] == proof['scratch_cleanup'] == 'PASS'
                and all(proof[k] is False for k in ('production_write', 'rotation_authorized',
@@ -380,7 +383,8 @@ def native_heap_selection(read_conn: Any, target: E.HeapTarget, monitor_sample: 
 
     It supplies neither writer exclusion nor execution authorization.
     """
-    E.need(target.relation == N.HEAP_RELATION, 'HEAP_NATIVE_SELECTION_SCOPE')
+    E.need(S.relation_limit(target.relation) >= target.current_bytes > 0,
+           'HEAP_NATIVE_SELECTION_SCOPE')
     cfg_policy = reclaim_cycle.validate_policy(policy)
     signal = reclaim_cycle.request(monitor_sample, cfg, audit.filesystem('/'), datetime.now(UTC))
     # collect() is connection-scoped; only production_collect() adds the

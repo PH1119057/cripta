@@ -14,6 +14,17 @@ from dataclasses import dataclass
 MIB = 1024**2
 GIB = 1024**3
 RELATION = 'analytics.market_publications'
+SECOND_RELATION = 'analytics.public_market_source_seconds'
+SECOND_MAX_BYTES = 1152*MIB
+
+
+def relation_limit(relation: str) -> int:
+    """Closed profiles, not a caller-supplied size allowance."""
+    if relation == RELATION:
+        return GIB
+    if relation == SECOND_RELATION:
+        return SECOND_MAX_BYTES
+    return 0
 
 
 class SpaceBlocked(RuntimeError):
@@ -58,7 +69,7 @@ class Screen:
     temp_limit_kib: int = 128*1024
 
     def validate(self) -> None:
-        need(self.relation == RELATION, 'HEAP_SPACE_TARGET')
+        need(relation_limit(self.relation) > 0, 'HEAP_SPACE_TARGET')
         need(all(type(v) is int and v > 0 for v in (
             self.table_oid, self.relfilenode, self.old_relation_bytes,
             self.root_device, self.data_device, self.reserve_bytes,
@@ -67,7 +78,7 @@ class Screen:
             'HEAP_SPACE_NUMBERS')
         need(self.root_device != self.data_device and self.reserve_bytes >= GIB,
              'HEAP_SPACE_RESERVE_OR_DEVICE')
-        need(self.temp_limit_kib == 128*1024 and self.old_relation_bytes <= GIB
+        need(self.temp_limit_kib == 128*1024 and self.old_relation_bytes <= relation_limit(self.relation)
              and self.stop_margin_bytes <= self.growth_margin_bytes,
              'HEAP_SPACE_LIMITS')
 
