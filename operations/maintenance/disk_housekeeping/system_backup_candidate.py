@@ -290,6 +290,88 @@ def verify_recorded_candidate(candidate: Path, required: list[str]) -> dict[str,
         return result
 
 
+
+def publication_evidence(candidate: Path, required: list[str], *,
+                         database_raw: bytes, files_raw: bytes,
+                         release: str, request_id: str, request_sha256: str,
+                         started_at: datetime, now: datetime) -> dict[str, Any]:
+    """Rehash one fresh candidate against both independent restore receipts.
+
+    Evidence only. The sealed scheduled job must own the protected receipts,
+    exact claim, host interlock, and separate durable publication transaction.
+    Historical/reused captures never count as a fresh daily generation.
+    """
+    hex64 = re.compile(r'[0-9a-f]{64}')
+    need(re.fullmatch(r'[0-9a-f]{40}', release) is not None
+         and re.fullmatch(r'[0-9a-f]{32}', request_id) is not None
+         and hex64.fullmatch(request_sha256) is not None
+         and started_at.utcoffset() is not None and now.utcoffset() is not None
+         and 0 <= (now-started_at).total_seconds() <= MAX_REHEARSAL_SECONDS,
+         'BACKUP_PUBLICATION_JOB_IDENTITY')
+    stamp = candidate.name.removeprefix('.candidate-')
+    need(candidate.name == '.candidate-'+stamp and STAMP.fullmatch(stamp) is not None,
+         'BACKUP_PUBLICATION_GENERATION')
+    captured = datetime.strptime(stamp, '%Y%m%dT%H%M%SZ').replace(tzinfo=UTC)
+    need(started_at.replace(microsecond=0) <= captured <= now,
+         'BACKUP_PUBLICATION_STALE_CAPTURE')
+    need(0 < len(database_raw) <= 1024**2 and 0 < len(files_raw) <= 128*1024,
+         'BACKUP_PUBLICATION_RECEIPT_SIZE')
+    try:
+        database = json.loads(database_raw)
+        files = json.loads(files_raw)
+        with pinned_directory(candidate) as fd:
+            verified = _verify_recorded(fd_path(fd), required, candidate.name)
+            need(directory_matches(candidate, fd), 'BACKUP_DIRECTORY_DRIFT')
+        need(database['status'] == 'DATABASE_RESTORE_VERIFIED'
+             and database['candidate_origin'] == 'FRESH_CAPTURE'
+             and database['generation'] == files['generation'] == candidate.name
+             and database['archive'] == files['archive'] == verified['files']
+             and database['restart'] == database['scratch_cleanup'] == 'PASS'
+             and database['production_write'] is False
+             and database['rotation_authorized'] is False
+             and database['full_server_restore'] is False
+             and hex64.fullmatch(database['catalog_sha256']) is not None
+             and hex64.fullmatch(database['roles_sha256']) is not None,
+             'BACKUP_PUBLICATION_DATABASE_PROOF')
+        tables = database['tables']
+        need(isinstance(tables, dict) and 0 < len(tables) <= 1024
+             and all(isinstance(v, dict) and type(v['rows']) is int and v['rows'] >= 0
+                     and hex64.fullmatch(v['sum256']) is not None
+                     and hex64.fullmatch(v['sum_square256']) is not None
+                     for v in tables.values()), 'BACKUP_PUBLICATION_TABLE_PROOF')
+        db_sha = hashlib.sha256(database_raw).hexdigest()
+        need(files['status'] == 'ARCHIVE_FILE_RESTORE_VERIFIED'
+             and files['database_receipt_sha256'] == db_sha
+             and files['release'] == release and files['request_id'] == request_id
+             and files['request_sha256'] == request_sha256
+             and files['scratch_cleanup'] == 'PASS'
+             and files['rotation_authorized'] is False
+             and files['full_server_restore'] is False
+             and files['restored_code_executed'] is False,
+             'BACKUP_PUBLICATION_FILE_PROOF')
+        for proof in (files['project'], files['configuration']):
+            need(proof['content_readback'] == proof['metadata'] == 'PASS'
+                 and proof['links_followed'] is False
+                 and type(proof['files']) is int and proof['files'] > 0
+                 and hex64.fullmatch(proof['tree_sha256']) is not None,
+                 'BACKUP_PUBLICATION_FILE_CONTENT')
+        need(files['configuration']['files'] == len(checked_inventory(required))
+             and files['configuration']['symlinks'] == 0,
+             'BACKUP_PUBLICATION_CONFIG_COVERAGE')
+        times = [captured, *(datetime.fromisoformat(x['verified_at'])
+                             for x in (verified, database, files)), now]
+        need(all(t.utcoffset() is not None for t in times)
+             and times == sorted(times), 'BACKUP_PUBLICATION_RECEIPT_CLOCK')
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        raise RuntimeError('BACKUP_PUBLICATION_RECEIPT_FORMAT') from exc
+    return {'status': 'PUBLICATION_EVIDENCE_VERIFIED', 'generation': stamp,
+            'archive': verified['files'], 'database_receipt_sha256': db_sha,
+            'files_receipt_sha256': hashlib.sha256(files_raw).hexdigest(),
+            'table_count': len(tables), 'configuration_count': len(required),
+            'publication_authorized': False, 'rotation_authorized': False,
+            'full_server_restore': False}
+
+
 def globals_for_fresh_restore(raw: bytes, *, source_bootstrap: tuple[int, str, bool],
                               target_bootstrap: tuple[int, str, bool],
                               target_user_role_count: int) -> bytes:
