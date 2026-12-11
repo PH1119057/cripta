@@ -99,34 +99,12 @@ def timer_window(manager: Systemctl, plan: dict) -> None:
 
 
 def old_generations(deadline: float) -> dict:
-    """Verify both legacy checksum manifests; never alter those generations."""
+    """Rehash exactly two canonical legacy or newly published generations."""
     root = B.ROOT
+    B.publication_directory(root)
     dirs = sorted(p for p in root.iterdir() if B.STAMP.fullmatch(p.name))
     B.need(len(dirs) == 2, 'BACKUP_TWO_GENERATIONS_REQUIRED')
-    out = {}
-    archive_names = {'cripta.pgdump', 'project.tar.gz', 'configuration.tar.gz'}
-    for path in dirs:
-        st = path.lstat()
-        B.need(stat.S_ISDIR(st.st_mode) and st.st_uid == st.st_gid == 0
-               and stat.S_IMODE(st.st_mode) == 0o700
-               and path.resolve(strict=True) == path, 'BACKUP_OLD_GENERATION_IDENTITY')
-        names = archive_names | {'SHA256SUMS', 'manifest.json'}
-        B.need({p.name for p in path.iterdir()} == names, 'BACKUP_OLD_GENERATION_FILES')
-        raw = Q.read_private(path/'SHA256SUMS')
-        hashes = {}
-        for line in raw.decode('ascii').splitlines():
-            match = re.fullmatch(r'([0-9a-f]{64}) [ *]([a-zA-Z0-9_.-]+)', line)
-            B.need(match is not None, 'BACKUP_OLD_CHECKSUM_FORMAT')
-            assert match is not None
-            digest, name = match.groups()
-            B.need(name in archive_names and name not in hashes, 'BACKUP_OLD_CHECKSUM_SCOPE')
-            hashes[name] = digest
-        B.need(set(hashes) == archive_names, 'BACKUP_OLD_CHECKSUM_SCOPE')
-        receipts = {name: B.file_receipt(path/name, deadline=deadline) for name in names}
-        B.need(all(receipts[n]['sha256'] == hashes[n] for n in archive_names),
-               'BACKUP_OLD_CHECKSUM_MISMATCH')
-        out[path.name] = receipts
-    return out
+    return {path.name: B.generation_receipt(path, deadline=deadline) for path in dirs}
 
 
 def previous_archive_bytes() -> int:
@@ -141,8 +119,13 @@ def previous_archive_bytes() -> int:
                 st = os.fstat(fd)
                 B.need(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
                        'BACKUP_OLD_GENERATION_IDENTITY')
+                names = {p.name for p in B.fd_path(fd).iterdir()}
+                B.need(names in (B.LEGACY_GENERATION_FILES, B.PUBLISHED_GENERATION_FILES),
+                       'BACKUP_OLD_GENERATION_FILES')
+                archives = (B.LEGACY_ARCHIVES if names == B.LEGACY_GENERATION_FILES
+                            else frozenset(B.FILES))
                 total = 0
-                for archive in ('cripta.pgdump', 'project.tar.gz', 'configuration.tar.gz'):
+                for archive in archives:
                     with B.open_regular(B.fd_path(fd)/archive) as stream:
                         info = os.fstat(stream.fileno())
                         B.need(info.st_uid == info.st_gid == 0 and info.st_size > 0
