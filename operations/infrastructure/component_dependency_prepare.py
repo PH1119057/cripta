@@ -4380,11 +4380,236 @@ def _ws_continue_forward(
     return running()
 
 
+
+@dataclass(frozen=True)
+class _WSPriorResume:
+    early: bool
+    stop_intent: bool
+    binding_intent: bool = False
+    reverse_intent: bool = False
+    reload_intent: bool = False
+    start_intent: bool = False
+    terminal: bool = False
+    restore_intent: bool = False
+    binding_required: bool = False
+    terminal_pid: int | None = None
+    terminal_invocation: str | None = None
+
+
+def _ws_prior_resume_phases(
+    events: list[dict[str, Any]], *, prior_sha: str, apply_sha: str,
+    target_sha: str, reverse_sha: str,
+) -> _WSPriorResume | None:
+    """Recognize only a versioned pre-apply or authorized rollback window.
+
+    A failed SQL read, policy denial, foreign mutation or out-of-order intent
+    is never authority to select the predecessor. No legacy journal is admitted.
+    """
+    _need(bool(events) and events[0].get("phase") == "SUCCESSOR_ADMISSION"
+          and events[0].get("ws_resume_protocol") == 1, "WS_PRIOR_ADMISSION")
+    rows = events[1:]
+    i = 0
+
+    def phase() -> object:
+        return rows[i].get("phase") if i < len(rows) else None
+
+    def take(name: str) -> dict[str, Any]:
+        nonlocal i
+        _need(phase() == name, "WS_PRIOR_HISTORY")
+        row = rows[i]
+        i += 1
+        return row
+
+    def sql(name: str, operation: str, digest: str) -> None:
+        row = take(name)
+        _need(row.get("operation") == operation and row.get("sql_sha256") == digest
+              and row.get("actor") == "postgres", "WS_PRIOR_SQL_HISTORY")
+
+    def reads(operation: str, digest: str) -> bool:
+        # A read can be interrupted before its result is appended. A subsequent
+        # read must be the same reviewed program, not a different operation.
+        verified = False
+        while phase() == "SCHEMA_READ_INTENT":
+            sql("SCHEMA_READ_INTENT", operation, digest)
+            verified = False
+            if phase() == "SCHEMA_READ_VERIFIED":
+                sql("SCHEMA_READ_VERIFIED", operation, digest)
+                verified = True
+        return verified
+
+    def optional(name: str) -> bool:
+        if phase() != name:
+            return False
+        take(name)
+        return True
+
+    def terminal_identity() -> tuple[int, str | None]:
+        row = take("SUCCESSOR_ROLLBACK_VERIFIED")
+        evidence = row.get("evidence")
+        _need(isinstance(evidence, dict) and type(evidence.get("pid")) is int
+              and evidence["pid"] > 0 and evidence.get("runtime_liveness_verified") is True,
+              "WS_PRIOR_TERMINAL_IDENTITY")
+        invocation = evidence.get("invocation_id")
+        _need(invocation is None or (isinstance(invocation, str)
+              and re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
+              and invocation != "0" * 32), "WS_PRIOR_TERMINAL_INVOCATION")
+        return int(evidence["pid"]), invocation
+
+    apply_indexes = [j for j, row in enumerate(rows)
+                     if row.get("phase") == "SCHEMA_MUTATION_INTENT"
+                     and row.get("operation") == "apply"]
+    if not apply_indexes:
+        prior_verified = reads("check_prior", prior_sha)
+        stop_intent = optional("SUCCESSOR_STOP_INTENT")
+        _need(not stop_intent or prior_verified, "WS_PRIOR_STOP_WITHOUT_READ")
+        if optional("SUCCESSOR_FORWARD_FAILED"):
+            _need(stop_intent and take("SUCCESSOR_RECONCILIATION_REQUIRED").get("reason")
+                  == "STOP_OUTCOME_UNKNOWN", "WS_PRIOR_STOP_FENCE")
+        restore = optional("WS_EARLY_PRIOR_RESTORE_INTENT")
+        reload_intent = start_intent = terminal = False
+        terminal_pid, terminal_invocation = None, None
+        if restore:
+            verified = reads("check_prior", prior_sha)
+            reload_intent = optional("SUCCESSOR_ROLLBACK_RELOAD_INTENT")
+            if reload_intent:
+                _need(verified and stop_intent, "WS_PRIOR_RELOAD_WITHOUT_READ")
+                verified = reads("check_prior", prior_sha) or verified
+            start_intent = optional("SUCCESSOR_ROLLBACK_START_INTENT")
+            if start_intent:
+                _need(reload_intent and verified, "WS_PRIOR_START_WITHOUT_READ")
+                verified = reads("check_prior", prior_sha) or verified
+            terminal = phase() == "SUCCESSOR_ROLLBACK_VERIFIED"
+            _need(not terminal or verified, "WS_PRIOR_TERMINAL_WITHOUT_READ")
+            if terminal:
+                terminal_pid, terminal_invocation = terminal_identity()
+                reads("check_prior", prior_sha)
+        _need(i == len(rows), "WS_PRIOR_EARLY_HISTORY")
+        return _WSPriorResume(True, stop_intent, reload_intent=reload_intent,
+                              start_intent=start_intent, terminal=terminal,
+                              restore_intent=restore, terminal_pid=terminal_pid,
+                              terminal_invocation=terminal_invocation)
+
+    if not any(row.get("phase") == "SUCCESSOR_ROLLBACK_STOP_INTENT" for row in rows):
+        return None
+    _need(apply_indexes == [3], "WS_PRIOR_APPLY_HISTORY")
+    failure = next((j for j, row in enumerate(rows)
+                    if row.get("phase") == "SUCCESSOR_FORWARD_FAILED"), -1)
+    _need(failure > 4 and rows[4].get("phase") == "SCHEMA_TRANSACTION_COMMITTED",
+          "WS_PRIOR_FORWARD_COMMIT")
+    forward = _ws_resume_phases(events[:failure + 1], prior_sha=prior_sha,
+                                apply_sha=apply_sha, target_sha=target_sha)
+    # The original actuator must have authorized rollback after a known
+    # forward commit. Unknown START/STOP or SQL fences are not rollback grants.
+    i = failure + 1
+    _need(reads("check_target", target_sha), "WS_PRIOR_ROLLBACK_TARGET")
+    take("SUCCESSOR_ROLLBACK_STOP_INTENT")
+    binding_required = "SUCCESSOR_BINDING_INTENT" in forward
+    # A fresh target read precedes any resumed binding CAS. The original
+    # rollback path instead recorded the binding intent before reverse.
+    reads("check_target", target_sha)
+    binding = optional("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+    _need(not binding or binding_required, "WS_PRIOR_ROLLBACK_BINDING")
+    reads("check_target", target_sha)
+    reverse = phase() == "SCHEMA_MUTATION_INTENT"
+    if reverse:
+        _need(binding or not binding_required, "WS_PRIOR_REVERSE_BINDING")
+        sql("SCHEMA_MUTATION_INTENT", "reverse", reverse_sha)
+        if phase() == "SCHEMA_TRANSACTION_COMMITTED":
+            sql("SCHEMA_TRANSACTION_COMMITTED", "reverse", reverse_sha)
+        elif phase() == "SCHEMA_OUTCOME_UNKNOWN":
+            row = take("SCHEMA_OUTCOME_UNKNOWN")
+            _need(row.get("operation") == "reverse" and row.get("sql_sha256") == reverse_sha
+                  and row.get("reason") in ("TimeoutExpired", "OSError",
+                                            "SCHEMA_CLIENT_CONNECTION_FAILED"),
+                  "WS_PRIOR_REVERSE_DENIAL")
+    verified = reads("check_prior", prior_sha) if reverse else False
+    reload_intent = optional("SUCCESSOR_ROLLBACK_RELOAD_INTENT")
+    if reload_intent:
+        _need(verified, "WS_PRIOR_RELOAD_WITHOUT_READ")
+        verified = reads("check_prior", prior_sha) or verified
+    start_intent = optional("SUCCESSOR_ROLLBACK_START_INTENT")
+    if start_intent:
+        _need(reload_intent and verified, "WS_PRIOR_START_WITHOUT_READ")
+        verified = reads("check_prior", prior_sha) or verified
+    terminal = phase() == "SUCCESSOR_ROLLBACK_VERIFIED"
+    terminal_pid, terminal_invocation = None, None
+    if terminal:
+        _need(start_intent and verified, "WS_PRIOR_TERMINAL_WITHOUT_READ")
+        terminal_pid, terminal_invocation = terminal_identity()
+        reads("check_prior", prior_sha)
+    _need(i == len(rows), "WS_PRIOR_ROLLBACK_HISTORY")
+    return _WSPriorResume(False, True, binding, reverse, reload_intent, start_intent, terminal,
+                          binding_required=binding_required, terminal_pid=terminal_pid,
+                          terminal_invocation=terminal_invocation)
+
+
+def _ws_continue_prior(
+    state: _WSPriorResume, *, prior: bytes, candidate: bytes,
+    guard: Callable[[], None], stopped: Callable[[], None], original_running: Callable[[], bool],
+    disk: Callable[[], bytes], switch: Callable[[bytes, bytes], None],
+    schema: Callable[[str], None], reload_needed: Callable[[], bool],
+    reload: Callable[[], None], manager: Callable[[], None], start: Callable[[], None],
+    running: Callable[[], int], fresh_backup: Callable[[], Any], record: Callable[..., None],
+) -> int:
+    """Restore the prior binding without replaying an unknown reverse or START."""
+    guard()
+    if state.early and not state.restore_intent:
+        record("WS_EARLY_PRIOR_RESTORE_INTENT")
+    if state.terminal or state.start_intent:
+        schema("check_prior")
+        guard()
+        manager()
+        return running()
+    if state.early and original_running():
+        schema("check_prior")
+        guard()
+        manager()
+        return running()
+    _need(state.stop_intent, "WS_PRIOR_NO_STOP_AUTHORITY")
+    stopped()
+    if not state.early and not state.reverse_intent:
+        fresh_backup()
+        stopped()
+        schema("check_target")
+        stopped()
+        actual = disk()
+        _need(actual == prior or (actual == candidate and state.binding_required),
+              "WS_PRIOR_BINDING_DRIFT")
+        if state.binding_required and not state.binding_intent:
+            record("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+        if actual == candidate:
+            stopped()
+            switch(candidate, prior)
+        _need(disk() == prior, "WS_PRIOR_BINDING_DRIFT")
+        stopped()
+        schema("reverse")
+    schema("check_prior")
+    guard()
+    stopped()
+    _need(disk() == prior, "WS_PRIOR_BINDING_DRIFT")
+    fresh_backup()
+    stopped()
+    if not state.reload_intent:
+        record("SUCCESSOR_ROLLBACK_RELOAD_INTENT")
+    if reload_needed():
+        reload()
+    stopped()
+    manager()
+    record("SUCCESSOR_ROLLBACK_START_INTENT")
+    stopped()
+    manager()
+    start()
+    guard()
+    manager()
+    return running()
+
+
 def _resume_ws_successor_locked(
     events: list[dict[str, Any]], *, backup: Path, checkpoint: dict[str, bytes],
-    owner: BindingOwner, root: Path, prior_unit: bytes, candidate_unit: bytes,
-    dependency: Path, prior_pid: int, old_sql: bytes, new_sql: bytes,
-    reviewed_check: Callable[[], None], template: bytes, record: Callable[..., None],
+    owner: BindingOwner, root: Path, old_owner: BindingOwner, old_root: Path,
+    prior_unit: bytes, candidate_unit: bytes, dependency: Path, prior_pid: int,
+    old_sql: bytes, new_sql: bytes, reviewed_check: Callable[[], None],
+    template: bytes, record: Callable[..., None],
 ) -> str:
     from component_release_host import (
         _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _unit,
@@ -4418,11 +4643,18 @@ def _resume_ws_successor_locked(
     programs = _ws_schema_programs(old_sql, new_sql)
     prefix = b"SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\n"
     read_prefix = prefix + b"SET TRANSACTION READ ONLY;\n"
-    phases = _ws_resume_phases(
-        events, prior_sha=dep.digest(read_prefix + programs["check_prior"]),
-        apply_sha=dep.digest(prefix + programs["apply"]),
-        target_sha=dep.digest(read_prefix + programs["check_target"]),
+    prior_sha = dep.digest(read_prefix + programs["check_prior"])
+    apply_sha = dep.digest(prefix + programs["apply"])
+    target_sha = dep.digest(read_prefix + programs["check_target"])
+    prior_state = _ws_prior_resume_phases(
+        events, prior_sha=prior_sha, apply_sha=apply_sha, target_sha=target_sha,
+        reverse_sha=dep.digest(prefix + programs["reverse"]),
     )
+    phases = (_ws_resume_phases(events, prior_sha=prior_sha, apply_sha=apply_sha,
+                                target_sha=target_sha) if prior_state is None else [])
+    selected_unit = candidate_unit if prior_state is None else prior_unit
+    selected_root = root if prior_state is None else old_root
+    selected_owner = owner if prior_state is None else old_owner
 
     def guard() -> None:
         reviewed_check()
@@ -4459,11 +4691,28 @@ def _resume_ws_successor_locked(
         current = _binding_unit(owner)
         _need(current["NeedDaemonReload"] == "no"
               and current["FragmentPath"] == str(owner.unit_path)
-              and _unit_file(owner.unit_path) == candidate_unit
-              and _full_unit_manager_matches(_unit(owner.unit), candidate_unit),
+              and _unit_file(owner.unit_path) == selected_unit
+              and _full_unit_manager_matches(_unit(owner.unit), selected_unit),
               "WS_RESUME_MANAGER_BINDING")
 
+    def original_running() -> bool:
+        guard()
+        current = _binding_unit(old_owner)
+        if current["ActiveState"] == "inactive" and current["MainPID"] == "0":
+            return False
+        _need(current["ActiveState"] == "active" and current["SubState"] == "running"
+              and int(current["MainPID"]) == prior_pid and current["NRestarts"] == "0"
+              and _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
+              == context["invocation_id"], "WS_PRIOR_ORIGINAL_DRIFT")
+        return True
+
     selected_invocation: str | None = None
+    start_issued = False
+
+    def start_selected() -> None:
+        nonlocal start_issued
+        start_issued = True
+        _ctl("start", owner.unit)
 
     def running() -> int:
         nonlocal selected_invocation
@@ -4471,32 +4720,59 @@ def _resume_ws_successor_locked(
         current = _binding_unit(owner)
         pid = int(current["MainPID"])
         invocation = _ctl("show", owner.unit, "-p", "InvocationID", "--value").strip()
+        original_required = (prior_state is not None and prior_state.early
+                             and not prior_state.start_intent and not start_issued)
+        identity_matches = ((invocation == context["invocation_id"] and pid == prior_pid)
+                            if original_required else
+                            (pid != prior_pid and invocation != context["invocation_id"]))
         _need(current["ActiveState"] == "active" and current["SubState"] == "running"
-              and current["NRestarts"] == "0" and pid > 0 and pid != prior_pid
+              and current["NRestarts"] == "0" and pid > 0
               and re.fullmatch(r"[0-9a-f]{32}", invocation) is not None
-              and invocation not in (context["invocation_id"], "0" * 32)
-              and selected_invocation in (None, invocation), "WS_RESUME_START_UNKNOWN")
+              and invocation != "0" * 32
+              and identity_matches and selected_invocation in (None, invocation),
+              "WS_RESUME_START_UNKNOWN")
+        if prior_state is not None and prior_state.terminal:
+            _need(pid == prior_state.terminal_pid
+                  and prior_state.terminal_invocation in (None, invocation),
+                  "WS_PRIOR_TERMINAL_DRIFT")
         selected_invocation = invocation
         proc = Path("/proc") / str(pid)
-        _need(_loaded_entry_matches((proc / "cmdline").read_bytes(), root / owner.script_name,
-                                    owner.argv) and (proc / "cwd").resolve() == root,
-              "WS_RESUME_LOADED_DRIFT")
+        _need(_loaded_entry_matches((proc / "cmdline").read_bytes(),
+                                    selected_root / selected_owner.script_name, selected_owner.argv)
+              and (proc / "cwd").resolve() == selected_root, "WS_RESUME_LOADED_DRIFT")
         dep.verify_loaded(dependency, pid)
         return pid
 
     def verify_target() -> None:
         _run_ws_schema_program(old_sql, new_sql, "check_target", record=record)
 
-    pid = _ws_continue_forward(
-        phases, prior=prior_unit, candidate=candidate_unit, guard=guard,
-        verify_target=verify_target, stopped=stopped, disk=lambda: _unit_file(owner.unit_path),
-        switch=lambda before, after: _sealed_successor_unit_replace(
-            owner, before, after, template=template),
-        reload_needed=lambda: _binding_unit(owner)["NeedDaemonReload"] == "yes",
-        reload=lambda: _ctl("daemon-reload"), manager=manager,
-        start=lambda: _ctl("start", owner.unit), running=running,
-        fresh_backup=_fresh_backup, record=record,
-    )
+    def schema(operation: str) -> None:
+        if operation == "reverse":
+            stopped()
+        _run_ws_schema_program(old_sql, new_sql, operation, record=record)
+
+    def switch(before: bytes, after: bytes) -> None:
+        _sealed_successor_unit_replace(owner, before, after, template=template)
+
+    if prior_state is None:
+        pid = _ws_continue_forward(
+            phases, prior=prior_unit, candidate=candidate_unit, guard=guard,
+            verify_target=verify_target, stopped=stopped, disk=lambda: _unit_file(owner.unit_path),
+            switch=switch, reload_needed=lambda: _binding_unit(owner)["NeedDaemonReload"] == "yes",
+            reload=lambda: _ctl("daemon-reload"), manager=manager,
+            start=start_selected, running=running,
+            fresh_backup=_fresh_backup, record=record,
+        )
+    else:
+        pid = _ws_continue_prior(
+            prior_state, prior=prior_unit, candidate=candidate_unit, guard=guard,
+            stopped=stopped, original_running=original_running, schema=schema,
+            disk=lambda: _unit_file(owner.unit_path), switch=switch,
+            reload_needed=lambda: _binding_unit(owner)["NeedDaemonReload"] == "yes",
+            reload=lambda: _ctl("daemon-reload"), manager=manager,
+            start=start_selected, running=running,
+            fresh_backup=_fresh_backup, record=record,
+        )
     started = time.time() - 1
     deadline = time.monotonic() + 120
     window: float | None = None
@@ -4506,9 +4782,9 @@ def _resume_ws_successor_locked(
         _need(running() == pid, "WS_RESUME_PID_DRIFT")
         try:
             stamp = _successor_observation(
-                _next_monitor_status(owner), release=observation["release"],
+                _next_monitor_status(selected_owner), release=observation["release"],
                 expected_units=set(observation["evidence"]["units"]),
-                started=started, previous=last, new=True,
+                started=started, previous=last, new=prior_state is None,
             )
         except RuntimeError:
             window, samples = None, 0
@@ -4520,11 +4796,15 @@ def _resume_ws_successor_locked(
         if window is None:
             window = now
         if now - window >= 30 and samples >= 3:
-            record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence={
-                "pid": pid, "samples": samples, "seconds": now - window,
-                "source_commit": root.name, "runtime_liveness_verified": True,
-                "runtime_behavior_verified": False,
-            }, runtime_behavior_verified=False)
+            evidence = {"pid": pid, "samples": samples, "seconds": now - window,
+                        "source_commit": selected_root.name, "runtime_liveness_verified": True,
+                        "runtime_behavior_verified": False, "invocation_id": selected_invocation}
+            if prior_state is not None:
+                if not prior_state.terminal:
+                    record("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence)
+                raise RuntimeError("SUCCESSOR_ROLLED_BACK")
+            record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING", evidence=evidence,
+                   runtime_behavior_verified=False)
             return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
     raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
 
@@ -4790,8 +5070,9 @@ def activate_sealed_successor(
                         "prior.service": prior_unit, "candidate.service": candidate_unit,
                         "manifest.json": files["COMPONENT_MANIFEST.json"], "preparation.json": receipt,
                         "forward.sql": up, "reverse.sql": down,
-                    }, owner=owner, root=root, prior_unit=prior_unit,
-                    candidate_unit=candidate_unit, dependency=dependency, prior_pid=receipt_pid,
+                    }, owner=owner, root=root, old_owner=old_owner, old_root=old_root,
+                    prior_unit=prior_unit, candidate_unit=candidate_unit,
+                    dependency=dependency, prior_pid=receipt_pid,
                     old_sql=old_sql, new_sql=new_sql, reviewed_check=reviewed_check,
                     template=git_bytes("show", reviewed_main + ":" + old_owner.prior_fixture),
                     record=resume_record,

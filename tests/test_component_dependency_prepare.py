@@ -4574,3 +4574,230 @@ def test_ws_resume_lost_start_response_requires_readback_not_second_start():
     with pytest.raises(RuntimeError, match="WS_RESUME_FORWARD_HISTORY"):
         stage._ws_resume_phases(events[:-1], prior_sha="p", apply_sha="a", target_sha="t")
 
+def _ws_prior_plan(events):
+    return stage._ws_prior_resume_phases(events, prior_sha="p", apply_sha="a",
+                                        target_sha="t", reverse_sha="r")
+
+
+def _ws_read(operation, digest):
+    return [_ws_resume_event("SCHEMA_READ_INTENT", operation, digest),
+            _ws_resume_event("SCHEMA_READ_VERIFIED", operation, digest)]
+
+
+@pytest.mark.parametrize("cut", range(4))
+def test_ws_prior_early_prefix(cut):
+    events = _ws_resume_history()[:cut + 1]
+    state = _ws_prior_plan(events)
+    assert state.early
+    assert state.stop_intent == (cut == 3)
+    assert not state.reverse_intent and not state.start_intent
+
+
+def _ws_rollback_history():
+    return _ws_resume_history() + [
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "apply", "a"),
+        *_ws_read("check_target", "t"),
+        _ws_resume_event("SUCCESSOR_BINDING_INTENT"),
+        _ws_resume_event("SUCCESSOR_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_START_INTENT"),
+        _ws_resume_event("SUCCESSOR_FORWARD_FAILED"),
+        *_ws_read("check_target", "t"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_STOP_INTENT"),
+    ]
+
+
+@pytest.mark.parametrize("tail,expected", [
+    ([], (False, False, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT")], (True, False, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+      _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r")], (True, True, False, False)),
+    ([_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+      _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+      _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "reverse", "r", reason="TimeoutExpired"),
+      *_ws_read("check_prior", "p"),
+      _ws_resume_event("SUCCESSOR_ROLLBACK_RELOAD_INTENT"),
+      _ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT")], (True, True, True, True)),
+])
+def test_ws_prior_rollback_prefix(tail, expected):
+    state = _ws_prior_plan(_ws_rollback_history() + tail)
+    assert not state.early and state.stop_intent
+    assert (state.binding_intent, state.reverse_intent, state.reload_intent,
+            state.start_intent) == expected
+
+
+@pytest.mark.parametrize("tail", [
+    [_ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+     _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "wrong")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+     _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+     _ws_resume_event("SCHEMA_OUTCOME_UNKNOWN", "reverse", "r",
+                      reason="SCHEMA_ACTOR_OR_POLICY_DENIED")],
+    [_ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT")],
+])
+def test_ws_prior_rollback_rejects_foreign_or_denied_transition(tail):
+    with pytest.raises(RuntimeError, match="WS_PRIOR"):
+        _ws_prior_plan(_ws_rollback_history() + tail)
+
+
+def _ws_prior_hooks(*, initial_disk=b"old", live=False, target=False):
+    trace = []
+    actual = {"disk": initial_disk, "running": live, "target": target, "reload": True}
+
+    def stopped():
+        if actual["running"]:
+            raise RuntimeError("unknown stop")
+
+    def switch(before, after):
+        assert actual["disk"] == before and not actual["running"]
+        trace.append("switch")
+        actual["disk"] = after
+
+    def schema(op):
+        trace.append(op)
+        if op == "reverse":
+            assert actual["target"] and not actual["running"]
+            actual["target"] = False
+        elif op == "check_target":
+            assert actual["target"]
+        elif op == "check_prior" and actual["target"]:
+            raise RuntimeError("unknown reverse")
+
+    def reload():
+        trace.append("reload")
+        actual["reload"] = False
+
+    def start():
+        assert not actual["running"] and actual["disk"] == b"old" and not actual["target"]
+        trace.append("start")
+        actual["running"] = True
+
+    def running():
+        if not actual["running"]:
+            raise RuntimeError("unknown start")
+        return 42
+
+    def manager():
+        assert actual["disk"] == b"old"
+
+    hooks = dict(prior=b"old", candidate=b"new", guard=lambda: None,
+                 stopped=stopped, original_running=lambda: actual["running"],
+                 disk=lambda: actual["disk"], switch=switch, schema=schema,
+                 reload_needed=lambda: actual["reload"], reload=reload, manager=manager,
+                 start=start, running=running, fresh_backup=lambda: trace.append("backup"),
+                 record=lambda phase: trace.append(phase))
+    return trace, hooks
+
+
+def test_ws_early_original_running_is_read_only():
+    state = _ws_prior_plan(_ws_resume_history()[:4])
+    trace, hooks = _ws_prior_hooks(live=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace == ["WS_EARLY_PRIOR_RESTORE_INTENT", "check_prior"]
+
+
+def test_ws_early_stopped_prior_restart_never_applies_sql():
+    state = _ws_prior_plan(_ws_resume_history()[:4])
+    trace, hooks = _ws_prior_hooks()
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace.count("start") == 1 and "reverse" not in trace and "check_target" not in trace
+
+
+def test_ws_prior_missing_stop_intent_cannot_start():
+    state = _ws_prior_plan(_ws_resume_history()[:3])
+    trace, hooks = _ws_prior_hooks()
+    with pytest.raises(RuntimeError, match="WS_PRIOR_NO_STOP_AUTHORITY"):
+        stage._ws_continue_prior(state, **hooks)
+    assert "start" not in trace and "reverse" not in trace
+
+
+def test_ws_rollback_before_reverse_intent_continues_once():
+    state = _ws_prior_plan(_ws_rollback_history())
+    trace, hooks = _ws_prior_hooks(initial_disk=b"new", target=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace.count("reverse") == trace.count("start") == 1
+    assert trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT") < trace.index("switch")
+    assert trace.index("check_target") < trace.index("reverse") < trace.index("check_prior")
+
+
+@pytest.mark.parametrize("target", [False, True])
+def test_ws_unknown_reverse_is_never_reissued(target):
+    state = _ws_prior_plan(_ws_rollback_history() + [
+        _ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+    ])
+    trace, hooks = _ws_prior_hooks(target=target)
+    if target:
+        with pytest.raises(RuntimeError, match="unknown reverse"):
+            stage._ws_continue_prior(state, **hooks)
+        assert "start" not in trace
+    else:
+        assert stage._ws_continue_prior(state, **hooks) == 42
+        assert trace.count("start") == 1
+    assert "reverse" not in trace and "switch" not in trace
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_ws_rollback_lost_start_is_readback_only(live):
+    state = _ws_prior_plan(_ws_rollback_history() + [
+        _ws_resume_event("SUCCESSOR_ROLLBACK_BINDING_INTENT"),
+        _ws_resume_event("SCHEMA_MUTATION_INTENT", "reverse", "r"),
+        _ws_resume_event("SCHEMA_TRANSACTION_COMMITTED", "reverse", "r"),
+        *_ws_read("check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_RELOAD_INTENT"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_START_INTENT"),
+    ])
+    trace, hooks = _ws_prior_hooks(live=live)
+    if live:
+        assert stage._ws_continue_prior(state, **hooks) == 42
+    else:
+        with pytest.raises(RuntimeError, match="unknown start"):
+            stage._ws_continue_prior(state, **hooks)
+    assert trace == ["check_prior"]
+
+
+def test_ws_rollback_already_prior_binding_still_records_required_intent():
+    state = _ws_prior_plan(_ws_rollback_history())
+    trace, hooks = _ws_prior_hooks(initial_disk=b"old", target=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert "switch" not in trace
+    assert trace.index("check_target") < trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT")
+    assert trace.index("SUCCESSOR_ROLLBACK_BINDING_INTENT") < trace.index("reverse")
+
+
+def test_ws_prior_terminal_retains_recorded_pid_and_invocation():
+    evidence = {"pid": 42, "invocation_id": "a" * 32, "runtime_liveness_verified": True}
+    events = _ws_resume_history()[:4] + [
+        _ws_resume_event("WS_EARLY_PRIOR_RESTORE_INTENT"),
+        *_ws_read("check_prior", "p"),
+        _ws_resume_event("SUCCESSOR_ROLLBACK_VERIFIED", evidence=evidence),
+        *_ws_read("check_prior", "p"),
+    ]
+    state = _ws_prior_plan(events)
+    assert state.terminal and state.terminal_pid == 42
+    assert state.terminal_invocation == "a" * 32
+    trace, hooks = _ws_prior_hooks(live=True)
+    assert stage._ws_continue_prior(state, **hooks) == 42
+    assert trace == ["check_prior"]
+
+
+def test_ws_prior_continuation_rejects_prior_read_denial():
+    events = _ws_resume_history()[:4] + [
+        _ws_resume_event("WS_EARLY_PRIOR_RESTORE_INTENT"),
+        _ws_resume_event("SCHEMA_READ_INTENT", "check_prior", "p"),
+        _ws_resume_event("SCHEMA_READ_FAILED", "check_prior", "p",
+                         reason="SCHEMA_ACTOR_OR_POLICY_DENIED"),
+    ]
+    with pytest.raises(RuntimeError, match="WS_PRIOR_EARLY_HISTORY"):
+        _ws_prior_plan(events)
+
+
+def test_ws_prior_continuation_keeps_forward_unknown_start_fenced():
+    events = _ws_rollback_history()
+    failure = next(i for i, row in enumerate(events) if row["phase"] == "SUCCESSOR_FORWARD_FAILED")
+    events.insert(failure + 1, _ws_resume_event("SUCCESSOR_RECONCILIATION_REQUIRED",
+                                               reason="START_OUTCOME_UNKNOWN"))
+    with pytest.raises(RuntimeError, match="WS_PRIOR"):
+        _ws_prior_plan(events)
+
+
