@@ -222,10 +222,23 @@ PROJECT_MANAGEMENT_FILES = frozenset({
     'usr/local/libexec/cripta-release-controller/release_controller_gate.py',
     'usr/local/libexec/cripta-release-controller/release_controller_github.py',
 })
+_CONTROLLER_COMMON = frozenset('operations/maintenance/'+n for n in (
+    'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
+    'new_timer_adapter.py',
+))
+_DISK_CONTROLLER = _CONTROLLER_COMMON | frozenset(
+    'operations/maintenance/disk_housekeeping/'+n for n in (
+        'binding.py', 'entrypoint.py', 'pg_diagnostics_binding.py',
+        'readiness_binding.py', 'reclaim_job_binding.py', 'system_backup_binding.py',
+    ))
+_ROLLING_CONTROLLER = _CONTROLLER_COMMON | frozenset(
+    'operations/maintenance/storage_retention/'+n for n in (
+        'rolling_binding.py', 'rolling_entrypoint.py',
+    ))
 PROJECT_MANAGEMENT_PACKAGES = {
-    MAINTENANCE_ROOT+'/first-install-controller-v7': 11,
-    MAINTENANCE_ROOT+'/first-install-controller-v8': 11,
-    MAINTENANCE_ROOT+'/rolling-controller-v2': 7,
+    MAINTENANCE_ROOT+'/first-install-controller-v7': _DISK_CONTROLLER,
+    MAINTENANCE_ROOT+'/first-install-controller-v8': _DISK_CONTROLLER,
+    MAINTENANCE_ROOT+'/rolling-controller-v2': _ROLLING_CONTROLLER,
 }
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
@@ -333,15 +346,20 @@ def project_management_metadata(root: Path, names: tuple[str, ...]) -> dict[str,
             record(path)
             continue
         protected(path, directory=True)
-        files = 0
+        expected = PROJECT_MANAGEMENT_PACKAGES[name]
+        directories = {p.as_posix() for item in expected
+                       for p in Path(item).parents if p != Path('.')}
+        actual = set()
         for child in path.rglob('*'):
+            relative = child.relative_to(path).as_posix()
             if child.is_dir() and not child.is_symlink():
+                need(relative in directories, 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
                 protected(child, directory=True)
                 continue
-            files += 1
-            need(files <= PROJECT_MANAGEMENT_PACKAGES[name], 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
+            need(relative in expected, 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
+            actual.add(relative)
             record(child, sealed=True)
-        need(files == PROJECT_MANAGEMENT_PACKAGES[name], 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
+        need(actual == expected, 'BACKUP_MANAGEMENT_PACKAGE_SCOPE')
     return out
 
 

@@ -316,15 +316,21 @@ def test_daily_project_management_coverage_and_seal(tmp_path):
     names.append(package_name)
     with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_PACKAGE_SCOPE'):
         B.project_snapshot(tmp_path, names)
-    for i in range(B.PROJECT_MANAGEMENT_PACKAGES[package_name]):
-        part = package/f'fixture-{i}.py'
+    for name in sorted(B.PROJECT_MANAGEMENT_PACKAGES[package_name]):
+        part = package/name
+        part.parent.mkdir(parents=True, exist_ok=True)
         part.write_text('fixture')
         part.chmod(0o444)
     before = B.project_snapshot(tmp_path, names)
     assert broker in before
     path.write_text('new broker')
     assert B.project_snapshot(tmp_path, names) != before
-    (package/'fixture-0.py').chmod(0o644)
+    part = package/'operations/maintenance/host.py'
+    part.rename(part.with_name('unknown.py'))
+    with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_PACKAGE_SCOPE'):
+        B.project_snapshot(tmp_path, names)
+    part.with_name('unknown.py').rename(part)
+    part.chmod(0o644)
     with pytest.raises(RuntimeError, match='BACKUP_MANAGEMENT_METADATA'):
         B.project_snapshot(tmp_path, names)
     for extra in ('usr/local/libexec', B.MAINTENANCE_ROOT+'/first-install-controller-v6',
