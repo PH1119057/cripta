@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.81
+**Версия:** 3.82
 **Дата:** 2026-12-11
 **Статус:** канонический индекс документации
 
@@ -772,8 +772,8 @@ Canonical owner: DEVELOPMENT_RELEASE §52.8–52.11. Для CORE mutation
 вместо попутных repairs, и serialized completion через exact deploy,
 runtime-behavior verification и stability gate до следующей независимой
 mutation-задачи. Audit обязан отделять proven от not-proven paths; owner-facing
-long-task checkpoints используют Проблема / Что делаю / Ожидаемый результат
-и явный конечный status.
+long-task checkpoints сохраняют доказательства и конечный status; краткий
+owner-facing формат и частота — META §17.7 (уточнение 2026-12-11).
 
 Это serialization одной CORE repair-chain конкретного executor/task owner, а
 не repository-wide lock. Открытая CORE-ветка, PR или незавершённый runtime gate
@@ -835,9 +835,12 @@ architecture, DB permission or LIVE changes. UI sync separately verified per §1
 
 ## 17.15 CORE component independence roadmap — OWNER DECISION 2026-12-10 (#849 / #865)
 
-Canonical process owner: DEVELOPMENT_RELEASE §50.7.2. Owner-facing
-checklist, measured per-pass self-assessment, verified durable checkpoint
-and cross-chat resume: META §17.7, DEV §50.4. Existing tracker Issue #865;
+Canonical process owner: DEVELOPMENT_RELEASE §50.7.2. OWNER DECISION
+2026-12-11: краткие delta reports, полный scope/acceptance audit один раз,
+verified durable checkpoint при существенном изменении/приёмке/передаче,
+контроль застоя вместо обязательной самооценки каждого ответа — META §17.7,
+DEV §50.4/§50.7. Без ослабления required CI, E2E или safety gates.
+Existing tracker Issue #865;
 PR A #968 and subsequent PR B only after PR A acceptance per DEV §50.6.1.
 This is the ordered remaining CORE task, not the historical #470 R00–R14
 roadmap, not architecture/financial authorization. MAINTENANCE/disk and
