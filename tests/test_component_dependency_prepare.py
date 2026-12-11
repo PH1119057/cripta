@@ -3983,3 +3983,237 @@ def test_native_reused_stop_rollback_adapter(monkeypatch, tmp_path, drift):
         "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
     ]
     assert all(call[0] in ("list-jobs", "show") for call in commands)
+
+def _exit_window_fixture(new=True, stopped=False):
+    prior, candidate = b"prior", b"candidate"
+    before, after = (prior, candidate) if new else (candidate, prior)
+    process = None if stopped else {"pid": 100, "pid_start_ticks": 10}
+    identity = {"pid": 200, "pid_start_ticks": 20}
+    prefix = stage._exit_window_prefix(new)
+    snapshot = {"process": process, "binding_sha256": stage.dep.digest(before)}
+    rows = [{"phase": prefix + "STOP_INTENT", "snapshot": snapshot}]
+    if not stopped:
+        rows.append({"phase": prefix + "STOP_COMMAND_INTENT"})
+    rows.extend({"phase": prefix + p} for p in (
+        "STOP_PROVEN", "BINDING_INTENT", "RELOAD_INTENT", "START_INTENT",
+    ))
+    rows.append({"phase": prefix + "START_PROVEN", "process": identity})
+    return prior, candidate, before, after, process, identity, rows
+
+
+@pytest.mark.parametrize("new", [True, False])
+@pytest.mark.parametrize("count", range(1, 8))
+def test_exit_resume_every_durable_boundary(new, count):
+    prior, candidate, before, after, process, identity, full = _exit_window_fixture(new)
+    rows = full[:count]
+    active = count == 1 or count >= 6
+    disk = after if count >= 4 else before
+    stale = count < 5
+    calls, records = [], []
+
+    def running(selected):
+        assert active
+        assert selected == (new if count >= 6 or "start" in calls else not new)
+        return identity if count >= 6 or "start" in calls else process
+
+    def stopped():
+        assert not active
+
+    def stop():
+        nonlocal active
+        assert active
+        calls.append("stop")
+        active = False
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert not active and disk == expected
+        calls.append("switch")
+        disk = desired
+
+    def reload():
+        nonlocal stale
+        calls.append("reload")
+        stale = False
+
+    def manager(selected):
+        assert disk == (candidate if selected else prior)
+
+    def start():
+        nonlocal active
+        assert not active and not stale and disk == after
+        calls.append("start")
+        active = True
+
+    result = stage._exit_continue_window(
+        rows, new=new, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=running, stopped=stopped, stop=stop, switch=switch,
+        reload_needed=lambda: stale, reload=reload, manager=manager, start=start,
+        record=lambda phase, **fields: records.append({"phase": phase, **fields}),
+    )
+    assert result == identity
+    assert calls.count("stop") == int(count == 1)
+    assert calls.count("switch") == int(count < 4)
+    assert calls.count("reload") == int(count < 5)
+    assert calls.count("start") == int(count < 6)
+    stage._exit_window(rows + records, new=new, prior=prior, candidate=candidate)
+
+
+@pytest.mark.parametrize("written", [False, True])
+def test_exit_resume_pending_cas(written):
+    prior, candidate, before, after, _, identity, full = _exit_window_fixture()
+    disk = after if written else before
+    calls = []
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert expected == disk
+        disk = desired
+        calls.append("switch")
+
+    def forbidden():
+        pytest.fail("STOP must not be repeated")
+
+    assert stage._exit_continue_window(
+        full[:4], new=True, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=lambda _: identity, stopped=lambda: None,
+        stop=forbidden, switch=switch, reload_needed=lambda: True,
+        reload=lambda: calls.append("reload"), manager=lambda _: None,
+        start=lambda: calls.append("start"), record=lambda *a, **k: None,
+    ) == identity
+    assert calls == ([] if written else ["switch"]) + ["reload", "start"]
+
+
+@pytest.mark.parametrize("fault", [
+    "stop_unknown", "start_unknown", "foreign_binding", "unrecorded_binding",
+    "verified_binding_drift", "process_drift", "guard_drift", "manager_drift",
+    "wrong_order", "start_proof_drift",
+])
+def test_exit_resume_rejects_ambiguous_or_drifted_state(fault):
+    prior, candidate, before, after, process, identity, full = _exit_window_fixture()
+    count = {"stop_unknown": 2, "start_unknown": 6, "foreign_binding": 3,
+             "unrecorded_binding": 3, "verified_binding_drift": 5,
+             "process_drift": 1, "guard_drift": 1, "manager_drift": 5,
+             "wrong_order": 3, "start_proof_drift": 7}[fault]
+    rows = full[:count]
+    if fault == "wrong_order":
+        rows[-1] = {"phase": "SUCCESSOR_RELOAD_INTENT"}
+    disk = after if count >= 5 else before
+    if fault == "foreign_binding":
+        disk = b"foreign"
+    elif fault == "unrecorded_binding":
+        disk = after
+    elif fault == "verified_binding_drift":
+        disk = before
+    calls = []
+
+    def guard():
+        if fault == "guard_drift":
+            raise RuntimeError("neighbor changed")
+
+    def stopped():
+        if fault == "stop_unknown":
+            raise RuntimeError("STOP outcome unknown")
+
+    def running(new):
+        if fault == "start_unknown":
+            raise RuntimeError("no selected live process")
+        if fault in ("process_drift", "start_proof_drift"):
+            return {"pid": 999}
+        return identity if new else process
+
+    def manager(new):
+        if fault == "manager_drift":
+            raise RuntimeError("manager drift")
+
+    with pytest.raises(RuntimeError):
+        stage._exit_continue_window(
+            rows, new=True, prior=prior, candidate=candidate, guard=guard,
+            disk=lambda: disk, running=running, stopped=stopped,
+            stop=lambda: calls.append("stop"), switch=lambda *a: calls.append("switch"),
+            reload_needed=lambda: False, reload=lambda: calls.append("reload"),
+            manager=manager, start=lambda: calls.append("start"), record=lambda *a, **k: None,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("count", range(1, 7))
+def test_exit_rollback_reuses_stopped_predecessor(count):
+    prior, candidate, _, _, _, identity, full = _exit_window_fixture(False, stopped=True)
+    rows = full[:count]
+    disk = prior if count >= 3 else candidate
+    calls = []
+
+    def forbidden():
+        pytest.fail("already stopped predecessor cannot receive another STOP")
+
+    def switch(expected, desired):
+        nonlocal disk
+        assert disk == expected
+        disk = desired
+        calls.append("switch")
+
+    result = stage._exit_continue_window(
+        rows, new=False, prior=prior, candidate=candidate, guard=lambda: None,
+        disk=lambda: disk, running=lambda _: identity, stopped=lambda: None,
+        stop=forbidden, switch=switch, reload_needed=lambda: False, reload=forbidden,
+        manager=lambda _: None, start=lambda: calls.append("start"),
+        record=lambda *a, **k: None,
+    )
+    assert result == identity
+    assert calls == (["switch"] if count < 3 else []) + (["start"] if count < 5 else [])
+
+
+@pytest.mark.parametrize("cut", [3, 4, 5, 7])
+def test_exit_recovery_route_binds_rollback_to_forward_history(cut):
+    prior, candidate, _, _, process, identity, full = _exit_window_fixture()
+    header = [{"phase": "SUCCESSOR_ADMISSION"}]
+    forward = full[:cut]
+    rollback = {"process": identity if cut == 7 else None,
+                "binding_sha256": stage.dep.digest(candidate if cut >= 4 else prior)}
+    failure = {"phase": "SUCCESSOR_FORWARD_FAILED", "rollback_snapshot": rollback}
+    assert stage._exit_recovery_route(
+        header + forward, prior=prior, candidate=candidate, prior_identity=process,
+    ) == (True, forward, full[0]["snapshot"])
+    assert stage._exit_recovery_route(
+        header + forward + [failure], prior=prior, candidate=candidate, prior_identity=process,
+    ) == (False, [], rollback)
+    tail = [{"phase": "SUCCESSOR_ROLLBACK_STOP_INTENT", "snapshot": rollback}]
+    assert stage._exit_recovery_route(
+        header + forward + [failure] + tail,
+        prior=prior, candidate=candidate, prior_identity=process,
+    ) == (False, tail, rollback)
+    tail[0] = {**tail[0], "snapshot": {"process": None, "binding_sha256": "foreign"}}
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            header + forward + [failure] + tail,
+            prior=prior, candidate=candidate, prior_identity=process,
+        )
+
+
+@pytest.mark.parametrize("cut", [1, 2, 6])
+def test_exit_recovery_route_never_replays_unknown_command_as_rollback(cut):
+    prior, candidate, _, _, process, _, full = _exit_window_fixture()
+    events = [{"phase": "SUCCESSOR_ADMISSION"}, *full[:cut],
+              {"phase": "SUCCESSOR_FORWARD_FAILED",
+               "rollback_snapshot": {"process": None, "binding_sha256": stage.dep.digest(prior)}}]
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            events, prior=prior, candidate=candidate, prior_identity=process,
+        )
+
+
+def test_exit_pending_behavior_requires_same_start_proof():
+    prior, candidate, _, _, process, identity, full = _exit_window_fixture()
+    pending = {"phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING", "evidence": {"process": identity}}
+    terminal = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "evidence": {"process": identity}}
+    header = [{"phase": "SUCCESSOR_ADMISSION"}]
+    assert stage._exit_recovery_route(
+        header + full + [pending, pending, terminal],
+        prior=prior, candidate=candidate, prior_identity=process,
+    )[0] is True
+    with pytest.raises(RuntimeError):
+        stage._exit_recovery_route(
+            header + full + [{**pending, "evidence": {"process": process}}],
+            prior=prior, candidate=candidate, prior_identity=process,
+        )

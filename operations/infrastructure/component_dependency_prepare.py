@@ -3745,6 +3745,168 @@ def _ws_actor_repair_evidence(
 
 
 
+
+_EXIT_WINDOW_STEPS = (
+    "STOP_INTENT", "STOP_COMMAND_INTENT", "STOP_PROVEN", "BINDING_INTENT",
+    "RELOAD_INTENT", "START_INTENT", "START_PROVEN",
+)
+
+
+def _exit_window_prefix(new: bool) -> str:
+    return "SUCCESSOR_" if new else "SUCCESSOR_ROLLBACK_"
+
+
+def _exit_window(
+    rows: list[dict[str, Any]], *, new: bool, prior: bytes, candidate: bytes,
+) -> tuple[dict[str, Any], list[str]]:
+    """Exact durable transition prefix; a recorded command is never reissued."""
+    prefix = _exit_window_prefix(new)
+    _need(bool(rows) and rows[0]["phase"] == prefix + "STOP_INTENT",
+          "SUCCESSOR_EXIT_WINDOW")
+    snapshot = rows[0].get("snapshot")
+    _need(isinstance(snapshot, dict) and set(snapshot) == {"process", "binding_sha256"}
+          and snapshot["binding_sha256"] in (dep.digest(prior), dep.digest(candidate)),
+          "SUCCESSOR_EXIT_SNAPSHOT")
+    process = snapshot["process"]
+    _need((process is None and not new) or (
+        isinstance(process, dict) and type(process.get("pid")) is int and process["pid"] > 0
+        and snapshot["binding_sha256"] == dep.digest(prior if new else candidate)
+    ), "SUCCESSOR_EXIT_SNAPSHOT_PROCESS")
+    expected = [prefix + step for step in _EXIT_WINDOW_STEPS
+                if step != "STOP_COMMAND_INTENT" or process is not None]
+    phases = [row["phase"] for row in rows]
+    _need(phases[:len(expected)] == expected[:len(phases)], "SUCCESSOR_EXIT_WINDOW_ORDER")
+    tail = phases[len(expected):]
+    pending = ("SUCCESSOR_SELECTED_BEHAVIOR_PENDING" if new
+               else "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING")
+    terminal = "COMPONENT_RUNTIME_ACCEPTED" if new else "SUCCESSOR_ROLLBACK_VERIFIED"
+    _need(not tail or (all(p == pending for p in tail[:-1])
+                       and tail[-1] in (pending, terminal)), "SUCCESSOR_EXIT_WINDOW_TAIL")
+    if prefix + "START_PROVEN" in phases:
+        identity = rows[phases.index(prefix + "START_PROVEN")].get("process")
+        _need(isinstance(identity, dict) and type(identity.get("pid")) is int
+              and identity["pid"] > 0 and identity != process, "SUCCESSOR_EXIT_START_PROOF")
+        _need(all(row.get("evidence", {}).get("process") == identity
+                  for row in rows[len(expected):]), "SUCCESSOR_EXIT_EVIDENCE_DRIFT")
+    return snapshot, phases
+
+
+def _exit_window_binding(
+    rows: list[dict[str, Any]], *, new: bool, prior: bytes, candidate: bytes, disk: bytes,
+) -> None:
+    snapshot, phases = _exit_window(rows, new=new, prior=prior, candidate=candidate)
+    prefix = _exit_window_prefix(new)
+    chosen = candidate if new else prior
+    allowed = {snapshot["binding_sha256"]}
+    if prefix + "BINDING_INTENT" in phases:
+        allowed.add(dep.digest(chosen))
+    if prefix + "RELOAD_INTENT" in phases:
+        allowed = {dep.digest(chosen)}
+    _need(disk in (prior, candidate) and dep.digest(disk) in allowed,
+          "SUCCESSOR_EXIT_WINDOW_BINDING")
+
+
+def _exit_continue_window(
+    rows: list[dict[str, Any]], *, new: bool, prior: bytes, candidate: bytes,
+    guard: Callable[[], None], disk: Callable[[], bytes],
+    running: Callable[[bool], dict[str, Any]], stopped: Callable[[], None],
+    stop: Callable[[], None], switch: Callable[[bytes, bytes], None],
+    reload_needed: Callable[[], bool], reload: Callable[[], None],
+    manager: Callable[[bool], None], start: Callable[[], None],
+    record: Callable[..., None],
+) -> dict[str, Any]:
+    snapshot, phases = _exit_window(rows, new=new, prior=prior, candidate=candidate)
+    prefix = _exit_window_prefix(new)
+    selected = candidate if new else prior
+    guard()
+    _exit_window_binding(rows, new=new, prior=prior, candidate=candidate, disk=disk())
+    if prefix + "START_INTENT" not in phases:
+        if snapshot["process"] is not None and prefix + "STOP_COMMAND_INTENT" not in phases:
+            _need(running(not new) == snapshot["process"], "SUCCESSOR_EXIT_STOP_PROCESS_DRIFT")
+            manager(not new)
+            record(prefix + "STOP_COMMAND_INTENT")
+            stop()
+        stopped()
+        if prefix + "STOP_PROVEN" not in phases:
+            record(prefix + "STOP_PROVEN")
+        if prefix + "BINDING_INTENT" not in phases:
+            record(prefix + "BINDING_INTENT")
+        stopped()
+        before = disk()
+        _need(before in (prior, candidate) and (
+            prefix + "RELOAD_INTENT" not in phases or before == selected
+        ) and dep.digest(before) in (snapshot["binding_sha256"], dep.digest(selected)),
+              "SUCCESSOR_EXIT_WINDOW_BINDING")
+        if before != selected:
+            switch(before, selected)
+        _need(disk() == selected, "SUCCESSOR_EXIT_WINDOW_BINDING")
+        if prefix + "RELOAD_INTENT" not in phases:
+            record(prefix + "RELOAD_INTENT")
+        stopped()
+        if reload_needed():
+            reload()
+        stopped()
+        manager(new)
+        record(prefix + "START_INTENT")
+        stopped()
+        manager(new)
+        start()
+    # START_INTENT without readback is reconciled only by the selected live
+    # process. If it is absent or unknown, no repeat of START is permitted.
+    guard()
+    manager(new)
+    identity = running(new)
+    _need(identity != snapshot["process"], "SUCCESSOR_EXIT_START_PROCESS_DRIFT")
+    if prefix + "START_PROVEN" in phases:
+        _need(rows[phases.index(prefix + "START_PROVEN")]["process"] == identity,
+              "SUCCESSOR_EXIT_START_PROCESS_DRIFT")
+    else:
+        record(prefix + "START_PROVEN", process=identity)
+    return identity
+
+
+def _exit_recovery_route(
+    events: list[dict[str, Any]], *, prior: bytes, candidate: bytes,
+    prior_identity: dict[str, Any],
+) -> tuple[bool, list[dict[str, Any]], dict[str, Any]]:
+    """A rollback snapshot belongs to exactly one proved forward prefix."""
+    _need(bool(events) and events[0]["phase"] == "SUCCESSOR_ADMISSION",
+          "SUCCESSOR_EXIT_WINDOW_ADMISSION")
+    initial = {"process": prior_identity, "binding_sha256": dep.digest(prior)}
+    failures = [i for i, row in enumerate(events) if row["phase"] == "SUCCESSOR_FORWARD_FAILED"]
+    _need(len(failures) <= 1, "SUCCESSOR_EXIT_WINDOW_FAILURE")
+    cut = failures[0] if failures else len(events)
+    forward = events[1:cut]
+    if forward:
+        snapshot, phases = _exit_window(forward, new=True, prior=prior, candidate=candidate)
+        _need(snapshot == initial, "SUCCESSOR_EXIT_PRIOR_SNAPSHOT")
+    else:
+        phases = []
+    if not failures:
+        return True, forward, initial
+    failure = events[cut]
+    rollback = failure.get("rollback_snapshot")
+    _need(isinstance(rollback, dict) and "SUCCESSOR_STOP_PROVEN" in phases
+          and "COMPONENT_RUNTIME_ACCEPTED" not in phases, "SUCCESSOR_EXIT_ROLLBACK_HISTORY")
+    if "SUCCESSOR_START_INTENT" in phases:
+        _need("SUCCESSOR_START_PROVEN" in phases and rollback == {
+            "process": forward[phases.index("SUCCESSOR_START_PROVEN")]["process"],
+            "binding_sha256": dep.digest(candidate),
+        }, "SUCCESSOR_EXIT_ROLLBACK_PROCESS")
+    else:
+        _need(rollback.get("process") is None, "SUCCESSOR_EXIT_ROLLBACK_PROCESS")
+        disk = next((raw for raw in (prior, candidate)
+                     if dep.digest(raw) == rollback.get("binding_sha256")), None)
+        _need(disk is not None, "SUCCESSOR_EXIT_ROLLBACK_BINDING")
+        assert disk is not None
+        _exit_window_binding(forward, new=True, prior=prior, candidate=candidate, disk=disk)
+    tail = events[cut+1:]
+    if tail:
+        snapshot, _ = _exit_window(tail, new=False, prior=prior, candidate=candidate)
+        _need(snapshot == rollback, "SUCCESSOR_EXIT_ROLLBACK_SNAPSHOT")
+    return False, tail, rollback
+
+
 def _activate_exit_successor_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *,
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -3797,12 +3959,17 @@ def _activate_exit_successor_locked(
         _need(current["MainPID"] == "0" and current["ActiveState"] == "inactive",
               "SUCCESSOR_EXIT_STOP_UNVERIFIED")
 
+    events: list[dict[str, Any]] = []
+
     def record(phase: str, **details: object) -> None:
-        if phase in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"):
-            details.update(source_commit=root.name, dependency_digest=dependency.name,
+        if phase in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+                     "SUCCESSOR_ROLLBACK_VERIFIED", "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING"):
+            selected = old_root if phase.startswith("SUCCESSOR_ROLLBACK") else root
+            details.update(source_commit=selected.name, dependency_digest=dependency.name,
                            neighbors_unchanged=True, trading_effect="NONE")
         try:
             _record(journal, phase, **details)
+            events.append({"phase": phase, **details})
         except Exception as exc:
             raise _BindJournalUnavailable("SUCCESSOR_EXIT_JOURNAL_UNAVAILABLE") from exc
 
@@ -3824,6 +3991,159 @@ def _activate_exit_successor_locked(
         check_neighbors()
         return {**evidence, "process": identity}
 
+
+    def manager_policy() -> dict[str, str]:
+        raw = _ctl("show", owner.unit, "-p", "LoadState", "-p", "UnitFileState", "-p", "Job")
+        fields = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+        _need(set(fields) == {"LoadState", "UnitFileState", "Job"}
+              and fields["LoadState"] == "loaded" and fields["Job"] in ("", "0")
+              and fields["UnitFileState"] in ("enabled", "enabled-runtime", "disabled"),
+              "SUCCESSOR_EXIT_MANAGER_POLICY")
+        return {"UnitFileState": fields["UnitFileState"]}
+
+    def verify_manager(new: bool) -> None:
+        from component_release_host import _unit
+        from component_release_runtime import _full_unit_manager_matches
+
+        current = _binding_unit(owner)
+        desired = candidate if new else prior
+        _need(current["NeedDaemonReload"] == "no"
+              and current["FragmentPath"] == str(owner.unit_path)
+              and _unit_file(owner.unit_path) == desired
+              and _full_unit_manager_matches(_unit(owner.unit), desired),
+              "SUCCESSOR_EXIT_MANAGER_DRIFT")
+
+    def run_window(proof: dict[str, Any], snapshot_files: dict[str, bytes], *,
+                   fresh_checked: bool = False) -> str:
+        nonlocal original_neighbors, started
+        original_neighbors = proof["neighbors"]
+        prior_identity = proof["prior_identity"]
+        _need(proof["prior_commit"] == old_root.name and prior_identity["pid"] == receipt_pid
+              and proof["binding_sha256"] == {
+                  name: dep.digest(data) for name, data in saved.items()
+              }, "SUCCESSOR_EXIT_CHECKPOINT_IDENTITY")
+
+        def guard() -> None:
+            source_check()
+            reconcile()
+            _need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == proof["boot_id"]
+                  and manager_policy() == proof["manager_policy"], "SUCCESSOR_EXIT_BOOT_DRIFT")
+            for name, data in snapshot_files.items():
+                info = _protected(backup / name)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+                      and (backup / name).read_bytes() == data, "SUCCESSOR_EXIT_CHECKPOINT_DRIFT")
+            _sealed_successor_files(root, files)
+            adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+            check_neighbors()
+
+        def running(new: bool) -> dict[str, Any]:
+            guard()
+            verify_manager(new)
+            # Only the exact original running predecessor can retain its
+            # historical restart count. A newly selected generation must be 0.
+            restarts = int(prior_identity["n_restarts"]) if (
+                not new and _binding_unit(owner)["MainPID"] == str(receipt_pid)
+            ) else 0
+            return adapter.loaded(target if new else prior_plan, dependency, new=True,
+                                  expected_restarts=restarts)
+
+        def verify_stopped() -> None:
+            guard()
+            stopped()
+            _need(_binding_unit(owner)["SubState"] == "dead", "SUCCESSOR_EXIT_STOP_UNVERIFIED")
+
+        def finish(new: bool, identity: dict[str, Any]) -> str:
+            nonlocal started
+            _need(identity["pid"] != receipt_pid, "SUCCESSOR_EXIT_START_PROCESS_DRIFT")
+            started = time.time()
+            evidence = accept(new)
+            _need(evidence["process"] == identity and running(new) == identity,
+                  "SUCCESSOR_EXIT_ACCEPTANCE_PID")
+            if evidence["runtime_behavior_verified"] is True:
+                record("COMPONENT_RUNTIME_ACCEPTED" if new else "SUCCESSOR_ROLLBACK_VERIFIED",
+                       evidence=evidence)
+                return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+            record("SUCCESSOR_SELECTED_BEHAVIOR_PENDING" if new
+                   else "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING", evidence=evidence,
+                   runtime_behavior_verified=False)
+            return ("COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED" if new
+                    else "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING")
+
+        def step(new: bool, rows: list[dict[str, Any]], snapshot: dict[str, Any]) -> str:
+            if not rows:
+                guard()
+                record(_exit_window_prefix(new) + "STOP_INTENT", snapshot=snapshot)
+                rows = [events[-1]]
+            identity = _exit_continue_window(
+                rows, new=new, prior=prior, candidate=candidate, guard=guard,
+                disk=lambda: _unit_file(owner.unit_path), running=running,
+                stopped=verify_stopped, stop=lambda: _ctl("stop", owner.unit),
+                switch=lambda before, after: _binding_replace(owner, before, after),
+                reload_needed=lambda: _binding_unit(owner)["NeedDaemonReload"] == "yes",
+                reload=lambda: _ctl("daemon-reload"), manager=verify_manager,
+                start=lambda: _ctl("start", owner.unit), record=record,
+            )
+            return finish(new, identity)
+
+        new, rows, snapshot = _exit_recovery_route(
+            events, prior=prior, candidate=candidate, prior_identity=prior_identity,
+        )
+        last = events[-1]
+        if last["phase"] in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_ROLLBACK_VERIFIED"):
+            # Historical terminal evidence does not freeze future neighbor
+            # generations, but the selected artifact and live identity must match.
+            selected = target if new else prior_plan
+            reconcile()
+            verify_manager(new)
+            identity = adapter.loaded(selected, dependency, new=True)
+            _need(last.get("source_commit") == selected["source_commit"]
+                  and last.get("dependency_digest") == dependency.name
+                  and last.get("evidence", {}).get("process") == identity,
+                  "SUCCESSOR_EXIT_SELECTED_PROCESS_DRIFT")
+            return "COMPONENT_ALREADY_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+
+        # No new command on a stale/unknown backup. Verification-only after
+        # START does not need a fresh system dump or a second service command.
+        if not fresh_checked and _exit_window_prefix(new) + "START_INTENT" not in [
+            row["phase"] for row in rows
+        ]:
+            _fresh_backup()
+        try:
+            return step(new, rows, snapshot)
+        except _BindJournalUnavailable:
+            raise
+        except Exception as exc:
+            if not new:
+                raise
+            forward = events[1:]
+            if not forward:
+                raise
+            _, phases = _exit_window(forward, new=True, prior=prior, candidate=candidate)
+            # A lost STOP/START result is not rollback authorization. A
+            # subsequent invocation can reconcile the recorded command by
+            # readback, without repeating it.
+            if "SUCCESSOR_STOP_PROVEN" not in phases or (
+                "SUCCESSOR_START_INTENT" in phases and "SUCCESSOR_START_PROVEN" not in phases
+            ):
+                raise
+            guard()
+            disk = _unit_file(owner.unit_path)
+            _exit_window_binding(forward, new=True, prior=prior, candidate=candidate, disk=disk)
+            process = None
+            if "SUCCESSOR_START_PROVEN" in phases:
+                process = forward[phases.index("SUCCESSOR_START_PROVEN")]["process"]
+                _need(running(True) == process, "SUCCESSOR_EXIT_ROLLBACK_PROCESS")
+            else:
+                verify_stopped()
+            rollback = {"process": process, "binding_sha256": dep.digest(disk)}
+            _fresh_backup()
+            record("SUCCESSOR_FORWARD_FAILED", reason=type(exc).__name__,
+                   rollback_snapshot=rollback)
+            result = step(False, [], rollback)
+            if result == "COMPONENT_GENERATION_ROLLED_BACK":
+                raise RuntimeError("SUCCESSOR_ROLLED_BACK") from exc
+            raise RuntimeError("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING") from exc
+
     if os.path.lexists(journal):
         _protected(journal)
         _protected(backup, directory=True)
@@ -3831,7 +4151,7 @@ def _activate_exit_successor_locked(
         body = journal.read_bytes()
         _need(body.endswith(b"\n"), "SUCCESSOR_EXIT_JOURNAL_INCOMPLETE")
         events = [json.loads(line) for line in body.splitlines()]
-        _need(len(events) >= 6 and all(isinstance(row, dict) for row in events),
+        _need(bool(events) and all(isinstance(row, dict) for row in events),
               "SUCCESSOR_EXIT_JOURNAL")
         first, last = events[0], events[-1]
         _need(first.get("phase") == "SUCCESSOR_ADMISSION"
@@ -3843,6 +4163,24 @@ def _activate_exit_successor_locked(
         git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
         _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
               "SUCCESSOR_EXIT_REQUEST_DRIFT")
+        if first.get("exit_early_protocol") == 1:
+            checkpoint = backup / "checkpoint.json"
+            info = _protected(checkpoint)
+            _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+                  and 0 < info.st_size <= 8 * 1024 * 1024, "SUCCESSOR_EXIT_CHECKPOINT_MODE")
+            proof_raw = checkpoint.read_bytes()
+            _need(dep.digest(proof_raw) == first.get("checkpoint_sha256"),
+                  "SUCCESSOR_EXIT_CHECKPOINT_IDENTITY")
+            proof = json.loads(proof_raw)
+            snapshot_files = {**saved, "checkpoint.json": proof_raw,
+                              "backup.json": dep.canonical(proof["backup"]),
+                              "neighbors.json": dep.canonical(proof["neighbors"])}
+            for name, data in snapshot_files.items():
+                info = _protected(backup / name)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+                      and (backup / name).read_bytes() == data, "SUCCESSOR_EXIT_CHECKPOINT_DRIFT")
+            started = time.time()
+            return run_window(proof, snapshot_files)
         phases = [row["phase"] for row in events]
         _need(phases[:5] == ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
                             "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
@@ -3863,7 +4201,9 @@ def _activate_exit_successor_locked(
         if phases[-1] == "COMPONENT_RUNTIME_ACCEPTED":
             return "COMPONENT_ALREADY_ACCEPTED"
         # A pending external-read result can be observed again, never restarted.
-        original_neighbors = neighbors()
+        _protected(backup / "neighbors.json")
+        original_neighbors = json.loads((backup / "neighbors.json").read_bytes())
+        check_neighbors()
         started = time.time()
         source_check()
         evidence = accept(True)
@@ -3884,57 +4224,32 @@ def _activate_exit_successor_locked(
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     fresh = _fresh_backup()
     original_neighbors = neighbors()
+    verify_manager(False)
+    proof = {
+        "prior_identity": prior_identity, "prior_commit": old_root.name,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "manager_policy": manager_policy(), "neighbors": original_neighbors, "backup": fresh,
+        "binding_sha256": {name: dep.digest(data) for name, data in saved.items()},
+    }
+    proof_raw = dep.canonical(proof)
+    snapshot_files = {**saved, "checkpoint.json": proof_raw, "backup.json": dep.canonical(fresh),
+                      "neighbors.json": dep.canonical(original_neighbors)}
     backup.mkdir(mode=0o700)
     _syncdir(backup_root)
-    for name, data in {**saved, "backup.json": dep.canonical(fresh),
-                       "neighbors.json": dep.canonical(original_neighbors)}.items():
+    for name, data in snapshot_files.items():
         _write(backup / name, data, 0, 0o600)
     _syncdir(backup)
-    _write(journal, dep.canonical({
+    first = {
         "phase": "SUCCESSOR_ADMISSION", "reviewed_main": reviewed_main,
         "request_sha256": key, "prepare_request_sha256": dep.digest(prepared),
         "manifest_sha256": dep.digest(manifest), "prior_pid": receipt_pid, "backup": str(backup),
-    }) + b"\n", 0, 0o600)
+        "exit_early_protocol": 1, "checkpoint_sha256": dep.digest(proof_raw),
+    }
+    _write(journal, dep.canonical(first) + b"\n", 0, 0o600)
     _syncdir(state_root)
-
-    def admission() -> None:
-        source_check()
-        reconcile()
-        _need(_binding_unit(owner) == initial and _unit_file(owner.unit_path) == prior
-              and adapter.loaded(prior_plan, dependency, new=True,
-                                 expected_restarts=int(initial["NRestarts"])) == prior_identity,
-              "SUCCESSOR_EXIT_ADMISSION_DRIFT")
-        _sealed_successor_files(root, files)
-        check_neighbors()
-
-    def rollback_admission() -> None:
-        reconcile()
-        if _binding_unit(owner) == initial and _unit_file(owner.unit_path) == prior:
-            record("SUCCESSOR_PRIOR_UNCHANGED", prior_pid=receipt_pid)
-            raise RuntimeError("SUCCESSOR_EXIT_PRIOR_UNCHANGED")
-        adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
-        check_neighbors()
-
-    def select(new: bool) -> None:
-        stopped()
-        expected, desired = (prior, candidate) if new else (candidate, prior)
-        if not new and _unit_file(owner.unit_path) == desired:
-            return
-        _binding_replace(owner, expected, desired)
-
+    events.append(first)
     started = time.time()
-
-    def start() -> None:
-        nonlocal started
-        started = time.time()
-        _ctl("start", owner.unit)
-
-    return _switch_prepared_successor(
-        record=record, verify_admission=admission, stop=lambda: _ctl("stop", owner.unit),
-        verify_stopped=stopped, schema=None, select=select,
-        reload=lambda: _ctl("daemon-reload"), start=start,
-        accept=accept, reconcile=rollback_admission,
-    )
+    return run_window(proof, snapshot_files, fresh_checked=True)
 
 
 def activate_sealed_successor(
