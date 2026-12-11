@@ -1016,12 +1016,13 @@ def test_special_successor_terminal_proof(component, units, rollback):
         "START_INTENT", "IDENTITY_VERIFIED", "SCOPE_VERIFIED",
     ))
     terminal = {
-                "phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
-                "at": "2026-12-11T18:00:00+00:00",
-                "source_commit": prior if rollback else target, "dependency_digest": dep,
-                "neighbors_unchanged": True,
-                "registry_processes": {u: {"pid": i+100, "ticks": "1000", "restarts": "0"}
-                                       for i, u in enumerate(units)}}
+        "phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+        "at": "2026-12-11T18:00:00+00:00",
+        "source_commit": prior if rollback else target, "dependency_digest": dep,
+        "neighbors_unchanged": True,
+        "registry_processes": {u: {"pid": i+100, "ticks": "1000", "restarts": "0"}
+                               for i, u in enumerate(units)},
+    }
     rows.append(terminal)
 
     def select(events):
