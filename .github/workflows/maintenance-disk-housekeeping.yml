@@ -99,3 +99,15 @@ jobs:
             tests/maintenance/disk_housekeeping/test_system_backup_native.py \
             tests/maintenance/disk_housekeeping/test_system_backup_job.py \
             tests/maintenance/disk_housekeeping/test_reclaim_fence.py
+
+      - name: Hardened reclaim scratch actor without CAP_SETUID
+        run: |
+          sudo -n systemd-run --unit=cripta-disk-reclaim.service \
+            --wait --pipe --collect --quiet --property=Type=oneshot \
+            --property=TimeoutStartSec=60s --property=NoNewPrivileges=true \
+            --property=CapabilityBoundingSet=~CAP_SETUID \
+            --property=RestrictSUIDSGID=true --working-directory="$PWD" \
+            --setenv=GITHUB_ACTIONS=true --setenv=CRIPTA_NATIVE_RECLAIM_CI=1 \
+            "$(command -v python)" -m pytest -q \
+            tests/maintenance/disk_housekeeping/test_system_backup_native.py \
+            -k reclaim_scratch_traverse_without_setuid

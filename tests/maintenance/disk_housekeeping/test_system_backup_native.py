@@ -388,3 +388,36 @@ def test_prior_restore_receipts_reused_without_restore(tmp_path):
     (candidate/'globals.sql').write_bytes(b'drift')
     assert ready.prior_restore_evidence(root, now)['status'] == (
         'PRIOR_RESTORE_EVIDENCE_UNAVAILABLE')
+
+
+@pytest.mark.skipif(os.environ.get('CRIPTA_NATIVE_RECLAIM_CI') != '1',
+                    reason='explicit isolated hardened reclaim systemd fixture only')
+def test_reclaim_scratch_traverse_without_setuid(monkeypatch):
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    assert os.geteuid() == os.getegid() == 0
+    assert any(line.endswith(':/system.slice/'+N.RECLAIM_PARENT)
+               for line in Path('/proc/self/cgroup').read_text().splitlines())
+    status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines()
+                  if ':' in line)
+    assert not int(status['CapEff'], 16) & (1 << 7)
+    scratch = Path(tempfile.mkdtemp(prefix='cripta-reclaim-actor-ci-', dir='/var/lib'))
+    try:
+        monkeypatch.setattr(N, 'SCRATCH', scratch)
+        scratch.chmod(0o711)
+        N._scratch_actor_traverse(parent=N.RECLAIM_PARENT)
+        scratch.chmod(0o700)
+        with pytest.raises(RuntimeError, match='BACKUP_SCRATCH_ACTOR_TRAVERSE'):
+            N._scratch_actor_traverse(parent=N.RECLAIM_PARENT)
+    finally:
+        scratch.rmdir()
+
+
+def test_scratch_probe_is_exact_and_legacy_actor_preserved():
+    expected = ['/usr/bin/test', '-x', str(N.SCRATCH)]
+    with N.production_actor(expected, parent=N.PARENT, deadline=0) as cmd:
+        assert cmd == ['/usr/sbin/runuser', '-u', 'postgres', '--', *expected]
+    for bad in (['/usr/bin/test', '-w', str(N.SCRATCH)],
+                ['/usr/bin/test', '-x', '/etc'], expected+['extra']):
+        with (pytest.raises(RuntimeError, match='BACKUP_SOURCE_COMMAND'),
+              N.production_actor(bad, parent=N.RECLAIM_PARENT, deadline=0)):
+            pytest.fail('noncanonical scratch probe accepted')
