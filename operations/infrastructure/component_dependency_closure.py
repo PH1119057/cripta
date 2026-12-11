@@ -524,6 +524,20 @@ class RegistryActivation:
         self.adapter.prepare(self.plan)
         self.adapter.begin_activation(self.plan)
 
+    def observer_admission(self, request_sha256: str) -> Callable[..., dict[str, str]]:
+        """Bind the actuator to the already prepared controller transaction."""
+        _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
+        _need(_SHA.fullmatch(request_sha256) is not None, "OBSERVER_REQUEST_IDENTITY")
+
+        def admit(**fields: Any) -> dict[str, str]:
+            _need(self.prior is not None and self.adapter._writer.receipts.active() == self.prior,
+                  "TRANSITION_PRIOR")
+            return self.adapter._writer.observer_cutover_admission(
+                self.plan, expected_request_sha256=request_sha256, **fields,
+            )
+
+        return admit
+
     def commit(self) -> None:
         _need(self.prior is not None, "TRANSITION_NOT_BEGUN")
         index, pids = self.readback()

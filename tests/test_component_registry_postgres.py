@@ -1045,3 +1045,80 @@ def test_remaining_live_snapshot_sql_on_disposable_schema(admin):
     assert set(result["relations"]) == set(_TABLES)
     sample = _sample(admin, "registry-fixture-no-strategy", "ta-" + "e" * 32)
     assert sample == {"entry_samples": 0, "exit_samples": 0, "open_or_reconcile": 0}
+
+
+def observer_registry_plan(generation, previous=None, consumer_revision="b"):
+    import importlib
+    from datetime import UTC, datetime
+
+    from bybit_workbench.component_compatibility_registry import (
+        ActiveSelection,
+        ComponentRelease,
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    build_plan = importlib.import_module("component_registry_writer").build_plan
+    provider = ComponentRelease("provider", "a", "a"*40, "a"*64, "a"*64)
+    consumer = ComponentRelease("ENTRY_OBSERVER", consumer_revision, consumer_revision*40,
+                                consumer_revision*64, "b"*64)
+    first = ContractVersion.parse("1.0.0")
+    end = ContractVersion.parse("2.0.0")
+    return build_plan(
+        generation_id=generation, previous_generation=previous,
+        selected=tuple(ActiveSelection(generation, r, generation, r)
+                       for r in (provider, consumer)),
+        provided=(ProvidedContract("provider", "a", "facts", first, "1"*64),),
+        required=(RequiredContract("ENTRY_OBSERVER", consumer_revision, "input", "provider", "facts",
+                                   ContractRange(first, end), "1"*64),),
+        installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
+                      for r in (provider, consumer)},
+    )
+
+
+def test_observer_handoff_uses_real_precommit_registry_receipts(registry_writer):
+    from component_registry_writer import RegistryWriteBlocked
+
+    writer = registry_writer
+    old = observer_registry_plan("observer-g1")
+    writer.prepare(old)
+    writer.begin_activation(old)
+    assert writer.activate(old, verified_physical_index=old.index) == "ACTIVATED"
+    plan = observer_registry_plan("observer-g2", "observer-g1", "c")
+    writer.prepare(plan)
+    args = dict(expected_request_sha256="1"*64, request_sha256="1"*64,
+                component="ENTRY_OBSERVER", direction="FORWARD",
+                previous="b"*40, target="c"*40,
+                previous_manifest_sha256="b"*64, target_manifest_sha256="c"*64)
+
+    def admit(**changes):
+        return writer.observer_cutover_admission(plan, **{**args, **changes})
+
+    with pytest.raises(RegistryWriteBlocked, match="OBSERVER_ADMISSION_FENCE"):
+        admit()
+    writer.begin_activation(plan)
+    fence = writer.receipts.pending()
+    forward = admit()
+    reverse = admit(direction="ROLLBACK", previous="c"*40, target="b"*40,
+                    previous_manifest_sha256="c"*64, target_manifest_sha256="b"*64)
+    assert forward["previous_generation"] == reverse["target_generation"] == "observer-g1"
+    assert forward["target_generation"] == reverse["previous_generation"] == "observer-g2"
+    assert forward["previous_receipt_sha256"] == reverse["target_receipt_sha256"]
+    assert forward["target_receipt_sha256"] == reverse["previous_receipt_sha256"]
+    for patch, reason in (
+        ({"request_sha256": "2"*64}, "SCOPE"),
+        ({"component": "provider"}, "SCOPE"),
+        ({"target_manifest_sha256": "d"*64}, "ARTIFACT"),
+        ({"direction": "ROLLBACK"}, "ARTIFACT"),
+    ):
+        with pytest.raises(RegistryWriteBlocked, match="OBSERVER_ADMISSION_" + reason):
+            admit(**patch)
+    assert writer.receipts.pending() == fence and writer.receipts.active() == old.index
+    assert writer.database.observe(plan.generation_id).candidate[0] == "PREPARED"
+    assert writer.reconcile(verified_physical_index=old.index) == "NOT_ACTIVATED"
+    with pytest.raises(RegistryWriteBlocked, match="OBSERVER_ADMISSION_FENCE"):
+        admit()
+    assert writer.receipts.active() == old.index
+    print("OBSERVER_PRECOMMIT_DIRECTED_RECEIPTS_PG16=PASS", flush=True)

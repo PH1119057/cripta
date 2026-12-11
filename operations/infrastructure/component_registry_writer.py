@@ -10,6 +10,7 @@ prevent offline stale selection after an interrupted cross-store commit.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -437,6 +438,54 @@ class RegistryWriter:
         self.receipts.verify_index(plan.index)
         self.database.verify_candidate(plan, previous)
         return self.receipts.begin(previous, plan.index)
+
+    def observer_cutover_admission(
+        self, plan: RegistryPlan, *, expected_request_sha256: str, request_sha256: str,
+        component: str, direction: str, previous: str, target: str,
+        previous_manifest_sha256: str, target_manifest_sha256: str,
+    ) -> dict[str, str]:
+        """Controller-only precommit proof, never a runtime receipt promotion."""
+        _need(component == "ENTRY_OBSERVER" and direction in ("FORWARD", "ROLLBACK")
+              and re.fullmatch(r"[0-9a-f]{64}", expected_request_sha256) is not None
+              and request_sha256 == expected_request_sha256, "OBSERVER_ADMISSION_SCOPE")
+        prior = self._previous(plan)
+        _need(prior is not None and plan.rollback_of is None, "OBSERVER_ADMISSION_PRIOR")
+        assert prior is not None
+        fence = canonical({
+            "schema": 1, "previous_generation": plan.previous_generation,
+            "previous_index_digest": digest(prior), "candidate_generation": plan.generation_id,
+            "candidate_index_digest": digest(plan.index),
+        })
+        _need(self.receipts.pending() == fence, "OBSERVER_ADMISSION_FENCE")
+        self.receipts.verify_index(plan.index)
+        self.receipts.verify_delivery_fence(prior, plan.index)
+        self.database.verify_candidate(plan, prior)
+        before, after = parse(prior), parse(plan.index)
+        old, new = before["members"], after["members"]
+        _need(old.keys() == new.keys() and component in old
+              and old[component]["release"] != new[component]["release"]
+              and all(old[k]["release"] == new[k]["release"] for k in old if k != component),
+              "OBSERVER_ADMISSION_RELEASE_SCOPE")
+        # Before registry COMMIT the original generation is still ACTIVE.
+        a, b = (before, after) if direction == "FORWARD" else (after, before)
+        previous_member, target_member = a["members"][component], b["members"][component]
+        for member, commit, manifest in (
+            (previous_member, previous, previous_manifest_sha256),
+            (target_member, target, target_manifest_sha256),
+        ):
+            release = member["release"]
+            _need(release["source_commit"] == commit and release["artifact_digest"] == manifest,
+                  "OBSERVER_ADMISSION_ARTIFACT")
+        _need(previous_member["release"]["dependency_closure_digest"] ==
+              target_member["release"]["dependency_closure_digest"],
+              "OBSERVER_ADMISSION_DEPENDENCY")
+        _need(self.receipts.pending() == fence and self.receipts.active() == prior,
+              "OBSERVER_ADMISSION_DRIFT")
+        return {
+            "previous_generation": a["generation_id"], "target_generation": b["generation_id"],
+            "previous_receipt_sha256": previous_member["receipt_digest"],
+            "target_receipt_sha256": target_member["receipt_digest"],
+        }
 
     def activate(self, plan: RegistryPlan, *, verified_physical_index: bytes) -> str:
         """Commit only after independent physical readback of the candidate."""
