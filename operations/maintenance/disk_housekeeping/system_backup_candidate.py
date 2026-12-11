@@ -260,6 +260,45 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
     return out
 
 
+def project_internal_links(root: Path, paths: list[str], *,
+                           deadline: float) -> dict[str, str]:
+    """No link following: require lexical project targets in the exact archive
+    roots. External OS dependencies are not claimed as full server restore.
+    """
+    names = checked_project_inventory(paths)
+    links = {}
+    count = 0
+
+    def check(path: Path) -> None:
+        nonlocal count
+        count += 1
+        need(count <= 500000 and time.monotonic() < deadline,
+             'BACKUP_PROJECT_LINK_INVENTORY_LIMIT')
+        if not path.is_symlink():
+            return
+        name = path.relative_to(root).as_posix()
+        target = os.readlink(path)
+        normalized = os.path.normpath(os.path.join('/'+str(Path(name).parent), target))
+        if normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/')):
+            relative = normalized.removeprefix('/')
+            need(any(relative == n or relative.startswith(n+'/') for n in names),
+                 'BACKUP_PROJECT_INTERNAL_LINK_COVERAGE')
+            links[name] = target
+
+    def failed(exc: OSError) -> None:
+        raise exc
+
+    for name in names:
+        path = root/name
+        check(path)
+        if path.is_dir() and not path.is_symlink():
+            for parent, dirs, files in os.walk(path, followlinks=False, onerror=failed):
+                for child in (*dirs, *files):
+                    check(Path(parent)/child)
+    return links
+
+
+
 def production_capture(candidate: Path, *, deadline: float, reserve: int,
                        space_check: Callable[[], None] | None = None,
                        project_paths: list[str] | None = None) -> None:
