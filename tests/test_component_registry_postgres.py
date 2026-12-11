@@ -1915,7 +1915,8 @@ def test_empty_registry_reverse_and_reapply_actual_pg(admin):
     ("CREATE TABLE component_registry.unexpected_rollback_guard(id integer)",
      "COMPONENT_REGISTRY_REVERSE_OBJECT_DRIFT"),
     ("CREATE INDEX unexpected_rollback_guard ON "
-     "component_registry.component_release(source_commit)", "COMPONENT_REGISTRY_REVERSE_OBJECT_DRIFT"),
+     "component_registry.component_release(source_commit)",
+     "COMPONENT_REGISTRY_REVERSE_OBJECT_DRIFT"),
     ("GRANT cripta_component_registry_reader TO cripta",
      "COMPONENT_REGISTRY_REVERSE_ROLE_DRIFT"),
 ])
