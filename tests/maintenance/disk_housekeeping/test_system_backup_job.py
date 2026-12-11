@@ -519,7 +519,9 @@ def test_gateway_backup_binds_retained_deploy_and_config(tmp_path):
     selected = B.GATEWAY_ROOT+'/releases/'+'1'*40
     previous = B.GATEWAY_ROOT+'/releases/'+'2'*40
     dependency = 'd'*64
-    paths = daily_plan()['project_paths']+[selected, previous, B.GATEWAY_DEPLOY]
+    # Keep an unrelated valid dependency so the Gateway-specific omission gate is exercised.
+    paths = daily_plan()['project_paths']+[selected, previous, B.GATEWAY_DEPLOY,
+                                           'srv/cripta/components/dependencies/'+'e'*64]
     config = list(B.GATEWAY_UNITS)
 
     def write(name, value, mode=0o440):
