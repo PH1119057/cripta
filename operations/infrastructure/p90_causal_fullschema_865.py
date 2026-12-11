@@ -15,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import unittest
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -342,6 +343,15 @@ def run_full_schema(
             try:
                 _create_db_and_role()
                 _bootstrap(code_root, manifest)
+                suite = unittest.defaultTestLoader.discover(
+                    str(code_root / "tests"), pattern="test_component_registry_schema.py",
+                )
+                if suite.countTestCases() != 8:
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TEST_INVENTORY")
+                result = unittest.TextTestRunner(verbosity=2).run(suite)
+                if not result.wasSuccessful() or result.testsRun != 8:
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TESTS")
+                manifest["registry_schema_controller_tests"] = "8/8 PASS"
                 _check_empty_registry_roundtrip(code_root, manifest)
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"

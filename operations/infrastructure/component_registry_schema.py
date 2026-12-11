@@ -35,7 +35,8 @@ _PSQL = (
     "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432", "-U", "postgres",
     "-d", "cripta", "-v", "ON_ERROR_STOP=1", "-qAt", "--file=-",
 )
-_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PGCONNECT_TIMEOUT": "5"}
+_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PGCONNECT_TIMEOUT": "5",
+        "PGAPPNAME": "cripta-component-registry-schema-v1"}
 
 
 def need(ok: bool, reason: str) -> None:
@@ -130,6 +131,15 @@ SELECT jsonb_build_object(
     c.relname,t.tgname,t.tgenabled,pg_get_triggerdef(t.oid,false))
     ORDER BY c.relname,t.tgname) FROM pg_trigger t JOIN cls c ON c.oid=t.tgrelid
     WHERE NOT t.tgisinternal),'[]'::jsonb),
+ 'policies',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    c.relname,p.polname,p.polcmd,p.polpermissive,
+    ARRAY(SELECT CASE WHEN r=0 THEN 'PUBLIC' ELSE pg_get_userbyid(r)::text END
+          FROM unnest(p.polroles) r ORDER BY 1),
+    pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))
+    ORDER BY c.relname,p.polname) FROM pg_policy p JOIN cls c ON c.oid=p.polrelid),'[]'::jsonb),
+ 'rules',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    c.relname,r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false))
+    ORDER BY c.relname,r.rulename) FROM pg_rewrite r JOIN cls c ON c.oid=r.ev_class),'[]'::jsonb),
  'types',coalesce((SELECT jsonb_agg(jsonb_build_array(
     typname,typtype,typcategory,pg_get_userbyid(typowner),typacl::text)
     ORDER BY typname) FROM pg_type t JOIN ns ON t.typnamespace=ns.oid),'[]'::jsonb)
@@ -154,7 +164,9 @@ DO $actor$ BEGIN
     OR inet_server_addr() IS NOT NULL OR pg_is_in_recovery()
     OR current_setting('port')<>'5432'
     OR current_setting('data_directory')<>'/var/lib/postgresql/16/main'
-    OR current_setting('server_version_num')::int NOT BETWEEN 160000 AND 169999 THEN
+    OR current_setting('server_version_num')::int NOT BETWEEN 160000 AND 169999
+    OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid()
+               AND application_name='cripta-component-registry-schema-v1') THEN
   RAISE EXCEPTION 'COMPONENT_REGISTRY_SCHEMA_DB_ACTOR';
  END IF;
 END $actor$;
@@ -230,7 +242,11 @@ def _snapshot(adapter: Any, expected: str) -> dict[str, Any]:
 
 def _absent(row: dict[str, Any]) -> bool:
     cat = row["catalog"]
-    return cat.get("schema") is None and all(v == [] for k, v in cat.items() if k != "schema")
+    required = {"schema", "roles", "memberships", "settings", "default_acl", "relations",
+                "columns", "constraints", "indexes", "functions", "triggers", "types",
+                "policies", "rules"}
+    return (set(cat) == required and cat["schema"] is None
+            and all(v == [] for k, v in cat.items() if k != "schema"))
 
 
 def _reviewed_bytes(plan: dict[str, Any], reviewed_main: str, git_bytes: Any) -> tuple[bytes, bytes]:
@@ -371,7 +387,15 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
                 record("ROLLED_BACK_RECONCILED", catalog_sha256=current["catalog_sha256"])
                 need(reverse, "RECONCILED_ROLLBACK_REQUEST")
                 return _terminal("ROLLED_BACK_RECONCILED")
-            need(False, "OUTCOME_UNKNOWN_RECONCILE")
+            if _absent(current) and not was_reverse:
+                record("APPLY_NOT_COMMITTED", catalog_sha256=current["catalog_sha256"])
+                raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_APPLY_NOT_COMMITTED")
+            if installed and was_reverse:
+                record("ROLLBACK_NOT_COMMITTED", catalog_sha256=expected)
+                raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_ROLLBACK_NOT_COMMITTED")
+            raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_OUTCOME_UNKNOWN_RECONCILE")
+        need(phase not in ("APPLY_NOT_COMMITTED", "ROLLBACK_NOT_COMMITTED"),
+             "REVIEWED_RECOVERY_REQUIRED")
         if phase in ("APPLIED", "APPLIED_RECONCILED") and not reverse:
             need(installed, "ACCEPTED_CATALOG_DRIFT")
             return _terminal(phase)
