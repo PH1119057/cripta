@@ -784,7 +784,40 @@ def test_transition_readback_selects_physical_not_active_pointer(tmp_path):
             selected.index, {physical.component: (physical.processes[0].pid,)},
         )
     with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
-        backfill.transition_readback(old.index, new.index, (member("ENTRY_OBSERVER", digest="f"*64),),
-                                     store)
+        backfill.transition_readback(
+            old.index, new.index, (member("ENTRY_OBSERVER", digest="f"*64),), store,
+        )
     with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
         backfill.transition_readback(old.index, old.index, (prior_member,), store)
+
+
+def test_running_observer_history_chooses_exact_live_invocation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    expected = ("a"*40, "b"*64)
+    keys = ("c"*64, "d"*64)
+    records = {}
+    for key, pid in zip(keys, (123, 456), strict=True):
+        path = tmp_path / ("observer-successor-" + key + ".jsonl")
+        path.write_bytes(backfill._canonical({
+            "phase": "COMPONENT_ROLLBACK_VERIFIED",
+            "source_commit": expected[0], "dependency_digest": expected[1],
+        }) + b"\n")
+        records[key] = SimpleNamespace(process={"pid": pid, "ticks": "1000"})
+    monkeypatch.setattr(backfill, "_protected_read", lambda path: path.read_bytes())
+    monkeypatch.setattr(backfill, "running_observer_selection",
+                        lambda stage, key, body, **kw: records[key])
+
+    def select(pid, ticks):
+        return backfill._running_observer_history(
+            None, tmp_path, tmp_path, expected, "e"*40, lambda *a: b"",
+            process_identity=(pid, ticks),
+        )
+
+    assert select(456, "1000") is records[keys[1]]
+    for pid, ticks in ((456, "1001"), (789, "1000")):
+        with pytest.raises(backfill.BackfillBlocked, match="RUNNING_OBSERVER_HISTORY_PROCESS"):
+            select(pid, ticks)
+    records[keys[0]].process = records[keys[1]].process
+    with pytest.raises(backfill.BackfillBlocked, match="RUNNING_OBSERVER_HISTORY_PROCESS"):
+        select(456, "1000")

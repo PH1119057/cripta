@@ -1551,7 +1551,8 @@ def running_observer_selection(
 
 def _running_observer_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *,
+    process_identity: tuple[int, str],
 ) -> AcceptedRunningObserver | None:
     paths = tuple(islice(state_root.glob("observer-successor-*.jsonl"), _MAX_JOURNALS + 1))
     need(len(paths) <= _MAX_JOURNALS, "RUNNING_OBSERVER_HISTORY_BOUNDS")
@@ -1569,9 +1570,14 @@ def _running_observer_history(
             stage, key, body, expected=expected, reviewed_main=reviewed_main,
             git_bytes=git_bytes, backup_root=backup_root,
         ))
-    # Do not choose an arbitrary attempt if the same artifact was selected twice.
-    need(len(matches) <= 1, "RUNNING_OBSERVER_HISTORY_AMBIGUOUS")
-    return matches[0] if matches else None
+    if not matches:
+        return None
+    # A later verified rollback may select a previously accepted artifact.
+    # Resolve its journal by the observed process identity, not timestamp.
+    current = [match for match in matches
+               if (match.process["pid"], match.process["ticks"]) == process_identity]
+    need(len(current) == 1, "RUNNING_OBSERVER_HISTORY_PROCESS")
+    return current[0]
 
 
 def _running_observer_artifact(
@@ -1690,8 +1696,14 @@ def collect_inventory(
     successor = _recovery_history(
         stage, state_root, backup_root, expected, reviewed_main, git_bytes,
     )
+    observer_units = scope["ENTRY_OBSERVER"][1]
+    need(len(observer_units) == 1, "RUNNING_OBSERVER_UNIT_SCOPE")
+    observer_pid = int(before[observer_units[0]]["MainPID"])
+    need(observer_pid > 0, "RUNNING_OBSERVER_PID")
+    observer_ticks = (Path("/proc") / str(observer_pid) / "stat").read_text().rsplit(")", 1)[1]
     running_observer = _running_observer_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
+        process_identity=(observer_pid, observer_ticks.split()[19]),
     )
     observer_successor = (None if running_observer is not None else _observer_recovery_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
