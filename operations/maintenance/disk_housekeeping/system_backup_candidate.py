@@ -205,6 +205,7 @@ PROJECT_FIXED = frozenset({
 PROJECT_RELEASE = re.compile(
     r'srv/cripta/(?:runtime|dashboard-ui|components/[a-z0-9_]+)/releases/[0-9a-f]{40}')
 PROJECT_DEPENDENCY = re.compile(r'srv/cripta/components/dependencies/[0-9a-f]{64}')
+PROJECT_MARKER = re.compile(r'srv/cripta/components/[a-z0-9_]+/COMPONENT_INSTALLED_COMMIT')
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -218,6 +219,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
              and '\\x00' not in name
              and (name in PROJECT_FIXED or PROJECT_RELEASE.fullmatch(name) is not None
                   or PROJECT_DEPENDENCY.fullmatch(name) is not None
+                  or PROJECT_MARKER.fullmatch(name) is not None
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
                       'srv/cripta/source_checkout/') in PROJECT_SOURCE)
                   or PROJECT_REPORT.fullmatch(name) is not None),
@@ -228,7 +230,56 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
                  for n in paths), 'BACKUP_PROJECT_REQUIRED_MISSING')
     need(not any(b.startswith(a+'/') for a in paths for b in paths if a != b),
          'BACKUP_PROJECT_OVERLAP')
+    need(all(any(r.startswith(n.removesuffix('/COMPONENT_INSTALLED_COMMIT')+'/releases/')
+                     and PROJECT_RELEASE.fullmatch(r) is not None for r in paths)
+             for n in paths if PROJECT_MARKER.fullmatch(n) is not None),
+         'BACKUP_PROJECT_COMPONENT_MARKER_SCOPE')
     return tuple(sorted(paths))
+
+
+def project_metadata_bytes(path: Path) -> bytes:
+    """Bound and bind component metadata without executing archived code."""
+    with open_regular(path) as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read(1024**2+1)
+        need(0 < len(raw) <= 1024**2
+             and identity(before) == identity(os.fstat(stream.fileno()))
+             == identity(path.lstat()), 'BACKUP_PROJECT_COMPONENT_METADATA_DRIFT')
+    return raw
+
+
+def project_component_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Retain existing component selection markers and explicit shared dependency
+    references. Other release-manifest formats retain their existing checks.
+    """
+    out: dict[str, str] = {}
+    releases = [n for n in names if n.startswith('srv/cripta/components/')
+                and PROJECT_RELEASE.fullmatch(n) is not None]
+    for name in releases:
+        relative = name+'/COMPONENT_MANIFEST.json'
+        manifest = root/relative
+        if manifest.exists() or manifest.is_symlink():
+            raw = project_metadata_bytes(manifest)
+            record = json.loads(raw)
+            need(isinstance(record, dict), 'BACKUP_PROJECT_COMPONENT_MANIFEST')
+            if 'dependency_digest' in record:
+                digest = record['dependency_digest']
+                need(isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)
+                     is not None and 'srv/cripta/components/dependencies/'+digest in names,
+                     'BACKUP_PROJECT_COMPONENT_DEPENDENCY_COVERAGE')
+            out[relative] = hashlib.sha256(raw).hexdigest()
+    for prefix in sorted({n.split('/releases/', 1)[0] for n in releases}):
+        relative = prefix+'/COMPONENT_INSTALLED_COMMIT'
+        marker = root/relative
+        if marker.exists() or marker.is_symlink():
+            need(relative in names, 'BACKUP_PROJECT_COMPONENT_MARKER_COVERAGE')
+            raw = project_metadata_bytes(marker)
+            commit = raw.strip()
+            need(re.fullmatch(rb'[0-9a-f]{40}', commit) is not None
+                 and prefix+'/releases/'+commit.decode('ascii') in names,
+                 'BACKUP_PROJECT_COMPONENT_MARKER_CLOSURE')
+            out[relative] = hashlib.sha256(raw).hexdigest()
+    return out
 
 
 def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] | str]:
@@ -259,6 +310,7 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
             # A directory's mtime may legitimately change while services run.
             # Bind the directory identity; file capture and restore check bytes.
             out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    out.update(project_component_metadata(root, names))
     return out
 
 
