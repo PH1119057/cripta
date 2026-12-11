@@ -154,6 +154,9 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and m.selection_kind == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
+        or (m.selection_kind in ("FILE_SUCCESSOR_ACCEPTED", "FILE_SUCCESSOR_ROLLBACK")
+            and isinstance(m.selection_journal_sha256, str)
+            and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
@@ -1650,6 +1653,184 @@ def _running_observer_artifact(
     return digest(manifest), (process,)
 
 
+@dataclass(frozen=True, slots=True)
+class AcceptedFileSuccessor:
+    request_digest: str
+    journal_digest: str
+    reviewed_main: str
+    selection: dict[str, Any]
+    prepared: bytes
+    plan: dict[str, Any]
+    header: dict[str, Any]
+    evidence: dict[str, Any]
+    accepted_at: datetime
+    rollback: bool
+
+
+def file_successor_selection(
+    stage: Any, key: str, body: bytes, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], backup_root: Path,
+) -> AcceptedFileSuccessor | None:
+    """Read the fixed mechanical owner's terminal receipt; never resume it."""
+    need(_DIGEST.fullmatch(key) is not None and 0 < len(body) <= _MAX_JOURNAL
+         and body.endswith(b"\n"), "FILE_SUCCESSOR_JOURNAL_BOUNDS")
+    rows = [json.loads(line) for line in body.splitlines()]
+    need(len(rows) >= 2 and all(isinstance(row, dict) for row in rows),
+         "FILE_SUCCESSOR_JOURNAL_FORMAT")
+    first, last = rows[0], rows[-1]
+    if first.get("phase") != "SUCCESSOR_ADMISSION" or last.get("phase") not in (
+        "COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_ROLLBACK_VERIFIED",
+    ):
+        return None
+    main = first.get("reviewed_main")
+    need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and first.get("request_sha256") == key
+         and first.get("backup") == str(backup_root / ("successor-activation-" + key)),
+         "FILE_SUCCESSOR_ADMISSION")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(raw) == key, "FILE_SUCCESSOR_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        raw, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    if not stage._file_successor_plan(plan):
+        return None
+    need(first.get("prepare_request_sha256") == digest(prepared)
+         and isinstance(first.get("manifest_sha256"), str)
+         and _DIGEST.fullmatch(first["manifest_sha256"]) is not None
+         and type(first.get("prior_pid")) is int and first["prior_pid"] > 0,
+         "FILE_SUCCESSOR_PREPARATION")
+    rollback = last["phase"] == "SUCCESSOR_ROLLBACK_VERIFIED"
+    evidence = last.get("evidence")
+    commit = plan["baseline_commit"] if rollback else plan["source_commit"]
+    need(isinstance(evidence, dict) and evidence.get("source_commit") == commit
+         and evidence.get("dependency_digest") == plan["dependency_digest"]
+         and evidence.get("runtime_behavior_verified") is True
+         and evidence.get("neighbors_unchanged") is True
+         and type(evidence.get("pid")) is int and evidence["pid"] > 0
+         and evidence["pid"] != first["prior_pid"], "FILE_SUCCESSOR_BEHAVIOR")
+    phases = [row.get("phase") for row in rows]
+    need("SUCCESSOR_STOP_INTENT" in phases
+         and ("SUCCESSOR_ROLLBACK_START_INTENT" if rollback else "SUCCESSOR_START_INTENT")
+         in phases and phases.count(last["phase"]) == 1,
+         "FILE_SUCCESSOR_SEQUENCE")
+    stamp = datetime.fromisoformat(last["at"])
+    need(stamp.utcoffset() is not None, "FILE_SUCCESSOR_CLOCK")
+    return AcceptedFileSuccessor(key, digest(body), main, selection, prepared, plan,
+                                 first, evidence, stamp, rollback)
+
+
+def _file_successor_history(
+    stage: Any, state_root: Path, backup_root: Path,
+    expected: Mapping[str, tuple[str, str]], before: Mapping[str, dict[str, str]],
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, AcceptedFileSuccessor]:
+    paths = tuple(islice(state_root.glob("successor-activation-*.jsonl"), _MAX_JOURNALS + 1))
+    need(len(paths) <= _MAX_JOURNALS, "FILE_SUCCESSOR_HISTORY_BOUNDS")
+    selected = {}
+    for path in paths:
+        key = path.name.removeprefix("successor-activation-").removesuffix(".jsonl")
+        # The historical schema-only retry journals are not file successors.
+        if _DIGEST.fullmatch(key) is None:
+            continue
+        body = _protected_read(path)
+        need(body.endswith(b"\n"), "FILE_SUCCESSOR_HISTORY_INCOMPLETE")
+        last = json.loads(body.splitlines()[-1])
+        evidence = last.get("evidence")
+        if (last.get("phase") not in ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_ROLLBACK_VERIFIED")
+                or not isinstance(evidence, dict)
+                or (evidence.get("source_commit"), evidence.get("dependency_digest"))
+                not in expected.values()):
+            continue
+        entry = file_successor_selection(
+            stage, key, body, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            backup_root=backup_root,
+        )
+        if entry is None:
+            continue
+        component = entry.plan["component"]
+        if expected.get(component) != (evidence["source_commit"], evidence["dependency_digest"]):
+            continue
+        owner = stage._OWNERS[component]
+        if int(before[owner.unit]["MainPID"]) != evidence["pid"]:
+            continue
+        need(component not in selected, "FILE_SUCCESSOR_HISTORY_AMBIGUOUS")
+        selected[component] = entry
+    return selected
+
+
+def _file_successor_artifact(
+    stage: Any, selected: AcceptedFileSuccessor, dependency: Path,
+    state_root: Path, backup_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> PhysicalMember:
+    plan = selected.plan
+    component = plan["component"]
+    owner = stage._OWNERS[component]
+    old = stage._COMPONENTS / owner.root_name / "releases" / plan["baseline_commit"]
+    prior_manifest = _protected_read(old / "COMPONENT_MANIFEST.json")
+    prior_owner, prior_root, prior_files, prior_unit = stage._ordinary_successor_predecessor(
+        plan, reviewed_main=selected.reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, dependency=dependency,
+    )
+    need(prior_root == old, "FILE_SUCCESSOR_PREDECESSOR")
+    owner, root, files, unit = stage.sealed_successor_plan(
+        selected.prepared, reviewed_main=selected.reviewed_main, git_bytes=git_bytes,
+        prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+    )
+    stage._ordinary_successor_prior_acceptance(
+        plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root,
+        prior_manifest=prior_manifest, prior_unit=prior_unit,
+    )
+    stage._sealed_successor_files(old, prior_files)
+    stage._sealed_successor_files(root, files)
+    manifest = files["COMPONENT_MANIFEST.json"]
+    receipt = _protected_read(state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096)
+    stage._verify_successor_prepared_receipt(
+        selected.selection, selected.prepared, receipt, manifest=manifest,
+        candidate_unit=unit, prior_pid=selected.header["prior_pid"],
+    )
+    need(digest(manifest) == selected.header["manifest_sha256"], "FILE_SUCCESSOR_MANIFEST")
+    backup = backup_root / ("successor-activation-" + selected.request_digest)
+    _protected_chain(backup)
+    checkpoint = selected.header.get("checkpoint_sha256")
+    mandatory = {"prior.service": prior_unit, "candidate.service": unit,
+                 "prior_manifest.json": prior_manifest, "manifest.json": manifest,
+                 "preparation.json": receipt}
+    need(isinstance(checkpoint, dict) and set(mandatory) <= set(checkpoint)
+         and set(checkpoint) == {path.name for path in backup.iterdir()}
+         and all(isinstance(name, str) and re.fullmatch(r"[a-z_]+\.(?:json|service|conf)", name)
+                 and isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+                 for name, value in checkpoint.items()), "FILE_SUCCESSOR_BACKUP_SCOPE")
+    for name, value in checkpoint.items():
+        raw = _protected_read(backup / name)
+        need(digest(raw) == value and raw == mandatory.get(name, raw), "FILE_SUCCESSOR_BACKUP")
+    if selected.rollback:
+        owner, root, unit, manifest = prior_owner, old, prior_unit, prior_manifest
+    template = git_bytes("show", selected.reviewed_main + ":" + owner.prior_fixture)
+    pid = stage._ordinary_successor_live(owner, root, dependency, unit, template)
+    need(pid == selected.evidence["pid"], "FILE_SUCCESSOR_LOADED_PID")
+    account = None
+    cohort = None
+    if component in stage._TRADING_ENTRY_OWNERS:
+        account = stage._TRADING_SUB if component == "ENTRY_SUB" else stage._TRADING_MAIN
+        cohort = root.name
+    process = _unit_proof(owner.unit, root, dependency, root / owner.script_name,
+                          owner.argv, stage._candidate_pythonpath(owner, root, dependency),
+                          account=account, cohort=cohort)
+    need(process.pid == pid and process.n_restarts == 0
+         and stage._ordinary_successor_live(owner, root, dependency, unit, template) == pid,
+         "FILE_SUCCESSOR_PROCESS_DRIFT")
+    journal = state_root / ("successor-activation-" + selected.request_digest + ".jsonl")
+    need(digest(_protected_read(journal)) == selected.journal_digest, "FILE_SUCCESSOR_JOURNAL_DRIFT")
+    return PhysicalMember(component, root.name, digest(manifest), dependency.name,
+                          selected.accepted_at, selected.request_digest, (process,),
+                          "FILE_SUCCESSOR_ROLLBACK" if selected.rollback else "FILE_SUCCESSOR_ACCEPTED",
+                          selected.journal_digest)
+
+
 def collect_inventory(
     *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1693,9 +1874,12 @@ def collect_inventory(
             identity = (root.name, next(iter(matches)))
             need(expected.get(component, identity) == identity, "GROUP_IDENTITY")
             expected[component] = identity
-    successor = _recovery_history(
-        stage, state_root, backup_root, expected, reviewed_main, git_bytes,
+    file_successors = _file_successor_history(
+        stage, state_root, backup_root, expected, before, reviewed_main, git_bytes,
     )
+    successor = (None if _RECOVERY in file_successors else _recovery_history(
+        stage, state_root, backup_root, expected, reviewed_main, git_bytes,
+    ))
     observer_units = scope["ENTRY_OBSERVER"][1]
     need(len(observer_units) == 1, "RUNNING_OBSERVER_UNIT_SCOPE")
     observer_pid = int(before[observer_units[0]]["MainPID"])
@@ -1711,7 +1895,8 @@ def collect_inventory(
     exit_successor = _exit_successor_history(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
     )
-    historical = dict(expected)
+    historical = {component: value for component, value in expected.items()
+                  if component not in file_successors}
     if running_observer is not None:
         del historical["ENTRY_OBSERVER"]
     if exit_successor is not None:
@@ -1731,6 +1916,16 @@ def collect_inventory(
                for key in sorted({dep for _, dep in expected.values()})}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
+        if component in file_successors:
+            member = _file_successor_artifact(
+                stage, file_successors[component], bundles[expected[component][1]],
+                state_root, backup_root, reviewed_main, git_bytes,
+            )
+            need(tuple(p.unit for p in member.processes) == units
+                 and (member.source_commit, member.dependency_digest) == expected[component],
+                 "FILE_SUCCESSOR_SCOPE")
+            inventory.append(member)
+            continue
         if component == "ENTRY_OBSERVER" and running_observer is not None:
             commit, dependency_digest = expected[component]
             root = stage._COMPONENTS / name / "releases" / commit

@@ -864,3 +864,48 @@ def test_neutral_candidate_does_not_inherit_directed_contracts():
             selected, backfill.PreparedRegistryArtifact(directed, "a"*64, (100,), "d"*64),
             catalogue,
         )
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_file_successor_receipt_requires_exact_reviewed_terminal(tmp_path, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, prior, target, dep = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": "BYBIT_LATENCY", "baseline_commit": prior,
+            "source_commit": target, "dependency_digest": dep}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *a, **kw: ({}, prepared),
+        _successor_request=lambda _raw: plan,
+        _file_successor_plan=lambda _plan: True,
+    )
+    rows = [{"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+             "request_sha256": key, "prepare_request_sha256": backfill.digest(prepared),
+             "manifest_sha256": "e"*64, "prior_pid": 100,
+             "backup": str(tmp_path / ("successor-activation-" + key))},
+            {"phase": "SUCCESSOR_STOP_INTENT"},
+            {"phase": "SUCCESSOR_START_INTENT"}]
+    if rollback:
+        rows.extend([{"phase": "SUCCESSOR_FORWARD_FAILED"},
+                     {"phase": "SUCCESSOR_ROLLBACK_START_INTENT"}])
+    rows.append({
+        "phase": "SUCCESSOR_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+        "at": "2026-12-11T17:00:00+00:00",
+        "evidence": {"source_commit": prior if rollback else target, "dependency_digest": dep,
+                     "runtime_behavior_verified": True, "neighbors_unchanged": True, "pid": 101},
+    })
+
+    def select(events):
+        return backfill.file_successor_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            reviewed_main=main, git_bytes=lambda *a: raw, backup_root=tmp_path,
+        )
+
+    assert select(rows).rollback is rollback
+    assert select(rows[:-1]) is None
+    for value in ({"neighbors_unchanged": False}, {"pid": 100}, {"source_commit": "f"*40}):
+        with pytest.raises(backfill.BackfillBlocked, match="FILE_SUCCESSOR_BEHAVIOR"):
+            select([*rows[:-1], {**rows[-1], "evidence": {**rows[-1]["evidence"], **value}}])
+    with pytest.raises(backfill.BackfillBlocked, match="FILE_SUCCESSOR_SEQUENCE"):
+        select([rows[0], rows[-1]])
