@@ -1,12 +1,8 @@
 {
   "schema_version": 6,
-  "operation": "PREPARE_SEALED_SUCCESSOR",
+  "operation": "ACTIVATE_SEALED_SUCCESSOR",
   "component": "EXIT",
-  "source_commit": "72d566d9979e93c2d49a7429128a8f1b5112f4e7",
-  "baseline_commit": "e5339f15cce5f24ab0dc7ee8fdfac3afec8c5869",
-  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "prior_manifest_sha256": "8ed8daf1354ecf9ffd9680d1c79ba9ac4f25ecf254edf65ddf33b2c8247ef137",
-  "prior_unit_sha256": "2da19dabc650821e4a51af8e20cbacd600e1cc69af1ca7ae33c5b34005d2aba6",
-  "prior_binding_main": "f5313d8867c6491bfd84dff402fdebe64c6dcc19",
-  "prior_binding_request_sha256": "534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a"
+  "prepare_commit": "adeab60163a147fca7ee8a2b391066539017f0bd",
+  "prepare_request_sha256": "fa0cf791b1eeab8ffcd0bb073db94af22e9a1a6fc6208785ffa5a05c41d42845",
+  "prepare_receipt_sha256": "f3eb606d24a785d1f820965626072ae8e747e41762ddb037934febe87d5d5cbf"
 }
