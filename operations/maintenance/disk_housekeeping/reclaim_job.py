@@ -122,10 +122,23 @@ def missing_context(stage: str, unit: str = '', object_name: str = '') -> Iterat
         raise MissingObject(stage, unit, object_name) from exc
 
 
+def component_manifest_name(root: Path) -> str:
+    """Use the existing provider's sealed marker, never a file-existence fallback."""
+    component = root.relative_to('/srv/cripta/components').parts[0]
+    return {
+        'gateway': 'GATEWAY_COMPONENT_MANIFEST.json',
+        'exit': 'EXIT_COMPONENT_PREPARED.json',
+        'market_source': 'COMPONENT_SOURCE_MANIFEST.json',
+    }.get(component, 'COMPONENT_MANIFEST.json')
+
+
 def unit_identity(unit: str) -> dict:
     raw = F.command('show', unit, '-pFragmentPath', '-pDropInPaths',
                     '-pWorkingDirectory', '-pExecStart', '-pMainPID')
     row = dict(x.split('=', 1) for x in raw.splitlines() if '=' in x)
+    # systemd 255 emits one ExecStart= line per command in multi-command units.
+    exec_start = '\n'.join(line.removeprefix('ExecStart=') for line in raw.splitlines()
+                           if line.startswith('ExecStart='))
     if unit.endswith('.timer'):
         row.setdefault('WorkingDirectory', '')
         row.setdefault('ExecStart', '')
@@ -144,13 +157,14 @@ def unit_identity(unit: str) -> dict:
         root = Path(cwd)
         with missing_context('COMPONENT_DIRECTORY', unit, root.name):
             C.component_directory(root)
-        with missing_context('COMPONENT_MANIFEST', unit, 'COMPONENT_MANIFEST.json'):
-            manifest = C.source_hash(root/'COMPONENT_MANIFEST.json')
+        name = component_manifest_name(root)
+        with missing_context('COMPONENT_MANIFEST', unit, name):
+            manifest = C.source_hash(root/name)
         if int(row.get('MainPID', '0')):
             with missing_context('LOADED_PROCESS_CWD', unit, row['MainPID']):
                 E.need(os.readlink('/proc/'+row['MainPID']+'/cwd') == cwd,
                        'HEAP_JOB_LOADED_COMPONENT')
-    commands = list(loaded_commands(row.get('ExecStart', '')))
+    commands = list(loaded_commands(exec_start))
     scripts = {}
     for command in commands:
         for token in command.split():

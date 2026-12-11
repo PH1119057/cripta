@@ -150,3 +150,58 @@ def test_missing_context_keeps_innermost_phase():
           J.missing_context('PREVIEW_INSPECT')):
         raise FileNotFoundError('fixture')
     assert caught.value.details == {'stage': 'PREVIEW_INSPECT'}
+
+
+@pytest.mark.parametrize(('component', 'name'), [
+    ('gateway', 'GATEWAY_COMPONENT_MANIFEST.json'),
+    ('exit', 'EXIT_COMPONENT_PREPARED.json'),
+    ('market_source', 'COMPONENT_SOURCE_MANIFEST.json'),
+    ('private_runtime', 'COMPONENT_MANIFEST.json'),
+])
+def test_inventory_uses_exact_provider_marker(monkeypatch, component, name):
+    unit = 'cripta-test.service'
+    root = Path('/srv/cripta/components')/component/'releases'/('a'*40)
+    monkeypatch.setattr(J.F, 'command', lambda *args: '\n'.join((
+        'FragmentPath=/etc/systemd/system/'+unit, 'DropInPaths=',
+        'WorkingDirectory='+str(root), 'MainPID=123', 'ExecStart=')))
+    monkeypatch.setattr(J, 'protected_bytes', lambda _: b'unit')
+    monkeypatch.setattr(J.C, 'component_directory', lambda p: None)
+    monkeypatch.setattr(J.os, 'readlink', lambda _: str(root))
+    reads = []
+
+    def source_hash(p):
+        reads.append(p)
+        assert p == root/name
+        return 'a'*64
+
+    monkeypatch.setattr(J.C, 'source_hash', source_hash)
+    assert J.unit_identity(unit)['manifest_sha256'] == 'a'*64
+    assert reads == [root/name]
+
+    def absent(p):
+        reads.append(p)
+        raise FileNotFoundError('fixture')
+
+    monkeypatch.setattr(J.C, 'source_hash', absent)
+    with pytest.raises(J.MissingObject) as caught:
+        J.unit_identity(unit)
+    assert caught.value.details == {'stage': 'COMPONENT_MANIFEST', 'unit': unit, 'object': name}
+    assert reads == [root/name, root/name]  # no alternate-marker fallback
+
+
+def test_inventory_preserves_all_systemd_execstart_commands(monkeypatch):
+    scripts = [
+        '/usr/local/libexec/cripta-test/first.py',
+        '/usr/local/libexec/cripta-test/second.py',
+        '/usr/local/libexec/cripta-test/third.py',
+    ]
+    commands = ['/usr/bin/python3 '+p for p in scripts]
+    records = ['ExecStart={ path=/usr/bin/python3 ; argv[]='+cmd
+               +' ; ignore_errors=no ; pid=0 ; }' for cmd in commands]
+    monkeypatch.setattr(J.F, 'command', lambda *args: '\n'.join((
+        'FragmentPath=/etc/systemd/system/cripta-test.service', 'DropInPaths=',
+        'WorkingDirectory=', 'MainPID=0', *records)))
+    monkeypatch.setattr(J, 'protected_bytes', lambda p: str(p).encode())
+    identity = J.unit_identity('cripta-test.service')
+    assert identity['exec_start'] == commands
+    assert set(identity['root_scripts']) == set(scripts)
