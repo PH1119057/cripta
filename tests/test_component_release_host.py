@@ -1045,3 +1045,69 @@ def test_registry_shadow_closure_rejects_foreign_lock(
         assert not f.reads
     finally:
         os.close(fd)
+
+
+@pytest.mark.parametrize("fault", ["none", "foreign_origin", "changed_bytes", "partial_pair"])
+def test_registry_inventory_reuses_verified_dependency_pair(tmp_path, monkeypatch, fault):
+    import os
+    from types import ModuleType
+
+    state = tmp_path / "state"
+    closure = state / "component-verified-test"
+    closure.mkdir(parents=True)
+    lock = tmp_path / "lock"
+    lock.touch()
+    main = "a"*40
+    names = ("component_dependency_prepare", "component_dependency_closure",
+             "component_registry_backfill")
+    sources = {
+        names[0]: b"# verified stage\n",
+        names[1]: b"# verified dependency\n",
+        names[2]: b"def collect_inventory(**kw):\n    return kw['stage']\n",
+    }
+    modules = {}
+    for name in names[:2]:
+        module = ModuleType(name)
+        path = closure / (name + ".py")
+        path.write_bytes(sources[name])
+        module.__file__ = str(path)
+        modules[name] = module
+        monkeypatch.setitem(sys.modules, name, module)
+    stage = modules[names[0]]
+    stage.dep = modules[names[1]]
+    monkeypatch.delitem(sys.modules, names[2], raising=False)
+    monkeypatch.setattr(host, "__file__", str(closure / "component_release_host.py"))
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(host, "_write", lambda path, data, *_a: path.write_bytes(data))
+    monkeypatch.setattr(host, "_load_dependency_prepare", lambda *_a: pytest.fail("duplicate load"))
+    monkeypatch.syspath_prepend(str(closure))
+    if fault == "foreign_origin":
+        stage.__file__ = str(tmp_path / "foreign.py")
+    elif fault == "changed_bytes":
+        (closure / (names[1] + ".py")).write_bytes(b"changed")
+    elif fault == "partial_pair":
+        monkeypatch.delitem(sys.modules, names[1])
+
+    def git(action, spec):
+        assert action == "show" and spec.startswith(main + ":")
+        return sources[Path(spec).stem]
+
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        def collect():
+            return host._collect_registry_inventory(
+                main, git, lambda: None, state, tmp_path, lock, fd,
+            )
+
+        if fault != "none":
+            with pytest.raises(RuntimeError, match="REGISTRY_MODULE_IDENTITY"):
+                collect()
+            assert not (closure / (names[2] + ".py")).exists()
+        else:
+            assert collect() is stage
+            module = sys.modules[names[2]]
+            assert collect() is stage and sys.modules[names[2]] is module
+    finally:
+        os.close(fd)
+        sys.modules.pop(names[2], None)

@@ -155,7 +155,9 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
-                                                 ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"))
+                                                 ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
+                                                 ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
+                                                 ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ROLLBACK"))
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         for m in inventory
@@ -1457,6 +1459,191 @@ def _exit_successor_artifact(
     return digest(manifest), (process,)
 
 
+@dataclass(frozen=True, slots=True)
+class AcceptedRunningObserver:
+    request_digest: str
+    journal_digest: str
+    reviewed_main: str
+    selection: dict[str, Any]
+    prepared: bytes
+    plan: dict[str, Any]
+    accepted_at: datetime
+    process: dict[str, Any]
+    backup: Path
+    admission: dict[str, Any]
+    rolled_back: bool
+
+
+def running_observer_selection(
+    stage: Any, request_digest: str, body: bytes, *, expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
+) -> AcceptedRunningObserver:
+    """Admit only the mechanical adapter's exact terminal forward/reverse journal."""
+    steps = ("STOP_INTENT", "STOP_PROVEN", "CURSOR_INTENT", "CURSOR_PROVEN",
+             "BINDING_INTENT", "BINDING_PROVEN", "RELOAD_INTENT", "RELOAD_PROVEN",
+             "START_INTENT", "START_PROVEN")
+    forward = ["RUNNING_" + step for step in steps]
+    reverse = ["RUNNING_ROLLBACK_" + step for step in steps]
+    need(_DIGEST.fullmatch(request_digest) is not None
+         and 0 < len(body) <= _MAX_JOURNAL and body.endswith(b"\n"),
+         "RUNNING_OBSERVER_JOURNAL_BOUNDS")
+    rows = [json.loads(line) for line in body.splitlines()]
+    need(len(rows) >= 13 and all(isinstance(row, dict) for row in rows),
+         "RUNNING_OBSERVER_JOURNAL_FORMAT")
+    first, stable, last = rows[0], rows[-2], rows[-1]
+    main = first.get("reviewed_main")
+    need(first.get("phase") == "ADMISSION" and first.get("request_sha256") == request_digest
+         and isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and isinstance(first.get("manifest_sha256"), str)
+         and _DIGEST.fullmatch(first["manifest_sha256"]) is not None,
+         "RUNNING_OBSERVER_ADMISSION")
+    phases = [row.get("phase") for row in rows[1:-2]]
+    rollback = last.get("phase") == "COMPONENT_ROLLBACK_VERIFIED"
+    if rollback:
+        need(phases.count("RUNNING_FAILURE") == 1, "RUNNING_OBSERVER_SEQUENCE")
+        cut = phases.index("RUNNING_FAILURE")
+        failure = rows[cut + 1]
+        start_failure = failure.get("start_failure")
+        need(phases[:cut] == (forward[:-1] if start_failure is not None else forward)
+             and phases[cut+1:] == reverse
+             and (start_failure is None or (
+                 isinstance(start_failure, dict)
+                 and start_failure.get("marker") == rows[cut].get("marker")
+             )), "RUNNING_OBSERVER_SEQUENCE")
+    else:
+        need(phases == forward and last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED",
+             "RUNNING_OBSERVER_SEQUENCE")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(raw) == request_digest, "RUNNING_OBSERVER_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        raw, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    commit = plan["baseline_commit"] if rollback else plan["source_commit"]
+    need(plan["component"] == "ENTRY_OBSERVER" and plan.get("observer_successor_mode") == "RUNNING"
+         and (commit, plan["dependency_digest"]) == expected
+         and (last.get("source_commit"), last.get("dependency_digest")) == expected
+         and last.get("neighbors_unchanged") is True, "RUNNING_OBSERVER_SELECTED")
+    git_bytes("merge-base", "--is-ancestor", plan["baseline_commit"], plan["source_commit"])
+    git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
+    process = stable.get("process")
+    need(stable.get("phase") == ("OBSERVER_ROLLBACK_STABILITY_PROVEN" if rollback
+                                else "OBSERVER_RUNNING_STABILITY_PROVEN")
+         and type(stable.get("seconds")) in (int, float) and stable["seconds"] >= 1800
+         and type(stable.get("samples")) is int and stable["samples"] > 0
+         and isinstance(process, dict) and process == rows[-3].get("process")
+         and process.get("commit") == commit and process.get("restarts") == "0"
+         and type(process.get("pid")) is int and process["pid"] > 0
+         and isinstance(process.get("ticks"), str) and process["ticks"].isdigit()
+         and isinstance(stable.get("snapshot"), dict), "RUNNING_OBSERVER_STABILITY")
+    try:
+        stamps = [datetime.fromisoformat(row["at"]) for row in rows[1:]]
+        need(all(stamp.utcoffset() is not None for stamp in stamps)
+             and stamps == sorted(stamps), "RUNNING_OBSERVER_CLOCK")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_RUNNING_OBSERVER_CLOCK") from exc
+    return AcceptedRunningObserver(
+        request_digest, digest(body), main, selection, prepared, plan, stamps[-1],
+        process, backup_root / ("observer-successor-" + request_digest), first, rollback,
+    )
+
+
+def _running_observer_history(
+    stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> AcceptedRunningObserver | None:
+    paths = tuple(islice(state_root.glob("observer-successor-*.jsonl"), _MAX_JOURNALS + 1))
+    need(len(paths) <= _MAX_JOURNALS, "RUNNING_OBSERVER_HISTORY_BOUNDS")
+    matches = []
+    for path in paths:
+        key = path.name.removeprefix("observer-successor-").removesuffix(".jsonl")
+        need(_DIGEST.fullmatch(key) is not None, "RUNNING_OBSERVER_HISTORY_PATH")
+        body = _protected_read(path)
+        need(body.endswith(b"\n"), "RUNNING_OBSERVER_HISTORY_INCOMPLETE")
+        last = json.loads(body.splitlines()[-1])
+        if (last.get("phase") not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED")
+                or (last.get("source_commit"), last.get("dependency_digest")) != expected):
+            continue
+        matches.append(running_observer_selection(
+            stage, key, body, expected=expected, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, backup_root=backup_root,
+        ))
+    # Do not choose an arbitrary attempt if the same artifact was selected twice.
+    need(len(matches) <= 1, "RUNNING_OBSERVER_HISTORY_AMBIGUOUS")
+    return matches[0] if matches else None
+
+
+def _running_observer_artifact(
+    stage: Any, root: Path, dependency: Path, selected: AcceptedRunningObserver,
+    state_root: Path, backup_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    from component_release_host import _ctl, _verify_rollback_checkpoint
+    from component_release_runtime import observer_recovery_manager_matches
+
+    observer = _verified_adapter(
+        stage, "component_dependency_observer", stage._load_observer_dependency,
+        reviewed_main, git_bytes, state_root,
+    )
+    package = observer._running_successor_inputs(
+        selected.prepared, prepare_main=selected.selection["prepare_commit"],
+        reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root, dependency=dependency,
+    )
+    files, unit, bound = package["files"], package["unit"], package["bound"]
+    observer._verify_recovery_artifact(package["root"], files)
+    need(root == (package["old"] if selected.rolled_back else package["root"]),
+         "RUNNING_OBSERVER_ROOT")
+    receipt = _protected_read(state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096)
+    pid = json.loads(receipt)["prior_pid"]
+    stage._verify_successor_prepared_receipt(
+        selected.selection, selected.prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=unit, prior_pid=pid,
+    )
+    _protected_chain(selected.backup)
+    proof_raw = _protected_read(selected.backup / "manifest.json", 4*1024*1024)
+    proof = json.loads(proof_raw)
+    need(digest(proof_raw) == selected.admission["manifest_sha256"]
+         and proof["request_sha256"] == selected.request_digest
+         and proof["reviewed_main"] == selected.reviewed_main
+         and proof["prepared_sha256"] == digest(selected.prepared)
+         and proof["receipt_sha256"] == digest(receipt)
+         and proof["prior_process"]["pid"] == pid, "RUNNING_OBSERVER_BACKUP")
+    _verify_rollback_checkpoint(
+        selected.backup, proof_raw,
+        {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt},
+    )
+    manifest = package["previous_manifest"] if selected.rolled_back else files["COMPONENT_MANIFEST.json"]
+    binding = bound if selected.rolled_back else unit
+    need(_protected_read(root / "COMPONENT_MANIFEST.json") == manifest
+         and stage._unit_file(observer._OWNER.unit_path) == binding, "RUNNING_OBSERVER_BINDING")
+    keys = ("Id", "LoadState", "FragmentPath", "WorkingDirectory", "ExecStart", "Restart",
+            "RestartPreventExitStatus", "RestartUSec", "StartLimitIntervalUSec",
+            "StartLimitBurst", "NeedDaemonReload", "DropInPaths")
+    args = ["show", observer._UNIT]
+    for key in keys:
+        args.extend(("-p", key))
+    policy = dict(line.split("=", 1) for line in _ctl(*args).splitlines() if "=" in line)
+    need(set(policy) == set(keys) and policy["Id"] == observer._UNIT
+         and policy["LoadState"] == "loaded"
+         and policy["FragmentPath"] == str(observer._OWNER.unit_path)
+         and observer_recovery_manager_matches(policy, binding), "RUNNING_OBSERVER_MANAGER")
+    fields = stage._binding_unit(observer._OWNER)
+    current = observer.loaded({"source_commit": root.name}, root, dependency, candidate=True,
+                              expected_restarts=fields["NRestarts"])
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    process = _unit_proof(observer._UNIT, root, dependency, root / observer._ENTRY, (),
+                          f"{root}/src:{root}:{site}", cohort=root.name)
+    need(current == selected.process and process.pid == current["pid"]
+         and process.start_ticks == current["ticks"] and process.n_restarts == 0
+         and stage._binding_unit(observer._OWNER) == fields, "RUNNING_OBSERVER_PROCESS")
+    package["verify_prior"]()
+    journal = state_root / ("observer-successor-" + selected.request_digest + ".jsonl")
+    need(digest(_protected_read(journal)) == selected.journal_digest, "RUNNING_OBSERVER_JOURNAL_DRIFT")
+    return digest(manifest), (process,)
+
+
 def collect_inventory(
     *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1503,13 +1690,18 @@ def collect_inventory(
     successor = _recovery_history(
         stage, state_root, backup_root, expected, reviewed_main, git_bytes,
     )
-    observer_successor = _observer_recovery_history(
+    running_observer = _running_observer_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
     )
+    observer_successor = (None if running_observer is not None else _observer_recovery_history(
+        stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
+    ))
     exit_successor = _exit_successor_history(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
     )
     historical = dict(expected)
+    if running_observer is not None:
+        del historical["ENTRY_OBSERVER"]
     if exit_successor is not None:
         historical["EXIT"] = (
             exit_successor.plan["baseline_commit"], exit_successor.plan["dependency_digest"],
@@ -1527,6 +1719,21 @@ def collect_inventory(
                for key in sorted({dep for _, dep in expected.values()})}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
+        if component == "ENTRY_OBSERVER" and running_observer is not None:
+            commit, dependency_digest = expected[component]
+            root = stage._COMPONENTS / name / "releases" / commit
+            artifact, processes = _running_observer_artifact(
+                stage, root, bundles[dependency_digest], running_observer,
+                state_root, backup_root, reviewed_main, git_bytes,
+            )
+            need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            inventory.append(PhysicalMember(
+                component, commit, artifact, dependency_digest, running_observer.accepted_at,
+                running_observer.request_digest, processes,
+                "OBSERVER_RUNNING_ROLLBACK" if running_observer.rolled_back
+                else "OBSERVER_RUNNING_ACCEPTED", running_observer.journal_digest,
+            ))
+            continue
         binding = receipts[component]
         if component == "EXIT" and exit_successor is not None:
             root = stage._COMPONENTS / name / "releases" / exit_successor.plan["source_commit"]
@@ -1703,6 +1910,21 @@ def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
     result = index_bytes(candidate["generation_id"], rebuilt)
     need(result == index, "INITIAL_PHYSICAL_INDEX")
     return result, pids
+
+
+def transition_readback(
+    prior: bytes, candidate: bytes, inventory: tuple[PhysicalMember, ...], receipts: Any,
+) -> tuple[bytes, dict[str, tuple[int, ...]]]:
+    """Select by independently observed physical releases, not the DB pointer."""
+    from component_registry_receipts import parse
+
+    inventory_digest(inventory)
+    observed = {member.component: asdict(member.release()) for member in inventory}
+    matches = tuple(index for index in (prior, candidate)
+                    if {component: member["release"]
+                        for component, member in parse(index)["members"].items()} == observed)
+    need(len(matches) == 1, "TRANSITION_PHYSICAL_SELECTION")
+    return initial_readback(matches[0], inventory, receipts)
 
 
 def activate_initial_registry(

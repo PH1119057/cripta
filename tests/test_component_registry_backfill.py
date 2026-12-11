@@ -695,3 +695,96 @@ def test_observer_successor_selection_provenance_is_component_scoped():
                 replace(observer, selection_journal_sha256=None)):
         with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
             backfill.inventory_snapshot((bad,))
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_running_observer_selection_requires_terminal_direction(tmp_path, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, baseline, target, dependency = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": "ENTRY_OBSERVER", "observer_successor_mode": "RUNNING",
+            "baseline_commit": baseline, "source_commit": target,
+            "dependency_digest": dependency}
+    selected = baseline if rollback else target
+    selection = {"prepare_commit": "e"*40}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_a, **_kw: (selection, prepared),
+        _successor_request=lambda value: plan if value == prepared else {},
+    )
+    stamp = "2026-12-11T16:00:00+00:00"
+    steps = ("STOP_INTENT", "STOP_PROVEN", "CURSOR_INTENT", "CURSOR_PROVEN",
+             "BINDING_INTENT", "BINDING_PROVEN", "RELOAD_INTENT", "RELOAD_PROVEN",
+             "START_INTENT", "START_PROVEN")
+    rows = [{"phase": "ADMISSION", "request_sha256": key, "reviewed_main": main,
+             "manifest_sha256": "f"*64}]
+    rows.extend({"phase": "RUNNING_" + step, "at": stamp} for step in steps)
+    if rollback:
+        rows.append({"phase": "RUNNING_FAILURE", "at": stamp})
+        rows.extend({"phase": "RUNNING_ROLLBACK_" + step, "at": stamp} for step in steps)
+    process = {"pid": 123, "ticks": "1000", "commit": selected, "restarts": "0"}
+    rows[-1]["process"] = process
+    rows.extend([
+        {"phase": "OBSERVER_ROLLBACK_STABILITY_PROVEN" if rollback
+         else "OBSERVER_RUNNING_STABILITY_PROVEN", "at": stamp, "seconds": 1801,
+         "samples": 180, "process": process, "snapshot": {}},
+        {"phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+         "at": stamp, "source_commit": selected, "dependency_digest": dependency,
+         "neighbors_unchanged": True},
+    ])
+
+    def git(*args):
+        return raw if args[0] == "show" else b""
+
+    def check(events):
+        return backfill.running_observer_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            expected=(selected, dependency), reviewed_main=main, git_bytes=git,
+            backup_root=tmp_path,
+        )
+
+    result = check(rows)
+    assert result.rolled_back is rollback and result.process == process
+    assert result.plan == plan
+    for bad in (rows[:-1], rows[:2] + rows[3:], rows + [rows[-1]],
+                rows[:-2] + [{**rows[-2], "seconds": 1799}, rows[-1]],
+                rows[:-1] + [{**rows[-1], "neighbors_unchanged": False}]):
+        with pytest.raises(backfill.BackfillBlocked):
+            check(bad)
+
+
+def test_transition_readback_selects_physical_not_active_pointer(tmp_path):
+    import os
+
+    from component_registry_receipts import ReceiptDirectory
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    prior_member = member("ENTRY_OBSERVER")
+    candidate_member = member("ENTRY_OBSERVER", pid=101, digest="e"*64)
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+
+    def plan(generation, physical, previous=None):
+        release = physical.release()
+        return build_plan(
+            generation_id=generation, previous_generation=previous,
+            selected=(ActiveSelection(generation, release, generation, release),),
+            provided=(), required=(), installed_at={physical.component: physical.accepted_at},
+        )
+
+    old = plan("old", prior_member)
+    new = plan("new", candidate_member, "old")
+    store.stage(old.index, dict(old.receipts))
+    store.stage(new.index, dict(new.receipts))
+    assert store.active() is None
+    for physical, selected in ((prior_member, old), (candidate_member, new)):
+        assert backfill.transition_readback(old.index, new.index, (physical,), store) == (
+            selected.index, {physical.component: (physical.processes[0].pid,)},
+        )
+    with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
+        backfill.transition_readback(old.index, new.index, (member("ENTRY_OBSERVER", digest="f"*64),),
+                                     store)
+    with pytest.raises(backfill.BackfillBlocked, match="TRANSITION_PHYSICAL_SELECTION"):
+        backfill.transition_readback(old.index, old.index, (prior_member,), store)

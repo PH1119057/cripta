@@ -5923,8 +5923,13 @@ def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes
     name = "component_dependency_observer"
     path = closure / (name + ".py")
     data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
-    _need(0 < len(data) <= 1024 * 1024 and name not in sys.modules,
-          "BIND_OBSERVER_MODULE_IDENTITY")
+    _need(0 < len(data) <= 1024 * 1024, "BIND_OBSERVER_MODULE_IDENTITY")
+    if name in sys.modules:
+        module = sys.modules[name]
+        _protected(path)
+        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+              "BIND_OBSERVER_MODULE_IDENTITY")
+        return module
     compile(data, name, "exec")
     _write(path, data, 0, 0o400)
     module = importlib.import_module(name)
@@ -5943,8 +5948,13 @@ def _load_gateway_dependency(reviewed_main: str, git_bytes: Callable[..., bytes]
     name = "component_dependency_gateway"
     path = closure / (name + ".py")
     data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
-    _need(0 < len(data) <= 1024 * 1024 and name not in sys.modules,
-          "BIND_GATEWAY_MODULE_IDENTITY")
+    _need(0 < len(data) <= 1024 * 1024, "BIND_GATEWAY_MODULE_IDENTITY")
+    if name in sys.modules:
+        module = sys.modules[name]
+        _protected(path)
+        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+              "BIND_GATEWAY_MODULE_IDENTITY")
+        return module
     compile(data, name, "exec")
     _write(path, data, 0, 0o400)
     module = importlib.import_module(name)

@@ -1324,21 +1324,28 @@ def _collect_registry_inventory(
     path = closure / (name + ".py")
     data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
     _need(0 < len(data) <= 1024*1024, "REGISTRY_MODULE_BOUNDS")
-    if name in sys.modules:
-        module = sys.modules[name]
-        _protected(path)
-        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+    dependencies = ("component_dependency_prepare", "component_dependency_closure")
+    if any(dependency in sys.modules for dependency in dependencies):
+        _need(all(dependency in sys.modules for dependency in dependencies),
               "REGISTRY_MODULE_IDENTITY")
-        stage = sys.modules["component_dependency_prepare"]
-        for dependency in ("component_dependency_prepare", "component_dependency_closure"):
+        for dependency in dependencies:
             verified = closure / (dependency + ".py")
             _protected(verified)
             _need(Path(sys.modules[dependency].__file__).resolve() == verified
                   and verified.read_bytes() == git_bytes(
                       "show", reviewed_main + ":operations/infrastructure/" + dependency + ".py",
                   ), "REGISTRY_MODULE_IDENTITY")
+        stage = sys.modules[dependencies[0]]
+        _need(stage.dep is sys.modules[dependencies[1]], "REGISTRY_MODULE_IDENTITY")
     else:
+        _need(name not in sys.modules, "REGISTRY_MODULE_IDENTITY")
         stage = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
+    if name in sys.modules:
+        module = sys.modules[name]
+        _protected(path)
+        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+              "REGISTRY_MODULE_IDENTITY")
+    else:
         compile(data, name, "exec")
         _write(path, data, 0, 0o400)
         module = importlib.import_module(name)
