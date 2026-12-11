@@ -372,6 +372,249 @@ def publication_evidence(candidate: Path, required: list[str], *,
             'full_server_restore': False}
 
 
+
+LEGACY_ARCHIVES = frozenset(FILES) - {'globals.sql'}
+LEGACY_GENERATION_FILES = LEGACY_ARCHIVES | {'SHA256SUMS', 'manifest.json'}
+PUBLISHED_GENERATION_FILES = frozenset(FILES) | {
+    'candidate.json', 'SHA256SUMS', 'manifest.json'}
+PUBLICATION_PENDING = '.publication.pending.json'
+
+
+def publication_json(value: Any) -> bytes:
+    return (json.dumps(value, sort_keys=True, separators=(',', ':'))+'\n').encode()
+
+
+def publication_read(path: Path, *, limit: int = 1024**2) -> bytes:
+    with open_regular(path) as stream:
+        st = os.fstat(stream.fileno())
+        raw = stream.read(limit+1)
+        need(st.st_uid == os.geteuid() and st.st_gid == os.getegid()
+             and stat.S_IMODE(st.st_mode) == 0o600 and 0 < len(raw) <= limit
+             and identity(st) == identity(os.fstat(stream.fileno()))
+             == identity(path.lstat()), 'BACKUP_PUBLICATION_PRIVATE_FILE')
+        return raw
+
+
+def publication_exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def publication_write(path: Path, raw: bytes) -> None:
+    """Durable create, no replacement of an existing different record.
+
+    Caller holds the backup interlocks; all paths are inside private directories.
+    A complete interrupted temporary file is reusable, a partial one blocks.
+    """
+    if publication_exists(path):
+        need(publication_read(path) == raw, 'BACKUP_PUBLICATION_RECORD_DRIFT')
+        return
+    tmp = path.with_name(path.name+'.tmp')
+    if not publication_exists(tmp):
+        with tmp.open('xb') as out:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+    need(publication_read(tmp) == raw and not publication_exists(path),
+         'BACKUP_PUBLICATION_TEMP_DRIFT')
+    fsync_file(tmp)
+    os.rename(tmp, path)
+    sync_dir(path.parent)
+    need(publication_read(path) == raw, 'BACKUP_PUBLICATION_RECORD_DRIFT')
+
+
+def publication_directory(path: Path) -> None:
+    st = path.lstat()
+    need(stat.S_ISDIR(st.st_mode) and path.resolve(strict=True) == path
+         and st.st_uid == os.geteuid() and st.st_gid == os.getegid()
+         and stat.S_IMODE(st.st_mode) == 0o700,
+         'BACKUP_PUBLICATION_DIRECTORY')
+
+
+def generation_receipt(path: Path, *, deadline: float) -> dict[str, Any]:
+    """Rehash a canonical legacy or restore-verified published generation."""
+    need(STAMP.fullmatch(path.name) is not None, 'BACKUP_PUBLICATION_GENERATION')
+    publication_directory(path)
+    with pinned_directory(path) as fd:
+        anchor = fd_path(fd)
+        names = {p.name for p in anchor.iterdir()}
+        need(names in (LEGACY_GENERATION_FILES, PUBLISHED_GENERATION_FILES),
+             'BACKUP_PUBLICATION_GENERATION_FILES')
+        receipts = {name: file_receipt(anchor/name, deadline=deadline) for name in names}
+        manifest = json.loads(publication_read(anchor/'manifest.json'))
+        need(manifest['database'] == 'cripta' and manifest['created_at_utc'] == path.name,
+             'BACKUP_PUBLICATION_MANIFEST')
+        archives = LEGACY_ARCHIVES if names == LEGACY_GENERATION_FILES else frozenset(FILES)
+        hashes = {}
+        for line in publication_read(anchor/'SHA256SUMS').decode('ascii').splitlines():
+            match = re.fullmatch(r'([0-9a-f]{64}) [ *]([a-zA-Z0-9_.-]+)', line)
+            need(match is not None, 'BACKUP_PUBLICATION_CHECKSUM_FORMAT')
+            assert match is not None
+            digest, name = match.groups()
+            need(name in archives and name not in hashes, 'BACKUP_PUBLICATION_CHECKSUM_SCOPE')
+            hashes[name] = digest
+        need(hashes == {n: receipts[n]['sha256'] for n in archives},
+             'BACKUP_PUBLICATION_CHECKSUM_DRIFT')
+        if names == PUBLISHED_GENERATION_FILES:
+            candidate = json.loads(publication_read(anchor/'candidate.json'))
+            proof = manifest['restore_evidence']
+            need(manifest['schema_version'] == 2
+                 and candidate['generation'] == proof['generation'] == path.name
+                 and candidate['files'] == proof['archive'] == {
+                     n: receipts[n] for n in archives}
+                 and proof['status'] == 'PUBLICATION_EVIDENCE_VERIFIED'
+                 and proof['publication_authorized'] is False
+                 and proof['rotation_authorized'] is False
+                 and proof['full_server_restore'] is False,
+                 'BACKUP_PUBLICATION_MANIFEST_PROOF')
+        need(directory_matches(path, fd), 'BACKUP_DIRECTORY_DRIFT')
+    return receipts
+
+
+def publication_records(plan: dict) -> dict[str, bytes]:
+    evidence = plan['evidence']
+    return {
+        'manifest.json': publication_json({
+            'schema_version': 2, 'database': 'cripta',
+            'created_at_utc': plan['generation'], 'restore_evidence': evidence}),
+        'SHA256SUMS': ''.join(f"{evidence['archive'][name]['sha256']}  {name}\n"
+                              for name in sorted(FILES)).encode(),
+    }
+
+
+def publication_expected(plan: dict) -> dict:
+    return {**plan['candidate'], **{
+        name: {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest()}
+        for name, raw in publication_records(plan).items()}}
+
+
+def publication_plan(root: Path, candidate: Path, required: list[str], *,
+                     database_raw: bytes, files_raw: bytes,
+                     release: str, request_id: str, request_sha256: str,
+                     started_at: datetime, now: datetime, deadline: float) -> dict:
+    """Prepare durable intent before any visible publication or retirement.
+
+    Only the existing sealed backup job may call this under both locks.
+    The caller must independently authorize the reviewed capture and rollback.
+    """
+    publication_directory(root)
+    need(candidate.parent == root and not publication_exists(root/PUBLICATION_PENDING)
+         and not publication_exists(root/(PUBLICATION_PENDING+'.tmp')),
+         'BACKUP_PUBLICATION_PENDING')
+    proof = publication_evidence(
+        candidate, required, database_raw=database_raw, files_raw=files_raw,
+        release=release, request_id=request_id, request_sha256=request_sha256,
+        started_at=started_at, now=now)
+    stamp = proof['generation']
+    old = sorted(p.name for p in root.iterdir() if STAMP.fullmatch(p.name))
+    need(len(old) == 2 and old[-1] < stamp
+         and not publication_exists(root/('.publication-'+stamp+'.json')),
+         'BACKUP_PUBLICATION_GENERATION_ORDER')
+    previous = {name: generation_receipt(root/name, deadline=deadline) for name in old}
+    core = {name: file_receipt(candidate/name, deadline=deadline)
+            for name in (*FILES, 'candidate.json')}
+    need({name: core[name] for name in FILES} == proof['archive'],
+         'BACKUP_PUBLICATION_CANDIDATE_DRIFT')
+    plan = {'schema_version': 1, 'generation': stamp, 'previous': previous,
+            'candidate': core, 'evidence': proof, 'release': release,
+            'request_id': request_id, 'request_sha256': request_sha256}
+    publication_write(root/PUBLICATION_PENDING, publication_json(plan))
+    return plan
+
+
+def publication_reconcile(root: Path, *, deadline: float) -> dict:
+    """Complete one recorded publication; never capture or restore again.
+
+    First prove the new generation and the retained predecessor independently.
+    Only then unlink exact recorded files of the oldest canonical generation.
+    A crash during retirement leaves a strict subset, which can be reconciled
+    after both survivors are rehashed again. Unexpected files block retirement.
+    """
+    publication_directory(root)
+    pending = root/PUBLICATION_PENDING
+    raw = publication_read(pending)
+    plan = json.loads(raw)
+    stamp = plan['generation']
+    old = sorted(plan['previous'])
+    need(plan['schema_version'] == 1 and len(old) == 2
+         and all(STAMP.fullmatch(name) is not None for name in (*old, stamp))
+         and old[-1] < stamp
+         and plan['evidence']['generation'] == stamp
+         and set(plan['candidate']) == set(FILES) | {'candidate.json'}
+         and all(set(v) in (LEGACY_GENERATION_FILES, PUBLISHED_GENERATION_FILES)
+                 for v in plan['previous'].values()),
+         'BACKUP_PUBLICATION_PLAN_SCOPE')
+    stage, final = root/('.candidate-'+stamp), root/stamp
+    terminal = root/('.publication-'+stamp+'.json')
+    need(not publication_exists(terminal), 'BACKUP_PUBLICATION_TERMINAL_EXISTS')
+    expected = publication_expected(plan)
+    with pinned_directory(root) as root_fd:
+        actual = {p.name for p in root.iterdir() if STAMP.fullmatch(p.name)}
+        need(actual <= set(old) | {stamp} and old[-1] in actual,
+             'BACKUP_PUBLICATION_GENERATION_DRIFT')
+        if not publication_exists(final):
+            need(actual == set(old), 'BACKUP_PUBLICATION_PREDECESSOR_MISSING')
+            for name in old:
+                need(generation_receipt(root/name, deadline=deadline) == plan['previous'][name],
+                     'BACKUP_PUBLICATION_PREDECESSOR_DRIFT')
+            publication_directory(stage)
+            with pinned_directory(stage) as fd:
+                anchor = fd_path(fd)
+                need({p.name for p in anchor.iterdir()} <= set(expected) | {
+                    n+'.tmp' for n in publication_records(plan)},
+                    'BACKUP_PUBLICATION_STAGE_SCOPE')
+                for name, receipt in plan['candidate'].items():
+                    need(file_receipt(anchor/name, deadline=deadline) == receipt,
+                         'BACKUP_PUBLICATION_CANDIDATE_DRIFT')
+                for name, value in publication_records(plan).items():
+                    publication_write(stage/name, value)
+                need({p.name for p in anchor.iterdir()} == set(expected)
+                     and {n: file_receipt(anchor/n, deadline=deadline) for n in expected}
+                     == expected and directory_matches(stage, fd)
+                     and directory_matches(root, root_fd),
+                     'BACKUP_PUBLICATION_STAGE_DRIFT')
+                os.fsync(fd)
+                os.rename(stage.name, final.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                os.fsync(root_fd)
+        need(not publication_exists(stage)
+             and generation_receipt(final, deadline=deadline) == expected
+             and generation_receipt(root/old[-1], deadline=deadline) == plan['previous'][old[-1]],
+             'BACKUP_PUBLICATION_SURVIVOR_DRIFT')
+        # No destructive action before both survivor checks above.
+        retiring = root/old[0]
+        if publication_exists(retiring):
+            publication_directory(retiring)
+            with pinned_directory(retiring) as fd:
+                anchor = fd_path(fd)
+                names = {p.name for p in anchor.iterdir()}
+                recorded = plan['previous'][old[0]]
+                need(names <= set(recorded)
+                     and all(file_receipt(anchor/n, deadline=deadline) == recorded[n]
+                             for n in names)
+                     and directory_matches(retiring, fd)
+                     and directory_matches(root, root_fd),
+                     'BACKUP_PUBLICATION_RETIREMENT_DRIFT')
+                for name in sorted(names):
+                    need(time.monotonic() < deadline, 'BACKUP_RECEIPT_DEADLINE')
+                    os.unlink(name, dir_fd=fd)
+                os.fsync(fd)
+                need(not any(anchor.iterdir()) and directory_matches(retiring, fd),
+                     'BACKUP_PUBLICATION_RETIREMENT_DRIFT')
+                os.rmdir(retiring.name, dir_fd=root_fd)
+                os.fsync(root_fd)
+        need({p.name for p in root.iterdir() if STAMP.fullmatch(p.name)}
+             == {old[-1], stamp} and directory_matches(root, root_fd),
+             'BACKUP_PUBLICATION_FINAL_INVENTORY')
+        # The immutable intent itself becomes the terminal record. Atomic rename
+        # leaves either a recoverable pending transaction or a completed record.
+        need(publication_read(pending) == raw, 'BACKUP_PUBLICATION_RECORD_DRIFT')
+        os.rename(pending.name, terminal.name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
+        os.fsync(root_fd)
+    return {'status': 'PUBLICATION_COMMITTED', 'generation': stamp,
+            'retained': [old[-1], stamp], 'retired': old[0],
+            'full_server_restore': False}
+
+
 def globals_for_fresh_restore(raw: bytes, *, source_bootstrap: tuple[int, str, bool],
                               target_bootstrap: tuple[int, str, bool],
                               target_user_role_count: int) -> bytes:
