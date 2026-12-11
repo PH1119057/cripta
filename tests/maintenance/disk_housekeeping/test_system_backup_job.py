@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -160,6 +161,15 @@ def test_daily_project_current_targets_must_be_present(tmp_path):
         'releases/'+'a'*40)
     with pytest.raises(RuntimeError, match='BACKUP_PROJECT_CURRENT_CLOSURE'):
         B.project_snapshot(tmp_path, [n for n in paths if not n.endswith('a'*40)])
+    link = tmp_path/('srv/cripta/runtime/releases/'+'a'*40)/'dashboard'
+    link.symlink_to('/srv/cripta/dashboard-ui/current/index.html')
+    assert B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)[
+        link.relative_to(tmp_path).as_posix()] == '/srv/cripta/dashboard-ui/current/index.html'
+    link.unlink()
+    link.symlink_to('/srv/cripta/components/obsolete/releases/'+'f'*40)
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_INTERNAL_LINK_COVERAGE'):
+        B.project_internal_links(tmp_path, paths, deadline=time.monotonic()+10)
+
 
 
 @pytest.fixture
@@ -219,7 +229,8 @@ def test_daily_dispatch_binds_one_claim_to_both_restores_and_publication(
     root, dest, backup, policy, previous = daily_job
     value = daily_plan()
     B.publication_write(policy, raw(value))
-    monkeypatch.setattr(J, 'daily_source_snapshot', lambda _: {'projects': {}, 'units': {}})
+    monkeypatch.setattr(J, 'daily_source_snapshot',
+                        lambda *a, **k: {'projects': {}, 'links': {}, 'units': {}})
     monkeypatch.setattr(J, 'previous_archive_bytes', lambda: 100)
     monkeypatch.setattr(J.N, 'source_query', lambda _: b'1000')
     monkeypatch.setattr(J.N, '_filesystem_preflight', lambda *a: None)
