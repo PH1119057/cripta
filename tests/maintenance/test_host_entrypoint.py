@@ -348,3 +348,120 @@ def test_rolling_auth_directory_exact_protected_host_contract(
     assert checked == [Path('/etc')]
     with pytest.raises(ReleaseBlocked, match='AUTH_DIRECTORY'):
         rolling.credential_directory(Path('/tmp'))
+
+
+@pytest.fixture
+def sealed_reclaim_cache(tmp_path, monkeypatch):
+    """Synthetic local baseline, never reads actual host releases."""
+    from operations.maintenance.candidate import REPOSITORY, Component
+    from operations.maintenance.disk_housekeeping import entrypoint as disk
+
+    commit = 'a'*40
+    spec = Component('disk_reclaim', (
+        ('operations/maintenance/one.py', 'one.py'),
+        ('operations/maintenance/two.py', 'two.py'),
+    ), 'workflow', 'job')
+    base = tmp_path/spec.name
+    prior = base/'releases'/commit
+    prior.mkdir(parents=True)
+    source_blobs = {}
+    files = {}
+
+    def write(name, data):
+        p = prior/name
+        p.write_bytes(data)
+        p.chmod(0o444)
+        files[name] = {'sha256': hashlib.sha256(data).hexdigest(), 'mode': 0o444,
+                       'uid': os.geteuid(), 'gid': os.getegid()}
+
+    for source, name in spec.files:
+        data = name.encode()
+        sha = hashlib.sha1(f'blob {len(data)}\0'.encode()+data,
+                           usedforsecurity=False).hexdigest()
+        source_blobs[source] = sha
+        write(name, data)
+    write('SOURCE_PROOF.json', json.dumps({'repository': REPOSITORY,
+          'component': spec.name, 'commit': commit, 'source_blobs': source_blobs}).encode())
+    prior.chmod(0o555)
+    journal = base/'journal.json'
+    journal.write_text(json.dumps({'phase': 'COMMITTED', 'installed': commit,
+                       'manifest': {'commit': commit, 'files': files}}))
+    journal.chmod(0o600)
+    (base/'current').symlink_to('releases/'+commit)
+    monkeypatch.setattr(disk, 'protected_directory', lambda p: None)
+    # Real installed-manifest validation still checks owner, mode, hashes,
+    # hardlinks, symlinks and exact file set. Stub only host-specific root
+    # ancestors for the unprivileged CI fixture.
+    monkeypatch.setattr(disk, 'protected_bytes', lambda p, **kw: p.read_bytes())
+    api = GitHub()
+    api.opener = MagicMock()
+    return disk, spec, api, base, prior, source_blobs
+
+
+def test_reclaim_cache_preserves_remote_checks_and_avoids_blob_reads(sealed_reclaim_cache):
+    from operations.maintenance.candidate import source_files
+
+    disk, spec, api, base, _, shas = sealed_reclaim_cache
+    assert disk.seed_reclaim_blobs(api, base.parent, spec) == 2
+    # Exact new tree is still obtained independently. Only matching blobs
+    # can be reused; the new source bytes use the original API transport.
+    changed = b'new-two'
+    changed_sha = hashlib.sha1(f'blob {len(changed)}\0'.encode()+changed,
+                               usedforsecurity=False).hexdigest()
+    tree = 'b'*40
+    rows = [{'path': p, 'type': 'blob', 'mode': '100644', 'size': len(data), 'sha': sha}
+            for (p, _), data, sha in zip(spec.files, (b'one.py', changed),
+                                       (shas[spec.files[0][0]], changed_sha), strict=True)]
+    response = api.opener.open.return_value.__enter__.return_value
+    response.status = 200
+    response.geturl.side_effect = lambda: api.opener.open.call_args.args[0].full_url
+    import base64
+    response.read.side_effect = [
+        json.dumps({'sha': tree, 'truncated': False, 'tree': rows}).encode(),
+        json.dumps({'sha': changed_sha, 'size': len(changed), 'encoding': 'base64',
+                    'content': base64.b64encode(changed).decode()}).encode(),
+    ]
+    actual = source_files(api, tree, set(dict(spec.files)))
+    assert actual[spec.files[0][0]][1] == b'one.py'
+    assert actual[spec.files[1][0]][1] == changed
+    assert api.opener.open.call_count == 2
+    assert api.opener.open.call_args.args[0].full_url.endswith('/git/blobs/'+changed_sha)
+
+
+@pytest.mark.parametrize('fault', ['digest', 'pointer', 'pending', 'symlink', 'journal'])
+def test_reclaim_cache_refuses_invalid_baseline(sealed_reclaim_cache, fault):
+    disk, spec, api, base, prior, _ = sealed_reclaim_cache
+    if fault == 'digest':
+        target = prior/'two.py'
+        target.chmod(0o644)
+        target.write_bytes(b'bad')
+        target.chmod(0o444)
+    elif fault == 'pointer':
+        (base/'current').unlink()
+        (base/'current').symlink_to('releases/'+'b'*40)
+    elif fault == 'pending':
+        (base/'deployment.pending').touch()
+    elif fault == 'journal':
+        (base/'journal.json').chmod(0o644)
+    else:
+        prior.chmod(0o755)
+        (prior/'two.py').unlink()
+        (prior/'two.py').symlink_to('one.py')
+        prior.chmod(0o555)
+    with pytest.raises(ReleaseBlocked):
+        disk.seed_reclaim_blobs(api, base.parent, spec)
+    assert not api.cache
+    api.opener.open.assert_not_called()
+
+
+def test_reclaim_cache_first_install_and_wrong_component(tmp_path):
+    from operations.maintenance.candidate import Component
+    from operations.maintenance.disk_housekeeping import entrypoint as disk
+
+    api = GitHub()
+    assert disk.seed_reclaim_blobs(api, tmp_path, Component(
+        'disk_reclaim', (), 'workflow', 'job')) == 0
+    with pytest.raises(ReleaseBlocked, match='BLOB_CACHE_COMPONENT'):
+        disk.seed_reclaim_blobs(api, tmp_path, Component(
+            'system_backup', (), 'workflow', 'job'))
+    assert not api.cache
