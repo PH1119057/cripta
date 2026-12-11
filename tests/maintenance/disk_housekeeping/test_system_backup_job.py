@@ -172,6 +172,33 @@ def test_daily_project_current_targets_must_be_present(tmp_path):
 
 
 
+
+def test_daily_loaded_unit_configuration_coverage(monkeypatch):
+    value = daily_plan()
+    unit = 'cripta-gateway-prearm@evidence.service'
+    template = 'etc/systemd/system/cripta-gateway-prearm@.service'
+
+    class Manager:
+        def run(self, *args):
+            assert args[0] == 'list-units'
+            return unit+' loaded inactive dead fixture'
+
+        def show(self, name, properties):
+            assert name == unit
+            return {'LoadState': 'loaded', 'WorkingDirectory': '',
+                    'FragmentPath': '/'+template, 'DropInPaths': ''}
+
+    monkeypatch.setattr(J, 'Systemctl', Manager)
+    monkeypatch.setattr(B, 'project_snapshot', lambda *a: {})
+    monkeypatch.setattr(B, 'project_internal_links', lambda *a, **k: {})
+    monkeypatch.setattr(J.N, 'preflight_inventory', lambda *a: 0)
+    with pytest.raises(RuntimeError, match='BACKUP_DAILY_UNIT_CONFIG_COVERAGE'):
+        J.daily_source_snapshot(value, deadline=time.monotonic()+10)
+    value['configuration_paths'].append(template)
+    snapshot = J.daily_source_snapshot(value, deadline=time.monotonic()+10)
+    assert list(snapshot['units']) == [unit]
+
+
 @pytest.fixture
 def daily_job(job_fixture, tmp_path, monkeypatch):
     root, dest, _, _ = job_fixture
