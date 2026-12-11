@@ -5663,12 +5663,28 @@ def _native_early_route(
     cut = failures[0]
     tail = phases[cut+1:]
     rollback = ["COMPONENT_FAILURE_RECONCILED", *prefix("ROLLBACK_")]
-    # An earlier running candidate is not a sealed rollback stop snapshot.
-    # Resume rollback only after the exact epoch STOP intent, with stopped
-    # writer/GAP evidence independently checked by the caller.
-    if len(tail) < 5 or tail != rollback[:len(tail)]:
+    if len(tail) < 2 or tail[:2] != rollback[:2]:
+        return None
+    snapshot = events[cut+2].get("rollback_snapshot")
+    if isinstance(snapshot, dict) and snapshot.get("kind") == "STOPPED":
+        # Reuse the exact forward terminal GAP when failure occurred before
+        # START. Rollback does not issue another STOP against this predecessor.
+        reused = [*rollback[:2], "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT"]
+        if tail != reused[:len(tail)]:
+            return None
+        _need(7 <= cut <= len(forward) and phases[:cut] == forward[:cut],
+              "SUCCESSOR_NATIVE_EARLY_ROLLBACK_HISTORY")
+        return False, events[cut+2:]
+    if tail != rollback[:len(tail)]:
         return None
     new, _, _, _, first = _native_resume_epoch(events[:cut], baseline=baseline, commit=commit)
+    if isinstance(snapshot, dict) and snapshot.get("kind") == "RUNNING":
+        _need(new, "SUCCESSOR_NATIVE_EARLY_ROLLBACK_HISTORY")
+        return False, events[cut+2:]
+    # Older staged journals lack a rollback snapshot. Only their exact
+    # recorded stopped epoch may be reconciled, never a missing STOP.
+    if len(tail) < 5:
+        return None
     _need(new and first is not None, "SUCCESSOR_NATIVE_EARLY_ROLLBACK_HISTORY")
     return False, events[cut+2:]
 
@@ -5683,6 +5699,7 @@ def _native_continue_early(
     switch: Callable[[], None], reload_needed: Callable[[], bool],
     reload: Callable[[], None], verify_manager: Callable[[], None],
     start: Callable[[], None], record: Callable[..., None],
+    initial_binding: bytes | None = None,
 ) -> None:
     """Continue only unissued actions; physical readback resolves recorded ones."""
     prefix = "DEPLOY_" if new else "ROLLBACK_"
@@ -5695,7 +5712,7 @@ def _native_continue_early(
 
     guard()
     if stop_intent not in saved:
-        _need(new and read_binding() == other, "SUCCESSOR_NATIVE_EARLY_PRESTOP_BINDING")
+        _need(read_binding() == other, "SUCCESSOR_NATIVE_EARLY_PRESTOP_BINDING")
         running()
         if drained not in saved:
             # An active timer with a recorded STOP intent is an unknown
@@ -5731,7 +5748,8 @@ def _native_continue_early(
     _need(disk in (chosen, other), "SUCCESSOR_NATIVE_EARLY_BINDING_DRIFT")
     binding, reload_phase = prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"
     if binding not in saved:
-        _need(disk == other, "SUCCESSOR_NATIVE_EARLY_UNRECORDED_BINDING")
+        _need(disk == (other if initial_binding is None else initial_binding),
+              "SUCCESSOR_NATIVE_EARLY_UNRECORDED_BINDING")
         record(binding)
     if reload_phase not in saved:
         if disk != chosen:
@@ -5767,6 +5785,53 @@ def _resume_native_early(
           "SUCCESSOR_NATIVE_EARLY_SCOPE")
     selected, other = (candidate, prior) if new else (prior, candidate)
     stopped_commit = baseline if new else commit
+    expected_process = proof["prior_process"] if new else None
+    expected_epoch = proof["prior_epoch"] if new else None
+    initial_binding: bytes | None = None
+    reused_stop = False
+    if not new:
+        cut = next(i for i, row in enumerate(events)
+                   if row["phase"].startswith("COMPONENT_FAILURE_CAUSE:"))
+        forward = events[:cut]
+        snapshot = rows[0].get("rollback_snapshot")
+        if isinstance(snapshot, dict) and snapshot.get("kind") == "STOPPED":
+            _need(set(snapshot) == {"kind", "binding_sha256", "epoch", "ended"},
+                  "SUCCESSOR_NATIVE_EARLY_ROLLBACK_SNAPSHOT")
+            matching = [raw for raw in (prior, candidate)
+                        if dep.digest(raw) == snapshot["binding_sha256"]]
+            _need(len(matching) == 1, "SUCCESSOR_NATIVE_EARLY_ROLLBACK_BINDING")
+            initial_binding = matching[0]
+            history = [row for row in forward if row["phase"] in _NATIVE_EARLY_ACTIONS]
+            _need([row["phase"] for row in history] == list(_NATIVE_EARLY_ACTIONS)
+                  and history[-1]["epoch"] == snapshot["epoch"]
+                  and history[-1]["ended"] == snapshot["ended"],
+                  "SUCCESSOR_NATIVE_EARLY_ROLLBACK_GAP")
+            # Local view only: original STOP/GAP rows retain their exact
+            # physical meaning and are not appended to the rollback journal.
+            rows = [rows[0], *history, *rows[1:]]
+            reused_stop = True
+            stopped_commit = baseline
+            expected_epoch = proof["prior_epoch"]
+        elif isinstance(snapshot, dict) and snapshot.get("kind") == "RUNNING":
+            _need(set(snapshot) == {"kind", "binding_sha256", "process", "epoch"}
+                  and snapshot["binding_sha256"] == dep.digest(candidate),
+                  "SUCCESSOR_NATIVE_EARLY_ROLLBACK_SNAPSHOT")
+            expected_process, expected_epoch = snapshot["process"], snapshot["epoch"]
+            _need(isinstance(expected_process, dict) and type(expected_process.get("pid")) is int
+                  and expected_process["pid"] > 0
+                  and expected_process["pid"] != proof["prior_process"]["pid"]
+                  and expected_process.get("commit") == commit,
+                  "SUCCESSOR_NATIVE_EARLY_ROLLBACK_PROCESS")
+            _, terminal, ended, _, first = _native_resume_epoch(
+                forward, baseline=baseline, commit=commit,
+            )
+            _need(expected_epoch["session"] != terminal["session"]
+                  and expected_epoch["opened"] >= _native_time(ended)
+                  and expected_epoch["publication"]["id"] > terminal["publication"]["id"]
+                  and expected_epoch["publication"]["commit"] == commit,
+                  "SUCCESSOR_NATIVE_EARLY_ROLLBACK_EPOCH")
+            if first is not None:
+                _native_progress(first, expected_epoch)
 
     def record(phase: str, **fields: Any) -> None:
         host._record(journal, phase, **fields)
@@ -5788,14 +5853,15 @@ def _resume_native_early(
 
     def running() -> tuple[dict[str, Any], dict[str, Any]]:
         guard()
-        _need(new and binding() == prior, "SUCCESSOR_NATIVE_EARLY_RUNNING_SCOPE")
-        identity = loaded_binding(False)
-        _need(identity == proof["prior_process"], "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
-        before = proof["prior_epoch"]
-        epoch = _native_sample(_native_db(dependency), commit=baseline, now=time.time(),
-                               session=before["session"])
-        _native_progress(before, epoch)
-        _need(loaded_binding(False) == identity, "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
+        _need(expected_process is not None and expected_epoch is not None and binding() == other,
+              "SUCCESSOR_NATIVE_EARLY_RUNNING_SCOPE")
+        identity = loaded_binding(not new)
+        _need(identity == expected_process, "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
+        assert expected_epoch is not None
+        epoch = _native_sample(_native_db(dependency), commit=stopped_commit, now=time.time(),
+                               session=expected_epoch["session"])
+        _native_progress(expected_epoch, epoch)
+        _need(loaded_binding(not new) == identity, "SUCCESSOR_NATIVE_EARLY_PROCESS_DRIFT")
         return identity, epoch
 
     def verify_drained() -> None:
@@ -5821,11 +5887,14 @@ def _resume_native_early(
         intent = stop_rows[0]
         _need(isinstance(intent.get("process"), str) and intent["process"].isdigit()
               and int(intent["process"]) > 0
-              and (int(intent["process"]) == proof["prior_process"]["pid"]) is new
+              and (int(intent["process"]) == proof["prior_process"]["pid"]) is (new or reused_stop)
               and intent["epoch"]["publication"]["commit"] == stopped_commit,
               "SUCCESSOR_NATIVE_EARLY_STOP_IDENTITY")
-        if new:
-            _native_progress(proof["prior_epoch"], intent["epoch"])
+        if expected_process is not None:
+            _need(int(intent["process"]) == expected_process["pid"],
+                  "SUCCESSOR_NATIVE_EARLY_STOP_IDENTITY")
+        if expected_epoch is not None:
+            _native_progress(expected_epoch, intent["epoch"])
         else:
             cut = next(i for i, row in enumerate(events)
                        if row["phase"].startswith("COMPONENT_FAILURE_CAUSE:"))
@@ -5907,6 +5976,7 @@ def _resume_native_early(
         switch=lambda: io.switch(to_candidate=new), reload_needed=reload_needed,
         reload=io.reload, verify_manager=verify_manager,
         start=lambda: io.start_owned(candidate=new), record=record,
+        initial_binding=initial_binding,
     )
 
 
@@ -6202,6 +6272,8 @@ def _bind_native_dependency_locked(
     current: dict[str, Any] | None = None
     stop_attempted = False
     start_pending = False
+    started_identity: dict[str, Any] | None = None
+    rollback_snapshot: dict[str, Any] | None = None
     stopped_commit = baseline
 
     def check_loaded(unit: str, new: bool) -> None:
@@ -6211,6 +6283,10 @@ def _bind_native_dependency_locked(
     def before_stop() -> None:
         nonlocal before, terminal, terminal_ended, first, current, stop_attempted, stopped_commit
         fields = host._unit(_NATIVE_UNIT)
+        if successor is not None and fields["ActiveState"] == "active":
+            expected = identity if rollback_snapshot is None else rollback_snapshot["process"]
+            _need(loaded_binding(rollback_snapshot is not None) == expected,
+                  "SUCCESSOR_NATIVE_STOP_PROCESS_DRIFT")
         expected_active = (True if successor is not None and fields["ActiveState"] == "active"
                            else None)
         _native_retention_drain(record, deadline=time.monotonic() + timing.startup_seconds,
@@ -6225,10 +6301,17 @@ def _bind_native_dependency_locked(
         if successor is not None:
             _need(str(observed["pid"]) == fields["MainPID"]
                   and (stop_attempted or observed == identity), "SUCCESSOR_NATIVE_STOP_PROCESS_DRIFT")
+            if rollback_snapshot is not None:
+                _need(rollback_snapshot["kind"] == "RUNNING"
+                      and observed == rollback_snapshot["process"]
+                      and dep.digest(disk) == rollback_snapshot["binding_sha256"],
+                      "SUCCESSOR_NATIVE_ROLLBACK_PROCESS_DRIFT")
         stopped_commit = commit if disk == candidate else baseline
         before = _native_sample(_native_db(dependency), commit=stopped_commit, now=time.time())
         if not stop_attempted:
             _native_progress(initial, before)
+        if rollback_snapshot is not None:
+            _native_progress(rollback_snapshot["epoch"], before)
         terminal = first = current = None
         terminal_ended = ""
         record("NATIVE_EPOCH_STOP_INTENT", epoch=before, process=fields["MainPID"])
@@ -6327,13 +6410,19 @@ def _bind_native_dependency_locked(
             # A proven stopped predecessor does not require a second STOP.
             if successor is not None and self._state(_NATIVE_UNIT)["ActiveState"] == "inactive":
                 self.prove_stopped()
+                if rollback_snapshot is not None:
+                    _need(rollback_snapshot["kind"] == "STOPPED"
+                          and dep.digest(_unit_file(owner.unit_path)) ==
+                          rollback_snapshot["binding_sha256"], "SUCCESSOR_NATIVE_ROLLBACK_STOP_DRIFT")
                 return
             super().stop_owned()
 
         def start_owned(self, *, candidate: bool) -> None:
-            nonlocal start_pending
+            nonlocal start_pending, started_identity
             start_pending = True
             super().start_owned(candidate=candidate)
+            if successor is not None:
+                started_identity = loaded_binding(candidate)
             start_pending = False
 
         def reconcile(self) -> bool:
@@ -6395,6 +6484,43 @@ def _bind_native_dependency_locked(
         raise RuntimeError("BIND_NATIVE_STABILITY_TIMEOUT")
 
     def phase_record(phase: str) -> None:
+        nonlocal rollback_snapshot
+        if successor is not None and phase == "ROLLBACK_STOP_INTENT":
+            source_check()
+            host._verify_rollback_checkpoint(backup, proof, bindings)
+            verify_artifacts()
+            neighbors_check(neighbors)
+            disk = _unit_file(owner.unit_path)
+            _need(disk in (prior, candidate), "SUCCESSOR_NATIVE_ROLLBACK_BINDING")
+            fields = host._unit(_NATIVE_UNIT)
+            if fields["ActiveState"] == "active":
+                _need(disk == candidate and started_identity is not None
+                      and loaded_binding(True) == started_identity and terminal is not None,
+                      "SUCCESSOR_NATIVE_ROLLBACK_PROCESS_DRIFT")
+                _native_retention_restored()
+                assert terminal is not None
+                if first is None:
+                    epoch = _native_successor(
+                        _native_db(dependency, terminal["session"]), terminal,
+                        commit=commit, prior_commit=stopped_commit, now=time.time(),
+                    )
+                else:
+                    epoch = _native_sample(_native_db(dependency), commit=commit, now=time.time(),
+                                           session=first["session"])
+                    _native_progress(first, epoch)
+                _need(loaded_binding(True) == started_identity,
+                      "SUCCESSOR_NATIVE_ROLLBACK_PROCESS_DRIFT")
+                rollback_snapshot = {"kind": "RUNNING", "binding_sha256": dep.digest(disk),
+                                     "process": started_identity, "epoch": epoch}
+            else:
+                _need(fields["ActiveState"] == "inactive" and fields["SubState"] == "dead"
+                      and fields["MainPID"] == "0" and terminal is not None and not start_pending
+                      and started_identity is None, "SUCCESSOR_NATIVE_ROLLBACK_STOP_UNKNOWN")
+                stopped()
+                rollback_snapshot = {"kind": "STOPPED", "binding_sha256": dep.digest(disk),
+                                     "epoch": terminal, "ended": terminal_ended}
+            record(phase, rollback_snapshot=rollback_snapshot)
+            return
         record(phase, **({
             "dependency_digest": dependency.name,
             "source_commit": commit if phase == "COMPONENT_RUNTIME_ACCEPTED" else baseline,

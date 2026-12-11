@@ -3632,6 +3632,7 @@ def test_native_early_route_accepts_only_exact_forward_prefix(count):
     ) is None
 
 
+@pytest.mark.parametrize("new", [True, False])
 @pytest.mark.parametrize("case", [
     "before_timer", "timer_stopped", "timer_drained", "source_stopped",
     "gap_proven", "binding_intent_old", "binding_intent_new",
@@ -3639,8 +3640,8 @@ def test_native_early_route_accepts_only_exact_forward_prefix(count):
     "stop_unknown", "unrecorded_stop", "gap_drift", "unrecorded_binding",
     "wrong_reload_binding", "manager_drift", "guard_denied", "stop_exception",
 ])
-def test_native_early_reconciliation(case):
-    prefix = "DEPLOY_"
+def test_native_early_reconciliation(case, new):
+    prefix = "DEPLOY_" if new else "ROLLBACK_"
     timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
     phases = [prefix + "STOP_INTENT", timer_intent, drained, stop_intent, gap,
               prefix + "BINDING_INTENT", prefix + "RELOAD_INTENT"]
@@ -3730,7 +3731,7 @@ def test_native_early_reconciliation(case):
 
     def run():
         stage._native_continue_early(
-            rows, new=True, guard=guard, running=running,
+            rows, new=new, guard=guard, running=running,
             timer_active=lambda: active_timer, drain=drain, verify_drained=verify_drained,
             stop=stop, prove_gap=prove_gap, read_binding=lambda: disk, chosen=b"new",
             other=b"old", switch=switch, reload_needed=lambda: stale, reload=reload,
@@ -3801,3 +3802,181 @@ def test_native_early_rollback_from_recorded_stopped_epoch():
         record=lambda phase, **fields: records.append(phase),
     )
     assert records == ["ROLLBACK_START_INTENT"] and calls == ["start"]
+
+def _native_rollback_forward_events():
+    baseline, commit = "a" * 40, "b" * 40
+    row = _native_sample_row()
+    now = stage._native_time("2026-12-07T14:00:21+00:00")
+    epoch = stage._native_sample(row, commit=baseline, now=now)
+    ended = "2026-12-07T14:00:21+00:00"
+    events = [
+        {"phase": "ADMISSION"}, {"phase": "COMPONENT_PREPARED"},
+        {"phase": "DEPLOY_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_TIMER_STOP_INTENT"},
+        {"phase": "NATIVE_RETENTION_DRAINED"},
+        {"phase": "NATIVE_EPOCH_STOP_INTENT", "epoch": epoch, "process": "100"},
+        {"phase": "NATIVE_TERMINAL_GAP_PROVEN", "epoch": epoch, "ended": ended},
+        {"phase": "DEPLOY_BINDING_INTENT"}, {"phase": "DEPLOY_RELOAD_INTENT"},
+    ]
+    return baseline, commit, epoch, ended, events
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_native_rollback_reuses_forward_gap_route(count):
+    baseline, commit, epoch, ended, events = _native_rollback_forward_events()
+    snapshot = {"kind": "STOPPED", "epoch": epoch, "ended": ended,
+                "binding_sha256": stage.dep.digest(b"prior")}
+    tail = [
+        {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": snapshot},
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    events.extend([{"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"}, *tail[:count]])
+    assert stage._native_early_route(events, baseline=baseline, commit=commit) == (
+        False, tail[:count],
+    )
+    if count == 3:
+        assert stage._native_early_route(
+            events + [{"phase": "ROLLBACK_START_INTENT"}], baseline=baseline, commit=commit,
+        ) is None
+        assert stage._native_resume_epoch(
+            events + [{"phase": "ROLLBACK_START_INTENT"}], baseline=baseline, commit=commit,
+        )[:4] == (False, epoch, ended, baseline)
+
+
+@pytest.mark.parametrize("count", range(1, 8))
+def test_native_running_rollback_route_starts_before_timer_stop(count):
+    baseline, commit, _, _, events = _native_rollback_forward_events()
+    events.extend([{"phase": "DEPLOY_START_INTENT"},
+                   {"phase": "DEPLOY_IDENTITY_VERIFIED"},
+                   {"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"}])
+    tail = [
+        {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": {"kind": "RUNNING"}},
+        *({"phase": p} for p in stage._NATIVE_EARLY_ACTIONS),
+        {"phase": "ROLLBACK_BINDING_INTENT"}, {"phase": "ROLLBACK_RELOAD_INTENT"},
+    ]
+    assert stage._native_early_route(
+        events + tail[:count], baseline=baseline, commit=commit,
+    ) == (False, tail[:count])
+
+
+@pytest.mark.parametrize("initial", [b"prior", b"candidate"])
+def test_native_reused_stop_rollback_uses_exact_initial_binding(initial):
+    timer_intent, drained, stop_intent, gap = stage._NATIVE_EARLY_ACTIONS
+    rows = [
+        {"phase": "ROLLBACK_STOP_INTENT"}, {"phase": timer_intent}, {"phase": drained},
+        {"phase": stop_intent, "epoch": {"session": "old"}},
+        {"phase": gap, "epoch": {"session": "old"}, "ended": "ended"},
+    ]
+    disk, calls = initial, []
+
+    def forbidden(*args):
+        pytest.fail("prior physical STOP must not be repeated")
+
+    def switch():
+        nonlocal disk
+        calls.append("binding")
+        disk = b"prior"
+
+    stage._native_continue_early(
+        rows, new=False, guard=lambda: None, running=forbidden, timer_active=forbidden,
+        drain=forbidden, verify_drained=lambda: None, stop=forbidden,
+        prove_gap=lambda epoch: (epoch, "ended"), read_binding=lambda: disk,
+        chosen=b"prior", other=b"candidate", initial_binding=initial, switch=switch,
+        reload_needed=lambda: False, reload=forbidden, verify_manager=lambda: None,
+        start=lambda: calls.append("start"), record=lambda *a, **k: None,
+    )
+    assert calls == (["binding"] if initial == b"candidate" else []) + ["start"]
+
+
+@pytest.mark.parametrize("drift", ["none", "foreign_binding", "active_writer", "foreign_epoch"])
+def test_native_reused_stop_rollback_adapter(monkeypatch, tmp_path, drift):
+    import component_release_runtime as runtime
+
+    boot = stage.Path("/proc/sys/kernel/random/boot_id")
+    if not boot.exists():
+        pytest.skip("Linux boot identity")
+    baseline, commit, epoch, ended, events = _native_rollback_forward_events()
+    prior = b"[Service]\nWorkingDirectory=/prior\nExecStart=/bin/python /prior/source.py\n"
+    candidate = prior.replace(b"/prior", b"/candidate")
+    snapshot = {"kind": "STOPPED", "epoch": epoch, "ended": ended,
+                "binding_sha256": stage.dep.digest(prior)}
+    events.extend([{"phase": "COMPONENT_FAILURE_CAUSE:RuntimeError"},
+                   {"phase": "COMPONENT_FAILURE_RECONCILED"},
+                   {"phase": "ROLLBACK_STOP_INTENT", "rollback_snapshot": snapshot}])
+    route = stage._native_early_route(events, baseline=baseline, commit=commit)
+    assert route is not None
+    new, rows = route
+    owner = stage.BindingOwner("MARKET_SOURCE", stage._NATIVE_UNIT, "market_source",
+                               stage._NATIVE_ENTRY, "", None)
+    timing = Mock()
+    timing.receipt.return_value = {"test": True}
+    proof = {
+        "native_early_protocol": 1, "migrations": "NONE",
+        "neighbors": {"neighbor.service": {"identity": "unchanged"}},
+        "timing": timing.receipt(), "prior_process": {"pid": 100}, "prior_epoch": epoch,
+        "boot_id": boot.read_text().strip(),
+    }
+    source, timer, job = _native_retention_fields()
+    timer = {**timer, "ActiveState": "inactive", "SubState": "dead"}
+    row = _native_sample_row()
+    db = {
+        "active_count": 0, "locks": int(drift == "active_writer"), "active": None,
+        "previous": {**row["active"], "state": "GAP", "ended": ended},
+        "previous_cursors": row["cursors"], "previous_publication": row["publication"],
+    }
+    if drift == "foreign_epoch":
+        db["previous"]["session"] = "2" * 32
+    monkeypatch.setattr(stage, "_next_monitor_neighbors", lambda owner: ("neighbor.service",))
+    monkeypatch.setattr(host, "_neighbor_unit", lambda unit: proof["neighbors"][unit])
+    monkeypatch.setattr(stage, "_native_retention_read", lambda: (source, timer, job))
+    monkeypatch.setattr(stage, "_native_db", lambda *a, **k: db)
+    monkeypatch.setattr(stage, "_unit_file", lambda path: b"foreign" if drift == "foreign_binding" else prior)
+    monkeypatch.setattr(host, "_unit", lambda unit: {
+        "ActiveState": "inactive", "SubState": "dead", "MainPID": "0",
+        "FragmentPath": str(owner.unit_path), "DropInPaths": "",
+        "WorkingDirectory": "/prior",
+        "ExecStart": "{ path=/bin/python ; argv[]=/bin/python /prior/source.py ; ignore_errors=no ; }",
+    })
+    commands = []
+
+    def ctl(*args):
+        commands.append(args)
+        if args[0] == "list-jobs":
+            return ""
+        if args[-1] == "--value":
+            return "no"
+        if args[-1] == "LoadState":
+            return "User=cripta\nGroup=cripta\nLoadState=loaded\n"
+        pytest.fail("unexpected systemd command")
+
+    monkeypatch.setattr(host, "_ctl", ctl)
+    monkeypatch.setattr(host, "_record", Mock())
+    io = Mock()
+    monkeypatch.setattr(runtime, "FullUnitComponentBindings", Mock(return_value=io))
+    loaded = Mock(return_value={"pid": 101})
+    checkpoint = Mock()
+
+    def run():
+        stage._resume_native_early(
+            events=events, proof=proof, new=new, rows=rows, baseline=baseline, commit=commit,
+            dependency=tmp_path, prior=prior, candidate=candidate, owner=owner,
+            loaded_binding=loaded, verify_checkpoint=checkpoint,
+            journal=tmp_path / "journal", timing=timing,
+        )
+
+    if drift != "none":
+        with pytest.raises(RuntimeError):
+            run()
+        io.start_owned.assert_not_called()
+        io.switch.assert_not_called()
+        return
+    run()
+    io.start_owned.assert_called_once_with(candidate=False)
+    io.switch.assert_not_called()
+    io.reload.assert_not_called()
+    assert [row["phase"] for row in events[-3:]] == [
+        "ROLLBACK_BINDING_INTENT", "ROLLBACK_RELOAD_INTENT", "ROLLBACK_START_INTENT",
+    ]
+    assert all(call[0] in ("list-jobs", "show") for call in commands)
