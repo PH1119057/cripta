@@ -154,6 +154,10 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and m.selection_kind == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
+        or (m.component in ("MARKET_SOURCE", "PRIVATE_RUNTIME", "GATEWAY")
+            and m.selection_kind in ("SPECIAL_SUCCESSOR_ACCEPTED", "SPECIAL_SUCCESSOR_ROLLBACK")
+            and isinstance(m.selection_journal_sha256, str)
+            and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or (m.selection_kind in ("FILE_SUCCESSOR_ACCEPTED", "FILE_SUCCESSOR_ROLLBACK")
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
@@ -1831,6 +1835,217 @@ def _file_successor_artifact(
                           selected.journal_digest)
 
 
+@dataclass(frozen=True, slots=True)
+class AcceptedSpecialSuccessor:
+    key: str
+    journal_digest: str
+    main: str
+    selection: dict[str, Any]
+    prepared: bytes
+    plan: dict[str, Any]
+    header: dict[str, Any]
+    terminal: dict[str, Any]
+    accepted_at: datetime
+    rollback: bool
+
+
+def special_successor_selection(
+    stage: Any, key: str, raw: bytes, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> AcceptedSpecialSuccessor | None:
+    """Only new fixed special-owner terminal journals with exact process evidence."""
+    need(_DIGEST.fullmatch(key) is not None and 0 < len(raw) <= _MAX_JOURNAL
+         and raw.endswith(b"\n"), "SPECIAL_SUCCESSOR_JOURNAL")
+    rows = [json.loads(line) for line in raw.splitlines()]
+    need(bool(rows) and all(isinstance(row, dict) for row in rows), "SPECIAL_SUCCESSOR_ROWS")
+    first, last = rows[0], rows[-1]
+    if first.get("phase") != "ADMISSION" or "registry_processes" not in last:
+        return None
+    main = first.get("reviewed_main")
+    need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and first.get("request_sha256") == key
+         and isinstance(first.get("manifest_sha256"), str)
+         and _DIGEST.fullmatch(first["manifest_sha256"]) is not None,
+         "SPECIAL_SUCCESSOR_ADMISSION")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    activation = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(activation) == key, "SPECIAL_SUCCESSOR_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        activation, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    component = plan["component"]
+    need(component in ("MARKET_SOURCE", "PRIVATE_RUNTIME", "GATEWAY"),
+         "SPECIAL_SUCCESSOR_COMPONENT")
+    rollback = last.get("phase") == "COMPONENT_ROLLBACK_VERIFIED"
+    commit = plan["baseline_commit"] if rollback else plan["source_commit"]
+    prefix = "ROLLBACK_" if rollback else "DEPLOY_"
+    phases = [row.get("phase") for row in rows]
+    need(last.get("phase") in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED")
+         and phases.count(last["phase"]) == 1
+         and all(phases.count(prefix + phase) == 1 for phase in (
+             "START_INTENT", "IDENTITY_VERIFIED", "SCOPE_VERIFIED",
+         )) and last.get("source_commit") == commit
+         and last.get("dependency_digest") == plan["dependency_digest"]
+         and last.get("neighbors_unchanged") is True, "SPECIAL_SUCCESSOR_TERMINAL")
+    _, units = stage.registered_component_scope()[component]
+    processes = last["registry_processes"]
+    need(isinstance(processes, dict) and set(processes) == set(units)
+         and all(isinstance(row, dict) and type(row.get("pid")) is int and row["pid"] > 0
+                 and isinstance(row.get("ticks"), str) and row["ticks"].isdigit()
+                 and row.get("restarts") == "0" for row in processes.values()),
+         "SPECIAL_SUCCESSOR_PROCESSES")
+    stamp = datetime.fromisoformat(last["at"])
+    need(stamp.utcoffset() is not None, "SPECIAL_SUCCESSOR_CLOCK")
+    return AcceptedSpecialSuccessor(key, digest(raw), main, selection, prepared,
+                                    plan, first, last, stamp, rollback)
+
+
+def _special_successor_history(
+    stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
+    before: Mapping[str, dict[str, str]], reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, AcceptedSpecialSuccessor]:
+    paths = tuple(islice(state_root.glob("successor-activation-*.jsonl"), _MAX_JOURNALS + 1))
+    need(len(paths) <= _MAX_JOURNALS, "SPECIAL_SUCCESSOR_HISTORY_BOUNDS")
+    result = {}
+    for path in paths:
+        key = path.name.removeprefix("successor-activation-").removesuffix(".jsonl")
+        if _DIGEST.fullmatch(key) is None:
+            continue
+        raw = _protected_read(path)
+        last = json.loads(raw.splitlines()[-1])
+        if "registry_processes" not in last or (
+            last.get("source_commit"), last.get("dependency_digest"),
+        ) not in expected.values():
+            continue
+        selected = special_successor_selection(
+            stage, key, raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+        if selected is None:
+            continue
+        component = selected.plan["component"]
+        if expected.get(component) != (last["source_commit"], last["dependency_digest"]):
+            continue
+        if any(before[unit]["MainPID"] != str(row["pid"])
+               for unit, row in last["registry_processes"].items()):
+            continue
+        need(component not in result, "SPECIAL_SUCCESSOR_HISTORY_AMBIGUOUS")
+        result[component] = selected
+    return result
+
+
+def _special_successor_artifact(
+    stage: Any, selected: AcceptedSpecialSuccessor, dependency: Path,
+    state_root: Path, backup_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes],
+) -> PhysicalMember:
+    from component_release_host import _verify_rollback_checkpoint
+    from component_release_runtime import SystemdComponentBindings
+
+    plan = selected.plan
+    component = plan["component"]
+    prefix = "prior" if selected.rollback else "candidate"
+    name, units = stage.registered_component_scope()[component]
+    root = stage._COMPONENTS / name / "releases" / selected.terminal["source_commit"]
+    kwargs = dict(reviewed_main=selected.main, git_bytes=git_bytes,
+                  state_root=state_root, backup_root=backup_root, dependency=dependency)
+    backup = backup_root / ("successor-activation-" + selected.key)
+    proof = _protected_read(backup / "manifest.json")
+    meta = json.loads(proof)
+    need(digest(proof) == selected.header["manifest_sha256"]
+         and meta["request_sha256"] == selected.key and meta["reviewed_main"] == selected.main
+         and meta["source_commit"] == plan["source_commit"]
+         and meta["prior_commit"] == plan["baseline_commit"]
+         and meta["dependency_digest"] == dependency.name, "SPECIAL_SUCCESSOR_CHECKPOINT")
+    receipt = _protected_read(state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096)
+    prepared = json.loads(receipt)
+    prior_pids = None
+    identities = {}
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    cohort = root.name
+    if component == "MARKET_SOURCE":
+        package = stage._native_successor_inputs(plan, **kwargs)
+        package.verify_prior()
+        stage._sealed_successor_files(package.root, package.files)
+        manifest = package.manifest
+        actual = package.prior_manifest if selected.rollback else manifest
+        unit = package.candidate_unit
+        bindings = {"prior.service": package.prior_unit, "candidate.service": unit}
+        need(meta["artifact_sha256"] == digest(manifest)
+             and stage._unit_file(Path("/etc/systemd/system") / units[0])
+             == bindings[prefix + ".service"], "SPECIAL_SUCCESSOR_NATIVE_BINDING")
+        stage._native_retention_restored()
+        identities[units[0]] = stage._native_loaded(root, dependency, root.name, candidate=True)
+        entry, paths = stage._NATIVE_ENTRY, f"{root}/src:{root}:{site}"
+    elif component == "PRIVATE_RUNTIME":
+        package = stage._private_successor_inputs(plan, **kwargs)
+        package.verify_prior()
+        stage._sealed_successor_files(package.root, package.files)
+        manifest = package.manifest
+        actual = package.prior_manifest if selected.rollback else manifest
+        unit = stage._private_pair_bytes(package.candidate)
+        bindings = {u + ".prior": package.previous[u] for u in units}
+        bindings.update({u + ".candidate": package.candidate[u] for u in units})
+        prior_pids = prepared["prior_pids"]
+        need(meta["source_manifest_sha256"] == digest(manifest)
+             and _protected_read(root.parent.parent / "COMPONENT_INSTALLED_COMMIT")
+             == (root.name + "\n").encode("ascii")
+             and stage._private_member_configs() == meta["member_configs"],
+             "SPECIAL_SUCCESSOR_PRIVATE_CHECKPOINT")
+        for u in units:
+            need(SystemdComponentBindings._read(SystemdComponentBindings._path(u))
+                 == bindings[u + "." + prefix], "SPECIAL_SUCCESSOR_PRIVATE_BINDING")
+            identities[u] = stage._private_dependency_loaded(u, root, root.name, dependency,
+                                                             candidate=True)
+        entry, paths = stage._TRADING_PRIVATE, stage._private_dependency_pythonpath(root, dependency)
+    else:
+        gateway = _verified_adapter(stage, "component_dependency_gateway",
+                                    stage._load_gateway_dependency, reviewed_main,
+                                    git_bytes, state_root)
+        package = gateway.successor_inputs(selected.prepared, allow_stage=False, **kwargs)
+        package.verify_prior()
+        manifest = package.manifest
+        actual = (_protected_read(package.old / gateway._MANIFEST)
+                  if selected.rollback else manifest)
+        bindings = package.bindings
+        unit = bindings["candidate.service"]
+        gid = grp.getgrnam("cripta").gr_gid
+        chosen = {key: bindings[prefix + "." + key] for key in ("service", "prearm", "deploy")}
+        need(meta["manifest_sha256"] == digest(manifest)
+             and gateway._gateway_read_members(gid) == chosen, "SPECIAL_SUCCESSOR_GATEWAY_BINDING")
+        policy, fields = gateway._gateway_manager_policy()
+        need(policy == meta["manager_policy"], "SPECIAL_SUCCESSOR_GATEWAY_POLICY")
+        gateway._gateway_manager_matches(fields, chosen)
+        gateway.prearm_state()
+        identities[units[0]] = gateway.loaded(package.plan, root, dependency,
+                                              old_python=package.plan["restart_python_sha256"])
+        entry, paths = gateway._ENTRY, f"{root}/src:{root}:{site}"
+        cohort = package.plan["cohort"]
+    stage._verify_successor_prepared_receipt(
+        selected.selection, selected.prepared, receipt, manifest=manifest, candidate_unit=unit,
+        prior_pid=prepared["prior_pid"], prior_pids=prior_pids,
+    )
+    _verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+    need(identities == selected.terminal["registry_processes"], "SPECIAL_SUCCESSOR_PROCESS_DRIFT")
+    processes = []
+    for u in units:
+        sub = component == "PRIVATE_RUNTIME" and "@" in u
+        account = (stage._TRADING_SUB if sub else stage._TRADING_MAIN
+                   ) if component == "PRIVATE_RUNTIME" else None
+        process = _unit_proof(u, root, dependency, root / entry,
+                              ("--sub-account=" + stage._TRADING_SUB,) if sub else (),
+                              paths, account=account, cohort=cohort)
+        need(process.pid == identities[u]["pid"] and process.start_ticks == identities[u]["ticks"]
+             and process.n_restarts == 0, "SPECIAL_SUCCESSOR_LOADED_DRIFT")
+        processes.append(process)
+    journal = state_root / ("successor-activation-" + selected.key + ".jsonl")
+    need(digest(_protected_read(journal)) == selected.journal_digest, "SPECIAL_SUCCESSOR_JOURNAL_DRIFT")
+    return PhysicalMember(component, root.name, digest(actual), dependency.name,
+                          selected.accepted_at, selected.key, tuple(processes),
+                          "SPECIAL_SUCCESSOR_ROLLBACK" if selected.rollback else "SPECIAL_SUCCESSOR_ACCEPTED",
+                          selected.journal_digest)
+
+
 def collect_inventory(
     *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -1874,6 +2089,9 @@ def collect_inventory(
             identity = (root.name, next(iter(matches)))
             need(expected.get(component, identity) == identity, "GROUP_IDENTITY")
             expected[component] = identity
+    special_successors = _special_successor_history(
+        stage, state_root, expected, before, reviewed_main, git_bytes,
+    )
     file_successors = _file_successor_history(
         stage, state_root, backup_root, expected, before, reviewed_main, git_bytes,
     )
@@ -1896,7 +2114,7 @@ def collect_inventory(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
     )
     historical = {component: value for component, value in expected.items()
-                  if component not in file_successors}
+                  if component not in file_successors and component not in special_successors}
     if running_observer is not None:
         del historical["ENTRY_OBSERVER"]
     if exit_successor is not None:
@@ -1916,6 +2134,16 @@ def collect_inventory(
                for key in sorted({dep for _, dep in expected.values()})}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
+        if component in special_successors:
+            member = _special_successor_artifact(
+                stage, special_successors[component], bundles[expected[component][1]],
+                state_root, backup_root, reviewed_main, git_bytes,
+            )
+            need(tuple(p.unit for p in member.processes) == units
+                 and (member.source_commit, member.dependency_digest) == expected[component],
+                 "SPECIAL_SUCCESSOR_SCOPE")
+            inventory.append(member)
+            continue
         if component in file_successors:
             member = _file_successor_artifact(
                 stage, file_successors[component], bundles[expected[component][1]],

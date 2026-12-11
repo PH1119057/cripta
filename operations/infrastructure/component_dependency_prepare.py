@@ -7348,6 +7348,7 @@ def _resume_native_successor(
                 journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
                 source_commit=selected, dependency_digest=dependency.name,
                 neighbors_unchanged=True, resumed_without_restart=True,
+                registry_processes={_NATIVE_UNIT: process},
             )
             return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
     raise RuntimeError("BIND_NATIVE_STABILITY_TIMEOUT")
@@ -7795,6 +7796,9 @@ def _bind_native_dependency_locked(
             "dependency_digest": dependency.name,
             "source_commit": commit if phase == "COMPONENT_RUNTIME_ACCEPTED" else baseline,
             "neighbors_unchanged": True,
+            **({"registry_processes": {_NATIVE_UNIT: loaded_binding(
+                phase == "COMPONENT_RUNTIME_ACCEPTED",
+            )}} if successor is not None else {}),
         } if phase in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED") else {}))
 
     return transition_component(actuator, record=phase_record, accept=accept,
@@ -8699,7 +8703,8 @@ def _resume_private_successor(
           "SUCCESSOR_PRIVATE_RESUME_DRIFT")
     host._record(journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
                  source_commit=selected_commit, dependency_digest=dependency.name,
-                 units=units, neighbors_unchanged=True, resumed_without_restart=True)
+                 units=units, neighbors_unchanged=True, resumed_without_restart=True,
+                 registry_processes={unit: initial[unit] for unit in units})
     return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
 
 
@@ -9386,11 +9391,20 @@ def _bind_private_dependency_locked(
                          installed=commit)
             host._advance_component_marker(marker, baseline, commit, grp.getgrnam("cripta").gr_gid)
             host._record(journal, "PRIVATE_MARKER_SWITCH_VERIFIED", installed=commit)
-        host._record(journal, phase, **(
-            {"dependency_digest": dependency.name, "source_commit": commit,
-             "units": units, "neighbors_unchanged": True}
-            if phase == "COMPONENT_RUNTIME_ACCEPTED" else {}
-        ))
+        terminal = phase in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED")
+        new = phase == "COMPONENT_RUNTIME_ACCEPTED"
+        fields: dict[str, Any] = {}
+        if new or (terminal and successor is not None):
+            selected = root if new else prior_root
+            fields = {"dependency_digest": dependency.name, "source_commit": selected.name,
+                      "units": units, "neighbors_unchanged": True}
+            if successor is not None:
+                fields["registry_processes"] = {
+                    unit: _private_dependency_loaded(
+                        unit, selected, selected.name, dependency, candidate=True,
+                    ) for unit in units
+                }
+        host._record(journal, phase, **fields)
 
     return transition_component(actuator, record=record, accept=accept,
                                 exercise_rollback=False, scope_only=True)

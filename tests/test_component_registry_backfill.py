@@ -988,3 +988,52 @@ def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_p
             check(value)
     with pytest.raises(backfill.BackfillBlocked, match="ENDPOINT_EVIDENCE_REQUIRED"):
         check(proof, missing=True)
+
+
+@pytest.mark.parametrize("component,units", [
+    ("MARKET_SOURCE", ("native.service",)),
+    ("PRIVATE_RUNTIME", ("main.service", "sub.service")),
+    ("GATEWAY", ("gateway.service",)),
+])
+@pytest.mark.parametrize("rollback", [False, True])
+def test_special_successor_terminal_proof(component, units, rollback):
+    from types import SimpleNamespace
+
+    raw, prepared = b"activate", b"prepare"
+    key = backfill.digest(raw)
+    main, prior, target, dep = "a"*40, "b"*40, "c"*40, "d"*64
+    plan = {"component": component, "baseline_commit": prior,
+            "source_commit": target, "dependency_digest": dep}
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *a, **kw: ({}, prepared),
+        _successor_request=lambda _raw: plan,
+        registered_component_scope=lambda: {component: ("root", units)},
+    )
+    prefix = "ROLLBACK_" if rollback else "DEPLOY_"
+    rows = [{"phase": "ADMISSION", "reviewed_main": main, "request_sha256": key,
+             "manifest_sha256": "e"*64}]
+    rows.extend({"phase": prefix + phase} for phase in (
+        "START_INTENT", "IDENTITY_VERIFIED", "SCOPE_VERIFIED",
+    ))
+    terminal = {"phase": "COMPONENT_ROLLBACK_VERIFIED" if rollback else "COMPONENT_RUNTIME_ACCEPTED",
+                "at": "2026-12-11T18:00:00+00:00",
+                "source_commit": prior if rollback else target, "dependency_digest": dep,
+                "neighbors_unchanged": True,
+                "registry_processes": {u: {"pid": i+100, "ticks": "1000", "restarts": "0"}
+                                       for i, u in enumerate(units)}}
+    rows.append(terminal)
+
+    def select(events):
+        return backfill.special_successor_selection(
+            stage, key, b"".join(backfill._canonical(row) + b"\n" for row in events),
+            reviewed_main=main, git_bytes=lambda *a: raw,
+        )
+
+    assert select(rows).rollback is rollback
+    assert select(rows[:-1]) is None
+    for change in ({"registry_processes": {}}, {"neighbors_unchanged": False},
+                   {"source_commit": "f"*40}):
+        with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_"):
+            select([*rows[:-1], {**terminal, **change}])
+    with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_TERMINAL"):
+        select([rows[0], terminal])

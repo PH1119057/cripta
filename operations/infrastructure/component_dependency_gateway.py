@@ -1053,7 +1053,8 @@ def _resume_gateway(
                  historical_receipts="PRESERVED", resumed_without_restart=True)
     host._record(journal, "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED",
                  source_commit=selected.name, dependency_digest=dependency.name,
-                 neighbors_unchanged=True, resumed_without_restart=True)
+                 neighbors_unchanged=True, resumed_without_restart=True,
+                 registry_processes={_UNIT: process})
     return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
 
 
@@ -1455,12 +1456,17 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             record(phase, stop_snapshot=stop_snapshot)
             stop_verified = False
             return
-        record(phase, **({"source_commit": root.name, "dependency_digest": dependency.name}
-                         if phase == "COMPONENT_RUNTIME_ACCEPTED" else
-                         {"source_commit": old.name, "dependency_digest": dependency.name,
-                          "neighbors_unchanged": True}
-                         if phase == "COMPONENT_ROLLBACK_VERIFIED"
-                         and successor is not None else {}))
+        terminal = phase in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ROLLBACK_VERIFIED")
+        new = phase == "COMPONENT_RUNTIME_ACCEPTED"
+        fields: dict[str, Any] = {}
+        if new or (terminal and successor is not None):
+            selected = root if new else old
+            fields = {"source_commit": selected.name, "dependency_digest": dependency.name}
+            if successor is not None:
+                fields.update(neighbors_unchanged=True, registry_processes={
+                    _UNIT: loaded(plan, selected, dependency, old_python=prior_python),
+                })
+        record(phase, **fields)
 
     return transition_component(actuator, record=phase_record,
                                 accept=accept, exercise_rollback=False, scope_only=True)
