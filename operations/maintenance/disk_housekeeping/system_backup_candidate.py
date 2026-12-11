@@ -254,6 +254,8 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
             need(path.resolve(strict=True) == path
                  and (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)),
                  'BACKUP_PROJECT_SOURCE_IDENTITY')
+            if PROJECT_RELEASE.fullmatch(name) or PROJECT_DEPENDENCY.fullmatch(name):
+                need(stat.S_ISDIR(st.st_mode), 'BACKUP_PROJECT_RELEASE_NOT_DIRECTORY')
             # A directory's mtime may legitimately change while services run.
             # Bind the directory identity; file capture and restore check bytes.
             out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
@@ -279,7 +281,8 @@ def project_internal_links(root: Path, paths: list[str], *,
         name = path.relative_to(root).as_posix()
         target = os.readlink(path)
         normalized = os.path.normpath(os.path.join('/'+str(Path(name).parent), target))
-        if normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/')):
+        if (normalized in ('/srv/cripta', '/srv/cripta-share/reports')
+                or normalized.startswith(('/srv/cripta/', '/srv/cripta-share/reports/'))):
             relative = normalized.removeprefix('/')
             need(any(relative == n or relative.startswith(n+'/') for n in names),
                  'BACKUP_PROJECT_INTERNAL_LINK_COVERAGE')
