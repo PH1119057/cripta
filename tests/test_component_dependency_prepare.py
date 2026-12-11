@@ -4335,6 +4335,7 @@ def test_component_status_uses_owner_activation_journal(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("boundary", [
     "stop", "switch", "reload", "start", "neighbor_drift", "rollback", "pending",
+    "dependency_missing", "prior_missing", "resume_dependency_missing", "checkpoint_drift",
 ])
 def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, monkeypatch, boundary):
     from types import SimpleNamespace
@@ -4348,7 +4349,9 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
     prior, candidate = b"prior", b"candidate"
     manifest = stage.dep.canonical({"source_sha256": "d" * 64})
     files = {"COMPONENT_MANIFEST.json": manifest}
-    prior_plan = {"source_commit": old.name}
+    prior_plan = {"source_commit": old.name, "manifest_sha256": "1" * 64,
+                  "payload_sha256": "2" * 64, "archive_sha256": "3" * 64,
+                  "dependency_lock_sha256": "4" * 64}
     adapter = Mock()
     monkeypatch.setattr(stage, "_exit_successor_inputs", lambda *a, **k: (
         adapter, prior_plan, old, prior, root, files, candidate,
@@ -4447,7 +4450,15 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
 
     monkeypatch.setattr(host, "_ctl", ctl)
     monkeypatch.setattr(stage, "_binding_replace", switch)
-    monkeypatch.setattr(host, "_fresh_backup", lambda: {"state": "verified"})
+    # A source-only successor must not depend on the system backup at all.
+    full_backup = Mock(side_effect=AssertionError("system backup must not be read"))
+    monkeypatch.setattr(host, "_fresh_backup", full_backup)
+    dependency_proof = Mock(return_value=dependency)
+    monkeypatch.setattr(stage, "_verify_binding_dependency", dependency_proof)
+    if boundary == "dependency_missing":
+        dependency_proof.side_effect = RuntimeError("missing dependency fixture")
+    if boundary == "prior_missing":
+        adapter.verify_artifact.side_effect = RuntimeError("missing predecessor fixture")
     monkeypatch.setattr(host, "_syncdir", lambda _: None)
     monkeypatch.setattr(host, "_write", lambda path, data, *a: path.write_bytes(data))
     monkeypatch.setattr(host, "_protected", lambda path, **kw: SimpleNamespace(
@@ -4467,7 +4478,29 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
             dependency=dependency,
         )
 
-    if boundary == "rollback":
+    if boundary in ("dependency_missing", "prior_missing"):
+        with pytest.raises(RuntimeError, match="missing"):
+            run()
+        assert not calls
+    elif boundary in ("resume_dependency_missing", "checkpoint_drift"):
+        # Stop completed but the response was lost; retain the exact journal.
+        boundary_saved = boundary
+        boundary = "stop"
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        boundary = boundary_saved
+        assert calls == ["stop"]
+        if boundary == "resume_dependency_missing":
+            dependency_proof.side_effect = RuntimeError("missing dependency fixture")
+            expected = "missing dependency"
+        else:
+            checkpoint = tmp_path / ("exit-successor-" + stage.dep.digest(raw)) / "backup.json"
+            checkpoint.write_bytes(b"{}")
+            expected = "SUCCESSOR_EXIT_CHECKPOINT_DRIFT"
+        with pytest.raises(RuntimeError, match=expected):
+            run()
+        assert calls == ["stop"]
+    elif boundary == "rollback":
         with pytest.raises(RuntimeError, match="SUCCESSOR_ROLLED_BACK"):
             run()
         assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
@@ -4490,6 +4523,8 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
             assert calls == ["stop", "switch", "reload", "start"]
             assert run() == "COMPONENT_ALREADY_ACCEPTED"
             assert calls == ["stop", "switch", "reload", "start"]
+    full_backup.assert_not_called()
+
 
 @pytest.mark.parametrize("lost_step", ["stop", "verify_stopped", "start"])
 def test_schema_successor_does_not_rollback_unknown_systemd_transition(lost_step):
