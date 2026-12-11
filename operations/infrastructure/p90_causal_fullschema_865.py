@@ -135,6 +135,81 @@ def _bootstrap(root: Path, manifest: dict):
             )
 
 
+def _check_empty_registry_roundtrip(root: Path, manifest: dict):
+    """Exercise actual committed forward/reverse/forward on the isolated PG only."""
+    forward = "operations/sql/20261205_directed_component_registry_expand.sql"
+    reverse = "operations/sql/rollback/20261205_directed_component_registry_expand.sql"
+    if forward not in _migration_list(root) or not (root / reverse).is_file():
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_ROUNDTRIP_SOURCE")
+    with _admin("postgres") as admin:
+        _prove_isolated_cluster(admin)
+
+    def observation():
+        with _admin(_TEST_DB) as admin:
+            return admin.execute(
+                "SELECT to_regnamespace('component_registry') IS NOT NULL,"
+                "(SELECT count(*) FROM pg_roles WHERE rolname IN "
+                "('cripta_component_registry_writer','cripta_component_registry_reader'))"
+            ).fetchone()
+
+    with _admin(_TEST_DB) as admin:
+        preserved = admin.execute(
+            "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+        ).fetchall()
+    if observation() != (True, 2):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_INITIAL_STATE")
+    _sql_client(root, reverse)
+    if observation() != (False, 0):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_READBACK")
+    _sql_client(root, forward)
+    if observation() != (True, 2):
+        raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_READBACK")
+    with _admin(_TEST_DB) as admin:
+        if admin.execute(
+            "SELECT oid FROM pg_namespace WHERE nspname <> 'component_registry' ORDER BY oid"
+        ).fetchall() != preserved:
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_NEIGHBOR_DRIFT")
+        acl = admin.execute(
+            "SELECT has_schema_privilege('cripta','component_registry','USAGE'),"
+            "has_table_privilege('cripta_component_registry_reader',"
+            "'component_registry.runtime_selected_member','SELECT'),"
+            "has_table_privilege('cripta_component_registry_reader',"
+            "'component_registry.component_release','SELECT'),"
+            "has_table_privilege('cripta_component_registry_writer',"
+            "'component_registry.component_release','INSERT'),"
+            "has_table_privilege('cripta_component_registry_writer',"
+            "'component_registry.component_release','DELETE')"
+        ).fetchone()
+        if acl != (False, True, False, True, False):
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_REAPPLY_ACL")
+        text = (root / reverse).read_text(encoding="utf-8")
+        _, separator, body = text.partition("BEGIN;\n")
+        body, end, tail = body.rpartition("COMMIT;")
+        if not separator or not end or tail.strip():
+            raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_ENVELOPE")
+        with admin.transaction(force_rollback=True):
+            admin.execute(
+                "INSERT INTO component_registry.deployment_generation(generation_id,state) "
+                "VALUES ('c2-reverse-guard','PREPARED')"
+            )
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.RaiseException as exc:
+                if "COMPONENT_REGISTRY_REVERSE_NOT_EMPTY" not in str(exc):
+                    raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_WRONG_REFUSAL") from None
+            else:
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_UNSAFE")
+            if admin.execute(
+                "SELECT count(*) FROM component_registry.deployment_generation "
+                "WHERE generation_id='c2-reverse-guard'"
+            ).fetchone() != (1,):
+                raise C2Blocked("FULL_SCHEMA_REGISTRY_REVERSE_DATA_DRIFT")
+    manifest["registry_schema_roundtrip"] = "PASS"
+    manifest["registry_reverse_nonempty"] = "PASS"
+    print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS", flush=True)
+
+
 def _check_real_schema(root: Path, manifest: dict):
     with _admin(_TEST_DB) as admin:
         for target in (
@@ -235,6 +310,7 @@ def run_full_schema(
             try:
                 _create_db_and_role()
                 _bootstrap(code_root, manifest)
+                _check_empty_registry_roundtrip(code_root, manifest)
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"
                 print(
