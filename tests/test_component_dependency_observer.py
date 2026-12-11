@@ -919,3 +919,80 @@ def test_retained_observer_adapter_resumes_without_adopting_again(tmp_path, monk
     adapter._adopt_successor_with_retry.assert_not_called()
     assert (backup / "adopted.json").read_bytes() == adopted_raw
     assert all(call.kwargs["retained_bound"] == bound for call in admission.call_args_list)
+
+def test_running_observer_request_requires_live_predecessor():
+    plan = dict(schema_version=6, operation="PREPARE_SEALED_SUCCESSOR",
+                component="ENTRY_OBSERVER", source_commit="a"*40, baseline_commit="b"*40,
+                dependency_digest="c"*64, prior_manifest_sha256="d"*64,
+                prior_unit_sha256="e"*64, prior_binding_main="f"*40,
+                prior_binding_request_sha256="1"*64, observer_successor_mode="RUNNING")
+    raw = obs.dep.canonical(plan)
+    assert obs.stage._successor_request(raw) == plan
+    assert json.loads(obs.stage._successor_prepared_receipt(
+        raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=123,
+    ))["activation_authority"] is False
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_PID"):
+        obs.stage._successor_prepared_receipt(
+            raw, manifest=b"manifest", candidate_unit=b"unit", prior_pid=0,
+        )
+    for broken in ({**plan, "observer_successor_mode": "RECOVERY"},
+                   {**plan, "component": "GATEWAY"},
+                   {**plan, "observer_successor_mode": None}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_OBSERVER_MODE"):
+            obs.stage._successor_request(obs.dep.canonical(broken))
+
+
+@pytest.mark.parametrize("fault", ["none", "lock", "prior", "missing", "no_delta"])
+def test_running_observer_package_uses_exact_git_closure(monkeypatch, fault):
+    baseline, target, digest = "a"*40, "b"*40, "c"*64
+    dependency = Path("/srv/cripta/components/dependencies") / digest
+    source = {
+        obs._ENTRY: b"old", obs._LOCK: b"locked", obs._UNIT_SOURCE: b"template",
+        "src/bybit_workbench/__init__.py": b"",
+    }
+    candidate = {**source, obs._ENTRY: b"new",
+                 "src/bybit_workbench/new_module.py": b"new module"}
+    manifest = obs.dep.canonical({
+        "schema": obs._RUNNING_SCHEMA, "component": "ENTRY_OBSERVER",
+        "source_commit": baseline, "producer_commit": "d"*40, "migrations": "NONE",
+        "dependency_lock_sha256": obs.dep.digest(source[obs._LOCK]),
+        "source_sha256": {p: obs.dep.digest(data) for p, data in source.items()},
+    })
+    plan = {"component": "ENTRY_OBSERVER", "source_commit": target, "baseline_commit": baseline,
+            "dependency_digest": digest, "prior_manifest_sha256": obs.dep.digest(manifest),
+            "prior_unit_sha256": obs.dep.digest(b"prior"), "observer_successor_mode": "RUNNING"}
+    if fault == "lock":
+        candidate[obs._LOCK] = b"changed lock"
+    elif fault == "prior":
+        source[obs._ENTRY] = b"unreviewed"
+    elif fault == "missing":
+        del candidate[obs._ENTRY]
+    elif fault == "no_delta":
+        candidate = dict(source)
+
+    def git(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "archive"
+        return args[2].encode()
+
+    monkeypatch.setattr(obs.host, "archive_files",
+                        lambda raw: dict(source if raw == baseline.encode() else candidate))
+    monkeypatch.setattr(obs, "observer_sealed_successor_binding", lambda *args: b"candidate")
+    if fault != "none":
+        with pytest.raises(RuntimeError, match="RUNNING_"):
+            obs.running_successor_files(plan, manifest, b"prior", dependency=dependency,
+                                       reviewed_main=target, git_bytes=git)
+        return
+    files, unit = obs.running_successor_files(
+        plan, manifest, b"prior", dependency=dependency, reviewed_main=target, git_bytes=git,
+    )
+    assert unit == b"candidate"
+    assert files[obs._ENTRY] == b"new"
+    assert files["src/bybit_workbench/new_module.py"] == b"new module"
+    assert files[obs._LOCK] == b"locked"
+    meta = json.loads(files["COMPONENT_MANIFEST.json"])
+    assert meta["previous_manifest_sha256"] == plan["prior_manifest_sha256"]
+    assert meta["migrations"] == "NONE"
+    assert meta["unit_sha256"] == obs.dep.digest(unit)
+    assert meta["producer_commit"] == "d"*40

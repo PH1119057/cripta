@@ -2653,8 +2653,14 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     )
     if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
+    mode = {"observer_successor_mode"} if isinstance(row, dict) and (
+        "observer_successor_mode" in row
+    ) else set()
+    _need(not mode or (row.get("component") == "ENTRY_OBSERVER"
+                       and row["observer_successor_mode"] == "RUNNING"),
+          "SUCCESSOR_OBSERVER_MODE")
     _need(len(raw) <= 4096 and isinstance(row, dict)
-          and set(row) == {"schema_version", "operation", "component", *fields}
+          and set(row) == {"schema_version", "operation", "component", *fields, *mode}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
           and row["operation"] == "PREPARE_SEALED_SUCCESSOR"
           and isinstance(row["component"], str)
@@ -2993,8 +2999,10 @@ def _successor_prepared_receipt(
     prior_pids: dict[str, int] | None = None,
 ) -> bytes:
     plan = _successor_request(prepared)
-    _need(type(prior_pid) is int and (prior_pid == 0 if plan["component"] == "ENTRY_OBSERVER"
-                                     else prior_pid > 0), "SUCCESSOR_PRIOR_PID")
+    stopped_observer = (plan["component"] == "ENTRY_OBSERVER"
+                        and plan.get("observer_successor_mode") != "RUNNING")
+    _need(type(prior_pid) is int and (prior_pid == 0 if stopped_observer else prior_pid > 0),
+          "SUCCESSOR_PRIOR_PID")
     if plan["component"] == "PRIVATE_RUNTIME":
         _need(isinstance(prior_pids, dict) and set(prior_pids) == set(_private_units())
               and all(type(pid) is int and pid > 0 for pid in prior_pids.values())
@@ -3342,7 +3350,10 @@ def prepare_sealed_successor(
             _need(backup_root is not None, "SUCCESSOR_OBSERVER_BACKUP_ROOT")
             assert backup_root is not None
             adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
-            return str(adapter.prepare_recovery_locked(
+            prepare = (adapter.prepare_running_locked
+                       if plan.get("observer_successor_mode") == "RUNNING"
+                       else adapter.prepare_recovery_locked)
+            return str(prepare(
                 raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency,
@@ -4974,6 +4985,8 @@ def activate_sealed_successor(
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
         if plan["component"] == "ENTRY_OBSERVER":
             adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
+            if plan.get("observer_successor_mode") == "RUNNING":
+                raise RuntimeError("SUCCESSOR_OBSERVER_DIRECTED_HANDOFF_REQUIRED")
             return str(adapter.activate_recovery_locked(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
@@ -5610,7 +5623,9 @@ def _component_status_locked(
         )
         plan = _successor_request(prepared)
         prefix = {"EXIT": "exit-successor-",
-                  "ENTRY_OBSERVER": "observer-recovery-"}.get(
+                  "ENTRY_OBSERVER": ("observer-successor-"
+                                     if plan.get("observer_successor_mode") == "RUNNING"
+                                     else "observer-recovery-")}.get(
                       plan["component"], "successor-activation-",
                   )
     elif operation == "PREPARE_SEALED_SUCCESSOR":

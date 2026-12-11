@@ -494,17 +494,21 @@ def execute(path: Path, request: dict) -> dict:
                          local_financial=local, account_open_orders=signed['account_open_orders'])
             F.write_once(history/('pause-'+rid+'.json'), json.dumps(pause, sort_keys=True).encode())
 
+        phase = 'FENCE_ENTER'
         try:
             window.enter(pre_pause)
             window.check()
             # Fresh small scoped archive only: the old scoped archive drifted.
             # The independently verified whole DB/files restore is retained.
+            phase = 'SCOPED_ARCHIVE'
             proof = A.scoped_heap_proof(rid, deadline=time.monotonic()+A.HEAP_SECONDS,
                                         parent=N.PARENT)
             proof.update(request_id=rid, release=path.name, request_sha256=request_sha)
             F.write_once(history/('heap-proof-'+rid+'.json'), json.dumps(proof, sort_keys=True).encode())
             # All evidence now binds the exact frozen current relation.
+            phase = 'FROZEN_DIAGNOSTICS'
             screen = screen_for(inspect(path), target, cfg, policy)
+            phase = 'ADMISSION_AND_PEAK'
             identities = pause['snapshot']['account_position_identity_and_protection_sha256']
             admission = B.Admission(rid, path.name, target, rid, path.name, request_sha,
                                     B.digest(proof), key.consumer_review_sha256,
@@ -515,11 +519,17 @@ def execute(path: Path, request: dict) -> dict:
             providers = Providers(path, request, window, pause, proof, admission, budget)
             providers.verify_budget(admission, screen)
             # Fresh monitor, exact pg target re-checked again inside native worker.
-            result = N.run_native(path, admission, screen, cfg, policy, R.read_monitor(),
+            phase = 'MONITOR'
+            monitor = R.read_monitor()
+            phase = 'NATIVE_EXECUTOR'
+            result = N.run_native(path, admission, screen, cfg, policy, monitor,
                                   providers, journal)
-        except E.OutcomeUnknown:
+        except E.OutcomeUnknown as exc:
             # Never repeat DDL; reconcile actual PostgreSQL identity below.
-            pass
+            record_primary_failure(history, rid, phase, exc)
+        except Exception as exc:
+            record_primary_failure(history, rid, phase, exc)
+            raise
         finally:
             evidence = finish_window(path, request, window, journal, start, result)
     E.need(evidence['status'] != 'NO_DDL_ATTEMPT', 'HEAP_JOB_RESULT_MISSING')
@@ -544,6 +554,13 @@ def main() -> int:
         result = execute(path, load_request(path))
     print(json.dumps(result, sort_keys=True))
     return 0
+
+
+def record_primary_failure(history: Path, rid: str, phase: str, exc: Exception) -> None:
+    # Persist the first sanitized reason before recovery can raise another error.
+    value = {'request_id': rid, 'stage': phase, **failure_result(exc)}
+    print(json.dumps(value, sort_keys=True), flush=True)
+    record(history/('failure-'+rid+'.json'), value)
 
 
 def failure_result(exc: Exception) -> dict:
