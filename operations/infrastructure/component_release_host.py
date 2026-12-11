@@ -1930,13 +1930,14 @@ def _registry_successor_evidence(
     *, adapter: Any, scope: dict[str, str], request_sha256: str, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
     backup_root: Path, lock_path: Path, lock_fd: int, saved_transition: Any,
+    selection: dict[str, Any], prepared: bytes,
 ) -> Any:
     """Permanent route: actual inventory and saved graph, never a request-supplied plan.
 
     Fresh endpoint attestation is a separate prerequisite. Missing evidence
     cannot be replaced by semantic declarations or legacy commit equality.
     """
-    module, _ = _load_registry_inventory(
+    module, stage = _load_registry_inventory(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
 
@@ -1945,9 +1946,21 @@ def _registry_successor_evidence(
             reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
         )
 
+    def attest_candidate(*, selected: Any, inventory: Any) -> Any:
+        artifact = module.prepared_registry_artifact(
+            stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+        )
+        module.verify_prepared_registry_prior(artifact, inventory)
+        source_check()
+        catalogue = _load_registry_shadow_verifiers(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+        )
+        return module.attest_contract_neutral_component(selected, artifact, catalogue)
+
     return module.build_transition_evidence(
         adapter=adapter, scope=scope, request_sha256=request_sha256, collect=collect,
-        saved_transition=saved_transition,
+        saved_transition=saved_transition, attest_candidate=attest_candidate,
     )
 
 
@@ -1993,6 +2006,8 @@ def _run_registry_successor_locked(
         git_bytes=git_bytes, source_check=source_check, state_root=state_root,
         backup_root=backup_root, lock_path=lock_path, lock_fd=lock_fd,
         saved_transition=saved_transition,
+        **({"selection": selection, "prepared": prepared}
+           if evidence is _registry_successor_evidence else {}),
     )
     if saved_transition is not None:
         _need(candidate == saved_transition[0], "REGISTRY_SUCCESSOR_SAVED_PLAN_DRIFT")

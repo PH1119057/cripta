@@ -1939,6 +1939,142 @@ def transition_readback(
     return initial_readback(matches[0], inventory, receipts)
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedRegistryArtifact:
+    """Independently derived artifact, never a runtime acceptance receipt."""
+
+    release: ComponentRelease
+    prior_manifest: str
+    prior_pids: tuple[int, ...]
+    receipt_digest: str
+
+
+def prepared_registry_artifact(
+    stage: Any, *, selection: dict[str, Any], prepared: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], state_root: Path, backup_root: Path,
+) -> PreparedRegistryArtifact:
+    """Reuse the existing fixed, read-only package derivations for every owner."""
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+    plan = stage._successor_request(prepared)
+    component = plan["component"]
+    git_bytes("merge-base", "--is-ancestor", selection["prepare_commit"], reviewed_main)
+    need(git_bytes("show", selection["prepare_commit"] + ":" + _REQUEST) == prepared
+         and selection["prepare_request_sha256"] == digest(prepared)
+         and selection["component"] == component, "PREPARED_REGISTRY_REQUEST")
+    dependency = stage._verify_binding_dependency(state_root, plan["dependency_digest"])
+    kwargs = dict(reviewed_main=reviewed_main, git_bytes=git_bytes,
+                  state_root=state_root, backup_root=backup_root, dependency=dependency)
+    prior_pids = None
+    if component == "ENTRY_OBSERVER":
+        need(plan.get("observer_successor_mode") == "RUNNING", "PREPARED_REGISTRY_OBSERVER_MODE")
+        observer = _verified_adapter(stage, "component_dependency_observer",
+                                     stage._load_observer_dependency, reviewed_main,
+                                     git_bytes, state_root)
+        package = observer._running_successor_inputs(
+            prepared, prepare_main=selection["prepare_commit"], **kwargs,
+        )
+        root, files, unit = package["root"], package["files"], package["unit"]
+        observer._verify_recovery_artifact(root, files)
+        manifest = files["COMPONENT_MANIFEST.json"]
+    elif component == "EXIT":
+        _, _, _, _, root, files, unit = stage._exit_successor_inputs(prepared, **kwargs)
+        stage._sealed_successor_files(root, files)
+        manifest = files["COMPONENT_MANIFEST.json"]
+    elif component == "MARKET_SOURCE":
+        package = stage._native_successor_inputs(plan, **kwargs)
+        root, manifest, unit = package.root, package.manifest, package.candidate_unit
+        stage._sealed_successor_files(root, package.files)
+    elif component == "PRIVATE_RUNTIME":
+        package = stage._private_successor_inputs(plan, **kwargs)
+        root, manifest = package.root, package.manifest
+        unit = stage._private_pair_bytes(package.candidate)
+        stage._sealed_successor_files(root, package.files)
+    elif component == "GATEWAY":
+        gateway = _verified_adapter(stage, "component_dependency_gateway",
+                                    stage._load_gateway_dependency, reviewed_main,
+                                    git_bytes, state_root)
+        package = gateway.successor_inputs(prepared, allow_stage=False, **kwargs)
+        root, manifest, unit = package.root, package.manifest, package.bindings["candidate.service"]
+    else:
+        need(stage._file_successor_plan(plan), "PREPARED_REGISTRY_FILE_SCOPE")
+        owner = stage._OWNERS[component]
+        old = stage._COMPONENTS / owner.root_name / "releases" / plan["baseline_commit"]
+        prior_manifest = _protected_read(old / "COMPONENT_MANIFEST.json")
+        _, prior_root, prior_files, prior_unit = stage._ordinary_successor_predecessor(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, dependency=dependency,
+        )
+        need(prior_root == old, "PREPARED_REGISTRY_PREDECESSOR")
+        stage._sealed_successor_files(old, prior_files)
+        stage._ordinary_successor_prior_acceptance(
+            plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root,
+            prior_manifest=prior_manifest, prior_unit=prior_unit,
+        )
+        _, root, files, unit = stage.sealed_successor_plan(
+            prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=prior_manifest, prior_unit=prior_unit, dependency=dependency,
+        )
+        stage._sealed_successor_files(root, files)
+        manifest = files["COMPONENT_MANIFEST.json"]
+    name, units = stage.registered_component_scope()[component]
+    need(root == stage._COMPONENTS / name / "releases" / plan["source_commit"],
+         "PREPARED_REGISTRY_ROOT")
+    receipt = _protected_read(state_root / ("successor-" + digest(prepared) + ".json"), 4096)
+    body = json.loads(receipt)
+    if component == "PRIVATE_RUNTIME":
+        prior_pids = body["prior_pids"]
+        need(set(prior_pids) == set(units), "PREPARED_REGISTRY_PID_SCOPE")
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=manifest, candidate_unit=unit,
+        prior_pid=body["prior_pid"], prior_pids=prior_pids,
+    )
+    pids = tuple(prior_pids[u] for u in units) if prior_pids else (body["prior_pid"],)
+    artifact = digest(manifest)
+    identity = digest(_canonical([component, root.name, artifact, dependency.name]))
+    return PreparedRegistryArtifact(
+        ComponentRelease(component, "artifact-" + identity, root.name, artifact, dependency.name),
+        plan["prior_manifest_sha256"], pids, digest(receipt),
+    )
+
+
+def verify_prepared_registry_prior(
+    artifact: PreparedRegistryArtifact, inventory: tuple[PhysicalMember, ...],
+) -> None:
+    matching = [member for member in inventory if member.component == artifact.release.component_id]
+    need(len(matching) == 1 and matching[0].artifact_digest == artifact.prior_manifest
+         and matching[0].dependency_digest == artifact.release.dependency_closure_digest
+         and tuple(p.pid for p in matching[0].processes) == artifact.prior_pids,
+         "PREPARED_REGISTRY_PRIOR_PROCESS")
+
+
+def attest_contract_neutral_component(
+    selected: Any, artifact: PreparedRegistryArtifact, catalogue: Any,
+) -> tuple[ComponentRelease, tuple[Any, ...], tuple[Any, ...]]:
+    """A component outside every declared contract has no endpoint to attest.
+
+    Do not transfer an old endpoint attestation to changed executable bytes.
+    Directed owners need independently reviewed candidate endpoint evidence.
+    """
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+    from component_registry_writer import contracts_from_rows
+
+    releases = tuple(ComponentRelease(*row[:5]) for row in selected.releases)
+    provided, required = contracts_from_rows(selected.contracts)
+    catalogue.require_declared_graph(releases, provided, required,
+                                     catalogue.declared_lane_scope())
+    candidate = artifact.release
+    component = candidate.component_id
+    need(component in {release.component_id for release in releases}
+         and not catalogue.declared_provisions(candidate)
+         and not catalogue.declared_requirements(candidate)
+         and not any(c.component_id == component for c in (*provided, *required))
+         and not any(c.provider_component_id == component for c in required),
+         "TRANSITION_CONTRACT_ATTESTATION_REQUIRED")
+    return candidate, (), ()
+
+
 def build_transition_evidence(
     *, adapter: Any, scope: Mapping[str, str], request_sha256: str,
     collect: Callable[[], tuple[PhysicalMember, ...]],

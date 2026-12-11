@@ -821,3 +821,46 @@ def test_running_observer_history_chooses_exact_live_invocation(tmp_path, monkey
     records[keys[0]].process = records[keys[1]].process
     with pytest.raises(backfill.BackfillBlocked, match="RUNNING_OBSERVER_HISTORY_PROCESS"):
         select(456, "1000")
+
+
+def test_prepared_registry_artifact_rejects_prior_process_drift():
+    from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+    prior = member("ENTRY_OBSERVER")
+    release = ComponentRelease("ENTRY_OBSERVER", "new", "d"*40, "e"*64, "c"*64)
+    artifact = backfill.PreparedRegistryArtifact(release, "a"*64, (100,), "f"*64)
+    backfill.verify_prepared_registry_prior(artifact, (prior,))
+    for changed in (member("ENTRY_OBSERVER", pid=101), member("ENTRY_OBSERVER", digest="b"*64)):
+        with pytest.raises(backfill.BackfillBlocked, match="PREPARED_REGISTRY_PRIOR_PROCESS"):
+            backfill.verify_prepared_registry_prior(artifact, (changed,))
+
+
+def test_neutral_candidate_does_not_inherit_directed_contracts():
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from component_registry_writer import build_plan
+
+    components = {component for component, _ in catalogue.declared_lane_scope()} | {
+        "MARKET_SOURCE", "BYBIT_LATENCY",
+    }
+    releases = tuple(member(component, pid=i+100).release()
+                     for i, component in enumerate(sorted(components)))
+    g = "full-declared"
+    selected = build_plan(
+        generation_id=g, previous_generation=None,
+        selected=tuple(ActiveSelection(g, r, g, r) for r in releases),
+        provided=tuple(c for r in releases for c in catalogue.declared_provisions(r)),
+        required=tuple(c for r in releases for c in catalogue.declared_requirements(r)),
+        installed_at={r.component_id: datetime(2026, 12, 11, tzinfo=UTC) for r in releases},
+    )
+    neutral = member("BYBIT_LATENCY", digest="f"*64).release()
+    proof = backfill.PreparedRegistryArtifact(neutral, "a"*64, (100,), "d"*64)
+    assert backfill.attest_contract_neutral_component(selected, proof, catalogue) == (
+        neutral, (), (),
+    )
+    directed = member("ENTRY_OBSERVER", digest="f"*64).release()
+    with pytest.raises(backfill.BackfillBlocked, match="CONTRACT_ATTESTATION_REQUIRED"):
+        backfill.attest_contract_neutral_component(
+            selected, backfill.PreparedRegistryArtifact(directed, "a"*64, (100,), "d"*64),
+            catalogue,
+        )
