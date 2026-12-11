@@ -443,7 +443,9 @@ def observer_sealed_successor_binding(
     exits = [line for line in lines if line.startswith(b"RestartPreventExitStatus=")]
     _need(len(old) <= 16384 and old.count(sealed_cmd) == old.count(sealed_path) == 1
           and exits in ([b"RestartPreventExitStatus=42"], [b"RestartPreventExitStatus=42 44"])
-          and all([line for line in lines if line.startswith(key)] == [value]
+          and old.count(b"RestartPreventExitStatus=") == old.count(b"ExecStart=") == 1
+          and all(old.count(key) == 1
+                  and [line for line in lines if line.startswith(key)] == [value]
                   for key, value in policy.items()), "OBSERVER_SEALED_PRIOR_POLICY")
     legacy = old.replace(sealed_cmd, legacy_cmd, 1).replace(sealed_path, legacy_path, 1)
     _need(observer_dependency_binding(legacy, baseline, dependency_digest) == old,
