@@ -11,13 +11,16 @@ import hashlib
 import grp
 import json
 import os
+import pwd
+import re
 import stat
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
-PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v6')
+PACKAGE = Path('/usr/local/libexec/cripta-maintenance/first-install-controller-v7')
 CONTROLLER_FILES = tuple('operations/maintenance/' + n for n in (
     'candidate.py', 'host.py', 'release_transaction.py', 'systemd_timer_adapter.py',
     'new_timer_adapter.py', 'disk_housekeeping/binding.py',
@@ -73,6 +76,79 @@ UNIT_DIR = Path('/etc/systemd/system')
 BINDINGS = {'disk_housekeeping': disk_binding, 'disk_reclaim_readiness': readiness_binding,
             'disk_reclaim_pg_diagnostics': pg_diagnostics_binding,
             'system_backup': system_backup_binding, 'disk_reclaim': reclaim_job_binding}
+
+
+# Keep the rolling controller's deployed seal unchanged; use the same protected
+# repository-read contract in this independently sealed generation.
+# Reuse the owner's existing root-only read credential; never provision,
+# copy, print, or change its mode. Same repository, same GET-only purpose.
+READ_CREDENTIAL = Path('/etc/cripta/release-controller-github.pat')
+
+
+class RepositoryReadAuthorization(urllib.request.BaseHandler):
+    """Add authorization only to the already validated fixed repository GET."""
+
+    def https_request(self, request):
+        need(request.get_method() == 'GET'
+             and request.full_url.startswith('https://api.github.com'+API+'/')
+             and request.host == 'api.github.com', 'DISK_GITHUB_AUTH_SCOPE')
+        need(not request.has_header('Authorization'), 'DISK_GITHUB_AUTH_DUPLICATE')
+        request.add_unredirected_header('Authorization', 'Bearer '+read_credential())
+        return request
+
+
+def credential_directory(path: Path) -> None:
+    """Accept the actual protected root:cripta directory, not writable by cripta."""
+    need(path == Path('/etc/cripta') and path.resolve() == path,
+         'DISK_GITHUB_AUTH_DIRECTORY')
+    protected_directory(path.parent)
+    info = path.lstat()
+    try:
+        group_ok = info.st_gid == 0 or (
+            pwd.getpwnam('cripta').pw_gid == info.st_gid != 0)
+    except KeyError:
+        group_ok = False
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and group_ok
+         and stat.S_IMODE(info.st_mode) in (0o700, 0o750),
+         'DISK_GITHUB_AUTH_DIRECTORY')
+
+
+def read_credential() -> str:
+    """Read the existing credential in memory, never from CLI/environment.
+
+    Missing, insecure, changed or invalid credentials fail closed. HTTP errors
+    are handled by the existing GitHub transport; no anonymous retry.
+    """
+    need(os.geteuid() == os.getegid() == 0, 'DISK_GITHUB_AUTH_ACTOR')
+    credential_directory(READ_CREDENTIAL.parent)
+    try:
+        fd = os.open(READ_CREDENTIAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+                 and 0 < info.st_size <= 512, 'DISK_GITHUB_AUTH_PERMISSIONS')
+            raw = stream.read(513)
+        current = READ_CREDENTIAL.lstat()
+        need((current.st_dev, current.st_ino, current.st_uid, current.st_gid,
+              current.st_mode, current.st_nlink, current.st_size) ==
+             (info.st_dev, info.st_ino, info.st_uid, info.st_gid,
+              info.st_mode, info.st_nlink, info.st_size), 'DISK_GITHUB_AUTH_DRIFT')
+        value = raw.decode('ascii').removesuffix('\n')
+    except (OSError, UnicodeError):
+        raise ReleaseBlocked('DISK_GITHUB_AUTH_UNAVAILABLE') from None
+    need(re.fullmatch(r'github_pat_[A-Za-z0-9_]{20,490}', value) is not None,
+         'DISK_GITHUB_AUTH_FORMAT')
+    return value
+
+
+def authenticated_api() -> GitHub:
+    # Base transport retains its endpoint allowlist, TLS, no redirect/proxy,
+    # response identity, bounds and immutable cache. No new network surface.
+    api = GitHub()
+    api.opener.add_handler(RepositoryReadAuthorization())
+    return api
+
 
 
 def check_config(config: Path, gid: int) -> None:
@@ -178,7 +254,7 @@ def install(component: str, commit: str, pr: int, runs: dict[str, int]) -> dict:
     need(os.geteuid() == os.getegid() == 0, 'ROOT_INSTALL_ACTOR_REQUIRED')
     protected_directory(ROOT)
     protected_directory(UNIT_DIR)
-    api = GitHub()
+    api = authenticated_api()
     manager = Systemctl()
     with global_interlock(manager):
         if component == 'disk_reclaim':
