@@ -2058,6 +2058,24 @@ def run_component_release(
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
         adapter = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
+        if value.get("operation") in ("INSTALL_COMPONENT_REGISTRY_SCHEMA",
+                                      "ROLLBACK_COMPONENT_REGISTRY_SCHEMA"):
+            _need(registry_evidence is None, "REGISTRY_SCHEMA_OPERATION_SCOPE")
+            name = "component_registry_schema"
+            closure = Path(__file__).resolve().parent
+            _need(name not in sys.modules, "REGISTRY_SCHEMA_MODULE_PREEXISTING")
+            data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+            _need(0 < len(data) <= 128 * 1024, "REGISTRY_SCHEMA_MODULE_BOUNDS")
+            compile(data, name, "exec")
+            _write(closure / (name + ".py"), data, 0, 0o400)
+            module = importlib.import_module(name)
+            _need(Path(module.__file__).resolve() == closure / (name + ".py"),
+                  "REGISTRY_SCHEMA_MODULE_IDENTITY")
+            return str(module.run(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path, adapter=adapter,
+            ))
         return str(adapter.bind_dependency(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root,
