@@ -756,9 +756,17 @@ class ComponentGenerationJournal:
 
 def _cripta_read(
     root: Path, pythonpath: str, args: list[str], *, output_limit: int = 16384,
-    observer_signed: bool = False,
+    observer_signed: bool = False, sealed_dependency: Path | None = None,
 ) -> str:
     _need(0 < output_limit <= 131072, "READ_OUTPUT_BOUNDS")
+    python = [str(root / ".venv/bin/python"), "-B"]
+    if sealed_dependency is not None:
+        _need(not observer_signed
+              and sealed_dependency.parent == _COMPONENTS / "dependencies"
+              and _DIGEST.fullmatch(sealed_dependency.name) is not None,
+              "SEALED_READ_DEPENDENCY")
+        python = [str(sealed_dependency / "usr/bin/python"), "-B", "-S", "-P"]
+        pythonpath += ":" + str(sealed_dependency / "usr/lib/python3.12/site-packages")
     try:
         result = subprocess.run([
             "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
@@ -767,7 +775,7 @@ def _cripta_read(
             "--property=NoNewPrivileges=yes", "--property=ProtectHome=yes",
             "--property=ProtectSystem=strict", "--property=TimeoutStartSec=40",
             "/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
-            "PYTHONPATH=" + pythonpath, str(root / ".venv/bin/python"), "-B", *args,
+            "PYTHONPATH=" + pythonpath, *python, *args,
         ], capture_output=True, text=True, timeout=45, env=_ENV)
     except subprocess.TimeoutExpired:
         if observer_signed:
@@ -1030,7 +1038,8 @@ def _wait_private_technical(
 
 def _private_recovery_observation(
     root: Path, accounts: tuple[tuple[str, str], ...],
-    generation: tuple[tuple[int, int, int], ...],
+    generation: tuple[tuple[int, int, int], ...], *,
+    sealed_dependency: Path | None = None,
 ) -> dict[str, Any]:
     """Observe the runtime's own DB evidence. Never issue a new Exchange GET."""
     program = """
@@ -1055,7 +1064,10 @@ print(json.dumps(rows))
     args = [[*identity, started] for identity, (_, _, started)
             in zip(accounts, generation, strict=True)]
     try:
-        rows = json.loads(_cripta_read(root, str(root / "src"), ["-c", program, json.dumps(args)]))
+        rows = json.loads(_cripta_read(
+            root, str(root / "src"), ["-c", program, json.dumps(args)],
+            **({"sealed_dependency": sealed_dependency} if sealed_dependency is not None else {}),
+        ))
         _need(isinstance(rows, list) and len(rows) == len(accounts), "RECOVERY_READ_FORMAT")
         return {"accounts": rows, "financial_readiness": "NOT_CHECKED",
                 "history_recovery": "NOT_ATTESTED_BY_INSTALLER"}
@@ -1192,6 +1204,322 @@ def _load_observer_adapter(
         _need(Path(module.__file__).resolve() == closure / (name + ".py"),
               "OBSERVER_IMPORT_DRIFT")
     return sys.modules[names[-1]]
+
+
+def _registry_delivery_root() -> tuple[Path, int]:
+    """Admit an existing non-secret projection; never create or chmod it."""
+    root = _COMPONENTS / "registry-receipts"
+    gid = grp.getgrnam("cripta").gr_gid
+    _need(gid != 0, "REGISTRY_DELIVERY_ROOT")
+    for parent in reversed(root.parents):
+        _protected(parent, directory=True)
+    info = _protected(root, directory=True)
+    _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o750,
+          "REGISTRY_DELIVERY_ROOT")
+    return root, gid
+
+
+def _load_registry_writer(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    """Construct the registry backend inside the existing verified release rail.
+
+    The registry directory is prepared separately under the same admitted root
+    actor. This factory does not create the schema, select a graph, start a
+    service or enable any migration automatically.
+    """
+    import types
+
+    _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None,
+          "REGISTRY_CONTROLLER_ACTOR")
+    closure = Path(__file__).resolve().parent
+    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "REGISTRY_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    lock_info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((held.st_dev, held.st_ino) == (lock_info.st_dev, lock_info.st_ino),
+          "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    source_check()
+    root = state_root / "component-registry"
+    info = _protected(root, directory=True)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
+          "REGISTRY_RECEIPT_ROOT")
+    delivery_root, delivery_gid = _registry_delivery_root()
+    paths = (
+        ("bybit_workbench.component_compatibility_registry",
+         "src/bybit_workbench/component_compatibility_registry.py"),
+        ("component_registry_receipts", "operations/infrastructure/component_registry_receipts.py"),
+        ("component_registry_writer", "operations/infrastructure/component_registry_writer.py"),
+        ("component_registry_peer", "operations/infrastructure/component_registry_peer.py"),
+    )
+    sources = tuple((name, git_bytes("show", reviewed_main + ":" + path))
+                    for name, path in paths)
+    host_source = (
+        "component_dependency_closure",
+        git_bytes("show", reviewed_main +
+                  ":operations/infrastructure/component_dependency_closure.py"),
+    )
+    loaded = []
+    try:
+        for name, data in (*sources, host_source):
+            _need(0 < len(data) <= 1024*1024, "REGISTRY_MODULE_IDENTITY")
+            if name == host_source[0] and name in sys.modules:
+                # Backfill uses the existing verified dependency adapter first.
+                # Reuse only that exact protected module, never an arbitrary import.
+                path = closure / (name + ".py")
+                _protected(path)
+                _need(Path(sys.modules[name].__file__).resolve() == path
+                      and path.read_bytes() == data, "REGISTRY_MODULE_IDENTITY")
+                continue
+            _need(name not in sys.modules, "REGISTRY_MODULE_IDENTITY")
+            module = types.ModuleType(name)
+            module.__file__ = str(closure / (name.rsplit(".", 1)[-1] + ".py"))
+            sys.modules[name] = module
+            loaded.append(name)
+            exec(compile(data, module.__file__, "exec"), module.__dict__)
+        peer = sys.modules["component_registry_peer"]
+        writer = sys.modules["component_registry_writer"]
+        receipts = sys.modules["component_registry_receipts"]
+        source_check()
+        backend = writer.RegistryWriter(
+            peer.RegistryPeer(peer.local_runner(sources)),
+            receipts.ReceiptDirectory(
+                root, owner_uid=0, delivery=receipts.RuntimeReceiptDirectory(
+                    delivery_root, owner_uid=0, reader_gid=delivery_gid,
+                ),
+            ),
+        )
+        return sys.modules[host_source[0]].DependencyRegistryWriter(
+            backend, _COMPONENTS / "dependencies", owner_uid=0,
+        )
+    except BaseException:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+        raise
+
+
+def _load_registry_inventory(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> tuple[Any, Any]:
+    """Read-only backfill helper inside the existing verified management closure.
+
+    No selector or standalone privileged command is introduced. The controller
+    must separately admit the complete reviewed contract graph and legacy
+    shadow probes before registry preparation/activation.
+    """
+    closure = Path(__file__).resolve().parent
+    _need(os.geteuid() == 0 and closure.parent == state_root
+          and closure.name.startswith("component-verified-"), "REGISTRY_CLOSURE_IDENTITY")
+    _protected(closure, directory=True)
+    info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    source_check()
+    name = "component_registry_backfill"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024*1024, "REGISTRY_MODULE_BOUNDS")
+    dependencies = ("component_dependency_prepare", "component_dependency_closure")
+    if any(dependency in sys.modules for dependency in dependencies):
+        _need(all(dependency in sys.modules for dependency in dependencies),
+              "REGISTRY_MODULE_IDENTITY")
+        for dependency in dependencies:
+            verified = closure / (dependency + ".py")
+            _protected(verified)
+            _need(Path(sys.modules[dependency].__file__).resolve() == verified
+                  and verified.read_bytes() == git_bytes(
+                      "show", reviewed_main + ":operations/infrastructure/" + dependency + ".py",
+                  ), "REGISTRY_MODULE_IDENTITY")
+        stage = sys.modules[dependencies[0]]
+        _need(stage.dep is sys.modules[dependencies[1]], "REGISTRY_MODULE_IDENTITY")
+    else:
+        _need(name not in sys.modules, "REGISTRY_MODULE_IDENTITY")
+        stage = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
+    if name in sys.modules:
+        module = sys.modules[name]
+        _protected(path)
+        _need(Path(module.__file__).resolve() == path and path.read_bytes() == data,
+              "REGISTRY_MODULE_IDENTITY")
+    else:
+        compile(data, name, "exec")
+        _write(path, data, 0, 0o400)
+        module = importlib.import_module(name)
+        _need(Path(module.__file__).resolve() == path, "REGISTRY_MODULE_IDENTITY")
+    return module, stage
+
+
+def _collect_registry_inventory(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    module, stage = _load_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    return module.collect_inventory(
+        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        lock_path=lock_path, lock_fd=lock_fd,
+    )
+
+
+def _load_registry_shadow_verifiers(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, lock_path: Path, lock_fd: int,
+) -> Any:
+    """Fixed controller-only verification closure, loaded from exact Git bytes.
+
+    No runtime package search, filesystem creation or child process is needed.
+    Evidence collection remains a separate trusted, least-privilege actor;
+    this loader does not run a database/Exchange/IPC probe or activate a graph.
+    """
+    import types
+
+    closure = Path(__file__).resolve().parent
+    _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None
+          and closure.parent == state_root and closure.name.startswith("component-verified-"),
+          "REGISTRY_SHADOW_CLOSURE")
+    _protected(closure, directory=True)
+    info = _protected(lock_path)
+    held = os.fstat(lock_fd)
+    _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    _need(all(name in sys.modules for name in (
+        "bybit_workbench.component_compatibility_registry",
+        "component_registry_writer", "component_registry_receipts", "component_registry_backfill",
+    )), "REGISTRY_SHADOW_PREREQUISITE")
+    catalogue = "bybit_workbench.p90_component_contracts"
+    paths = (
+        (catalogue, "src/bybit_workbench/p90_component_contracts.py"),
+        *((name, "operations/infrastructure/" + name + ".py") for name in (
+            "component_registry_health_shadow",
+            "component_registry_account_shadow",
+            "component_registry_r06_shadow",
+            "component_registry_observer_market_shadow",
+            "component_registry_private_proof_shadow",
+            "component_registry_private_proof_endpoint",
+            "component_registry_private_proof_collector",
+            "component_registry_remaining_sources",
+            "component_registry_remaining_live",
+        )),
+    )
+    _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
+    source_check()
+    verified = []
+    for name, path in paths:
+        data = git_bytes("show", reviewed_main + ":" + path)
+        _need(0 < len(data) <= 1024 * 1024, "REGISTRY_SHADOW_MODULE_BOUNDS")
+        origin = "<reviewed:" + reviewed_main + ":" + path + ">"
+        verified.append((name, origin, compile(data, origin, "exec")))
+    source_check()
+    loaded = []
+    try:
+        for name, origin, code in verified:
+            _need(name not in sys.modules, "REGISTRY_SHADOW_PREEXISTING")
+            module = types.ModuleType(name)
+            module.__file__ = origin
+            module.__package__ = name.rpartition(".")[0]
+            sys.modules[name] = module
+            loaded.append(name)
+            exec(code, module.__dict__)
+        source_check()
+        return sys.modules[catalogue]
+    except BaseException:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+        raise
+
+
+def _activate_initial_registry(
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    *, generation_id: str, attest: Callable[..., Any],
+) -> str:
+    """Internal initial registration in the verified controller closure.
+
+    Complete fixed endpoint attestation is required before a release selector
+    may invoke this helper. No request-supplied module or implicit activation.
+    """
+    first = _collect_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+    )
+    stage = sys.modules["component_dependency_prepare"]
+    backfill = sys.modules["component_registry_backfill"]
+    scope = frozenset(stage.registered_component_scope())
+    adapter = _load_registry_writer(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    module = _load_registry_shadow_verifiers(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+
+    def checked_attestation(inventory: Any) -> Any:
+        evidence = attest(inventory)
+        module.require_declared_graph(
+            tuple(member.release() for member in inventory),
+            evidence.provided, evidence.required, evidence.reviewed_lanes,
+        )
+        # The caller cannot manufacture Private proof results. The controller
+        # derives the draft receipts itself and uses only the fixed sealed
+        # least-privilege collector, never an in-process root runtime probe.
+        from bybit_workbench.component_compatibility_registry import ActiveSelection
+        from component_registry_health_shadow import collect_owner_health
+        from component_registry_private_proof_collector import collect_private_proof
+        from component_registry_remaining_live import collect_remaining_live
+        from component_registry_remaining_sources import collect_remaining_replay
+        from component_registry_writer import build_plan
+
+        releases = tuple(member.release() for member in inventory)
+        plan = build_plan(
+            generation_id=generation_id, previous_generation=None,
+            selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                           for release in releases),
+            provided=evidence.provided, required=evidence.required,
+            installed_at={member.component: member.accepted_at for member in inventory},
+        )
+        _need(not evidence.private_proof_shadow, "REGISTRY_PRIVATE_PROOF_EXTERNAL")
+        # Always derive remaining-lane synthetic results from actual installed
+        # bytes; a caller cannot supply a green result. Full attestation is
+        # still checked separately by build_initial_plan before any write.
+        remaining = collect_remaining_replay(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan,
+        )
+        _need(not evidence.remaining_endpoint_shadow, "REGISTRY_REMAINING_PROOF_EXTERNAL")
+        remaining_evidence = collect_remaining_live(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan, replay=remaining,
+        )
+        rows = collect_private_proof(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
+        )
+        owner_health = collect_owner_health(
+            components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, inventory=inventory, plan=plan,
+        )
+        return backfill.bind_initial_collected_evidence(
+            evidence, owner_health=owner_health, private_proof=rows, remaining=remaining_evidence,
+        )
+
+    initial = [first]
+
+    def collect() -> Any:
+        if initial:
+            return initial.pop()
+        return _collect_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+        )
+
+    return str(backfill.activate_initial_registry(
+        adapter=adapter, generation_id=generation_id, collect=collect,
+        attest=checked_attestation, source_check=source_check,
+        expected_components=scope, expected_processes=24,
+    ))
 
 
 def _verify_prior_successor(
@@ -1587,9 +1915,144 @@ def _load_dependency_prepare(
     return sys.modules[names[-1]]
 
 
+def _registry_transition_required(state_root: Path, raw: bytes) -> bool:
+    """The old mechanical route cannot bypass an existing registry selection/fence."""
+    root = state_root / "component-registry"
+    if not os.path.lexists(root):
+        return False
+    _protected(root, directory=True)
+    return any(os.path.lexists(root / name) for name in (
+        "active.json", "pending.json", "transition-" + _hash(raw) + "-intent.json",
+    ))
+
+
+def _registry_successor_evidence(
+    *, adapter: Any, scope: dict[str, str], request_sha256: str, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+    backup_root: Path, lock_path: Path, lock_fd: int, saved_transition: Any,
+    selection: dict[str, Any], prepared: bytes,
+) -> Any:
+    """Permanent route: actual inventory and saved graph, never a request-supplied plan.
+
+    Fresh endpoint attestation is a separate prerequisite. Missing evidence
+    cannot be replaced by semantic declarations or legacy commit equality.
+    """
+    module, stage = _load_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+
+    def collect() -> Any:
+        return _collect_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+        )
+
+    def attest_candidate(*, selected: Any, inventory: Any) -> Any:
+        artifact = module.prepared_registry_artifact(
+            stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+        )
+        module.verify_prepared_registry_prior(artifact, inventory)
+        source_check()
+        catalogue = _load_registry_shadow_verifiers(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+        )
+        return module.attest_reviewed_candidate(
+            selected, artifact, catalogue, request_sha256=request_sha256,
+            reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+
+    return module.build_transition_evidence(
+        adapter=adapter, scope=scope, request_sha256=request_sha256, collect=collect,
+        saved_transition=saved_transition, attest_candidate=attest_candidate,
+    )
+
+
+def _run_registry_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    evidence: Callable[..., Any], actuate: Callable[..., str],
+) -> str:
+    """Fixed integration under the actuator's existing lock.
+
+    Trusted controller code independently attests the reviewed graph and
+    physical readback. The request cannot substitute a plan or a writer.
+    """
+    source_check()
+    receipt_path = state_root / ("successor-" + _hash(prepared) + ".json")
+    info = _protected(receipt_path)
+    _need(0 < info.st_size <= 4096, "REGISTRY_SUCCESSOR_RECEIPT_BOUNDS")
+    receipt_raw = receipt_path.read_bytes()
+    receipt = json.loads(receipt_raw)
+    _need(_hash(receipt_raw) == selection["prepare_receipt_sha256"]
+          and receipt.get("state") == "SEALED_SUCCESSOR_PREPARED"
+          and receipt.get("request_sha256") == _hash(prepared)
+          and receipt.get("component") == plan["component"]
+          and receipt.get("source_commit") == plan["source_commit"]
+          and receipt.get("prior_manifest_sha256") == plan["prior_manifest_sha256"]
+          and receipt.get("dependency_digest") == plan["dependency_digest"]
+          and receipt.get("activation_authority") is False
+          and receipt.get("runtime_behavior_verified") is False
+          and isinstance(receipt.get("manifest_sha256"), str)
+          and _DIGEST.fullmatch(receipt["manifest_sha256"]) is not None,
+          "REGISTRY_SUCCESSOR_RECEIPT")
+    scope = {k: plan[k] for k in ("component", "baseline_commit", "source_commit",
+                                  "prior_manifest_sha256", "dependency_digest")}
+    scope["manifest_sha256"] = receipt["manifest_sha256"]
+    adapter = _load_registry_writer(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    key = _hash(raw)
+    saved_transition = adapter.saved_transition(key, scope)
+    candidate, readback = evidence(
+        adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
+        git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+        backup_root=backup_root, lock_path=lock_path, lock_fd=lock_fd,
+        saved_transition=saved_transition,
+        **({"selection": selection, "prepared": prepared}
+           if evidence is _registry_successor_evidence else {}),
+    )
+    if saved_transition is not None:
+        _need(candidate == saved_transition[0], "REGISTRY_SUCCESSOR_SAVED_PLAN_DRIFT")
+        candidate = saved_transition[0]
+
+    def guard() -> None:
+        source_check()
+        held, current = os.fstat(lock_fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+              and receipt_path.read_bytes() == receipt_raw, "REGISTRY_SUCCESSOR_DRIFT")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def apply(tx: Any) -> str:
+        try:
+            return actuate(tx.scoped_compatibility(scope), tx.observer_admission(key)
+                           if scope["component"] == "ENTRY_OBSERVER" else None)
+        except RuntimeError as exc:
+            # Fixed mechanical owners emit these codes only after durable,
+            # independently verified rollback. The registry transaction still
+            # requires exact physical prior and DB/receipt reconciliation.
+            if str(exc) not in (
+                "SUCCESSOR_ROLLED_BACK", "COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED",
+                "COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED",
+            ):
+                raise
+            return "COMPONENT_GENERATION_ROLLED_BACK"
+
+    guard()
+    result = adapter.transition_activation(candidate, readback).run(
+        request_sha256=key, scope=scope, source_check=guard, actuate=apply,
+    )
+    _need(result in ("ACTIVATED", "NOT_ACTIVATED"), "REGISTRY_SUCCESSOR_TERMINAL")
+    return ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
+            else "COMPONENT_GENERATION_ROLLED_BACK")
+
+
 def run_component_release(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+    compatibility_check: Callable[[str, str, str], None] | None = None,
+    observer_admission: Callable[..., dict[str, str]] | None = None,
+    registry_evidence: Callable[..., Any] | None = None,
 ) -> str:
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
@@ -1599,7 +2062,11 @@ def run_component_release(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, state_root=state_root,
             backup_root=backup_root, lock_path=lock_path,
+            **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+            **({"observer_admission": observer_admission} if observer_admission else {}),
+            **({"registry_evidence": registry_evidence} if registry_evidence else {}),
         ))
+    _need(registry_evidence is None, "REGISTRY_SUCCESSOR_OPERATION_SCOPE")
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
             raw, reviewed_main=reviewed_main, git_bytes=git_bytes,

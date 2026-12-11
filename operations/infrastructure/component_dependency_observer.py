@@ -21,6 +21,7 @@ from component_release_runtime import (
     FullUnitComponentBindings,
     _JournalUnavailable,
     observer_dependency_binding,
+    observer_sealed_successor_binding,
     transition_component,
 )
 from observer_signed_stability_865 import ReleaseTiming
@@ -366,9 +367,10 @@ def prove_owner(backend: int, pid: int) -> None:
 
 
 def loaded(plan: dict[str, Any], root: Path, dependency: Path, *,
-           candidate: bool) -> dict[str, Any]:
+           candidate: bool, expected_restarts: str = "0") -> dict[str, Any]:
     fields = stage._binding_unit(_OWNER)
-    need(fields["NeedDaemonReload"] == "no" and fields["NRestarts"] == "0", "UNIT_IDENTITY")
+    need(fields["NeedDaemonReload"] == "no" and expected_restarts.isdigit()
+         and fields["NRestarts"] == expected_restarts, "UNIT_IDENTITY")
     identity = host._loaded(_UNIT, root, _ENTRY, commit=root.name)
     proc = Path("/proc") / str(identity["pid"])
     argv = (proc / "cmdline").read_bytes().split(b"\0")
@@ -733,11 +735,18 @@ def stopped_recovery_manager(bound: bytes, *, exit_status: str = "42") -> dict[s
 def _recovery_admission(
     raw: bytes, *, prepare_main: str, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
-    already_adopted: bool = False,
+    already_adopted: bool = False, retained_bound: bytes | None = None,
 ) -> dict[str, Any]:
-    """Read-only prior/target admission under the existing release lock."""
+    """Read-only prior/target admission under the existing release lock.
+
+    A retained cutover reconstructs the original binding from its sealed
+    backup, not from the currently selected unit. Live admission is then
+    performed by the versioned cutover reader, never by the adoption child.
+    """
     plan = stage._successor_request(raw)
-    need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
+    need(plan["component"] == "ENTRY_OBSERVER"
+         and plan.get("observer_successor_mode") is None
+         and os.geteuid() == 0, "RECOVERY_SCOPE")
     source_check()
     git_bytes("merge-base", "--is-ancestor", prepare_main, reviewed_main)
     need(git_bytes("show", prepare_main + ":" + stage._REQUEST) == raw,
@@ -751,7 +760,7 @@ def _recovery_admission(
     prior = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
     root = prior.parent / plan["source_commit"]
     pinned = artifact(previous, prior, dependency, git_bytes, reviewed_main)
-    bound = stage._unit_file(_OWNER.unit_path)
+    bound = stage._unit_file(_OWNER.unit_path) if retained_bound is None else retained_bound
     journal = state_root / ("dependency-bind-" + key + ".jsonl")
     backup = backup_root / ("dependency-bind-" + key)
     info = host._protected(journal)
@@ -767,15 +776,17 @@ def _recovery_admission(
         plan, prior_raw, journal_raw=journal_raw, backup_raw=backup_raw,
         pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
     )
-    manager = stopped_recovery_manager(bound, exit_status="44" if already_adopted else "42")
-    initial = run_probe(dependency, prior, _DB)
-    active_rows({**previous, "source_commit": root.name} if already_adopted else previous,
-                initial, now=time.time(), owner=False)
-    if not already_adopted:
-        preserve(accepted, initial)
-    # The retained-adoption route must separately verify the complete saved
-    # adoption and rollback evidence before any metadata or service change.
-    need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    manager, initial = None, None
+    if retained_bound is None:
+        manager = stopped_recovery_manager(bound, exit_status="44" if already_adopted else "42")
+        initial = run_probe(dependency, prior, _DB)
+        active_rows({**previous, "source_commit": root.name} if already_adopted else previous,
+                    initial, now=time.time(), owner=False)
+        if not already_adopted:
+            preserve(accepted, initial)
+        need(initial["owners"] == [], "RECOVERY_PRIOR_OWNER")
+    else:
+        need(already_adopted, "RECOVERY_RETAINED_ADMISSION_SCOPE")
     # The controller's fixed reviewed Observer adapter owns source planning
     # and exact archive rehearsal evidence. No second release controller.
     adapter = host._load_observer_adapter(reviewed_main, git_bytes, state_root)
@@ -943,6 +954,1003 @@ def prepare_recovery_locked(
     host._protected(path)
     need(path.read_bytes() == receipt, "RECOVERY_PREPARE_RECEIPT_DRIFT")
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+_RUNNING_SCHEMA = "ENTRY_OBSERVER_COMPONENT_SEALED_SUCCESSOR_V1"
+_UNIT_SOURCE = "operations/systemd/cripta-universal-entry-observer.service"
+
+
+def running_successor_files(
+    plan: dict[str, Any], prior_manifest: bytes, prior_unit: bytes, *,
+    dependency: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> tuple[dict[str, bytes], bytes]:
+    """Derive a component-local artifact, not cursor adoption authority."""
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    need(plan["component"] == "ENTRY_OBSERVER" and plan.get("observer_successor_mode") == "RUNNING"
+         and baseline != commit and dependency.name == plan["dependency_digest"],
+         "RUNNING_SCOPE")
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    meta = json.loads(prior_manifest)
+    need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"]
+         and dep.digest(prior_unit) == plan["prior_unit_sha256"]
+         and meta["component"] == "ENTRY_OBSERVER" and meta["source_commit"] == baseline
+         and meta["schema"] in ("ENTRY_OBSERVER_COMPONENT_SUCCESSOR_V2",
+                                "ENTRY_OBSERVER_COMPONENT_SEALED_RECOVERY_V1", _RUNNING_SCHEMA)
+         and meta["migrations"] == "NONE", "RUNNING_PRIOR_MANIFEST")
+    inventory = meta["source_sha256"]
+    need(isinstance(inventory, dict) and 0 < len(inventory) <= 5000
+         and {_ENTRY, _LOCK, _UNIT_SOURCE, "src/bybit_workbench/__init__.py"} <= set(inventory)
+         and all(isinstance(p, str) and Path(p).as_posix() == p
+                 and not Path(p).is_absolute() and ".." not in Path(p).parts
+                 and ".venv" not in Path(p).parts
+                 and isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d)
+                 for p, d in inventory.items()), "RUNNING_SOURCE_INVENTORY")
+    prior = host.archive_files(git_bytes(
+        "archive", "--format=tar", baseline, "--", *sorted(inventory),
+    ))
+    need(set(prior) == set(inventory)
+         and all(dep.digest(data) == inventory[p] for p, data in prior.items()),
+         "RUNNING_PRIOR_GIT_BYTES")
+    fixed = {p for p in inventory if not p.startswith("src/")}
+    files = host.archive_files(git_bytes(
+        "archive", "--format=tar", commit, "--", "src", *sorted(fixed),
+    ))
+    need({p for p in files if not p.startswith("src/")} == fixed
+         and "src/bybit_workbench/__init__.py" in files
+         and files[_LOCK] == prior[_LOCK]
+         and dep.digest(files[_LOCK]) == meta["dependency_lock_sha256"],
+         "RUNNING_SOURCE_CLOSURE")
+    changed = sorted(p for p in set(prior) | set(files) if prior.get(p) != files.get(p))
+    need(any(p not in (_LOCK, _UNIT_SOURCE) for p in changed), "RUNNING_NO_EXECUTABLE_DELTA")
+    unit = observer_sealed_successor_binding(prior_unit, baseline, commit, dependency.name)
+    manifest = {
+        "schema": _RUNNING_SCHEMA, "component": "ENTRY_OBSERVER", "source_commit": commit,
+        "previous_component_commit": baseline, "controller_commit": reviewed_main,
+        "previous_manifest_sha256": dep.digest(prior_manifest),
+        "rollback_unit_sha256": dep.digest(prior_unit), "unit_sha256": dep.digest(unit),
+        "dependency_digest": dependency.name,
+        "dependency_lock_sha256": meta["dependency_lock_sha256"],
+        "producer_commit": meta["producer_commit"], "migrations": "NONE",
+        "source_sha256": {p: dep.digest(data) for p, data in files.items()},
+        "changed_sources": changed,
+    }
+    return {**files, "COMPONENT_MANIFEST.json": dep.canonical(manifest) + b"\n",
+            "pinned_observer.service": unit, "INSTALLED_COMMIT": (commit + "\n").encode(),
+            "COMPONENT_INSTALLED_COMMIT": (commit + "\n").encode()}, unit
+
+
+def _running_successor_inputs(
+    raw: bytes, *, prepare_main: str, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, dependency: Path,
+) -> dict[str, Any]:
+    """Re-attest terminal predecessor evidence, not its historical PID."""
+    plan = stage._successor_request(raw)
+    need(plan.get("observer_successor_mode") == "RUNNING"
+         and plan["component"] == "ENTRY_OBSERVER", "RUNNING_SCOPE")
+    git_bytes("merge-base", "--is-ancestor", prepare_main, reviewed_main)
+    need(git_bytes("show", prepare_main + ":" + stage._REQUEST) == raw, "RUNNING_REQUEST")
+    main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    previous_raw = git_bytes("show", main + ":" + stage._REQUEST)
+    need(dep.digest(previous_raw) == key, "RUNNING_PRIOR_REQUEST")
+    old = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
+    root = old.parent / plan["source_commit"]
+    for path in (Path("/srv"), Path("/srv/cripta"), stage._COMPONENTS,
+                 old.parent.parent, old.parent, old):
+        host._protected(path, directory=True)
+    manifest_path = old / "COMPONENT_MANIFEST.json"
+    info = host._protected(manifest_path)
+    need(0 < info.st_size <= 4 * 1024 * 1024, "RUNNING_MANIFEST_BOUNDS")
+    manifest = manifest_path.read_bytes()
+    meta = json.loads(manifest)
+    need(dep.digest(manifest) == plan["prior_manifest_sha256"], "RUNNING_PRIOR_MANIFEST")
+    selection = None
+    prepared = None
+    if json.loads(previous_raw).get("operation") == "ACTIVATE_SEALED_SUCCESSOR":
+        selection, prepared = stage._selected_successor_preparation(
+            previous_raw, reviewed_main=main, git_bytes=git_bytes,
+        )
+        previous = stage._successor_request(prepared)
+        prefix = ("observer-successor-" if previous.get("observer_successor_mode") == "RUNNING"
+                  else "observer-recovery-")
+    else:
+        previous = stage.parse_binding_request(previous_raw)
+        prefix = "dependency-bind-"
+    need(previous["component"] == "ENTRY_OBSERVER"
+         and previous["source_commit"] == old.name
+         and previous["dependency_digest"] == dependency.name, "RUNNING_PRIOR_SCOPE")
+    journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
+    info = host._protected(journal)
+    need(0 < info.st_size <= 16 * 1024 * 1024, "RUNNING_PRIOR_JOURNAL_BOUNDS")
+    journal_raw = journal.read_bytes()
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need(journal_raw.endswith(b"\n") and len(events) >= 2
+         and events[0].get("phase") == "ADMISSION"
+         and events[0].get("request_sha256") == key
+         and events[0].get("reviewed_main") == main
+         and events[-1].get("phase") == "COMPONENT_RUNTIME_ACCEPTED"
+         and events[-1].get("source_commit") == old.name
+         and events[-1].get("dependency_digest") == dependency.name
+         and events[-1].get("neighbors_unchanged") is True
+         and sum(e.get("phase") == "COMPONENT_RUNTIME_ACCEPTED" for e in events) == 1,
+         "RUNNING_PRIOR_TERMINAL")
+    host._protected(backup, directory=True)
+    for name in ("manifest.json", "prior.service", "candidate.service"):
+        host._protected(backup / name)
+    proof = (backup / "manifest.json").read_bytes()
+    bindings = {name: (backup / name).read_bytes()
+                for name in ("prior.service", "candidate.service")}
+    bound = bindings["candidate.service"]
+    need(dep.digest(proof) == events[0].get("manifest_sha256")
+         and dep.digest(bound) == plan["prior_unit_sha256"], "RUNNING_PRIOR_CHECKPOINT")
+    if selection is None:
+        pinned = artifact(previous, old, dependency, git_bytes, reviewed_main)
+        recovery_prior_receipt(
+            plan, previous_raw, journal_raw=journal_raw, backup_raw=proof, pinned=pinned,
+            bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        )
+
+        def verify_artifact() -> None:
+            need(artifact(previous, old, dependency, git_bytes, reviewed_main) == pinned,
+                 "RUNNING_PRIOR_ARTIFACT")
+    else:
+        assert prepared is not None
+        host._protected(backup / "preparation.json")
+        receipt = (backup / "preparation.json").read_bytes()
+        bindings["preparation.json"] = receipt
+        stage._verify_successor_prepared_receipt(
+            selection, prepared, receipt, manifest=manifest, candidate_unit=bound,
+            prior_pid=json.loads(receipt)["prior_pid"],
+        )
+        stable = [e for e in events if e.get("phase") in (
+            "OBSERVER_RECOVERY_STABILITY_PROVEN", "OBSERVER_RUNNING_STABILITY_PROVEN",
+        )]
+        need(len(stable) == 1 and type(stable[0].get("seconds")) in (int, float)
+             and stable[0]["seconds"] >= 1800 and type(stable[0].get("samples")) is int
+             and stable[0]["samples"] > 0 and stable[0]["process"]["commit"] == old.name
+             and stable[0]["process"]["pid"] > 0
+             and meta.get("dependency_digest") == dependency.name
+             and meta.get("unit_sha256") == dep.digest(bound), "RUNNING_PRIOR_STABILITY")
+        sources = host.archive_files(git_bytes(
+            "archive", "--format=tar", old.name, "--", *sorted(meta["source_sha256"]),
+        ))
+        need({p: dep.digest(v) for p, v in sources.items()} == meta["source_sha256"],
+             "RUNNING_PRIOR_SOURCE")
+        previous_files = {
+            **sources, "COMPONENT_MANIFEST.json": manifest, "pinned_observer.service": bound,
+            "INSTALLED_COMMIT": (old.name + "\n").encode(),
+            "COMPONENT_INSTALLED_COMMIT": (old.name + "\n").encode(),
+        }
+
+        def verify_artifact() -> None:
+            _verify_recovery_artifact(old, previous_files)
+
+    def verify_prior() -> None:
+        need(journal.read_bytes() == journal_raw, "RUNNING_PRIOR_JOURNAL_DRIFT")
+        host._verify_rollback_checkpoint(backup, proof, bindings)
+        verify_artifact()
+
+    verify_prior()
+    files, unit = running_successor_files(
+        plan, manifest, bound, dependency=dependency, reviewed_main=prepare_main,
+        git_bytes=git_bytes,
+    )
+    return dict(plan=plan, old=old, root=root, files=files, unit=unit, bound=bound,
+                previous_manifest=manifest, producer_commit=meta["producer_commit"],
+                verify_prior=verify_prior)
+
+
+def _stage_running_artifact(root: Path, files: dict[str, bytes]) -> None:
+    gid = grp.getgrnam("cripta").gr_gid
+    for directory in (root.parent.parent, root.parent):
+        host._protected(directory, directory=True)
+    pending = root.with_name(".pending-" + root.name)
+    need(not os.path.lexists(pending), "RUNNING_PENDING_STAGE_UNKNOWN")
+    if not os.path.lexists(root):
+        host._dir(pending, gid)
+        destinations = {pending / name: data for name, data in files.items()}
+        directories = {parent for path in destinations for parent in path.parents
+                       if parent != pending and parent.is_relative_to(pending)}
+        for directory in sorted(directories, key=lambda p: len(p.parts)):
+            host._dir(directory, gid)
+        for path, data in destinations.items():
+            host._write(path, data, gid)
+        for directory in sorted(directories, key=lambda p: -len(p.parts)):
+            host._syncdir(directory)
+        host._syncdir(pending)
+        _seal_recovery_artifact(pending, files)
+        pending.rename(root)
+        host._syncdir(root.parent)
+    _verify_recovery_artifact(root, files)
+
+
+def prepare_running_locked(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
+) -> str:
+    """Prepare a running-owner successor without stopping or writing any cursor."""
+    need(os.geteuid() == 0, "RUNNING_ACTOR")
+    source_check()
+    package = _running_successor_inputs(
+        raw, prepare_main=reviewed_main, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    old, root = package["old"], package["root"]
+    plan = {"source_commit": old.name, "producer_commit": package["producer_commit"]}
+
+    def read_prior() -> tuple[dict[str, Any], dict[str, Any]]:
+        fields = stage._binding_unit(_OWNER)
+        need(stage._unit_file(_OWNER.unit_path) == package["bound"]
+             and fields["ActiveState"] == "active" and fields["SubState"] == "running"
+             and not any(_UNIT in line.split() for line in
+                         host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+             "RUNNING_PRIOR_UNIT")
+        identity = loaded(plan, old, dependency, candidate=True,
+                          expected_restarts=fields["NRestarts"])
+        snapshot = run_probe(dependency, old, _DB)
+        sample(plan, snapshot, stage._binding_status(_OWNER),
+               started=time.time()-30, now=time.time())
+        prove_owner(snapshot["owners"][0], identity["pid"])
+        need(stage._binding_unit(_OWNER) == fields, "RUNNING_PRIOR_PROCESS_DRIFT")
+        return {**identity, "restarts": fields["NRestarts"]}, snapshot
+
+    identity, before = read_prior()
+    _stage_running_artifact(root, package["files"])
+    _recovery_actor_preflight(dependency, root)
+    versions = {}
+    for line in (root / _LOCK).read_text().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([a-z0-9-]+)==([0-9.]+) --hash=sha256:[a-f0-9]{64}", line)
+        need(match is not None, "RUNNING_LOCK_FORMAT")
+        assert match is not None
+        name, version = match.groups()
+        need(name not in versions, "RUNNING_LOCK_DUPLICATE")
+        versions[name] = version
+    need(len(versions) == 9, "RUNNING_LOCK_CLOSURE")
+    site = str(dependency / "usr/lib/python3.12/site-packages")
+    probes = [run_probe(dependency, location, _IMPORT, isolated=True,
+                        args=(str(location), site, json.dumps(versions, sort_keys=True)))
+              for location in (old, root)]
+    need(probes[0] == probes[1] and probes[1].get("versions") == versions
+         and probes[1].get("python", [])[:2] == [3, 12]
+         and type(probes[1].get("pq")) is int and probes[1]["pq"] > 0,
+         "RUNNING_IMPORT_ABI")
+    source_check()
+    package["verify_prior"]()
+    current, after = read_prior()
+    need(current == identity, "RUNNING_PRIOR_PROCESS_DRIFT")
+    preserve(before, after)
+    return stage._persist_successor_preparation(
+        state_root, raw, manifest=package["files"]["COMPONENT_MANIFEST.json"],
+        candidate_unit=package["unit"], prior_pid=identity["pid"],
+    )
+
+
+
+# Fixed child under the existing cripta actor. The controller verifies both
+# receipt identities; the child cannot write the compatibility registry.
+_DIRECTED_CHILD = r'''
+import json,sys,psycopg
+from operations.monitoring.r06_pg_only_entry import _bundles
+from operations.monitoring.r06_entry_resume import (
+    DirectedCursorTransfer, transfer_directed_cursors, reconcile_directed_cursors,
+    _require_safe_existing_checkpoint_bridge,
+)
+mode,raw,rows=sys.argv[1:]
+spec=DirectedCursorTransfer(**json.loads(raw))
+spec.validate()
+expected=json.loads(rows)
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as db:
+    if mode=="PREFLIGHT":
+        with db.transaction():
+            db.execute("SET TRANSACTION READ ONLY")
+            assert db.execute("SELECT current_user,session_user").fetchone()==("cripta","cripta")
+            relation="strategy_entry.p90_r06_directed_cursor_transfers"
+            privileges=db.execute(
+                "SELECT has_table_privilege(current_user,%s,'SELECT'),"
+                "has_table_privilege(current_user,%s,'INSERT'),"
+                "has_table_privilege(current_user,%s,'UPDATE'),"
+                "has_table_privilege(current_user,%s,'DELETE'),"
+                "has_table_privilege(current_user,%s,'TRUNCATE')",(relation,)*5).fetchone()
+            assert privileges==(True,True,False,False,False)
+            _require_safe_existing_checkpoint_bridge(db)
+    else:
+        bundles=_bundles(db)
+        if mode=="TRANSFER":
+            def attest(value):
+                assert value==spec
+            transfer_directed_cursors(db,transfer=spec,expected=expected,bundles=bundles,
+                                      verify_admission=attest)
+        elif mode=="RECONCILE":
+            reconcile_directed_cursors(db,transfer=spec,expected=expected,bundles=bundles)
+        else:
+            raise RuntimeError("R06_DIRECTED_TRANSFER_MODE")
+print(json.dumps({"state":mode,"request_sha256":spec.request_sha256,
+                  "direction":spec.direction},sort_keys=True))
+'''
+# Independent source publication proof, read in the same transaction as cursors.
+_RUNNING_DB = _DB.replace(
+    '    print(json.dumps({"source":source,',
+    '''    publications=docs("""SELECT to_jsonb(p) FROM (
+        SELECT publication_id,source_session_id,producer_release_commit,as_of_second
+        FROM analytics.market_publications WHERE source_session_id=%s
+        AND producer_release_commit=%s AND publication_status='WATERMARKS_ONLY'
+        ORDER BY publication_id DESC LIMIT 1) p""",
+        (source["source_session_id"],source["producer_release_commit"])) if source else []
+    print(json.dumps({"publication_head":publications[0] if publications else None,
+        "source":source,''',
+)
+_START_FIELDS = (
+    "Id", "ActiveState", "SubState", "MainPID", "NRestarts", "Job",
+    "InvocationID", "ExecMainPID", "ExecMainCode", "ExecMainStatus",
+    "ExecMainStartTimestampMonotonic", "ExecMainExitTimestampMonotonic",
+)
+
+
+def _running_start_fields() -> dict[str, str]:
+    args = ["show", _UNIT]
+    for key in _START_FIELDS:
+        args.extend(("-p", key))
+    values = dict(line.split("=", 1) for line in host._ctl(*args).splitlines() if "=" in line)
+    need(set(values) == set(_START_FIELDS) and values["Id"] == _UNIT, "RUNNING_START_FIELDS")
+    return values
+
+
+def known_running_start_failure(
+    intent: dict[str, Any], fields: dict[str, str], *, now_us: int,
+) -> bool:
+    """Require a new terminal non-restarting invocation, not a lost reply."""
+    numbers = ("ExecMainPID", "ExecMainStartTimestampMonotonic",
+               "ExecMainExitTimestampMonotonic")
+    if (set(fields) != set(_START_FIELDS) or fields["Id"] != _UNIT
+            or fields["ActiveState"] != "failed" or fields["SubState"] != "failed"
+            or fields["MainPID"] != "0" or fields["NRestarts"] != "0"
+            or fields["Job"] not in ("", "0") or fields["ExecMainCode"] != "1"
+            or fields["ExecMainStatus"] not in ("42", "44")
+            or re.fullmatch(r"[a-f0-9]{32}", fields["InvocationID"]) is None
+            or fields["InvocationID"] in ("0"*32, intent.get("invocation"))
+            or not all(fields[key].isdigit() for key in numbers)
+            or type(intent.get("started_us")) is not int):
+        return False
+    return (int(fields["ExecMainPID"]) > 0
+            and 0 < intent["started_us"] <= int(fields["ExecMainStartTimestampMonotonic"])
+            <= int(fields["ExecMainExitTimestampMonotonic"]) <= now_us)
+
+
+class _RunningStartFailed(RuntimeError):
+    def __init__(self, fields: dict[str, str], snapshot: dict[str, Any]):
+        super().__init__("COMPONENT_DEPENDENCY_OBSERVER_RUNNING_START_FAILED")
+        self.fields = fields
+        self.snapshot = snapshot
+
+
+def running_progress(initial: dict[str, Any], current: dict[str, Any], *, now: float) -> None:
+    session = initial["source"]["source_session_id"]
+    rows, active = keyed(initial["rows"]), keyed(current["rows"])
+    need(current["source"]["source_session_id"] == session, "RUNNING_PROGRESS_EPOCH")
+    if all(active[(session, s)]["last_publication_id"] >
+           rows[(session, s)]["last_publication_id"] for s in _SCOPES):
+        return
+    before, after = initial.get("publication_head"), current.get("publication_head")
+    need(isinstance(before, dict) and isinstance(after, dict)
+         and before["source_session_id"] == after["source_session_id"] == session
+         and before["producer_release_commit"] == after["producer_release_commit"]
+         == initial["source"]["producer_release_commit"]
+         and type(before["publication_id"]) is int and type(after["publication_id"]) is int
+         and after["publication_id"] > before["publication_id"]
+         and -2 <= now - stamp(after["as_of_second"]) < 5,
+         "RUNNING_UPSTREAM_PROGRESS_UNVERIFIED")
+    need(False, "RUNNING_NO_PROGRESS")
+
+
+_RUNNING_STEPS = (
+    "STOP_INTENT", "STOP_PROVEN", "CURSOR_INTENT", "CURSOR_PROVEN", "BINDING_INTENT",
+    "BINDING_PROVEN", "RELOAD_INTENT", "RELOAD_PROVEN", "START_INTENT", "START_PROVEN",
+)
+
+
+def verify_running_handoff(before: dict[str, Any], after: dict[str, Any], *,
+                           previous: str, target: str) -> None:
+    """Only the two active cursor identities change; historical rows remain."""
+    source = before["source"]
+    session = source["source_session_id"]
+    need(before["owners"] == after["owners"] == []
+         and before["source_count"] == after["source_count"] == 1
+         and before["source_owners"] == after["source_owners"]
+         and len(before["source_owners"]) == 1
+         and after["source"]["source_session_id"] == session
+         and after["source"]["producer_release_commit"] == source["producer_release_commit"]
+         and source["state"] == after["source"]["state"] == "ACTIVE"
+         and before["registrations"] == after["registrations"]
+         and before["bridges"] == after["bridges"]
+         and before["transitions"] == after["transitions"], "RUNNING_HANDOFF_SCOPE")
+    old, new = keyed(before["rows"]), keyed(after["rows"])
+    active = {k for k in old if k[0] == session}
+    need(old.keys() == new.keys() and active == {(session, s) for s in _SCOPES}
+         and previous != target, "RUNNING_HANDOFF_CHECKPOINTS")
+    for key, row in old.items():
+        if key in active:
+            need(row["consumer_release_commit"] == previous, "RUNNING_HANDOFF_PREVIOUS")
+            expected = {**row, "consumer_release_commit": target}
+        else:
+            expected = row
+        need(new[key] == expected, "RUNNING_HANDOFF_CURSOR_DRIFT")
+
+
+def _continue_running_switch(
+    rows: list[dict[str, Any]], *, prefix: str, previous: str, target: str,
+    reference: dict[str, Any], prior_process: dict[str, Any], prior_unit: bytes, target_unit: bytes,
+    guard: Callable[[], None], capture: Callable[[str], tuple[dict[str, Any], dict[str, Any]]],
+    stopped: Callable[[], dict[str, Any]], stop: Callable[[], None],
+    transfer: Callable[[dict[str, Any]], None],
+    reconcile: Callable[[dict[str, Any]], None], disk: Callable[[], bytes],
+    switch: Callable[[], None], reload_needed: Callable[[], bool], reload: Callable[[], None],
+    manager: Callable[[], None], start: Callable[[], None], record: Callable[..., None],
+    start_marker: Callable[[], dict[str, Any]] | None = None,
+    failed_start: Callable[[dict[str, Any]], _RunningStartFailed | None] | None = None,
+    stopped_prior: Callable[[], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Continue a durable prefix. Unknown STOP, cursor DML and START never replay."""
+    rows = list(rows)
+    phases = [row["phase"] for row in rows]
+    expected = [prefix + phase for phase in _RUNNING_STEPS]
+    need(phases == expected[:len(phases)], "RUNNING_JOURNAL_ORDER")
+
+    def mark(phase: str, **details: Any) -> None:
+        record(prefix + phase, **details)
+        rows.append({"phase": prefix + phase, **details})
+
+    guard()
+    if not rows:
+        if stopped_prior is None:
+            identity, snapshot = capture(previous)
+            need(identity == prior_process, "RUNNING_STOP_IDENTITY")
+        else:
+            identity, snapshot = prior_process, stopped_prior()
+        need(disk() == prior_unit, "RUNNING_STOP_IDENTITY")
+        manager()
+        preserve(reference, snapshot)
+        mark("STOP_INTENT", process=identity, snapshot=snapshot,
+             already_stopped=stopped_prior is not None)
+        guard()
+        if stopped_prior is None:
+            need(capture(previous)[0] == identity, "RUNNING_PRESTOP_PROCESS_DRIFT")
+            stop()
+    need(rows[0]["process"] == prior_process
+         and rows[0].get("already_stopped", False) == (stopped_prior is not None),
+         "RUNNING_STOP_RECEIPT")
+    if len(rows) == 1:
+        current = stopped_prior() if stopped_prior is not None else stopped()
+        need(disk() == prior_unit, "RUNNING_STOP_BINDING")
+        preserve(rows[0]["snapshot"], current)
+        need(current["source"]["source_session_id"] ==
+             rows[0]["snapshot"]["source"]["source_session_id"], "RUNNING_STOP_EPOCH")
+        mark("STOP_PROVEN", snapshot=current)
+    before = rows[1]["snapshot"]
+    if len(rows) == 2:
+        need(disk() == prior_unit, "RUNNING_CURSOR_PRIOR_BINDING")
+        current = stopped()
+        preserve(before, current)
+        need(current["rows"] == before["rows"], "RUNNING_STOPPED_DRIFT")
+        mark("CURSOR_INTENT", snapshot_sha256=dep.digest(dep.canonical(before)))
+        guard()
+        transfer(before)
+    need(rows[2]["snapshot_sha256"] == dep.digest(dep.canonical(before)),
+         "RUNNING_CURSOR_INTENT")
+    if len(rows) == 3:
+        need(disk() == prior_unit, "RUNNING_CURSOR_BINDING")
+        stopped()
+        reconcile(before)
+        current = stopped()
+        verify_running_handoff(before, current, previous=previous, target=target)
+        mark("CURSOR_PROVEN", snapshot=current)
+    adopted = rows[3]["snapshot"]
+    verify_running_handoff(before, adopted, previous=previous, target=target)
+    if len(rows) < 9:
+        current = stopped()
+        preserve(adopted, current)
+        need(current["rows"] == adopted["rows"], "RUNNING_ADOPTED_CURSOR_DRIFT")
+        reconcile(before)
+        if len(rows) == 4:
+            need(disk() == prior_unit, "RUNNING_PRIOR_BINDING")
+            mark("BINDING_INTENT")
+        if len(rows) == 5:
+            if disk() != target_unit:
+                need(disk() == prior_unit, "RUNNING_BINDING_UNKNOWN")
+                guard()
+                switch()
+            need(disk() == target_unit, "RUNNING_BINDING_READBACK")
+            mark("BINDING_PROVEN")
+        need(disk() == target_unit, "RUNNING_SELECTED_BINDING")
+        if len(rows) == 6:
+            mark("RELOAD_INTENT")
+        if len(rows) == 7:
+            if reload_needed():
+                guard()
+                reload()
+            manager()
+            mark("RELOAD_PROVEN")
+        manager()
+        need(not reload_needed(), "RUNNING_MANAGER_DRIFT")
+        mark("START_INTENT", marker=start_marker() if start_marker else {})
+        guard()
+        try:
+            start()
+        except (RuntimeError, OSError):
+            if failed_start is not None:
+                failure = failed_start(rows[8]["marker"])
+                if failure is not None:
+                    preserve(adopted, failure.snapshot)
+                    raise failure
+            raise
+    guard()
+    manager()
+    need(disk() == target_unit and not reload_needed(), "RUNNING_START_BINDING")
+    if len(rows) == 9 and failed_start is not None:
+        failure = failed_start(rows[8]["marker"])
+        if failure is not None:
+            preserve(adopted, failure.snapshot)
+            raise failure
+    try:
+        identity, snapshot = capture(target)
+    except (RuntimeError, OSError):
+        # The service can exit between systemd's initial successful START
+        # readback and acquisition of the PostgreSQL decision-owner lock.
+        if len(rows) == 9 and failed_start is not None:
+            failure = failed_start(rows[8]["marker"])
+            if failure is not None:
+                preserve(adopted, failure.snapshot)
+                raise failure
+        raise
+    need(identity["pid"] != rows[0]["process"]["pid"], "RUNNING_START_PID")
+    preserve(adopted, snapshot)
+    if len(rows) == 9:
+        mark("START_PROVEN", process=identity, snapshot=snapshot)
+    else:
+        need(rows[9]["process"] == identity, "RUNNING_START_PROCESS_DRIFT")
+        preserve(rows[9]["snapshot"], snapshot)
+    return identity, snapshot
+
+
+def _directed_specs(
+    *, admit: Callable[..., dict[str, str]], key: str, old: str, target: str,
+    manifests: dict[str, bytes], session: str, producer: str,
+) -> dict[str, dict[str, str]]:
+    """Require controller-supplied admission of both directions before STOP."""
+    result = {}
+    fields = {"previous_generation", "target_generation",
+              "previous_receipt_sha256", "target_receipt_sha256"}
+    for direction, previous, selected in (
+        ("FORWARD", old, target), ("ROLLBACK", target, old),
+    ):
+        proof = admit(
+            component="ENTRY_OBSERVER", request_sha256=key, direction=direction,
+            previous=previous, target=selected,
+            previous_manifest_sha256=dep.digest(manifests[previous]),
+            target_manifest_sha256=dep.digest(manifests[selected]),
+        )
+        need(isinstance(proof, dict) and set(proof) == fields
+             and all(isinstance(proof[k], str) and 0 < len(proof[k]) <= 128
+                     and not any(c.isspace() or ord(c) < 32 for c in proof[k])
+                     for k in fields)
+             and all(re.fullmatch(r"[a-f0-9]{64}", proof[k]) for k in
+                     ("previous_receipt_sha256", "target_receipt_sha256"))
+             and proof["previous_generation"] != proof["target_generation"],
+             "RUNNING_DIRECTED_ADMISSION")
+        result[direction] = {
+            **proof, "request_sha256": key, "direction": direction, "previous": previous,
+            "target": selected, "session": session, "producer": producer,
+        }
+    forward, rollback = result["FORWARD"], result["ROLLBACK"]
+    need(forward["target_generation"] == rollback["previous_generation"]
+         and forward["target_receipt_sha256"] == rollback["previous_receipt_sha256"],
+         "RUNNING_DIRECTED_ROLLBACK_LINEAGE")
+    return result
+
+
+def activate_running_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, dependency: Path,
+    admit: Callable[..., dict[str, str]],
+) -> str:
+    """Reuse the permanent physical actuator with a controller-owned cursor handoff."""
+    need(os.geteuid() == 0, "RUNNING_ACTOR")
+    source_check()
+    package = _running_successor_inputs(
+        prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
+        git_bytes=git_bytes, state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    old, root, files = package["old"], package["root"], package["files"]
+    bound, unit = package["bound"], package["unit"]
+    _verify_recovery_artifact(root, files)
+    key = dep.digest(raw)
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    info = host._protected(receipt_path)
+    need(0 < info.st_size <= 4096, "RUNNING_RECEIPT_BOUNDS")
+    receipt = receipt_path.read_bytes()
+    pid = json.loads(receipt)["prior_pid"]
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=unit, prior_pid=pid,
+    )
+    journal = state_root / ("observer-successor-" + key + ".jsonl")
+    backup = backup_root / ("observer-successor-" + key)
+    bindings = {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt}
+    names = set(stage._next_monitor_neighbors(_OWNER)) | {"cripta-gateway-prearm@evidence.service"}
+    timing = ReleaseTiming()
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    manifests = {
+        old.name: package["previous_manifest"], root.name: files["COMPONENT_MANIFEST.json"],
+    }
+
+    def neighbors() -> dict[str, Any]:
+        return {name: host._neighbor_unit(name) for name in names}
+
+    def idle() -> None:
+        need(not any(_UNIT in line.split() for line in
+                     host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+             "RUNNING_MANAGER_BUSY")
+
+    def disk() -> bytes:
+        return stage._unit_file(_OWNER.unit_path)
+
+    def probe() -> dict[str, Any]:
+        return run_probe(dependency, root, _RUNNING_DB)
+
+    def observed_plan(commit: str) -> dict[str, Any]:
+        return {"source_commit": commit, "producer_commit": package["producer_commit"]}
+
+    def identity(commit: str) -> dict[str, Any]:
+        fields = stage._binding_unit(_OWNER)
+        location = root if commit == root.name else old
+        result = loaded(observed_plan(commit), location, dependency, candidate=True,
+                        expected_restarts=fields["NRestarts"])
+        need(stage._binding_unit(_OWNER) == fields, "RUNNING_PROCESS_DRIFT")
+        return result
+
+    def capture(commit: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        idle()
+        process = identity(commit)
+        deadline = time.monotonic() + timing.startup_seconds
+        while True:
+            snapshot = probe()
+            need(identity(commit) == process, "RUNNING_PROCESS_DRIFT")
+            try:
+                active_rows(observed_plan(commit), snapshot, now=time.time(), owner=True)
+                prove_owner(snapshot["owners"][0], process["pid"])
+                return process, snapshot
+            except RuntimeError as exc:
+                if str(exc) != "COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING":
+                    raise
+                need(time.monotonic() < deadline, "RUNNING_OWNER_TIMEOUT")
+                time.sleep(timing.startup_poll_seconds)
+
+    def healthy(commit: str, snapshot: dict[str, Any]) -> None:
+        sample(observed_plan(commit), snapshot, stage._binding_status(_OWNER),
+               started=time.time()-30, now=time.time())
+
+    def specs(session: str) -> dict[str, dict[str, str]]:
+        return _directed_specs(
+            admit=admit, key=key, old=old.name, target=root.name, manifests=manifests,
+            session=session, producer=package["producer_commit"],
+        )
+
+    def child(mode: str, spec: dict[str, str], snapshot: dict[str, Any]) -> None:
+        expected = [r for r in snapshot["rows"] if r["source_session_id"] == spec["session"]]
+        need(len(expected) == 2, "RUNNING_CHILD_SCOPE")
+        result = run_probe(
+            dependency, root, _DIRECTED_CHILD, isolated=True,
+            args=(mode, dep.canonical(spec).decode(), dep.canonical(expected).decode()),
+        )
+        need(result == {"state": mode, "request_sha256": key, "direction": spec["direction"]},
+             "RUNNING_CHILD_RECEIPT")
+
+    retry = os.path.lexists(journal) or os.path.lexists(backup)
+    need(not retry or (os.path.lexists(journal) and os.path.lexists(backup)),
+         "RUNNING_OUTCOME_RECONCILE_FIRST")
+    if retry:
+        info = host._protected(journal)
+        need(0 < info.st_size <= 16 * 1024 * 1024, "RUNNING_JOURNAL_BOUNDS")
+        data = journal.read_bytes()
+        events = [json.loads(line) for line in data.splitlines()]
+        host._protected(backup, directory=True)
+        info = host._protected(backup / "manifest.json")
+        need(0 < info.st_size <= 4 * 1024 * 1024, "RUNNING_BACKUP_BOUNDS")
+        proof_raw = (backup / "manifest.json").read_bytes()
+        proof = json.loads(proof_raw)
+        need(data.endswith(b"\n") and bool(events)
+             and events[0].get("phase") == "ADMISSION"
+             and events[0].get("manifest_sha256") == dep.digest(proof_raw)
+             and events[0].get("request_sha256") == proof["request_sha256"] == key
+             and events[0].get("reviewed_main") == proof["reviewed_main"]
+             and proof["receipt_sha256"] == dep.digest(receipt)
+             and proof["prepared_sha256"] == dep.digest(prepared)
+             and proof["prior_process"]["pid"] == pid, "RUNNING_JOURNAL_IDENTITY")
+        git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
+        need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == raw,
+             "RUNNING_JOURNAL_SOURCE")
+    else:
+        need(disk() == bound, "RUNNING_PRIOR_BINDING")
+        process, initial = capture(old.name)
+        need(process["pid"] == pid, "RUNNING_PREPARED_PID")
+        healthy(old.name, initial)
+        _recovery_actor_preflight(dependency, root)
+        socket_preflight()
+        directed = specs(initial["source"]["source_session_id"])
+        child("PREFLIGHT", directed["FORWARD"], initial)
+        proof = {"request_sha256": key, "reviewed_main": reviewed_main,
+                 "receipt_sha256": dep.digest(receipt), "prepared_sha256": dep.digest(prepared),
+                 "prior_process": process, "initial": initial, "neighbors": neighbors(),
+                 "directed": directed, "boot_id": boot.read_text().strip(),
+                 "boot_policy": host._ctl("show", _UNIT, "--value", "-p", "UnitFileState").strip(),
+                 "rollback_reference": host._release_backup(
+                     "ENTRY_OBSERVER", old.name,
+                     prior_manifest_sha256=package["plan"]["prior_manifest_sha256"]),
+                 "timing": timing.receipt()}
+        proof_raw = dep.canonical(proof)
+        backup.mkdir(mode=0o700)
+        host._syncdir(backup_root)
+        for name, data in {**bindings, "manifest.json": proof_raw}.items():
+            host._write(backup / name, data, 0, 0o600)
+        host._syncdir(backup)
+        first = {"phase": "ADMISSION", "request_sha256": key, "reviewed_main": reviewed_main,
+                 "manifest_sha256": dep.digest(proof_raw)}
+        host._write(journal, dep.canonical(first) + b"\n", 0, 0o600)
+        host._syncdir(state_root)
+        events = [first]
+
+    boot_policies = ("enabled", "enabled-runtime", "disabled", "static", "indirect")
+    need(set(proof["neighbors"]) == names and proof["timing"] == timing.receipt()
+         and proof["boot_policy"] in boot_policies, "RUNNING_BACKUP_SCOPE")
+    session = proof["initial"]["source"]["source_session_id"]
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+            events.append({"phase": phase, **details})
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def immutable() -> None:
+        source_check()
+        package["verify_prior"]()
+        host._verify_rollback_checkpoint(backup, proof_raw, bindings)
+        _verify_recovery_artifact(root, files)
+        need(receipt_path.read_bytes() == receipt, "RUNNING_RECEIPT_DRIFT")
+
+    def guard() -> None:
+        immutable()
+        need(specs(session) == proof["directed"], "RUNNING_DIRECTED_ADMISSION_DRIFT")
+        need(boot.read_text().strip() == proof["boot_id"]
+             and host._ctl("show", _UNIT, "--value", "-p", "UnitFileState").strip()
+             == proof["boot_policy"] and neighbors() == proof["neighbors"],
+             "RUNNING_NEIGHBOR_OR_BOOT_DRIFT")
+        idle()
+
+    def stopped() -> dict[str, Any]:
+        guard()
+        fields = stage._binding_unit(_OWNER)
+        need(fields["MainPID"] == "0" and fields["ActiveState"] in ("inactive", "failed"),
+             "RUNNING_STOP_OUTCOME_UNKNOWN")
+        row = probe()
+        need(row["owners"] == [] and row["source_count"] == 1
+             and row["source"]["source_session_id"] == session, "RUNNING_STOP_OWNER_OR_EPOCH")
+        return row
+
+    def scope() -> None:
+        selected = root.name if disk() == unit else old.name
+        _, snapshot = capture(selected)
+        healthy(selected, snapshot)
+
+    class RunningBindings(FullUnitComponentBindings):
+        def _await_started(self, unit, check):
+            def same_pid():
+                try:
+                    check()
+                except dep.DependencyClosureBlocked as exc:
+                    if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                        "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                        raise
+                    raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+            super()._await_started(unit, same_pid)
+
+    io = RunningBindings(
+        component="ENTRY_OBSERVER", commit=root.name, prior_commit=old.name,
+        old=bound, new=unit, previous_running=True, dependency_digest=dependency.name,
+        preflight=lambda: proof["neighbors"],
+        loaded_check=lambda _, candidate: identity(root.name if candidate else old.name),
+        signed_check=None, neighbor_check=lambda _: guard(), scope_check=scope,
+        stopped_check=stopped, before_stop_check=guard, sealed_successor=True,
+    )
+
+    def start_marker() -> dict[str, Any]:
+        fields = _running_start_fields()
+        need(fields["MainPID"] == "0" and fields["ActiveState"] in ("inactive", "failed")
+             and fields["Job"] in ("", "0"), "RUNNING_START_PRESTATE")
+        return {"invocation": fields["InvocationID"], "started_us": time.monotonic_ns() // 1000}
+
+    def failed_start(marker: dict[str, Any]) -> _RunningStartFailed | None:
+        guard()
+        fields = _running_start_fields()
+        if not known_running_start_failure(marker, fields, now_us=time.monotonic_ns() // 1000):
+            return None
+        need(disk() == unit, "RUNNING_FAILED_START_BINDING")
+        io._verify_observer_recovery_manager()
+        snapshot = stopped()
+        need(_running_start_fields() == fields, "RUNNING_FAILED_INVOCATION_DRIFT")
+        active_rows(observed_plan(root.name), snapshot, now=time.time(), owner=False)
+        return _RunningStartFailed(fields, snapshot)
+
+    def direction(new: bool, rows: list[dict[str, Any]], reference: dict[str, Any],
+                  process: dict[str, Any], *, start_failure: dict[str, Any] | None = None,
+                  ) -> tuple[dict[str, Any], dict[str, Any]]:
+        previous, target = (old.name, root.name) if new else (root.name, old.name)
+        spec = proof["directed"]["FORWARD" if new else "ROLLBACK"]
+        io._verify_stop_scope()
+
+        def failed_prior() -> dict[str, Any]:
+            assert start_failure is not None
+            found = failed_start(start_failure["marker"])
+            need(found is not None and found.fields == start_failure["fields"],
+                 "RUNNING_FAILED_PRIOR_DRIFT")
+            assert found is not None
+            need(found.snapshot["rows"] == reference["rows"], "RUNNING_FAILED_PRIOR_CURSOR")
+            return found.snapshot
+
+        return _continue_running_switch(
+            rows, prefix="RUNNING_" if new else "RUNNING_ROLLBACK_",
+            previous=previous, target=target, reference=reference, prior_process=process,
+            prior_unit=bound if new else unit, target_unit=unit if new else bound,
+            guard=guard, capture=capture, stopped=stopped, stop=io.stop_owned,
+            transfer=lambda before: child("TRANSFER", spec, before),
+            reconcile=lambda before: child("RECONCILE", spec, before),
+            disk=disk, switch=lambda: io.switch(to_candidate=new),
+            reload_needed=lambda: stage._binding_unit(_OWNER)["NeedDaemonReload"] == "yes",
+            reload=io.reload, manager=io._verify_observer_recovery_manager,
+            start=lambda: io.start_owned(candidate=new), record=record,
+            start_marker=start_marker, failed_start=failed_start if new else None,
+            stopped_prior=failed_prior if start_failure is not None else None,
+        )
+
+    def stability(commit: str, process: dict[str, Any], initial: dict[str, Any]) -> dict[str, Any]:
+        begin = previous = time.monotonic()
+        deadline = begin + timing.total_seconds
+        last = initial
+        samples = 0
+        while time.monotonic() < deadline:
+            guard()
+            current, row = capture(commit)
+            need(current == process and current["restarts"] == "0", "RUNNING_STABILITY_PROCESS")
+            try:
+                healthy(commit, row)
+            except RuntimeError as exc:
+                if str(exc) != "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING":
+                    raise
+                need(samples == 0 and time.monotonic() - begin < timing.startup_seconds,
+                     "RUNNING_READY_TIMEOUT")
+                time.sleep(timing.sample_seconds)
+                continue
+            preserve(last, row)
+            last = row
+            now = time.monotonic()
+            need(samples == 0 or now - previous <= timing.max_sample_gap_seconds,
+                 "RUNNING_SAMPLE_GAP")
+            if samples == 0:
+                begin = now
+            previous = now
+            samples += 1
+            if now-begin >= timing.stability_seconds:
+                running_progress(initial, row, now=time.time())
+                return {"seconds": now-begin, "samples": samples,
+                        "process": process, "snapshot": row}
+            time.sleep(timing.sample_seconds)
+        raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RUNNING_STABILITY_TIMEOUT")
+
+    rows = events[1:]
+    failed = [i for i, event in enumerate(rows) if event["phase"] == "RUNNING_FAILURE"]
+    need(len(failed) <= 1, "RUNNING_JOURNAL_FAILURE")
+    terminal = rows[-1]["phase"] if rows else ""
+    start_failure = None
+    if failed:
+        cut = failed[0]
+        failure = rows[cut]
+        start_failure = failure.get("start_failure")
+        forward = ["RUNNING_" + step for step in _RUNNING_STEPS]
+        need([event["phase"] for event in rows[:cut]] ==
+             (forward[:-1] if start_failure is not None else forward),
+             "RUNNING_ROLLBACK_PREFIX")
+        if start_failure is not None:
+            need(start_failure["marker"] == rows[8]["marker"]
+                 and known_running_start_failure(
+                     start_failure["marker"], start_failure["fields"],
+                     now_us=time.monotonic_ns() // 1000),
+                 "RUNNING_FAILED_START_RECEIPT")
+            preserve(rows[3]["snapshot"], failure["snapshot"])
+        new, window = False, rows[cut+1:]
+        reference, process = failure["snapshot"], failure["process"]
+    else:
+        new, window = True, rows
+        reference, process = proof["initial"], proof["prior_process"]
+    selected = root.name if new else old.name
+    stable_phase = ("OBSERVER_RUNNING_STABILITY_PROVEN" if new
+                    else "OBSERVER_ROLLBACK_STABILITY_PROVEN")
+    terminal_phase = "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_ROLLBACK_VERIFIED"
+    if terminal == terminal_phase:
+        stable = window[-2]
+        prefix = "RUNNING_" if new else "RUNNING_ROLLBACK_"
+        need([r["phase"] for r in window[:-2]] == [prefix + s for s in _RUNNING_STEPS]
+             and stable["phase"] == stable_phase and stable["seconds"] >= timing.stability_seconds
+             and rows[-1]["source_commit"] == selected
+             and rows[-1]["dependency_digest"] == dependency.name
+             and rows[-1]["neighbors_unchanged"] is True, "RUNNING_TERMINAL_RECEIPT")
+        immutable()
+        current, row = capture(selected)
+        healthy(selected, row)
+        io._verify_observer_recovery_manager()
+        need(current["pid"] > 0 and disk() == (unit if new else bound),
+             "RUNNING_TERMINAL_IDENTITY")
+        return "COMPONENT_ALREADY_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+    stable = window[-1] if window and window[-1]["phase"] == stable_phase else None
+    if stable is not None:
+        window = window[:-1]
+    try:
+        current, initial = direction(new, window, reference, process, start_failure=start_failure)
+    except _RunningStartFailed as exc:
+        # Candidate already stopped; reverse the verified cursor before restoring
+        # the predecessor. Never repeat START or issue another STOP.
+        need(new and stable is None, "RUNNING_FAILED_START_SCOPE")
+        forward = events[1:]
+        need([r["phase"] for r in forward] ==
+             ["RUNNING_" + s for s in _RUNNING_STEPS[:-1]], "RUNNING_FAILED_START_PREFIX")
+        marker = forward[-1]["marker"]
+        need(known_running_start_failure(marker, exc.fields, now_us=time.monotonic_ns() // 1000),
+             "RUNNING_FAILED_START_RECEIPT")
+        checked = {"pid": int(exc.fields["ExecMainPID"]), "invocation": exc.fields["InvocationID"]}
+        start_failure = {"marker": marker, "fields": exc.fields}
+        record("RUNNING_FAILURE", process=checked, snapshot=exc.snapshot,
+               reason=str(exc), start_failure=start_failure)
+        restored, baseline = direction(
+            False, [], exc.snapshot, checked, start_failure=start_failure,
+        )
+        record("OBSERVER_ROLLBACK_STABILITY_PROVEN", **stability(old.name, restored, baseline))
+        guard()
+        record("COMPONENT_ROLLBACK_VERIFIED", source_commit=old.name,
+               dependency_digest=dependency.name, neighbors_unchanged=True)
+        raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from exc
+    try:
+        if stable is None:
+            record(stable_phase, **stability(selected, current, initial))
+        else:
+            need(stable["process"] == current and stable["seconds"] >= timing.stability_seconds,
+                 "RUNNING_STABILITY_RECEIPT")
+            preserve(stable["snapshot"], initial)
+            healthy(selected, initial)
+        guard()
+    except _JournalUnavailable:
+        raise
+    except RuntimeError as exc:
+        # Only known no-progress with healthy source and exact owner is reversible.
+        # Unknown commands, external read refusals and foreign owners stay fenced.
+        if not new or stable is not None or str(exc) != (
+            "COMPONENT_DEPENDENCY_OBSERVER_RUNNING_NO_PROGRESS"
+        ):
+            raise
+        checked, snapshot = capture(root.name)
+        need(checked == current, "RUNNING_ROLLBACK_PROCESS_DRIFT")
+        preserve(initial, snapshot)
+        record("RUNNING_FAILURE", process=checked, snapshot=snapshot, reason=str(exc))
+        restored, baseline = direction(False, [], snapshot, checked)
+        record("OBSERVER_ROLLBACK_STABILITY_PROVEN", **stability(old.name, restored, baseline))
+        record("COMPONENT_ROLLBACK_VERIFIED", source_commit=old.name,
+               dependency_digest=dependency.name, neighbors_unchanged=True)
+        raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from exc
+    record(terminal_phase, source_commit=selected,
+           dependency_digest=dependency.name, neighbors_unchanged=True)
+    return "COMPONENT_RUNTIME_ACCEPTED" if new else "COMPONENT_GENERATION_ROLLED_BACK"
+
 
 _RECOVERABLE_PRIOR_REASONS = {
     "R06_PG_ONLY_BLOCKED:R06PublishedEntryBlocked:R06_DISPATCH_PIN_WAIT_EXPIRED",
@@ -1172,6 +2180,503 @@ def recovery_adopted_evidence(
             "candidate_failure": failure}
 
 
+
+_CUTOVER_FORWARD = (
+    "RECOVERY_CUTOVER_ADMITTED", "RECOVERY_BINDING_INTENT", "RECOVERY_RELOAD_INTENT",
+    "RECOVERY_START_INTENT", "RECOVERY_START_PROVEN", "OBSERVER_RECOVERY_STABILITY_PROVEN",
+    "COMPONENT_RUNTIME_ACCEPTED",
+)
+_CUTOVER_ROLLBACK = (
+    "RECOVERY_CUTOVER_FAILED", "RECOVERY_ROLLBACK_STOP_INTENT",
+    "RECOVERY_ROLLBACK_STOP_PROVEN", "RECOVERY_ROLLBACK_BINDING_INTENT",
+    "RECOVERY_ROLLBACK_RELOAD_INTENT", "RECOVERY_ROLLBACK_ADOPTION_RETAINED",
+    "COMPONENT_ROLLBACK_VERIFIED",
+)
+
+
+def _retained_cutover_prefix(
+    events: list[dict[str, Any]], *, proof_raw: bytes, adopted_raw: bytes,
+    request_sha: str, prepared_sha: str, receipt_sha: str,
+) -> list[dict[str, Any]]:
+    """Only a durable, independently validated adoption can select this rail."""
+    proof = json.loads(proof_raw)
+    need(bool(events) and events[0].get("phase") == "ADMISSION"
+         and events[0].get("retained_cutover_protocol") == 1
+         and events[0].get("manifest_sha256") == dep.digest(proof_raw)
+         and events[0].get("request_sha256") == proof["request_sha256"] == request_sha
+         and events[0].get("reviewed_main") == proof["reviewed_main"]
+         and proof["prepared_sha256"] == prepared_sha and proof["receipt_sha256"] == receipt_sha
+         and dep.canonical(json.loads(adopted_raw)) == adopted_raw, "RETAINED_RECEIPT")
+    need(len(events) >= 2 and events[1].get("phase") == "SUCCESSOR_ADOPTION_INTENT"
+         and events[1].get("baseline_sha256") == dep.digest(dep.canonical(proof["baseline"])),
+         "RETAINED_ADOPTION_INTENT")
+    index = 2
+    while (index < len(events)
+           and events[index]["phase"] == "SUCCESSOR_ADOPTION_SERIALIZATION_RETRY"):
+        need(index <= 4 and events[index].get("retry_number") == index - 1
+             and re.fullmatch(
+                 r"COMPONENT_HOST_OBSERVER_SUCCESSOR_ADOPTION_FAILED:RC=1:"
+                 r"(?:TRANSACTION|OWNER_LOCK|FINANCIAL_GATE|CURSOR_COMPARE|EPOCH|"
+                 r"BASELINE_COMPATIBILITY|REGISTER_BASELINE|REGISTER|BRIDGE|COMMIT):"
+                 r"SerializationFailure:40001:NONE", str(events[index].get("reason")),
+             ) is not None, "RETAINED_ADOPTION_RETRY")
+        index += 1
+    if index == len(events):
+        return []  # adopted.json is durable; independently prove DB before recording receipt
+    need(events[index]["phase"] == "SUCCESSOR_ADOPTED"
+         and events[index].get("adopted_sha256") == dep.digest(adopted_raw),
+         "RETAINED_ADOPTION_RECEIPT")
+    return events[index+1:]
+
+
+def _retained_cutover_route(rows: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+    phases = [row["phase"] for row in rows]
+    failures = [i for i, phase in enumerate(phases) if phase == _CUTOVER_ROLLBACK[0]]
+    need(len(failures) <= 1, "RETAINED_WINDOW_FAILURE")
+    cut = failures[0] if failures else len(rows)
+    forward = phases[:cut]
+    need(forward == list(_CUTOVER_FORWARD[:cut]), "RETAINED_WINDOW_ORDER")
+    if not failures:
+        return True, rows
+    need(forward == list(_CUTOVER_FORWARD[:5])
+         and rows[cut].get("process") == rows[4].get("process"),
+         "RETAINED_ROLLBACK_PROCESS")
+    rollback = phases[cut:]
+    need(rollback == list(_CUTOVER_ROLLBACK[:len(rollback)]), "RETAINED_ROLLBACK_ORDER")
+    return False, rows[cut:]
+
+
+def _continue_retained_cutover(
+    rows: list[dict[str, Any]], *, new: bool, prior: bytes, candidate: bytes,
+    guard: Callable[[], None], disk: Callable[[], bytes],
+    stopped: Callable[[], None], running: Callable[[], dict[str, Any]],
+    stop: Callable[[], None], switch: Callable[[bool], None],
+    reload_needed: Callable[[], bool], reload: Callable[[], None],
+    manager: Callable[[], None], start: Callable[[], None], record: Callable[..., None],
+) -> dict[str, Any] | None:
+    """No adoption callback and no start of the predecessor exist on this rail."""
+    phases = [row["phase"] for row in rows]
+    if new:
+        need(bool(rows) and phases == list(_CUTOVER_FORWARD[:len(phases)]),
+             "RETAINED_WINDOW_ORDER")
+        allowed = (prior,) if len(rows) == 1 else (
+            (prior, candidate) if len(rows) == 2 else (candidate,)
+        )
+    else:
+        need(bool(rows) and phases == list(_CUTOVER_ROLLBACK[:len(phases)]),
+             "RETAINED_ROLLBACK_ORDER")
+        allowed = (candidate,) if len(rows) <= 3 else (
+            (prior, candidate) if len(rows) == 4 else (prior,)
+        )
+    guard()
+    need(disk() in allowed, "RETAINED_BINDING_DRIFT")
+    if new:
+        if "RECOVERY_START_INTENT" not in phases:
+            stopped()
+            if "RECOVERY_BINDING_INTENT" not in phases:
+                record("RECOVERY_BINDING_INTENT")
+            stopped()
+            if disk() != candidate:
+                need("RECOVERY_RELOAD_INTENT" not in phases and disk() == prior,
+                     "RETAINED_BINDING_DRIFT")
+                switch(True)
+            need(disk() == candidate, "RETAINED_BINDING_DRIFT")
+            if "RECOVERY_RELOAD_INTENT" not in phases:
+                record("RECOVERY_RELOAD_INTENT")
+            stopped()
+            if reload_needed():
+                reload()
+            stopped()
+            manager()
+            record("RECOVERY_START_INTENT")
+            stopped()
+            manager()
+            start()
+        guard()
+        manager()
+        identity = running()
+        if "RECOVERY_START_PROVEN" in phases:
+            need(rows[4].get("process") == identity, "RETAINED_START_PROCESS_DRIFT")
+        else:
+            record("RECOVERY_START_PROVEN", process=identity)
+        return identity
+    if "RECOVERY_ROLLBACK_STOP_INTENT" not in phases:
+        need(running() == rows[0]["process"], "RETAINED_ROLLBACK_PROCESS")
+        record("RECOVERY_ROLLBACK_STOP_INTENT")
+        stop()
+    stopped()  # unknown STOP is never issued again
+    if "RECOVERY_ROLLBACK_STOP_PROVEN" not in phases:
+        record("RECOVERY_ROLLBACK_STOP_PROVEN")
+    if "RECOVERY_ROLLBACK_BINDING_INTENT" not in phases:
+        record("RECOVERY_ROLLBACK_BINDING_INTENT")
+    stopped()
+    if disk() != prior:
+        need("RECOVERY_ROLLBACK_RELOAD_INTENT" not in phases and disk() == candidate,
+             "RETAINED_BINDING_DRIFT")
+        switch(False)
+    need(disk() == prior, "RETAINED_BINDING_DRIFT")
+    if "RECOVERY_ROLLBACK_RELOAD_INTENT" not in phases:
+        record("RECOVERY_ROLLBACK_RELOAD_INTENT")
+    stopped()
+    if reload_needed():
+        need("RECOVERY_ROLLBACK_ADOPTION_RETAINED" not in phases, "RETAINED_TERMINAL_DRIFT")
+        reload()
+    stopped()
+    manager()
+    return None
+
+
+def _retained_cutover_locked(
+    *, raw: bytes, prepared: bytes, selection: dict[str, Any], reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+    backup_root: Path, dependency: Path, journal: Path, backup: Path,
+    admitted: dict[str, Any] | None = None,
+) -> str:
+    """Continue physical selection from the original, immutable adoption evidence."""
+    def protected_bytes(path: Path, limit: int) -> bytes:
+        info = host._protected(path)
+        need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+             and 0 < info.st_size <= limit, "RETAINED_CHECKPOINT_MODE")
+        return path.read_bytes()
+
+    host._protected(backup, directory=True)
+    journal_raw = protected_bytes(journal, 8 * 1024 * 1024)
+    need(journal_raw.endswith(b"\n"), "RETAINED_JOURNAL_INCOMPLETE")
+    events = [json.loads(line) for line in journal_raw.splitlines()]
+    need(all(isinstance(row, dict) for row in events), "RETAINED_JOURNAL")
+    proof_raw = protected_bytes(backup / "manifest.json", 4 * 1024 * 1024)
+    adopted_raw = protected_bytes(backup / "adopted.json", 4 * 1024 * 1024)
+    proof, adopted = map(json.loads, (proof_raw, adopted_raw))
+    receipt = protected_bytes(backup / "preparation.json", 4096)
+    key = dep.digest(raw)
+    rows = _retained_cutover_prefix(
+        events, proof_raw=proof_raw, adopted_raw=adopted_raw, request_sha=key,
+        prepared_sha=dep.digest(prepared), receipt_sha=dep.digest(receipt),
+    )
+    git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
+    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == raw,
+         "RETAINED_REQUEST_DRIFT")
+    prior_unit = protected_bytes(backup / "prior.service", 16384)
+    if admitted is None:
+        admitted = _recovery_admission(
+            prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            backup_root=backup_root, dependency=dependency, already_adopted=True,
+            retained_bound=prior_unit,
+        )
+    previous, prior, root = admitted["previous"], admitted["prior"], admitted["root"]
+    bound, unit, files, adapter = (
+        admitted["bound"], admitted["unit"], admitted["files"], admitted["adapter"],
+    )
+    bindings = {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt}
+    need(bound == prior_unit, "RETAINED_PRIOR_BINDING")
+    receipt_path = state_root / ("successor-" + dep.digest(prepared) + ".json")
+    host._protected(receipt_path)
+    need(receipt_path.read_bytes() == receipt, "RETAINED_PREPARATION_DRIFT")
+    stage._verify_successor_prepared_receipt(
+        selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
+        candidate_unit=unit, prior_pid=0,
+    )
+    adapter._validate_successor_adoption(
+        proof["baseline"], adopted, prior.name, root.name, technical_retained=True,
+        registered_predecessor=prior.name not in {r[0] for r in proof["baseline"]["registrations"]},
+    )
+    need(adopted["owner_count"] == adopted["observer_locks"] == 0
+         and adopted["owner_pids"] == [] and all(v == 0 for v in adopted["financial"].values()),
+         "RETAINED_ADOPTED_OWNER")
+    session, producer, state = adopted["source"]
+    need(producer == previous["producer_commit"] and state == "ACTIVE", "RETAINED_SOURCE")
+    plan = {**previous, "source_commit": root.name}
+    expected_neighbors = set(stage._next_monitor_neighbors(_OWNER))
+    expected_neighbors.add("cripta-gateway-prearm@evidence.service")
+    need(set(proof["neighbors"]) == expected_neighbors, "RETAINED_NEIGHBOR_SCOPE")
+    timing = ReleaseTiming()
+    cutover_files: dict[str, bytes] = {}
+
+    def record(phase: str, **details: Any) -> None:
+        try:
+            host._record(journal, phase, **details)
+            events.append({"phase": phase, **details})
+        except Exception:
+            raise _JournalUnavailable("COMPONENT_JOURNAL_UNVERIFIED") from None
+
+    def guard() -> None:
+        source_check()
+        host._verify_rollback_checkpoint(backup, proof_raw, {**bindings, **cutover_files})
+        for name, data in {**bindings, **cutover_files}.items():
+            need(protected_bytes(backup / name, 4 * 1024 * 1024) == data,
+                 "RETAINED_CHECKPOINT_DRIFT")
+        need(protected_bytes(backup / "adopted.json", 4 * 1024 * 1024) == adopted_raw
+             and receipt_path.read_bytes() == receipt, "RETAINED_CHECKPOINT_DRIFT")
+        _verify_recovery_artifact(root, files)
+        need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == proof["boot_id"]
+             and host._ctl("show", _UNIT, "--value", "-p", "UnitFileState").strip()
+                 == proof["boot_policy"]
+             and {name: host._neighbor_unit(name) for name in expected_neighbors}
+                 == proof["neighbors"], "RETAINED_NEIGHBOR_OR_BOOT_DRIFT")
+        need(not any(_UNIT in line.split() for line in
+                     host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+             "RETAINED_MANAGER_BUSY")
+        fields = stage._binding_unit(_OWNER)
+        need(fields["FragmentPath"] == str(_OWNER.unit_path)
+             and stage._unit_file(_OWNER.unit_path) in (bound, unit), "RETAINED_UNIT_SCOPE")
+
+    def read_adopted() -> dict[str, Any]:
+        return adapter._db(
+            root, session, include_bridges=True,
+            probe=lambda location, program: run_probe(dependency, location, program),
+        )
+
+    def initial_stopped() -> dict[str, Any]:
+        guard()
+        need(stopped_recovery_manager(bound) == proof["manager"]
+             and stage._binding_status(_OWNER) == proof["prior_status"],
+             "RETAINED_PRIOR_INVOCATION")
+        need(read_adopted() == adopted, "RETAINED_ADOPTED_DB_DRIFT")
+        row = run_probe(dependency, root, _DB)
+        current = active_rows(plan, row, now=time.time(), owner=False)
+        need(sorted(current.values(), key=lambda r: r["strategy_id"]) == adopted["rows"],
+             "RETAINED_ADOPTED_READBACK")
+        return row
+
+    new, window = _retained_cutover_route(rows)
+    if not rows:
+        first_sample = initial_stopped()
+        # The file can outlive a crash before its digest is journaled. Verify
+        # its exact stopped checkpoints against the independently read DB.
+        path = backup / "cutover.json"
+        if os.path.lexists(path):
+            sample_raw = protected_bytes(path, 4 * 1024 * 1024)
+            saved_sample = json.loads(sample_raw)
+            need(saved_sample["owners"] == [] and saved_sample["rows"] == first_sample["rows"],
+                 "RETAINED_CUTOVER_BASELINE")
+            preserve(saved_sample, first_sample)
+        else:
+            sample_raw = dep.canonical(first_sample)
+            host._write(path, sample_raw, 0, 0o600)
+            host._syncdir(backup)
+        if not any(row["phase"] == "SUCCESSOR_ADOPTED" for row in events):
+            record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(adopted_raw))
+        record("RECOVERY_CUTOVER_ADMITTED", snapshot_sha256=dep.digest(sample_raw))
+        rows = window = [events[-1]]
+    sample_raw = protected_bytes(backup / "cutover.json", 4 * 1024 * 1024)
+    need(rows[0].get("snapshot_sha256") == dep.digest(sample_raw), "RETAINED_CUTOVER_RECEIPT")
+    cutover_files["cutover.json"] = sample_raw
+    first_sample = json.loads(sample_raw)
+    need(first_sample["owners"] == [] and first_sample["source"]["source_session_id"] == session
+         and sorted(active_rows(plan, first_sample, now=time.time(), owner=False).values(),
+                    key=lambda r: r["strategy_id"]) == adopted["rows"],
+         "RETAINED_CUTOVER_BASELINE")
+    last = first_sample
+    if not new:
+        failure = window[0]
+        rollback_raw = protected_bytes(backup / "rollback.json", 4 * 1024 * 1024)
+        need(failure.get("snapshot_sha256") == dep.digest(rollback_raw),
+             "RETAINED_ROLLBACK_RECEIPT")
+        cutover_files["rollback.json"] = rollback_raw
+        last = json.loads(rollback_raw)
+        preserve(first_sample, last)
+
+    def read_live() -> dict[str, Any]:
+        nonlocal last
+        guard()
+        identity = loaded(plan, root, dependency, candidate=True)
+        row = run_probe(dependency, root, _DB)
+        current = active_rows(plan, row, now=time.time(), owner=True)
+        need(set(current) == _SCOPES, "RETAINED_OWNER_SCOPE")
+        prove_owner(row["owners"][0], identity["pid"])
+        preserve(last, row)
+        last = row
+        return identity
+
+    def stopped() -> None:
+        guard()
+        fields = stage._binding_unit(_OWNER)
+        need(fields["MainPID"] == "0" and fields["ActiveState"] in ("inactive", "failed"),
+             "RETAINED_STOP_UNKNOWN")
+        if new:
+            raw = host._ctl("show", _UNIT, "-p", "InvocationID", "-p", "ExecMainPID")
+            invocation = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+            need(invocation == {k: proof["manager"][k] for k in ("InvocationID", "ExecMainPID")},
+                 "RETAINED_PRIOR_INVOCATION")
+        row = run_probe(dependency, root, _DB)
+        need(row["owners"] == [], "RETAINED_STOP_OWNER")
+        if new:
+            need(read_adopted() == adopted and row["rows"] == first_sample["rows"],
+                 "RETAINED_ADOPTED_DB_DRIFT")
+            preserve(first_sample, row)
+        else:
+            retained_baseline(last, row)
+
+    def check_loaded(name: str, candidate: bool) -> None:
+        need(name == _UNIT and candidate, "RETAINED_LOADED_SCOPE")
+        try:
+            loaded(plan, root, dependency, candidate=True)
+        except dep.DependencyClosureBlocked as exc:
+            if str(exc) not in ("COMPONENT_DEPENDENCY_LOADER",
+                                "COMPONENT_DEPENDENCY_LOADED_IDENTITY"):
+                raise
+            raise RuntimeError("COMPONENT_HOST_PROCESS_ENTRYPOINT") from exc
+
+    io = FullUnitComponentBindings(
+        component="ENTRY_OBSERVER", commit=root.name, prior_commit=prior.name,
+        old=bound, new=unit, previous_running=False, preflight=guard, loaded_check=check_loaded,
+        signed_check=None, neighbor_check=lambda _: guard(), scope_check=guard,
+        dependency_digest=dependency.name, observer_recovery=True,
+    )
+
+    def manager() -> None:
+        guard()
+        io._verify_observer_recovery_manager()
+
+    def start() -> None:
+        stopped()
+        io.start_owned(candidate=True)
+
+    def stop() -> None:
+        need(read_live() == window[0]["process"], "RETAINED_ROLLBACK_PROCESS")
+        io.stop_owned()
+
+    def running() -> dict[str, Any]:
+        # The loaded process can precede its DB advisory owner. Wait only
+        # on this same process; never restart on a pending observation.
+        identity = loaded(plan, root, dependency, candidate=True)
+        deadline = time.monotonic() + timing.startup_seconds
+        while True:
+            need(loaded(plan, root, dependency, candidate=True) == identity,
+                 "RETAINED_START_PROCESS_DRIFT")
+            try:
+                need(read_live() == identity, "RETAINED_START_PROCESS_DRIFT")
+                return identity
+            except RuntimeError as exc:
+                if str(exc) not in {
+                    "COMPONENT_DEPENDENCY_OBSERVER_OWNER_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_PENDING",
+                    "COMPONENT_DEPENDENCY_OBSERVER_UPSTREAM_FRESHNESS",
+                } or time.monotonic() >= deadline:
+                    raise
+                time.sleep(timing.startup_poll_seconds)
+
+    def continue_window() -> dict[str, Any] | None:
+        io._verify_stop_scope()
+        if new and not any(row["phase"] == "RECOVERY_START_INTENT" for row in window):
+            stopped()
+            _recovery_actor_preflight(dependency, root)
+            socket_preflight()
+        return _continue_retained_cutover(
+            window, new=new, prior=bound, candidate=unit, guard=guard,
+            disk=lambda: stage._unit_file(_OWNER.unit_path), stopped=stopped,
+            running=running, stop=stop,
+            switch=lambda candidate: io.switch(to_candidate=candidate),
+            reload_needed=lambda: stage._binding_unit(_OWNER)["NeedDaemonReload"] == "yes",
+            reload=io.reload, manager=manager, start=start, record=record,
+        )
+
+    if rows[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED":
+        # No restart of an accepted owner. Identity and fresh source-only
+        # behavior are still independently checked, not inherited from CI.
+        identity = read_live()
+        manager()
+        need(rows[-1].get("source_commit") == root.name
+             and rows[-1].get("dependency_digest") == dependency.name
+             and rows[4]["process"] == identity, "RETAINED_TERMINAL_IDENTITY")
+        sample(plan, last, stage._binding_status(_OWNER), started=time.time()-30, now=time.time())
+        return "COMPONENT_ALREADY_ACCEPTED"
+
+    def rollback_finish() -> str:
+        retained = [row for row in window if row["phase"] == "RECOVERY_ROLLBACK_ADOPTION_RETAINED"]
+        if retained:
+            need(retained[0].get("adopted_sha256") == dep.digest(adopted_raw),
+                 "RETAINED_ROLLBACK_RECEIPT")
+        else:
+            record("RECOVERY_ROLLBACK_ADOPTION_RETAINED", adopted_sha256=dep.digest(adopted_raw))
+        if window[-1]["phase"] == "COMPONENT_ROLLBACK_VERIFIED":
+            need(window[-1].get("source_commit") == prior.name
+                 and window[-1].get("dependency_digest") == dependency.name
+                 and window[-1].get("old_writer_started") is False, "RETAINED_ROLLBACK_RECEIPT")
+        else:
+            record("COMPONENT_ROLLBACK_VERIFIED", source_commit=prior.name,
+                   dependency_digest=dependency.name, old_writer_started=False)
+        return "COMPONENT_GENERATION_ROLLED_BACK"
+
+    if not new:
+        continue_window()
+        return rollback_finish()
+    identity = continue_window()
+    assert identity is not None
+    try:
+        # A durable stability receipt can survive a crash before terminal
+        # acceptance. Recheck its process and current history before closing.
+        suffix = [row for row in events if row["phase"] == "OBSERVER_RECOVERY_STABILITY_PROVEN"]
+        if suffix:
+            need(len(suffix) == 1 and suffix[0]["process"] == identity,
+                 "RETAINED_STABILITY_RECEIPT")
+            preserve(suffix[0]["snapshot"], last)
+            sample(plan, last, stage._binding_status(_OWNER),
+                   started=time.time()-30, now=time.time())
+        else:
+            begin = prev = time.monotonic()
+            started = time.time()
+            samples = 0
+            while time.monotonic() - begin < timing.total_seconds:
+                time.sleep(timing.sample_seconds)
+                manager()
+                need(read_live() == identity, "RETAINED_STABILITY_PROCESS")
+                try:
+                    sample(plan, last, stage._binding_status(_OWNER),
+                           started=started, now=time.time())
+                except RuntimeError as exc:
+                    if str(exc) not in {
+                        "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING",
+                        "COMPONENT_DEPENDENCY_OBSERVER_STATUS_STALE",
+                    }:
+                        raise
+                    continue
+                now = time.monotonic()
+                need(now-prev <= timing.max_sample_gap_seconds, "SAMPLE_GAP")
+                prev = now
+                samples += 1
+                if now-begin >= timing.stability_seconds:
+                    before = keyed(first_sample["rows"])
+                    current = active_rows(plan, last, now=time.time(), owner=True)
+                    need(last["source"]["source_session_id"] == session
+                         and all(current[k]["last_publication_id"] >
+                                 before[(session, k)]["last_publication_id"] for k in _SCOPES),
+                         "RECOVERY_NO_PROGRESS")
+                    record("OBSERVER_RECOVERY_STABILITY_PROVEN", seconds=now-begin, samples=samples,
+                           process=identity, snapshot=last, financial_readiness="NOT_CHECKED_HERE")
+                    break
+            else:
+                raise RuntimeError("COMPONENT_DEPENDENCY_OBSERVER_RECOVERY_STABILITY_TIMEOUT")
+        need(read_live() == identity, "RETAINED_FINAL_PROCESS")
+        record("COMPONENT_RUNTIME_ACCEPTED", source_commit=root.name,
+               dependency_digest=dependency.name, neighbors_unchanged=True, trading_effect="NONE")
+        return "COMPONENT_RUNTIME_ACCEPTED"
+    except _JournalUnavailable:
+        raise
+    except Exception as exc:
+        # A proved candidate, not an uncertain START, may be stopped.
+        # Do not roll back a recorded stability proof or a foreign owner.
+        if any(row["phase"] == "OBSERVER_RECOVERY_STABILITY_PROVEN" for row in events):
+            raise
+        need(read_live() == identity, "RETAINED_ROLLBACK_PROCESS")
+        rollback_raw = dep.canonical(last)
+        rollback_path = backup / "rollback.json"
+        if os.path.lexists(rollback_path):
+            need(protected_bytes(rollback_path, 4 * 1024 * 1024) == rollback_raw,
+                 "RETAINED_ROLLBACK_CHECKPOINT_DRIFT")
+        else:
+            host._write(rollback_path, rollback_raw, 0, 0o600)
+            host._syncdir(backup)
+        cutover_files["rollback.json"] = rollback_raw
+        record("RECOVERY_CUTOVER_FAILED", process=identity, reason=type(exc).__name__,
+               snapshot_sha256=dep.digest(rollback_raw))
+        new, window = False, [events[-1]]
+        continue_window()
+        rollback_finish()
+        raise RuntimeError("COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED") from exc
+
+
 def activate_recovery_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -1184,7 +2689,9 @@ def activate_recovery_locked(
     The stopped prior unit is rollback evidence, not a fallback writer.
     """
     plan = stage._successor_request(prepared)
-    need(plan["component"] == "ENTRY_OBSERVER" and os.geteuid() == 0, "RECOVERY_SCOPE")
+    need(plan["component"] == "ENTRY_OBSERVER"
+         and plan.get("observer_successor_mode") is None
+         and os.geteuid() == 0, "RECOVERY_SCOPE")
     key = dep.digest(raw)
     journal = state_root / ("observer-recovery-" + key + ".jsonl")
     backup = backup_root / ("observer-recovery-" + key)
@@ -1192,6 +2699,18 @@ def activate_recovery_locked(
     retry = os.path.lexists(journal) or os.path.lexists(backup)
     need(not retry or (os.path.lexists(journal) and os.path.lexists(backup)),
          "RECOVERY_OUTCOME_RECONCILE_FIRST")
+    if retry:
+        host._protected(journal)
+        need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "RECOVERY_JOURNAL_BOUNDS")
+        first = json.loads(journal.read_bytes().splitlines()[0])
+        if first.get("retained_cutover_protocol") == 1:
+            # Unknown adoption outcome without a durable receipt is fenced.
+            need(os.path.lexists(backup / "adopted.json"), "RECOVERY_ADOPTION_OUTCOME_UNKNOWN")
+            return _retained_cutover_locked(
+                raw=raw, prepared=prepared, selection=selection, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+                backup_root=backup_root, dependency=dependency, journal=journal, backup=backup,
+            )
     resume = retry and os.path.lexists(backup / "adopted.json")
     admitted = _recovery_admission(
         prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
@@ -1261,10 +2780,19 @@ def activate_recovery_locked(
         need({name: host._neighbor_unit(name) for name in neighbors} == expected, "NEIGHBOR_DRIFT")
 
     bindings = {"prior.service": bound, "candidate.service": unit}
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip() if not retry else ""
     proof = dep.canonical({"request_sha256": key, "prepared_sha256": dep.digest(prepared),
                            "reviewed_main": reviewed_main, "receipt_sha256": dep.digest(receipt),
                            "baseline": baseline, "neighbors": neighbors, "reason": reason,
-                           "manager": manager, "rollback_reference": reference})
+                           "manager": manager, "rollback_reference": reference,
+                           **({"boot_id": boot_id,
+                               "boot_policy": host._ctl(
+                                   "show", _UNIT, "--value", "-p", "UnitFileState",
+                               ).strip(), "prior_status": old_status} if not retry else {})})
+    if not retry:
+        need(json.loads(proof)["boot_policy"] in (
+            "enabled", "enabled-runtime", "disabled", "static", "indirect",
+        ), "RECOVERY_BOOT_POLICY")
     retry_evidence = None
     adopted_evidence = None
     if resume:
@@ -1312,8 +2840,8 @@ def activate_recovery_locked(
         host._syncdir(backup)
         host._verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
         host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
-                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main}) + b"\n",
-                    0, 0o600)
+                    "manifest_sha256": dep.digest(proof), "reviewed_main": reviewed_main,
+                    "retained_cutover_protocol": 1}) + b"\n", 0, 0o600)
         host._syncdir(state_root)
 
     def record(phase: str, **details: Any) -> None:
@@ -1324,6 +2852,9 @@ def activate_recovery_locked(
 
     def recheck(*, directory_mode: int = 0o550) -> None:
         source_check()
+        if not retry:
+            need(Path("/proc/sys/kernel/random/boot_id").read_text().strip() == boot_id,
+                 "RECOVERY_BOOT_DRIFT")
         actuator._verify_stop_scope()
         need(stopped_recovery_manager(bound, exit_status="44" if resume else "42") == manager
              and stage._binding_status(_OWNER) == old_status, "RECOVERY_PRIOR_DRIFT")
@@ -1482,6 +3013,13 @@ def activate_recovery_locked(
         host._write(backup / "adopted.json", dep.canonical(adopted), 0, 0o600)
         host._syncdir(backup)
         record("SUCCESSOR_ADOPTED", adopted_sha256=dep.digest(dep.canonical(adopted)))
+    if not retry:
+        return _retained_cutover_locked(
+            raw=raw, prepared=prepared, selection=selection, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+            backup_root=backup_root, dependency=dependency, journal=journal, backup=backup,
+            admitted=admitted,
+        )
     last = run_probe(dependency, root, _DB)
     current = active_rows(candidate_plan, last, now=time.time(), owner=False)
     need(list(sorted(current.values(), key=lambda r: r["strategy_id"])) == adopted["rows"],

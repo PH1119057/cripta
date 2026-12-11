@@ -59,6 +59,8 @@ def _real_wait_function() -> types.ModuleType:
     module.P90_REAL_READINESS_RETRY_SLEEP_SECONDS = 0.25
     module.P90_REAL_READINESS_TRANSIENT_PRIVATE_IPC = frozenset()
     module.LOADED_RELEASE_COMMIT = "a" * 40
+    module.gateway_inputs = object()
+    module.GatewayInputs = types.SimpleNamespace(production=lambda _unit: module.gateway_inputs)
     extracted = ast.Module(body=statements, type_ignores=[])
     exec(compile(extracted, str(APP), "exec"), module.__dict__)
     return module
@@ -78,6 +80,7 @@ def test_exact_source_only_repair_does_not_spin_for_three_minutes():
 
     def blocked(*_args, **_kwargs):
         calls.append(True)
+        assert _kwargs["gateway_inputs"] is module.gateway_inputs
         raise P90PrearmEvidenceBlocked(SOURCE_ONLY)
 
     module.prepare_p90l90_real_v3_prearm_evidence = blocked

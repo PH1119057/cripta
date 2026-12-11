@@ -243,3 +243,42 @@ def build_exit_dependency_binding(
     ) != prior:
         raise ValueError("EXIT_DEPENDENCY_DELTA")
     return candidate
+
+
+def build_exit_successor_unit(
+    *, source_unit: str, prior: bytes, prior_unit_sha256: str,
+    baseline_commit: str, component_commit: str, component_lock_sha256: str,
+    source_compatibility_commit: str, dependency_digest: str,
+) -> bytes:
+    """Derive a source successor of an exact sealed Exit unit, without IO.
+
+    The historical compatibility cohort and sealed dependency stay unchanged.
+    Independent predecessor artifact, receipt, loaded-process and rollback
+    checks remain the responsibility of the locked component release owner.
+    """
+    if not (
+        isinstance(prior, bytes) and 0 < len(prior) <= 16384
+        and isinstance(prior_unit_sha256, str)
+        and _DIGEST.fullmatch(prior_unit_sha256)
+        and hashlib.sha256(prior).hexdigest() == prior_unit_sha256
+        and baseline_commit != component_commit
+    ):
+        raise ValueError("EXIT_SUCCESSOR_IDENTITY")
+
+    def sealed(commit: str) -> bytes:
+        unit = build_exit_unit_candidate(
+            source_unit=source_unit, component_commit=commit,
+            component_lock_sha256=component_lock_sha256,
+            source_compatibility_commit=source_compatibility_commit,
+        )
+        raw = str(unit["unit_text"]).encode("ascii")
+        return build_exit_dependency_binding(
+            prior=raw, prior_unit_sha256=hashlib.sha256(raw).hexdigest(),
+            component_commit=commit,
+            source_compatibility_commit=source_compatibility_commit,
+            dependency_digest=dependency_digest,
+        )
+
+    if sealed(baseline_commit) != prior:
+        raise ValueError("EXIT_SUCCESSOR_PRIOR_UNIT")
+    return sealed(component_commit)

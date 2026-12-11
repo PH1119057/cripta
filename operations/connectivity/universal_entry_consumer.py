@@ -5,8 +5,9 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -26,6 +27,7 @@ from bybit_workbench.entry_consumer_route import (
 from bybit_workbench.legacy_live_arm_account_scope import check_legacy_live_arm_account_scope
 from bybit_workbench.lifecycle_ack import record_plan_consumption
 from bybit_workbench.live_arm_readiness import LiveArmContext, active_live_arm_session
+from bybit_workbench.p90_registry_entry_input import EntryCheckpointReader
 from bybit_workbench.release_arm_safety import check_release_arm_invariant
 from bybit_workbench.strategy_execution_binding_policy import (
     real_binding_allocation_allowed,
@@ -58,6 +60,7 @@ from bybit_workbench.universal_entry.owner_full_contour_runtime import (
 )
 from bybit_workbench.universal_entry.r06_financial_promotion import (
     R06FinancialPromotionBlocked,
+    r06_input_required,
 )
 from bybit_workbench.universal_entry.r06_financial_promotion import (
     promote_next as promote_next_r06_financial_signal,
@@ -1651,7 +1654,10 @@ def _reconcile_pre_mutation_pending_command_blocks(
     return released
 
 
-def run_once(connection: psycopg.Connection[Any], *, now: datetime | None = None) -> str:
+def run_once(
+    connection: psycopg.Connection[Any], *, now: datetime | None = None,
+    checkpoint_reader: Callable[..., tuple[str, int, int, int]] | None = None,
+) -> str:
     current = (now or datetime.now(UTC)).astimezone(UTC)
     _release_expired_reserved_requests(connection, now=current)
 
@@ -1676,6 +1682,7 @@ def run_once(connection: psycopg.Connection[Any], *, now: datetime | None = None
                 trading_account_id=route.trading_account_id,
                 account_connector_id=route.account_connector_id,
                 loaded_release_commit=LOADED_RELEASE_COMMIT,
+                checkpoint_reader=checkpoint_reader,
                 now=current,
             )
         except R06FinancialPromotionBlocked as exc:
@@ -1731,6 +1738,7 @@ def run_once(connection: psycopg.Connection[Any], *, now: datetime | None = None
                 trading_account_id=route.trading_account_id,
                 account_connector_id=route.account_connector_id,
                 loaded_release_commit=LOADED_RELEASE_COMMIT,
+                checkpoint_reader=checkpoint_reader,
                 now=current,
             )
         except R06FinancialPromotionBlocked as exc:
@@ -2103,6 +2111,9 @@ def main() -> int:
         raise SystemExit("CRIPTA_ACCOUNT_CONNECTOR_ID is required for Universal Entry consumer")
     if POLL_SECONDS <= 0 or HEALTH_SECONDS <= 0:
         raise SystemExit("Universal Entry consumer poll/health seconds must be positive")
+    checkpoint_reader = EntryCheckpointReader.production(
+        account_kind=account_kind, account=TRADING_ACCOUNT_ID, entrypoint=Path(__file__),
+    )
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     next_health_at = 0.0
@@ -2126,10 +2137,22 @@ def main() -> int:
                             "OWNER_DIAGNOSTIC_PLAN_ACK_NOT_READY:"
                             + type(exc).__name__,
                         )
+                registry_ready = True
+                registry_detail = "READY"
+                if ready:
+                    try:
+                        if r06_input_required(
+                            connection, trading_account_id=TRADING_ACCOUNT_ID, now=current,
+                        ):
+                            registry_ready = checkpoint_reader.refresh()
+                            registry_detail = checkpoint_reader.reason
+                    except R06FinancialPromotionBlocked as exc:
+                        registry_ready = False
+                        registry_detail = "BLOCKED_INPUT_CONTRACT:R06_ROUTE:" + str(exc)
                 _write_consumer_health(
                     connection,
-                    ready=ready,
-                    detail="READY" if ready else ",".join(reasons),
+                    ready=ready and registry_ready,
+                    detail=registry_detail if ready else ",".join(reasons),
                     now=current,
                 )
                 # Independent no-signal safety guard; never touches positions/Exit.
@@ -2143,7 +2166,7 @@ def main() -> int:
             if not ready:
                 time.sleep(POLL_SECONDS)
                 continue
-            result = run_once(connection, now=current)
+            result = run_once(connection, now=current, checkpoint_reader=checkpoint_reader)
             # Each request/dispatch/fail-closed outcome must become durable
             # before polling the next Entry. A continuous signal stream
             # must not hold slot/advisory locks or queued commands uncommitted.

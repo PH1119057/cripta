@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
 from bybit_workbench.market_data.source_required_feed_manifest import RequiredPublicFeed
@@ -421,6 +423,213 @@ def bridge_checkpoint_release(
             )
             if changed.rowcount != 1:
                 raise R06ResumeBlocked("R06_RESUME_CURSOR_COMPARE_AND_SWAP_FAILED")
+
+
+
+
+_DIRECTED_TRANSFERS = "strategy_entry.p90_r06_directed_cursor_transfers"
+_CURSOR_TABLE = "strategy_entry.p90_scoped_native_consumer_checkpoints"
+
+
+@dataclass(frozen=True, slots=True)
+class DirectedCursorTransfer:
+    """Evidence identity supplied by the reviewed Release Controller.
+
+    This is data-plane audit, not a compatibility registry or a runtime
+    admission token. The controller independently verifies both generations,
+    receipts and loaded artifacts before invoking the existing R06 actor.
+    """
+    request_sha256: str
+    direction: str
+    previous_generation: str
+    target_generation: str
+    previous_receipt_sha256: str
+    target_receipt_sha256: str
+    previous: str
+    target: str
+    session: str
+    producer: str
+
+    def validate(self) -> None:
+        valid = (
+            self.direction in ("FORWARD", "ROLLBACK")
+            and self.previous != self.target
+            and self.previous_generation != self.target_generation
+            and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x) is not None
+                    for x in (self.request_sha256, self.previous_receipt_sha256,
+                              self.target_receipt_sha256))
+            and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{40}", x) is not None
+                    for x in (self.previous, self.target, self.producer))
+            and isinstance(self.session, str)
+            and re.fullmatch(r"[a-f0-9]{32}", self.session) is not None
+            and all(isinstance(x, str) and 0 < len(x) <= 128
+                    and not any(c.isspace() or ord(c) < 32 for c in x)
+                    for x in (self.previous_generation, self.target_generation))
+        )
+        if not valid:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_IDENTITY")
+
+    def identity(self) -> tuple:
+        self.validate()
+        return (self.request_sha256, self.direction, self.previous_generation,
+                self.target_generation, self.previous_receipt_sha256,
+                self.target_receipt_sha256, self.previous, self.target, self.session, self.producer)
+
+
+def _directed_cursor_rows(connection: Any, transfer: DirectedCursorTransfer) -> list[dict]:
+    rows = connection.execute(
+        "SELECT to_jsonb(c) FROM " + _CURSOR_TABLE +
+        " c WHERE source_session_id=%s ORDER BY strategy_id FOR UPDATE", (transfer.session,),
+    ).fetchall()
+    result = []
+    for (raw,) in rows:
+        state = raw.pop("causal_state")
+        if (not isinstance(state, dict) or state.get("version") != 1
+                or not isinstance(state.get("by_symbol"), dict)):
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CAUSAL_STATE")
+        raw["causal_state_sha256"] = hashlib.sha256(json.dumps(
+            state, sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+        result.append(raw)
+    if len(result) != 2 or {r["strategy_id"] for r in result} != {MAIN_ID, SUB_ID}:
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_DUAL_CURSOR")
+    return result
+
+
+def _directed_expected(
+    transfer: DirectedCursorTransfer, expected: list[dict], bundles: tuple[Any, ...],
+) -> list[dict]:
+    transfer.validate()
+    if len(bundles) != 2 or {b.card.strategy_id for b in bundles} != {MAIN_ID, SUB_ID}:
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_PLAN_SCOPE")
+    if len(expected) != 2 or {r.get("strategy_id") for r in expected} != {MAIN_ID, SUB_ID}:
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_DUAL_CURSOR")
+    rows = sorted(expected, key=lambda r: r["strategy_id"])
+    for row in rows:
+        bundle = next(b for b in bundles if b.card.strategy_id == row["strategy_id"])
+        if (row.get("strategy_version") != bundle.card.strategy_version
+                or row.get("entry_plan_fingerprint") != bundle.entry_plan.entry_plan_fingerprint
+                or row.get("exit_plan_fingerprint") != bundle.exit_plan.exit_plan_fingerprint
+                or row.get("source_session_id") != transfer.session
+                or row.get("producer_release_commit") != transfer.producer
+                or row.get("consumer_release_commit") != transfer.previous
+                or any(type(row.get(k)) is not int or row[k] < 0 for k in (
+                    "frame_number", "frame_index", "bootstrap_publication_id",
+                    "last_publication_id",
+                ))
+                or row["bootstrap_publication_id"] <= 0
+                or row["last_publication_id"] < row["bootstrap_publication_id"]
+                or not isinstance(row.get("causal_state_sha256"), str)
+                or re.fullmatch(r"[a-f0-9]{64}", row["causal_state_sha256"]) is None):
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_EXPECTED_CURSOR")
+    # Copy the exact JSON snapshot so the caller cannot mutate our CAS input.
+    return json.loads(json.dumps(rows, sort_keys=True, allow_nan=False))
+
+
+def _directed_event(connection: Any, transfer: DirectedCursorTransfer, direction: str) -> Any:
+    return connection.execute(
+        "SELECT previous_generation,target_generation,previous_receipt_sha256,"
+        "target_receipt_sha256,previous_release,target_release,source_session_id,"
+        "producer_release_commit,before_cursors FROM " + _DIRECTED_TRANSFERS +
+        " WHERE request_sha256=%s AND direction=%s",
+        (transfer.request_sha256, direction),
+    ).fetchone()
+
+
+def _directed_actor_lock(connection: Any) -> None:
+    if connection.execute("SELECT current_user,session_user").fetchone() != ("cripta", "cripta"):
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_ACTOR")
+    if connection.execute(
+        "SELECT pg_try_advisory_xact_lock(hashtext('R06_P90_PG_ONLY_ENTRY_DECISION_OWNER'))",
+    ).fetchone() != (True,):
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_OWNER_BUSY")
+
+
+def transfer_directed_cursors(
+    connection: Any, *, transfer: DirectedCursorTransfer, expected: list[dict],
+    bundles: tuple[Any, ...], verify_admission: Callable[[DirectedCursorTransfer], None],
+) -> None:
+    """Same-epoch atomic CAS of both stopped cursors; never call legacy registrar.
+
+    The fixed controller child supplies independently attested directed graph
+    evidence. This operation must run on the existing dedicated idle cripta
+    backend, with the reviewed release lock and both source artifacts verified
+    by the controller. A durable existing event is reconciliation, not replay.
+    """
+    before = _directed_expected(transfer, expected, bundles)
+    verify_admission(transfer)
+    with guarded_adoption_transaction(connection, session=transfer.session,
+                                      producer=transfer.producer):
+        _directed_actor_lock(connection)
+        _require_safe_existing_checkpoint_bridge(connection)
+        if _directed_event(connection, transfer, transfer.direction) is not None:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_RECONCILE_REQUIRED")
+        if transfer.direction == "ROLLBACK":
+            forward = _directed_event(connection, transfer, "FORWARD")
+            # The rollback may select a fresh rollback generation of the same
+            # predecessor artifact, not reactivate the superseded generation.
+            if (forward is None or forward[1] != transfer.previous_generation
+                    or forward[3] != transfer.previous_receipt_sha256
+                    or forward[4:8] != (transfer.target, transfer.previous,
+                                       transfer.session, transfer.producer)):
+                raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_ROLLBACK_LINEAGE")
+        elif _directed_event(connection, transfer, "ROLLBACK") is not None:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_RECONCILE_REQUIRED")
+        if _directed_cursor_rows(connection, transfer) != before:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CURSOR_DRIFT")
+        for row in before:
+            ids = {row["bootstrap_publication_id"], row["last_publication_id"]}
+            found = connection.execute(
+                "SELECT publication_id FROM analytics.market_publications "
+                "WHERE publication_id=ANY(%s) AND source_session_id=%s "
+                "AND producer_release_commit=%s AND publication_status='WATERMARKS_ONLY'",
+                (sorted(ids), transfer.session, transfer.producer),
+            ).fetchall()
+            if {r[0] for r in found} != ids:
+                raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_PUBLICATION_LINEAGE")
+            changed = connection.execute(
+                "UPDATE " + _CURSOR_TABLE + " SET consumer_release_commit=%s "
+                "WHERE strategy_id=%s AND strategy_version=%s AND source_session_id=%s "
+                "AND consumer_release_commit=%s AND frame_number=%s AND frame_index=%s "
+                "AND last_publication_id=%s",
+                (transfer.target, row["strategy_id"], row["strategy_version"], transfer.session,
+                 transfer.previous, row["frame_number"], row["frame_index"],
+                 row["last_publication_id"]),
+            )
+            if changed.rowcount != 1:
+                raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CAS")
+        after = [{**row, "consumer_release_commit": transfer.target} for row in before]
+        if _directed_cursor_rows(connection, transfer) != after:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_POSTCONDITION")
+        connection.execute(
+            "INSERT INTO " + _DIRECTED_TRANSFERS +
+            " (request_sha256,direction,previous_generation,target_generation,"
+            "previous_receipt_sha256,target_receipt_sha256,previous_release,target_release,"
+            "source_session_id,producer_release_commit,before_cursors) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (*transfer.identity(), Jsonb(before)),
+        )
+
+
+def reconcile_directed_cursors(
+    connection: Any, *, transfer: DirectedCursorTransfer, expected: list[dict],
+    bundles: tuple[Any, ...],
+) -> None:
+    """Read back an uncertain COMMIT; never write or repeat the transfer.
+
+    Only while the stopped owner is fenced, before any next cursor progress.
+    A missing event or different cursor is not permission to reissue DML.
+    """
+    before = _directed_expected(transfer, expected, bundles)
+    with guarded_adoption_transaction(connection, session=transfer.session,
+                                      producer=transfer.producer):
+        _directed_actor_lock(connection)
+        event = _directed_event(connection, transfer, transfer.direction)
+        if event != (*transfer.identity()[2:], before):
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_EVENT_UNVERIFIED")
+        after = [{**row, "consumer_release_commit": transfer.target} for row in before]
+        if _directed_cursor_rows(connection, transfer) != after:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CURSOR_DRIFT")
 
 
 def scope_waits_at_bootstrap(connection: Any, *, pin: Any, strategy: str,

@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bybit_workbench import account_entry_readiness as readiness
 from operations.connectivity import universal_entry_consumer as entry_consumer
@@ -223,8 +223,13 @@ def test_real_consumer_commits_every_entry_iteration(monkeypatch) -> None:
     fake_connection = OfflineConnection()
     outcomes = iter(("DISPATCHED:entry-a", "BLOCKED:MODE", "NO_REQUEST"))
 
-    def fake_run_once(_connection, *, now=None):
+    registry = Mock(spec=entry_consumer.EntryCheckpointReader)
+    registry.refresh.return_value = True
+    registry.reason = "READY"
+
+    def fake_run_once(_connection, *, now=None, checkpoint_reader=None):
         del now
+        assert checkpoint_reader is registry
         result = next(outcomes)
         events.append(result)
         if result == "NO_REQUEST":
@@ -240,6 +245,8 @@ def test_real_consumer_commits_every_entry_iteration(monkeypatch) -> None:
         patch.object(entry_consumer, "HEALTH_SECONDS", 2.0),
         patch.object(entry_consumer, "running", True),
         patch.object(entry_consumer, "require_exact_sub_instance"),
+        patch.object(entry_consumer.EntryCheckpointReader, "production", return_value=registry),
+        patch.object(entry_consumer, "r06_input_required", return_value=True),
         patch.object(
             entry_consumer,
             "_consumer_runtime_readiness",
@@ -267,6 +274,7 @@ def test_real_consumer_commits_every_entry_iteration(monkeypatch) -> None:
         "BLOCKED:MODE", "COMMIT",
         "NO_REQUEST", "COMMIT",
     ]
+    assert registry.refresh.call_count == 1
 
 
 def test_consumer_readiness_is_bounded_to_health_cadence(monkeypatch) -> None:
@@ -284,8 +292,13 @@ def test_consumer_readiness_is_bounded_to_health_cadence(monkeypatch) -> None:
 
     outcomes = iter(("NO_REQUEST", "NO_REQUEST", "NO_REQUEST"))
 
-    def fake_run_once(_connection, *, now=None):
+    registry = Mock(spec=entry_consumer.EntryCheckpointReader)
+    registry.refresh.return_value = True
+    registry.reason = "READY"
+
+    def fake_run_once(_connection, *, now=None, checkpoint_reader=None):
         del now
+        assert checkpoint_reader is registry
         result = next(outcomes)
         events.append(result)
         if events.count("NO_REQUEST") == 3:
@@ -301,6 +314,8 @@ def test_consumer_readiness_is_bounded_to_health_cadence(monkeypatch) -> None:
         patch.object(entry_consumer, "HEALTH_SECONDS", 2.0),
         patch.object(entry_consumer, "running", True),
         patch.object(entry_consumer, "require_exact_sub_instance"),
+        patch.object(entry_consumer.EntryCheckpointReader, "production", return_value=registry),
+        patch.object(entry_consumer, "r06_input_required", return_value=True),
         patch.object(
             entry_consumer,
             "_consumer_runtime_readiness",
@@ -332,6 +347,7 @@ def test_consumer_readiness_is_bounded_to_health_cadence(monkeypatch) -> None:
     assert readiness.call_count == 2
     assert health.call_count == 2
     assert guard.call_count == 2
+    assert registry.refresh.call_count == 2
 
 
 def test_observer_real_entry_faults_are_scoped_per_account() -> None:

@@ -1,0 +1,31 @@
+def _r06_checkpoint(
+    connection: Any,
+    *,
+    bundle: Any,
+    loaded_release_commit: str,
+    lock: bool,
+) -> tuple[str, int, int, int]:
+    suffix = " FOR SHARE OF cp" if lock else ""
+    rows = connection.execute(
+        """SELECT cp.source_session_id,cp.frame_number,cp.frame_index,
+                  cp.last_publication_id,cp.entry_plan_fingerprint,
+                  cp.exit_plan_fingerprint,cp.consumer_release_commit
+             FROM strategy_entry.p90_scoped_native_consumer_checkpoints cp
+             JOIN analytics.native_public_trade_source_sessions s
+               ON s.source_session_id=cp.source_session_id
+            WHERE cp.strategy_id=%s AND cp.strategy_version=%s
+              AND s.state='ACTIVE'"""
+        + suffix,
+        (bundle.card.strategy_id, bundle.card.strategy_version),
+    ).fetchall()
+    if len(rows) != 1:
+        raise R06FinancialPromotionBlocked("R06_FINANCIAL_CURRENT_SOURCE_CHECKPOINT_MISSING")
+    row = rows[0]
+    if (
+        str(row[4]) != bundle.entry_plan.entry_plan_fingerprint
+        or str(row[5]) != bundle.exit_plan.exit_plan_fingerprint
+        or str(row[6]) != loaded_release_commit
+        or row[3] is None
+    ):
+        raise R06FinancialPromotionBlocked("R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT")
+    return str(row[0]), int(row[1]), int(row[2]), int(row[3])

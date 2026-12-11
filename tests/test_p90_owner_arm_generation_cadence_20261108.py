@@ -26,6 +26,8 @@ def test_owner_arm_recheck_waits_for_next_signed_proof_without_widening_ttl(
         def __exit__(self, *_args):
             return False
 
+    inputs = object()
+    monkeypatch.setattr(app.GatewayInputs, "production", lambda _unit: inputs)
     clock = SimpleNamespace(value=0.0)
     calls = []
 
@@ -39,6 +41,7 @@ def test_owner_arm_recheck_waits_for_next_signed_proof_without_widening_ttl(
 
     def evidence(*_args, **_kwargs):
         calls.append(clock.value)
+        assert _kwargs["gateway_inputs"] is inputs
         # The credential-local signed proof can expire independently of the
         # generation-backed DB state. A later recheck receives a fresh proof.
         if clock.value < 17.0:

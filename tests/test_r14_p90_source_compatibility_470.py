@@ -60,13 +60,26 @@ def test_r14_860_new_trail_exact_r06_origin_bytes_and_negative_paths(
     # Windows worktrees may have CRLF while immutable Git blobs use LF.
     # R14 binds Git-object bytes, not platform-specific checkout bytes.
     git_root = Path(__file__).resolve().parents[1]
+    promotion = "universal_entry/r06_financial_promotion.py"
     blobs = {
         relative: subprocess.check_output([
             "git", "-C", str(git_root), "show",
             f"HEAD:src/bybit_workbench/{relative}",
         ])
-        for relative in reviewed
+        for relative in reviewed if relative != promotion
     }
+    # PR A changes the actual consumer. The old vector remains historical,
+    # anchored to exact pre-migration main Git blob 4460b9293733224712734bc3fbdaa5c6aeacb64a.
+    # Fixture keeps the full verifier regression executable in shallow CI.
+    frozen = (git_root / "tests/fixtures/r14_pre_registry_r06_promotion.py.txt").read_bytes()
+    assert hashlib.sha1(b"blob " + str(len(frozen)).encode() + b"\0" + frozen).hexdigest() == (
+        "4460b9293733224712734bc3fbdaa5c6aeacb64a"
+    )
+    blobs[promotion] = frozen
+    current_promotion = subprocess.check_output([
+        "git", "-C", str(git_root), "show", f"HEAD:src/bybit_workbench/{promotion}",
+    ])
+    assert hashlib.sha256(current_promotion).hexdigest() != reviewed[promotion]
     for relative, digest in reviewed.items():
         assert hashlib.sha256(blobs[relative]).hexdigest() == digest
 
