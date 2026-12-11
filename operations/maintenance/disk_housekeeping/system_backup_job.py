@@ -306,6 +306,10 @@ def daily_source_snapshot(plan: dict, *, deadline: float) -> dict:
                     Path('/'), plan['project_paths'], actual))
             projects.update(B.project_selected_predecessor(
                 Path('/'), plan['project_paths'], actual))
+            if unit == 'cripta-dashboard.service' and actual.startswith(
+                    B.GATEWAY_ROOT+'/releases/'):
+                projects.update(B.project_gateway_metadata(
+                    Path('/'), plan['project_paths'], plan['configuration_paths'], actual))
         files = [state['FragmentPath'], *state['DropInPaths'].split()]
         B.need(all(n.startswith('/') and n.removeprefix('/') in config for n in files),
                'BACKUP_DAILY_UNIT_CONFIG_COVERAGE')
@@ -729,7 +733,8 @@ def restore_files(dest: Path, digest: str, plan: dict, candidate: Path,
                 required=(tuple(project_paths) if project_paths is not None else
                           ('srv/cripta/runtime/current', 'srv/cripta/components',
                            'srv/cripta/source_checkout', 'srv/cripta-share/reports')),
-                check=check)
+                check=check, parents=(B.project_parent_names(project_paths)
+                                      if project_paths is not None else ()))
             if project_links is not None:
                 for path, target_link in project_links.items():
                     link = project/path

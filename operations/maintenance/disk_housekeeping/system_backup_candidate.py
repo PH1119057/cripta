@@ -263,6 +263,19 @@ MARKET_SUPPORT = re.compile(
     MARKET_ROOT+r'/(?:\.owner-controller-865-(?:v2|recovery-v2)'
     r'|rollback/old-unit-[0-9a-f]{64}\.service'
     r'|journal/market-source-recovery-[0-9a-f]{40}\.jsonl)')
+RELEASE_STATE = 'var/lib/cripta/release'
+RELEASE_STATE_FILES = frozenset(RELEASE_STATE+'/'+n for n in (
+    'INSTALLED_COMMIT', 'DASHBOARD_UI_COMMIT', 'DASHBOARD_UI_DEPLOY.json',
+    'GATEWAY_COMPONENT_DEPLOY.json', 'MANAGEMENT_CONTROLLER_DEPLOY.json',
+))
+GATEWAY_ROOT = 'srv/cripta/components/gateway'
+GATEWAY_MANIFEST = 'GATEWAY_COMPONENT_MANIFEST.json'
+GATEWAY_RETAINED = 'GATEWAY_RETAINED_DEPLOY.json'
+GATEWAY_DEPLOY = RELEASE_STATE+'/GATEWAY_COMPONENT_DEPLOY.json'
+GATEWAY_UNITS = {
+    'etc/systemd/system/cripta-dashboard.service': 'dashboard_unit_sha256',
+    'etc/systemd/system/cripta-gateway-prearm@.service': 'prearm_unit_sha256',
+}
 PROJECT_REPORT = re.compile(r'srv/cripta-share/reports/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*')
 
 
@@ -279,6 +292,7 @@ def checked_project_inventory(paths: list[str]) -> tuple[str, ...]:
                   or PROJECT_MARKER.fullmatch(name) is not None
                   or PROJECT_MAINTENANCE.fullmatch(name) is not None
                   or name in PROJECT_MANAGEMENT_FILES or name in PROJECT_MANAGEMENT_PACKAGES
+                  or name in RELEASE_STATE_FILES
                   or EXIT_SUPPORT.fullmatch(name) is not None
                   or MARKET_SUPPORT.fullmatch(name) is not None
                   or (name.startswith('srv/cripta/source_checkout/') and name.removeprefix(
@@ -553,6 +567,152 @@ def project_market_recovery_metadata(root: Path, paths: list[str], selected: str
     return out
 
 
+def project_sealed_record(raw: bytes) -> dict[str, Any]:
+    row = json.loads(raw)
+    need(isinstance(row, dict), 'BACKUP_PROJECT_SEAL_FORMAT')
+    canonical = json.dumps({k: v for k, v in row.items() if k != 'seal_sha256'},
+                           sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+    need(row.get('seal_sha256') == hashlib.sha256(canonical).hexdigest(),
+         'BACKUP_PROJECT_SEAL_DIGEST')
+    return row
+
+
+def project_release_state_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Archive the exact permanent release selectors, not all release history."""
+    state = root/RELEASE_STATE
+    if (not state.exists() and not state.is_symlink()
+            and not RELEASE_STATE_FILES.intersection(names) and root != Path('/')):
+        return {}
+    st = state.lstat()
+    need(state.resolve(strict=True) == state and stat.S_ISDIR(st.st_mode)
+         and st.st_uid == os.geteuid() and not st.st_mode & 0o022,
+         'BACKUP_RELEASE_STATE_DIRECTORY')
+    need(RELEASE_STATE_FILES <= set(names), 'BACKUP_RELEASE_STATE_COVERAGE')
+    records = {}
+    out = {}
+    for name in sorted(RELEASE_STATE_FILES):
+        path = root/name
+        info = path.lstat()
+        need(path.resolve(strict=True) == path and info.st_uid == os.geteuid()
+             and info.st_gid == st.st_gid and stat.S_IMODE(info.st_mode) == 0o640,
+             'BACKUP_RELEASE_STATE_METADATA')
+        raw = project_metadata_bytes(path)
+        records[Path(name).name] = raw
+        out[name] = hashlib.sha256(raw).hexdigest()
+    for prefix, marker in (('runtime', 'INSTALLED_COMMIT'),
+                           ('dashboard-ui', 'DASHBOARD_UI_COMMIT')):
+        base = 'srv/cripta/'+prefix
+        commit = records[marker].strip()
+        need(re.fullmatch(rb'[0-9a-f]{40}', commit) is not None,
+             'BACKUP_RELEASE_STATE_COMMIT')
+        selected = base+'/releases/'+commit.decode('ascii')
+        need(selected in names and (root/base/'current').resolve(strict=True) == root/selected,
+             'BACKUP_RELEASE_STATE_SELECTION')
+    dashboard = json.loads(records['DASHBOARD_UI_DEPLOY.json'])
+    need(isinstance(dashboard, dict) and dashboard.get('dashboard_ui_commit')
+         == records['DASHBOARD_UI_COMMIT'].strip().decode('ascii'),
+         'BACKUP_RELEASE_STATE_DASHBOARD')
+    previous = dashboard.get('previous_dashboard_ui_commit')
+    need(isinstance(previous, str) and re.fullmatch(r'[0-9a-f]{40}', previous) is not None
+         and 'srv/cripta/dashboard-ui/releases/'+previous in names,
+         'BACKUP_RELEASE_STATE_DASHBOARD_PREDECESSOR')
+    management = project_sealed_record(records['MANAGEMENT_CONTROLLER_DEPLOY.json'])
+    need(management.get('schema_version') == 2
+         and re.fullmatch(r'[0-9a-f]{40}',
+                          str(management.get('management_controller_commit'))) is not None,
+         'BACKUP_RELEASE_STATE_MANAGEMENT')
+    gateway = project_sealed_record(records['GATEWAY_COMPONENT_DEPLOY.json'])
+    selected_commit = gateway.get('component_commit')
+    need(isinstance(selected_commit, str)
+         and re.fullmatch(r'[0-9a-f]{40}', selected_commit) is not None
+         and gateway.get('loaded_path') == '/'+GATEWAY_ROOT+'/releases/'+selected_commit
+         and GATEWAY_ROOT+'/releases/'+selected_commit in names,
+         'BACKUP_RELEASE_STATE_GATEWAY')
+    return out
+
+
+def project_gateway_metadata(root: Path, paths: list[str], config: list[str],
+                             selected: str) -> dict[str, str]:
+    """The current shared-dependency Gateway requires its retained sealed deploy.
+
+    Verify existing bytes, never execute a restored controller or replay an order.
+    """
+    need(re.fullmatch(GATEWAY_ROOT+r'/releases/[0-9a-f]{40}', selected) is not None,
+         'BACKUP_GATEWAY_SELECTION')
+    commit = Path(selected).name
+    names = set(checked_project_inventory(paths))
+    out: dict[str, str] = {}
+    group = (root/GATEWAY_ROOT).lstat().st_gid
+
+    def read(name: str, mode: int | None = 0o440) -> bytes:
+        path = root/name
+        info = path.lstat()
+        need(path.resolve(strict=True) == path and info.st_uid == os.geteuid()
+             and (mode is None or (stat.S_IMODE(info.st_mode) == mode
+                                   and info.st_gid == group)),
+             'BACKUP_GATEWAY_METADATA')
+        raw = project_metadata_bytes(path)
+        out[name] = hashlib.sha256(raw).hexdigest()
+        return raw
+
+    need({selected, GATEWAY_DEPLOY} <= names and set(GATEWAY_UNITS) <= set(config),
+         'BACKUP_GATEWAY_COVERAGE')
+    manifest = project_sealed_record(read(selected+'/'+GATEWAY_MANIFEST))
+    deploy = project_sealed_record(read(GATEWAY_DEPLOY, 0o640))
+    previous = manifest.get('prior_component_commit')
+    dependency = manifest.get('dependency_digest')
+    need(manifest.get('schema') == 'CRIPTA_GATEWAY_COMPONENT_V1'
+         and manifest.get('source_commit') == commit
+         and isinstance(previous, str) and re.fullmatch(r'[0-9a-f]{40}', previous) is not None
+         and previous != commit and isinstance(dependency, str)
+         and re.fullmatch(r'[0-9a-f]{64}', dependency) is not None,
+         'BACKUP_GATEWAY_MANIFEST')
+    prior = GATEWAY_ROOT+'/releases/'+str(previous)
+    dependency_path = 'srv/cripta/components/dependencies/'+str(dependency)
+    need({prior, dependency_path} <= names, 'BACKUP_GATEWAY_COVERAGE')
+    need(manifest.get('dependency_origin') == '/'+dependency_path
+         and manifest.get('dependency_fingerprint') == dependency
+         and deploy.get('schema') == 'CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3'
+         and deploy.get('component_commit') == commit
+         and deploy.get('loaded_path') == '/'+selected
+         and deploy.get('manifest_sha256') == out[selected+'/'+GATEWAY_MANIFEST]
+         and deploy.get('dependency_digest') == dependency
+         and deploy.get('global_cohort') == manifest.get('global_cohort'),
+         'BACKUP_GATEWAY_DEPLOY')
+    retained = project_sealed_record(read(selected+'/'+GATEWAY_RETAINED))
+    prior_manifest = project_sealed_record(read(prior+'/'+GATEWAY_MANIFEST))
+    need(out[prior+'/'+GATEWAY_MANIFEST] == manifest.get('retained_manifest_sha256')
+         and out[selected+'/'+GATEWAY_RETAINED] == manifest.get('retained_deploy_sha256')
+         == deploy.get('retained_deploy_sha256')
+         and prior_manifest.get('schema') == 'CRIPTA_GATEWAY_COMPONENT_V1'
+         and prior_manifest.get('source_commit') == previous
+         and retained.get('schema') == 'CRIPTA_GATEWAY_DEPLOY_V2'
+         and retained.get('component_commit') == previous
+         and retained.get('loaded_path') == '/'+prior
+         and retained.get('manifest_sha256') == out[prior+'/'+GATEWAY_MANIFEST],
+         'BACKUP_GATEWAY_RETAINED_DIGEST')
+    for name, field in GATEWAY_UNITS.items():
+        need(hashlib.sha256(read(name, None)).hexdigest() == deploy.get(field),
+             'BACKUP_GATEWAY_UNIT_DIGEST')
+    operator = selected+'/operations/infrastructure/gateway_prearm_operator.py'
+    need(hashlib.sha256(read(operator)).hexdigest() == deploy.get('operator_sha256'),
+         'BACKUP_GATEWAY_OPERATOR_DIGEST')
+    return out
+
+
+def project_parent_names(paths: list[str]) -> tuple[str, ...]:
+    """Explicit ancestor entries only; never recurse into ancestor siblings."""
+    names = checked_project_inventory(paths)
+    parents = {p.as_posix() for n in names for p in Path(n).parents if p != Path('.')}
+    return tuple(sorted(parents))
+
+
+def project_tar_arguments(paths: list[str]) -> list[str]:
+    names = checked_project_inventory(paths)
+    return ['--hard-dereference', '--no-recursion', *project_parent_names(paths),
+            '--recursion', '--', *names]
+
+
 def project_component_metadata(root: Path, names: tuple[str, ...]) -> dict[str, str]:
     """Retain existing component selection markers and explicit shared dependency
     references. Other release-manifest formats retain their existing checks.
@@ -730,6 +890,13 @@ def project_snapshot(root: Path, paths: list[str]) -> dict[str, tuple[int, ...] 
             # A directory's mtime may legitimately change while services run.
             # Bind the directory identity; file capture and restore check bytes.
             out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    for name in project_parent_names(paths):
+        path = root/name
+        st = path.lstat()
+        need(stat.S_ISDIR(st.st_mode) and path.resolve(strict=True) == path,
+             'BACKUP_PROJECT_PARENT_IDENTITY')
+        out[name] = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+    out.update(project_release_state_metadata(root, names))
     out.update(project_component_metadata(root, names))
     out.update(project_maintenance_metadata(root, names))
     out.update(project_management_metadata(root, names))
@@ -807,7 +974,7 @@ def production_capture(candidate: Path, *, deadline: float, reserve: int,
                 'srv/cripta', 'srv/cripta-share/reports']
     else:
         before = project_snapshot(Path('/'), project_paths)
-        args = ['--hard-dereference', '--', *checked_project_inventory(project_paths)]
+        args = project_tar_arguments(project_paths)
     run_capture(['/usr/bin/tar', '--create', '--gzip', '--file=-', '--directory=/', *args],
                 candidate/'project.tar.gz', deadline=deadline, reserve=reserve,
                 space_check=space_check)
@@ -1320,7 +1487,8 @@ def prepare_candidate(root: Path, config_root: Path, required: list[str],
 
 
 def restore_file_tree(archive_path: Path, target: Path, *, roots: tuple[str, ...],
-                      required: tuple[str, ...], check: Callable[[], None]) -> dict:
+                      required: tuple[str, ...], check: Callable[[], None],
+                      parents: tuple[str, ...] = ()) -> dict:
     """Reconstruct and read back an archive in an empty private disposable tree.
 
     Never execute restored code or follow archive links. Link creation is deferred
@@ -1360,7 +1528,8 @@ def restore_file_tree(archive_path: Path, target: Path, *, roots: tuple[str, ...
             relative = Path(name)
             need(name and name == relative.as_posix() and not relative.is_absolute()
                  and '..' not in relative.parts and '\x00' not in name
-                 and any(name == prefix or name.startswith(prefix+'/') for prefix in roots)
+                 and ((name in parents and member.isdir())
+                      or any(name == prefix or name.startswith(prefix+'/') for prefix in roots))
                  and name not in kinds and len(kinds) < 500000,
                  'BACKUP_FILE_RESTORE_MEMBER_PATH')
             need(all(kinds.get(parent.as_posix(), 'directory') == 'directory'
@@ -1413,7 +1582,8 @@ def restore_file_tree(archive_path: Path, target: Path, *, roots: tuple[str, ...
             else:
                 raise RuntimeError('BACKUP_FILE_RESTORE_UNSUPPORTED_TYPE')
 
-    need(set(required) <= set(kinds) and counts['files'] > 0,
+    need(set(required) <= set(kinds) and all(kinds.get(p) == 'directory' for p in parents)
+         and counts['files'] > 0,
          'BACKUP_FILE_RESTORE_COVERAGE')
     # Check all link paths again; an implicit directory may have appeared
     # before its explicit member. No link is followed, including absolute links.

@@ -509,6 +509,135 @@ def test_market_recovery_archive_exact_scope(tmp_path):
             B.checked_project_inventory(names+[extra])
 
 
+def project_fixture_seal(record):
+    canonical = json.dumps(record, sort_keys=True, separators=(',', ':'),
+                           ensure_ascii=True).encode()
+    return raw({**record, 'seal_sha256': hashlib.sha256(canonical).hexdigest()})
+
+
+def test_gateway_backup_binds_retained_deploy_and_config(tmp_path):
+    selected = B.GATEWAY_ROOT+'/releases/'+'1'*40
+    previous = B.GATEWAY_ROOT+'/releases/'+'2'*40
+    dependency = 'd'*64
+    paths = daily_plan()['project_paths']+[selected, previous, B.GATEWAY_DEPLOY]
+    config = list(B.GATEWAY_UNITS)
+
+    def write(name, value, mode=0o440):
+        path = tmp_path/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            path.chmod(0o600)
+        path.write_bytes(value)
+        path.chmod(mode)
+        return hashlib.sha256(value).hexdigest()
+
+    prior_sha = write(previous+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '2'*40}))
+    retained_sha = write(selected+'/'+B.GATEWAY_RETAINED, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_DEPLOY_V2', 'component_commit': '2'*40,
+        'loaded_path': '/'+previous, 'manifest_sha256': prior_sha}))
+    manifest_sha = write(selected+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '1'*40,
+        'prior_component_commit': '2'*40, 'dependency_digest': dependency,
+        'dependency_origin': '/srv/cripta/components/dependencies/'+dependency,
+        'dependency_fingerprint': dependency, 'retained_manifest_sha256': prior_sha,
+        'retained_deploy_sha256': retained_sha, 'global_cohort': 'a'*40}))
+    operator = selected+'/operations/infrastructure/gateway_prearm_operator.py'
+    deploy = {'schema': 'CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3', 'component_commit': '1'*40,
+              'loaded_path': '/'+selected, 'manifest_sha256': manifest_sha,
+              'dependency_digest': dependency, 'retained_deploy_sha256': retained_sha,
+              'global_cohort': 'a'*40, 'operator_sha256': write(operator, b'operator')}
+    for name, field in B.GATEWAY_UNITS.items():
+        deploy[field] = write(name, name.encode(), 0o644)
+    write(B.GATEWAY_DEPLOY, project_fixture_seal(deploy), 0o640)
+    assert B.project_gateway_metadata(
+        tmp_path, paths, config, selected)[previous+'/'+B.GATEWAY_MANIFEST] == prior_sha
+    for missing in (previous, B.GATEWAY_DEPLOY, 'srv/cripta/components/dependencies/'+dependency):
+        with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_COVERAGE'):
+            B.project_gateway_metadata(tmp_path, [n for n in paths if n != missing],
+                                       config, selected)
+    with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_COVERAGE'):
+        B.project_gateway_metadata(tmp_path, paths, config[:1], selected)
+    write(previous+'/'+B.GATEWAY_MANIFEST, project_fixture_seal({
+        'schema': 'CRIPTA_GATEWAY_COMPONENT_V1', 'source_commit': '2'*40, 'changed': True}))
+    with pytest.raises(RuntimeError, match='BACKUP_GATEWAY_RETAINED_DIGEST'):
+        B.project_gateway_metadata(tmp_path, paths, config, selected)
+
+
+def test_release_state_exact_selectors(tmp_path):
+    paths = daily_plan()['project_paths']+sorted(B.RELEASE_STATE_FILES)
+    gateway = B.GATEWAY_ROOT+'/releases/'+'1'*40
+    previous = 'srv/cripta/dashboard-ui/releases/'+'c'*40
+    paths += [gateway, previous]
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        base = tmp_path/'srv/cripta'/prefix
+        (base/'releases'/sha).mkdir(parents=True)
+        (base/'current').symlink_to('releases/'+sha)
+    (tmp_path/previous).mkdir()
+    (tmp_path/gateway).mkdir(parents=True)
+    state = tmp_path/B.RELEASE_STATE
+    state.mkdir(parents=True)
+    values = {'INSTALLED_COMMIT': b'a'*40+b'\n', 'DASHBOARD_UI_COMMIT': b'b'*40+b'\n',
+              'DASHBOARD_UI_DEPLOY.json': raw({'dashboard_ui_commit': 'b'*40,
+                                               'previous_dashboard_ui_commit': 'c'*40}),
+              'GATEWAY_COMPONENT_DEPLOY.json': project_fixture_seal({
+                  'component_commit': '1'*40, 'loaded_path': '/'+gateway}),
+              'MANAGEMENT_CONTROLLER_DEPLOY.json': project_fixture_seal({
+                  'schema_version': 2, 'management_controller_commit': '2'*40})}
+    for name, value in values.items():
+        path = state/name
+        path.write_bytes(value)
+        path.chmod(0o640)
+    assert set(B.project_release_state_metadata(tmp_path, tuple(paths))) == B.RELEASE_STATE_FILES
+    for missing in sorted(B.RELEASE_STATE_FILES):
+        with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_COVERAGE'):
+            B.project_release_state_metadata(tmp_path, tuple(n for n in paths if n != missing))
+    with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_DASHBOARD_PREDECESSOR'):
+        B.project_release_state_metadata(tmp_path, tuple(n for n in paths if n != previous))
+    with pytest.raises(RuntimeError, match='BACKUP_PROJECT_PATH'):
+        B.checked_project_inventory(paths+[B.RELEASE_STATE])
+    (state/'INSTALLED_COMMIT').write_bytes(b'9'*40+b'\n')
+    with pytest.raises(RuntimeError, match='BACKUP_RELEASE_STATE_SELECTION'):
+        B.project_release_state_metadata(tmp_path, tuple(paths))
+
+
+def test_project_tar_restores_parent_modes_without_siblings(tmp_path):
+    import subprocess
+    import tarfile
+
+    source = tmp_path/'source'
+    source.mkdir()
+    names = daily_plan()['project_paths']
+    for name in names:
+        if not name.endswith('/current'):
+            (source/name).mkdir(parents=True)
+    for prefix, sha in (('runtime', 'a'*40), ('dashboard-ui', 'b'*40)):
+        (source/'srv/cripta'/prefix/'current').symlink_to('releases/'+sha)
+    parent = source/'srv/cripta/components'
+    parent.chmod(0o750)
+    (parent/'excluded').write_bytes(b'not archived')
+    payload = source/'srv/cripta/components/entry_main/releases'/('c'*40)/'payload'
+    payload.write_bytes(b'archived')
+    archive = tmp_path/'project.tar.gz'
+    subprocess.run(['/usr/bin/tar', '-czf', str(archive), '-C', str(source),
+                    *B.project_tar_arguments(names)], check=True)
+    with tarfile.open(archive) as stream:
+        entries = {item.name: item for item in stream}
+    assert 'srv/cripta/components/excluded' not in entries
+    assert entries['srv/cripta/components'].mode == 0o750
+    target = tmp_path/'restored'
+    target.mkdir(mode=0o700)
+    B.restore_file_tree(archive, target, roots=tuple(names), required=tuple(names),
+                        parents=B.project_parent_names(names), check=lambda: None)
+    assert (target/'srv/cripta/components').stat().st_mode & 0o777 == 0o750
+    assert (target/payload.relative_to(source)).read_bytes() == b'archived'
+    refused = tmp_path/'refused'
+    refused.mkdir(mode=0o700)
+    with pytest.raises(RuntimeError, match='BACKUP_FILE_RESTORE_MEMBER_PATH'):
+        B.restore_file_tree(archive, refused, roots=tuple(names), required=tuple(names),
+                            check=lambda: None)
+
+
 def test_daily_missing_selection_does_not_hide_pending_deployment(tmp_path):
     names = daily_plan()['project_paths']
     for name in names:
