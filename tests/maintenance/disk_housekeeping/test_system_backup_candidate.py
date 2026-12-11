@@ -63,8 +63,8 @@ def test_candidate_preserves_old_backups_and_does_not_authorize_rotation(tmp_pat
 
 
 def test_publication_evidence_binds_fresh_capture_and_both_restores(tmp_path):
-    from datetime import UTC, datetime, timedelta
     import hashlib
+    from datetime import UTC, datetime, timedelta
 
     root, config, names = fixture(tmp_path)
     started = datetime.now(UTC).replace(microsecond=0)
