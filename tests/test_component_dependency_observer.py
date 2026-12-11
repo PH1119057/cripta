@@ -1199,3 +1199,264 @@ def test_running_no_progress_requires_fresh_advancing_upstream():
     for item in current["rows"]:
         item["last_publication_id"] = 12
     obs.running_progress(initial, current, now=now)
+
+@pytest.mark.parametrize("boundary", [
+    "accepted", "start_failed", "late_start_failure", "lost_transfer",
+    "lost_start", "unknown_start", "neighbor_drift",
+])
+def test_running_observer_full_adapter_durable_acceptance(tmp_path, monkeypatch, boundary):
+    """Real adapter and journal; systemd and PG effects are controlled test doubles."""
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    if not Path("/proc/sys/kernel/random/boot_id").exists():
+        pytest.skip("Linux boot identity")
+    raw, prepared = b"activation", b"preparation"
+    key, main = obs.dep.digest(raw), "d"*40
+    old, root, dependency = (tmp_path / s for s in ("a"*40, "b"*40, "c"*64))
+    bound, unit = b"old unit", b"new unit"
+    manifest, new_manifest = b"old manifest", b"new manifest"
+    receipt = obs.dep.canonical({"prior_pid": 12})
+    (tmp_path / ("successor-" + obs.dep.digest(prepared) + ".json")).write_bytes(receipt)
+    journal = tmp_path / ("observer-successor-" + key + ".jsonl")
+    backup = tmp_path / ("observer-successor-" + key)
+    state = {"pid": 12, "next_pid": 13, "disk": bound, "loaded": bound,
+             "consumer": old.name, "publication": 11, "invocation": "a"*32,
+             "failed": False, "neighbor": 701, "interrupted": False,
+             "start_us": 1, "exit_us": 0, "exec_pid": 12}
+    calls, audit = [], {}
+    clock = iter(range(1000000, 2000000))
+    last_clock = [1000000]
+
+    def monotonic_ns():
+        last_clock[0] = next(clock)
+        return last_clock[0] * 1000
+
+    def snapshot():
+        if state["pid"] >= 13:
+            state["publication"] += 1
+        return {
+            "source_count": 1, "source_owners": [701],
+            "source": {"source_session_id": "old", "producer_release_commit": "p",
+                       "state": "ACTIVE"},
+            "owners": [state["pid"]] if state["pid"] else [],
+            "rows": [{**row(), "strategy_id": scope,
+                      "consumer_release_commit": state["consumer"],
+                      "last_publication_id": state["publication"]}
+                     for scope in sorted(obs._SCOPES)],
+            "sessions": [], "transitions": [], "bridges": "legacy-bridges",
+            "registrations": "legacy-registration",
+            "cursors": [{"external_symbol": s, "accepted_at": datetime.now(UTC).isoformat()}
+                        for s in obs._SYMBOLS],
+        }
+
+    verify_prior = Mock()
+    monkeypatch.setattr(obs, "_running_successor_inputs", lambda *a, **k: {
+        "old": old, "root": root, "files": {"COMPONENT_MANIFEST.json": new_manifest},
+        "unit": unit, "bound": bound, "previous_manifest": manifest, "producer_commit": "p",
+        "verify_prior": verify_prior, "plan": {"prior_manifest_sha256": obs.dep.digest(manifest)},
+    })
+    monkeypatch.setattr(obs.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(obs.stage, "_verify_successor_prepared_receipt", Mock())
+    monkeypatch.setattr(obs, "_verify_recovery_artifact", Mock())
+    monkeypatch.setattr(obs.host, "_protected", lambda path, **kw: SimpleNamespace(
+        st_size=path.stat().st_size, st_gid=0, st_mode=0o600,
+    ))
+    monkeypatch.setattr(obs.host, "_syncdir", lambda _: None)
+    monkeypatch.setattr(obs.host, "_write", lambda path, data, *a: path.write_bytes(data))
+    monkeypatch.setattr(obs.host, "_release_backup", lambda *a, **k: {"verified": True})
+    monkeypatch.setattr(obs.stage, "_next_monitor_neighbors", lambda _: ("neighbor.service",))
+    monkeypatch.setattr(obs.host, "_neighbor_unit", lambda _: {"pid": state["neighbor"]})
+    monkeypatch.setattr(obs.stage, "_binding_status", lambda _: {})
+    monkeypatch.setattr(obs.stage, "_unit_file", lambda _: state["disk"])
+    monkeypatch.setattr(obs, "_recovery_actor_preflight", Mock())
+    monkeypatch.setattr(obs, "socket_preflight", Mock())
+    monkeypatch.setattr(obs, "sample", Mock())
+    monkeypatch.setattr(obs.time, "monotonic_ns", monotonic_ns)
+    monkeypatch.setattr(obs.time, "monotonic", Mock(side_effect=range(10000)))
+    monkeypatch.setattr(obs.time, "sleep", Mock())
+    monkeypatch.setattr(obs, "ReleaseTiming", lambda: SimpleNamespace(
+        startup_seconds=120, startup_poll_seconds=2, sample_seconds=1,
+        total_seconds=100, stability_seconds=2, max_sample_gap_seconds=45,
+        receipt=lambda: {"test_timing": 1},
+    ))
+
+    def check_backup(path, proof, bindings):
+        assert (path / "manifest.json").read_bytes() == proof
+        assert all((path / name).read_bytes() == data for name, data in bindings.items())
+
+    monkeypatch.setattr(obs.host, "_verify_rollback_checkpoint", check_backup)
+
+    def binding_fields(_):
+        return {"MainPID": str(state["pid"]), "NRestarts": "0",
+                "ActiveState": "active" if state["pid"] else (
+                    "failed" if state["failed"] else "inactive"),
+                "SubState": "running" if state["pid"] else (
+                    "failed" if state["failed"] else "dead"),
+                "NeedDaemonReload": "yes" if state["disk"] != state["loaded"] else "no"}
+
+    monkeypatch.setattr(obs.stage, "_binding_unit", binding_fields)
+
+    def ctl(*args):
+        if args[0] == "list-jobs":
+            return ""
+        assert "--value" in args
+        return "enabled"
+
+    monkeypatch.setattr(obs.host, "_ctl", ctl)
+
+    def fail_candidate():
+        state.update(pid=0, failed=True, exit_us=monotonic_ns() // 1000)
+
+    def start_fields():
+        fields = binding_fields(None)
+        return {"Id": obs._UNIT, **{k: fields[k] for k in (
+            "ActiveState", "SubState", "MainPID", "NRestarts")},
+            "Job": "", "InvocationID": state["invocation"],
+            "ExecMainPID": str(state["exec_pid"]), "ExecMainCode": "1",
+            "ExecMainStatus": "44" if state["failed"] else "0",
+            "ExecMainStartTimestampMonotonic": str(state["start_us"]),
+            "ExecMainExitTimestampMonotonic": str(state["exit_us"])}
+
+    monkeypatch.setattr(obs, "_running_start_fields", start_fields)
+
+    def loaded(plan, location, *a, **kw):
+        if boundary == "late_start_failure" and location == root and state["pid"] == 13:
+            fail_candidate()
+        if not state["pid"]:
+            raise RuntimeError("COMPONENT_HOST_PROCESS_NOT_RUNNING")
+        assert state["disk"] == state["loaded"]
+        assert state["consumer"] == plan["source_commit"] == location.name
+        return {"pid": state["pid"], "ticks": str(state["pid"]*10), "commit": location.name,
+                "restarts": "0"}
+
+    monkeypatch.setattr(obs, "loaded", loaded)
+    monkeypatch.setattr(obs, "prove_owner",
+                        lambda backend, pid: pytest.fail("owner drift") if backend != pid else None)
+
+    def probe(_dependency, _root, program, **kw):
+        if program == obs._RUNNING_DB:
+            return snapshot()
+        assert program == obs._DIRECTED_CHILD
+        mode, spec_raw, rows_raw = kw["args"]
+        spec, expected = json.loads(spec_raw), json.loads(rows_raw)
+        assert spec["request_sha256"] == key
+        if mode == "TRANSFER":
+            assert not state["pid"]
+            assert snapshot()["rows"] == expected and spec["direction"] not in audit
+            calls.append("transfer:" + spec["direction"])
+            audit[spec["direction"]] = copy.deepcopy(expected)
+            state["consumer"] = spec["target"]
+            if boundary == "lost_transfer" and not state["interrupted"]:
+                state["interrupted"] = True
+                raise OSError("lost COMMIT response")
+        elif mode == "RECONCILE":
+            assert not state["pid"]
+            assert audit[spec["direction"]] == expected
+            assert state["consumer"] == spec["target"]
+        else:
+            assert mode == "PREFLIGHT" and state["pid"] == 12
+        return {"state": mode, "request_sha256": key, "direction": spec["direction"]}
+
+    monkeypatch.setattr(obs, "run_probe", probe)
+
+    class Bindings:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def _verify_stop_scope(self):
+            pass
+
+        def _verify_observer_recovery_manager(self):
+            assert state["disk"] == state["loaded"]
+
+        def stop_owned(self):
+            assert state["pid"]
+            calls.append("stop")
+            state.update(pid=0, failed=False)
+
+        def switch(self, *, to_candidate):
+            assert not state["pid"]
+            state["disk"] = unit if to_candidate else bound
+            calls.append("binding" if to_candidate else "restore")
+            if boundary == "neighbor_drift" and to_candidate:
+                state["neighbor"] += 1
+
+        def reload(self):
+            assert not state["pid"]
+            state["loaded"] = state["disk"]
+            calls.append("reload")
+
+        def start_owned(self, *, candidate):
+            assert not state["pid"] and state["disk"] == state["loaded"]
+            assert state["consumer"] == (root.name if candidate else old.name)
+            calls.append("candidate_start" if candidate else "prior_start")
+            if boundary == "unknown_start" and candidate:
+                raise OSError("unknown before execution")
+            pid = state["next_pid"]
+            state.update(pid=pid, next_pid=pid+1, exec_pid=pid, failed=False,
+                         invocation=("b" if candidate else "c")*32,
+                         start_us=monotonic_ns() // 1000, exit_us=0)
+            if boundary == "start_failed" and candidate:
+                fail_candidate()
+                raise RuntimeError("candidate exited")
+            if boundary == "lost_start" and candidate:
+                raise OSError("lost START response")
+
+    monkeypatch.setattr(obs, "FullUnitComponentBindings", Bindings)
+
+    def record(path, phase, **details):
+        with path.open("ab") as handle:
+            handle.write(obs.dep.canonical({"phase": phase, **details}) + b"\n")
+
+    monkeypatch.setattr(obs.host, "_record", record)
+
+    def admit(**fields):
+        assert fields["request_sha256"] == key
+        forward = fields["direction"] == "FORWARD"
+        assert fields["previous_manifest_sha256"] == obs.dep.digest(
+            manifest if forward else new_manifest)
+        return {"previous_generation": "g1" if forward else "g2",
+                "target_generation": "g2" if forward else "g1",
+                "previous_receipt_sha256": ("1" if forward else "2")*64,
+                "target_receipt_sha256": ("2" if forward else "1")*64}
+
+    def run():
+        return obs.activate_running_locked(
+            raw, {"prepare_commit": main}, prepared, reviewed_main=main,
+            git_bytes=lambda *a: raw, source_check=Mock(), state_root=tmp_path,
+            backup_root=tmp_path, dependency=dependency, admit=admit,
+        )
+
+    if boundary in ("start_failed", "late_start_failure"):
+        with pytest.raises(RuntimeError, match="ROLLBACK_VERIFIED"):
+            run()
+        assert run() == "COMPONENT_GENERATION_ROLLED_BACK"
+        assert calls == ["stop", "transfer:FORWARD", "binding", "reload",
+                         "candidate_start", "transfer:ROLLBACK", "restore", "reload",
+                         "prior_start"]
+        assert state["consumer"] == old.name and state["disk"] == bound
+    elif boundary == "unknown_start":
+        with pytest.raises(OSError, match="unknown"):
+            run()
+        with pytest.raises(RuntimeError, match="PROCESS_NOT_RUNNING"):
+            run()
+        assert calls.count("candidate_start") == 1 and "prior_start" not in calls
+        assert state["consumer"] == root.name
+    elif boundary == "neighbor_drift":
+        with pytest.raises(RuntimeError, match="NEIGHBOR_OR_BOOT_DRIFT"):
+            run()
+        with pytest.raises(RuntimeError, match="NEIGHBOR_OR_BOOT_DRIFT"):
+            run()
+        assert calls == ["stop", "transfer:FORWARD", "binding"]
+    else:
+        if boundary in ("lost_transfer", "lost_start"):
+            with pytest.raises(OSError):
+                run()
+        assert run() == "COMPONENT_RUNTIME_ACCEPTED"
+        assert run() == "COMPONENT_ALREADY_ACCEPTED"
+        assert calls == ["stop", "transfer:FORWARD", "binding", "reload", "candidate_start"]
+        assert state["consumer"] == root.name and state["disk"] == unit
+    assert journal.exists() and backup.is_dir()
+    assert verify_prior.call_count > 0

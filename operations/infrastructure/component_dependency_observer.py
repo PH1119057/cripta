@@ -1493,7 +1493,17 @@ def _continue_running_switch(
         if failure is not None:
             preserve(adopted, failure.snapshot)
             raise failure
-    identity, snapshot = capture(target)
+    try:
+        identity, snapshot = capture(target)
+    except (RuntimeError, OSError):
+        # The service can exit between systemd's initial successful START
+        # readback and acquisition of the PostgreSQL decision-owner lock.
+        if len(rows) == 9 and failed_start is not None:
+            failure = failed_start(rows[8]["marker"])
+            if failure is not None:
+                preserve(adopted, failure.snapshot)
+                raise failure
+        raise
     need(identity["pid"] != rows[0]["process"]["pid"], "RUNNING_START_PID")
     preserve(adopted, snapshot)
     if len(rows) == 9:
