@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 import component_dependency_closure as dep  # noqa: E402
 
-
 _LOCALE = "/usr/lib/locale/locale-archive (deleted)"
 _GCONV = "/usr/lib/x86_64-linux-gnu/gconv/gconv-modules.cache (deleted)"
 _MAGIC = b"\x09\x01\x02\xde"
@@ -25,8 +24,11 @@ def _row(path=_LOCALE, perms="r--p", offset="00000000", inode="1521", span=_RANG
     return f"{span} {perms} {offset} 08:01 {inode} {path}"
 
 
+_DEFAULT_MAPPING = _row()
+
+
 class DeletedGlibcMappingTests(unittest.TestCase):
-    def _verify(self, mapping=_row(), *, magic=_MAGIC, uid=0, gid=0, links=0,
+    def _verify(self, mapping=_DEFAULT_MAPPING, *, magic=_MAGIC, uid=0, gid=0, links=0,
                 mode=0o100644, ino=1521, denied=False, actor=0, drift=False,
                 link=None, python_present=True, pid_drift=False, external_elf=False):
         loader = f"1000-2000 r-xp 00000000 08:01 101 {_ROOT / dep._LOADER}"
