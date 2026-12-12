@@ -17,6 +17,7 @@ import secrets
 import subprocess
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -162,31 +163,44 @@ def _check_process_root(member, root: Path) -> None:
 
 
 def _read_sources(components: Path, consumer, provider, git_bytes: Callable[..., bytes]):
-    from component_registry_backfill import _protected_chain, _protected_read
-
     members = {consumer.component: consumer, **{name: provider for name in source._WORKERS}}
     roots = {name: _root(components, m) for name, m in members.items()}
     for name, member in members.items():
-        _protected_chain(roots[name])
         _check_process_root(member, roots[name])
+    installed, reviewed = _read_source_scope(
+        consumer.component, roots, {name: m.source_commit for name, m in members.items()},
+        git_bytes,
+    )
+    for name, member in members.items():
+        _check_process_root(member, roots[name])
+    return installed, reviewed
+
+
+def _read_source_scope(consumer: str, roots: dict[str, Path], commits: dict[str, str],
+                       git_bytes: Callable[..., bytes]):
+    """Only fixed byte-review scope; process ownership is checked by the caller."""
+    from component_registry_backfill import _protected_chain, _protected_read
+
+    _need(set(roots) == set(commits) == {consumer, *source._WORKERS},
+          "SOURCE_SCOPE")
+    for root in roots.values():
+        _protected_chain(root)
 
     def read(name, path):
         target = roots[name] / path
         _protected_chain(target.parent)
         installed = _protected_read(target, maximum=1024 * 1024)
-        reviewed = git_bytes("show", members[name].source_commit + ":" + path)
+        reviewed = git_bytes("show", commits[name] + ":" + path)
         _need(installed == reviewed, "INSTALLED_GIT_DRIFT")
         return installed, reviewed
 
-    client, _ = read(consumer.component, source._IPC)
-    expected = source.source_blobs(consumer.component, source._blob(client))
+    client, _ = read(consumer, source._IPC)
+    expected = source.source_blobs(consumer, source._blob(client))
     installed, reviewed = {}, {}
     for (name, path), blob in expected.items():
         raw, git = read(name, path)
         _need(source._blob(raw) == blob, "REVIEWED_BLOB")
         installed[(name, path)], reviewed[(name, path)] = raw, git
-    for name, member in members.items():
-        _check_process_root(member, roots[name])
     return installed, reviewed
 
 
@@ -231,3 +245,89 @@ def collect_private_proof(
     source_check()
     _need(inventory_digest(inventory) == before, "INVENTORY_DRIFT")
     return tuple(rows)
+
+
+def collect_prepared_private_proof(
+    *, stage: Any, selection: dict[str, Any], prepared: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, inventory, observed_at: datetime,
+) -> dict[str, Any]:
+    """Candidate-only prerequisite proof under the controller's existing lock.
+
+    Independently rederive the protected preparation. The old physical
+    consumer and both real provider listeners remain the inventory owners.
+    Never represent a prepared candidate as loaded or issue a registry receipt.
+    This evidence is not accepted by the initial/live shadow verifier.
+    """
+    import pwd
+
+    from component_dependency_closure import verify_bundle
+    from component_registry_backfill import (
+        inventory_digest, prepared_registry_artifact, verify_prepared_registry_prior,
+    )
+
+    _need(os.geteuid() == 0 and sys.platform == "linux"
+          and _SHA.fullmatch(reviewed_main) is not None, "CONTROLLER_ACTOR")
+    name = selection.get("component")
+    _need(name in ("ENTRY_OBSERVER", "GATEWAY")
+          and observed_at.utcoffset() is not None, "PREPARED_SCOPE")
+    source_check()
+    before = inventory_digest(inventory)
+    prior, provider = endpoint._members(inventory, name)
+    plan = stage._successor_request(prepared)
+    _need(plan["component"] == name and plan["baseline_commit"] == prior.source_commit,
+          "PREPARED_PRIOR_SOURCE")
+    artifact = prepared_registry_artifact(
+        stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
+        git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+    )
+    verify_prepared_registry_prior(artifact, inventory)
+    candidate = artifact.release
+    _need(candidate.component_id == name and candidate.source_commit != prior.source_commit
+          and artifact.receipt_digest == selection["prepare_receipt_sha256"],
+          "PREPARED_IDENTITY")
+    components = stage._COMPONENTS
+    prior_root, provider_root = _root(components, prior), _root(components, provider)
+    candidate_root = components / _ROOT_NAMES[name] / "releases" / candidate.source_commit
+
+    def check_processes() -> None:
+        _check_process_root(prior, prior_root)
+        _check_process_root(provider, provider_root)
+
+    check_processes()
+    listeners = endpoint.collect_listeners(inventory, name)
+    roots = {name: candidate_root, **{worker: provider_root for worker in source._WORKERS}}
+    commits = {name: candidate.source_commit,
+               **{worker: provider.source_commit for worker in source._WORKERS}}
+    installed, _ = _read_source_scope(name, roots, commits, git_bytes)
+    client = installed[(name, source._IPC)]
+    _need(source._blob(client) == source._PROVIDER, "PREPARED_LEGACY_FLAT_PARSER_GAP")
+    dependency = verify_bundle(components / "dependencies", provider.dependency_digest)
+    modules = tuple((module, git_bytes("show", reviewed_main + ":" + path))
+                    for module, path in _MODULES)
+    uid = pwd.getpwnam("cripta").pw_uid
+    runner = _runner(provider_root, dependency, modules, uid)
+    probe = runner(name, client, installed[(source._WORKERS[0], source._IPC)],
+                   source._PROVIDER)
+    _need(probe == endpoint._expected_probe(name), "PREPARED_PROBE")
+    source_check()
+    check_processes()
+    _need(endpoint.collect_listeners(inventory, name) == listeners
+          and inventory_digest(inventory) == before, "PREPARED_INVENTORY_DRIFT")
+    # Recheck the exact source scope after executing the isolated child.
+    checked, _ = _read_source_scope(name, roots, commits, git_bytes)
+    _need(checked == installed, "PREPARED_SOURCE_DRIFT")
+    return {
+        "evidence_kind": "PREPARED_PRIVATE_PROOF_ENDPOINT",
+        "consumer": name, "lane": "private-proof",
+        "inventory_sha256": before, "prior_release": asdict(prior.release()),
+        "candidate_release": asdict(candidate), "provider_release": asdict(provider.release()),
+        "prepare_receipt_sha256": artifact.receipt_digest,
+        "source_blobs": [[c, p, source._blob(raw)] for (c, p), raw in sorted(installed.items())],
+        "prior_listener": listeners, "probe": probe,
+        "probe_kind": "EXACT_CODE_SYNTHETIC_IN_MEMORY",
+        "checked_at": observed_at.isoformat(),
+        "candidate_loaded": False, "activation_authority": False,
+        "registry_written": False, "trading_effect": "NONE",
+        "signed_exchange_proof": "NOT_CHECKED_HERE",
+    }
