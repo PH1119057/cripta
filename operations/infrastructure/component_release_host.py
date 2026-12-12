@@ -1356,6 +1356,7 @@ def _load_registry_inventory(
 def _collect_registry_inventory(
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    *, observation_only: bool = False,
 ) -> Any:
     module, stage = _load_registry_inventory(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
@@ -1364,7 +1365,55 @@ def _collect_registry_inventory(
         stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
         source_check=source_check, state_root=state_root, backup_root=backup_root,
         lock_path=lock_path, lock_fd=lock_fd,
+        **({"observation_only": True} if observation_only else {}),
     )
+
+
+def _observe_registry_inventory(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Fixed observation, never a registry writer or service actuator."""
+    request = json.loads(raw)
+    _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"}
+          and type(request["schema_version"]) is int, "REGISTRY_OBSERVATION_REQUEST")
+    source_check()
+    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+          "REGISTRY_OBSERVATION_SOURCE")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = _collect_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, backup_root,
+            lock_path, fd, observation_only=True,
+        )
+        module = sys.modules["component_registry_backfill"]
+        stage = sys.modules["component_dependency_prepare"]
+        _need({m.component for m in result} == set(stage.registered_component_scope())
+              and len(result) == 23 and sum(len(m.processes) for m in result) == 24,
+              "REGISTRY_OBSERVATION_SCOPE")
+        data = _json({
+            "schema_version": 1, "state": "PHYSICAL_INVENTORY_OBSERVED",
+            "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
+            "observed_at": datetime.now(UTC).isoformat(),
+            "inventory_sha256": module.inventory_digest(result),
+            "physical_inventory": module.inventory_snapshot(result),
+            "activation_authority": False, "registry_written": False,
+        })
+        source_check()
+        key = _hash(data)
+        path = state_root / ("registry-inventory-" + key + ".json")
+        _write(path, data, 0, 0o600)
+        _syncdir(state_root)
+        _protected(path)
+        _need(path.read_bytes() == data, "REGISTRY_OBSERVATION_RECEIPT")
+        print("REGISTRY_INVENTORY_RECEIPT=" + key, flush=True)
+        print("REGISTRY_INVENTORY_COUNTS=23/24 activation_authority=NO", flush=True)
+        return "COMPONENT_STATUS_OBSERVED"
+    finally:
+        os.close(fd)
 
 
 def _load_registry_shadow_verifiers(
@@ -2057,6 +2106,13 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
+        if value.get("operation") == "OBSERVE_COMPONENT_REGISTRY_INVENTORY":
+            _need(registry_evidence is None and compatibility_check is None
+                  and observer_admission is None, "REGISTRY_OBSERVATION_CALLBACK_SCOPE")
+            return _observe_registry_inventory(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+                state_root=state_root, backup_root=backup_root, lock_path=lock_path,
+            )
         adapter = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
         if value.get("operation") in ("INSTALL_COMPONENT_REGISTRY_SCHEMA",
                                       "ROLLBACK_COMPONENT_REGISTRY_SCHEMA"):
