@@ -193,3 +193,49 @@ def test_probe_detects_actual_legacy_flat_contradiction_without_waiver():
     provider = endpoint._load(current, source._PROVIDER, "testprovider")
     with pytest.raises(source.PrivateProofShadowBlocked, match="SYNTHETIC_UNEXPECTED_ACCEPT"):
         endpoint._one(old, provider, "FLAT", "contradictory")
+
+
+def test_bind_actual_nested_endpoint_evidence_without_identity_override(monkeypatch, tmp_path):
+    from component_registry_remaining_sources import remaining_lanes
+
+    names = ("ENTRY_OBSERVER", "EXIT", "GATEWAY")
+    _, _, _, inputs = fixture(monkeypatch, tmp_path, names, {"ENTRY_OBSERVER", "GATEWAY"})
+    rows = tuple(endpoint.attest_private_proof_endpoint(**inputs[name]) for name in names)
+    owner_scope = frozenset({
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"),
+    })
+    owner = tuple({"consumer": c, "lane": lane, "legacy_ready": True, "directed_ready": True}
+                  for c, lane in sorted(owner_scope))
+    remaining = tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE",
+                       "directed_state": "COMPATIBLE"} for c, lane in sorted(remaining_lanes()))
+    scope = owner_scope | source.private_proof_lanes() | remaining_lanes()
+    evidence = backfill.InitialContractEvidence(
+        inventory_sha256=backfill.inventory_digest(inputs[names[0]]["inventory"]),
+        provided=(), required=(), reviewed_lanes=scope, legacy={},
+    )
+
+    def bind(private):
+        return backfill.bind_initial_collected_evidence(
+            evidence, owner_health=owner, private_proof=private, remaining=remaining,
+        )
+
+    bound = bind(rows)
+    assert bound.private_proof_shadow == rows
+    assert set(bound.legacy) == scope
+    assert set(bound.legacy.values()) == {"COMPATIBLE"}
+    first = rows[0]
+    for bad in (
+        {k: v for k, v in first.items() if k != "source"},
+        {**first, "consumer": first["source"]["consumer"]},
+        {**first, "source": {**first["source"], "evidence_kind": "FOREIGN"}},
+        {**first, "evidence_kind": "FOREIGN"},
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED_PRIVATE_IDENTITY"):
+            bind((bad, *rows[1:]))
+    with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED_DUPLICATE"):
+        bind((rows[1], *rows[1:]))
+    with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED_COVERAGE"):
+        bind(rows[:-1])
+    with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED_VERDICT"):
+        bind(({**first, "directed_state": "BLOCKED_INPUT_CONTRACT"}, *rows[1:]))
