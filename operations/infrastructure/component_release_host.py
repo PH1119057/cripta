@@ -2377,8 +2377,11 @@ def run_component_release(
             )
         adapter = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
         if value.get("operation") in ("INSTALL_COMPONENT_REGISTRY_SCHEMA",
-                                      "ROLLBACK_COMPONENT_REGISTRY_SCHEMA"):
-            _need(registry_evidence is None, "REGISTRY_SCHEMA_OPERATION_SCOPE")
+                                      "ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
+                                      "INSTALL_R06_DIRECTED_SCHEMA",
+                                      "ROLLBACK_R06_DIRECTED_SCHEMA"):
+            _need(registry_evidence is None and compatibility_check is None
+                  and observer_admission is None, "REGISTRY_SCHEMA_OPERATION_SCOPE")
             name = "component_registry_schema"
             closure = Path(__file__).resolve().parent
             _need(name not in sys.modules, "REGISTRY_SCHEMA_MODULE_PREEXISTING")

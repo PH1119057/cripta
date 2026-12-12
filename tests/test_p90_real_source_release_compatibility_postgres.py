@@ -252,6 +252,67 @@ def test_actual_pg_append_only_acl_and_changed_consumer_block(pg, tmp_path):
         pg.execute(f"DELETE FROM {TABLE}")
 
 
+def _check_r06_audit_schema_roundtrip(admin, runtime):
+    """Execute the exact reviewed migration pair on the dedicated PG16 clone."""
+    import psycopg
+
+    root = Path(__file__).resolve().parents[1] / "operations/sql"
+    forward = (root / "20261211_r06_directed_cursor_transfer.sql").read_text()
+    reverse = (root / "rollback/20261211_r06_directed_cursor_transfer.sql").read_text()
+    audit = "strategy_entry.p90_r06_directed_cursor_transfers"
+    assert admin.info.dbname == runtime.info.dbname == "cripta_adoption_ci"
+    assert admin.info.server_version // 10000 == 16
+    assert admin.execute("SELECT current_user,session_user").fetchone() == (
+        "postgres", "postgres",
+    )
+
+    def catalog():
+        return admin.execute(
+            """SELECT jsonb_build_object(
+                'relation',jsonb_build_array(relkind,pg_get_userbyid(relowner),relacl::text),
+                'columns',(SELECT jsonb_agg(jsonb_build_array(
+                    attname,format_type(atttypid,atttypmod),attnotnull,
+                    pg_get_expr(adbin,adrelid)) ORDER BY attnum)
+                    FROM pg_attribute LEFT JOIN pg_attrdef
+                      ON adrelid=attrelid AND adnum=attnum
+                    WHERE attrelid=c.oid AND attnum>0 AND NOT attisdropped),
+                'constraints',(SELECT jsonb_agg(jsonb_build_array(
+                    conname,pg_get_constraintdef(oid),convalidated) ORDER BY conname)
+                    FROM pg_constraint WHERE conrelid=c.oid),
+                'indexes',(SELECT jsonb_agg(pg_get_indexdef(indexrelid) ORDER BY indexrelid)
+                    FROM pg_index WHERE indrelid=c.oid))
+                FROM pg_class c WHERE oid=to_regclass(%s)""",
+            (audit,),
+        ).fetchone()
+
+    def parents():
+        return admin.execute(
+            "SELECT to_regclass('strategy_entry.p90_scoped_native_consumer_checkpoints')::oid,"
+            "to_regclass('analytics.native_public_trade_source_sessions')::oid",
+        ).fetchone()
+
+    before = catalog()
+    parent_identity = parents()
+    assert before and all(parent_identity)
+    assert admin.execute("SELECT count(*) FROM " + audit).fetchone() == (0,)
+    try:
+        with pytest.raises(psycopg.errors.RaiseException, match="REVERSE_ACTOR"):
+            runtime.execute(reverse, prepare=False)
+    finally:
+        runtime.execute("ROLLBACK")
+    assert catalog() == before
+    admin.execute(reverse, prepare=False)
+    assert catalog() is None and parents() == parent_identity
+    admin.execute(forward, prepare=False)
+    assert catalog() == before and parents() == parent_identity
+    assert admin.execute("SELECT count(*) FROM " + audit).fetchone() == (0,)
+    privileges = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+    assert tuple(runtime.execute(
+        "SELECT has_table_privilege(current_user,%s,%s)", (audit, privilege),
+    ).fetchone()[0] for privilege in privileges) == (True, True, False, False, False, False, False)
+    print("R06_DIRECTED_SCHEMA_EMPTY_ROUNDTRIP_AND_ACTOR_ACL=PASS", flush=True)
+
+
 @pytest.mark.skipif(
     not DSN or "/cripta_adoption_ci" not in DSN,
     reason="requires dedicated disposable adoption database, never the shared lifecycle fixture",
@@ -296,6 +357,7 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         assert writer.execute("SELECT session_user,current_user").fetchone() == ("cripta", "cripta")
         writer.execute("SET statement_timeout='7s'")
         writer.execute("SET lock_timeout='3s'")
+        _check_r06_audit_schema_roundtrip(admin, writer)
         source._acquire_exclusive_producer(writer)
         source._session_start(writer, session)
 
@@ -591,6 +653,26 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         ).fetchall() == legacy
         assert result() == ((1,), (2,), [(LOADED,)])
         finance()
+        # The DDL rollback may never discard actual committed transfer receipts,
+        # even though both consumer cursors have returned to the prior release.
+        reverse_sql = (
+            Path(__file__).resolve().parents[1]
+            / "operations/sql/rollback/20261211_r06_directed_cursor_transfer.sql"
+        ).read_text()
+        retained = admin.execute(
+            "SELECT to_jsonb(t) FROM " + audit + " t ORDER BY request_sha256,direction",
+        ).fetchall()
+        try:
+            with pytest.raises(psycopg.errors.RaiseException, match="REVERSE_NOT_EMPTY"):
+                admin.execute(reverse_sql, prepare=False)
+        finally:
+            admin.execute("ROLLBACK")
+        assert admin.execute(
+            "SELECT to_jsonb(t) FROM " + audit + " t ORDER BY request_sha256,direction",
+        ).fetchall() == retained
+        assert snapshot() == start and rows() == before
+        finance()
+        print("R06_DIRECTED_SCHEMA_NONEMPTY_REVERSE_REFUSED=PASS", flush=True)
         print("DIRECTED_DUAL_CURSOR_FORWARD_REVERSE_REPEAT_RECONCILE_PG16=PASS", flush=True)
         # After commit, the original producer can transition normally.
         source._session_gap(writer, session, "ADOPTION_TEST_COMPLETE")

@@ -26,11 +26,13 @@ FORWARD = b"BEGIN;\nSELECT 1;\nCOMMIT;\n"
 REVERSE = b"BEGIN;\nSELECT 2;\nCOMMIT;\n"
 
 
-def request(*, reverse=False):
+def request(*, reverse=False, r06=False):
     return schema.canonical({
         "schema_version": 6,
-        "operation": "ROLLBACK_COMPONENT_REGISTRY_SCHEMA" if reverse else
-        "INSTALL_COMPONENT_REGISTRY_SCHEMA",
+        "operation": (("ROLLBACK_R06_DIRECTED_SCHEMA" if reverse else
+                       "INSTALL_R06_DIRECTED_SCHEMA") if r06 else
+                      ("ROLLBACK_COMPONENT_REGISTRY_SCHEMA" if reverse else
+                       "INSTALL_COMPONENT_REGISTRY_SCHEMA")),
         "forward_sha256": schema.digest(FORWARD), "reverse_sha256": schema.digest(REVERSE),
         "catalog_sha256": EXPECTED, "rehearsal_commit": "c" * 40,
         "rehearsal_run_id": "20261211T200000Z_0123456789", "rehearsal_sha256": "d" * 64,
@@ -38,6 +40,15 @@ def request(*, reverse=False):
 
 
 class RegistrySchemaControllerTests(unittest.TestCase):
+    r06 = False
+    stem = "component-registry-schema-v1"
+    absent = ABSENT
+    installed = INSTALLED
+    review_name = "_reviewed_bytes"
+    snapshot_name = "_snapshot"
+    parser = staticmethod(schema.parse)
+    program = staticmethod(schema.program)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -46,8 +57,8 @@ class RegistrySchemaControllerTests(unittest.TestCase):
         self.state.mkdir()
         self.backup.mkdir()
         self.lock.touch()
-        self.raw = request()
-        self.database = ABSENT
+        self.raw = request(r06=self.r06)
+        self.database = self.absent
         self.neighbors = {"test": {"MainPID": "1", "NRestarts": "0"}}
         self.adapter = Mock()
         self.adapter._ws_actor_identity_diagnostic.return_value = {"result": "POSTGRES_UID_PROVEN"}
@@ -64,8 +75,8 @@ class RegistrySchemaControllerTests(unittest.TestCase):
             self.addCleanup(ctx.stop)
         for name, replacement in (
             ("os.geteuid", Mock(return_value=0)),
-            ("_reviewed_bytes", Mock(return_value=(FORWARD, REVERSE))),
-            ("_snapshot", Mock(side_effect=lambda *_: self.database)),
+            (self.review_name, Mock(return_value=(FORWARD, REVERSE))),
+            (self.snapshot_name, Mock(side_effect=lambda *_: self.database)),
             ("_neighbors", Mock(side_effect=lambda *_: self.neighbors)),
             ("_psql", self.sql),
         ):
@@ -84,7 +95,7 @@ class RegistrySchemaControllerTests(unittest.TestCase):
             out.write(schema.canonical({"phase": phase, **fields}) + b"\n")
 
     def _apply(self, sql, _adapter):
-        self.database = INSTALLED if b"SELECT 1;" in sql else ABSENT
+        self.database = self.installed if b"SELECT 1;" in sql else self.absent
         return b""
 
     def run_schema(self):
@@ -94,14 +105,14 @@ class RegistrySchemaControllerTests(unittest.TestCase):
                           lock_path=self.lock, adapter=self.adapter)
 
     def phases(self):
-        path = self.state / "component-registry-schema-v1.jsonl"
+        path = self.state / (self.stem + ".jsonl")
         return [json.loads(line)["phase"] for line in path.read_bytes().splitlines()]
 
     def test_install_and_explicit_rollback(self):
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ACCEPTED")
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ACCEPTED")
         self.assertEqual(self.sql.call_count, 1)
-        self.raw = request(reverse=True)
+        self.raw = request(reverse=True, r06=self.r06)
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ROLLED_BACK")
         self.assertEqual(self.sql.call_count, 2)
         self.assertEqual(self.phases(), [
@@ -142,8 +153,8 @@ class RegistrySchemaControllerTests(unittest.TestCase):
 
     def test_tampered_backup_prevents_reverse(self):
         self.run_schema()
-        (self.backup / "component-registry-schema-v1" / "reverse.sql").write_bytes(b"tampered")
-        self.raw = request(reverse=True)
+        (self.backup / self.stem / "reverse.sql").write_bytes(b"tampered")
+        self.raw = request(reverse=True, r06=self.r06)
         with self.assertRaisesRegex(RuntimeError, "BACKUP_SQL_DRIFT"):
             self.run_schema()
         self.assertEqual(self.sql.call_count, 1)
@@ -164,12 +175,42 @@ class RegistrySchemaControllerTests(unittest.TestCase):
         self.sql.assert_not_called()
 
     def test_unexpected_fields_and_catalog_digest_rejected(self):
-        row = json.loads(request())
+        row = json.loads(request(r06=self.r06))
         row["sql"] = "SELECT 1;"
         with self.assertRaisesRegex(RuntimeError, "REQUEST"):
-            schema.parse(schema.canonical(row))
+            self.parser(schema.canonical(row))
         with self.assertRaisesRegex(RuntimeError, "CATALOG_DIGEST"):
-            schema.program(FORWARD, "not-a-digest", reverse=False, production=True)
+            self.program(FORWARD, "not-a-digest", reverse=False, production=True)
+
+
+class R06SchemaControllerTests(RegistrySchemaControllerTests):
+    r06 = True
+    stem = "r06-directed-schema-v1"
+    absent = {
+        **ABSENT, "parents": ["checkpoint", "source-session"],
+        "catalog": {"relation": None, **{k: [] for k in (
+            "columns", "constraints", "indexes", "triggers", "policies", "rules",
+            "effective", "inheritance",
+        )}},
+    }
+    installed = {**absent, "catalog_sha256": EXPECTED,
+                 "catalog": {**absent["catalog"], "relation": ["r"]}}
+    review_name = "_r06_reviewed_bytes"
+    snapshot_name = "_r06_snapshot"
+    parser = staticmethod(schema._r06_parse)
+    program = staticmethod(schema.r06_program)
+
+    def test_parent_drift_prevents_acceptance_and_replay(self):
+        def drift(sql, adapter):
+            self._apply(sql, adapter)
+            self.database = {**self.database, "parents": ["changed", "source-session"]}
+        self.sql.side_effect = drift
+        with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN"):
+            self.run_schema()
+        with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN_PRESERVATION"):
+            self.run_schema()
+        self.assertEqual(self.sql.call_count, 1)
+        self.assertFalse((self.state / "component-registry-schema-v1.jsonl").exists())
 
 
 if __name__ == "__main__":

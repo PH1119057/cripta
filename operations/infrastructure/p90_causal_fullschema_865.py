@@ -287,6 +287,140 @@ def _check_empty_registry_roundtrip(root: Path, manifest: dict):
     print("C2_REGISTRY_SCHEMA_ROUNDTRIP=PASS catalog=" + expected, flush=True)
 
 
+
+def _check_r06_schema_roundtrip(root: Path, manifest: dict):
+    """Actual guarded R06 DDL on the already-proven isolated PG16 cluster."""
+    from operations.infrastructure.component_registry_schema import (
+        R06_CATALOG_DIGEST, R06_FORWARD, R06_READ, R06_REVERSE,
+        _r06_absent, r06_program,
+    )
+
+    with _admin("postgres") as admin:
+        _prove_isolated_cluster(admin)
+    forward, reverse = (root / R06_FORWARD).read_bytes(), (root / R06_REVERSE).read_bytes()
+
+    def read(admin):
+        admin.execute("SET search_path=pg_catalog")
+        row = admin.execute(R06_READ).fetchone()[0]
+        if len(row["parents"]) != 2:
+            raise C2Blocked("FULL_SCHEMA_R06_PARENT_SCOPE")
+        return row
+
+    def apply(admin, source, expected, *, reversing):
+        admin.execute(r06_program(source, expected, reverse=reversing, production=False),
+                      prepare=False)
+
+    def reject(admin, source, expected, *, reversing, reason, production=False):
+        sql = r06_program(source, expected, reverse=reversing, production=production)
+        try:
+            admin.execute(sql, prepare=False)
+        except psycopg.errors.RaiseException as exc:
+            admin.execute("ROLLBACK")
+            if reason not in str(exc):
+                raise C2Blocked("FULL_SCHEMA_R06_WRONG_REFUSAL") from None
+        else:
+            raise C2Blocked("FULL_SCHEMA_R06_UNSAFE_PROGRAM")
+
+    with _admin(_TEST_DB) as admin:
+        before = read(admin)
+        if not _r06_absent(before):
+            raise C2Blocked("FULL_SCHEMA_R06_NOT_ABSENT")
+        # Discover the exact intended catalog from the original unmodified
+        # reviewed forward SQL, then prove the production guard and roundtrip.
+        admin.execute(forward, prepare=False)
+        installed = read(admin)
+        expected = installed["catalog_sha256"]
+        if admin.execute(R06_CATALOG_DIGEST).fetchone()[0] != expected:
+            raise C2Blocked("FULL_SCHEMA_R06_DIGEST_MISMATCH")
+        effective = dict(installed["catalog"]["effective"])
+        if effective != {
+            "SELECT": True, "INSERT": True, "UPDATE": False, "DELETE": False,
+            "TRUNCATE": False, "REFERENCES": False, "TRIGGER": False,
+        }:
+            raise C2Blocked("FULL_SCHEMA_R06_ACL")
+        wrong = "0" * 64 if expected != "0" * 64 else "1" * 64
+        reject(admin, reverse, expected, reversing=True, production=True,
+               reason="COMPONENT_REGISTRY_SCHEMA_DB_ACTOR")
+        reject(admin, reverse, wrong, reversing=True,
+               reason="R06_DIRECTED_SCHEMA_CATALOG_DRIFT")
+        if read(admin) != installed:
+            raise C2Blocked("FULL_SCHEMA_R06_REVERSE_REFUSAL_DRIFT")
+        apply(admin, reverse, expected, reversing=True)
+        if read(admin) != before:
+            raise C2Blocked("FULL_SCHEMA_R06_REVERSE_READBACK")
+        reject(admin, forward, wrong, reversing=False,
+               reason="R06_DIRECTED_SCHEMA_CATALOG_DRIFT")
+        if read(admin) != before:
+            raise C2Blocked("FULL_SCHEMA_R06_FORWARD_REFUSAL_DRIFT")
+        apply(admin, forward, expected, reversing=False)
+        if read(admin) != installed:
+            raise C2Blocked("FULL_SCHEMA_R06_REAPPLY_READBACK")
+
+        body = r06_program(reverse, expected, reverse=True, production=False).decode()
+        body = body.removeprefix("BEGIN;\n").removesuffix("COMMIT;\n")
+        table = "strategy_entry.p90_r06_directed_cursor_transfers"
+        for statement in (
+            "ALTER TABLE " + table + " ADD COLUMN unexpected_guard text",
+            "GRANT DELETE ON " + table + " TO cripta",
+            "CREATE INDEX unexpected_r06_guard ON " + table + "(source_session_id)",
+        ):
+            with admin.transaction(force_rollback=True):
+                admin.execute(statement)
+                try:
+                    with admin.transaction():
+                        admin.execute(body, prepare=False)
+                except psycopg.errors.RaiseException as exc:
+                    if "R06_DIRECTED_SCHEMA_CATALOG_DRIFT" not in str(exc):
+                        raise C2Blocked("FULL_SCHEMA_R06_WRONG_DRIFT_REFUSAL") from None
+                else:
+                    raise C2Blocked("FULL_SCHEMA_R06_DRIFT_NOT_REJECTED")
+        with admin.transaction(force_rollback=True):
+            admin.execute("CREATE VIEW public.r06_reverse_guard AS SELECT direction FROM " + table)
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.DependentObjectsStillExist:
+                pass
+            else:
+                raise C2Blocked("FULL_SCHEMA_R06_DEPENDENCY_NOT_REJECTED")
+        with admin.transaction(force_rollback=True):
+            admin.execute(
+                "INSERT INTO analytics.native_public_trade_source_sessions "
+                "(source_session_id,market_source_id,producer_release_commit,state,subscribed_at) "
+                "VALUES (%s,'C2-R06-SCHEMA',%s,'GAP',clock_timestamp())",
+                ("f" * 32, "a" * 40),
+            )
+            admin.execute(
+                "INSERT INTO " + table + " (request_sha256,direction,previous_generation,"
+                "target_generation,previous_receipt_sha256,target_receipt_sha256,previous_release,"
+                "target_release,source_session_id,producer_release_commit,before_cursors) "
+                "VALUES (%s,'FORWARD','test-old','test-new',%s,%s,%s,%s,%s,%s,'[{},{}]')",
+                ("1" * 64, "2" * 64, "3" * 64, "a" * 40, "b" * 40, "f" * 32, "a" * 40),
+            )
+            try:
+                with admin.transaction():
+                    admin.execute(body, prepare=False)
+            except psycopg.errors.RaiseException as exc:
+                if "R06_DIRECTED_SCHEMA_NOT_EMPTY" not in str(exc):
+                    raise C2Blocked("FULL_SCHEMA_R06_WRONG_NONEMPTY_REFUSAL") from None
+            else:
+                raise C2Blocked("FULL_SCHEMA_R06_NONEMPTY_REVERSE")
+            if admin.execute("SELECT count(*) FROM " + table).fetchone() != (1,):
+                raise C2Blocked("FULL_SCHEMA_R06_RECEIPT_LOST")
+        if read(admin) != installed:
+            raise C2Blocked("FULL_SCHEMA_R06_NEGATIVE_CASE_DRIFT")
+        # Leave the isolated DB in its initial schema for other C2 checks.
+        apply(admin, reverse, expected, reversing=True)
+        if read(admin) != before:
+            raise C2Blocked("FULL_SCHEMA_R06_PRESERVATION_DRIFT")
+
+    manifest["r06_schema_roundtrip"] = "PASS"
+    manifest["r06_schema_negative_cases"] = "PASS"
+    manifest["r06_schema_preservation"] = "PASS"
+    manifest["r06_schema_catalog_sha256"] = expected
+    print("C2_R06_DIRECTED_SCHEMA_ROUNDTRIP=PASS catalog=" + expected, flush=True)
+
+
 def _check_real_schema(root: Path, manifest: dict):
     with _admin(_TEST_DB) as admin:
         for target in (
@@ -395,13 +529,16 @@ def run_full_schema(
                     suite = unittest.defaultTestLoader.discover(
                         str(code_root / "tests"), pattern="test_component_registry_schema.py",
                     )
-                    if suite.countTestCases() != 8:
+                    if suite.countTestCases() != 17:
                         raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TEST_INVENTORY")
                     result = unittest.TextTestRunner(verbosity=2).run(suite)
-                    if not result.wasSuccessful() or result.testsRun != 8:
+                    if not result.wasSuccessful() or result.testsRun != 17:
                         raise C2Blocked("FULL_SCHEMA_REGISTRY_CONTROLLER_TESTS")
                     manifest["registry_schema_controller_tests"] = "8/8 PASS"
+                    manifest["r06_schema_controller_tests"] = "9/9 PASS"
                 _check_empty_registry_roundtrip(code_root, manifest)
+                if candidate_archive:
+                    _check_r06_schema_roundtrip(code_root, manifest)
                 _check_real_schema(code_root, manifest)
                 manifest["state"] = "PASS"
                 print(
