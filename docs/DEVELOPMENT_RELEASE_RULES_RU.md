@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.36 · 2026-12-11
+**Версия:** 2.37 · 2026-12-11
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2845,6 +2845,13 @@ decision. Transitional adapter обязан быть минимальным, rev
 включён в generic rail либо удалён; он не создаёт новый постоянный release
 protocol.
 
+**Complete scope once.** До реализации составить единую матрицу обязательных
+сценариев, causal gaps, prerequisites и acceptance критериев текущей задачи.
+Не открывать новую задачу или повторять полный аудит при каждом исправлении.
+Использовать targeted + impacted regressions в цикле разработки; все required
+CI/acceptance gates на exact final candidate обязательны. Не отключать CI и
+не подменять изменившееся evidence прежним PASS. Отчётность — META §17.7.
+
 **Reuse verified evidence.** Exact immutable candidate, CI result, backup и
 compatibility receipt повторно используются, пока не изменились SHA/bytes,
 affected contract, target state или установленный freshness deadline.
@@ -3049,12 +3056,14 @@ PR #968, #849, #511 и впоследствии PR B). Сам roadmap и кри�
 канон. Перед каждым substantive проходом по задаче прочитать последний
 подтверждённый checkpoint и exact main/PR/job state по §50.4. Новый чат
 продолжает первый незакрытый подэтап, а не начинает новый PR. До перехода
-доказать acceptance и записать terminal checkpoint. Перед каждым итоговым
-ответом владельцу по этой задаче записать результат прохода в #865 и
-проверить readback; формат META §17.7. Не коммитить канон на каждый progress
-report: это создаёт лишний CI и source drift. Если публикация checkpoint
-не удалась, сообщить exact failure и сохранить доступный WIP, не говорить
-«все результаты внесены» без подтверждения.
+доказать acceptance и записать terminal checkpoint. Записывать и проверять
+readback в #865 при существенном изменении durable state/WIP/job, evidence/gate,
+приёмке или перед прерыванием/передачей; неизменившийся checkpoint использовать
+по ссылке. Разговорный ответ и повтор неизменившегося evidence не требуют
+новой записи. Краткая отчётность и контроль застоя — META §17.7.
+Не коммитить канон на каждый progress report: это создаёт лишний CI и source
+drift. Если обязательная публикация checkpoint не удалась, сообщить exact
+failure и сохранить доступный WIP, не утверждать запись без подтверждения.
 
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 
@@ -3380,9 +3389,10 @@ first fill/Exit/restart; systemctl active не доказывает service beha
 ОЖИДАЕМЫЙ РЕЗУЛЬТАТ
 ~~~
 
-Каждый существенный checkpoint и финал обязан отвечать минимум:
+Каждый существенный checkpoint и финал сохраняет минимум:
 ПОЧИНЕНО / НЕ ПОЧИНЕНО / ТЕКУЩИЙ BLOCKER / СЛЕДУЮЩЕЕ РАЗРЕШЁННОЕ ДЕЙСТВИЕ.
-Промежуточный tool log не заменяет законченный статус.
+Owner-facing формат и частота записей — META §17.7; не дублировать неизменные
+technical evidence. Промежуточный tool log не заменяет законченный статус.
 
 ## 53. Bounded runtime self-recovery — OWNER DECISION 2026-11-04 (Issue #415)
 
