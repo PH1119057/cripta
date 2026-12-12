@@ -16,6 +16,7 @@ def pinned(tmp_path):
     root = tmp_path / "owner-parent" / "evidence"
     root.mkdir(parents=True, mode=0o700)
     (root / "journal.jsonl").write_bytes(b"original")
+    (root / "journal.jsonl").chmod(0o600)
     anchor = backfill._PinnedEvidenceRoot(root, owner_uid=os.geteuid())
     try:
         yield root, anchor
@@ -39,7 +40,7 @@ def test_retained_root_reads_and_lists(pinned):
 def test_empty_files_are_explicit(pinned):
     root, anchor = pinned
     path = root / "empty"
-    path.touch()
+    path.touch(mode=0o600)
     with pytest.raises(backfill.BackfillBlocked, match="FILE_BOUNDS"):
         anchor.read(path, 1)
     assert anchor.read(path, 1, allow_empty=True) == b""
@@ -145,6 +146,7 @@ def test_backfill_dispatch_uses_retained_root(tmp_path, monkeypatch):
     backup.mkdir(mode=0o700)
     path = state / "dependency-bind-fixture.jsonl"
     path.write_bytes(b"proof")
+    path.chmod(0o600)
     real = backfill._PinnedEvidenceRoot
     monkeypatch.setattr(backfill, "_PinnedEvidenceRoot",
                         lambda root: real(root, owner_uid=os.geteuid()))
@@ -175,6 +177,7 @@ def test_real_unprivileged_parent_owner_cannot_supply_replacement():
         root = parent / "evidence"
         root.mkdir(mode=0o700)
         (root / "journal").write_bytes(b"original")
+        (root / "journal").chmod(0o600)
         anchor = backfill._PinnedEvidenceRoot(root)
         try:
             subprocess.run(
@@ -188,3 +191,51 @@ def test_real_unprivileged_parent_owner_cannot_supply_replacement():
             assert (parent / "retained" / "journal").read_bytes() == b"original"
         finally:
             anchor.close()
+
+
+def test_anchored_metadata_and_expected_file_identity(pinned):
+    root, anchor = pinned
+    path = root / "journal.jsonl"
+    info = anchor.inspect(path)
+    assert anchor.inspect(root, directory=True).st_ino == root.stat().st_ino
+    assert anchor.read(path, 8, expected=info) == b"original"
+    path.write_bytes(b"modified")
+    with pytest.raises(backfill.BackfillBlocked, match="ANCHOR_EXPECTED_FILE_DRIFT"):
+        anchor.read(path, 8, expected=info)
+    path.unlink()
+    path.symlink_to(root)
+    with pytest.raises(backfill.BackfillBlocked, match="ANCHOR_FILE"):
+        anchor.inspect(path)
+
+
+def test_receipt_is_content_addressed_and_exclusive(pinned):
+    root, anchor = pinned
+    data = b'{"activation_authority":false}'
+    key = anchor.publish_inventory_receipt(data)
+    path = root / ("registry-inventory-" + key + ".json")
+    assert key == backfill.digest(data)
+    assert path.read_bytes() == data
+    assert path.stat().st_mode & 0o777 == 0o600
+    with pytest.raises(FileExistsError):
+        anchor.publish_inventory_receipt(data)
+    assert path.read_bytes() == data
+
+
+def test_receipt_write_stays_in_pinned_directory(pinned, monkeypatch):
+    root, anchor = pinned
+    original_open = os.open
+    retained = root.with_name("retained")
+    data = b"receipt"
+    filename = "registry-inventory-" + backfill.digest(data) + ".json"
+
+    def swap(name, flags, *args, **kwargs):
+        if name == filename and flags & os.O_CREAT:
+            root.rename(retained)
+            root.mkdir(mode=0o700)
+        return original_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", swap)
+    with pytest.raises(backfill.BackfillBlocked, match="ANCHOR_REBOUND"):
+        anchor.publish_inventory_receipt(data)
+    assert (retained / filename).read_bytes() == data
+    assert not (root / filename).exists()

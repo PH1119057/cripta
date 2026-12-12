@@ -1150,24 +1150,27 @@ def test_registry_observation_selector_is_fixed_and_has_no_actuator(tmp_path, mo
 
 
 def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
+    import os
     from types import SimpleNamespace
     from unittest.mock import Mock
+
+    import component_registry_backfill as module
 
     raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_INVENTORY"}'
     names = tuple("C"+str(i) for i in range(23))
     result = tuple(SimpleNamespace(component=name, processes=(1, 2) if i == 0 else (1,))
                    for i, name in enumerate(names))
     snapshot = [{"component": name} for name in names]
-    module = SimpleNamespace(inventory_digest=lambda _: "b"*64,
-                             inventory_snapshot=lambda _: snapshot)
     stage = SimpleNamespace(registered_component_scope=lambda: dict.fromkeys(names))
-    monkeypatch.setitem(sys.modules, "component_registry_backfill", module)
-    monkeypatch.setitem(sys.modules, "component_dependency_prepare", stage)
+    monkeypatch.setattr(module, "inventory_digest", lambda _: "b"*64)
+    monkeypatch.setattr(module, "inventory_snapshot", lambda _: snapshot)
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
     monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
-    monkeypatch.setattr(host, "_write", lambda path, data, *_a: path.write_bytes(data))
-    monkeypatch.setattr(host, "_syncdir", lambda _: None)
     collect = Mock(return_value=result)
-    monkeypatch.setattr(host, "_collect_registry_inventory", collect)
+    monkeypatch.setattr(module, "collect_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_: (module, stage))
     lock = tmp_path / "lock"
     lock.touch()
     args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
@@ -1176,7 +1179,10 @@ def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
         host._observe_registry_inventory(raw[:-1]+b',"path":"/tmp"}', **args)
     collect.assert_not_called()
     assert host._observe_registry_inventory(raw, **args) == "COMPONENT_STATUS_OBSERVED"
-    assert collect.call_args.kwargs == {"observation_only": True}
+    assert collect.call_args.kwargs["observation_only"] is True
+    assert collect.call_args.kwargs["state_root"] == tmp_path
+    assert module._INVENTORY_ROOTS.get() == ()
+    assert not host._OBSERVATION_CLOSURE.get()
     path, = tmp_path.glob("registry-inventory-*.json")
     data = path.read_bytes()
     receipt = json.loads(data)

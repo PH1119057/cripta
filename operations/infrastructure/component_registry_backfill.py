@@ -664,7 +664,8 @@ class _PinnedEvidenceRoot:
         finally:
             os.close(fd)
 
-    def read(self, path: Path, maximum: int, *, allow_empty: bool = False) -> bytes:
+    def read(self, path: Path, maximum: int, *, allow_empty: bool = False,
+             expected: os.stat_result | None = None) -> bytes:
         relative = path.relative_to(self.path)
         need(bool(relative.parts) and ".." not in relative.parts
              and maximum >= 0, "ANCHOR_RELATIVE")
@@ -677,6 +678,8 @@ class _PinnedEvidenceRoot:
                 need(stat.S_ISREG(info.st_mode) and info.st_uid == self._owner_uid
                      and info.st_nlink == 1 and not info.st_mode & 0o022,
                      "ANCHOR_FILE")
+                need(expected is None or self._file_identity(info) == self._file_identity(expected),
+                     "ANCHOR_EXPECTED_FILE_DRIFT")
                 need((0 if allow_empty else 1) <= info.st_size <= maximum, "FILE_BOUNDS")
                 with os.fdopen(fd, "rb", closefd=False) as stream:
                     raw = stream.read(maximum + 1)
@@ -704,6 +707,47 @@ class _PinnedEvidenceRoot:
         need(self._file_identity(os.fstat(self._fd)) == before, "ANCHOR_LIST_DRIFT")
         self.verify_bound()
         return tuple(self.path / name for name in names)
+
+    def inspect(self, path: Path, *, directory: bool = False) -> os.stat_result:
+        relative = path.relative_to(self.path)
+        need(".." not in relative.parts, "ANCHOR_RELATIVE")
+        self.verify_bound()
+        if directory:
+            with self._descend(relative) as fd:
+                info = os.fstat(fd)
+        else:
+            need(bool(relative.parts), "ANCHOR_RELATIVE")
+            with self._descend(relative.parent) as parent:
+                info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == self._owner_uid
+                 and info.st_nlink == 1 and not info.st_mode & 0o022, "ANCHOR_FILE")
+        self.verify_bound()
+        return info
+
+    def publish_inventory_receipt(self, data: bytes) -> str:
+        """Only the content-addressed observation receipt; no generic writer."""
+        need(0 < len(data) <= 1024 * 1024 and os.geteuid() == self._owner_uid,
+             "ANCHOR_RECEIPT_BOUNDS")
+        key = digest(data)
+        name = "registry-inventory-" + key + ".json"
+        self.verify_bound()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=self._fd)
+        try:
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            need(info.st_uid == self._owner_uid and info.st_gid == os.getegid()
+                 and info.st_nlink == 1 and stat.S_ISREG(info.st_mode)
+                 and stat.S_IMODE(info.st_mode) == 0o600, "ANCHOR_RECEIPT_METADATA")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(self._fd)
+        need(self.read(self.path / name, len(data)) == data, "ANCHOR_RECEIPT_READBACK")
+        return key
 
     def close(self) -> None:
         os.close(self._fd)
@@ -2321,9 +2365,14 @@ def collect_inventory(
     backup bytes are read-only. Shared dependency verified once per digest.
     A completed observation is not a registry write or fresh signed proof.
     """
-    from component_release_host import _component_closure_matches, _protected
+    from component_release_host import (
+        _OBSERVATION_CLOSURE,
+        _component_closure_matches,
+        _protected,
+    )
 
     need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None, "ACTOR")
+    need(observation_only == _OBSERVATION_CLOSURE.get(), "OBSERVATION_SCOPE")
     need(_component_closure_matches(Path(stage.__file__).resolve().parent, state_root),
          "MANAGEMENT_CLOSURE")
     _protected_chain(state_root)
@@ -2333,7 +2382,12 @@ def collect_inventory(
     need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     source_check()
-    context = _pinned_inventory_roots(state_root, backup_root) if observation_only else nullcontext()
+    active = _INVENTORY_ROOTS.get()
+    if active:
+        need(observation_only and tuple(root.path for root in active) == (state_root, backup_root),
+             "ANCHOR_OBSERVATION_SCOPE")
+    context = (_pinned_inventory_roots(state_root, backup_root)
+               if observation_only and not active else nullcontext())
     with context:
         return _collect_inventory_body(
             stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
