@@ -420,16 +420,23 @@ def test_fixed_collectors_own_their_legacy_verdicts():
         return tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE",
                       "directed_state": "COMPATIBLE"} for c, lane in sorted(scope))
 
-    args = dict(owner_health=owner_rows, private_proof=rows(private), remaining=rows(remaining))
+    private_rows = tuple({
+        "evidence_kind": "PRIVATE_PROOF_ENDPOINT_CONTRACT_SHADOW",
+        "source": {"evidence_kind": "PRIVATE_PROOF_SOURCE_DIAGNOSTIC",
+                   "consumer": c, "lane": lane},
+        "legacy_state": "COMPATIBLE", "directed_state": "COMPATIBLE",
+    } for c, lane in sorted(private))
+    args = dict(owner_health=owner_rows, private_proof=private_rows, remaining=rows(remaining))
     combined = backfill.bind_initial_collected_evidence(evidence, **args)
     assert len(combined.legacy) == 28 and set(combined.legacy) == lanes
     assert combined.legacy["LIFECYCLE_SUPERVISOR", "observer-status"] == "BLOCKED_INPUT_CONTRACT"
     assert len(combined.health_shadow) == 3
+    assert combined.private_proof_shadow == private_rows
     assert len(evidence.legacy) == 16
     for invalid in (
         replace(evidence, legacy={**external, ("GATEWAY", "exit-status"): "COMPATIBLE"}),
         replace(evidence, health_shadow=owner_rows),
-        replace(evidence, private_proof_shadow=rows(private)),
+        replace(evidence, private_proof_shadow=private_rows),
         replace(evidence, remaining_endpoint_shadow=rows(remaining)),
     ):
         with pytest.raises(backfill.BackfillBlocked, match="INITIAL_EXTERNAL_COLLECTED_LANE"):
@@ -438,7 +445,8 @@ def test_fixed_collectors_own_their_legacy_verdicts():
         {"owner_health": owner_rows[:-1]},
         {"owner_health": owner_rows + owner_rows[:1]},
         {"owner_health": ({**owner_rows[0], "directed_ready": False}, *owner_rows[1:])},
-        {"private_proof": rows(private)[:-1]},
+        {"private_proof": private_rows[:-1]},
+        {"private_proof": rows(private)},
         {"remaining": rows(remaining) + rows(remaining)[:1]},
     ):
         with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED"):
