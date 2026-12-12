@@ -1488,3 +1488,212 @@ def test_observation_shadow_loads_pure_plan_modules_without_backend(
             sys.modules.pop(name, None)
             if module is not None:
                 sys.modules[name] = module
+
+
+def _preinitial_request_fixture():
+    prepared = [
+        {"component": component, "prepare_commit": commit,
+         "prepare_request_sha256": host._hash(component.encode()),
+         "prepare_receipt_sha256": "b" * 64}
+        for component, commit in (("ENTRY_OBSERVER", "c" * 40), ("GATEWAY", "d" * 40))
+    ]
+    return {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+            "mode": "PREINITIAL_PREREQUISITE", "prepared": prepared}
+
+
+@pytest.mark.parametrize("fault", ["extra", "wrong-owner", "duplicate", "digest", "generation"])
+def test_preinitial_reference_scope_rejects_activation_inputs(fault):
+    request = _preinitial_request_fixture()
+    assert host._preinitial_references(request) == tuple(request["prepared"])
+    if fault == "extra":
+        request["activation_authority"] = True
+    elif fault == "wrong-owner":
+        request["prepared"][1]["component"] = "EXIT"
+    elif fault == "duplicate":
+        request["prepared"][1] = request["prepared"][0]
+    elif fault == "digest":
+        request["prepared"][0]["prepare_receipt_sha256"] = "wrong"
+    else:
+        request["prepared"][0]["generation_id"] = "fake-active"
+    with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_"):
+        host._preinitial_references(request)
+
+
+@pytest.mark.parametrize("fault", ["none", "replay-refused", "candidate-refused", "wrong-scope"])
+def test_preinitial_collector_preserves_current_and_candidate_evidence(monkeypatch, tmp_path, fault):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_account_health_collector as db
+    import component_registry_backfill as backfill
+    import component_registry_health_shadow as health
+    import component_registry_market_collector as market
+    import component_registry_private_proof_collector as private
+    import component_registry_private_proof_shadow as private_scope
+    import component_registry_remaining_live as live
+    import component_registry_remaining_sources as remaining
+    from component_dependency_prepare import registered_component_scope
+
+    from bybit_workbench import p90_component_contracts as catalogue
+
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    inventory = []
+    pid = 100
+    for name, (_, units) in registered_component_scope().items():
+        processes = tuple(backfill.ProcessIdentity(unit, pid+i, "1000")
+                          for i, unit in enumerate(units))
+        pid += len(units)
+        inventory.append(backfill.PhysicalMember(
+            name, "a"*40, "b"*64, "c"*64, now, "d"*64, processes,
+        ))
+    inventory = tuple(inventory)
+    before = backfill.inventory_digest(inventory)
+    request = _preinitial_request_fixture()
+    refs = host._preinitial_references(request)
+    blobs = {ref["prepare_commit"]: ref["component"].encode() for ref in refs}
+
+    def git(*args):
+        if args[0] == "merge-base":
+            assert args[2] in blobs and args[3] == "a"*40
+            return b""
+        assert args[0] == "show" and args[1].endswith(":" + host._SELECTOR_PATH)
+        return blobs[args[1].split(":")[0]]
+
+    def prepared(**kwargs):
+        ref = kwargs["selection"]
+        assert kwargs["inventory"] == inventory
+        if fault == "candidate-refused" and ref["component"] == "ENTRY_OBSERVER":
+            raise private_scope.PrivateProofShadowBlocked("PRIVATE_PROOF_SHADOW_PROBE_REFUSED")
+        return {
+            "evidence_kind": "PREPARED_PRIVATE_PROOF_ENDPOINT",
+            "consumer": ref["component"], "prepare_receipt_sha256": ref["prepare_receipt_sha256"],
+            "inventory_sha256": before, "candidate_loaded": False,
+            "activation_authority": False, "registry_written": False,
+        }
+
+    def rows(scope):
+        return tuple({"consumer": c, "lane": lane} for c, lane in sorted(scope))
+
+    account = rows(db.account.account_lanes())
+    entry_health = rows(health.entry_health_lanes())
+    equality = tuple({"consumer": c, "strategy_id": i} for c, i in (
+        ("ENTRY_MAIN", "MAIN"), ("ENTRY_SUB", "SUB"),
+        ("GATEWAY", "MAIN"), ("GATEWAY", "SUB"),
+    ))
+    baseline = rows(db.r06.baseline_lanes())
+    market_rows = rows(market._LANES)
+    owner_rows = rows({
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"),
+    })
+    replay = Mock(return_value=rows(remaining.remaining_lanes()))
+    if fault == "replay-refused":
+        replay.side_effect = remaining.RemainingSourceBlocked("REMAINING_REPLAY_CHILD_REFUSED")
+    monkeypatch.setattr(remaining, "collect_remaining_replay", replay)
+    monkeypatch.setattr(live, "collect_remaining_live",
+                        Mock(return_value=rows(remaining.remaining_lanes())))
+    monkeypatch.setattr(private, "collect_prepared_private_proof", Mock(side_effect=prepared))
+    monkeypatch.setattr(private, "collect_preinitial_exit_private_proof", Mock(return_value=(
+        {"source": {"consumer": "EXIT", "lane": "private-proof"}},
+    )))
+    monkeypatch.setattr(db, "collect_account_health", Mock(return_value=(
+        account, entry_health, equality, baseline,
+    )))
+    monkeypatch.setattr(market, "collect_market_shadow", Mock(
+        return_value=market_rows[:-1] if fault == "wrong-scope" else market_rows,
+    ))
+    monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=owner_rows))
+    forbidden = Mock(side_effect=AssertionError("full shadow or writer forbidden"))
+    monkeypatch.setattr(backfill, "verify_initial_shadow", forbidden)
+    monkeypatch.setattr(host, "_load_registry_writer", forbidden)
+    stage = SimpleNamespace(_COMPONENTS=Path("/srv/cripta/components"),
+                            _successor_request=lambda raw: {"component": raw.decode()})
+    args = dict(refs=refs, reviewed_main="a"*40, git_bytes=git, source_check=Mock(),
+                inventory=inventory, stage=stage, backfill=backfill, catalogue=catalogue,
+                state_root=tmp_path, backup_root=tmp_path)
+    if fault == "wrong-scope":
+        with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_GROUP_COVERAGE"):
+            host._collect_preinitial_evidence(**args)
+        return
+    result = host._collect_preinitial_evidence(**args)
+    assert result["state"] == "PREINITIAL_EVIDENCE_OBSERVED"
+    assert result["declared_lane_count"] == 28 and len(result["affected_lanes"]) == 13
+    assert result["inventory_sha256"] == before
+    assert all(result[key] is False for key in (
+        "activation_authority", "registry_written", "full_shadow_verified",
+        "runtime_behavior_verified",
+    ))
+    groups = result["groups"]
+    assert groups["GATEWAY_prepared_private_proof"]["evidence_scope"] == "PREPARED_ISOLATED"
+    assert groups["exit_private_proof"]["evidence_scope"] == "CURRENT_INSTALLED"
+    if fault == "candidate-refused":
+        assert groups["ENTRY_OBSERVER_prepared_private_proof"]["state"] == "BLOCKED"
+        assert "evidence" not in groups["ENTRY_OBSERVER_prepared_private_proof"]
+    if fault == "replay-refused":
+        assert groups["remaining_live"]["state"] == "NOT_CHECKED"
+        live.collect_remaining_live.assert_not_called()
+    else:
+        live.collect_remaining_live.assert_called_once()
+    for key in ("exit_private_proof", "account_health", "market", "owner_health"):
+        assert groups[key]["state"] == "OBSERVED"
+    assert sum(len(g["lanes"]) for g in groups.values() if "lanes" in g) == 28
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_preinitial_observation_publishes_only_separate_receipt(tmp_path, monkeypatch, drift):
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_backfill as module
+
+    raw = host._json(_preinitial_request_fixture())
+    names = tuple("C"+str(i) for i in range(23))
+    inventory = tuple(SimpleNamespace(component=name, processes=(1, 2) if i == 0 else (1,))
+                      for i, name in enumerate(names))
+    changed = (*inventory[:-1], SimpleNamespace(component=names[-1], processes=(9,)))
+    stage = SimpleNamespace(registered_component_scope=lambda: dict.fromkeys(names))
+    result = {
+        "state": "PREINITIAL_EVIDENCE_OBSERVED", "inventory_sha256": "b"*64,
+        "activation_authority": False, "registry_written": False,
+        "runtime_behavior_verified": False, "full_shadow_verified": False,
+        "groups": {"market": {"state": "BLOCKED", "reason": "MARKET_REFUSED"}},
+    }
+    monkeypatch.setattr(module, "inventory_digest",
+                        lambda rows: "b"*64 if rows == inventory else "c"*64)
+    monkeypatch.setattr(module, "inventory_snapshot", lambda _: [])
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    collect = Mock(side_effect=[inventory, changed if drift else inventory])
+    monkeypatch.setattr(module, "collect_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_: (module, stage))
+    monkeypatch.setattr(host, "_load_registry_shadow_verifiers", lambda *_: object())
+    monkeypatch.setattr(host, "_collect_preinitial_evidence", Mock(return_value=result))
+    monkeypatch.setattr(host, "_observation_layout", lambda *_: (tmp_path, None))
+    forbidden = Mock(side_effect=AssertionError("full shadow or writer forbidden"))
+    monkeypatch.setattr(host, "_collect_registry_shadow_evidence", forbidden)
+    monkeypatch.setattr(host, "_load_registry_writer", forbidden)
+    monkeypatch.setattr(host, "_activate_initial_registry", forbidden)
+    lock = tmp_path / "lock"
+    lock.touch()
+    args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=lock)
+    if drift:
+        with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_COHORT_DRIFT"):
+            host._observe_registry_shadow(raw, **args)
+        assert not list(tmp_path.glob("registry-preinitial-*.json"))
+    else:
+        assert host._observe_registry_shadow(raw, **args) == "COMPONENT_STATUS_OBSERVED"
+        path, = tmp_path.glob("registry-preinitial-*.json")
+        assert path.stem == "registry-preinitial-"+host._hash(path.read_bytes())
+        receipt = json.loads(path.read_bytes())
+        assert receipt["groups"] == result["groups"]
+        assert not receipt["activation_authority"] and not receipt["full_shadow_verified"]
+    assert not list(tmp_path.glob("registry-shadow-*.json"))
+    assert not host._OBSERVATION_CLOSURE.get() and module._INVENTORY_ROOTS.get() == ()
+    assert collect.call_count == 2
+    forbidden.assert_not_called()
