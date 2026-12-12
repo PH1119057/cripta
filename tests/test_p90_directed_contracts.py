@@ -674,3 +674,35 @@ def test_gateway_baseline_stale_cannot_admit_armed_migration(monkeypatch):
     db.read_only = False
     with pytest.raises(shadow.LegacyEqualityProofBlocked, match="ATOMIC_READ_ONLY"):
         shadow.attest_gateway_baseline_shadow(db, **kwargs)
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_peer_baseline_compiles_only_reviewed_predicate(monkeypatch, tmp_path, ready):
+    import component_registry_r06_shadow as shadow
+
+    db, kwargs, _ = _baseline_fixture(monkeypatch, ready=ready)
+    current = Path(promotion.__file__).read_bytes()
+    expected = shadow.attest_gateway_baseline_shadow(db, **kwargs)
+    historical = tmp_path / "historical_promotion.py"
+    historical.write_bytes(kwargs["installed_readers"]["ENTRY_MAIN"])
+    monkeypatch.setattr(promotion, "__file__", str(historical))
+
+    def refuse_whole_module(*args, **kwargs):
+        pytest.fail("whole installed financial baseline reader must not be invoked")
+
+    monkeypatch.setattr(promotion, "require_disarmed_baseline", refuse_whole_module)
+    actual = shadow.attest_gateway_baseline_shadow(
+        db, **kwargs, reviewed_promotion_source=current,
+    )
+    assert actual == expected
+    with pytest.raises(shadow.LegacyEqualityProofBlocked, match="PREDICATE_DRIFT"):
+        shadow.attest_gateway_baseline_shadow(
+            db, **kwargs, reviewed_promotion_source=current.replace(
+                b"if actual != normalized_expected:", b"if False:",
+            ),
+        )
+    historical.write_bytes(b"# foreign installed reader")
+    with pytest.raises(shadow.LegacyEqualityProofBlocked, match="LOADED_HISTORICAL_READER"):
+        shadow.attest_gateway_baseline_shadow(
+            db, **kwargs, reviewed_promotion_source=current,
+        )

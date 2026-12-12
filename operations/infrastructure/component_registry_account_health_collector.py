@@ -1,4 +1,4 @@
-"""Fixed account-generation and Entry-health shadow collector (seven lanes).
+"""Fixed account, Entry-health, R06 and baseline shadow collector (12 lanes).
 
 Only the existing read-only peer role and sealed runtime dependencies are used.
 The controller verifies exact installed bytes and process/cohort identity;
@@ -17,9 +17,11 @@ import sys
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import component_registry_account_shadow as account
 import component_registry_health_shadow as health
+import component_registry_r06_shadow as r06
 
 _MODULE = "component_registry_account_health_collector"
 _INFRA = "operations/infrastructure/"
@@ -28,9 +30,15 @@ _MODULES = (
      "src/bybit_workbench/component_compatibility_registry.py"),
     ("bybit_workbench.p90_component_contracts",
      "src/bybit_workbench/p90_component_contracts.py"),
+    ("bybit_workbench.component_registry_runtime",
+     "src/bybit_workbench/component_registry_runtime.py"),
+    ("bybit_workbench.p90_r06_directed_input",
+     "src/bybit_workbench/p90_r06_directed_input.py"),
     *((name, _INFRA + name + ".py") for name in (
         "component_registry_account_shadow",
         "component_registry_health_shadow",
+        "component_registry_receipts",
+        "component_registry_r06_shadow",
         "component_registry_remaining_sources",
         "component_registry_remaining_live",
         _MODULE,
@@ -40,9 +48,12 @@ _HEALTH_READERS = {
     "GATEWAY": "src/bybit_workbench/p90l90_real_prearm_evidence.py",
     "LIFECYCLE_SUPERVISOR": "src/bybit_workbench/release_arm_safety.py",
 }
-_MEMBERS = frozenset({"ENTRY_MAIN", "ENTRY_SUB", "PRIVATE_RUNTIME",
-                      "GATEWAY", "LIFECYCLE_SUPERVISOR"})
-_SOURCE_KEYS = frozenset(account._SOURCE_BLOBS) | frozenset(_HEALTH_READERS.items())
+_PROMOTION = "src/bybit_workbench/universal_entry/r06_financial_promotion.py"
+_PROMOTION_CONSUMERS = frozenset({"ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"})
+_R06_MEMBERS = _PROMOTION_CONSUMERS | {"ENTRY_OBSERVER"}
+_MEMBERS = _R06_MEMBERS | {"PRIVATE_RUNTIME", "LIFECYCLE_SUPERVISOR"}
+_SOURCE_KEYS = (frozenset(account._SOURCE_BLOBS) | frozenset(_HEALTH_READERS.items())
+                | frozenset((name, _PROMOTION) for name in _PROMOTION_CONSUMERS))
 _SHA = re.compile(r"[a-f0-9]{40}\Z")
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _MAX = 8 * 1024 * 1024
@@ -67,7 +78,7 @@ def _source_bytes(installed, reviewed):
     expected = {**account._SOURCE_BLOBS, **{
         (name, path): health._ENTRY_READER_BLOBS[name]
         for name, path in _HEALTH_READERS.items()
-    }}
+    }, **{(name, _PROMOTION): r06._BASELINE_BLOB for name in _PROMOTION_CONSUMERS}}
     _need(all(0 < len(installed[key]) <= 1024 * 1024
               and installed[key] == reviewed[key]
               and account._blob(installed[key]) == expected[key]
@@ -75,7 +86,7 @@ def _source_bytes(installed, reviewed):
 
 
 def _request(*, uid, nonce, dependency_digest, modules, releases, receipts,
-             installed, cohorts):
+             installed, cohorts, index, reviewed_promotion):
     _need(type(uid) is int and uid > 0 and re.fullmatch(r"[a-f0-9]{32}", nonce) is not None
           and _DIGEST.fullmatch(dependency_digest) is not None, "ACTOR")
     _need(tuple(name for name, _ in modules) == tuple(name for name, _ in _MODULES)
@@ -85,6 +96,9 @@ def _request(*, uid, nonce, dependency_digest, modules, releases, receipts,
           and all(_SHA.fullmatch(value) is not None for value in cohorts.values()),
           "SCOPE")
     _source_bytes(installed, installed)
+    _need(0 < len(index) <= 1024 * 1024
+          and 0 < len(reviewed_promotion) <= 1024 * 1024, "PLAN_BOUNDS")
+    r06._baseline_source(installed["GATEWAY", _PROMOTION], reviewed_promotion)
     raw = _canonical({
         "uid": uid, "nonce": nonce, "dependency_digest": dependency_digest,
         "modules": [[name, data.hex()] for name, data in modules],
@@ -92,7 +106,8 @@ def _request(*, uid, nonce, dependency_digest, modules, releases, receipts,
         "receipts": {name: data.hex() for name, data in receipts.items()},
         "sources": [[name, path, data.hex()]
                     for (name, path), data in sorted(installed.items())],
-        "cohorts": cohorts,
+        "cohorts": cohorts, "index": index.hex(),
+        "reviewed_promotion": reviewed_promotion.hex(),
     })
     _need(0 < len(raw) <= _MAX, "REQUEST_BOUNDS")
     return raw
@@ -117,13 +132,15 @@ def audit(event,args):
         raise RuntimeError('ACCOUNT_HEALTH_WRITE_DENIED')
 sys.addaudithook(audit)
 if set(req)!= {'uid','nonce','dependency_digest','modules','releases',
-               'receipts','sources','cohorts'}:
+               'receipts','sources','cohorts','index','reviewed_promotion'}:
     raise RuntimeError('ACCOUNT_HEALTH_REQUEST_SCOPE')
 if os.geteuid()!=req['uid'] or os.geteuid()==0 or not __debug__:
     raise RuntimeError('ACCOUNT_HEALTH_ACTOR')
 names=('bybit_workbench.component_compatibility_registry',
        'bybit_workbench.p90_component_contracts',
+       'bybit_workbench.component_registry_runtime','bybit_workbench.p90_r06_directed_input',
        'component_registry_account_shadow','component_registry_health_shadow',
+       'component_registry_receipts','component_registry_r06_shadow',
        'component_registry_remaining_sources','component_registry_remaining_live',
        'component_registry_account_health_collector')
 if tuple(row[0] for row in req['modules'])!=names:
@@ -148,7 +165,7 @@ sys.stdout.buffer.write(json.dumps(out,sort_keys=True,separators=(',',':'),
 
 
 def attest_snapshot(connection, request, *, observed_at):
-    """Execute only the two fixed reader groups, on one actual RR snapshot."""
+    """Execute the fixed reader groups on one actual RR snapshot."""
     from bybit_workbench.component_compatibility_registry import ComponentRelease
 
     _need(set(request["releases"]) == _MEMBERS
@@ -180,7 +197,38 @@ def attest_snapshot(connection, request, *, observed_at):
         installed_readers=readers, reviewed_readers=readers,
         verified_legacy_cohorts=request["cohorts"], observed_at=observed_at,
     )
-    return {"account_shadow": entry, "health_shadow": status}
+    from bybit_workbench.universal_entry import r06_financial_promotion as promotion
+
+    installed_readers = {name: sources[name, _PROMOTION] for name in _PROMOTION_CONSUMERS}
+    _need(Path(promotion.__file__).read_bytes() == installed_readers["ENTRY_MAIN"],
+          "LOADED_PROMOTION_READER")
+    index = bytes.fromhex(request["index"])
+    body = json.loads(index)
+    _need(_canonical(body) == index and body.get("schema") == 1, "INDEX")
+    plan = SimpleNamespace(
+        generation_id=body["generation_id"], previous_generation=None, rollback_of=None,
+        index=index, receipts=tuple(receipts.items()),
+    )
+    bundles = []
+    for strategy, (_, _, trading_account) in r06._BASELINE_ROUTES.items():
+        route = promotion._route_bundle(
+            connection, trading_account_id=trading_account, now=observed_at,
+        )
+        _need(route is not None and route[0].card.strategy_id == strategy
+              and route[1].trading_account_id == trading_account, "R06_ROUTE")
+        bundles.append(route[0])
+    equality = r06.attest_initial_r06_batch(
+        connection, plan=plan, releases={name: releases[name] for name in _R06_MEMBERS},
+        bundles=tuple(bundles), installed_readers=installed_readers,
+        reviewed_readers=installed_readers, verified_gateway_cohort=request["cohorts"]["GATEWAY"],
+    )
+    baseline = r06.attest_gateway_baseline_shadow(
+        connection, plan=plan, installed_readers=installed_readers,
+        reviewed_readers=installed_readers, verified_gateway_cohort=request["cohorts"]["GATEWAY"],
+        observed_at=observed_at, reviewed_promotion_source=bytes.fromhex(request["reviewed_promotion"]),
+    )
+    return {"account_shadow": entry, "health_shadow": status,
+            "r06_equality": equality, "baseline_shadow": baseline}
 
 
 def serve_snapshot(request):
@@ -213,17 +261,35 @@ def _read_result(result, raw, uid, plan):
           and row["request_sha256"] == hashlib.sha256(raw).hexdigest()
           and _canonical(row) == result.stdout, "CHILD_IDENTITY")
     snapshot = row["snapshot"]
-    _need(isinstance(snapshot, dict) and set(snapshot) == {"account_shadow", "health_shadow"}
+    _need(isinstance(snapshot, dict) and set(snapshot) == {
+        "account_shadow", "health_shadow", "r06_equality", "baseline_shadow",
+    }
           and all(isinstance(snapshot[name], list) for name in snapshot), "CHILD_SCOPE")
     account_rows, health_rows = tuple(snapshot["account_shadow"]), tuple(snapshot["health_shadow"])
+    equality, baseline = tuple(snapshot["r06_equality"]), tuple(snapshot["baseline_shadow"])
     a, h = account.account_lanes(), health.entry_health_lanes()
     _need(len(account_rows) == len(a) == 3 and len(health_rows) == len(h) == 4
-          and all(isinstance(proof, dict) for proof in (*account_rows, *health_rows)), "COVERAGE")
+          and len(equality) == 4 and len(baseline) == 2
+          and all(isinstance(proof, dict)
+                  for proof in (*account_rows, *health_rows, *equality, *baseline)), "COVERAGE")
+    _need({(row.get("consumer"), row.get("strategy_id")) for row in equality} == {
+        ("ENTRY_MAIN", r06.MAIN_ID), ("ENTRY_SUB", r06.SUB_ID),
+        ("GATEWAY", r06.MAIN_ID), ("GATEWAY", r06.SUB_ID),
+    }, "R06_COVERAGE")
+    _need(all(row.get("activation_authority") is False
+              and row.get("trading_effect") == "NONE"
+              and row.get("legacy_state") == "BLOCKED_INPUT_CONTRACT"
+              and row.get("legacy_reason") == "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+              and row.get("directed_state") == "COMPATIBLE" for row in equality), "R06_VERDICT")
     # The fixed endpoint verifiers independently validate the positive
     # verdicts, provider and receipt identities, and exact observed rows.
     account.verify_private_account_shadow(plan, dict.fromkeys(a, "COMPATIBLE"), a, account_rows)
     health.verify_entry_health_shadow(plan, dict.fromkeys(h, "COMPATIBLE"), h, health_rows)
-    return account_rows, health_rows
+    baseline_scope = r06.baseline_lanes()
+    r06.verify_baseline_shadow(plan, dict.fromkeys(baseline_scope, "COMPATIBLE"),
+                               baseline_scope, baseline, equality)
+    # The final full graph verifier separately admits the R06 dispositions.
+    return account_rows, health_rows, equality, baseline
 
 
 def _collect_sources(components, inventory, git_bytes, source_check):
@@ -264,7 +330,7 @@ def _collect_sources(components, inventory, git_bytes, source_check):
 
 
 def collect_account_health(*, components, reviewed_main, git_bytes, source_check, inventory, plan):
-    """Collect seven actual endpoint observations; no activation capability."""
+    """Collect 12 directed lanes (13 samples); no activation capability."""
     import pwd
 
     from component_dependency_closure import verify_bundle
@@ -293,7 +359,8 @@ def collect_account_health(*, components, reviewed_main, git_bytes, source_check
         uid=uid, nonce=secrets.token_hex(16), dependency_digest=member.dependency_digest,
         modules=modules, releases={name: members[name].release() for name in _MEMBERS},
         receipts={name: receipts[name] for name in _MEMBERS - {"PRIVATE_RUNTIME"}},
-        installed=installed, cohorts=cohorts,
+        installed=installed, cohorts=cohorts, index=plan.index,
+        reviewed_promotion=git_bytes("show", reviewed_main + ":" + _PROMOTION),
     )
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
            "PYTHONPATH": str(roots["ENTRY_MAIN"] / "src") + ":"

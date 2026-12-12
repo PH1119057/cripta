@@ -310,7 +310,7 @@ def _baseline_ready(row: Mapping[str, Any], point: tuple[str, int, int, int]) ->
 def attest_gateway_baseline_shadow(
     connection: Any, *, plan: Any, installed_readers: Mapping[str, bytes],
     reviewed_readers: Mapping[str, bytes], verified_gateway_cohort: str,
-    observed_at: Any,
+    observed_at: Any, reviewed_promotion_source: bytes | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """Compare the unchanged baseline predicate after independently proving R06.
 
@@ -333,7 +333,35 @@ def attest_gateway_baseline_shadow(
     _baseline_need(all(installed_readers[k] == reviewed_readers[k] ==
                        installed_readers["GATEWAY"] for k in installed_readers), "SOURCE_IDENTITY")
     current_path = Path(promotion.__file__)
-    segment = _baseline_source(installed_readers["GATEWAY"], current_path.read_bytes())
+    loaded_source = current_path.read_bytes()
+    current_reader = promotion.require_disarmed_baseline
+    if reviewed_promotion_source is None:
+        segment = _baseline_source(installed_readers["GATEWAY"], loaded_source)
+    else:
+        # The fixed peer collector runs from the attested historical package.
+        # Its current comparison is only the reviewed SELECT predicate, not
+        # a whole candidate financial module or a runtime input adapter.
+        _baseline_need(loaded_source == installed_readers["GATEWAY"]
+                       and 0 < len(reviewed_promotion_source) <= 1024 * 1024,
+                       "LOADED_HISTORICAL_READER")
+        segment = _baseline_source(loaded_source, reviewed_promotion_source)
+        tree = ast.parse(reviewed_promotion_source.decode("utf-8"))
+        nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == "require_disarmed_baseline" and not node.decorator_list]
+        _baseline_need(len(nodes) == 1, "CURRENT_READER")
+
+        def refuse_legacy_fallback(*args: Any, **kwargs: Any) -> Any:
+            raise LegacyEqualityProofBlocked("BASELINE_SHADOW_DIRECTED_READER_REQUIRED")
+
+        current_namespace: dict[str, Any] = {
+            "Any": Any, "Callable": Callable, "datetime": datetime, "UTC": UTC,
+            "_route_bundle": promotion._route_bundle,
+            "_r06_checkpoint": refuse_legacy_fallback,
+            "R06FinancialPromotionBlocked": promotion.R06FinancialPromotionBlocked,
+        }
+        exec(compile(ast.Module(body=nodes, type_ignores=[]),
+                     "<reviewed-current-baseline-predicate>", "exec"), current_namespace)
+        current_reader = current_namespace["require_disarmed_baseline"]
     _baseline_need(connection.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
                    and connection.execute("SHOW transaction_read_only").fetchone() == ("on",),
                    "ATOMIC_READ_ONLY")
@@ -410,7 +438,7 @@ def attest_gateway_baseline_shadow(
                       now=observed_at)
         outcomes = []
         for reader, extra in ((namespace["require_disarmed_baseline"], {}),
-                              (promotion.require_disarmed_baseline, {"checkpoint_reader": checkpoint})):
+                              (current_reader, {"checkpoint_reader": checkpoint})):
             try:
                 value = reader(connection, **kwargs, **extra)
                 outcomes.append(("READY", value))
