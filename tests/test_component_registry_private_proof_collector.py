@@ -165,3 +165,92 @@ def test_collect_exact_sources_and_reject_drift(monkeypatch, tmp_path):
     target.write_bytes(b"changed")
     with pytest.raises(source.PrivateProofShadowBlocked, match="INSTALLED_GIT_DRIFT"):
         collector.collect_private_proof(**args)
+
+
+@pytest.mark.parametrize("name", ["ENTRY_OBSERVER", "GATEWAY"])
+@pytest.mark.parametrize("fault", ["none", "prior", "receipt", "source", "listener", "probe"])
+def test_prepared_private_proof_never_impersonates_loaded_candidate(
+    monkeypatch, tmp_path, name, fault,
+):
+    import pwd
+    from dataclasses import replace
+
+    import component_dependency_closure as dependency
+    from test_component_registry_private_proof_endpoint import fixture
+
+    _, plan, kwargs, inputs = fixture(monkeypatch, tmp_path, (name,), {name})
+    inventory = kwargs["inventory"]
+    prior, provider = endpoint._members(inventory, name)
+    components = tmp_path / "components"
+    new = replace(prior, source_commit="d" * 40, artifact_digest="e" * 64)
+    artifact = backfill.PreparedRegistryArtifact(
+        new.release(), prior.artifact_digest,
+        (prior.processes[0].pid + int(fault == "prior"),), "f" * 64,
+    )
+    selection = {"component": name,
+                 "prepare_receipt_sha256": "0" * 64 if fault == "receipt" else "f" * 64}
+    git_files = {}
+    for (owner, path), data in inputs[name]["installed_sources"].items():
+        member = provider if owner in source._WORKERS else new
+        target = collector._root(components, member) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        git_files[member.source_commit + ":" + path] = data
+    git_files.update({MAIN + ":" + path: (ROOT / path).read_bytes()
+                      for _, path in collector._MODULES})
+    if fault == "source":
+        (collector._root(components, new) / source._IPC).write_bytes(b"tampered")
+
+    stage = SimpleNamespace(
+        _COMPONENTS=components,
+        _successor_request=lambda raw: {"component": name, "baseline_commit": prior.source_commit},
+    )
+    monkeypatch.setattr(collector, "os", SimpleNamespace(geteuid=lambda: 0))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=107))
+    monkeypatch.setattr(backfill, "_protected_chain", lambda path: None)
+    monkeypatch.setattr(backfill, "_protected_read", lambda path, **kw: path.read_bytes())
+    monkeypatch.setattr(backfill, "prepared_registry_artifact", lambda *a, **kw: artifact)
+    monkeypatch.setattr(dependency, "verify_bundle", lambda parent, digest: parent / digest)
+    roots_checked = []
+
+    def process(member, root):
+        assert member in (prior, provider)
+        assert root != collector._root(components, new)
+        roots_checked.append(member.component)
+
+    monkeypatch.setattr(collector, "_check_process_root", process)
+    listener = {"consumer_pid": prior.processes[0].pid}
+    reads = []
+
+    def listeners(*args):
+        reads.append(True)
+        return {**listener, "drift": True} if fault == "listener" and len(reads) > 1 else listener
+
+    monkeypatch.setattr(endpoint, "collect_listeners", listeners)
+    monkeypatch.setattr(collector, "_runner", lambda *args: (
+        lambda *a: {} if fault == "probe" else endpoint._expected_probe(name)
+    ))
+    args = dict(stage=stage, selection=selection, prepared=b"fixed", reviewed_main=MAIN,
+                git_bytes=lambda action, spec: git_files[spec], source_check=lambda: None,
+                state_root=tmp_path, backup_root=tmp_path, inventory=inventory, observed_at=NOW)
+    failures = {
+        "prior": "PREPARED_REGISTRY_PRIOR_PROCESS", "receipt": "PREPARED_IDENTITY",
+        "source": "INSTALLED_GIT_DRIFT", "listener": "PREPARED_INVENTORY_DRIFT",
+        "probe": "PREPARED_PROBE",
+    }
+    if fault != "none":
+        with pytest.raises(RuntimeError, match=failures[fault]):
+            collector.collect_prepared_private_proof(**args)
+        return
+    proof = collector.collect_prepared_private_proof(**args)
+    assert proof["candidate_release"]["source_commit"] == new.source_commit
+    assert proof["prior_release"]["source_commit"] == prior.source_commit
+    assert proof["prior_listener"] == listener and roots_checked == [name, "PRIVATE_RUNTIME"] * 2
+    assert proof["probe"]["FLAT"]["contradictory"] == "REFUSED"
+    assert all(proof[key] is False for key in (
+        "candidate_loaded", "activation_authority", "registry_written",
+    ))
+    with pytest.raises(source.PrivateProofShadowBlocked, match="FORMAT"):
+        endpoint.verify_private_proof_endpoints(
+            plan, kwargs["legacy"], kwargs["reviewed_lanes"], (proof,), inventory,
+        )

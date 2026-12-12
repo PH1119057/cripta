@@ -126,6 +126,29 @@ print(json.dumps({"python":list(sys.version_info[:3]),"pq":psycopg.pq.version(),
 '''
 
 
+# The running-owner successor must include the exact child entrypoints before
+# the preparation receipt can be issued. This does not exercise SQL, transfer
+# cursors, or require the active registry. The predecessor needs only its
+# existing ABI; the new candidate must additionally support the handoff.
+_DIRECTED_IMPORTS = r'''
+from operations.monitoring import r06_entry_resume as resume
+from operations.monitoring.r06_pg_only_entry import _bundles
+from operations.monitoring.r06_entry_resume import (
+    DirectedCursorTransfer, transfer_directed_cursors, reconcile_directed_cursors,
+    _require_safe_existing_checkpoint_bridge,
+)
+assert Path(resume.__file__).resolve() == root/"operations/monitoring/r06_entry_resume.py"
+assert all(callable(value) for value in (
+    _bundles, DirectedCursorTransfer, transfer_directed_cursors,
+    reconcile_directed_cursors, _require_safe_existing_checkpoint_bridge,
+))
+'''
+_RUNNING_IMPORT = _IMPORT.replace(
+    "import operations.monitoring.r06_pg_only_entry\n",
+    "import operations.monitoring.r06_pg_only_entry\n" + _DIRECTED_IMPORTS,
+)
+
+
 def run_probe(dependency: Path, root: Path, program: str, *, candidate: bool = True,
               isolated: bool = False, args: tuple[str, ...] = ()) -> dict[str, Any]:
     site = (dependency / "usr/lib/python3.12/site-packages" if candidate
@@ -1209,9 +1232,9 @@ def prepare_running_locked(
         versions[name] = version
     need(len(versions) == 9, "RUNNING_LOCK_CLOSURE")
     site = str(dependency / "usr/lib/python3.12/site-packages")
-    probes = [run_probe(dependency, location, _IMPORT, isolated=True,
+    probes = [run_probe(dependency, location, program, isolated=True,
                         args=(str(location), site, json.dumps(versions, sort_keys=True)))
-              for location in (old, root)]
+              for location, program in ((old, _IMPORT), (root, _RUNNING_IMPORT))]
     need(probes[0] == probes[1] and probes[1].get("versions") == versions
          and probes[1].get("python", [])[:2] == [3, 12]
          and type(probes[1].get("pq")) is int and probes[1]["pq"] > 0,
