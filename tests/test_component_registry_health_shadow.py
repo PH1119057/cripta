@@ -516,7 +516,9 @@ def test_legacy_marker_snapshot_pins_both_chains(monkeypatch, tmp_path, fault):
 
     args = dict(uid=uid, gid=gid, controller_uid=uid)
     if fault == "none":
-        assert health._legacy_marker_snapshot(\n            current / marker.name, global_marker, **args,\n        ) == COHORT
+        assert health._legacy_marker_snapshot(
+            current / marker.name, global_marker, **args,
+        ) == COHORT
     else:
         with pytest.raises((RuntimeError, OSError)):
             health._legacy_marker_snapshot(current / marker.name, global_marker, **args)
