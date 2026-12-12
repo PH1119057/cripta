@@ -120,13 +120,33 @@ def successor_source_plan(
           and dep.digest(prior_unit) == plan["prior_unit_sha256"],
           "SUCCESSOR_PRIOR_PINS")
     old = json.loads(prior_manifest)
-    _need(isinstance(old, dict) and old.get("state") == "IMMUTABLE_EXIT_CANDIDATE_PREPARED"
-          and old.get("component_id") == "EXIT" and old.get("source_commit") == baseline
-          and old.get("archive_sha256") == prior_plan["archive_sha256"]
-          and old.get("payload_sha256") == prior_plan["payload_sha256"]
-          and old.get("cutover_authorized") is False
-          and old.get("financial_mutation_authorized") is False,
-          "SUCCESSOR_PRIOR_MANIFEST")
+    repeated = prior_plan.get("sealed_successor") is True
+    _need(repeated == ("prior_successor_main" in plan)
+          and repeated == ("prior_successor_request_sha256" in plan),
+          "SUCCESSOR_PRIOR_LINEAGE")
+    if repeated:
+        # The controller has independently reconstructed the preceding
+        # successor's sealed bytes and journal. A physically selected
+        # predecessor need not have completed its behavior gate to be
+        # retained for rollback of a causal repair.
+        _need(isinstance(old, dict) and old.get("schema") == 1
+              and old.get("component") == "EXIT" and old.get("source_commit") == baseline
+              and old.get("entrypoint") == str(_PARENT / baseline / _ENTRY)
+              and old.get("dependency_digest") == dependency.name
+              and old.get("source_compatibility_commit") == prior_plan["source_compatibility_commit"]
+              and old.get("unit_sha256") == dep.digest(prior_unit)
+              and old.get("rollback") == "SEALED_PREDECESSOR"
+              and plan["prior_successor_main"] == prior_plan["selected_reviewed_main"]
+              and plan["prior_successor_request_sha256"] == prior_plan["selected_request_sha256"],
+              "SUCCESSOR_PRIOR_MANIFEST")
+    else:
+        _need(isinstance(old, dict) and old.get("state") == "IMMUTABLE_EXIT_CANDIDATE_PREPARED"
+              and old.get("component_id") == "EXIT" and old.get("source_commit") == baseline
+              and old.get("archive_sha256") == prior_plan["archive_sha256"]
+              and old.get("payload_sha256") == prior_plan["payload_sha256"]
+              and old.get("cutover_authorized") is False
+              and old.get("financial_mutation_authorized") is False,
+              "SUCCESSOR_PRIOR_MANIFEST")
     fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
 
     def closure(source: str) -> dict[str, bytes]:
@@ -138,9 +158,16 @@ def successor_source_plan(
         return files
 
     previous = closure(baseline)
-    _need(old.get("blob_sha256") == {name: dep.digest(data) for name, data in previous.items()}
-          and dep.digest(previous[_ENTRY]) == prior_plan["source_sha256"]
-          and dep.digest(previous[_LOCK]) == prior_plan["dependency_lock_sha256"],
+    hashes = {name: dep.digest(data) for name, data in previous.items()}
+    if repeated:
+        _need(old.get("local_sources") == {name: value for name, value in hashes.items()
+                                          if name != _ENTRY}
+              and old.get("source_sha256") == hashes[_ENTRY],
+              "SUCCESSOR_PRIOR_GIT_CLOSURE")
+    else:
+        _need(old.get("blob_sha256") == hashes, "SUCCESSOR_PRIOR_GIT_CLOSURE")
+    _need(hashes[_ENTRY] == prior_plan["source_sha256"]
+          and hashes[_LOCK] == prior_plan["dependency_lock_sha256"],
           "SUCCESSOR_PRIOR_GIT_CLOSURE")
     files = closure(commit)
     _need(files[_LOCK] == previous[_LOCK], "SUCCESSOR_DEPENDENCY_LOCK")
@@ -168,6 +195,9 @@ def successor_source_plan(
         "prior_manifest_sha256": plan["prior_manifest_sha256"],
         "prior_binding_main": plan["prior_binding_main"],
         "prior_binding_request_sha256": plan["prior_binding_request_sha256"],
+        **({key: plan[key] for key in (
+            "prior_successor_main", "prior_successor_request_sha256",
+        )} if repeated else {}),
         "source_compatibility_commit": prior_plan["source_compatibility_commit"],
         "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
         "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
