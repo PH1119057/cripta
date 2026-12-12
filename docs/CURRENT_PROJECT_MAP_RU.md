@@ -1,6 +1,6 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.56
+**Версия:** 12.57
 **Дата:** 2026-12-12
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
@@ -169,38 +169,27 @@ cripta-source-sync.timer          enabled/active
 - tool-generated `.bak.*`, temp/overlay files не допускаются в staged
   changeset и удаляются из isolated worktree до final status/staging.
 
-### SentinelX exact command policy — CHECKED HERE 2026-10-24
+### SentinelX capability snapshot — NOT CHECKED HERE 2026-12-12
 
-Это **датированный снимок ответа инструмента**, а не утверждение о вечных
-правах сервера или о режиме, выбранном в интерфейсе владельца.
-`sentinel_capabilities(detail=full)` на host `robot` сообщает:
-агент `0.11.14`, **87** разрешённых командных префиксов;
-`git` и `sudo -u cripta python3` присутствуют, но префикс
-`sudo -u cripta git` отсутствует. Режим `exec_mode=unrestricted`
-в полученном ответе **не подтверждён**.
-Две исходные read-only команды для `git worktree list --porcelain`
-и `git status --porcelain=v1` с префиксом `sudo -u cripta git`
-получили от SentinelX `command_not_allowed`, **не** Unix `EACCES`.
-Штатный `sudo -u cripta python3 -c 'import os; print(os.geteuid())'`
-вернул `107`, `exit_code=0`; это не проверка Git worktree.
+SentinelX currently enforces exact command prefixes. Target typed capability
+families from SECURITY v1.6 are canonical but not physically implemented or
+migrated. Current prefix count, exact entries, admin edit availability and
+agent mode were not read during this documentation changeset and must be
+obtained from fresh `sentinel_capabilities(detail=full)` before use.
 
-Для `file_ops` подтверждены, в частности, `/srv` — read-only и
-`/data/cripta/research` — read/write; прямое чтение `/data/cripta/datasets`
-через `sentinel_list` получило `path_not_allowed`. Этот отказ не
-доказывает Unix-недоступность сырых архивов для `cripta`.
-Tool policy, фактический Unix actor и разрешение владельца — отдельные gates
-по DEVELOPMENT_RELEASE §19.5–19.6. Изменений `config.yaml`, allowlist,
-прав Unix, сервиса SentinelX или торговых runtime здесь **не выполнялось**.
+Historical counts, literal prefixes, backups and installer-specific receipts
+remain in Git history and dated Issues; they are not current authority and are
+not repeated here. A target command may be read-only while allowlist/config edit
+and SentinelX restart remain separate administrative mutations. Operation and
+actor selection: DEVELOPMENT_RELEASE §13.1; tool procedure: §19.5–19.6;
+capability schema: SECURITY; exact tokens: GLOSSARY §15.
 
-### SentinelX scoped postgres installer rail — CHECKED HERE 2026-10-28
-
-OWNER instruction: add only a dedicated postgres-actor installer command for two NEW passive P90L90 LEGACY StrategyCards, without enabling trading. On connected host robot agent v0.11.14:
-
-- /etc/sentinelx/config.yaml was backed up by the structured SentinelX editor to /etc/sentinelx/config.yaml.bak.20261027-190436-916974.
-- The editor performed exactly one literal replace and validated YAML successfully, adding the narrow allowlisted prefix: `sudo -u postgres python3 /srv/cripta/runtime/current/operations/implementation/install_p90l90_legacy_passive.py`.
-- The SentinelX self-restart request lost the connection while in flight (`agent_disconnected/read_loop_ended`); no duplicate restart was attempted. New `sentinel_ping` succeeded and a fresh `sentinel_capabilities(detail=full)` explicitly returned the exact new postgres prefix. **CONFIG_APPLIED=PASS.**
-- This is NOT a general `sudo -u postgres python3` grant, NOT proof of a deployed or executable installer, NOT a DB mutation, NOT an installed StrategyCard/EntryPlan/ExitPlan, NOT a TradingAccount binding and NOT an Exchange/LIVE authorization. A file metadata check from the SentinelX management identity returned Unix `Permission denied`; installed script bytes/existence were NOT confirmed by that read.
-- Future registration and the script itself require exact GitHub-reviewed code, released/installed script identity, actual `postgres` actor and filesystem/DB permission preflight, atomic identity-preserving transaction, disabled StrategyActivation, financial-account binding scope and post-write readback. Project gates in DEVELOPMENT_RELEASE §§5,19,48,50 and TRADING_CONTOUR §7.6 remain controlling.
+```text
+CAPABILITY_FAMILY_CANON=YES
+SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO
+CURRENT_SENTINEL_CAPABILITY_INVENTORY=NOT_CHECKED_HERE
+PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO
+```
 
 ### Current writable roots relevant to CRIPTA jobs/reports
 
@@ -241,49 +230,18 @@ OWNER instruction: add only a dedicated postgres-actor installer command for two
 
 
 
-### Read-only access route — CHECKED HERE 2026-10-15
+### Read-only access route — current navigation
 
-На host `robot` проверено через SentinelX:
+Для каждой диагностики заново выбрать operation/canonical actor/capability по
+DEVELOPMENT_RELEASE §13.1, затем проверить live tool policy, effective Unix/DB
+actor и project authorization по §19.5. Успех старого вызова или другой роли не
+доказывает current access. PostgreSQL forensic обязательно фиксирует
+`current_user` и exact grant scope; runtime audit, admin/schema audit и
+migration — разные routes. Этот MAP не хранит reusable literal commands.
 
-- `sentinelx` — service principal управления (в проверенном контексте
-  `uid=994`); его невозможность прочитать protected runtime path сама
-  по себе не означает отказ Unix actor `cripta`.
-- `sudo -u cripta python3 -c '...'` через отдельный `sentinel_exec`
-  успешно работает от `cripta` (`uid=107`), если точная команда
-  соответствует allowlist и tool security policy.
-- `/srv/cripta/runtime/current` читается этим actor; snapshot symlink
-  указывает на release `dbecd991566484fdfb0724f308fbd023ca6d455a`.
-- `/var/lib/cripta/universal_entry_observer/status.json` читается от
-  `cripta`; это liveness/status snapshot, не durable fault table.
-- PostgreSQL socket smoke под Unix `cripta` с
-  `dbname=cripta user=cripta` подтвердил `current_user=cripta`,
-  `current_database=cripta`; `runtime.lifecycle_faults` доступна для
-  SELECT (фактически прочитана).
-- `/var/lib/cripta/release/INSTALLED_COMMIT` прочитан от `cripta`:
-  `dbecd991566484fdfb0724f308fbd023ca6d455a`.
-- `SOURCE_HEAD` на дату проверки =
-  `29edfcaa693bd35c8f97e8ed81cadb325bead937`;
-  этот SHA совпал с найденным GitHub `main`.
-- SentinelX `exec` с chained shell `;` и неразрешённым
-  `sudo -u cripta ls` возвращал `command_not_allowed`, а попытки
-  `script_run` отклонялись отдельной защитой инструмента.
-  Эти отказы не являются доказательством Unix permission defect.
-- `journalctl` от `sentinelx` не получил доступ к system journal;
-  journal-read как `cripta` / privileged reader **не проверен здесь**.
-
-Операционный маршрут, с которого начинать следующие диагностики:
-
-1. Прочитать `DEVELOPMENT_RELEASE §19.5` и current MAP §1.4.
-2. Проверить `sentinel_capabilities`, actor и exact tool operation.
-3. Для protected CRIPTA read-only facts использовать already approved
-   `sudo -u cripta python3 -c '...'` — **одна команда на один вызов**.
-4. Для PostgreSQL проверить `current_user` и SELECT scope; ничего не
-   менять в БД без отдельной матрицы и approval.
-5. Для write/deploy идти по §5.1 + §19.1–19.4, не переносить доказанные
-   read permissions на write permissions.
-
-Это датированное `CHECKED HERE`, а не вечная конфигурация.
-Никаких новых sudo/Unix/DB прав данным documentation update не выдаётся.
+Fresh read-only preflight обязателен перед выводом `ACTOR_MISMATCH`,
+`UNIX_PERMISSION_GAP`, `DB_GRANT_GAP` или `SENTINEL_POLICY_GAP`. Никаких новых
+sudo/Unix/DB/SentinelX прав данным documentation changeset не выдаётся.
 
 ## 1.5 Filesystem contour separation — OWNER DECISION / CHECKED HERE 2026-09-29
 

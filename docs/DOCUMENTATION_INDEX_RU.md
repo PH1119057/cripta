@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.83
+**Версия:** 3.84
 **Дата:** 2026-12-12
 **Статус:** канонический индекс документации
 
@@ -238,7 +238,9 @@ LIVE authorization.
 
 ## 17.1.1 Canonical tool-failure routing (2026-10-18)
 
-Owner for refusal classification, correct actor/tool path and retry policy: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5–19.6`. Research execution/checkpoint discipline: `docs/RESEARCH_COMPUTE_RULES_RU.md`. Owner-facing communication: `docs/CHATGPT_INTERACTION_RULES_RU.md §11.1`. Current dated server actor snapshot: `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. This documentation cycle adds no files to the 11-member Project Source set and changes no role, allowlist, permissions, LIVE or architecture ownership.
+Current ownership is defined once in §17.17. Historical retry/security-denial
+decisions below remain valid, but do not duplicate the current
+operation/actor/capability matrix or owner-facing receipt.
 
 **Уточнение OWNER DECISION 2026-10-24:** `DEVELOPMENT_RELEASE §19.5–19.6.1` владеет точной проверкой SentinelX command-prefix allowlist и отдельной однократной попыткой после явного распоряжения владельца при сохранении platform/tool gates. Датированное evidence агента — `CURRENT_PROJECT_MAP §1.4`; owner-facing формулировки — `CHATGPT_INTERACTION_RULES §11.1`. `git` и `sudo -u cripta git` — разные разрешения; success GitHub connector не устраняет локальный Git actor gate. Правка в действующем `docs/owner-directed-tool-retry-20261024` / PR #186 не изменяет source paths, active Source set, mandatory pre-read или trade/runtime/LIVE. README, AGENTS и derived Project Instructions синхронизируются в том же documentation changeset; фактическая ChatGPT UI-копия должна быть отдельно обновлена владельцем.
 
@@ -717,22 +719,14 @@ permission, production job, data deletion, deploy or LIVE change is created.
 
 ## 17.14 Pre-owner blocker reporting gate — OWNER DECISION 2026-12-05 / 2026-12-06
 
-Canonical owners: META §11.1/§17.3 and DEV §19.5–19.6.4; WORK §4/§13
-and root/UI bootstrap are derived routes. `PRE_OWNER_BLOCKER_GATE=REQUIRED`
-before owner-facing refusal: classify → reconcile → canon reread → authorized
-recovery → verification → continue. `SENTINEL_POLICY_GAP` only for already
-approved exact operation and permitted narrow admin prerequisite, not explicit
-security denial. No broader actor/target/operation class or policy bypass.
-`STOP_OPERATION`, `STOP_RELEASE` and `TERMINAL_HARD_STOP` are distinct; fixed
-failure does not complete task. `SECURITY_DENIED_EXACT_PATH` does not block
-independent authorized stages; retain legacy machine tokens. Escalate only per
-META §11.1/DEV §19.6.4, preserve immediate safety notification and all mandatory
-gates. These provisions clarify old refusal/STOP/retry wording. Governance tests
-verify section-specific transitions and bootstrap consistency, not model behavior.
-One owner-approved changeset: four docs, README, AGENTS, exact UI template and
-`tests/test_project_governance_contract.py` via DEV §50.2 cross-contour review;
-no new Source file, runtime/code/CI enforcement, SentinelX config, production,
-architecture, DB permission or LIVE changes. UI sync separately verified per §17.10.
+`PRE_OWNER_BLOCKER_GATE=REQUIRED`. META §11.1 owns the exact
+`PRE_OWNER_BLOCKER_RECEIPT`; DEV §13.1/§19.5–19.6.4 owns technical
+classification, recovery and transitions; GLOSSARY §15 owns terms. WORK and
+root/UI bootstrap are pointers only. No denial creates broader actor/target/
+operation authority. `SENTINEL_POLICY_GAP` remains only an already authorized
+narrow repair, not denial-based policy widening. Governance tests verify
+canonical ownership and bootstrap consistency, not model behavior.
+`STOP_OPERATION`, `STOP_RELEASE` and `TERMINAL_HARD_STOP` remain distinct.
 
 ## 17.15 CORE component independence roadmap — OWNER DECISION 2026-12-10 (#849 / #865)
 
@@ -766,6 +760,28 @@ existing maintenance PR #1086 retain continuity. Future schema/consumer
 migration uses CORE/cross-contour under DEV §50.1, not docs-only
 or MAINTENANCE permission. No new active Source, routing, root path,
 bootstrap rule or implementation; existing 11 files remain.
+
+## 17.17 Operation / actor / capability / denial ownership — OWNER DECISION 2026-12-12
+
+| Subject | Single canonical owner | Does not own |
+|---|---|---|
+| Capability family shape, typed arguments, wildcard/injection restrictions and policy-mutation boundary | SECURITY v1.6 | operation routing or current installed inventory |
+| Operation → canonical actor → capability matrix, live preflight, recovery and denial transitions | DEVELOPMENT_RELEASE §13.1/§19.5–19.6.4 | owner-facing prose or dated host facts |
+| Owner-facing blocker gate and `PRE_OWNER_BLOCKER_RECEIPT` | CHATGPT_INTERACTION_RULES §11.1/§17.3 | tool/Unix/DB permissions |
+| Exact capability/denial/status terms | CRIPTA_GLOSSARY §15 | authorization or implementation |
+| Dated physical actors, roots and installed capability snapshot | CURRENT_PROJECT_MAP §1.4 | permanent policy or reusable command catalogue |
+| Short execution reminder | WORK; README/AGENTS bootstrap | independent canon |
+
+The target model is typed capability families, not one allowlist entry per SHA,
+release number or incidental argument. Current SentinelX exact-prefix policy
+remains physical enforcement until a separate reviewed implementation and
+migration. Stage 1 changes documentation only: no runtime, DB, production, LIVE,
+SentinelX configuration, Unix ACL, PostgreSQL grant or service mutation.
+
+The 11-file Project Source set, mandatory pre-read and routed-reading paths do
+not change. Therefore the exact ChatGPT UI Project Instructions template is not
+modified in Stage 1; it is redesigned only after documentation and governance
+stages are complete. README/AGENTS receive only concise current pointers.
 
 # 18. Observation contour / capability-conservation registry
 
