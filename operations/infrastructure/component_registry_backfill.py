@@ -155,7 +155,8 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
     need(all(
         (m.selection_kind == "DEPENDENCY_BIND_ACCEPTED" and m.selection_journal_sha256 is None)
         or (m.component == "RUNTIME_RECOVERY_SUPERVISOR"
-            and m.selection_kind == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+            and m.selection_kind in ("SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+                                     "RECOVERY_INVOCATION_OBSERVED")
             and isinstance(m.selection_journal_sha256, str)
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or (m.component in ("MARKET_SOURCE", "PRIVATE_RUNTIME", "GATEWAY")
@@ -522,7 +523,8 @@ def verify_market_shadow_evidence(
 
 def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
     need(all(m.selection_kind not in ("EXIT_SUCCESSOR_OBSERVED_PENDING",
-                                      "OBSERVER_INVOCATION_OBSERVED")
+                                      "OBSERVER_INVOCATION_OBSERVED",
+                                      "RECOVERY_INVOCATION_OBSERVED")
              for m in inventory), "OBSERVATION_ONLY_INVENTORY")
 
 
@@ -985,10 +987,23 @@ def _recovery_history(
     return selected
 
 
+def _recovery_invocation_kind(
+    process: ProcessIdentity, selected_pid: int, *, observation_only: bool,
+) -> str:
+    """A newly observed process cannot inherit the predecessor's liveness proof."""
+    need(type(selected_pid) is int and selected_pid > 0
+         and type(process.pid) is int and process.pid > 0
+         and process.start_ticks.isdigit() and process.n_restarts == 0
+         and (process.pid == selected_pid or observation_only),
+         "SUCCESSOR_PROCESS_DRIFT")
+    return ("SUCCESSOR_SELECTED_BEHAVIOR_PENDING" if process.pid == selected_pid
+            else "RECOVERY_INVOCATION_OBSERVED")
+
+
 def _recovery_artifact(
     stage: Any, root: Path, dependency: Path, selected: SelectedRecovery,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     """Derive exact sealed bytes from reviewed Git and both historical receipts."""
     owner = stage._OWNERS[_RECOVERY]
@@ -1043,8 +1058,8 @@ def _recovery_artifact(
                           candidate.argv, stage._candidate_pythonpath(candidate, root, dependency))
     # This specific receipt proves this process only. A later restart needs
     # independent accepted lineage, not a fabricated terminal behavior event.
-    need(process.pid == selected.selected_pid and process.n_restarts == 0
-         and stage._binding_unit(candidate) == fields, "SUCCESSOR_PROCESS_DRIFT")
+    _recovery_invocation_kind(process, selected.selected_pid, observation_only=observation_only)
+    need(stage._binding_unit(candidate) == fields, "SUCCESSOR_PROCESS_DRIFT")
     return selected.manifest_digest, (process,)
 
 
@@ -2606,12 +2621,16 @@ def _collect_inventory_body(
             artifact, processes = _recovery_artifact(
                 stage, root, bundles[successor.plan["dependency_digest"]], successor,
                 binding, state_root, backup_root, git_bytes,
+                **({"observation_only": True} if observation_only else {}),
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            kind = _recovery_invocation_kind(
+                processes[0], successor.selected_pid, observation_only=observation_only,
+            )
             inventory.append(PhysicalMember(
                 component, root.name, artifact, successor.plan["dependency_digest"],
                 successor.selected_at, successor.request_digest, processes,
-                "SUCCESSOR_SELECTED_BEHAVIOR_PENDING", successor.journal_digest,
+                kind, successor.journal_digest,
             ))
             continue
         root = stage._COMPONENTS / name / "releases" / binding.source_commit

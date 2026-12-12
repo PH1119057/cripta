@@ -1256,3 +1256,42 @@ def test_observer_predecessor_preserves_exact_request_across_main(case):
     else:
         with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_PREDECESSOR"):
             check()
+
+
+@pytest.mark.parametrize(("pid", "restarts", "ticks", "observation_only", "expected"), [
+    (100, 0, "1000", False, "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"),
+    (100, 0, "1000", True, "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"),
+    (200, 0, "2000", True, "RECOVERY_INVOCATION_OBSERVED"),
+    (200, 0, "2000", False, None),
+    (200, 1, "2000", True, None),
+    (100, 1, "1000", False, None),
+    (0, 0, "2000", True, None),
+    (200, 0, "", True, None),
+])
+def test_recovery_invocation_kind(pid, restarts, ticks, observation_only, expected):
+    process = backfill.ProcessIdentity("fixture.service", pid, ticks, restarts)
+    if expected is None:
+        with pytest.raises(backfill.BackfillBlocked, match="SUCCESSOR_PROCESS_DRIFT"):
+            backfill._recovery_invocation_kind(process, 100, observation_only=observation_only)
+    else:
+        assert backfill._recovery_invocation_kind(
+            process, 100, observation_only=observation_only,
+        ) == expected
+
+
+def test_recovery_invocation_observation_cannot_activate_registry():
+    from dataclasses import replace
+
+    kind = "RECOVERY_INVOCATION_OBSERVED"
+    row = replace(member("RUNTIME_RECOVERY_SUPERVISOR"), selection_kind=kind,
+                  selection_journal_sha256="f"*64)
+    assert backfill.inventory_snapshot((row,))[0]["selection_kind"] == kind
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(row,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+    for invalid in (replace(row, component="EXIT"),
+                    replace(row, selection_journal_sha256=None)):
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
+            backfill.inventory_snapshot((invalid,))
