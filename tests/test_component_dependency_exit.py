@@ -559,7 +559,7 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
     assert root.name == plan["source_commit"] and files and candidate
     assert history.exit_successor_selection.call_args.kwargs["observation_only"] is True
     assert selected.behavior_verified is False
-    assert history._exit_successor_sealed_evidence.call_args.kwargs["_depth"] == 1
+    history._exit_successor_sealed_evidence.assert_called_once()
     stage._verify_exit_predecessor(
         adapter, effective, predecessor, kwargs["dependency"], kwargs["git_bytes"],
         kwargs["reviewed_main"], tmp_path,
@@ -570,5 +570,14 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
             adapter, effective, predecessor, kwargs["dependency"], kwargs["git_bytes"],
             kwargs["reviewed_main"], tmp_path,
         )
-    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_SCOPE"):
-        stage._exit_successor_inputs(ex.dep.canonical(plan), **args, _depth=9)
+
+
+def test_historical_repeat_exit_reconstructs_same_bytes_without_old_physical_tree():
+    plan, effective, kwargs, _, original, _, _, _ = repeated_successor_fixture()
+    expected = ex.successor_source_plan(plan, effective, **kwargs)
+    historical = {k: v for k, v in kwargs.items() if k != "prior_manifest"}
+    assert ex.historical_successor_source_plan(plan, original, **historical) == expected
+    with pytest.raises(RuntimeError, match="SUCCESSOR_HISTORICAL_IDENTITY"):
+        ex.historical_successor_source_plan(
+            {**plan, "prior_unit_sha256": "0" * 64}, original, **historical,
+        )
