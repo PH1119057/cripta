@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.37 · 2026-12-12
+**Версия:** 2.38 · 2026-12-12
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -1739,32 +1739,22 @@ Compatibility symlink разрешён только как explicitly dated migr
 legacy contour.
 
 
-# Приложение A. Инцидент 2026-09-05/06 — обязательные уроки
+# Приложение A. Исторические incident lessons — current ownership
 
-| № | Класс ошибки | Что произошло | Постоянное правило |
-|---:|---|---|---|
-| 1 | Baseline mismatch | ранний patch ожидал неверные file hashes | baseline/hash contract проверять до упаковки |
-| 2 | Transform fragility | patch-transform сломался на JS literal | transform self-test на exact baseline до ZIP |
-| 3 | Missing Ruff | installer впервые узнал, что Ruff недоступен | полный toolchain matrix до packaging |
-| 4 | Missing canonical test Python | окружение тестов определялось по ходу | interpreter contract фиксировать заранее |
-| 5 | uv parser | bootstrap/version parsing был подготовлен неверно | helper tests до ZIP |
-| 6 | Over-scoped Ruff | новый patch споткнулся о legacy dashboard debt | regression rule `NEW_DIAGNOSTICS=0` для unrelated debt |
-| 7 | ERR trap | ожидаемый Ruff non-zero превратился в аварийный installer failure | expected non-zero обрабатывать явно |
-| 8 | Stale tests | full pytest выявил stale re-arm/governance assumptions | сравнивать tests с текущими canonical docs |
-| 9 | Backup permissions | `pg_dump`/postgres не мог писать в root-only temp path | проверять effective writer до backup |
-| 10 | DB mutation role | migration запускалась ролью `cripta` без UPDATE | migration actor/privileges проверять заранее |
-| 11 | Git/source metadata | rollback/repair проходы оставляли ownership/index проблемы | metadata является частью postcondition |
-| 12 | Constraint incompatibility | `OWNER_MODIFIED_STOP` был правильным в code/protection truth, но запрещён DB CHECK | проверять canonical token по всей storage chain |
-| 13 | False read-only diagnostic | root `git status` переписал `.git/index` как `root:root` | read-only Git только repo owner + `GIT_OPTIONAL_LOCKS=0` |
-| 14 | Self-test dependency leak | pure DB helper self-test импортировал `psycopg` в overlay venv | self-test запускать в exact interpreter; dependency import lazy |
-| 15 | Git push actor confusion | commit был создан, а push впервые проверил неправильный auth context | push transport/auth preflight до commit |
-| 16 | Forgotten existing credential | отсутствие credential у одного principal ошибочно трактовалось как отсутствие рабочего transport вообще | сначала искать actual push principal и существующий approved transport |
-| 17 | Unneeded new credential proposal | был предложен новый credential, хотя рабочий transport уже существовал | не создавать credentials до полной инвентаризации существующих |
-| 18 | Too many package versions | preparation defects превратились в длинную V1.x цепочку | logical version отделять от RC/build revision |
-| 19 | Too many sequential repairs | состояние Git исправлялось серией repair-итераций | один forensic -> один доказанный repair |
-| 20 | Excessive wall-clock | малый production patch занял почти рабочий день | после двух prep failures — Preparation Freeze и full class audit |
-| 21 | Systemd sandbox != Unix permission | `ReadWritePaths` был открыт, но MAYAK report два дня падал на root-owned output parent | проверять sandbox + exact Unix actor/path permission до start |
-| 22 | Wrong write-root owner | research script получил `PermissionError` на root-owned `research_runs` | output/work root создаётся final writer'ом или получает exact owner/group/mode/ACL до workload |
+Подробный dated разбор инцидента 2026-09-05/06 остаётся в Git history.
+Его постоянные правила уже принадлежат основному нормативному тексту и здесь
+не дублируются:
+
+| LESSON GROUP | CURRENT OWNER |
+|---|---|
+| baseline, transform, toolchain, interpreter, package build | §§2–7, §28 |
+| expected non-zero, tests, regression baseline | §§9–10, §§29–36 |
+| PostgreSQL schema/token/actor, backup, permissions, rollback | §§11–19.4 |
+| Git metadata, push actor, transport and credentials | §§20–25 |
+| preparation freeze, bounded forensic and one repair | §§29–33 |
+
+Эта свёртка не отменяет ни одного правила: нормативны указанные current
+sections; historical incident rows не являются самостоятельным authority.
 
 ---
 
@@ -2887,9 +2877,21 @@ Exit protection, explicit ARM/DISARM и отдельное owner approval для
 финансовой mutation. `SIGNED_FLAT_DISARMED` разрешает технический repair/deploy
 в пределах проверенного component scope; он сам по себе не включает торговлю.
 
-Это документационное решение не доказывает, что generic rail уже реализован.
-До его реализации использовать существующий проверенный путь без размножения
-новых controllers; статус обозначать `LEAN_RELEASE_RAIL=NOT IMPLEMENTED`.
+Current source содержит component release mechanisms и их tests, но это не
+доказывает GitHub enforcement, production install, loaded identity или terminal
+runtime acceptance generic rail:
+
+```text
+LEAN_RELEASE_RAIL_SOURCE=SOURCE_PRESENT
+LEAN_RELEASE_RAIL_GITHUB_ENFORCEMENT=NOT_CHECKED_HERE
+LEAN_RELEASE_RAIL_PRODUCTION_INSTALLED=NOT_CHECKED_HERE
+LEAN_RELEASE_RAIL_LOADED_IDENTITY=NOT_CHECKED_HERE
+LEAN_RELEASE_RAIL_RUNTIME_ACCEPTANCE=NOT_CHECKED_HERE
+```
+
+До terminal acceptance использовать существующий проверенный путь без
+размножения новых controllers. `SOURCE_PRESENT` не означает `DEPLOYED` или
+`RUNTIME BEHAVIOR VERIFIED`.
 
 ### 50.7.1 Component release acceptance without false trading coupling — OWNER DECISION 2026-12-05 (#849 / #865)
 
