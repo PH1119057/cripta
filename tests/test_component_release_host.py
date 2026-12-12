@@ -1258,3 +1258,25 @@ def test_observation_anchors_do_not_relax_strict_chain(tmp_path, monkeypatch):
         host._OBSERVATION_CLOSURE.reset(token)
     with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
         module._protected_chain(state)
+
+
+def test_observation_layout_rejects_foreign_roots_and_actor(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.os, "getegid", lambda: 0)
+    monkeypatch.setattr(host.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=107, pw_gid=109))
+    monkeypatch.setattr(host.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=109))
+    state = Path("/var/lib/cripta/release-controller")
+    backup = Path("/data/cripta/script_archive/release_backups")
+    release, layout = host._observation_layout(state, backup)
+    assert release == Path("/var/lib/cripta/release")
+    assert layout[state] == layout[backup] == (0, 0, 0o700)
+    assert layout[release] == (0, 109, 0o750)
+    assert layout[state.parent] == layout[Path("/data/cripta")] == (107, 109, 0o750)
+    for args in ((state.parent, backup), (state, backup.parent)):
+        with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_ROOT_SCOPE"):
+            host._observation_layout(*args)
+    monkeypatch.setattr(host.os, "getegid", lambda: 109)
+    with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_ROOT_SCOPE"):
+        host._observation_layout(state, backup)

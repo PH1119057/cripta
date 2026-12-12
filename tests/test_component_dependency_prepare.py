@@ -639,6 +639,7 @@ def test_ordinary_successor_requires_accepted_predecessor_receipt(tmp_path, monk
 
     def protected(path, *, directory=False):
         assert not path.is_symlink() and (path.is_dir() if directory else path.is_file())
+        return path.stat()
 
     monkeypatch.setattr(host, "_protected", protected)
     write_journal(last)
