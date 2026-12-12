@@ -540,14 +540,37 @@ def build_initial_plan(
     private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
     remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
 ) -> Any:
-    """Construct the initial candidate only after independent shadow comparison.
+    """Activation candidate: observation-only inventory is never admissible."""
+    _require_admissible_inventory(inventory)
+    return _build_initial_shadow_plan(
+        generation_id=generation_id, inventory=inventory, provided=provided,
+        required=required, reviewed_lanes=reviewed_lanes, legacy=legacy,
+        r06_equality=r06_equality, market_shadow=market_shadow,
+        health_shadow=health_shadow, account_shadow=account_shadow,
+        baseline_shadow=baseline_shadow, private_proof_shadow=private_proof_shadow,
+        remaining_endpoint_shadow=remaining_endpoint_shadow,
+    )
+
+
+def _build_initial_shadow_plan(
+    *, generation_id: str, inventory: tuple[PhysicalMember, ...],
+    provided: tuple[Any, ...], required: tuple[Any, ...],
+    reviewed_lanes: frozenset[tuple[str, str]], legacy: Mapping[tuple[str, str], str],
+    r06_equality: tuple[Mapping[str, Any], ...] = (),
+    market_shadow: tuple[Mapping[str, Any], ...] = (),
+    health_shadow: tuple[Mapping[str, Any], ...] = (),
+    account_shadow: tuple[Mapping[str, Any], ...] = (),
+    baseline_shadow: tuple[Mapping[str, Any], ...] = (),
+    private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
+    remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
+) -> Any:
+    """Build an in-memory draft and verify all supplied endpoint evidence.
 
     accepted_at is the controller's durable observation that the component
     was installed and loaded (not an invented earlier installation time).
     The caller supplies reviewed endpoint contracts and actual legacy results;
     this function does not infer either from the physical inventory.
     """
-    _require_admissible_inventory(inventory)
     from bybit_workbench.component_compatibility_registry import ActiveSelection
     from component_registry_writer import build_plan
 
@@ -592,6 +615,62 @@ def build_initial_plan(
          "REQUIRED_INPUT_BLOCKED")
     physical_index(plan, inventory)
     return plan
+
+
+def verify_initial_shadow(
+    *, generation_id: str, inventory: tuple[PhysicalMember, ...],
+    evidence: InitialContractEvidence,
+) -> dict[str, Any]:
+    """Verify a complete observation-only comparison, never return a writer plan.
+
+    This is a pure validation boundary for the controller-owned attestor.
+    Inputs must come from independently collected physical/endpoint evidence.
+    No DB, receipt publisher, actuator, or caller-selected lane subset is used.
+    The result is not activation authority, even when every lane passes.
+    """
+    from component_dependency_prepare import registered_component_scope
+    from bybit_workbench.p90_component_contracts import require_declared_graph
+
+    before = inventory_digest(inventory)
+    scope = registered_component_scope()
+    need({m.component: tuple(p.unit for p in m.processes) for m in inventory}
+         == {name: units for name, (_, units) in scope.items()},
+         "SHADOW_PHYSICAL_SCOPE")
+    need(len(inventory) == 23 and sum(len(m.processes) for m in inventory) == 24,
+         "SHADOW_PHYSICAL_SCOPE")
+    need(evidence.inventory_sha256 == before, "INITIAL_ATTESTATION_DRIFT")
+    need(len(evidence.reviewed_lanes) == 28, "SHADOW_DECLARED_SCOPE")
+    require_declared_graph(
+        tuple(m.release() for m in inventory), evidence.provided,
+        evidence.required, evidence.reviewed_lanes,
+    )
+    plan = _build_initial_shadow_plan(
+        generation_id=generation_id, inventory=inventory,
+        provided=evidence.provided, required=evidence.required,
+        reviewed_lanes=evidence.reviewed_lanes, legacy=evidence.legacy,
+        r06_equality=evidence.r06_equality, market_shadow=evidence.market_shadow,
+        health_shadow=evidence.health_shadow, account_shadow=evidence.account_shadow,
+        baseline_shadow=evidence.baseline_shadow,
+        private_proof_shadow=evidence.private_proof_shadow,
+        remaining_endpoint_shadow=evidence.remaining_endpoint_shadow,
+    )
+    differences = set(compare_shadow(plan, evidence.legacy, evidence.reviewed_lanes))
+    need(inventory_digest(inventory) == before, "INITIAL_ATTESTATION_DRIFT")
+    decisions = {(row[0], row[2]): row[-2] for row in plan.resolutions}
+    return {
+        "state": "SHADOW_PARITY_VERIFIED",
+        "inventory_sha256": before,
+        "draft_index_sha256": digest(plan.index),
+        "lanes": tuple({
+            "consumer": consumer,
+            "lane": lane,
+            "legacy": evidence.legacy[(consumer, lane)],
+            "directed": decisions[(consumer, lane)],
+            "difference_reviewed": (consumer, lane) in differences,
+        } for consumer, lane in sorted(evidence.reviewed_lanes)),
+        "activation_authority": False,
+        "registry_written": False,
+    }
 
 
 class _PinnedEvidenceRoot:
