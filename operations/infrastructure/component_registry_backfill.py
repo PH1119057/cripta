@@ -164,6 +164,7 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_OBSERVED_PENDING"),
+                                                 ("ENTRY_OBSERVER", "OBSERVER_INVOCATION_OBSERVED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ROLLBACK"))
             and isinstance(m.selection_journal_sha256, str)
@@ -516,7 +517,8 @@ def verify_market_shadow_evidence(
 
 
 def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
-    need(all(m.selection_kind != "EXIT_SUCCESSOR_OBSERVED_PENDING"
+    need(all(m.selection_kind not in ("EXIT_SUCCESSOR_OBSERVED_PENDING",
+                                      "OBSERVER_INVOCATION_OBSERVED")
              for m in inventory), "OBSERVATION_ONLY_INVENTORY")
 
 
@@ -957,10 +959,23 @@ def _observer_recovery_history(
     return matches[0] if matches else None
 
 
+def _observer_invocation_matches(
+    current: dict[str, Any], historical: dict[str, Any], *, observation_only: bool,
+) -> bool:
+    if current == historical:
+        return True
+    # Current artifact, binding and process are independently verified by
+    # the caller. An old stability proof does not cover a new invocation.
+    return (observation_only and current["commit"] == historical["commit"]
+            and current["cwd"] == historical["cwd"]
+            and current["restarts"] == "0"
+            and (current["pid"], current["ticks"]) != (historical["pid"], historical["ticks"]))
+
+
 def _observer_recovery_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedObserverRecovery,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     """Rebuild the accepted successor from Git and immutable preparation proof."""
     from component_release_host import _ctl, _json, _load_observer_adapter, _verify_rollback_checkpoint
@@ -1067,7 +1082,8 @@ def _observer_recovery_artifact(
                           (), f"{root}/src:{root}:{site}", cohort=root.name)
     # Historical acceptance is linked to the actual accepted invocation.
     # A later restart needs separate attestation; never invent its stability.
-    need(current == selected.process and process.pid == current["pid"]
+    need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
+         and process.pid == current["pid"]
          and process.start_ticks == current["ticks"] and process.n_restarts == 0
          and stage._binding_unit(observer._OWNER) == fields, "OBSERVER_SUCCESSOR_PROCESS")
     return digest(manifest_raw), (process,)
@@ -1644,7 +1660,7 @@ def running_observer_selection(
 def _running_observer_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], *,
-    process_identity: tuple[int, str],
+    process_identity: tuple[int, str], observation_only: bool = False,
 ) -> AcceptedRunningObserver | None:
     paths = tuple(islice(state_root.glob("observer-successor-*.jsonl"), _MAX_JOURNALS + 1))
     need(len(paths) <= _MAX_JOURNALS, "RUNNING_OBSERVER_HISTORY_BOUNDS")
@@ -1668,6 +1684,8 @@ def _running_observer_history(
     # Resolve its journal by the observed process identity, not timestamp.
     current = [match for match in matches
                if (match.process["pid"], match.process["ticks"]) == process_identity]
+    if not current and observation_only and len(matches) == 1:
+        return matches[0]
     need(len(current) == 1, "RUNNING_OBSERVER_HISTORY_PROCESS")
     return current[0]
 
@@ -1675,7 +1693,7 @@ def _running_observer_history(
 def _running_observer_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedRunningObserver,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     from component_release_host import _ctl, _verify_rollback_checkpoint
     from component_release_runtime import observer_recovery_manager_matches
@@ -1733,7 +1751,8 @@ def _running_observer_artifact(
     site = str(dependency / "usr/lib/python3.12/site-packages")
     process = _unit_proof(observer._UNIT, root, dependency, root / observer._ENTRY, (),
                           f"{root}/src:{root}:{site}", cohort=root.name)
-    need(current == selected.process and process.pid == current["pid"]
+    need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
+         and process.pid == current["pid"]
          and process.start_ticks == current["ticks"] and process.n_restarts == 0
          and stage._binding_unit(observer._OWNER) == fields, "RUNNING_OBSERVER_PROCESS")
     package["verify_prior"]()
@@ -2191,6 +2210,7 @@ def collect_inventory(
     running_observer = _running_observer_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
         process_identity=(observer_pid, observer_ticks.split()[19]),
+        **({"observation_only": True} if observation_only else {}),
     )
     observer_successor = (None if running_observer is not None else _observer_recovery_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
@@ -2246,13 +2266,19 @@ def collect_inventory(
             artifact, processes = _running_observer_artifact(
                 stage, root, bundles[dependency_digest], running_observer,
                 state_root, backup_root, reviewed_main, git_bytes,
+                **({"observation_only": True} if observation_only else {}),
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            kind = ("OBSERVER_RUNNING_ROLLBACK" if running_observer.rolled_back
+                    else "OBSERVER_RUNNING_ACCEPTED")
+            if (processes[0].pid, processes[0].start_ticks) != (
+                running_observer.process["pid"], running_observer.process["ticks"],
+            ):
+                kind = "OBSERVER_INVOCATION_OBSERVED"
             inventory.append(PhysicalMember(
                 component, commit, artifact, dependency_digest, running_observer.accepted_at,
                 running_observer.request_digest, processes,
-                "OBSERVER_RUNNING_ROLLBACK" if running_observer.rolled_back
-                else "OBSERVER_RUNNING_ACCEPTED", running_observer.journal_digest,
+                kind, running_observer.journal_digest,
             ))
             continue
         binding = receipts[component]
@@ -2277,12 +2303,18 @@ def collect_inventory(
             artifact, processes = _observer_recovery_artifact(
                 stage, root, dependency, observer_successor, binding, state_root,
                 backup_root, reviewed_main, git_bytes,
+                **({"observation_only": True} if observation_only else {}),
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            kind = "OBSERVER_RECOVERY_ACCEPTED"
+            if (processes[0].pid, processes[0].start_ticks) != (
+                observer_successor.process["pid"], observer_successor.process["ticks"],
+            ):
+                kind = "OBSERVER_INVOCATION_OBSERVED"
             inventory.append(PhysicalMember(
                 component, root.name, artifact, dependency.name, observer_successor.accepted_at,
                 observer_successor.request_digest, processes,
-                "OBSERVER_RECOVERY_ACCEPTED", observer_successor.journal_digest,
+                kind, observer_successor.journal_digest,
             ))
             continue
         if component == _RECOVERY and successor is not None:

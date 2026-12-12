@@ -1174,3 +1174,26 @@ def test_exit_physical_observation_cannot_admit_initial_activation():
             reviewed_lanes=frozenset(), legacy={},
         )
 
+
+def test_observer_new_invocation_is_observation_not_acceptance():
+    from dataclasses import replace
+
+    before = {"commit": "a"*40, "pid": 100, "ticks": "1000", "restarts": "0",
+              "cwd": "/sealed/observer"}
+    after = {**before, "pid": 200, "ticks": "2000"}
+    assert backfill._observer_invocation_matches(before, before, observation_only=False)
+    assert not backfill._observer_invocation_matches(after, before, observation_only=False)
+    assert backfill._observer_invocation_matches(after, before, observation_only=True)
+    for changed in ({**after, "commit": "b"*40}, {**after, "cwd": "/other"},
+                    {**after, "restarts": "1"}, {**before, "restarts": "1"}):
+        assert not backfill._observer_invocation_matches(changed, before, observation_only=True)
+    kind = "OBSERVER_INVOCATION_OBSERVED"
+    row = replace(member("ENTRY_OBSERVER"), selection_kind=kind,
+                  selection_journal_sha256="f"*64)
+    assert backfill.inventory_snapshot((row,))[0]["selection_kind"] == kind
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(row,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+
