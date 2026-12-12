@@ -328,13 +328,185 @@ def _terminal(phase: str) -> str:
     raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_NO_TERMINAL_ACCEPTANCE")
 
 
+
+# Fixed additive R06 prerequisite profile. No caller-selected SQL, table,
+# catalog query, journal name, database, or execution actor.
+R06_FORWARD = "operations/sql/20261211_r06_directed_cursor_transfer.sql"
+R06_REVERSE = "operations/sql/rollback/20261211_r06_directed_cursor_transfer.sql"
+R06_OPERATIONS = frozenset({"INSTALL_R06_DIRECTED_SCHEMA", "ROLLBACK_R06_DIRECTED_SCHEMA"})
+_R06_TABLE = "strategy_entry.p90_r06_directed_cursor_transfers"
+_R06_STEM = "r06-directed-schema-v1"
+_R06_LOCK = "LOCK TABLE " + _R06_TABLE + " IN ACCESS EXCLUSIVE MODE;\n"
+R06_CATALOG = """
+WITH target AS (
+    SELECT c.* FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+    WHERE n.nspname='strategy_entry' AND c.relname='p90_r06_directed_cursor_transfers'
+)
+SELECT jsonb_build_object(
+ 'relation',(SELECT jsonb_build_array(relkind,pg_get_userbyid(relowner),
+    relacl::text,reloptions,relrowsecurity,relforcerowsecurity,relpersistence,
+    relreplident,relispartition,(SELECT amname FROM pg_am WHERE oid=relam)) FROM target),
+ 'columns',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,
+    a.attidentity,a.attgenerated,a.attacl::text,a.attcollation::regcollation::text,
+    pg_get_expr(d.adbin,d.adrelid,false)) ORDER BY a.attnum)
+    FROM target c JOIN pg_attribute a ON a.attrelid=c.oid
+    LEFT JOIN pg_attrdef d ON d.adrelid=c.oid AND d.adnum=a.attnum
+    WHERE a.attnum>0 AND NOT a.attisdropped),'[]'::jsonb),
+ 'constraints',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    k.conname,k.contype,k.condeferrable,k.condeferred,k.convalidated,
+    pg_get_constraintdef(k.oid,false)) ORDER BY k.conname)
+    FROM target c JOIN pg_constraint k ON k.conrelid=c.oid),'[]'::jsonb),
+ 'indexes',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    i.relname,pg_get_indexdef(i.oid),x.indisvalid,x.indisready,x.indislive,
+    x.indisunique,pg_get_userbyid(i.relowner),i.reloptions) ORDER BY i.relname)
+    FROM target c JOIN pg_index x ON x.indrelid=c.oid
+    JOIN pg_class i ON i.oid=x.indexrelid),'[]'::jsonb),
+ 'triggers',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    t.tgname,t.tgenabled,pg_get_triggerdef(t.oid,false)) ORDER BY t.tgname)
+    FROM target c JOIN pg_trigger t ON t.tgrelid=c.oid WHERE NOT t.tgisinternal),'[]'::jsonb),
+ 'policies',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    p.polname,p.polcmd,p.polpermissive,
+    ARRAY(SELECT CASE WHEN r=0 THEN 'PUBLIC' ELSE pg_get_userbyid(r)::text END
+          FROM unnest(p.polroles) r ORDER BY 1),
+    pg_get_expr(p.polqual,p.polrelid,false),pg_get_expr(p.polwithcheck,p.polrelid,false))
+    ORDER BY p.polname) FROM target c JOIN pg_policy p ON p.polrelid=c.oid),'[]'::jsonb),
+ 'rules',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    r.rulename,r.ev_enabled,pg_get_ruledef(r.oid,false)) ORDER BY r.rulename)
+    FROM target c JOIN pg_rewrite r ON r.ev_class=c.oid),'[]'::jsonb),
+ 'effective',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    v.privilege,has_table_privilege('cripta',c.oid,v.privilege)) ORDER BY v.privilege)
+    FROM target c CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('DELETE'),
+    ('TRUNCATE'),('REFERENCES'),('TRIGGER')) v(privilege)),'[]'::jsonb),
+ 'inheritance',coalesce((SELECT jsonb_agg(jsonb_build_array(
+    inhrelid::regclass::text,inhparent::regclass::text) ORDER BY inhrelid,inhparent)
+    FROM target c JOIN pg_inherits i ON i.inhrelid=c.oid OR i.inhparent=c.oid),'[]'::jsonb)
+) AS catalog
+"""
+R06_CATALOG_DIGEST = (
+    "SELECT encode(sha256(convert_to(catalog::text,'UTF8')),'hex') FROM (" + R06_CATALOG + ") q"
+)
+_R06_ABSENT = """
+DO $r06_absent$ BEGIN
+ IF to_regclass('strategy_entry.p90_r06_directed_cursor_transfers') IS NOT NULL THEN
+  RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_ABSENT';
+ END IF;
+END $r06_absent$;
+"""
+_R06_EMPTY = ("DO $r06_empty$ BEGIN IF EXISTS (SELECT 1 FROM " + _R06_TABLE
+              + ") THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_EMPTY'; END IF; END $r06_empty$;\n")
+_R06_PARENTS = """
+(SELECT jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.oid,
+  pg_get_userbyid(c.relowner),c.relacl::text,
+  (SELECT jsonb_agg(pg_get_constraintdef(k.oid,false) ORDER BY k.conname)
+   FROM pg_constraint k WHERE k.conrelid=c.oid))
+  ORDER BY n.nspname,c.relname)
+ FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE (n.nspname,c.relname) IN (('strategy_entry','p90_scoped_native_consumer_checkpoints'),
+      ('analytics','native_public_trade_source_sessions')))
+"""
+R06_READ = ("SELECT jsonb_build_object('catalog',catalog,'catalog_sha256',"
+            "encode(sha256(convert_to(catalog::text,'UTF8')),'hex'),'financial',"
+            + _FINANCIAL + ",'parents'," + _R06_PARENTS + ") FROM (" + R06_CATALOG + ") q;\n")
+
+
+def _r06_parse(raw: bytes) -> dict[str, Any]:
+    need(0 < len(raw) <= 4096, "R06_REQUEST_BOUNDS")
+    row = json.loads(raw)
+    need(isinstance(row, dict) and row.get("operation") in R06_OPERATIONS, "R06_OPERATION")
+    # Apply the same strict request field/type/hash validation; preserve the
+    # real operation in the returned plan and its independently pinned bytes.
+    parse(canonical({**row, "operation": "INSTALL_COMPONENT_REGISTRY_SCHEMA"}))
+    return row
+
+
+def r06_program(source: bytes, expected: str, *, reverse: bool, production: bool) -> bytes:
+    need(_hex(expected), "R06_CATALOG_DIGEST")
+    exact = ("DO $r06_catalog$ BEGIN IF (" + R06_CATALOG_DIGEST + ") IS DISTINCT FROM '"
+             + expected + "' THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_CATALOG_DRIFT'; "
+             "END IF; END $r06_catalog$;\n")
+    pre, post = (_R06_LOCK + exact + _R06_EMPTY, _R06_ABSENT) if reverse else (
+        _R06_ABSENT, exact + _R06_EMPTY,
+    )
+    return ("BEGIN;\n" + _SETUP + (_PRODUCTION if production else "")
+            + pre + _body(source) + post + "COMMIT;\n").encode("utf-8")
+
+
+def _r06_snapshot(adapter: Any, expected: str) -> dict[str, Any]:
+    need(_hex(expected), "R06_CATALOG_DIGEST")
+    empty = ("DO $r06_if_exact$ BEGIN IF (" + R06_CATALOG_DIGEST + ") = '"
+             + expected + "' THEN IF EXISTS (SELECT 1 FROM " + _R06_TABLE
+             + ") THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_EMPTY'; "
+             "END IF; END IF; END $r06_if_exact$;\n")
+    raw = _psql(("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _SETUP
+                 + _PRODUCTION + empty + R06_READ + "COMMIT;\n").encode("utf-8"), adapter)
+    row = json.loads(raw)
+    need(isinstance(row, dict) and _hex(row.get("catalog_sha256"))
+         and isinstance(row.get("catalog"), dict) and isinstance(row.get("financial"), dict)
+         and isinstance(row.get("parents"), list) and len(row["parents"]) == 2, "R06_READBACK")
+    return row
+
+
+def _r06_absent(row: dict[str, Any]) -> bool:
+    cat = row["catalog"]
+    return (set(cat) == {"relation", "columns", "constraints", "indexes", "triggers",
+                         "policies", "rules", "effective", "inheritance"}
+            and cat["relation"] is None
+            and all(v == [] for k, v in cat.items() if k != "relation"))
+
+
+def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str, git_bytes: Any) -> tuple[bytes, bytes]:
+    forward, reverse = (git_bytes("show", reviewed_main + ":" + p)
+                        for p in (R06_FORWARD, R06_REVERSE))
+    need(digest(forward) == plan["forward_sha256"] and digest(reverse) == plan["reverse_sha256"],
+         "R06_SQL_SOURCE_DRIFT")
+    candidate = plan["rehearsal_commit"]
+    git_bytes("merge-base", "--is-ancestor", candidate, reviewed_main)
+    for path in (R06_FORWARD, R06_REVERSE, MODULE, REHEARSAL,
+                 "tests/test_component_registry_schema.py"):
+        need(git_bytes("show", candidate + ":" + path)
+             == git_bytes("show", reviewed_main + ":" + path), "R06_REHEARSAL_SOURCE_DRIFT")
+    receipt = Path("/data/cripta/research/testenvs/p90_causal_pg16/runs") / (
+        plan["rehearsal_run_id"] + ".json"
+    )
+    info = receipt.lstat()
+    need(receipt.resolve() == receipt and stat.S_ISREG(info.st_mode)
+         and info.st_uid == 107 and info.st_nlink == 1 and 0 < info.st_size <= 65536
+         and not info.st_mode & 0o022, "R06_REHEARSAL_RECEIPT_PATH")
+    raw = receipt.read_bytes()
+    need(digest(raw) == plan["rehearsal_sha256"], "R06_REHEARSAL_RECEIPT_DIGEST")
+    row = json.loads(raw)
+    need(row.get("candidate_commit") == candidate and row.get("state") == "PASS"
+         and row.get("cluster_stopped") is True and row.get("production_database") is False
+         and row.get("exchange_mutation") is False and row.get("candidate_archive") is True
+         and row.get("r06_schema_roundtrip") == "PASS"
+         and row.get("r06_schema_negative_cases") == "PASS"
+         and row.get("r06_schema_preservation") == "PASS"
+         and row.get("r06_schema_controller_tests") == "8/8 PASS"
+         and row.get("r06_schema_catalog_sha256") == plan["catalog_sha256"],
+         "R06_REHEARSAL_RECEIPT_STATE")
+    return forward, reverse
+
+
+def _preservation(row: dict[str, Any], r06: bool) -> dict[str, Any]:
+    return {"financial": row["financial"], **({"parents": row["parents"]} if r06 else {})}
+
+
 def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
         state_root: Path, backup_root: Path, lock_path: Path, adapter: Any) -> str:
     """Fixed schema-only request; journal fence survives response/process loss."""
     import component_release_host as host
 
-    plan = parse(raw)
-    reverse = plan["operation"] == "ROLLBACK_COMPONENT_REGISTRY_SCHEMA"
+    value = json.loads(raw) if 0 < len(raw) <= 4096 else None
+    r06 = isinstance(value, dict) and value.get("operation") in R06_OPERATIONS
+    plan = _r06_parse(raw) if r06 else parse(raw)
+    reverse = plan["operation"] in ("ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
+                                    "ROLLBACK_R06_DIRECTED_SCHEMA")
+    snapshot = _r06_snapshot if r06 else _snapshot
+    absent = _r06_absent if r06 else _absent
+    reviewed_bytes = _r06_reviewed_bytes if r06 else _reviewed_bytes
+    sql_program = r06_program if r06 else program
+    stem = _R06_STEM if r06 else "component-registry-schema-v1"
     expected = plan["catalog_sha256"]
     need(os.geteuid() == 0, "ROOT_ACTOR")
     for path in (state_root, backup_root):
@@ -350,7 +522,7 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
             need(git_bytes("show", reviewed_main + ":" + REQUEST) == raw, "REQUEST_DRIFT")
 
         pinned()
-        forward, backward = _reviewed_bytes(plan, reviewed_main, git_bytes)
+        forward, backward = reviewed_bytes(plan, reviewed_main, git_bytes)
         adapter._require_ws_migration_capabilities()
         actor = adapter._ws_actor_identity_diagnostic()
         need(actor.get("result") == "POSTGRES_UID_PROVEN", "POSTGRES_UID")
@@ -359,9 +531,9 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
             host._protected(registry_root, directory=True)
             need(not any(os.path.lexists(registry_root / n) for n in ("active.json", "pending.json")),
                  "GENERATION_FENCE")
-        journal = state_root / "component-registry-schema-v1.jsonl"
-        backup = backup_root / "component-registry-schema-v1"
-        current = _snapshot(adapter, expected)
+        journal = state_root / (stem + ".jsonl")
+        backup = backup_root / stem
+        current = snapshot(adapter, expected)
         neighbors = _neighbors(adapter, host)
         identity = _identity(plan)
 
@@ -369,7 +541,7 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
             host._record(journal, phase, **fields)
 
         if not os.path.lexists(journal):
-            need(not reverse and _absent(current), "INITIAL_STATE")
+            need(not reverse and absent(current), "INITIAL_STATE")
             need(not os.path.lexists(backup), "ORPHAN_BACKUP_RECONCILE")
             backup.mkdir(mode=0o700)
             host._protected(backup, directory=True)
@@ -400,24 +572,24 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
         need(len(data) <= 1024 * 1024 and digest(data) == events[0]["backup_sha256"],
              "BACKUP_RECEIPT_DRIFT")
         saved = json.loads(data)
-        need(saved["identity"] == identity and _absent(saved["database"]), "BACKUP_SCOPE")
+        need(saved["identity"] == identity and absent(saved["database"]), "BACKUP_SCOPE")
         phase = events[-1]["phase"]
         installed = current["catalog_sha256"] == expected
         if phase in ("APPLY_INTENT", "APPLY_OUTCOME_UNKNOWN",
                      "ROLLBACK_INTENT", "ROLLBACK_OUTCOME_UNKNOWN"):
             intent = next(e for e in reversed(events) if e["phase"].endswith("_INTENT"))
-            need(intent["neighbors"] == neighbors and intent["financial"] == current["financial"],
+            need(intent["neighbors"] == neighbors and all(intent.get(k) == v for k, v in _preservation(current, r06).items()),
                  "OUTCOME_UNKNOWN_PRESERVATION")
             was_reverse = intent["phase"] == "ROLLBACK_INTENT"
             if installed and not was_reverse:
                 record("APPLIED_RECONCILED", catalog_sha256=expected)
                 need(not reverse, "RECONCILED_APPLY_REQUIRES_NEW_INVOCATION")
                 return _terminal("APPLIED_RECONCILED")
-            if _absent(current) and was_reverse:
+            if absent(current) and was_reverse:
                 record("ROLLED_BACK_RECONCILED", catalog_sha256=current["catalog_sha256"])
                 need(reverse, "RECONCILED_ROLLBACK_REQUEST")
                 return _terminal("ROLLED_BACK_RECONCILED")
-            if _absent(current) and not was_reverse:
+            if absent(current) and not was_reverse:
                 record("APPLY_NOT_COMMITTED", catalog_sha256=current["catalog_sha256"])
                 raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_APPLY_NOT_COMMITTED")
             if installed and was_reverse:
@@ -430,33 +602,33 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
             need(installed, "ACCEPTED_CATALOG_DRIFT")
             return _terminal(phase)
         if phase in ("ROLLED_BACK", "ROLLED_BACK_RECONCILED"):
-            need(reverse and _absent(current), "REVERSED_STATE")
+            need(reverse and absent(current), "REVERSED_STATE")
             return _terminal(phase)
         if reverse:
             need(phase in ("APPLIED", "APPLIED_RECONCILED") and installed, "ROLLBACK_ADMISSION")
         else:
             need(phase == "ADMISSION" and current == saved["database"]
-                 and neighbors == saved["neighbors"] and _absent(current), "APPLY_ADMISSION")
+                 and neighbors == saved["neighbors"] and absent(current), "APPLY_ADMISSION")
         pinned()
-        need(_snapshot(adapter, expected) == current and _neighbors(adapter, host) == neighbors,
+        need(snapshot(adapter, expected) == current and _neighbors(adapter, host) == neighbors,
              "PRE_INTENT_DRIFT")
         adapter._require_ws_migration_capabilities()
         action = "ROLLBACK" if reverse else "APPLY"
-        sql = program(backward if reverse else forward, expected, reverse=reverse, production=True)
+        sql = sql_program(backward if reverse else forward, expected, reverse=reverse, production=True)
         record(action + "_INTENT", sql_sha256=digest(sql), reviewed_main=reviewed_main,
                request_sha256=digest(raw), actor=actor,
-               financial=current["financial"], neighbors=neighbors)
+               neighbors=neighbors, **_preservation(current, r06))
         try:
             _psql(sql, adapter)
-            after = _snapshot(adapter, expected)
-            need(_absent(after) if reverse else after["catalog_sha256"] == expected,
+            after = snapshot(adapter, expected)
+            need(absent(after) if reverse else after["catalog_sha256"] == expected,
                  "POST_CATALOG")
-            need(after["financial"] == current["financial"]
+            need(_preservation(after, r06) == _preservation(current, r06)
                  and _neighbors(adapter, host) == neighbors, "POST_PRESERVATION")
             pinned()
             phase = "ROLLED_BACK" if reverse else "APPLIED"
             record(phase, catalog_sha256=after["catalog_sha256"],
-                   financial=after["financial"], neighbors_preserved=24)
+                   neighbors_preserved=24, **_preservation(after, r06))
         except Exception:
             record(action + "_OUTCOME_UNKNOWN")
             raise RuntimeError("COMPONENT_REGISTRY_SCHEMA_OUTCOME_UNKNOWN") from None
