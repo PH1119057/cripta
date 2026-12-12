@@ -2802,14 +2802,28 @@ def bind_initial_collected_evidence(
          and all((row.get("consumer"), row.get("lane")) in entry_health_lanes()
                  for row in evidence.health_shadow), "INITIAL_EXTERNAL_COLLECTED_LANE")
     legacy = dict(evidence.legacy)
-    for rows, scope, status in (
-        (owner_health, owner_scope, True),
-        (private_proof, private_proof_lanes(), False),
-        (remaining, remaining_lanes(), False),
+    for rows, scope, status, private in (
+        (owner_health, owner_scope, True, False),
+        (private_proof, private_proof_lanes(), False, True),
+        (remaining, remaining_lanes(), False, False),
     ):
         seen = set()
         for row in rows:
-            consumer, lane = row.get("consumer"), row.get("lane")
+            need(isinstance(row, Mapping), "INITIAL_COLLECTED_IDENTITY")
+            identity = row
+            if private:
+                # The actual endpoint owns a nested, receipt-bound source
+                # diagnostic. Its verdict belongs to the outer endpoint.
+                # No flattened mock, caller identity override or projection
+                # can replace the full independently verified evidence.
+                nested = row.get("source")
+                need(row.get("evidence_kind") == "PRIVATE_PROOF_ENDPOINT_CONTRACT_SHADOW"
+                     and isinstance(nested, Mapping)
+                     and nested.get("evidence_kind") == "PRIVATE_PROOF_SOURCE_DIAGNOSTIC"
+                     and "consumer" not in row and "lane" not in row,
+                     "INITIAL_COLLECTED_PRIVATE_IDENTITY")
+                identity = nested
+            consumer, lane = identity.get("consumer"), identity.get("lane")
             need(isinstance(consumer, str) and isinstance(lane, str),
                  "INITIAL_COLLECTED_IDENTITY")
             key = (consumer, lane)

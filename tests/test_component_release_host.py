@@ -1419,8 +1419,13 @@ def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
     monkeypatch.setattr(remaining, "collect_remaining_replay", Mock(return_value=replay))
     monkeypatch.setattr(live, "collect_remaining_live",
                         Mock(return_value=good(remaining.remaining_lanes())))
-    monkeypatch.setattr(private, "collect_private_proof",
-                        Mock(return_value=good(private_scope.private_proof_lanes())))
+    private_rows = tuple({
+        "evidence_kind": "PRIVATE_PROOF_ENDPOINT_CONTRACT_SHADOW",
+        "source": {"evidence_kind": "PRIVATE_PROOF_SOURCE_DIAGNOSTIC",
+                   "consumer": c, "lane": lane},
+        "legacy_state": "COMPATIBLE", "directed_state": "COMPATIBLE",
+    } for c, lane in sorted(private_scope.private_proof_lanes()))
+    monkeypatch.setattr(private, "collect_private_proof", Mock(return_value=private_rows))
     monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=owner_rows))
     scope = catalogue.declared_lane_scope()
     calls = []
@@ -1429,7 +1434,7 @@ def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
         assert set(evidence.legacy) == scope
         assert evidence.legacy["GATEWAY", "r06-checkpoint"] == "BLOCKED_INPUT_CONTRACT"
         assert len(evidence.health_shadow) == 7 and len(evidence.remaining_endpoint_shadow) == 6
-        assert len(evidence.private_proof_shadow) == 3 and len(evidence.market_shadow) == 4
+        assert evidence.private_proof_shadow == private_rows and len(evidence.market_shadow) == 4
         calls.append(evidence)
         return {"state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": evidence.inventory_sha256,
                 "activation_authority": False, "registry_written": False, "lanes": tuple(scope)}
