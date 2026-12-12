@@ -3,7 +3,12 @@
 Вся текущая содержательная документация CRIPTA хранится в `docs/`.
 Этот `AGENTS.md` — только корневой bootstrap и не является отдельным каноном.
 
-При любом tool denial: META §11.1/§17.3 `PRE_OWNER_BLOCKER_GATE` + DEV §19.5–19.6.4, research checkpoint RESEARCH_COMPUTE. Classify exact actor/layer, reconcile, targeted canon reread, authorized repair, verify and continue. `SENTINEL_POLICY_GAP` only for proven missing narrow prefix of already approved operation and allowed admin route; §19.5 repair без повторного вопроса, не расширять actor/target/mutation class. Explicit security denial stops exact path; no automatic retry/bypass; one unchanged owner-directed retry only if permitted (§19.6.1). Independent code/test/read-only work continues; human/attestor receipt only §19.6.3. `STOP_OPERATION` ≠ `STOP_RELEASE` ≠ `TERMINAL_HARD_STOP`; failed tests block release, not repair. Escalate only per §19.6.4; UI full access ≠ unrestricted exec. SentinelX not required source editor; ordinary local/GitHub changeset without denied-payload repackaging.
+При любом tool/actor/permission denial применять единую схему владельцев:
+DEV §13.1/§19.5–19.6.4, SECURITY capability section, GLOSSARY §15,
+MAP §1.4 и META §11.1/§17.3 `PRE_OWNER_BLOCKER_RECEIPT`. Research checkpoint
+дополнительно регулирует RESEARCH_COMPUTE. `PRE_OWNER_BLOCKER_GATE` обязателен;
+`SENTINEL_POLICY_GAP` не разрешает расширять policy; этот bootstrap не копирует
+матрицу. `STOP_OPERATION` ≠ `STOP_RELEASE` ≠ `TERMINAL_HARD_STOP`.
 
 
 Current Project Source manifest (11 docs, for navigation only, required reading defined by INDEX §5):
@@ -29,7 +34,14 @@ NOT_CHECKED_HERE; без него не начинать code/DB/service mutation
 
 Для нового чата: целиком `docs/CHATGPT_INTERACTION_RULES_RU*.md`, `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md`, `docs/SECURITY.md`; INDEX §1–9 для authority/route и §17 перед docs mutation. Project Source matching main — рабочая копия current docs; memory/past chats = owner decisions/continuity, не live runtime proof. ARCH/GLOSSARY/MAP/routed docs — точные релевантные разделы по DOCS/CORE/RESEARCH/MAINTENANCE, а не весь набор при каждой реплике.
 
-Перед каждым содержательным ответом: current GitHub SHA, task route, свежесть релевантного канона. До отказа/спора о правах — **сначала выбрать штатный actor по операции (DEV §13.1)**, затем META §17.3 + DEV §19.5–19.6 + MAP §1.4 + actual capabilities / effective actor / DB grants / project authorization. Test fixture grants ≠ canonical SQL grants ≠ production ACL; race ≠ permission fault. Уже данное owner approval не спрашивать повторно без отдельного обязательного gate. Разовое внутреннее process exception — META §4.1; после исполнения спросить, сохранить ли в каноне. Long research runs — независимый approved server job по RESEARCH §8.1 / DEV §19.5.1, не SentinelX tool session.
+Перед каждым содержательным ответом: current GitHub SHA, task route, свежесть
+релевантного канона. До отказа заполнить META §11.1 receipt, начиная с
+operation/canonical actor/capability по DEV §13.1; затем проверить current
+tool/effective actor/Unix/DB/project authorization. Test fixture grants ≠
+canonical SQL grants ≠ production ACL; race ≠ permission fault. Уже данное
+owner approval не спрашивать повторно без отдельного обязательного gate.
+Разовое внутреннее process exception — META §4.1. Long research runs —
+approved server job по RESEARCH §8.1 / DEV §19.5.1, не SentinelX tool session.
 
 Все 11 current docs должны быть доступны в Project Source. Наличие файла там
 не отменяет routed reading и не делает routed doc mandatory every-chat.
@@ -155,8 +167,6 @@ Target roots: source `/srv/cripta/source_checkout`, runtime code
 напрямую. См. `DEVELOPMENT_RELEASE §42`, `RESEARCH_COMPUTE §17`,
 `CURRENT_PROJECT_MAP §1.5`.
 
-
-Для server/DB forensic строго применять `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5`: tool policy, actual effective actor и mutation authorization независимы. Датированные safe read-only команды — `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. Успех SELECT не доказывает WRITE или LIVE authorization.
 
 ## Bootstrap synchronization invariant
 

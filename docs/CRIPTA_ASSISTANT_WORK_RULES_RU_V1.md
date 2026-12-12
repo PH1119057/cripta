@@ -1,6 +1,6 @@
 # CRIPTA — core work rules for ChatGPT / Codex / developer
 
-**Версия:** 3.16 · 2026-12-06
+**Версия:** 3.17 · 2026-12-12
 **Статус:** обязательный core process contract
 **Source of truth:** GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout`
 — synchronized operational mirror, not a second authority.
@@ -486,7 +486,13 @@ Before starting a supposedly new Git branch/worktree or rerunning a job on a pre
 
 DEV §50 defines four **workstream** scopes, not a replacement of ARCH §1 five technical layers. DOCS owns canon/index/bootstrap; CORE owns shared application/runtime/trading/release code; RESEARCH owns datasets/replay/OOS/evidence and jobs; MAINTENANCE owns only isolated non-trading operational utilities in exact target paths. Maintenance source/install/job authorization are separate states. SECURITY is one common canon. Workstreams могут выполняться параллельно в isolated branches/worktrees; открытый PR другого scope не создаёт repository-wide lock. Context reuse requires exact SHA/task equivalence, not old-chat confidence.
 
-Before any denial or technical objection to an owner-approved task, classify exact operation and correct Unix/DB actor **first** per DEV §13.1. Do not ask `cripta` to run migration/DDL, do not confuse a test-only `SELECT` grant with production ACL, and do not suggest privilege escalation to fix transaction races. META §17.3 requires the current DEV §19.5–19.6 / MAP §1.4 / specialized route and an exact tool-capability/actor/path/DB/authorization proof. Never mislabel a tool policy block as Unix permission or a wrong actor as no server rights. WORK §12.1 exact ENTRY/EXIT/COST/FILTERS/DATASET/POSITION report requirements stay in force until any future approved consolidation with RESEARCH_COMPUTE.
+Before any denial or technical objection, use the single ownership route:
+DEV §13.1/§19.5–19.6.4 for operation/actor/capability and recovery, SECURITY for
+capability shape, GLOSSARY §15 for exact tokens, MAP §1.4 for fresh physical
+facts, and META §11.1/§17.3 for `PRE_OWNER_BLOCKER_RECEIPT`. WORK does not copy
+those matrices. A wrong actor is `ACTOR_MISMATCH`, not proof of missing server
+rights; runtime DB audit, PostgreSQL admin audit and migration are distinct.
+WORK §12.1 reporting requirements remain unchanged.
 
 ## 16. Owner one-off exception and persistent research execution — 2026-11-14
 

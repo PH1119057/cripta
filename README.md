@@ -130,9 +130,15 @@ from research. Exact contract: `DEVELOPMENT_RELEASE §42`,
 `RESEARCH_COMPUTE §17`; current migration state: `CURRENT_PROJECT_MAP §1.5`.
 
 
-Для OpenAI/SentinelX/Unix refusals — DEV §19.5–19.6.4, META §11.1. `SENTINEL_POLICY_GAP` only for proven narrow missing prefix with prior authorization and permitted admin route; apply §19.5, not a bypass of denial. Explicit OpenAI denial stops exact path, not independent read-only/code/test work; no automatic retry. `STOP_OPERATION` ≠ `STOP_RELEASE` ≠ `TERMINAL_HARD_STOP`; failed test blocks release, not repair. Escalate per §19.6.4 after mandatory recovery or immediate safety/unknown production outcome. Human/attestor receipt §19.6.3; SentinelX not required source editor, ordinary GitHub changeset continues without masking rejected payload.
-
-Для серверной диагностики сначала применять `docs/DEVELOPMENT_RELEASE_RULES_RU.md §19.5`: отдельно SentinelX allowlist (точный префикс: `git` ≠ `sudo -u cripta git`), Unix/DB effective actor и проектное разрешение на операцию. Проверенные read-only маршруты/actor snapshot — `docs/CURRENT_PROJECT_MAP_RU.md §1.4`. Отказ `command_not_allowed` не является Unix `EACCES`; «полный доступ» UI не доказывает разрешения конкретного вызова. Явное owner «повтори» → §19.6.1 (одна допустимая ручная попытка, не обход policy).
+Для tool/actor/permission refusal: operation matrix и recovery —
+`DEVELOPMENT_RELEASE §13.1/§19.5–19.6.4`; capability schema — `SECURITY`;
+exact terms — `GLOSSARY §15`; owner-facing receipt — `META §11.1/§17.3`;
+fresh physical snapshot — `CURRENT_PROJECT_MAP §1.4`. README не дублирует эти
+контракты. `PRE_OWNER_BLOCKER_GATE` обязателен; `SENTINEL_POLICY_GAP` не
+разрешает расширять policy. Exact security denial
+останавливает exact path, а не независимую
+разрешённую работу; owner «повтори» применяется только по DEV §19.6.1.
+`STOP_OPERATION`, `STOP_RELEASE` и `TERMINAL_HARD_STOP` различаются по DEV.
 
 ## Root bootstrap invariant
 

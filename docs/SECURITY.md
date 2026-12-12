@@ -1,7 +1,7 @@
 # CRIPTA — security baseline
 
-**Версия:** 1.5
-**Дата:** 2026-10-25
+**Версия:** 1.6
+**Дата:** 2026-12-12
 **Статус:** обязательный technical security baseline
 
 Этот файл входит в base pre-read для любой содержательной работы.
@@ -37,6 +37,76 @@
 - Current non-secret server actor/path profile хранится в
   `CURRENT_PROJECT_MAP §1.4`; credentials/key/SSH transport details туда не
   переносятся. Любой профиль перепроверяется перед privileged mutation.
+
+## Tool capability families and security-policy mutation — OWNER DECISION 2026-12-12
+
+Security policy grants a **typed capability**, not an arbitrary shell suffix and
+not a remembered incident command. Canonical operation/actor routing belongs to
+`DEVELOPMENT_RELEASE §13.1`; owner-facing failure handling belongs to META
+§11.1/§17.3; this section owns the permitted shape of a tool capability.
+
+Each capability family has one stable `CAPABILITY_ID` and all fields below:
+
+```text
+CAPABILITY_ID
+EFFECTIVE_ACTOR
+ABSOLUTE_EXECUTABLE
+FIXED_SUBCOMMAND [when applicable]
+ALLOWED_FLAGS
+DYNAMIC_ARGUMENT_SCHEMA
+ALLOWED_ROOTS / SERVICES / SCHEMAS / REPOSITORIES
+COMMAND_SIDE_EFFECT_CLASS = READ_ONLY | WRITE | ADMIN | FINANCIAL
+PROJECT_AUTHORIZATION_CLASS
+OUTPUT / TIME BOUNDS
+DENIAL / RECOVERY ROUTE
+```
+
+Dynamic values are accepted only as typed fields: exact enum, bounded integer,
+40-hex Git SHA, validated service name, query/migration ID or normalized path
+inside an exact allowed root. A free trailing shell wildcard is not a capability
+schema. In particular, generic `sudo *`, `git *`, `systemctl *`,
+`journalctl *`, `python -c *` and `psql -c *` are prohibited. Shell separators,
+pipes, redirections, command substitution, environment/credential expansion and
+path traversal are rejected unless a separately reviewed fixed wrapper owns the
+entire operation.
+
+Read-only command semantics and security-policy mutation are independent:
+
+```text
+TARGET_COMMAND_SIDE_EFFECT = READ_ONLY
+POLICY_CHANGE_SIDE_EFFECT  = ADMIN
+```
+
+Adding or widening a capability, editing SentinelX configuration, changing a
+wrapper/schema or restarting its policy service is an administrative mutation
+even when the newly enabled target command is read-only. It requires separate
+project authorization, exact diff, backup, validation, readback, service health
+and post-change capability proof. A denial does not itself authorize policy
+editing.
+
+Capability families must minimize authority:
+
+- Git read capability enumerates safe read subcommands and exact repositories;
+- filesystem hash/read capability is rooted to approved paths and cannot read
+  secrets merely because the executable is read-only;
+- service status/log capability limits verbs, unit names, time range and output;
+- PostgreSQL audit uses reviewed query IDs/fixed wrappers, not arbitrary SQL;
+- migration/backfill, OS/service mutation, policy edit and financial mutation
+  remain distinct capabilities and approval classes;
+- one actor's capability never proves another actor's Unix/DB rights.
+
+The current SentinelX exact-prefix configuration remains the physical
+enforcement until a separately reviewed implementation/migration proves typed
+family equivalence, negative injection/path tests, rollback and exact readback.
+This documentation decision does not modify configuration, sudoers, Unix ACL,
+PostgreSQL grants, services, production or LIVE:
+
+```text
+CAPABILITY_FAMILY_CANON=YES
+SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO
+SENTINEL_CONFIG_MIGRATED=NO
+PRODUCTION_POLICY_CHANGED=NO
+```
 
 ## Public repository security gate
 
