@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.81
-**Дата:** 2026-12-11
+**Версия:** 3.82
+**Дата:** 2026-12-12
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -551,7 +551,8 @@ Implementation remains separately verified in the single active CORE #849 task.
 
 После changeset:
 - top-level numbering каждого routed document непрерывна;
-- internal/cross-doc references разрешаются в существующие sections;
+- каждый numeric section ID уникален внутри своего документа;
+- internal/cross-doc references разрешаются ровно в один существующий section;
 - governance test фиксирует это там, где проверка детерминирована.
 
 ## 17.3 Один owner для повторяемых списков
@@ -800,15 +801,22 @@ permissions, backup/rollback, locks, ARCH §61 and server/DB mutation gates.
 Shared runtime/dependencies/migrations/Release Controller changes remain
 CORE/cross-contour.
 
-This docs merge does not implement the branch classifier, scope tests,
-maintenance CI or generic component rail. Required next CORE changeset:
-scope-checker + positive/negative tests + independent install/rollback rail.
-Until that runtime/tooling acceptance:
+Current source содержит fail-closed branch classifier, positive/negative scope
+tests, maintenance CI definitions и generic maintenance component rail. Source
+presence не доказывает GitHub required-check enforcement, production install,
+loaded identity или runtime behavior; эти состояния учитываются отдельно:
 
 ```text
 MAINTENANCE_CANON=YES
-MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED
-MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED
+MAINTENANCE_SCOPE_ENFORCEMENT=SOURCE_IMPLEMENTED
+MAINTENANCE_SCOPE_TESTS=SOURCE_PRESENT
+MAINTENANCE_CI_SOURCE_PRESENT=YES
+MAINTENANCE_COMPONENT_RAIL=SOURCE_PRESENT
+MAINTENANCE_GITHUB_ENFORCEMENT=NOT_CHECKED_HERE
+MAINTENANCE_PRODUCTION_INSTALLED=NOT_CHECKED_HERE
+MAINTENANCE_LOADED_IDENTITY=NOT_CHECKED_HERE
+MAINTENANCE_RUNTIME_BEHAVIOR=NOT_CHECKED_HERE
+MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE
 ```
 
 Current Project Source remains 11 files; no new root directory, service,
@@ -1340,7 +1348,7 @@ been merged to authoritative GitHub `main`, and no deploy/runtime rights
 follow from this documentation.
 
 
-## 34. R1 structural pending Entry restoration — OWNER DECISION 2026-10-08
+## 33.1 R1 structural pending Entry restoration — OWNER DECISION 2026-10-08
 
 TradingContour §1.10 / §1.10.2 уточнены: исходная структура L5-3,
 а не изменение ATR200-only вычисленной внутренней границы, определяет
@@ -1350,22 +1358,22 @@ contracts остаются обязательными; открытые Exchange
 commands не могут обходиться как якобы несвязанные с runtime.
 
 
-## 35. Release installation separated from trading inventory — 2026-10-08
+## 33.2 Release installation separated from trading inventory — 2026-10-08
 
 Owner decision: positions/orders/queued trading commands no longer gate install.
 DEVELOPMENT_RELEASE §44 owns the canonical release procedure; installer
 preserves trading controls and observes Exchange-to-DB reconciliation via
 private runtime. This changes release responsibility, not Strategy Entry/Exit.
 
-## 36. Exchange-authoritative routine restart recovery — OWNER DECISION 2026-10-08
+## 33.3 Exchange-authoritative routine restart recovery — OWNER DECISION 2026-10-08
 
 ARCH §46, TRADING_CONTOUR §6, GLOSSARY §31 and DEVELOPMENT_RELEASE §45 jointly define the new recovery objective: full account-specific Exchange snapshots, paginated order and execution retrieval, idempotent lifecycle reconstruction and scoped historical uncertainty. This decision does not authorize guessing exit P&L or repeating mutating Exchange requests. Implementation/test/deploy status must remain separate from canon.
 
-## 18. Closed-trade reporting canonical owner (2026-10-08)
+## 33.4 Closed-trade reporting canonical owner (2026-10-08)
 
 `CRIPTA_ARCHITECTURE_RULES_RU_V1.md §47` is the single canonical owner of operator closed-trade inclusion, provenance, deduplication, Strategy attribution isolation and closing notifications. `TRADING_CONTOUR`, `OBSERVATION_ANALYTICS` and Dashboard/runtime implementation must reference this boundary, not maintain independent versions of inclusion policy. Reporting-only revisions do not assign Strategy ownership and must not change Entry/Exit/Execution behavior.
 
-## 19. Release-bound REAL Entry safety / persistent operator CRITICAL (2026-10-09)
+## 33.5 Release-bound REAL Entry safety / persistent operator CRITICAL (2026-10-09)
 
 OWNER DECISION: `DEVELOPMENT_RELEASE_RULES_RU.md §46` owns the release-transition
 Entry-admission and operator alert contract. `§44` installer independence
@@ -1375,10 +1383,10 @@ inhibits only *new REAL Entry* across application release changes and requires
 new exact-release owner arm. Incompatible LIVE-arm readiness while mainnet
 appears enabled must produce durable CRITICAL plus red top-of-screen Dashboard
 banner, independent of audio and active trading signals. See current forensic
-checkpoint `CURRENT_PROJECT_MAP_RU.md §36`. Canon decision is not an
+checkpoint `CURRENT_PROJECT_MAP_RU.md §33.3`. Canon decision is not an
 implementation/deploy/runtime verification claim.
 
-## 20. Non-flat R1 re-arm decision — 2026-10-09
+## 33.6 Non-flat R1 re-arm decision — 2026-10-09
 
 OWNER DECISION: TRADING_CONTOUR §4.10 is the canonical owner of the distinction
 between initial Entry admission and release re-arm with existing protected
@@ -1388,7 +1396,7 @@ account/capital, strategy/version, position mode, physical-slot, protection and
 per-entry risk checks. This does not authorize closing current positions,
 automatic re-arm, or bypass of actual execution/Exit safety faults.
 
-## 21. R1 dynamic Exit structural TP + exchange tick — 2026-10-09
+## 33.7 R1 dynamic Exit structural TP + exchange tick — 2026-10-09
 
 OWNER DECISION: TRADING_CONTOUR §4.11 is the canonical owner of R1 L5-3
 dynamic TP update eligibility, retention of opposite INNER ATR200 boundary,
@@ -1544,7 +1552,7 @@ Documentation maintenance gate:
 
 ## 2026-10-18 PostgreSQL storage emergency amendment
 
-ARCH §50 owns one-time bounded physical PostgreSQL storage exception; DEVELOPMENT_RELEASE §49 owns actor/preflight, quiesce, rollback, restore and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
+ARCH §50.0 owns one-time bounded physical PostgreSQL storage exception; DEVELOPMENT_RELEASE §49 owns actor/preflight, quiesce, rollback, restore and runtime gates; CURRENT_PROJECT_MAP records the time-bounded observed host state. This does not amend ARCH §48–49 retention/identity or close R10b/R11/R12. Current 11-document set, routing, root README/AGENTS and Project Instructions topology unchanged. LIVE is not authorized.
 
 
 # 38. Per-instrument research measurement and analytical cube — OWNER DECISION 2026-10-18
@@ -1802,13 +1810,13 @@ Project Source set still 11; current doc paths, base/routed pre-read, README/AGE
 
 Owner explicitly approved **separating immutable P90 market-data lineage from the installed/loaded code release** while retaining all existing original 5m/15m candles and five transport/Entry checkpoints without rewriting or deleting their original source identities.
 
-**Canonical owners:** ARCH §48.2 — lineage identity, append-only attestations, compatibility, immutable storage/producer provenance and release-transition gates; GLOSSARY §38 — exact terms; TRADING_CONTOUR §7.6.1 — PAPER activation/Strategy constraint. DEVELOPMENT_RELEASE §§8,19,44,50 still exclusively own Git/actor/installer/rollback. Research lineage and historical evidence stay RESEARCH_COMPUTE §§22.1–22.2. MAP is dated implementation evidence, not a second authority.
+**Canonical owners:** ARCH §48.3.1 — lineage identity, append-only attestations, compatibility, immutable storage/producer provenance and release-transition gates; GLOSSARY §38 — exact terms; TRADING_CONTOUR §7.6.1 — PAPER activation/Strategy constraint. DEVELOPMENT_RELEASE §§8,19,44,50 still exclusively own Git/actor/installer/rollback. Research lineage and historical evidence stay RESEARCH_COMPUTE §§22.1–22.2. MAP is dated implementation evidence, not a second authority.
 
 **Before implementation:** verify the original existing five-symbol corpus and checkpoint digest/counts, exact current installed/loaded SHA, cross-release consumer equivalence, writer/DDL permissions and actor, no LIVE/REAL, no active writer conflict. Preserve all historical `source_commit` fields; new producer releases must remain individually identifiable. This docs publication does not create the compatibility record, authorize destructive PostgreSQL mutation, deploy, or activate PAPER. Status until separately tested and installed: `OWNER DECISION=YES`, `CANON=published only after this docs merge`, `IMPLEMENTED=NO`, `DEPLOYED=NO`, `P90_LINEAGE_COMPATIBILITY=NOT_VERIFIED`.
 
 No change to Project Source set (11 documents), base pre-read, routed document paths, ownership topology, or root bootstrap references; INDEX §17 topology-maintenance propagation therefore does not apply.
 
-## 17.1.5 Permanent bounded Release Controller — OWNER DECISION 2026-10-30
+## 59.1 Permanent bounded Release Controller — OWNER DECISION 2026-10-30
 
 Canonical release controller approval/actor/path/recovery contract: DEVELOPMENT_RELEASE §50.5; architecture boundary: CRIPTA_ARCHITECTURE_RULES §50; vocabulary: CRIPTA_GLOSSARY. Tracking: GitHub Issue #288. No change to current 11-file Project Source set, mandatory pre-read, routing, paths or bootstrap. This documentation change neither installs a controller nor modifies SentinelX permissions, runtime or LIVE status.
 
@@ -1946,7 +1954,7 @@ Current document set, paths and mandatory reading are unchanged.
 
 ARCH §58 owns preserved-source correction/finality/retry capability matrix;
 TC §4.16 owns five-step acceptance and separate financial ARM; OBS §7.9 owns
-preparation outcomes; GLOSSARY §43 defines ClosedCandleCorrection; DEV §56 owns
+preparation outcomes; GLOSSARY §43.1 defines ClosedCandleCorrection; DEV §56 owns
 migration/testing/release; MAP records dated independent production evidence.
 Current bundle remains11; routing/mandatory pre-read unchanged. No bootstrap
 change or new Project Source file. Approval is not deployed readiness.

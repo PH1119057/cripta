@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.36 · 2026-12-11
+**Версия:** 2.37 · 2026-12-12
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2456,7 +2456,7 @@ verified production job or authorization to bypass existing security gates.
 
 ## 49. One-time emergency PostgreSQL System SSD recovery — OWNER DECISION 2026-10-18
 
-ARCH §50 permits a one-time physical cold-copy and clean operational PostgreSQL rebuild before logical R10b/R11/R12 completion. Not permission for row deletion, strategy/source changes, identity/key reinterpretation or LIVE.
+ARCH §50.0 permits a one-time physical cold-copy and clean operational PostgreSQL rebuild before logical R10b/R11/R12 completion. Not permission for row deletion, strategy/source changes, identity/key reinterpretation or LIVE.
 
 Mandatory BEFORE mutations: fresh GitHub main; installed/loaded release and operational deltas; exact OS mount/volume/path inventory; all systemd service/timer/job writers and dependencies; independently verified Bybit open positions and orders with fail-closed Exit owner shutdown; mainnet gate=0 and zero active LIVE-arm; tested logical backup AND separately tested full physical cluster rollback including WAL, roles, configs, tablespaces, owner/mode/ACL; exact writer/path/sandbox permissions under §5.1 and §19.1–19.4; sufficient Data capacity with margin; explicit minimal operational DB table/role/consumer/recovery manifest and rollback trigger. Missing gate is HARD STOP.
 
@@ -2549,16 +2549,22 @@ job по-прежнему требует exact actor, permission preflight, back
 concurrency/lock, applicable ARCH §61 retention и server/DB mutation gates.
 Merge source или install utility не разрешают destructive execution.
 
-**Staged enablement:** текущий scope checker ещё не распознаёт
-`maintenance/*`, target paths и maintenance CI/release rail. Первый следующий
-CORE implementation changeset обязан добавить их вместе с positive/negative
-scope tests и generic component installation/rollback tests. До его merge и
-runtime verification:
+**Implementation state:** current source содержит fail-closed classifier для
+`maintenance/*`, positive/negative scope tests, maintenance CI definitions и
+generic maintenance component rail. Эти source facts не доказывают GitHub
+required-check enforcement, production installation, loaded identity или
+runtime behavior; они проверяются и фиксируются отдельно:
 
 ```text
 MAINTENANCE_CANON=YES
-MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED
-MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED
+MAINTENANCE_SCOPE_ENFORCEMENT=SOURCE_IMPLEMENTED
+MAINTENANCE_SCOPE_TESTS=SOURCE_PRESENT
+MAINTENANCE_CI_SOURCE_PRESENT=YES
+MAINTENANCE_COMPONENT_RAIL=SOURCE_PRESENT
+MAINTENANCE_GITHUB_ENFORCEMENT=NOT_CHECKED_HERE
+MAINTENANCE_PRODUCTION_INSTALLED=NOT_CHECKED_HERE
+MAINTENANCE_LOADED_IDENTITY=NOT_CHECKED_HERE
+MAINTENANCE_RUNTIME_BEHAVIOR=NOT_CHECKED_HERE
 MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE
 ```
 

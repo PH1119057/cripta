@@ -1,7 +1,7 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.20
-**Дата:** 2026-12-04
+**Версия:** 3.21
+**Дата:** 2026-12-12
 **Статус:** обязательный канонический терминологический контракт
 
 Если термин владельца отсутствует здесь или допускает несколько трактовок,
@@ -1158,7 +1158,7 @@ SECOND48 exact StrategyVersion. Другие причины закрытия, UN
 Observer scope не является глобальным veto (TC §4.14/§4.18). Техническая
 подготовка сама gate не открывает.
 
-## 43. ClosedCandleCorrection — OWNER DECISION 2026-11-05
+## 43.1 ClosedCandleCorrection — OWNER DECISION 2026-11-05
 
 An immutable, explicitly reviewed repair record for one exact canonical closed
 candle key, preserving its original values/provenance and confirmed replacement

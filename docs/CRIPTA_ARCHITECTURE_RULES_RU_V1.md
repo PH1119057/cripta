@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.20
-**Дата:** 2026-12-11
+**Версия:** 3.21
+**Дата:** 2026-12-12
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -1088,7 +1088,7 @@ No cleanup, PostgreSQL rewrite, service restart, LIVE arm or Exchange mutation i
 authorized by this documentation decision alone.
 
 
-### 48.2 P90L90 durable market-data lineage independent of loaded code — OWNER DECISION 2026-10-28 (Issue #243)
+### 48.3.1 P90L90 durable market-data lineage independent of loaded code — OWNER DECISION 2026-10-28 (Issue #243)
 
 This section owns the **storage identity and compatibility invariant** for the P90L90 PAPER causal 5m/15m candle archive and native/Entry restart checkpoints. It does not change Strategy Entry/Exit/SECOND48 economics, ownership or any REAL/LIVE right.
 
@@ -1336,7 +1336,7 @@ Self-service UI и возможный Telegram-бот в будущем могу
 
 **FINDING / implementation gap:** нынешний `src/bybit_workbench/account_uid_registration_gate.py` требует зарегистрированный Bybit parent MAIN для SUB. Это не соответствует настоящему TARGET CONCEPT; поправка возможна только как отдельный `core/*` changeset с сохранением точного signed UID/credential attestation, тестами, GitHub PR, безопасным релизом и runtime evidence. Сам этот раздел **не** создаёт пользователей, не меняет PostgreSQL, не разрешает подключение/торговлю и не включает LIVE.
 
-## 50. One-time PostgreSQL physical offload — OWNER DECISION 2026-10-18
+## 50.0 One-time PostgreSQL physical offload — OWNER DECISION 2026-10-18
 
 Approved bounded infrastructure recovery: after safely quiescing all CRIPTA writers and PostgreSQL, preserve the complete current production cluster as a verified cold rollback on the Data SSD, then establish a separately verified minimal operational PostgreSQL on the System SSD. This may precede unfinished R10b/R11/R12 ONLY as physical storage recovery; it does not constitute R11 historical purge, logical retention, historical account reassignment or R12 retirement. ARCH §48–49 remain binding.
 
