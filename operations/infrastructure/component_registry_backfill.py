@@ -163,6 +163,7 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
+                                                 ("EXIT", "EXIT_SUCCESSOR_OBSERVED_PENDING"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ROLLBACK"))
             and isinstance(m.selection_journal_sha256, str)
@@ -514,6 +515,11 @@ def verify_market_shadow_evidence(
     need(seen == scope, "MARKET_SHADOW_COVERAGE")
 
 
+def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
+    need(all(m.selection_kind != "EXIT_SUCCESSOR_OBSERVED_PENDING"
+             for m in inventory), "OBSERVATION_ONLY_INVENTORY")
+
+
 def build_initial_plan(
     *, generation_id: str, inventory: tuple[PhysicalMember, ...],
     provided: tuple[Any, ...], required: tuple[Any, ...],
@@ -533,6 +539,7 @@ def build_initial_plan(
     The caller supplies reviewed endpoint contracts and actual legacy results;
     this function does not infer either from the physical inventory.
     """
+    _require_admissible_inventory(inventory)
     from bybit_workbench.component_compatibility_registry import ActiveSelection
     from component_registry_writer import build_plan
 
@@ -1325,13 +1332,15 @@ class AcceptedExitSuccessor:
     accepted_at: datetime
     process: dict[str, Any]
     backup: Path
+    behavior_verified: bool = True
 
 
 def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
+    observation_only: bool = False,
 ) -> AcceptedExitSuccessor:
-    """Only a terminal behavior-accepted, exact reviewed sealed Exit successor."""
+    """Resolve acceptance or explicitly observation-only physical selection."""
     need(_DIGEST.fullmatch(key) is not None and 0 < len(body) <= 1024 * 1024
          and body.endswith(b"\n"), "EXIT_SUCCESSOR_JOURNAL_BOUNDS")
     rows = [json.loads(line) for line in body.splitlines()]
@@ -1350,11 +1359,14 @@ def exit_successor_selection(
         prefix = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
                   "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
                   "SUCCESSOR_START_INTENT"]
+    accepted = phases[-1] == "COMPONENT_RUNTIME_ACCEPTED"
+    pending = (observation_only and first.get("exit_early_protocol") == 1
+               and phases[-1] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
     need(phases[:len(prefix)] == prefix
          and len(phases) > len(prefix)
          and all(phase == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
                  for phase in phases[len(prefix):-1])
-         and phases[-1] == "COMPONENT_RUNTIME_ACCEPTED", "EXIT_SUCCESSOR_JOURNAL_SEQUENCE")
+         and (accepted or pending), "EXIT_SUCCESSOR_JOURNAL_SEQUENCE")
     main, manifest, prior_pid = (first.get(k) for k in
                                  ("reviewed_main", "manifest_sha256", "prior_pid"))
     backup = backup_root / ("exit-successor-" + key)
@@ -1378,12 +1390,20 @@ def exit_successor_selection(
          "EXIT_SUCCESSOR_IDENTITY")
     git_bytes("merge-base", "--is-ancestor", expected[0], main)
     evidence = last.get("evidence")
-    need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True
-         and evidence.get("financial_readiness") == "NOT_CHECKED_HERE"
-         and evidence.get("real_position_exit") == "NOT_EXERCISED"
+    need(isinstance(evidence, dict)
+         and evidence.get("runtime_behavior_verified") is accepted
          and type(evidence.get("samples")) is int and evidence["samples"] >= 3
          and type(evidence.get("seconds")) in (int, float) and 30 <= evidence["seconds"] <= 120,
          "EXIT_SUCCESSOR_BEHAVIOR")
+    if accepted:
+        need(evidence.get("financial_readiness") == "NOT_CHECKED_HERE"
+             and evidence.get("real_position_exit") == "NOT_EXERCISED", "EXIT_SUCCESSOR_BEHAVIOR")
+    else:
+        need(last.get("runtime_behavior_verified") is False
+             and evidence.get("financial_readiness") == "NOT_VERIFIED"
+             and evidence.get("reason") in ("DEPENDENT_READ_UNAVAILABLE",
+                                            "SCOPED_BEHAVIOR_UNVERIFIED"),
+             "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
     process = evidence.get("process")
     need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == expected[0]
          and process.get("expected_dependency_digest") == expected[1]
@@ -1405,12 +1425,12 @@ def exit_successor_selection(
     except (KeyError, ValueError, TypeError) as exc:
         raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_EXIT_SUCCESSOR_CLOCK") from exc
     return AcceptedExitSuccessor(key, digest(body), main, selection, prepared, plan,
-                                 manifest, prior_pid, stamps[-1], process, backup)
+                                 manifest, prior_pid, stamps[-1], process, backup, accepted)
 
 
 def _exit_successor_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> AcceptedExitSuccessor | None:
     paths = tuple(islice(state_root.glob("exit-successor-*.jsonl"), _MAX_JOURNALS + 1))
     need(len(paths) <= _MAX_JOURNALS, "EXIT_SUCCESSOR_HISTORY_BOUNDS")
@@ -1421,13 +1441,14 @@ def _exit_successor_history(
         body = _protected_read(path, 1024 * 1024)
         need(body.endswith(b"\n"), "EXIT_SUCCESSOR_HISTORY_INCOMPLETE")
         last = json.loads(body.splitlines()[-1])
-        if (last.get("phase"), last.get("source_commit"), last.get("dependency_digest")) != (
-            "COMPONENT_RUNTIME_ACCEPTED", *expected,
-        ):
+        phases = ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+                  ) if observation_only else ("COMPONENT_RUNTIME_ACCEPTED",)
+        if (last.get("phase") not in phases
+                or (last.get("source_commit"), last.get("dependency_digest")) != expected):
             continue
         matches.append(exit_successor_selection(
             stage, key, body, expected=expected, reviewed_main=reviewed_main,
-            git_bytes=git_bytes, backup_root=backup_root,
+            git_bytes=git_bytes, backup_root=backup_root, observation_only=observation_only,
         ))
     need(len(matches) <= 1, "EXIT_SUCCESSOR_HISTORY_AMBIGUOUS")
     return matches[0] if matches else None
@@ -1476,7 +1497,9 @@ def _verify_exit_early_checkpoint(
     new, history, _ = stage._exit_recovery_route(
         rows, prior=prior, candidate=unit, prior_identity=identity,
     )
-    need(new and history[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED"
+    terminal = ("COMPONENT_RUNTIME_ACCEPTED" if selected.behavior_verified
+                else "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    need(new and history[-1]["phase"] == terminal
          and history[-1]["evidence"]["process"] == selected.process,
          "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
 
@@ -2111,7 +2134,7 @@ def _special_successor_artifact(
 def collect_inventory(
     *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
-    lock_path: Path, lock_fd: int,
+    lock_path: Path, lock_fd: int, observation_only: bool = False,
 ) -> tuple[PhysicalMember, ...]:
     """Re-observe the fixed accepted cohort under the existing controller lock.
 
@@ -2174,6 +2197,7 @@ def collect_inventory(
     ))
     exit_successor = _exit_successor_history(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
+        **({"observation_only": True} if observation_only else {}),
     )
     historical = {component: value for component, value in expected.items()
                   if component not in file_successors and component not in special_successors}
@@ -2243,7 +2267,8 @@ def collect_inventory(
             inventory.append(PhysicalMember(
                 component, root.name, artifact, dependency.name, exit_successor.accepted_at,
                 exit_successor.request_digest, processes,
-                "EXIT_SUCCESSOR_ACCEPTED", exit_successor.journal_digest,
+                ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified
+                 else "EXIT_SUCCESSOR_OBSERVED_PENDING"), exit_successor.journal_digest,
             ))
             continue
         if component == "ENTRY_OBSERVER" and observer_successor is not None:
@@ -2781,6 +2806,7 @@ def activate_initial_registry(
         source_check()
         result = collect()
         inventory_digest(result)
+        _require_admissible_inventory(result)
         need({m.component for m in result} == expected_components
              and sum(len(m.processes) for m in result) == expected_processes,
              "INITIAL_SCOPE")

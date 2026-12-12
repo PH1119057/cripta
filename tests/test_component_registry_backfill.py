@@ -1102,12 +1102,12 @@ def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
     monkeypatch.setattr(backfill, "_protected_read", lambda path, *args, **kw: path.read_bytes())
 
-    def select(events):
+    def select(events, *, observation_only=False):
         journal = b"".join(backfill._canonical(row) + b"\n" for row in events)
         (tmp_path / ("exit-successor-" + key + ".jsonl")).write_bytes(journal)
         return backfill.exit_successor_selection(
             stage, key, journal, expected=(commit, dependency), reviewed_main=main,
-            git_bytes=lambda *args: raw, backup_root=tmp_path,
+            git_bytes=lambda *args: raw, backup_root=tmp_path, observation_only=observation_only,
         )
 
     def verify(selected):
@@ -1142,4 +1142,35 @@ def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
     legacy[0].pop("exit_early_protocol")
     legacy[0].pop("checkpoint_sha256")
     verify(select(legacy))
+    pending = {**rows[-1], "phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+               "runtime_behavior_verified": False,
+               "evidence": {"pid": 200, "process": process, "runtime_behavior_verified": False,
+                            "financial_readiness": "NOT_VERIFIED",
+                            "reason": "SCOPED_BEHAVIOR_UNVERIFIED", "samples": 30, "seconds": 117}}
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_SEQUENCE"):
+        select([*rows[:-1], pending])
+    observed = select([*rows[:-1], pending], observation_only=True)
+    assert observed.behavior_verified is False
+    verify(observed)
+    with pytest.raises(backfill.BackfillBlocked, match="PENDING_BEHAVIOR"):
+        select([*rows[:-1], {**pending, "evidence": {
+            **pending["evidence"], "financial_readiness": "NOT_CHECKED_HERE",
+        }}], observation_only=True)
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_SEQUENCE"):
+        select([*rows[:-2], pending], observation_only=True)
+
+
+def test_exit_physical_observation_cannot_admit_initial_activation():
+    from dataclasses import replace
+
+    kind = "EXIT_SUCCESSOR_OBSERVED_PENDING"
+    row = replace(member("EXIT"), selection_kind=kind, selection_journal_sha256="f"*64)
+    assert backfill.inventory_snapshot((row,))[0]["selection_kind"] == kind
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((row,))
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(row,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
 
