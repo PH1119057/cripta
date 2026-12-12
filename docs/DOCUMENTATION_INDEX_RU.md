@@ -1,6 +1,6 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.82
+**Версия:** 3.83
 **Дата:** 2026-12-12
 **Статус:** канонический индекс документации
 
@@ -182,146 +182,38 @@ Hard Stop, не использовать память/history как канон 
 соответствующему route. Наличие в Project Source не расширяет их authority и
 не делает их частью mandatory every-chat pre-read.
 
-# 10. Согласованная ревизия Strategy settings — 2026-09-19
+# 10. Strategy settings revision registry — 2026-09-19
 
-Текущее решение владельца о Strategy-specific настройках отражено согласованно
-в активном пакете:
+Current owners: ARCH, WORK, GLOSSARY and TRADING_CONTOUR.
 
-- `docs/CRIPTA_ARCHITECTURE_RULES_RU_*.md` — ownership policy-блоков StrategyCard,
-  разделение initial protection и dynamic Exit, правила experimental version;
-- `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md` — authoring/fail-closed дисциплина и
-  запрет research/history как trading default;
-- `docs/CRIPTA_GLOSSARY_RU*.md` — термины Strategy settings, initial protection,
-  Strategy Candidate/Draft и experimental Strategy version;
-- `docs/TRADING_CONTOUR_RU*.md` — точное распределение настроек по policy-
-  блокам и различие protective envelope / dynamic Exit;
-- `docs/CURRENT_PROJECT_MAP_RU*.md` — текущий implementation status authoring.
+# 11. Lifecycle / one-way / release revision registry — 2026-09-19
 
-В этой ревизии не утверждается конкретный канонический Exit и не закрепляются
-исследовательские числа как global defaults. H3/touch/break-even/trailing и
-временные protective boundaries становятся торговой policy только внутри exact
-owner-approved Strategy version.
+Current owners: ARCH, GLOSSARY, TRADING_CONTOUR and DEVELOPMENT_RELEASE.
 
-В рамках именно ревизии Strategy settings META routing и наблюдательный контур
-не менялись. Последующая ревизия §11 обновляет META source-authority wording и
-Lifecycle Supervisor contract, не передавая наблюдательному контуру торговые права.
+# 12. Slot admission / runtime evidence revision registry — 2026-09-19
 
-# 11. Ревизия lifecycle / one-way / release contract — 2026-09-19
+Current owners: ARCH, GLOSSARY, TRADING_CONTOUR and DEVELOPMENT_RELEASE.
 
-Owner-approved revision синхронизирует активный пакет по следующим инвариантам:
+# 13. Implementation / runtime sync registry — 2026-09-21
 
-- GitHub `main` — единственный authority; `source_checkout` — synchronized
-  operational mirror;
-- release order един: test/overlay -> exact commit -> GitHub/remote verify ->
-  backup -> deploy exact commit -> runtime evidence;
-- независимые Strategy могут иметь противоположные signals, но текущий Bybit
-  one-way physical position slot имеет только одного real lifecycle owner;
-- reservation входит в формирование EntryDecision; `ACCEPTED` существует
-  только после successful reservation;
-- для real Strategy обязателен owner-approved initial loss-containment;
-- emergency execution capability не является policy; автоматическое аварийное
-  действие требует exact Strategy emergency/protection-failure contract;
-- Strategy deactivation не меняет ExitPlan уже открытой StrategyPosition;
-- lifecycle chain определяется в ARCH §9.1; TRADING_CONTOUR/OBS ссылаются на неё
-  вместо дублирования;
-- MAP использует явную status matrix и разносит runtime LIVENESS / BEHAVIOR
-  вместо одного неоднозначного RUNTIME VERIFIED;
-- GLOSSARY определяет previously ambiguous runtime/lifecycle terms и
-  implementation-pass numbering.
+Current status owner: CURRENT_PROJECT_MAP; current trading gates belong to
+TRADING_CONTOUR.
 
-Эта ревизия не включает real execution, не меняет Strategy records/Exchange
-state и не утверждает конкретные stop/TP/H3/trailing числа.
+# 14. Geometry / sync / SentinelX revision registry — 2026-09-25
 
-# 12. Revision: slot admission / runtime evidence / routed process canon — 2026-09-19
+Current owners: ARCH, TRADING_CONTOUR, RESEARCH_COMPUTE and DEVELOPMENT_RELEASE.
 
-Owner decision adds:
-- single token->entity authority in GLOSSARY;
-- EXCHANGE_POSITION_OWNERSHIP_CONFLICT as EntryDecision outcome, not critical fault;
-- EXCHANGE_POSITION_OWNERSHIP_INVARIANT_BROKEN as separate lifecycle fault;
-- durable physical slot claim before ACCEPTED;
-- slot claim + capital reservation as one all-or-nothing admission contract;
-- fresh position-mode/positionIdx required state;
-- EXCHANGE_POSITION_MODE_MISMATCH fail-closed contract;
-- same-symbol hedge unsupported in current one-way contract;
-- critical fault durable owner-notification delivery;
-- single lifecycle definition in ARCH §9.1; TC/OBS reference it;
-- runtime evidence split into LIVENESS and BEHAVIOR;
-- explicit LIVE-arm checklist;
-- Git-first package MANIFEST bound to release_commit;
-- deploy-host GitHub write credential not required by default;
-- WORK split into small core + routed DEVELOPMENT_RELEASE / RESEARCH_COMPUTE docs;
-- public-repository full-history secret scan becomes security gate.
+# 15. Documentation topology / bootstrap revision registry — 2026-09-26
 
-This revision is DOCUMENTATION/CANON only. New slot/mode/fault-delivery requirements
-are not declared IMPLEMENTED/DEPLOYED/RUNTIME BEHAVIOR VERIFIED until code/DB/
-runtime are separately audited and changed.
+Current contract: INDEX §§1–9 and §17.
 
-# 13. Implementation / runtime sync — 2026-09-21
+# 16. Documentation consistency revision registry — 2026-09-28..2026-10-19
 
-После documentation-first канона 2026-09-19 выполнены implementation passes и
-runtime verification. Текущий authoritative implementation checkpoint отражён в
-`docs/CURRENT_PROJECT_MAP_RU*.md`.
+R1 Entry/Exit geometry separation is owned by TRADING_CONTOUR §1.10 and
+GLOSSARY §7. Detailed dated checkpoints remain in Git history.
 
-CHECKED HERE:
-- durable physical slot claim + atomic capital reservation implemented/deployed;
-- fresh position-mode state contract implemented/deployed and fail-closed;
-- canonical request-state lifecycle implemented/deployed;
-- exact StrategyPosition slot/reservation binding implemented/deployed;
-- Lifecycle Supervisor new invariant faults implemented/deployed;
-- critical fault durable delivery/retry/ack/escalation implemented/deployed;
-- LIVE-arm evidence/session gate implemented/deployed;
-- Git-first release identity and exact installed/loaded commit contract implemented;
-- controlled PostgreSQL behavior verification completed;
-- current mainnet remains disarmed.
-
-This sync does not authorize MICRO_LIVE or LIVE. Current real-arm blockers and
-the exact runtime checkpoint are owned by CURRENT_PROJECT_MAP and
-TRADING_CONTOUR §4.7.
-
-# 14. Geometry / sync / SentinelX revision — 2026-09-25
-
-Owner-confirmed: H9/H3 baseline формализован; Strategy-owned GeometrySpec может иметь shared causal Geometry timeline; research различает repeated touches и unique H9 episodes. GitHub main остаётся publication authority, server mirror и локальное зеркало владельца получают изменения штатными sync-механизмами. SentinelX является текущим ChatGPT server-management rail; потеря tool connection не равна server/job failure, требуется reconnect + host-state verification. PostgreSQL actor/interpreter/role smoke обязателен до DB-sensitive work. Geometry-timeline implementation этой документационной ревизией не объявляется DEPLOYED.
-
-# 15. Documentation topology / root bootstrap revision — 2026-09-26
-
-OWNER DECISION:
-- вся текущая содержательная документация CRIPTA хранится в `docs/`;
-- корневые `README.md` и `AGENTS.md` остаются только стабильными entrypoints;
-- WORK, ARCH и SECURITY перенесены из root в `docs/` без изменения их authority;
-- изменение состава документов, путей, mandatory pre-read или routed reading
-  требует синхронного обновления INDEX + root README + root AGENTS;
-- routed DEVELOPMENT_RELEASE и RESEARCH_COMPUTE имеют локальную непрерывную
-  нумерацию разделов; старая разделённая сквозная нумерация удалена;
-- MAP §18 зеркалит все обязательные имена LIVE-arm gates из TRADING_CONTOUR §4.7.
-
-Эта ревизия не меняет trading behavior, Strategy ownership или runtime rights.
-Неоднозначности Strategy Candidate/monitoring Strategy и физического owner
-Geometry timeline этой ревизией не фиксируются и остаются без изменения.
-
-# 16. Documentation consistency / operational sync — 2026-09-28
-
-OWNER DECISION:
-- Project Source содержит все 11 current docs из `docs/`;
-- historical 2026-09-28 base pre-read включал семь документов; current 2026-11-14 full META + WORK + SECURITY и INDEX §1–9 с routed reading по §5;
-- TRADING_CONTOUR, OBSERVATION_ANALYTICS, DEVELOPMENT_RELEASE и
-  RESEARCH_COMPUTE остаются routed reading;
-- process-state terms PREPARED/RUNNING/COMPLETE/FAILED/BLOCKED принадлежат
-  GLOSSARY, а routed docs используют их без собственного переопределения;
-- fault token может использоваться как causal `block_reason` без изменения
-  своей token->entity классификации;
-- физический owner Geometry timeline этой ревизией не фиксируется.
-
-Operational finding private-runtime / Dispatcher закрывается отдельным
-implementation commit и отражается в CURRENT_PROJECT_MAP; это не меняет
-Strategy/Entry/Exit policy и не разрешает real execution.
-
-## OWNER DECISION 2026-10-19 — R1 Entry/Exit geometry separation
-
-- R1 Entry and H9 zone overlap/depth/width retain the existing ATR200-derived zone geometry; their formulas are **not** changed by this decision.
-- R1 Exit initial and dynamic TP price is the opposite raw structural L5-3 extremum (LONG `max(high36)`, SHORT `min(low36)`), without ATR200; TP moves only on changes to that opposite structural extremum.
-- `TP PLUS` and `TP MINUS` are statistical classifications after commissions, not distinct exit orders; R1 has TP and catastrophic hard stop −10% as the researched normal/guard exits, while the existing opposite qualified Entry flip contract is a separate exceptional lifecycle transition.
-- TP caps at 20/30/40/50 actual structural changes are **RESEARCH ONLY**, not activated Strategy defaults. Existing archived ATR-driven TP-cap results do not evaluate these structural caps.
-- Exact contracts are governed by `TRADING_CONTOUR §1.10` and `CRIPTA_GLOSSARY §7`; no production code, release or LIVE mutation is implied.
+Registry entries do not prove implementation, deployment, runtime behavior or
+LIVE authorization.
 
 # 17. Documentation maintenance invariant — 2026-09-28
 
@@ -479,10 +371,11 @@ platform-relevant CI и operation-scoped смысл security denial. Оно за
 Обычная local/GitHub source development не зависит от SentinelX host-write
 surface и не является обходом exact denied operation.
 
-Этот documentation changeset не реализует новый rail, не изменяет production,
-permissions, active Source set, mandatory pre-read, routing, архитектурные
-слои или торговую семантику. Implementation status после merge:
-`LEAN_RELEASE_RAIL=NOT IMPLEMENTED` до отдельного CORE changeset.
+Current source содержит component release mechanisms и tests, но active INDEX
+не выводит из этого deployment/runtime proof. Stage-separated status:
+`SOURCE_PRESENT`; GitHub enforcement, production install, loaded identity и
+terminal runtime acceptance — `NOT_CHECKED_HERE`. Точный status vocabulary и
+acceptance boundary принадлежат `DEVELOPMENT_RELEASE §50.7`.
 
 ## 17.1.9 Linux-only default CI — OWNER DECISION 2026-12-03
 
@@ -874,539 +767,70 @@ migration uses CORE/cross-contour under DEV §50.1, not docs-only
 or MAINTENANCE permission. No new active Source, routing, root path,
 bootstrap rule or implementation; existing 11 files remain.
 
-# 18. Observation contour / capability-conservation revision — 2026-10-02
+# 18. Observation contour / capability-conservation registry
 
-OWNER DECISION 2026-10-02 is incorporated without adding a new current
-canonical file.
+Current owners: ARCH, OBSERVATION_ANALYTICS and RESEARCH_COMPUTE. MAP §22 stores
+only the historical implementation pointer; capability retirement requires the
+current BEFORE/AFTER gate.
+# 19. Dashboard UI release separation registry
 
-Canonical ownership:
-- META: architecture-capability Hard Stop and mandatory warning before silent
-  loss of an existing capability;
-- WORK: BEFORE/AFTER capability matrix and migration-preparedness gate;
-- ARCH: conservation of capability ownership across layer-boundary changes;
-- OBSERVATION_ANALYTICS: persistent multi-horizon MarketRegime, continuity/
-  quality, MarketObservationAlert, useful strategy-agnostic Dispatcher context;
-- TRADING_CONTOUR: exact Strategy owns market-context interpretation per
-  ENTRY/POSITION/EXIT phase;
-- GLOSSARY: MarketRegime/episode/alert/context/policy/capability terms;
-- MAP: dated implementation/runtime findings and pending implementation status.
+Current owner: DEVELOPMENT_RELEASE §8.1, with ARCH/OBS presentation boundary.
+Dated UI release receipts remain in Git history.
+# 20. Operator money / Dashboard read-model registry
 
-The revision explicitly preserves:
+Current semantic owners: ARCH, GLOSSARY and OBSERVATION_ANALYTICS. A read-model
+has no trading mutation rights.
+# 21. Owner-controlled execution smoke-test registry
 
-~~~text
-MAYAK = strategy-agnostic observation
-Dispatcher = strategy-agnostic applied context
-Strategy = sole owner of trading interpretation
-Research = evidence only
-~~~
+Current exact contract: TRADING_CONTOUR §4.8 and ARCH §7.1. A diagnostic is not
+StrategySignal/EntryDecision semantics and never grants persistent LIVE rights.
+# 22. Real Entry account-state generation registry
 
-It does not approve any stress threshold, LONG/SHORT rule, Entry/Exit filter or
-LIVE effect. Those require the existing research -> owner decision -> new
-Strategy version -> validation path.
+Current owners: ARCH §59.1 and TRADING_CONTOUR §4.17.1. Current unresolved
+account/reconciliation gates are in MAP §21.
+# 23. PAPER / REAL execution-mode parity registry
 
-Bootstrap-visible Hard Stop behavior is mirrored in README / AGENTS /
-operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt; document set,
-mandatory pre-read, routing and Project Source count remain unchanged.
+Current contract: ARCH §7.2, TRADING_CONTOUR §4.9 and GLOSSARY §11. One attempt
+selects exactly one execution environment without semantic fork.
+# 24. Durable Universal Entry observer fault registry
 
+Current fault/delivery owners: GLOSSARY, OBSERVATION_ANALYTICS and ARCH. Dated
+implementation receipts remain in Git history.
+# 25. Stage 7 parity closure — historical registry
 
-# 19. Dashboard UI release separation — 2026-10-05
+R1/Stage 7 evidence is historical after R1 retirement; see TRADING_CONTOUR
+§1.10, INDEX §56 and Git history.
+# 26. Stage 7D stabilization — historical registry
 
-OWNER DECISION 2026-10-05:
+The former runtime checkpoint is retained in Git history and cannot establish
+current installed/loaded/runtime state.
+# 27. R1 Entry-time protection — historical registry
 
-Presentation-only Dashboard UI получает отдельный release/deploy lifecycle и
-не должен останавливать trading runtime.
+Historical trading contract owner: TRADING_CONTOUR §1.10; R1 is retired.
+# 28. R1 causal cancellation audit — historical registry
 
-Canonical ownership:
-- ARCH: presentation UI boundary;
-- OBSERVATION_ANALYTICS: UI/read-model semantics;
-- DEVELOPMENT_RELEASE: exact UI-only Git/deploy gate;
-- GLOSSARY: `DASHBOARD_UI_COMMIT`;
-- MAP: current physical/runtime state.
+Detailed incident and runtime evidence remains in Git history; it is not current
+Exchange or release proof.
+# 29. Project Source synchronization — historical registry
 
-Правило не разрешает обходить full release для API/auth/control/mutation или
-decision/execution-affecting JavaScript. Только presentation-only asset может
-обновляться при открытом mainnet gate и Execution ON.
+Current Project Source set and synchronization contract belong to §§3, 9 and
+17.7–17.10; the dated checkpoint was removed.
+# 30. Bybit time-calibration / alarm — historical registry
 
-Document set, mandatory pre-read, routing и Project Source count не меняются.
-README / AGENTS / Project Instructions template синхронизированы в этом cycle.
+Dated repair and alert receipts remain in Git history; current time/readiness and
+notification contracts belong to their routed owners.
+# 31. Time-calibration deployment / safety-observer repair — historical registry
 
+Exact deploy hashes and service evidence remain in Git history only.
+# 32. R1 terminal cancellation lifecycle — historical registry
 
+Current generic lifecycle semantics belong to ARCH, TRADING_CONTOUR and
+GLOSSARY; R1 receipts remain in Git history.
+# 33. R1 pending Entry / release-bound safety — historical registry
 
-**OWNER DECISION 2026-11-18 (#849):** physical Dashboard isolation is three distinct process/data owners: static presentation (§19 existing), PostgreSQL SELECT-only projection with bounded query/connection/resource budget, and authenticated control/mutation API. ARCH §50.1 owns the component ownership and independent-version architecture; DEV §50.6 owns scoped release, dependency/ABI and rollback procedure. Current combined `operations/dashboard/app.py` is explicitly a **transitional implementation**, not evidence that Dashboard read-model cannot impair PostgreSQL. No new current docs, routes, root entrypoints or Project Source files are introduced.
-
-**OWNER DECISION 2026-11-20 (#871) — permanent independent Dashboard release:**
-the one-off static UI update #869 is now a permanent outcome requirement, **not**
-an authorization to use arbitrary root scripts as the routine management rail.
-DEV §8.1.1/§50.5 own the exact Git-first controller classification:
-Dashboard HTML/presentation/read-only verified changes accompanied by
-non-executable docs/tests must select `DASHBOARD_PRESENTATION_RELEASE`,
-even if P90 is ARMED and `mainnet gate=OPEN`; zero trading PIDs/restarts,
-financial permissions or Exchange actions may change. Unclassified/mixed
-runtime changes, imported fixtures, auth/control/API/SQL/shared ABI never
-inherit UI-only scope or trigger a silent FULL fallback. Pure docs/tests alone
-do not deploy any service. ARCH §9.0/§50.1 retain three independent owners;
-MAP §24 tracks the actually installed controller separately from canon.
-**OWNER CLARIFICATION 2026-11-20 (#871):** A position or pending Exchange order is *not* a general release blocker (DEV §44–46). Distinguish installation, preservation/reconciliation of Exit protection, and separate authorization of new Entry. Releasing UI or independently verified components never depends on FLAT; do not claim a missing condition. No Project Source count or routing change. Implementation/runtime migration
-remains separately gated and must not be labelled deployed by this text.
-
-# 20. Operator money / Dashboard read-model revision — 2026-10-05
-
-OWNER DECISION 2026-10-05:
-
-- operator-facing real/paper monetary result is one value **после комиссий**;
-- gross PnL and individual fee components remain internal/audit evidence;
-- positive money = green, negative money = red, zero = neutral;
-- MAE/adverse result is red rather than warning-orange;
-- Dashboard strictly read-only projections/aggregations belong to the independent
-  Dashboard presentation/read-model release rail and must not stop trading.
-
-Canonical ownership:
-- ARCH: Dashboard read-model boundary;
-- OBSERVATION_ANALYTICS: operator presentation semantics;
-- DEVELOPMENT_RELEASE: independent verified deploy scope;
-- GLOSSARY: Dashboard bundle identity;
-- MAP: dated implementation/runtime evidence.
-
-Document set, mandatory pre-read, routing and Project Source count are unchanged.
-README / AGENTS / Project Instructions bootstrap are synchronized in this cycle.
-
-
-# 21. Owner-controlled execution smoke-test — 2026-10-06
-
-OWNER DECISION 2026-10-06:
-
-- authenticated Dashboard may expose an explicit owner-only real execution
-  smoke-test;
-- it is a control-plane diagnostic, not Strategy behavior;
-- current exact test is 10 USDT, 1x, MARKET, SL -0.5%, TP +0.5%;
-- only symbols in the current ACTIVE R1 MICRO_LIVE cohort are eligible;
-- the command uses production private runtime and must not forge Strategy
-  lineage or pollute Strategy performance statistics.
-
-Canonical ownership:
-- ARCH §7.1: architectural boundary;
-- TRADING_CONTOUR §4.8: exact trading/control contract;
-- GLOSSARY: term/source marker;
-- MAP: implementation/deploy/runtime evidence.
-
-Document set, mandatory pre-read, routing and Project Source count are unchanged.
-README / AGENTS / Project Instructions bootstrap are synchronized in this cycle.
-
-# 22. Real Entry account-state generation revision — 2026-10-06
-
-OWNER DECISION:
-- исправить production FK/order-of-durability defect real Entry без ослабления
-  referential integrity;
-- убрать класс независимых секундных wallet/reconciliation/capacity gates из
-  generation-backed real Entry;
-- использовать единый current COMPLETE AccountStateGeneration;
-- следующий COLLECTING generation не инвалидирует предыдущий COMPLETE;
-- terminal FAILED fail-closed блокирует admission до следующего COMPLETE;
-- StrategySignal / EntryExecutionRequest TTL остаются временными контрактами;
-- current R1 market/entry/exit/economic policy и MICRO_LIVE symbol/stake scope
-  этой ревизией не расширяются.
-
-ARCH владеет atomic admission/generation invariant, TRADING_CONTOUR — его
-торговым применением, GLOSSARY — термином AccountStateGeneration. Эта ревизия
-не меняет active document topology, mandatory pre-read или Project Source set,
-поэтому README / AGENTS / Project Instructions topology update не требуется.
-# 23. PAPER / REAL execution-mode parity revision — OWNER DECISION 2026-10-06
-
-Owner-approved architecture revision establishes:
-- one active Strategy/Entry/Exit trading semantics for PAPER and REAL;
-- `StrategyActivation` is independent from real execution permission;
-- exactly one execution environment per `strategy_attempt`: PAPER XOR REAL;
-- no silent PAPER fallback after blocked REAL admission;
-- mode-neutral `EntryExecutionIntent` before adapter selection;
-- one exact ExitPlan / Universal Exit decision semantics for both environments;
-- mandatory `PAPER_REAL_DECISION_PARITY=PASS` before real arm.
-
-Synchronized current documents:
-- ARCH — execution-mode ownership and XOR invariant;
-- TRADING_CONTOUR — execution-mode flow and LIVE-arm parity gate;
-- GLOSSARY — canonical execution-mode/intent/parity terms;
-- MAP — current implementation gap, capability matrix and staged status;
-- README / AGENTS / Project Instructions template — bootstrap pointer kept in
-  sync per documentation maintenance rule.
-
-No current document is added/removed, no path/routing/base-pre-read changes,
-Project Source remains 11 files. This revision changes architecture canon only;
-implementation/deploy/runtime verification are separate later stages.
-
-# 24. Durable Universal Entry observer fault revision — 2026-10-06
-
-OWNER DECISION / implementation scope:
-- status.json остаётся только current liveness snapshot и не является durable error history;
-- caught Universal Entry observer runtime exception до retry обязан durable фиксироваться в existing runtime.lifecycle_faults;
-- canonical fault token owner — CRIPTA_GLOSSARY_RU*.md: UNIVERSAL_ENTRY_OBSERVER_RUNTIME_ERROR;
-- повтор одного exact fault агрегируется через stable fault identity, occurrence_count и last_seen_at;
-- следующий успешный observer epoch/restart не имеет права молча resolve fault;
-- failure durable persistence запрещает продолжать normal retry-loop;
-- fault сам по себе не создаёт Entry/Exit/Exchange mutation.
-- Stage 6B implementation scope: Dashboard получает global RED unresolved-fault banner на любой вкладке, durable-fault read-model принудительно переводит health в RED, а authenticated operator/owner может выполнить только explicit OPEN -> RESOLVED для UNIVERSAL_ENTRY_OBSERVER_RUNTIME_ERROR с обязательной причиной; торговые mutation права этим не добавляются.
-
-Synchronized current documents:
-- GLOSSARY — exact operational-fault token and semantics;
-- OBSERVATION_ANALYTICS — status-vs-durable-fault monitoring contract;
-- INDEX — revision ownership and documentation-gate record.
-
-No current document is added/removed, no path/routing/base-pre-read changes,
-Project Source remains 11 files. README / AGENTS / Project Instructions update
-не требуется. Trading Strategy/Entry/Exit semantics не меняются.
-
-# 25. Stage 7 parity closure / documentation reconciliation — 2026-10-07
-
-CHECKED HERE after Stage 7A/7B stabilization:
-
-- `CURRENT_PROJECT_MAP §26` stale Stage 4 implementation status is reconciled
-  without changing Strategy/Entry/Exit trading semantics;
-- historical checkpoint `7a37b197...` remains explicitly historical;
-- current pre-publication checkpoint `d6769ea...` records
-  `IMPLEMENTED=YES / DEPLOYED=YES / RUNTIME_*_VERIFIED=YES /
-  PAPER_REAL_DECISION_PARITY=PASS`;
-- current evidence records shared mode-neutral Entry intent, one Universal Exit
-  decision semantics, common reverse intent, restart continuity and live PAPER
-  causal ExitDecision updates;
-- absence of a live opposite-entry forced flip during Stage 7B soak is preserved
-  as an evidence boundary rather than silently promoted to runtime occurrence;
-- `PAPER_REAL_DECISION_PARITY=PASS` is explicitly separated from the full
-  `TRADING_CONTOUR §4.7` LIVE-arm readiness checklist.
-
-No current document is added or removed. Paths, mandatory pre-read, routing,
-Project Source set and UI bootstrap text are unchanged, so README / AGENTS /
-Project Instructions template update is not required.
-
-This revision is documentation/status reconciliation only. Any subsequent
-MICRO_LIVE re-arm is a separate operational action requiring fresh complete
-readiness evidence and explicit owner approval.
-
-# 26. Stage 7D post-arm consumer stabilization / runtime checkpoint — 2026-10-07
-
-CHECKED HERE:
-- production finding после первого Stage 7C arm: REAL Entry consumer повторно
-  применял expiring pre-arm LIVE evidence к уже ACTIVE release-bound session и
-  после 90 секунд отменил 3 APT REAL `EntryExecutionRequest` до Exchange mutation;
-- fail-closed safety сработала: PAPER fallback, trade command, fill, position,
-  pending order и open lifecycle fault не возникли;
-- implementation commit
-  `bf3e31fdbb9a3b930518ee62dfa612454284d851` устраняет только post-arm
-  re-evaluation expiring pre-arm evidence в Entry consumer;
-- exact active session и per-request operational safety/admission checks
-  сохранены;
-- scoped suite `107 passed / 12 skipped`, Ruff PASS,
-  `NEW_TEST_FAILURES=0`, `NEW_MYPY_DIAGNOSTICS=0`;
-- exact verified release deployed, затем отдельно owner-approved прежний R1
-  cohort повторно armed: 5 Strategy, 5 execution permissions, 5 active sessions,
-  10 USDT/Strategy, leverage 1x;
-- после фактического expiry всех TTL-bound pre-arm rows loaded consumer остаётся
-  ready 5/5, observer показывает `REAL_SELECTED=5 / REAL_READY=5 / MATCH=True`;
-- первый естественный post-fix REAL Entry/fill/protection/exit cycle на этом
-  checkpoint ещё не произошёл и не объявляется RUNTIME BEHAVIOR VERIFIED.
-
-Documentation ownership:
-- `CURRENT_PROJECT_MAP §26.3` владеет dated operational evidence этого repair;
-- ARCH/TRADING/GLOSSARY не меняются: Stage 7D исправляет implementation
-  divergence с уже действующим pre-arm/session + per-entry safety contract;
-- topology, paths, mandatory pre-read, routing и Project Source set не
-  меняются, поэтому README / AGENTS / Project Instructions template update не
-  требуется.
-
-Publication semantics: этот documentation commit изменит
-`REMOTE_HEAD/SOURCE_HEAD`, но не application `INSTALLED_COMMIT/LOADED_COMMIT`;
-MAP фиксирует pre-publication application checkpoint отдельно по INDEX §17.5.
-
-# 27. R1 Entry-time opposite-inner protection clarification — OWNER DECISION 2026-10-07
-
-Owner clarified the existing R1 safety intent and approved a new immutable R1
-Strategy version `1.1-micro-live` rather than mutating
-`1.0-micro-live` in place.
-
-Canonical result:
-- initial catastrophic SL remains `-10.0%`;
-- initial TP is mandatory at Entry and is an exact price, not a percentage;
-- LONG initial TP = current 5m L5-3 `resistance_bottom`;
-- SHORT initial TP = current 5m L5-3 `support_top`;
-- causal reference = `fact.r1_opposite_inner_target`;
-- both SL and TP must be Exchange-resident from opening-order submission so
-  server/network loss after fill does not leave the position without the
-  Strategy-owned emergency exit envelope;
-- post-Entry dynamic TP replacement remains owned by Universal Exit;
-- immutable Strategy history is preserved by a new R1 Strategy version.
-
-Document ownership:
-- exact trading contract: `TRADING_CONTOUR` Protection and activation boundary;
-- term semantics: `CRIPTA_GLOSSARY`;
-- implementation/runtime status: `CURRENT_PROJECT_MAP`;
-- INDEX records the revision only.
-
-No current document is added/removed. Paths, mandatory pre-read, routing and
-Project Source file count remain unchanged. README / AGENTS / Project
-Instructions/bootstrap are synchronized with the new current R1 protection
-pointer in this documentation cycle.
-
-
-# 28. R1 causal Entry-cancellation audit + current checkpoint — 2026-10-07
-
-Current documentation cycle records:
-- R1 `1.1-micro-live` first natural REAL order reached Bybit with both
-  Exchange-side initial SL `-10%` and price-based opposite-inner TP;
-- the order was cancelled with zero fill because
-  `R1_EXACT_ENTRY_LEVEL_CHANGED`, not because of numeric TTL;
-- legacy `LIMIT_TTL_CANCEL_CONFIRMED_ZERO_FILL` audit wording is replaced for
-  new events by `ENTRY_CANCEL_CONFIRMED_ZERO_FILL:<actual cause>`;
-- historical rows remain immutable;
-- full REAL fill/protection/Exit cycle is still not behavior-verified.
-
-Synchronized current documents:
-- TRADING_CONTOUR — causal cancellation/audit requirement;
-- CURRENT_PROJECT_MAP — dated R1 re-arm/order evidence and stabilization state;
-- DOCUMENTATION_INDEX — this revision record.
-
-No current document, path, mandatory pre-read, routing or Project Source set
-changes. Therefore README / AGENTS / Project Instructions/bootstrap topology
-does not require another content revision in this cycle.
-
-Project Source remains exactly the 11 current `docs/` files. After publication,
-the owner should replace the Project Source copies from the exact current
-GitHub `main`; GitHub remains authority until that manual UI synchronization is
-confirmed.
-
-
-# 29. Final Project Source synchronization checkpoint — 2026-10-07
-
-This documentation cycle closes the R1 cancellation-audit stabilization record
-and prepares one exact 11-file Project Source bundle.
-
-Current document versions after this cycle:
-
-```text
-CHATGPT_INTERACTION_RULES_RU      1.9
-CRIPTA_ASSISTANT_WORK_RULES_RU    3.5
-CRIPTA_ARCHITECTURE_RULES_RU      2.7
-DOCUMENTATION_INDEX_RU            3.16
-CRIPTA_GLOSSARY_RU                3.0
-CURRENT_PROJECT_MAP_RU            12.1
-SECURITY                          1.3
-TRADING_CONTOUR_RU                2.6
-OBSERVATION_ANALYTICS_RU          1.8
-DEVELOPMENT_RELEASE_RULES_RU      1.9
-RESEARCH_COMPUTE_RULES_RU         2.1
-```
-
-Changes in this final documentation reconciliation:
-- GLOSSARY defines `ENTRY_CANCEL_CONFIRMED_ZERO_FILL:<actual cause>` as an
-  audit/release reason and preserves `REQUEST_CANCELLED` as the request state;
-- MAP records the deployed `cb364c...` repair, post-deploy DISARMED safety
-  snapshot and still-open full REAL fill/protection/Exit behavior verification;
-- INDEX records the exact Project Source version set.
-
-No current document/path, mandatory pre-read, routing, root bootstrap or Project
-Source membership changed. Therefore README, AGENTS and Project Instructions
-template require no new topology revision in this cycle.
-
-Project Source manual synchronization rule:
-replace all 11 existing Project Source documents from the same final GitHub
-`main` snapshot; do not mix old and new individual copies. GitHub
-`PH1119057/cripta:main` remains authority until the owner confirms the UI
-upload.
-
-
-# 30. Bybit time-calibration + operational audible alert cycle — 2026-10-07
-
-OWNER DECISION closes the recurring class of host/Bybit timestamp incidents by
-making fresh Bybit Time Calibration the signed mutation time authority while
-preserving fail-closed transport semantics and the no-retry mutating POST
-contract.
-
-Current docs revised in this cycle:
-- ARCHITECTURE 2.8 — exchange-time calibrated authenticated transport and exact
-  pre-mutation vs ambiguous mutation boundary;
-- GLOSSARY 3.1 — Bybit Time Calibration,
-  `PRE_MUTATION_SAFETY_BLOCK`, `EXCHANGE_MUTATION_BARRIER`, operational
-  audible alert;
-- OBSERVATION_ANALYTICS 1.9 — one audible alarm for gate `OPEN -> OFF` and
-  newly observed CRITICAL lifecycle fault;
-- CURRENT_PROJECT_MAP 12.2 — dated incident evidence and repair scope;
-- DOCUMENTATION_INDEX 3.17 — this revision record.
-
-Current Project Source version set after this documentation cycle:
-
-```text
-CHATGPT_INTERACTION_RULES_RU      1.9
-CRIPTA_ASSISTANT_WORK_RULES_RU    3.5
-CRIPTA_ARCHITECTURE_RULES_RU      2.8
-DOCUMENTATION_INDEX_RU            3.17
-CRIPTA_GLOSSARY_RU                3.1
-CURRENT_PROJECT_MAP_RU            12.2
-SECURITY                          1.3
-TRADING_CONTOUR_RU                2.6
-OBSERVATION_ANALYTICS_RU          1.9
-DEVELOPMENT_RELEASE_RULES_RU      1.9
-RESEARCH_COMPUTE_RULES_RU         2.1
-```
-
-Document set, paths, mandatory pre-read, routing and Project Source count remain
-unchanged. Therefore README / AGENTS / Project Instructions/bootstrap topology
-does not require a revision in this cycle.
-
-# 31. Bybit time-calibration deployment verification + safety-observer packaging repair — 2026-10-07
-
-Post-publication/runtime verification of the time-calibration cycle found one
-implementation packaging defect: `cripta-safety-observer.service` executes the
-safety observer directly without application `PYTHONPATH`, so the shared
-`bybit_workbench.exchange.bybit.time_calibration` import failed after the first
-deployment. The repair is implementation-only and does not change the canonical
-Bybit Time Calibration or operational alarm semantics established in cycle 30.
-
-Current documentation changes in this repair cycle:
-- CURRENT_PROJECT_MAP 12.3 — records deployed calibration/alarm evidence, exact
-  false-ambiguity cleanup, the safety-observer import finding and final
-  DISARMED runtime state;
-- DOCUMENTATION_INDEX 3.18 — records this maintenance cycle and current Project
-  Source version set.
-
-Current Project Source version set after this cycle:
-
-```text
-CHATGPT_INTERACTION_RULES_RU      1.9
-CRIPTA_ASSISTANT_WORK_RULES_RU    3.5
-CRIPTA_ARCHITECTURE_RULES_RU      2.8
-DOCUMENTATION_INDEX_RU            3.18
-CRIPTA_GLOSSARY_RU                3.1
-CURRENT_PROJECT_MAP_RU            12.3
-SECURITY                          1.3
-TRADING_CONTOUR_RU                2.6
-OBSERVATION_ANALYTICS_RU          1.9
-DEVELOPMENT_RELEASE_RULES_RU      1.9
-RESEARCH_COMPUTE_RULES_RU         2.1
-```
-
-No current document/path, mandatory pre-read, routing or Project Source
-membership changed. README / AGENTS / Project Instructions/bootstrap topology
-therefore requires no revision in this cycle.
-
-# 32. R1 terminal Entry cancellation lifecycle implementation sync — 2026-10-08
-
-This maintenance cycle records an implementation repair; it does not change
-Strategy/Entry/Exit trading policy or token ownership.
-
-Current documentation changes:
-- CURRENT_PROJECT_MAP 12.4 — records the ARBUSDT PostOnly zero-fill stale-slot
-  incident, the notification/storage mismatch, implementation repair, exact test
-  evidence and the pre-publication DISARMED checkpoint;
-- DOCUMENTATION_INDEX 3.19 — records this maintenance cycle and current Project
-  Source version set.
-
-Current Project Source version set after this cycle:
-```text
-CHATGPT_INTERACTION_RULES_RU      1.9
-CRIPTA_ASSISTANT_WORK_RULES_RU    3.5
-CRIPTA_ARCHITECTURE_RULES_RU      2.8
-DOCUMENTATION_INDEX_RU            3.19
-CRIPTA_GLOSSARY_RU                3.1
-CURRENT_PROJECT_MAP_RU            12.4
-SECURITY                          1.3
-TRADING_CONTOUR_RU                2.6
-OBSERVATION_ANALYTICS_RU          1.9
-DEVELOPMENT_RELEASE_RULES_RU      1.9
-RESEARCH_COMPUTE_RULES_RU         2.1
-```
-
-No current document/path, mandatory pre-read, routed reading or Project Source
-membership changed. Therefore README / AGENTS / Project Instructions bootstrap
-topology requires no revision in this cycle.
-
-
-# 33. R1 false Entry cancellation implementation maintenance — 2026-10-08
-
-Owner-requested stabilization of current R1 implementation, not a Strategy
-policy/version revision. `CURRENT_PROJECT_MAP_RU.md` 12.5 §33 records exact
-INJUSDT forensic evidence, causal ATR200 history-parity repair, durable
-cancel-intent reconciliation, isolated tests and deliberately un-deployed
-safety status.
-
-Current-doc version set for this isolated documentation changeset:
-
-```text
-CHATGPT_INTERACTION_RULES_RU      1.9
-CRIPTA_ASSISTANT_WORK_RULES_RU    3.5
-CRIPTA_ARCHITECTURE_RULES_RU      2.8
-DOCUMENTATION_INDEX_RU            3.20
-CRIPTA_GLOSSARY_RU                3.1
-CURRENT_PROJECT_MAP_RU            12.5
-SECURITY                          1.3
-TRADING_CONTOUR_RU                2.6
-OBSERVATION_ANALYTICS_RU          1.9
-DEVELOPMENT_RELEASE_RULES_RU      1.9
-RESEARCH_COMPUTE_RULES_RU         2.1
-```
-
-The 11 current documents, paths, mandatory base pre-read and routed pre-read
-are unchanged. Root README / AGENTS and Project Instructions do not require
-topology or bootstrap changes in this maintenance cycle. This branch has not
-been merged to authoritative GitHub `main`, and no deploy/runtime rights
-follow from this documentation.
-
-
-## 33.1 R1 structural pending Entry restoration — OWNER DECISION 2026-10-08
-
-TradingContour §1.10 / §1.10.2 уточнены: исходная структура L5-3,
-а не изменение ATR200-only вычисленной внутренней границы, определяет
-действительность resting R1 PostOnly Entry. Исправление Observer counterfactual
-capture timestamp не меняет Strategy policy. Production installer / LIVE-arm
-contracts остаются обязательными; открытые Exchange позиции и pending runtime
-commands не могут обходиться как якобы несвязанные с runtime.
-
-
-## 33.2 Release installation separated from trading inventory — 2026-10-08
-
-Owner decision: positions/orders/queued trading commands no longer gate install.
-DEVELOPMENT_RELEASE §44 owns the canonical release procedure; installer
-preserves trading controls and observes Exchange-to-DB reconciliation via
-private runtime. This changes release responsibility, not Strategy Entry/Exit.
-
-## 33.3 Exchange-authoritative routine restart recovery — OWNER DECISION 2026-10-08
-
-ARCH §46, TRADING_CONTOUR §6, GLOSSARY §31 and DEVELOPMENT_RELEASE §45 jointly define the new recovery objective: full account-specific Exchange snapshots, paginated order and execution retrieval, idempotent lifecycle reconstruction and scoped historical uncertainty. This decision does not authorize guessing exit P&L or repeating mutating Exchange requests. Implementation/test/deploy status must remain separate from canon.
-
-## 33.4 Closed-trade reporting canonical owner (2026-10-08)
-
-`CRIPTA_ARCHITECTURE_RULES_RU_V1.md §47` is the single canonical owner of operator closed-trade inclusion, provenance, deduplication, Strategy attribution isolation and closing notifications. `TRADING_CONTOUR`, `OBSERVATION_ANALYTICS` and Dashboard/runtime implementation must reference this boundary, not maintain independent versions of inclusion policy. Reporting-only revisions do not assign Strategy ownership and must not change Entry/Exit/Execution behavior.
-
-## 33.5 Release-bound REAL Entry safety / persistent operator CRITICAL (2026-10-09)
-
-OWNER DECISION: `DEVELOPMENT_RELEASE_RULES_RU.md §46` owns the release-transition
-Entry-admission and operator alert contract. `§44` installer independence
-remains unchanged: open Exchange positions/orders, pending commands and
-pre-existing protection/Exit cannot block deploy. A separate control plane
-inhibits only *new REAL Entry* across application release changes and requires
-new exact-release owner arm. Incompatible LIVE-arm readiness while mainnet
-appears enabled must produce durable CRITICAL plus red top-of-screen Dashboard
-banner, independent of audio and active trading signals. See current forensic
-checkpoint `CURRENT_PROJECT_MAP_RU.md §33.3`. Canon decision is not an
-implementation/deploy/runtime verification claim.
-
-## 33.6 Non-flat R1 re-arm decision — 2026-10-09
-
-OWNER DECISION: TRADING_CONTOUR §4.10 is the canonical owner of the distinction
-between initial Entry admission and release re-arm with existing protected
-positions/orders. The previous R1 PREARM flat-account rejection is invalid
-for NEW Entry authorization; retain all fresh connectivity, reconciliation,
-account/capital, strategy/version, position mode, physical-slot, protection and
-per-entry risk checks. This does not authorize closing current positions,
-automatic re-arm, or bypass of actual execution/Exit safety faults.
-
-## 33.7 R1 dynamic Exit structural TP + exchange tick — 2026-10-09
-
-OWNER DECISION: TRADING_CONTOUR §4.11 is the canonical owner of R1 L5-3
-dynamic TP update eligibility, retention of opposite INNER ATR200 boundary,
-and separate Exchange-normalized TP execution. ATR-only variations cannot
-retrigger TP; actual opposite range-extremum changes (including rolling candle
-outfall) must trigger reevaluation. Bybit instrument steps are authoritative;
-source geometry stays exact. Implementation is separately tested/deployed,
-and no automatic LIVE arm follows release.
-
-
+Timestamp, structural lifetime, restart recovery, release-bound arm and dynamic
+Exit checkpoints remain in Git history. R1 is retired; no current arm or runtime
+claim follows from this registry.
 # 34. Owner/operator break-even semantics — 2026-10-11
 
 OWNER DECISION 2026-10-11:
@@ -1607,106 +1031,25 @@ requires no topology update. No canonical new-entry authorization, Exchange
 mutation or production deployment is performed by this documentation update.
 
 
-# 41. R1 Strategy identity and EntryPlan monitoring correction — OWNER DECISION 2026-10-21
+# 41. R1 Strategy identity / EntryPlan monitoring — historical registry
 
-R1 is one StrategyCard/StrategyActivation serving five configured coins and
-both directions, with one authorized TradingAccount. The Materializer persists
-one whole-Strategy EntryPlan, whose five instrument × two direction monitoring
-lanes are displayed by the Dashboard with the underlying EntryPlan fingerprint.
-Previously stored per-symbol R1 Strategies remain historical exact-lineage
-records and must not be silently reparented. See TRADING_CONTOUR §7.5 for
-specific R1 ownership and transition; ARCH §49.3/§49.6 and
-TRADING_CONTOUR §7.3.1 for generalized account/Strategy bindings.
+The owner decision and correction evidence remain in Git history. R1 is retired;
+current identity/activation contracts belong to ARCH and TRADING_CONTOUR.
+# 42. R1 single-Strategy migration — historical registry
 
-Source construction and read-only monitor correction do not constitute
-activation migration, LIVE readiness, new Entry authorization or deploy.
-CURRENT_PROJECT_MAP records the source/test/production boundary. Active docs,
-mandatory pre-read, routing, Project Source file count, and README/AGENTS
-bootstrap entrypoints are unchanged.
+R1 migration/runtime receipts remain in Git history; R1 is retired.
+# 43. Observer bounded REST recovery — historical registry
 
+Dated production checkpoint remains in Git history. Current recovery owner is the
+active ARCH/TRADING/DEVELOPMENT_RELEASE contract.
+# 44. Historical Observer fault resolution registry
 
-# 42. R1 single Strategy / five-symbol production migration — runtime checkpoint 2026-10-21
+The resolution receipt remains in Git history and does not suppress current
+faults or establish current health.
+# 45. R1 unified MICRO_LIVE envelope — historical registry
 
-CURRENT_PROJECT_MAP 12.26 records the dated operator-approved and verified
-production change: old five per-symbol R1 activations retired for **new Entry**,
-new immutable R1 StrategyCard/StrategyActivation, whole-plan EntryPlan/ExitPlan
-for five instruments and two directions, ten EntryPlan monitoring rows, and
-one ACTIVE dedicated TradingAccount StrategyExecutionBinding. The historical
-28 PAPER positions and 48 PAPER orders retained their original exact lineage
-hashes; all REAL permissions and mainnet gate stayed OFF, no OWNER ARM.
-
-GitHub PR #132 (EntryPlan monitor), #133 (unified R1 source and guarded
-transition), #135 (physical claim/command schema fix) and #136 (smallint
-mainnet gate binding SQL fix) are the related implementation evidence.
-MAP owns exact deployment job IDs, commit identities, DB verification,
-source/loaded distinction, failures and recovery QC. TRADING_CONTOUR §7.5
-remains the canonical R1 owner/model specification, not this index.
-The new document section does not change source-file cardinality,
-mandatory pre-read, routing, README/AGENTS/bootstrap or UI capacity.
-Application real trading/Exit takeover and unrelated Observer continuity
-issues are NOT declared verified by a flat-account DB migration.
-
-
-# 43. Observer bounded REST trade-audit recovery production checkpoint — 2026-10-21
-
-Owner-requested stabilization of the publicTrade REST continuity auditor:
-truncated HTTP response body and disconnected transport are now retryable
-only inside the preexisting two-attempt / four-second budget. There is no
-invented trade/OI replay and no relaxation of fail-closed causality.
-GitHub PR #138, all relevant CI PASS, deployment job
-`job_0a149834e6e2` exit_code=0, release
-`aef533b154945e0b2871571796a75848c3f77ebd` loaded and observed
-RUNNING with exact monitor lineage, 1 Strategy, 1 EntryPlan and 10 lanes.
-CURRENT_PROJECT_MAP 12.27 is the dated source/result/QC reference,
-including the first aborted exact-commit install attempt, rollback backup,
-runtime identity, and unresolved historical fault evidence.
-OBS §4 preserves operator-owned explicit resolution; do not auto-clear
-five remaining historical Observer faults merely because the new observer
-runs. No current Project Source count, canonical routing or bootstrap
-topology change was introduced by this checkpoint.
-
-
-# 44. Explicit historical Observer fault resolution — 2026-10-21
-
-CURRENT_PROJECT_MAP 12.28 contains the exact date, five fault IDs, original
-historic OI/publicTrade missing-data evidence, guarded actor/DB transaction,
-operator-approved audit fields, and post-commit QC. Five stale
-`UNIVERSAL_ENTRY_OBSERVER_RUNTIME_ERROR` incidents are resolved by an
-explicit owner-scoped operation, **not** by automatic success refresh.
-Original slot OI and DOTUSDT 3 publicTrade execIds remain NOT_RECOVERED;
-historical epochs remain NOT_COMPARABLE and cannot be silently backfilled.
-Post-state: observer fault OPEN=0, lifecycle fault OPEN=0, release-arm
-incident OPEN=0, observer RUNNING on loaded `aef533b...` with R1 one
-EntryPlan/ten lanes. Mainnet=0; no execution permissions or owner arm.
-
-Canonical owner: OBS §4 for explicit operator resolution and durable audit;
-Dashboard `resolve_observer_runtime_fault()` is the reused implementation;
-DEVELOPMENT_RELEASE §§5.1, 13, 19.5–19.6 for actor, DB privileges and
-upstream tool-security classifications. This is a dated operational checkpoint,
-not an architecture/trading-policy change. No changes to current Source count,
-paths, mandatory pre-read, routing or README/AGENTS bootstrap topology.
-
-
-# 45. Owner-approved R1 unified MICRO_LIVE envelope — 2026-10-21
-
-The owner approved the financial envelope for **one** `r1_five_symbols`
-Strategy on five coins in ONE_WAY mode: 10 USDT per open position,
-1x leverage, total concurrent committed Strategy exposure/reservations
-at most 50 USDT, and an Exchange-confirmed -10% catastrophic SL.
-TC §7.5.1 is the current canonical policy; the five historically
-independent R1 Strategy authorizations and earlier scope-limited
-critical-delivery waiver do not carry over. This decision does not
-authorize mainnet opening or a new LIVE-arm.
-
-MAP 12.29 captures independent read-only technical findings, exact
-source/installed identity and outstanding pre-arm implementation gaps.
-Required order: canonical decision -> implementation/immutable version
-as required -> tests/shadow/equivalence -> technical pre-arm
--> separate explicit owner LIVE-arm. Current historical source/branch
-CI must not be reported as a deployed real execution path.
-The document topology, mandatory pre-read, routing, Source count and
-README/AGENTS/bootstrap paths are unchanged.
-
+The former exact financial envelope and arm checkpoint are historical after R1
+retirement. They grant no current Strategy, account or LIVE authority.
 # 46. История исследований в карточке монеты — OWNER DECISION 2026-10-21
 
 Владелец утвердил обязательную долговечную, **поинструментную** регистрацию каждого research result и его показ в справочнике монет: (a) краткая сводка с результатами и статусом, (b) история отдельных исследований по дате/времени. Запись должна содержать exact UTC period, идентичность инструмента, versioned Entry/Exit/protection и параметры стратегии (включая медиану/допуск и RAW TP при применимости), counts, положительные/отрицательные денежные итоги **после комиссий**, TP+/TP−, protected stops+/−, catastrophic hard stops и realized net P&L, nominals/fee model, QC/OOS/provenance. Хранение compact result обязательно **независимо от удаления больших исходных файлов**; при утрате источников воспроизводимость отмечается ограниченной.
@@ -1715,29 +1058,20 @@ Canonical ownership: ARCH §48, §51 — storage/data owner и read-only consume
 
 Documentation gate: нынешние 11 current Source docs, файлы/пути, pre-read и routed reading, root README/AGENTS и Project Instructions/bootstrap **не меняются**; разделы только добавлены, старые номера не сдвигаются. Эта ревизия не содержит Python/SQL/runtime mutation, не создаёт PostgreSQL schema и не является deploy или LIVE-arm. Physical writer/storage/API/UI implementation и backfill older history — последующий отдельный разрешённый цикл.
 
-# 47. Unified R1 50 USDT capital admission runtime checkpoint — 2026-10-21
+# 47. Unified R1 capital admission — historical registry
 
-CURRENT_PROJECT_MAP 12.30 records the owner-approved TC §7.5.1
-10 USDT per position/50 USDT concurrent per-Strategy financial envelope,
-and the implemented independent transactional reservation check.
-PR #143 and disposable PostgreSQL/Windows/Linux CI PASS; production
-installer job `job_59273361c998` loaded `c17e0e2...` with
-`DEPLOY_EXACT_VERIFIED_COMMIT=PASS`, services liveness and Observer
-RUNNING one Strategy/one EntryPlan/10 lanes. Mainnet=0, execution
-permissions OFF, no OWNER ARM or Exchange order. MAP distinguishes
-CI-proven 50-USDT concurrency from NOT CHECKED HERE real-order execution
-and preserves exact rollback path, loaded/source identity and role isolation.
-No change to Source count, mandatory pre-read, routing or README/AGENTS.
-
+Dated capital/runtime evidence remains in Git history; R1 is retired and this
+checkpoint grants no current financial authority.
 # 48. Single Git-versioned JSON owner of coin research history — OWNER DECISION 2026-10-21
 
 Following INDEX §46 and review PR #145, owner explicitly approved **Git-versioned JSON** as the one durable source of compact per-coin research records. Exact canonical store: `operations/dashboard/instrument_research_catalog.json` committed to GitHub `PH1119057/cripta:main`. Dashboard API/UI consumes its installed release snapshot read-only; no PostgreSQL mirror/second writer. Branch-only candidate records are not registered. Per-record exact MarketSource/InstrumentIdentity, separate scenarios/periods, gross+net after fees, hard-stops, OOS/leakage flag, provenance, hashes, identity and correction history must be preserved. Replace prior ARCH §51 undecided-storage wording with this OWNER DECISION; detailed record and registration gate are RESEARCH_COMPUTE §23. This does not turn historic research into Strategy/LIVE policy.
 
 A normal source commit/branch CI is not deploy. Each implementation requires Git review/CI, exact commit release, backup/rollback and read-only runtime test. Compact JSON must have independent verified backup/restore before heavy archive purge; otherwise IRREPLACEABLE_DATA retention gate remains open. State of physical system/API and deployment is tracked in MAP. No current-doc file-set, path for mandatory pre-read, Source count, README/AGENTS/Instruction routing changed.
 
-# 49. Git coin research catalogue source checkpoint — 2026-10-21
+# 49. Git coin research catalogue — historical source registry
 
-Per owner storage decision INDEX §48, source PR #147 merged the sole Git JSON research store and read-only Dashboard API/card into GitHub main, exact merge commit e0058ef8bb758c531ad2afa929c4fc665dbde1ea. Seven PR CI workflows PASS and 30 per-coin results recorded. MAP provides exact source/status and limitations. Git source registered; Dashboard runtime NOT DEPLOYED / NOT VERIFIED HERE. OpenAI upstream security blocked server preflight; no bypass, installer or runtime restart. Independent backup/restore and full authenticated release verification remain required before purge or operational-completion claim. Source set, mandatory pre-read, routing, README/AGENTS/Instructions and trading LIVE settings unchanged.
+Current catalogue ownership belongs to RESEARCH_COMPUTE; the dated source hash
+and validation receipt remain in Git history.
 # 50. Isolation of research / docs / core Git workstreams — OWNER DECISION 2026-10-22
 
 Owner approved three scoped parallel workstreams **inside the existing single repository**, without changing the sole GitHub `PH1119057/cripta:main` authority: `research/*`, `docs/*`, `core/*`. Coordinated `cross/*` changes require an independent explicit owner decision and protected GitHub review. Owner of branch/path/merge scope is DEVELOPMENT_RELEASE §50; research writer/run/ledger-specific requirements belong only to RESEARCH_COMPUTE §17/§23/§24. Same-file docs changes must be serialized by an editorial integrator; branches alone do not eliminate textual conflicts.
@@ -1944,12 +1278,10 @@ current exposure from an old close row and does not fabricate historical facts.
 Active 11-document bundle, paths/pre-read/routing unchanged; bootstrap files
 and Project Instructions therefore remain unchanged.
 
-## 65. Trading contour / single modal ARM audit — 2026-11-05
-TC §4.15 supersedes the two-button UX of §4.14; ARCH §57 owns capability matrix;
-OBS §7.8 owns ordinary account refusal and separate audio; DEV §55 owns verification;
-MAP trailing 2026-11-05 forensic checkpoint records the remaining raw CRITICAL veto.
-Current document set, paths and mandatory reading are unchanged.
+## 65. Single-modal ARM registry
 
+Current owners: TRADING_CONTOUR §4.15, ARCH §57, OBS §7.8 and DEV §55.
+Dated forensic detail remains in Git history.
 ## 66. Gateway-ready release — OWNER DECISION 2026-11-05
 
 ARCH §58 owns preserved-source correction/finality/retry capability matrix;
@@ -1959,19 +1291,15 @@ migration/testing/release; MAP records dated independent production evidence.
 Current bundle remains11; routing/mandatory pre-read unchanged. No bootstrap
 change or new Project Source file. Approval is not deployed readiness.
 
-## 67. Resolved REAL mutation latch recovery — 2026-11-05
+## 67. Resolved REAL mutation latch recovery registry
 
-TC §4.17 owns authenticated recovery after exact confirmed position close;
-ARCH §59 contains BEFORE/AFTER preservation matrix; DEV §57 owns least-privilege
-SQL/audit/testing/release. This implements normal recovery and CLOSED-history
-isolation; no automatic ARM or Exchange mutation. Current11-doc set/routing and
-bootstrap unchanged. Owner requested repair, independently confirmed DOT close
-and original/closing execution IDs are the concrete motivating checkpoint.
+Current owners: TRADING_CONTOUR §4.17, ARCH §59 and DEV §57. Recovery never
+implies automatic ARM or invented Exchange history.
+## 68. P90L90 maker Entry/Exit research registry
 
-## 68. P90L90 maker-entry/maker-exit research checkpoint — OWNER DECISION 2026-11-05
-
-`RESEARCH_COMPUTE_RULES_RU.md §22.3` preserves the 90-day evidence and explicit source/result SHA256 for P90L90 maker Entry 0.05% sensitivity (PR #453) and the 441 frozen TRAIL035 stop maker-touch/fallback sensitivity (PR #456). The best 5-second exit-only proxy gives `+1.450919986698 USDT` vs the historical `+14.087200729269 USDT` 5-coin shared SECOND48 control (+10.3% **optimistic model-only**). This is a positive research lead for future separate Strategy Candidate exploration of passive resting maker TP and self-managed 5m-candle trailing, **not an approved or tested 5m-trailing system**, not independently validated real maker fills, not a new immutable StrategyCard or a change to `TRADING_CONTOUR §7.6.3/§7.6.5`. History preserves actual source scripts, native-trade QC, limitations, and follow-up full causal replay/independent QC/OOS gates. Current Source bundle=11; paths, base/routed pre-read and root README/AGENTS/Project Instructions are unchanged. No service/runtime/DB/Exchange/LIVE mutation.
-
+Exact results, hashes, limitations and follow-up gates belong to
+RESEARCH_COMPUTE §22.3. They remain research-only and grant no Strategy,
+runtime, DB, Exchange or LIVE authority.
 ## 69. PostgreSQL-first Observer / scoped Entry-Exit recovery — OWNER DECISION 2026-11-07 (Issue #470)
 
 - **ARCH §60 — canonical owner** структуры потребителей, физической
