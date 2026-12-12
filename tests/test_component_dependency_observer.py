@@ -1485,7 +1485,9 @@ def test_running_successor_import_requires_directed_child_entrypoints(monkeypatc
     )
     with pytest.raises(ImportError, match="DirectedCursorTransfer"):
         exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
-    for name in ("DirectedCursorTransfer", "transfer_directed_cursors", "reconcile_directed_cursors"):
+    for name in (
+        "DirectedCursorTransfer", "transfer_directed_cursors", "reconcile_directed_cursors",
+    ):
         setattr(resume, name, lambda *args: None)
     exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
     resume.__file__ = str(root / "foreign.py")
