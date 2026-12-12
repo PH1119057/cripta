@@ -1150,24 +1150,28 @@ def test_registry_observation_selector_is_fixed_and_has_no_actuator(tmp_path, mo
 
 
 def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
+    import os
     from types import SimpleNamespace
     from unittest.mock import Mock
+
+    import component_registry_backfill as module
 
     raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_INVENTORY"}'
     names = tuple("C"+str(i) for i in range(23))
     result = tuple(SimpleNamespace(component=name, processes=(1, 2) if i == 0 else (1,))
                    for i, name in enumerate(names))
     snapshot = [{"component": name} for name in names]
-    module = SimpleNamespace(inventory_digest=lambda _: "b"*64,
-                             inventory_snapshot=lambda _: snapshot)
     stage = SimpleNamespace(registered_component_scope=lambda: dict.fromkeys(names))
-    monkeypatch.setitem(sys.modules, "component_registry_backfill", module)
-    monkeypatch.setitem(sys.modules, "component_dependency_prepare", stage)
+    monkeypatch.setattr(module, "inventory_digest", lambda _: "b"*64)
+    monkeypatch.setattr(module, "inventory_snapshot", lambda _: snapshot)
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
     monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
-    monkeypatch.setattr(host, "_write", lambda path, data, *_a: path.write_bytes(data))
-    monkeypatch.setattr(host, "_syncdir", lambda _: None)
     collect = Mock(return_value=result)
-    monkeypatch.setattr(host, "_collect_registry_inventory", collect)
+    monkeypatch.setattr(module, "collect_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_: (module, stage))
+    monkeypatch.setattr(host, "_observation_layout", lambda *_: (tmp_path, None))
     lock = tmp_path / "lock"
     lock.touch()
     args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
@@ -1176,7 +1180,10 @@ def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
         host._observe_registry_inventory(raw[:-1]+b',"path":"/tmp"}', **args)
     collect.assert_not_called()
     assert host._observe_registry_inventory(raw, **args) == "COMPONENT_STATUS_OBSERVED"
-    assert collect.call_args.kwargs == {"observation_only": True}
+    assert collect.call_args.kwargs["observation_only"] is True
+    assert collect.call_args.kwargs["state_root"] == tmp_path
+    assert module._INVENTORY_ROOTS.get() == ()
+    assert not host._OBSERVATION_CLOSURE.get()
     path, = tmp_path.glob("registry-inventory-*.json")
     data = path.read_bytes()
     receipt = json.loads(data)
@@ -1188,3 +1195,88 @@ def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
         host._observe_registry_inventory(raw, **args)
     assert list(tmp_path.glob("registry-inventory-*.json")) == [path]
 
+
+
+def test_observation_closure_requires_private_root_owned_tmp(monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    legacy = Path("/legacy/component-verified-fixture")
+    closure = Path("/tmp/component-verified-fixture")
+    root = Path("/legacy")
+    assert host._component_closure_matches(legacy, root)
+    assert not host._component_closure_matches(closure, root)
+    actual_lstat = Path.lstat
+    metadata = {
+        Path("/tmp"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0, st_gid=0),
+        closure: SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0),
+    }
+
+    def lstat(path):
+        return metadata[path] if path in metadata else actual_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        assert host._component_closure_matches(closure, root)
+        assert not host._component_closure_matches(legacy, root)
+        metadata[closure].st_uid = 107
+        assert not host._component_closure_matches(closure, root)
+        metadata[closure].st_uid = 0
+        metadata[Path("/tmp")].st_mode = stat.S_IFDIR | 0o777
+        assert not host._component_closure_matches(closure, root)
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+    assert host._component_closure_matches(legacy, root)
+
+
+def test_observation_anchors_do_not_relax_strict_chain(tmp_path, monkeypatch):
+    import os
+
+    import component_registry_backfill as module
+
+    state, backup, release = (tmp_path / name for name in ("state", "backup", "release"))
+    for root in (state, backup, release):
+        root.mkdir(mode=0o700)
+    marker = release / "GATEWAY_COMPONENT_DEPLOY.json"
+    marker.write_bytes(b"verified")
+    marker.chmod(0o600)
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(state)
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        with module._pinned_inventory_roots(state, backup, release_root=release):
+            for root in (state, backup, release):
+                module._protected_chain(root)
+            assert host._read_evidence(marker) == b"verified"
+            with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+                module._protected_chain(tmp_path)
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(state)
+
+
+def test_observation_layout_rejects_foreign_roots_and_actor(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.os, "getegid", lambda: 0)
+    monkeypatch.setattr(host.pwd, "getpwnam", lambda _: SimpleNamespace(pw_uid=107, pw_gid=109))
+    monkeypatch.setattr(host.grp, "getgrnam", lambda _: SimpleNamespace(gr_gid=109))
+    state = Path("/var/lib/cripta/release-controller")
+    backup = Path("/data/cripta/script_archive/release_backups")
+    release, layout = host._observation_layout(state, backup)
+    assert release == Path("/var/lib/cripta/release")
+    assert layout[state] == layout[backup] == (0, 0, 0o700)
+    assert layout[release] == (0, 109, 0o750)
+    assert layout[state.parent] == layout[Path("/data/cripta")] == (107, 109, 0o750)
+    for args in ((state.parent, backup), (state, backup.parent)):
+        with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_ROOT_SCOPE"):
+            host._observation_layout(*args)
+    monkeypatch.setattr(host.os, "getegid", lambda: 109)
+    with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_ROOT_SCOPE"):
+        host._observation_layout(state, backup)

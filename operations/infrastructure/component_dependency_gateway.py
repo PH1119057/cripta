@@ -61,7 +61,7 @@ def read_file(path: Path, gid: int, mode: int, expected: str | None = None) -> b
     info = host._protected(path)
     need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == mode
          and info.st_size <= 8 * 1024**2, "FILE_METADATA")
-    raw = path.read_bytes()
+    raw = host._read_evidence(path, 8 * 1024**2, expected=info)
     need(expected is None or dep.digest(raw) == expected, "FILE_DIGEST")
     return raw
 
@@ -500,9 +500,9 @@ def successor_inputs(
     need(prior_plan["component"] == "GATEWAY" and prior_plan["source_commit"] == baseline
          and prior_plan["dependency_digest"] == dependency.name, "SUCCESSOR_PRIOR_SCOPE")
     journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
-    host._protected(journal)
-    need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_JOURNAL")
-    journal_raw = journal.read_bytes()
+    info = host._protected(journal)
+    need(0 < info.st_size <= 8 * 1024 * 1024, "SUCCESSOR_JOURNAL")
+    journal_raw = host._read_evidence(journal, 8 * 1024 * 1024, expected=info)
     events = [json.loads(line) for line in journal_raw.splitlines()]
     need(journal_raw.endswith(b"\n") and len(events) >= 2
          and events[0].get("phase") == "ADMISSION"
@@ -544,7 +544,7 @@ def successor_inputs(
             "restart_python_sha256": meta["python_sha256"]}
 
     def verify_prior() -> None:
-        need(journal.read_bytes() == journal_raw
+        need(host._read_evidence(journal, 8 * 1024 * 1024) == journal_raw
              and read_file(old / _MANIFEST, gid, 0o440) == prior_manifest
              and read_file(old / _RETAINED, gid, 0o440) == historical
              and tree(old, gid) == (meta["tree_sha256"], meta["tree_entries"]),

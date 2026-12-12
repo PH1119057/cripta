@@ -1062,7 +1062,7 @@ def _running_successor_inputs(
     journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
     info = host._protected(journal)
     need(0 < info.st_size <= 16 * 1024 * 1024, "RUNNING_PRIOR_JOURNAL_BOUNDS")
-    journal_raw = journal.read_bytes()
+    journal_raw = host._read_evidence(journal, 16 * 1024 * 1024, expected=info)
     events = [json.loads(line) for line in journal_raw.splitlines()]
     need(journal_raw.endswith(b"\n") and len(events) >= 2
          and events[0].get("phase") == "ADMISSION"
@@ -1077,8 +1077,8 @@ def _running_successor_inputs(
     host._protected(backup, directory=True)
     for name in ("manifest.json", "prior.service", "candidate.service"):
         host._protected(backup / name)
-    proof = (backup / "manifest.json").read_bytes()
-    bindings = {name: (backup / name).read_bytes()
+    proof = host._read_evidence(backup / "manifest.json")
+    bindings = {name: host._read_evidence(backup / name)
                 for name in ("prior.service", "candidate.service")}
     bound = bindings["candidate.service"]
     need(dep.digest(proof) == events[0].get("manifest_sha256")
@@ -1096,7 +1096,7 @@ def _running_successor_inputs(
     else:
         assert prepared is not None
         host._protected(backup / "preparation.json")
-        receipt = (backup / "preparation.json").read_bytes()
+        receipt = host._read_evidence(backup / "preparation.json")
         bindings["preparation.json"] = receipt
         stage._verify_successor_prepared_receipt(
             selection, prepared, receipt, manifest=manifest, candidate_unit=bound,
@@ -1126,7 +1126,7 @@ def _running_successor_inputs(
             _verify_recovery_artifact(old, previous_files)
 
     def verify_prior() -> None:
-        need(journal.read_bytes() == journal_raw, "RUNNING_PRIOR_JOURNAL_DRIFT")
+        need(host._read_evidence(journal) == journal_raw, "RUNNING_PRIOR_JOURNAL_DRIFT")
         host._verify_rollback_checkpoint(backup, proof, bindings)
         verify_artifact()
 

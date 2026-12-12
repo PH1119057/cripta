@@ -1012,6 +1012,21 @@ def _check_pinned_component_source(target: str, target_tree: str) -> None:
            target=target, remote=remote, source=head, paths=list(paths))
 
 
+def _component_work_parent(selection: dict[str, Any]) -> Path:
+    """The observation loader must not import through a mutable state ancestor."""
+    if selection.get("operation") != "OBSERVE_COMPONENT_REGISTRY_INVENTORY":
+        return CONTROLLER_STATE
+    parent = Path("/tmp")
+    info = parent.lstat()
+    if (parent.resolve() != parent or not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != 0 or info.st_gid != 0
+            or stat.S_IMODE(info.st_mode) != 0o1777):
+        raise ControllerError("COMPONENT_OBSERVATION_TMP_UNVERIFIED")
+    if _run(["/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "PrivateTmp"]) != "yes":
+        raise ControllerError("COMPONENT_OBSERVATION_PRIVATE_TMP_UNVERIFIED")
+    return parent
+
+
 def _run_reviewed_component(target: str, target_tree: str) -> str | None:
     """Exact reviewed main selects a prepared component; never falls back to FULL.
 
@@ -1047,8 +1062,15 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
         raise ControllerError("COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED")
     import importlib
 
-    with tempfile.TemporaryDirectory(prefix="component-verified-", dir=CONTROLLER_STATE) as tmp:
+    work_parent = _component_work_parent(selection)
+    with tempfile.TemporaryDirectory(prefix="component-verified-", dir=work_parent) as tmp:
         closure = Path(tmp)
+        if work_parent != CONTROLLER_STATE:
+            info = closure.lstat()
+            if (closure.resolve() != closure or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ControllerError("COMPONENT_OBSERVATION_CLOSURE_UNVERIFIED")
         for name in _COMPONENT_MODULES:
             data = _component_git_bytes(
                 "show", target + ":operations/infrastructure/" + name,

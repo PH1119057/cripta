@@ -893,11 +893,10 @@ def _parse_exit_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str,
 def _load_exit_binding(reviewed_main: str, git_bytes: Callable[..., bytes],
                        state_root: Path) -> Any:
     """Only this owner loads the additional fixed reviewed readback modules."""
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_EXIT_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_EXIT_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     names = (
         "component_release_exit_rollback_attestation",
@@ -2589,12 +2588,12 @@ def _binding_members(raw: bytes) -> tuple[bytes, ...]:
 
 
 def _verify_binding_dependency(state_root: Path, digest: str) -> Path:
-    from component_release_host import _protected
+    from component_release_host import _protected, _read_evidence
 
     dependency = dep.verify_bundle(_COMPONENTS / "dependencies", digest, owner_uid=0)
     installed = state_root / ("dependency-" + digest + ".json")
     _protected(installed)
-    receipt = json.loads(installed.read_bytes())
+    receipt = json.loads(_read_evidence(installed))
     _need(receipt["state"] == "DEPENDENCY_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
           and receipt["dependency_digest"] == digest
           and receipt["installed_root"] == str(dependency), "BIND_PACKAGE_RECEIPT")
@@ -3232,7 +3231,7 @@ def _exit_successor_inputs(
     state_root: Path, backup_root: Path, dependency: Path,
 ) -> tuple[Any, dict[str, Any], Path, bytes, Path, dict[str, bytes], bytes]:
     """Rebuild the historical predecessor and candidate without staging or switching."""
-    from component_release_host import _protected
+    from component_release_host import _protected, _read_evidence
 
     plan = _successor_request(raw)
     _need(plan["component"] == "EXIT", "SUCCESSOR_EXIT_SCOPE")
@@ -3248,10 +3247,10 @@ def _exit_successor_inputs(
           "SUCCESSOR_EXIT_PRIOR_IDENTITY")
     journal = state_root / ("dependency-bind-" + key + ".jsonl")
     backup = backup_root / ("dependency-bind-" + key)
-    _protected(journal)
+    info = _protected(journal)
     _protected(backup, directory=True)
-    _need(0 < journal.stat().st_size <= 16 * 1024 * 1024, "SUCCESSOR_EXIT_JOURNAL_BOUNDS")
-    body = journal.read_bytes()
+    _need(0 < info.st_size <= 16 * 1024 * 1024, "SUCCESSOR_EXIT_JOURNAL_BOUNDS")
+    body = _read_evidence(journal, 16 * 1024 * 1024, expected=info)
     _need(body.endswith(b"\n"), "SUCCESSOR_EXIT_JOURNAL_INCOMPLETE")
     events = [json.loads(line) for line in body.splitlines()]
     _need(len(events) >= 2 and all(isinstance(event, dict) for event in events),
@@ -3264,9 +3263,9 @@ def _exit_successor_inputs(
           and last.get("dependency_digest") == dependency.name,
           "SUCCESSOR_EXIT_PRIOR_ACCEPTANCE")
     for name in ("prior.service", "candidate.service", "manifest.json"):
-        _protected(backup / name)
-        _need(0 < (backup / name).stat().st_size <= 16384, "SUCCESSOR_EXIT_BACKUP_BOUNDS")
-    proof = (backup / "manifest.json").read_bytes()
+        info = _protected(backup / name)
+        _need(0 < info.st_size <= 16384, "SUCCESSOR_EXIT_BACKUP_BOUNDS")
+    proof = _read_evidence(backup / "manifest.json", 16384)
     meta = json.loads(proof)
     _need(dep.digest(proof) == first.get("manifest_sha256")
           and meta.get("component") == "EXIT"
@@ -3276,8 +3275,8 @@ def _exit_successor_inputs(
           and meta.get("retained_manifest_sha256") == prior_plan["manifest_sha256"],
           "SUCCESSOR_EXIT_BACKUP_IDENTITY")
     adapter = _load_exit_binding(reviewed_main, git_bytes, state_root)
-    prior_unit = (backup / "candidate.service").read_bytes()
-    _need(adapter.binding(prior_plan, (backup / "prior.service").read_bytes()) == prior_unit
+    prior_unit = _read_evidence(backup / "candidate.service", 16384)
+    _need(adapter.binding(prior_plan, _read_evidence(backup / "prior.service", 16384)) == prior_unit
           and dep.digest(prior_unit) == meta.get("unit_sha256"),
           "SUCCESSOR_EXIT_PRIOR_UNIT")
     old_root = _COMPONENTS / "exit" / "releases" / plan["baseline_commit"]
@@ -5954,11 +5953,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
 
 def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes],
                               state_root: Path) -> Any:
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_OBSERVER_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_OBSERVER_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     name = "component_dependency_observer"
     path = closure / (name + ".py")
@@ -5979,11 +5977,10 @@ def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes
 
 def _load_gateway_dependency(reviewed_main: str, git_bytes: Callable[..., bytes],
                              state_root: Path) -> Any:
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_GATEWAY_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_GATEWAY_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     name = "component_dependency_gateway"
     path = closure / (name + ".py")
@@ -6755,9 +6752,9 @@ def _native_successor_inputs(
     _need(old["component"] == "MARKET_SOURCE" and old["source_commit"] == baseline
           and old["dependency_digest"] == dependency.name, "SUCCESSOR_NATIVE_PRIOR_SCOPE")
     journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
-    host._protected(journal)
-    _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_NATIVE_JOURNAL")
-    journal_raw = journal.read_bytes()
+    info = host._protected(journal)
+    _need(0 < info.st_size <= 8 * 1024 * 1024, "SUCCESSOR_NATIVE_JOURNAL")
+    journal_raw = host._read_evidence(journal, 8 * 1024 * 1024, expected=info)
     events = [json.loads(line) for line in journal_raw.splitlines()]
     _need(journal_raw.endswith(b"\n") and len(events) >= 2
           and events[0].get("phase") == "ADMISSION"
@@ -6770,18 +6767,18 @@ def _native_successor_inputs(
     host._protected(backup, directory=True)
     for name in ("manifest.json", "prior.service", "candidate.service"):
         host._protected(backup / name)
-    proof = (backup / "manifest.json").read_bytes()
+    proof = host._read_evidence(backup / "manifest.json")
     proof_meta = json.loads(proof)
-    prior_unit = (backup / "candidate.service").read_bytes()
+    prior_unit = host._read_evidence(backup / "candidate.service")
     _need(dep.digest(proof) == events[0].get("manifest_sha256")
           and proof_meta.get("artifact_sha256") == dep.digest(prior_manifest)
           and dep.digest(prior_unit) == plan["prior_unit_sha256"],
           "SUCCESSOR_NATIVE_PRIOR_CHECKPOINT")
-    previous_bindings = {name: (backup / name).read_bytes()
+    previous_bindings = {name: host._read_evidence(backup / name)
                          for name in ("prior.service", "candidate.service")}
     if repeated:
         host._protected(backup / "preparation.json")
-        previous_bindings["preparation.json"] = (backup / "preparation.json").read_bytes()
+        previous_bindings["preparation.json"] = host._read_evidence(backup / "preparation.json")
         _verify_successor_prepared_receipt(
             selection, prepared, previous_bindings["preparation.json"], manifest=prior_manifest,
             candidate_unit=prior_unit,
@@ -6816,7 +6813,7 @@ def _native_successor_inputs(
                   "SUCCESSOR_NATIVE_PRIOR_ARTIFACT_DRIFT")
 
     def verify_prior() -> None:
-        _need(journal.read_bytes() == journal_raw, "SUCCESSOR_NATIVE_PRIOR_JOURNAL_DRIFT")
+        _need(host._read_evidence(journal, 8 * 1024 * 1024) == journal_raw, "SUCCESSOR_NATIVE_PRIOR_JOURNAL_DRIFT")
         host._verify_rollback_checkpoint(backup, proof, previous_bindings)
         artifact_check()
 
@@ -8033,9 +8030,9 @@ def _private_successor_inputs(
     _need(old_plan["component"] == "PRIVATE_RUNTIME" and old_plan["source_commit"] == baseline
           and old_plan["dependency_digest"] == dependency.name, "SUCCESSOR_PRIVATE_PRIOR_SCOPE")
     journal, backup = state_root / (prefix + key + ".jsonl"), backup_root / (prefix + key)
-    host._protected(journal)
-    _need(0 < journal.stat().st_size <= 8 * 1024 * 1024, "SUCCESSOR_PRIVATE_JOURNAL")
-    journal_raw = journal.read_bytes()
+    info = host._protected(journal)
+    _need(0 < info.st_size <= 8 * 1024 * 1024, "SUCCESSOR_PRIVATE_JOURNAL")
+    journal_raw = host._read_evidence(journal, 8 * 1024 * 1024, expected=info)
     events = [json.loads(line) for line in journal_raw.splitlines()]
     _need(journal_raw.endswith(b"\n") and len(events) >= 2
           and events[0].get("phase") == "ADMISSION"
@@ -8047,7 +8044,7 @@ def _private_successor_inputs(
           and events[-1].get("neighbors_unchanged") is True, "SUCCESSOR_PRIVATE_PRIOR_ACCEPTANCE")
     host._protected(backup, directory=True)
     host._protected(backup / "manifest.json")
-    proof = (backup / "manifest.json").read_bytes()
+    proof = host._read_evidence(backup / "manifest.json")
     _need(dep.digest(proof) == events[0].get("manifest_sha256")
           and json.loads(proof).get("source_manifest_sha256") == dep.digest(prior_manifest),
           "SUCCESSOR_PRIVATE_PRIOR_CHECKPOINT")
@@ -8059,11 +8056,11 @@ def _private_successor_inputs(
         for suffix in (".prior", ".candidate"):
             name = unit + suffix
             host._protected(backup / name)
-            bindings[name] = (backup / name).read_bytes()
+            bindings[name] = host._read_evidence(backup / name)
         _need(bindings[unit + ".candidate"] == expected, "SUCCESSOR_PRIVATE_PRIOR_BINDING")
     if repeated:
         host._protected(backup / "preparation.json")
-        receipt = (backup / "preparation.json").read_bytes()
+        receipt = host._read_evidence(backup / "preparation.json")
         bindings["preparation.json"] = receipt
         pids = json.loads(receipt)["prior_pids"]
         _verify_successor_prepared_receipt(
@@ -8109,7 +8106,7 @@ def _private_successor_inputs(
                                   prior_manifest)
 
     def verify_prior() -> None:
-        _need(journal.read_bytes() == journal_raw, "SUCCESSOR_PRIVATE_PRIOR_JOURNAL_DRIFT")
+        _need(host._read_evidence(journal, 8 * 1024 * 1024) == journal_raw, "SUCCESSOR_PRIVATE_PRIOR_JOURNAL_DRIFT")
         host._verify_rollback_checkpoint(backup, proof, bindings)
         artifact_check()
 
@@ -9938,7 +9935,7 @@ def _ordinary_successor_prior_acceptance(
     Only exact reviewed requests and fixed journal locations are selectable.
     A prepared or interrupted generation is never a rollback predecessor.
     """
-    from component_release_host import _protected
+    from component_release_host import _protected, _read_evidence
 
     main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
     _need(_file_successor_admission_owner(plan["component"])
@@ -9988,10 +9985,10 @@ def _ordinary_successor_prior_acceptance(
           "SUCCESSOR_PRIOR_REQUEST_SCOPE")
     journal = state_root / (prefix + key + ".jsonl")
     backup = backup_root / (prefix + key)
-    _protected(journal)
+    info = _protected(journal)
     _protected(backup, directory=True)
-    _need(0 < journal.stat().st_size <= 1024 * 1024, "SUCCESSOR_PRIOR_JOURNAL_BOUNDS")
-    raw_journal = journal.read_bytes()
+    _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_PRIOR_JOURNAL_BOUNDS")
+    raw_journal = _read_evidence(journal, 1024 * 1024, expected=info)
     events = [json.loads(line) for line in raw_journal.splitlines()]
     _need(raw_journal.endswith(b"\n") and len(events) >= 2
           and all(isinstance(row, dict) for row in events), "SUCCESSOR_PRIOR_JOURNAL")
@@ -10004,13 +10001,13 @@ def _ordinary_successor_prior_acceptance(
           "SUCCESSOR_PRIOR_NOT_ACCEPTED")
     for name, data in (("manifest.json", prior_manifest), ("candidate.service", prior_unit)):
         _protected(backup / name)
-        _need((backup / name).read_bytes() == data, "SUCCESSOR_PRIOR_BACKUP_DRIFT")
+        _need(_read_evidence(backup / name) == data, "SUCCESSOR_PRIOR_BACKUP_DRIFT")
     if mode == "SEALED_PREDECESSOR":
         _need(first.get("prepare_request_sha256") == selection["prepare_request_sha256"],
               "SUCCESSOR_PRIOR_PREPARATION_DRIFT")
         receipt = backup / "preparation.json"
         _protected(receipt)
-        _need(dep.digest(receipt.read_bytes()) == selection["prepare_receipt_sha256"],
+        _need(dep.digest(_read_evidence(receipt)) == selection["prepare_receipt_sha256"],
               "SUCCESSOR_PRIOR_PREPARATION_DRIFT")
         evidence = last.get("evidence", {})
         _need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True

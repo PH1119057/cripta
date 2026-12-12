@@ -15,6 +15,7 @@ import importlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -24,6 +25,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -77,6 +79,27 @@ _GLOBAL_ENV = Path("/etc/cripta/release.env")
 _BACKUP_MARKER = Path("/var/lib/cripta/backup/latest.json")
 _BACKUP_PARENT = Path("/data/cripta/backups/system")
 _STATUS = Path("/var/lib/cripta/private_runtime")
+
+
+_OBSERVATION_CLOSURE: ContextVar[bool] = ContextVar("observation_closure", default=False)
+
+
+def _component_closure_matches(closure: Path, state_root: Path) -> bool:
+    """Only the fixed observation selector may use the private sticky tmp root."""
+    if not closure.name.startswith("component-verified-"):
+        return False
+    if not _OBSERVATION_CLOSURE.get():
+        return closure.parent == state_root
+    if closure.parent != Path("/tmp") or closure.resolve() != closure:
+        return False
+    try:
+        parent, info = closure.parent.lstat(), closure.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISDIR(parent.st_mode) and parent.st_uid == parent.st_gid == 0
+            and stat.S_IMODE(parent.st_mode) == 0o1777
+            and stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+            and stat.S_IMODE(info.st_mode) == 0o700)
 
 
 def _need(condition: bool, reason: str) -> None:
@@ -255,7 +278,27 @@ def archive_files(raw: bytes) -> dict[str, bytes]:
     return result
 
 
+def _observation_anchor(path: Path) -> Any:
+    if _OBSERVATION_CLOSURE.get():
+        module = sys.modules.get("component_registry_backfill")
+        if module is not None:
+            return module._inventory_anchor(path)
+    return None
+
+
+def _read_evidence(path: Path, maximum: int = 16 * 1024**2, *,
+                   expected: os.stat_result | None = None) -> bytes:
+    """Anchored bytes for observation, unchanged pathname reader for legacy routes."""
+    anchor = _observation_anchor(path)
+    if anchor is not None:
+        return anchor.read(path, maximum, allow_empty=True, expected=expected)
+    return path.read_bytes()
+
+
 def _protected(path: Path, *, directory: bool = False) -> os.stat_result:
+    anchor = _observation_anchor(path)
+    if anchor is not None:
+        return anchor.inspect(path, directory=directory)
     info = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     _need(path.resolve() == path and kind(info.st_mode) and info.st_uid == 0
@@ -620,7 +663,7 @@ def _verify_rollback_checkpoint(
     """Verify only the durable files owned by this release attempt."""
     _protected(root, directory=True)
     _protected(root / "manifest.json")
-    _need((root / "manifest.json").read_bytes() == manifest,
+    _need(_read_evidence(root / "manifest.json") == manifest,
           "ROLLBACK_CHECKPOINT_MANIFEST")
     _need(bool(bindings), "ROLLBACK_CHECKPOINT_BINDINGS")
     for name, expected in bindings.items():
@@ -628,7 +671,7 @@ def _verify_rollback_checkpoint(
               "ROLLBACK_CHECKPOINT_SCOPE")
         path = root / name
         _protected(path)
-        _need(path.read_bytes() == expected, "ROLLBACK_CHECKPOINT_BINDING")
+        _need(_read_evidence(path) == expected, "ROLLBACK_CHECKPOINT_BINDING")
 
 
 def record_deferred_activation(
@@ -1186,8 +1229,7 @@ def _load_observer_adapter(
 ) -> Any:
     """Load fixed reviewed evidence/adapter modules in the controller's sealed closure."""
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "OBSERVER_CLOSURE_IDENTITY")
+    _need(_component_closure_matches(closure, state_root), "OBSERVER_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     names = (
         "observer_gap_acceptance_865", "observer_retained_resume_865",
@@ -1312,8 +1354,8 @@ def _load_registry_inventory(
     shadow probes before registry preparation/activation.
     """
     closure = Path(__file__).resolve().parent
-    _need(os.geteuid() == 0 and closure.parent == state_root
-          and closure.name.startswith("component-verified-"), "REGISTRY_CLOSURE_IDENTITY")
+    _need(os.geteuid() == 0 and _component_closure_matches(closure, state_root),
+          "REGISTRY_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     info = _protected(lock_path)
     held = os.fstat(lock_fd)
@@ -1369,6 +1411,32 @@ def _collect_registry_inventory(
     )
 
 
+def _observation_layout(state_root: Path, backup_root: Path) -> tuple[
+    Path, dict[Path, tuple[int, int, int]],
+]:
+    """Exact existing evidence roots; no caller-supplied parent exceptions."""
+    state_parent = Path("/var/lib/cripta")
+    data_parent = Path("/data/cripta")
+    archive = data_parent / "script_archive"
+    release_root = state_parent / "release"
+    _need(os.geteuid() == os.getegid() == 0
+          and state_root == state_parent / "release-controller"
+          and backup_root == archive / "release_backups"
+          and _GLOBAL.parent == release_root, "REGISTRY_OBSERVATION_ROOT_SCOPE")
+    actor = pwd.getpwnam("cripta")
+    gid = grp.getgrnam("cripta").gr_gid
+    _need(actor.pw_uid != 0 and actor.pw_gid == gid != 0,
+          "REGISTRY_OBSERVATION_PARENT_ACTOR")
+    return release_root, {
+        state_parent: (actor.pw_uid, gid, 0o750),
+        data_parent: (actor.pw_uid, gid, 0o750),
+        archive: (0, gid, 0o750),
+        state_root: (0, 0, 0o700),
+        backup_root: (0, 0, 0o700),
+        release_root: (0, gid, 0o750),
+    }
+
+
 def _observe_registry_inventory(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -1380,39 +1448,46 @@ def _observe_registry_inventory(
     source_check()
     _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
           "REGISTRY_OBSERVATION_SOURCE")
+    release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
     _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    token = _OBSERVATION_CLOSURE.set(True)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        result = _collect_registry_inventory(
-            reviewed_main, git_bytes, source_check, state_root, backup_root,
-            lock_path, fd, observation_only=True,
+        module, stage = _load_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
         )
-        module = sys.modules["component_registry_backfill"]
-        stage = sys.modules["component_dependency_prepare"]
-        _need({m.component for m in result} == set(stage.registered_component_scope())
-              and len(result) == 23 and sum(len(m.processes) for m in result) == 24,
-              "REGISTRY_OBSERVATION_SCOPE")
-        data = _json({
-            "schema_version": 1, "state": "PHYSICAL_INVENTORY_OBSERVED",
-            "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
-            "observed_at": datetime.now(UTC).isoformat(),
-            "inventory_sha256": module.inventory_digest(result),
-            "physical_inventory": module.inventory_snapshot(result),
-            "activation_authority": False, "registry_written": False,
-        })
-        source_check()
-        key = _hash(data)
-        path = state_root / ("registry-inventory-" + key + ".json")
-        _write(path, data, 0, 0o600)
-        _syncdir(state_root)
-        _protected(path)
-        _need(path.read_bytes() == data, "REGISTRY_OBSERVATION_RECEIPT")
+        with module._pinned_inventory_roots(
+            state_root, backup_root, release_root=release_root, layout=layout,
+        ):
+            result = module.collect_inventory(
+                stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path, lock_fd=fd, observation_only=True,
+            )
+            _need({m.component for m in result} == set(stage.registered_component_scope())
+                  and len(result) == 23 and sum(len(m.processes) for m in result) == 24,
+                  "REGISTRY_OBSERVATION_SCOPE")
+            data = _json({
+                "schema_version": 1, "state": "PHYSICAL_INVENTORY_OBSERVED",
+                "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
+                "observed_at": datetime.now(UTC).isoformat(),
+                "inventory_sha256": module.inventory_digest(result),
+                "physical_inventory": module.inventory_snapshot(result),
+                "activation_authority": False, "registry_written": False,
+            })
+            source_check()
+            anchor = module._inventory_anchor(state_root)
+            _need(anchor is not None and anchor.path == state_root,
+                  "REGISTRY_OBSERVATION_RECEIPT_ROOT")
+            key = anchor.publish_inventory_receipt(data)
+            _need(key == _hash(data), "REGISTRY_OBSERVATION_RECEIPT")
         print("REGISTRY_INVENTORY_RECEIPT=" + key, flush=True)
         print("REGISTRY_INVENTORY_COUNTS=23/24 activation_authority=NO", flush=True)
         return "COMPONENT_STATUS_OBSERVED"
     finally:
+        _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
 
 
@@ -1947,8 +2022,7 @@ def _load_dependency_prepare(
 ) -> Any:
     """Load only fixed reviewed modules in the controller's protected closure."""
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "DEPENDENCY_CLOSURE_IDENTITY")
+    _need(_component_closure_matches(closure, state_root), "DEPENDENCY_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     names = ("component_dependency_closure", "component_dependency_prepare")
     for name in names:

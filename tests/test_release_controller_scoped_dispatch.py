@@ -74,3 +74,32 @@ def test_full_release_still_requires_legacy_baseline(controller):
                       _commit_from_current=old_baseline, RUNTIME_ROOT=Path("/runtime"))
     assert controller["main"]() == 20
     assert calls == [Path("/runtime")]
+
+
+def test_observation_component_work_parent_requires_private_tmp(monkeypatch):
+    import stat
+    from typing import Any
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    nodes = [node for node in ast.parse(path.read_text()).body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+             and node.name in ("ControllerError", "_component_work_parent")]
+    ns = {"Path": Path, "stat": stat, "Any": Any, "SERVICE": "fixture.service",
+          "CONTROLLER_STATE": Path("/legacy"), "_run": lambda _: "yes"}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    choose = ns["_component_work_parent"]
+    selector = {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"}
+    actual_lstat = Path.lstat
+
+    def lstat(value):
+        if value == Path("/tmp"):
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0, st_gid=0)
+        return actual_lstat(value)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert choose(selector) == Path("/tmp")
+    assert choose({"operation": "ACTIVATE_SEALED_SUCCESSOR"}) == Path("/legacy")
+    ns["_run"] = lambda _: "no"
+    with pytest.raises(ns["ControllerError"], match="PRIVATE_TMP_UNVERIFIED"):
+        choose(selector)

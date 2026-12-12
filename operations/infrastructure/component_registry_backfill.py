@@ -12,9 +12,13 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Mapping
+import stat
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -588,8 +592,231 @@ def build_initial_plan(
     return plan
 
 
+class _PinnedEvidenceRoot:
+    """Read only through a retained directory fd; a pathname is not authority.
+
+    This primitive does not establish historical provenance. The collector's
+    existing strict chain, Git, receipt and loaded-process gates remain required.
+    """
+
+    def __init__(self, path: Path, *, owner_uid: int = 0,
+                 layout: Mapping[Path, tuple[int, int, int]] | None = None) -> None:
+        self.path = path
+        self._owner_uid = owner_uid
+        self._layout = dict(layout) if layout is not None else None
+        self._fd = self._open_absolute(path)
+        try:
+            self._directory(os.fstat(self._fd))
+            self._identity = self._directory_identity(os.fstat(self._fd))
+            self.verify_bound()
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def _check_layout(self, path: Path, info: os.stat_result) -> None:
+        if self._layout is None:
+            return
+        expected = self._layout.get(path)
+        if expected is not None:
+            need((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == expected,
+                 "ANCHOR_PARENT_LAYOUT")
+        else:
+            need(info.st_uid == 0 and not info.st_mode & 0o022, "ANCHOR_PARENT_LAYOUT")
+
+    def _open_absolute(self, path: Path) -> int:
+        need(path.anchor == "/" and ".." not in path.parts, "ANCHOR_PATH")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        current = Path("/")
+        fd = os.open(current, flags)
+        try:
+            self._check_layout(current, os.fstat(fd))
+            for name in path.parts[1:]:
+                child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                current /= name
+                self._check_layout(current, os.fstat(fd))
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _directory_identity(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid
+
+    @staticmethod
+    def _file_identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def _directory(self, info: os.stat_result) -> None:
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == self._owner_uid
+             and not info.st_mode & 0o022, "ANCHOR_DIRECTORY")
+
+    def verify_bound(self) -> None:
+        """Reopen without symlink traversal and compare the kernel identity."""
+        fd = self._open_absolute(self.path)
+        try:
+            need(self._directory_identity(os.fstat(fd)) == self._identity
+                 == self._directory_identity(os.fstat(self._fd)), "ANCHOR_REBOUND")
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def _descend(self, relative: Path) -> Iterator[int]:
+        need(not relative.is_absolute() and ".." not in relative.parts, "ANCHOR_RELATIVE")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.dup(self._fd)
+        try:
+            self._directory(os.fstat(fd))
+            for name in relative.parts:
+                child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+                self._directory(os.fstat(fd))
+            yield fd
+        finally:
+            os.close(fd)
+
+    def read(self, path: Path, maximum: int, *, allow_empty: bool = False,
+             expected: os.stat_result | None = None) -> bytes:
+        relative = path.relative_to(self.path)
+        need(bool(relative.parts) and ".." not in relative.parts
+             and maximum >= 0, "ANCHOR_RELATIVE")
+        self.verify_bound()
+        with self._descend(relative.parent) as parent:
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                         | os.O_CLOEXEC, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                need(stat.S_ISREG(info.st_mode) and info.st_uid == self._owner_uid
+                     and info.st_nlink == 1 and not info.st_mode & 0o022,
+                     "ANCHOR_FILE")
+                need(expected is None or self._file_identity(info) == self._file_identity(expected),
+                     "ANCHOR_EXPECTED_FILE_DRIFT")
+                need((0 if allow_empty else 1) <= info.st_size <= maximum, "FILE_BOUNDS")
+                with os.fdopen(fd, "rb", closefd=False) as stream:
+                    raw = stream.read(maximum + 1)
+                identity = self._file_identity(info)
+                need(len(raw) == info.st_size and self._file_identity(
+                    os.fstat(fd)) == identity, "FILE_DRIFT")
+                with self._descend(relative.parent) as current:
+                    need(self._directory_identity(os.fstat(current))
+                         == self._directory_identity(os.fstat(parent))
+                         and self._file_identity(os.stat(relative.name, dir_fd=current,
+                                                         follow_symlinks=False)) == identity,
+                         "ANCHOR_FILE_REBOUND")
+            finally:
+                os.close(fd)
+        self.verify_bound()
+        return raw
+
+    def glob(self, pattern: str, limit: int) -> tuple[Path, ...]:
+        need("/" not in pattern and limit > 0, "ANCHOR_PATTERN")
+        self.verify_bound()
+        before = self._file_identity(os.fstat(self._fd))
+        with os.scandir(self._fd) as entries:
+            names = tuple(islice((entry.name for entry in entries
+                                  if fnmatchcase(entry.name, pattern)), limit))
+        need(self._file_identity(os.fstat(self._fd)) == before, "ANCHOR_LIST_DRIFT")
+        self.verify_bound()
+        return tuple(self.path / name for name in names)
+
+    def inspect(self, path: Path, *, directory: bool = False) -> os.stat_result:
+        relative = path.relative_to(self.path)
+        need(".." not in relative.parts, "ANCHOR_RELATIVE")
+        self.verify_bound()
+        if directory:
+            with self._descend(relative) as fd:
+                info = os.fstat(fd)
+        else:
+            need(bool(relative.parts), "ANCHOR_RELATIVE")
+            with self._descend(relative.parent) as parent:
+                info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == self._owner_uid
+                 and info.st_nlink == 1 and not info.st_mode & 0o022, "ANCHOR_FILE")
+        self.verify_bound()
+        return info
+
+    def publish_inventory_receipt(self, data: bytes) -> str:
+        """Only the content-addressed observation receipt; no generic writer."""
+        need(0 < len(data) <= 1024 * 1024 and os.geteuid() == self._owner_uid,
+             "ANCHOR_RECEIPT_BOUNDS")
+        key = digest(data)
+        name = "registry-inventory-" + key + ".json"
+        self.verify_bound()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        fd = os.open(name, flags, 0o600, dir_fd=self._fd)
+        try:
+            os.fchmod(fd, 0o600)
+            info = os.fstat(fd)
+            need(info.st_uid == self._owner_uid and info.st_gid == os.getegid()
+                 and info.st_nlink == 1 and stat.S_ISREG(info.st_mode)
+                 and stat.S_IMODE(info.st_mode) == 0o600, "ANCHOR_RECEIPT_METADATA")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(self._fd)
+        need(self.read(self.path / name, len(data)) == data, "ANCHOR_RECEIPT_READBACK")
+        return key
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+_INVENTORY_ROOTS: ContextVar[tuple[_PinnedEvidenceRoot, ...]] = ContextVar(
+    "inventory_roots", default=(),
+)
+
+
+@contextmanager
+def _pinned_inventory_roots(
+    state_root: Path, backup_root: Path, *, release_root: Path | None = None,
+    layout: Mapping[Path, tuple[int, int, int]] | None = None,
+) -> Iterator[None]:
+    """The fixed observation dispatcher supplies the exact host layout."""
+    need(not _INVENTORY_ROOTS.get(), "ANCHOR_CONTEXT_REENTRY")
+    paths = (state_root, backup_root) if release_root is None else (
+        state_root, backup_root, release_root,
+    )
+    with ExitStack() as stack:
+        roots = []
+        for path in paths:
+            anchor = (_PinnedEvidenceRoot(path, layout=layout) if layout is not None
+                      else _PinnedEvidenceRoot(path))
+            stack.callback(anchor.close)
+            roots.append(anchor)
+        token = _INVENTORY_ROOTS.set(tuple(roots))
+        try:
+            yield
+            for anchor in roots:
+                anchor.verify_bound()
+        finally:
+            _INVENTORY_ROOTS.reset(token)
+
+
+def _inventory_anchor(path: Path) -> _PinnedEvidenceRoot | None:
+    return next((root for root in _INVENTORY_ROOTS.get()
+                 if path.is_relative_to(root.path)), None)
+
+
+def _inventory_history_paths(root: Path, pattern: str) -> tuple[Path, ...]:
+    anchor = _inventory_anchor(root)
+    if anchor is not None:
+        need(root == anchor.path, "ANCHOR_HISTORY_ROOT")
+        return anchor.glob(pattern, _MAX_JOURNALS + 1)
+    return tuple(islice(root.glob(pattern), _MAX_JOURNALS + 1))
+
+
 def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
                     allow_empty: bool = False) -> bytes:
+    anchor = _inventory_anchor(path)
+    if anchor is not None:
+        return anchor.read(path, maximum, allow_empty=allow_empty)
     from component_release_host import _protected
 
     def identity(info: os.stat_result) -> tuple[int, ...]:
@@ -606,8 +833,13 @@ def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
 
 
 def _protected_chain(path: Path) -> None:
-    from component_release_host import _protected
+    from component_release_host import _OBSERVATION_CLOSURE, _protected
 
+    if _OBSERVATION_CLOSURE.get():
+        anchor = _inventory_anchor(path)
+        if anchor is not None:
+            anchor.inspect(path, directory=True)
+            return
     for parent in (*reversed(path.parents), path):
         _protected(parent, directory=True)
 
@@ -616,7 +848,7 @@ def _history(
     stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
     reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> dict[str, AcceptedBinding]:
-    paths = tuple(islice(state_root.glob("dependency-bind-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "dependency-bind-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "HISTORY_BOUNDS")
     candidates = []
     for path in paths:
@@ -938,7 +1170,7 @@ def _observer_recovery_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> AcceptedObserverRecovery | None:
-    paths = tuple(islice(state_root.glob("observer-recovery-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "observer-recovery-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "OBSERVER_SUCCESSOR_HISTORY_BOUNDS")
     matches = []
     for path in paths:
@@ -1448,7 +1680,7 @@ def _exit_successor_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> AcceptedExitSuccessor | None:
-    paths = tuple(islice(state_root.glob("exit-successor-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "exit-successor-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "EXIT_SUCCESSOR_HISTORY_BOUNDS")
     matches = []
     for path in paths:
@@ -1662,7 +1894,7 @@ def _running_observer_history(
     reviewed_main: str, git_bytes: Callable[..., bytes], *,
     process_identity: tuple[int, str], observation_only: bool = False,
 ) -> AcceptedRunningObserver | None:
-    paths = tuple(islice(state_root.glob("observer-successor-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "observer-successor-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "RUNNING_OBSERVER_HISTORY_BOUNDS")
     matches = []
     for path in paths:
@@ -1834,7 +2066,7 @@ def _file_successor_history(
     expected: Mapping[str, tuple[str, str]], before: Mapping[str, dict[str, str]],
     reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> dict[str, AcceptedFileSuccessor]:
-    paths = tuple(islice(state_root.glob("successor-activation-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "successor-activation-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "FILE_SUCCESSOR_HISTORY_BOUNDS")
     selected = {}
     for path in paths:
@@ -2009,7 +2241,7 @@ def _special_successor_history(
     stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
     before: Mapping[str, dict[str, str]], reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> dict[str, AcceptedSpecialSuccessor]:
-    paths = tuple(islice(state_root.glob("successor-activation-*.jsonl"), _MAX_JOURNALS + 1))
+    paths = _inventory_history_paths(state_root, "successor-activation-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "SPECIAL_SUCCESSOR_HISTORY_BOUNDS")
     result = {}
     for path in paths:
@@ -2161,12 +2393,24 @@ def collect_inventory(
     backup bytes are read-only. Shared dependency verified once per digest.
     A completed observation is not a registry write or fresh signed proof.
     """
-    from component_release_host import _protected, _unit
+    from component_release_host import (
+        _GLOBAL,
+        _OBSERVATION_CLOSURE,
+        _component_closure_matches,
+        _protected,
+    )
 
     need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None, "ACTOR")
-    need(Path(stage.__file__).resolve().parent.parent == state_root
-         and Path(stage.__file__).resolve().parent.name.startswith("component-verified-"),
+    need(observation_only == _OBSERVATION_CLOSURE.get(), "OBSERVATION_SCOPE")
+    need(_component_closure_matches(Path(stage.__file__).resolve().parent, state_root),
          "MANAGEMENT_CLOSURE")
+    active = _INVENTORY_ROOTS.get()
+    if observation_only:
+        need(tuple(root.path for root in active) == (state_root, backup_root, _GLOBAL.parent),
+             "ANCHOR_OBSERVATION_SCOPE")
+        _protected_chain(_GLOBAL.parent)
+    else:
+        need(not active, "ANCHOR_OBSERVATION_SCOPE")
     _protected_chain(state_root)
     _protected_chain(backup_root)
     info = _protected(lock_path)
@@ -2174,7 +2418,23 @@ def collect_inventory(
     need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     source_check()
+    return _collect_inventory_body(
+        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        observation_only=observation_only,
+    )
+
+
+def _collect_inventory_body(
+    *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path,
+    observation_only: bool,
+) -> tuple[PhysicalMember, ...]:
+    from component_release_host import _unit
+
     scope = stage.registered_component_scope()
+    if observation_only:
+        _protected_chain(stage._COMPONENTS)
     expected = {}
     before = {}
     for component, (name, units) in sorted(scope.items()):
@@ -2186,6 +2446,8 @@ def collect_inventory(
             need(root.parent == parent and _SHA.fullmatch(root.name) is not None
                  and fields["ActiveState"] == "active" and fields["SubState"] == "running",
                  "UNIT_SOURCE_ROOT")
+            if observation_only:
+                _protected_chain(root)
             matches = set(re.findall(re.escape(str(stage._COMPONENTS / "dependencies")) +
                                      r"/([a-f0-9]{64})/usr/bin/python(?: |;|$)",
                                      fields["ExecStart"]))
@@ -2236,8 +2498,11 @@ def collect_inventory(
             successor.plan["baseline_commit"], successor.plan["dependency_digest"],
         )
     receipts = _history(stage, state_root, historical, reviewed_main, git_bytes)
-    bundles = {key: stage._verify_binding_dependency(state_root, key)
-               for key in sorted({dep for _, dep in expected.values()})}
+    digests = sorted({dep for _, dep in expected.values()})
+    if observation_only:
+        for key in digests:
+            _protected_chain(stage._COMPONENTS / "dependencies" / key)
+    bundles = {key: stage._verify_binding_dependency(state_root, key) for key in digests}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
         if component in special_successors:
