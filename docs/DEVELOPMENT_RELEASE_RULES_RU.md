@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.38 · 2026-12-12
+**Версия:** 2.39 · 2026-12-12
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -450,12 +450,41 @@ TASK / OPERATION = SELECT | OPERATIONAL_DML | DDL | MIGRATION | BACKFILL | GRANT
 OBJECT / SCHEMA / EXACT PATH
 CANONICAL_OPERATION_OWNER
 TOOL / MANAGEMENT_RAIL
+CAPABILITY_ID / COMMAND_SCHEMA
 EFFECTIVE_UNIX_ACTOR
 POSTGRESQL_CURRENT_USER / ROLE
 CANONICAL_SQL_PRIVILEGE_CONTRACT
 ACTUAL_DB_GRANTS / OBJECT_OWNER = CHECKED HERE | NOT CHECKED HERE
+SIDE_EFFECT_CLASS = READ_ONLY | WRITE | ADMIN | FINANCIAL
 REQUIRED_OWNER_APPROVAL / RELEASE_GATE
+DENIAL / RECOVERY ROUTE
 ```
+
+This section is the single canonical owner of the general
+`operation -> actor -> capability` routing matrix. SECURITY owns capability
+shape and wildcard restrictions; META owns owner-facing refusal; MAP §1.4 is
+only the dated physical snapshot.
+
+| Operation class | Canonical effective actor | Capability family target | Mandatory boundary |
+|---|---|---|---|
+| GitHub authority/read or PR publication | connected GitHub identity | `github.repository.read` / separately authorized write | Remote SHA and repository scope; host Git is independent |
+| Source-mirror Git forensic | repository owner `cripta` | `git.read.source` | exact repository; safe read subcommands; `GIT_OPTIONAL_LOCKS=0` |
+| Protected runtime/file read or hash | exact data owner, normally `cripta` | `filesystem.read.runtime` / `filesystem.hash.runtime` | allowed roots; no secret expansion; bounded output |
+| Service/unit status and bounded logs | management reader or exact approved privileged reader | `service.status.cripta` / `service.logs.cripta` | enumerated read verbs, CRIPTA units and time/output bounds |
+| PostgreSQL runtime forensic | Unix `cripta`, exact runtime DB role | `postgres.audit.runtime` | reviewed query IDs; read-only transaction; prove `current_user` |
+| PostgreSQL administrative/schema audit | Unix `postgres`, exact audit DB role | `postgres.audit.admin` | reviewed query IDs; read-only transaction; no DDL implication |
+| Runtime application DML | owning service actor/role, normally `cripta` | component-specific runtime capability | canonical SQL grants + production ACL + transaction contract |
+| DDL, migration, schema repair, historical backfill | approved migration actor/role, normally `postgres` through release rail | reviewed migration ID | backup, exact source, lock, reconciliation and release gate |
+| Runtime/research filesystem write | final service/job writer | component/job-specific write capability | §§5.1,19.1–19.4 actor/path/sandbox preflight |
+| systemd/unit/path mutation | exact approved OS management actor | reviewed management procedure | exact targets/diff/rollback; no generic root shell authority |
+| SentinelX policy edit/restart | approved SentinelX administrative rail | `sentinel.policy.edit` | SECURITY policy-mutation contract; denial alone is insufficient |
+| Exchange/financial mutation | canonical Execution identity | exact trading capability | all LIVE/financial/identity/reconciliation gates |
+
+Capability IDs above define the target classification, not current physical
+implementation. Until separately migrated, actual SentinelX enforcement remains
+its exact prefix policy and must be checked live. Unknown operation class,
+actor, capability or side-effect class is `NOT CHECKED HERE`, never permission
+to choose a convenient actor or create a wider wildcard.
 
 - **DDL, migration, schema repair, historical backfill** — только approved migration actor и DB role (обычно system/DB `postgres`), с проверкой actual rights/tool rail, backup и migration approval. Не выполнять работу мигратора от runtime `cripta`, а также не приписывать Unix `postgres` автоматически статус DB superuser: это разные сущности.
 - **Runtime Consumer/Service, Entry/Exit, application DML** — только их штатный effective actor/DB role (обычно `cripta`) с exact canonical SQL GRANT и actual DB verification. `SELECT`, `INSERT` и `UPDATE` разрешены только там и тем субъектам, где они явно предусмотрены контрактом и доказаны; `UPDATE` для штатной source-session записи нельзя молча запрещать общим утверждением «runtime only SELECT». Исторический backfill не становится runtime DML.
@@ -937,7 +966,12 @@ capability, новый actor/path/operation class или explicit security denia
 Это уточнение применяется также к §19.6/§19.6.1; общий запрет произвольного
 расширения policy сохраняется.
 
-**Проверка точной команды SentinelX до запуска (OWNER DECISION 2026-10-24).**
+**Проверка capability и текущей точной команды SentinelX до запуска
+(OWNER DECISION 2026-10-24 / 2026-12-12).** Сначала выбрать operation,
+canonical actor и target `CAPABILITY_ID` по §13.1 и проверить его
+`COMMAND_SCHEMA` по SECURITY. Пока typed capability families физически не
+внедрены, дополнительно обязателен current exact-prefix check; это transition
+constraint, а не целевая модель накопления incident-specific команд.
 Аккаунтный или интерфейсный режим «полный доступ» не является доказательством
 `exec_mode=unrestricted` для конкретного подключённого host/agent и не
 отменяет upstream tool-security gate ChatGPT/OpenAI. Читать фактические
@@ -954,20 +988,10 @@ capability, новый actor/path/operation class или explicit security denia
 дополнительным наблюдением только в фактическом actor/security context,
 но не заменяет обязательное Git forensic от `cripta` по §50.4.
 
-Матрица маршрутизации:
-
-| Задача | Инструмент | Фактический actor | Ограничение |
-| --- | --- | --- | --- |
-| GitHub `main` и документация | GitHub connector, `ref=main` | GitHub identity | Только remote — authority; SHA подтверждать отдельно |
-| Состояние сервера, unit, PID | SentinelX `capabilities`, `service_status`, `exec: systemctl show` | `sentinelx` (management reader) | `active` != runtime behavior verified |
-| Git forensic на source mirror | `sudo -u cripta env GIT_OPTIONAL_LOCKS=0 git -C /srv/cripta/source_checkout ...` при allowlist | `cripta` | Не выполнять root Git или команды, меняющие index |
-| Protected runtime state | SentinelX `exec` с allowlisted `sudo -u cripta python3 -c '...'` | `cripta` | Только выборочные read-only операции и безопасный вывод |
-| Research raw archives / dataset provenance (read-only) | SentinelX `exec` только через уже разрешённый `sudo -u cripta python3 -c '...'` с отдельным коротким smoke | `cripta` | Точный dataset path, `os.geteuid()` и `os.stat`/readability проверяются в ОДНОМ effective-actor context до SHA256/QC; обычный `stat` через `sentinelx` не проверяет доступ `cripta`. Не читать секреты, не расширять права, не обходить tool-security block |
-| PostgreSQL read forensic | `sudo -u cripta python3 -c 'import psycopg; ...'` | Unix `cripta`, DB role проверяется `current_user` | Только SELECT/metadata; подключение к `dbname=cripta user=cripta` доказать smoke |
-| PostgreSQL DDL/backfill | Approved migration rail | Exact authorized migration actor/role | Права и backup проверить до DDL; runtime `cripta` не подменяет мигратора |
-| systemd/unit/path mutation | Approved server-management rail | `root` для exact OS steps | Actor/path matrix и explicit deploy approval |
-| Runtime/research file writes | Approved service/installer/job | Exact service `User`, обычно `cripta` | §5.1 + §19.1–19.4; не наследовать права SentinelX |
-| Торговая мутация | Только canonical Execution path | Real execution service identity | LIVE gates и explicit owner approval; диагностика прав их не заменяет |
+Общая routing matrix живёт только в §13.1. Этот раздел добавляет текущую
+tool/actor verification procedure; research-specific execution принадлежит
+RESEARCH_COMPUTE, а dated host facts — MAP §1.4. Не копировать матрицу в
+bootstrap или incident report.
 
 Для `sentinel_exec` отправлять **одну разрешённую команду**: chained shell
 `;`, `&&`, pipes, shell quoting и вложенный `sudo` могут быть отклонены
@@ -1188,7 +1212,7 @@ TERMINAL_HARD_STOP
 COMPLETED
 ```
 
-Первые четыре — recoverable disposition, не terminal task status.
+Первые operation dispositions не являются terminal task status.
 `OUTCOME_UNKNOWN` требует reconciliation до повторной mutation;
 `SECURITY_DENIED_EXACT_PATH` прекращает только запрещённый путь. Последние
 три task dispositions определяются по §19.6.4, не по одному tool response.
@@ -1204,12 +1228,20 @@ Retry budget определяется token, а не общим словом `BL
 
 - `TOOL_TRANSIENT` — reconcile, automatic bounded backoff §19.6.1 только при safe retry;
 - `SENTINEL_POLICY_GAP` — exact capabilities + approved narrow repair §19.5;
-- `UNIX_PERMISSION_GAP` — exact actor/path/ACL/sandbox/DB preflight, §19.1–19.5;
+- `UNIX_PERMISSION_GAP` — exact actor/path/ACL/sandbox preflight, §19.1–19.5;
 - `APPLICATION_BLOCKED` — причинный ремонт приложения, не blind retry;
 - `SECURITY_DENIED_EXACT_PATH` — без автоматического retry и обхода; §19.6.1;
 - `OUTCOME_UNKNOWN` — только reconciliation, mutation не дублировать;
 - `COMPLETED` — PASS относится только к exact operation/actor/target;
   task completion требует всех acceptance gates.
+
+`FAILURE_LAYER` уточняет disposition, но не расширяет стабильный controller
+enum выше: `ACTOR_MISMATCH` выбирает canonical actor до permission conclusion;
+`COMMAND_SCHEMA_REJECTED` требует canonical form/policy classification;
+`DB_GRANT_GAP` относится к correct DB role/current_user/grant/owner proof и
+маршрутизируется как permission gap; `SECURITY_POLICY_CHANGE_REQUIRED` означает
+отдельную administrative decision, а не уже разрешённый narrow
+`SENTINEL_POLICY_GAP`.
 
 `SECURITY_DENIED` блокирует конкретную operation через конкретную tool surface,
 а не автоматически всю задачу. Исполнитель обязан продолжить независимые
@@ -1270,7 +1302,7 @@ ALL_ACCEPTANCE_GATES_PASS -> COMPLETED
 |---|---|
 | TOOL_TRANSIENT | Reconcile target, then automatic bounded retry §19.6.1 if safe |
 | SENTINEL_POLICY_GAP | Approved narrow §19.5 repair, readback, continue |
-| UNIX_PERMISSION_GAP | Verify actor/path/permission contract, authorized causal repair |
+| UNIX_PERMISSION_GAP | Verify actor/path/permission contract, including Unix ACL/sandbox or mapped DB grant layer; authorized causal repair |
 | APPLICATION_BLOCKED | Reproduce and repair defect, regression/preservation tests |
 | SECURITY_DENIED_EXACT_PATH | No automatic retry/bypass; independent work; explicit retry §19.6.1 only |
 | OUTCOME_UNKNOWN | Reconciliation only; no duplicate mutation |
