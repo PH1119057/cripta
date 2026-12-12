@@ -1520,7 +1520,9 @@ def test_preinitial_reference_scope_rejects_activation_inputs(fault):
 
 
 @pytest.mark.parametrize("fault", ["none", "replay-refused", "candidate-refused", "wrong-scope"])
-def test_preinitial_collector_preserves_current_and_candidate_evidence(monkeypatch, tmp_path, fault):
+def test_preinitial_collector_preserves_current_and_candidate_evidence(
+    monkeypatch, tmp_path, fault,
+):
     from datetime import UTC, datetime
     from types import SimpleNamespace
     from unittest.mock import Mock
