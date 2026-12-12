@@ -1,4 +1,13 @@
 {
   "schema_version": 6,
-  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"
+  "operation": "PREPARE_SEALED_SUCCESSOR",
+  "component": "ENTRY_OBSERVER",
+  "source_commit": "03382d9e322297b611c0f7d2e3547ddfa0a7be42",
+  "baseline_commit": "77f040ed64302ef40a77fe15a46b860b80b0466c",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "prior_manifest_sha256": "bad8793293cf42859d5596edee233fab735e63d21bca050bd0ff6ddb3e50feea",
+  "prior_unit_sha256": "d94d6cec5d015a6406b6490bfd61e8e5622c39dbeac6328592fe34e04bbf90fb",
+  "prior_binding_main": "604ffd35b195f53579dab7ef777b276a1217d4f0",
+  "prior_binding_request_sha256": "54790f0a153369dbc06e9abd53f581bf87f70114a55572d9fc7b5e33fe2e0c80",
+  "observer_successor_mode": "RUNNING"
 }
