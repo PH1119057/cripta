@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from .component_compatibility_registry import ComponentRelease, ResolutionState
@@ -28,9 +29,19 @@ _SHA = re.compile(r"[a-f0-9]{40}\Z")
 _EPOCH = re.compile(r"p90-real-epoch-[a-f0-9]{40}\Z")
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _SYMBOLS = frozenset().union(*ALLOWED_SYMBOLS.values())
-_MARKET = frozenset({"market-publication", "market-quote", "postfill-source",
-                     "native-mfe-closed5m"})
-_PRIVATE = frozenset({"private-proof", "private-position"})
+class ExitSourceUse(StrEnum):
+    CONTINUOUS = "CONTINUOUS"
+    FIRST_FILL = "FIRST_FILL"
+    TRAIL_RECOVERY = "TRAIL_RECOVERY"
+
+
+# No downstream or unrelated private lane becomes a veto for this source
+# read. The corresponding private/protection check remains at its owner.
+_SOURCE_LANES = {
+    ExitSourceUse.CONTINUOUS: ("market-publication", "native-mfe-closed5m"),
+    ExitSourceUse.FIRST_FILL: ("market-publication", "postfill-source", "native-mfe-closed5m"),
+    ExitSourceUse.TRAIL_RECOVERY: ("market-quote",),
+}
 
 
 class ExitSourceIdentityBlocked(RuntimeError):
@@ -60,7 +71,7 @@ class DirectedExitSourceIdentity:
     lineage: ExitEpochLineage
     consumer: ComponentRelease
     market_provider: ComponentRelease
-    private_provider: ComponentRelease
+    use: ExitSourceUse
 
     @property
     def epoch_id(self) -> str:
@@ -157,45 +168,45 @@ def read_exit_epoch_lineage(
     return ExitEpochLineage(epoch_id, origin, legacy_cohort, plans, frozenset(verified))
 
 
-def select_exit_providers(
-    selection: RuntimeSelection, *, loaded_component_commit: str,
-) -> tuple[ComponentRelease, ComponentRelease]:
-    """All six declared inputs, from the real online selection only."""
+def select_exit_market_provider(
+    selection: RuntimeSelection, *, loaded_component_commit: str, use: ExitSourceUse,
+) -> ComponentRelease:
+    """Verify only the MarketSource inputs needed by this exact Exit path."""
     selection.require_online()
     consumer = selection.release
     _need(consumer.component_id == "EXIT" and consumer.source_commit == loaded_component_commit,
           "CONSUMER")
-    requirements = declared_requirements(consumer)
-    _need(len(requirements) == 6
-          and {q.requirement_id for q in requirements} == _MARKET | _PRIVATE,
-          "REQUIREMENTS")
-    market, private = set(), set()
-    for requirement in requirements:
+    _need(isinstance(use, ExitSourceUse), "SOURCE_USE")
+    requirements = {q.requirement_id: q for q in declared_requirements(consumer)}
+    lanes = _SOURCE_LANES[use]
+    _need(set(lanes) <= requirements.keys(), "REQUIREMENTS")
+    providers = set()
+    for lane in lanes:
+        requirement = requirements[lane]
         decision = selection.resolve(requirement)
-        lane = requirement.requirement_id
-        owner = "MARKET_SOURCE" if lane in _MARKET else "PRIVATE_RUNTIME"
         provider = decision.provider
-        _need(decision.state == ResolutionState.COMPATIBLE and provider is not None
-              and provider.component_id == owner, "INPUT_CONTRACT:" + lane)
+        _need(requirement.provider_component_id == "MARKET_SOURCE"
+              and decision.state == ResolutionState.COMPATIBLE and provider is not None
+              and provider.component_id == "MARKET_SOURCE", "INPUT_CONTRACT:" + lane)
         assert provider is not None
-        (market if lane in _MARKET else private).add(provider)
-    _need(len(market) == len(private) == 1, "PROVIDER_SPLIT")
-    return next(iter(market)), next(iter(private))
+        providers.add(provider)
+    _need(len(providers) == 1, "PROVIDER_SPLIT")
+    return next(iter(providers))
 
 
 def inspect_directed_exit_source_identity(
     connection: Any, *, selection: RuntimeSelection, loaded_component_commit: str,
-    epoch_id: str, legacy_cohort: str, bundles: tuple[object, ...],
+    epoch_id: str, legacy_cohort: str, bundles: tuple[object, ...], use: ExitSourceUse,
 ) -> DirectedExitSourceIdentity:
     """Separate selected artifacts from the immutable historical data origin.
 
     Existing per-position source/plan/IPC/account checks and transaction
     fences remain mandatory. This resolver neither signs nor sends an order.
     """
-    market, private = select_exit_providers(
-        selection, loaded_component_commit=loaded_component_commit,
+    market = select_exit_market_provider(
+        selection, loaded_component_commit=loaded_component_commit, use=use,
     )
     lineage = read_exit_epoch_lineage(
         connection, epoch_id=epoch_id, legacy_cohort=legacy_cohort, bundles=bundles,
     )
-    return DirectedExitSourceIdentity(lineage, selection.release, market, private)
+    return DirectedExitSourceIdentity(lineage, selection.release, market, use)
