@@ -473,3 +473,40 @@ def test_gateway_early_adapter_reuses_existing_actuator(monkeypatch, tmp_path, d
         io.stop_owned.assert_not_called()
         assert events[-1]["phase"] == "DEPLOY_START_INTENT"
         assert actual == {m: bindings[f"candidate.{m}"] for m in adapter._GATEWAY_MEMBERS}
+
+
+def _gateway_import_row():
+    return {"python": [3, 12, 3], "pq": 160004, "versions": {"psycopg": "3.1.17"},
+            "consumer_digest": "a" * 64}
+
+
+def test_gateway_successor_import_abi_does_not_treat_source_digest_as_abi():
+    prior = _gateway_import_row()
+    candidate = {**prior, "consumer_digest": "b" * 64}
+    adapter._verify_import_abi(prior, candidate, source_successor=True)
+    adapter._verify_import_abi(prior, prior, source_successor=False)
+    with pytest.raises(RuntimeError, match="IMPORT_ABI_PARITY"):
+        adapter._verify_import_abi(prior, candidate, source_successor=False)
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"python": [3, 12, 4]}, "IMPORT_ABI_PARITY"),
+    ({"pq": 170000}, "IMPORT_ABI_PARITY"),
+    ({"versions": {"psycopg": "3.2.0"}}, "IMPORT_ABI_PARITY"),
+    ({"consumer_digest": "invalid"}, "IMPORT_PROOF_FORMAT"),
+    ({"unexpected": True}, "IMPORT_PROOF_FORMAT"),
+])
+def test_gateway_successor_import_abi_still_rejects_incompatible_proof(change, reason):
+    prior = _gateway_import_row()
+    with pytest.raises(RuntimeError, match=reason):
+        adapter._verify_import_abi(
+            prior, {**prior, "consumer_digest": "b" * 64, **change}, source_successor=True,
+        )
+
+
+def test_gateway_successor_import_abi_rejects_missing_proof_field():
+    prior = _gateway_import_row()
+    candidate = dict(prior)
+    del candidate["consumer_digest"]
+    with pytest.raises(RuntimeError, match="IMPORT_PROOF_FORMAT"):
+        adapter._verify_import_abi(prior, candidate, source_successor=True)
