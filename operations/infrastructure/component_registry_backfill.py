@@ -1889,24 +1889,23 @@ def _verify_exit_early_checkpoint(
          "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
 
 
-def _exit_successor_artifact(
-    stage: Any, root: Path, dependency: Path, selected: AcceptedExitSuccessor,
-    predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
-    reviewed_main: str, git_bytes: Callable[..., bytes],
-) -> tuple[str, tuple[ProcessIdentity, ...]]:
-    plan = selected.plan
-    need(predecessor.component == "EXIT"
-         and predecessor.source_commit == plan["baseline_commit"]
-         and predecessor.dependency_digest == dependency.name
-         and predecessor.reviewed_main == plan["prior_binding_main"]
-         and predecessor.request_digest == plan["prior_binding_request_sha256"],
-         "EXIT_SUCCESSOR_PREDECESSOR")
+def _exit_successor_sealed_evidence(
+    stage: Any, dependency: Path, selected: AcceptedExitSuccessor,
+    state_root: Path, backup_root: Path, reviewed_main: str,
+    git_bytes: Callable[..., bytes], *, _depth: int = 0,
+) -> tuple[Any, dict[str, Any], Path, dict[str, bytes], bytes]:
+    """Historical artifact/rollback proof, independent of current live PID.
+
+    This never promotes a pending predecessor to behavior-accepted. The
+    outer inventory path separately checks the current selected invocation.
+    """
     adapter, prior_plan, _, prior, candidate_root, files, unit = stage._exit_successor_inputs(
         selected.prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
         state_root=state_root, backup_root=backup_root, dependency=dependency,
+        **({"_depth": _depth} if _depth else {}),
     )
-    need(candidate_root == root and prior_plan == predecessor.plan, "EXIT_SUCCESSOR_PLAN")
-    stage._sealed_successor_files(root, files)
+    need(candidate_root.name == selected.plan["source_commit"], "EXIT_SUCCESSOR_PLAN")
+    stage._sealed_successor_files(candidate_root, files)
     manifest = files["COMPONENT_MANIFEST.json"]
     need(digest(manifest) == selected.manifest_digest, "EXIT_SUCCESSOR_MANIFEST")
     receipt = _protected_read(
@@ -1923,6 +1922,28 @@ def _exit_successor_artifact(
     _verify_exit_early_checkpoint(
         stage, selected, state_root, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
     )
+    return adapter, prior_plan, candidate_root, files, unit
+
+
+def _exit_successor_artifact(
+    stage: Any, root: Path, dependency: Path, selected: AcceptedExitSuccessor,
+    predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> tuple[str, tuple[ProcessIdentity, ...]]:
+    plan = selected.plan
+    need(predecessor.component == "EXIT"
+         and predecessor.dependency_digest == dependency.name
+         and predecessor.reviewed_main == plan["prior_binding_main"]
+         and predecessor.request_digest == plan["prior_binding_request_sha256"],
+         "EXIT_SUCCESSOR_PREDECESSOR")
+    adapter, prior_plan, candidate_root, files, unit = _exit_successor_sealed_evidence(
+        stage, dependency, selected, state_root, backup_root, reviewed_main, git_bytes,
+    )
+    original = prior_plan.get("original_binding_plan", prior_plan)
+    need(candidate_root == root and original == predecessor.plan
+         and predecessor.source_commit == original["source_commit"]
+         and prior_plan["source_commit"] == plan["baseline_commit"], "EXIT_SUCCESSOR_PLAN")
+    manifest = files["COMPONENT_MANIFEST.json"]
     fields = stage._binding_unit(stage._EXIT_OWNER)
     need(stage._unit_file(stage._EXIT_OWNER.unit_path) == unit, "EXIT_SUCCESSOR_UNIT")
     current = adapter.loaded({**prior_plan, "source_commit": root.name}, dependency, new=True)
@@ -2623,9 +2644,21 @@ def _collect_inventory_body(
     if running_observer is not None:
         del historical["ENTRY_OBSERVER"]
     if exit_successor is not None:
-        historical["EXIT"] = (
-            exit_successor.plan["baseline_commit"], exit_successor.plan["dependency_digest"],
-        )
+        exit_plan = exit_successor.plan
+        original_commit = exit_plan["baseline_commit"]
+        if "prior_successor_main" in exit_plan:
+            # Keep the original accepted binding as a distinct historical
+            # ancestor, not the current rollback predecessor.
+            raw = git_bytes("show", exit_plan["prior_binding_main"] + ":" + _REQUEST)
+            matches = tuple(child for child in stage._binding_members(raw)
+                            if digest(child) == exit_plan["prior_binding_request_sha256"])
+            need(len(matches) == 1, "EXIT_SUCCESSOR_ORIGINAL_BINDING")
+            original = stage.parse_binding_request(matches[0])
+            need(original["component"] == "EXIT"
+                 and original["dependency_digest"] == exit_plan["dependency_digest"],
+                 "EXIT_SUCCESSOR_ORIGINAL_BINDING")
+            original_commit = original["source_commit"]
+        historical["EXIT"] = (original_commit, exit_plan["dependency_digest"])
     if observer_successor is not None:
         historical["ENTRY_OBSERVER"] = (
             observer_successor.plan["baseline_commit"], observer_successor.plan["dependency_digest"],
