@@ -396,6 +396,26 @@ def probe(root: Path, dependency: Path | None, program: str, cohort: str,
     return row
 
 
+def _verify_import_abi(prior: dict[str, Any], candidate: dict[str, Any], *,
+                       source_successor: bool) -> None:
+    """Separate interpreter/dependency ABI from a reviewed source identity.
+
+    The initial dependency-only binding must retain its legacy consumer hash.
+    A sealed source successor has independently checked source/manifest bytes;
+    its changed consumer hash is not an ABI failure or compatibility admission.
+    The existing controller admission is still mandatory before activation.
+    """
+    fields = {"python", "pq", "versions", "consumer_digest"}
+    need(set(prior) == set(candidate) == fields
+         and all(isinstance(row["consumer_digest"], str)
+                 and re.fullmatch(r"[a-f0-9]{64}", row["consumer_digest"]) is not None
+                 for row in (prior, candidate)), "IMPORT_PROOF_FORMAT")
+    need(all(prior[key] == candidate[key] for key in fields - {"consumer_digest"}),
+         "IMPORT_ABI_PARITY")
+    need(source_successor or prior["consumer_digest"] == candidate["consumer_digest"],
+         "IMPORT_ABI_PARITY")
+
+
 def http_sample() -> dict[str, Any]:
     result = {}
     for route, code in (("/healthz", 200), ("/login", 200), ("/api/status", 401)):
@@ -592,8 +612,11 @@ def prepare_successor_locked(
         return loaded(plan, old, dependency, old_python=package.prior_meta["python_sha256"])
 
     prior = read_prior()
-    need(probe(old, dependency, _IMPORT, plan["cohort"], isolated=True)
-         == probe(root, dependency, _IMPORT, plan["cohort"], isolated=True), "IMPORT_ABI_PARITY")
+    _verify_import_abi(
+        probe(old, dependency, _IMPORT, plan["cohort"], isolated=True),
+        probe(root, dependency, _IMPORT, plan["cohort"], isolated=True),
+        source_successor=True,
+    )
     probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="prepared")
     source_check()
     package.verify_prior()
@@ -1177,7 +1200,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     need(successor is None or initial["pid"] == prepared_pid, "SUCCESSOR_PREPARED_PID_DRIFT")
     prior_imports = probe(old, prior_dependency, _IMPORT, plan["cohort"], isolated=True)
     candidate_imports = probe(root, dependency, _IMPORT, plan["cohort"], isolated=True)
-    need(prior_imports == candidate_imports, "IMPORT_ABI_PARITY")
+    _verify_import_abi(prior_imports, candidate_imports, source_successor=successor is not None)
     probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="prepared")
     probe(old, prior_dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
     probe(root, dependency, _DB, plan["cohort"], isolated=False, mode="read_model")
@@ -1204,6 +1227,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         "manifest_sha256": dep.digest(manifest), "imports": prior_imports,
         "http": prior_http, "prearm": prearm, "neighbors": neighbors, "migrations": "NONE",
         **({"gateway_early_protocol": 1, "binding_hashes": hashes, "boot_id": boot_id,
+            "candidate_imports": candidate_imports,
             "prior_commit": old.name, "manager_policy": manager_policy}
            if successor is not None else {})})
     for name, data in {**bindings, "manifest.json": proof}.items():
