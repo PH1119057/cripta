@@ -1710,7 +1710,9 @@ def _collect_preinitial_evidence(
     )
     from component_registry_private_proof_shadow import PrivateProofShadowBlocked
     from component_registry_remaining_live import collect_remaining_live
-    from component_registry_remaining_sources import RemainingSourceBlocked, collect_remaining_replay
+    from component_registry_remaining_sources import (
+        RemainingSourceBlocked, collect_remaining_replay,
+    )
     from component_registry_writer import build_plan
 
     before = backfill.inventory_digest(inventory)
@@ -1721,7 +1723,7 @@ def _collect_preinitial_evidence(
     _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
     catalogue.require_declared_graph(releases, provided, required, lanes)
     changed = frozenset({"ENTRY_OBSERVER", "GATEWAY"})
-    affected = {(q.component_id, q.lane_id) for q in required
+    affected = {(q.component_id, q.requirement_id) for q in required
                 if q.component_id in changed or q.provider_component_id in changed}
     _need(len(affected) == 13 and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
     # Exactly the same *in-memory draft* as installed shadow. Its temporary
