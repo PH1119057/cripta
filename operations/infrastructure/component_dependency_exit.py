@@ -105,8 +105,6 @@ def successor_source_plan(
     and runtime assets), not the old component venv. The locked caller must
     independently verify the historical journal, artifact and live binding.
     """
-    from component_release_host import archive_files
-
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
     _need(prior_plan["component"] == "EXIT"
           and prior_plan["source_commit"] == baseline and baseline != commit
@@ -147,17 +145,7 @@ def successor_source_plan(
               and old.get("cutover_authorized") is False
               and old.get("financial_mutation_authorized") is False,
               "SUCCESSOR_PRIOR_MANIFEST")
-    fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
-
-    def closure(source: str) -> dict[str, bytes]:
-        files = archive_files(git_bytes("archive", "--format=tar", source, "--", "src", *fixed))
-        _need(set(fixed) <= set(files)
-              and "src/bybit_workbench/__init__.py" in files
-              and all(name in fixed or name.startswith("src/") for name in files),
-              "SUCCESSOR_CLOSURE")
-        return files
-
-    previous = closure(baseline)
+    previous = _exit_source_closure(baseline, git_bytes)
     hashes = {name: dep.digest(data) for name, data in previous.items()}
     if repeated:
         _need(old.get("local_sources") == {name: value for name, value in hashes.items()
@@ -169,7 +157,64 @@ def successor_source_plan(
     _need(hashes[_ENTRY] == prior_plan["source_sha256"]
           and hashes[_LOCK] == prior_plan["dependency_lock_sha256"],
           "SUCCESSOR_PRIOR_GIT_CLOSURE")
-    files = closure(commit)
+    return _derive_exit_successor_package(
+        plan, prior_plan, git_bytes=git_bytes, previous=previous,
+        prior_unit=prior_unit, dependency=dependency,
+    )
+
+
+def _exit_source_closure(source: str, git_bytes: Callable[..., bytes]) -> dict[str, bytes]:
+    from component_release_host import archive_files
+
+    fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
+    files = archive_files(git_bytes("archive", "--format=tar", source, "--", "src", *fixed))
+    _need(set(fixed) <= set(files)
+          and "src/bybit_workbench/__init__.py" in files
+          and all(name in fixed or name.startswith("src/") for name in files),
+          "SUCCESSOR_CLOSURE")
+    return files
+
+
+def historical_successor_source_plan(
+    plan: dict[str, Any], original: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_unit: bytes, dependency: Path,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    """Reconstruct an already journaled artifact from immutable Git.
+
+    This is historical readback only, never preparation or activation
+    authority. The caller must verify the protected selection journal,
+    preparation receipt, backup and the selected physical artifact. Older
+    no-longer-selected release directories need not be retained forever.
+    """
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    _need(plan["component"] == original["component"] == "EXIT"
+          and plan["dependency_digest"] == original["dependency_digest"]
+          and dependency == _PARENT.parent.parent / "dependencies" / plan["dependency_digest"]
+          and baseline != commit
+          and (baseline != original["source_commit"]) == ("prior_successor_main" in plan)
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+          "SUCCESSOR_HISTORICAL_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", original["source_commit"], baseline)
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    previous = _exit_source_closure(baseline, git_bytes)
+    _need(dep.digest(previous[_LOCK]) == original["dependency_lock_sha256"],
+          "SUCCESSOR_HISTORICAL_LOCK")
+    return _derive_exit_successor_package(
+        plan, original, git_bytes=git_bytes, previous=previous,
+        prior_unit=prior_unit, dependency=dependency,
+    )
+
+
+def _derive_exit_successor_package(
+    plan: dict[str, Any], prior_plan: dict[str, Any], *,
+    git_bytes: Callable[..., bytes], previous: dict[str, bytes],
+    prior_unit: bytes, dependency: Path,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    repeated = "prior_successor_main" in plan
+    files = _exit_source_closure(commit, git_bytes)
     _need(files[_LOCK] == previous[_LOCK], "SUCCESSOR_DEPENDENCY_LOCK")
     template_path = "operations/systemd/cripta-universal-exit-consumer.service"
     template = git_bytes("show", baseline + ":" + template_path)
