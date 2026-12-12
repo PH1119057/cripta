@@ -1802,6 +1802,57 @@ def _collect_preinitial_evidence(
     observe("account_health", lambda: collect_account_health(**args), AccountHealthCollectorBlocked)
     observe("market", lambda: collect_market_shadow(**args), MarketCollectorBlocked)
     observe("owner_health", lambda: collect_owner_health(**args), HealthShadowBlocked)
+    # Keep installed and candidate scopes separate even if every collector
+    # succeeds. The current group evidence still belongs to the prior roots.
+    scopes = {
+        "ENTRY_OBSERVER_prepared_private_proof": {("ENTRY_OBSERVER", "private-proof")},
+        "GATEWAY_prepared_private_proof": {("GATEWAY", "private-proof")},
+        "exit_private_proof": {("EXIT", "private-proof")},
+        "remaining_live": {
+            ("PRIVATE_RUNTIME", "entry-main-command"), ("PRIVATE_RUNTIME", "entry-sub-command"),
+            ("PRIVATE_RUNTIME", "exit-command"), ("EXIT", "private-position"),
+            ("EXIT", "postfill-source"), ("EXIT", "native-mfe-closed5m"),
+        },
+        "market": {
+            ("ENTRY_OBSERVER", "market-publication"), ("EXIT", "market-publication"),
+            ("PRIVATE_RUNTIME", "market-quote"), ("EXIT", "market-quote"),
+        },
+        "owner_health": {
+            ("LIFECYCLE_SUPERVISOR", "observer-status"),
+            ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"),
+        },
+    }
+    assigned = set().union(*scopes.values())
+    scopes["account_health"] = lanes - assigned
+    _need(assigned <= lanes and len(scopes["account_health"]) == 12
+          and sum(map(len, scopes.values())) == len(lanes), "REGISTRY_PREINITIAL_GROUP_SCOPE")
+
+    def identities(rows: Any) -> set[tuple[str, str]]:
+        return {(row["consumer"], row["lane"]) for row in rows}
+
+    for name in ("remaining_live", "market", "owner_health"):
+        if groups[name]["state"] == "OBSERVED":
+            rows = groups[name]["evidence"]
+            _need(identities(rows) == scopes[name] and len(rows) == len(scopes[name]),
+                  "REGISTRY_PREINITIAL_GROUP_COVERAGE")
+    if groups["exit_private_proof"]["state"] == "OBSERVED":
+        rows = groups["exit_private_proof"]["evidence"]
+        _need(len(rows) == 1 and identities([r["source"] for r in rows])
+              == scopes["exit_private_proof"], "REGISTRY_PREINITIAL_EXIT_COVERAGE")
+    if groups["account_health"]["state"] == "OBSERVED":
+        account, health, equality, baseline = groups["account_health"]["evidence"]
+        keys = identities((*account, *health, *baseline))
+        keys.update((r["consumer"], "r06-checkpoint") for r in equality)
+        _need(keys == scopes["account_health"]
+              and len(account) + len(health) + len(equality) + len(baseline) == 13,
+              "REGISTRY_PREINITIAL_ACCOUNT_COVERAGE")
+    for name, scope in scopes.items():
+        groups[name]["lanes"] = sorted(scope)
+        groups[name]["evidence_scope"] = (
+            "PREPARED_ISOLATED" if name.endswith("_prepared_private_proof")
+            else "CURRENT_INSTALLED"
+        )
+    groups["remaining_replay"]["evidence_scope"] = "CURRENT_INSTALLED_REPLAY"
     return {
         "state": "PREINITIAL_EVIDENCE_OBSERVED", "inventory_sha256": before,
         "declared_lane_count": len(lanes), "affected_lanes": sorted(affected),
