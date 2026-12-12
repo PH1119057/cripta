@@ -321,8 +321,13 @@ def _collect_sources(components, inventory, git_bytes, source_check):
     cohorts = {}
     for name in _HEALTH_READERS:
         proc = health._owner_process(members[name], roots[name], scope[name][1][0])
-        cohorts[name] = (health._legacy_lifecycle_cohort(proc) if name == "LIFECYCLE_SUPERVISOR"
-                         else health._owner_env(proc, "CRIPTA_RELEASE_COMMIT"))
+        try:
+            cohorts[name] = (health._legacy_lifecycle_cohort(proc) if name == "LIFECYCLE_SUPERVISOR"
+                             else health._owner_env(proc, "CRIPTA_RELEASE_COMMIT"))
+        except health.HealthShadowBlocked as exc:
+            raise AccountHealthCollectorBlocked(
+                "ACCOUNT_HEALTH_COLLECTOR_COHORT_UNVERIFIED",
+            ) from exc
     _need(all(_SHA.fullmatch(value) is not None for value in cohorts.values()), "COHORT")
     for name, root in roots.items():
         _check_process_root(members[name], root)

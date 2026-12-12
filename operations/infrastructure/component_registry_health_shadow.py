@@ -576,22 +576,90 @@ def _owner_env(proc: Path, key: str, *, default: str | None = None) -> str:
     return values[0].decode("ascii")
 
 
-def _legacy_lifecycle_cohort(proc: Path) -> str:
-    from component_registry_backfill import _protected_chain, _protected_read
+def _legacy_marker_snapshot(marker: Path, global_marker: Path, *, uid: int, gid: int,
+                            controller_uid: int) -> str:
+    """Historical reader input only; never a component or registry identity.
 
+    The deployed legacy runtime tree belongs to cripta, unlike sealed
+    component roots. Pin both directory chains independently. The root-owned
+    global release marker must agree with the exact legacy link and bytes.
+    No arbitrary resolved path is opened and no common protection is relaxed.
+    """
+    from component_registry_backfill import _PinnedEvidenceRoot
+
+    runtime = marker.parent.parent
+    releases = runtime / "releases"
+    current = runtime / "current"
+    _need(marker == current / "INSTALLED_COMMIT", "COLLECTOR_LEGACY_MARKER_SCOPE")
+    global_root = global_marker.parent
+    global_anchor = _PinnedEvidenceRoot(
+        global_root, owner_uid=controller_uid,
+        layout={global_root.parent: (uid, gid, 0o750),
+                global_root: (controller_uid, gid, 0o750)},
+    )
+    try:
+        def read_marker(anchor: Any, path: Path) -> bytes:
+            info = anchor.inspect(path)
+            _need(info.st_gid == gid and stat.S_IMODE(info.st_mode) == 0o640,
+                  "COLLECTOR_LEGACY_MARKER_MODE")
+            return anchor.read(path, 128, expected=info)
+
+        expected = read_marker(global_anchor, global_marker)
+        commit = expected.decode("ascii").removesuffix("\n")
+        _need(_SHA.fullmatch(commit) is not None
+              and expected == (commit + "\n").encode("ascii"), "COLLECTOR_LEGACY_MARKER_VALUE")
+        root = releases / commit
+
+        def link_point() -> tuple[Any, ...]:
+            info = current.lstat()
+            _need(stat.S_ISLNK(info.st_mode) and info.st_uid == controller_uid
+                  and info.st_nlink == 1 and current.readlink() == root,
+                  "COLLECTOR_LEGACY_MARKER_LINK")
+            identity = _PinnedEvidenceRoot._file_identity(info)
+            _need(_PinnedEvidenceRoot._file_identity(current.lstat()) == identity,
+                  "COLLECTOR_LEGACY_MARKER_DRIFT")
+            return identity
+
+        link = link_point()
+        anchor = _PinnedEvidenceRoot(
+            root, owner_uid=uid,
+            layout={p: (uid, gid, 0o750) for p in (runtime, releases, root)},
+        )
+        try:
+            path = root / marker.name
+            raw = read_marker(anchor, path)
+            _need(raw == expected and read_marker(anchor, path) == raw
+                  and link_point() == link
+                  and read_marker(global_anchor, global_marker) == expected,
+                  "COLLECTOR_LEGACY_MARKER_DRIFT")
+            anchor.verify_bound()
+            global_anchor.verify_bound()
+            return commit
+        finally:
+            anchor.close()
+    finally:
+        global_anchor.close()
+
+
+def _legacy_lifecycle_cohort(proc: Path) -> str:
+    import grp
+    import pwd
+
+    from component_release_host import _GLOBAL
+    from component_registry_backfill import BackfillBlocked
+
+    _need(os.geteuid() == 0, "COLLECTOR_LEGACY_MARKER_ACTOR")
     marker = _owner_env(proc, "CRIPTA_RUNTIME_INSTALLED_COMMIT_PATH",
                         default=str(_LEGACY_MARKER))
     _need(marker == str(_LEGACY_MARKER), "COLLECTOR_LEGACY_MARKER_SCOPE")
-    resolved = _LEGACY_MARKER.resolve(strict=True)
-    _need(resolved.parent.parent == _LEGACY_MARKER.parent.parent / "releases"
-          and resolved.name == "INSTALLED_COMMIT", "COLLECTOR_LEGACY_MARKER_ROOT")
-    _protected_chain(resolved.parent)
-    raw = _protected_read(resolved, maximum=128)
-    _need(_LEGACY_MARKER.resolve(strict=True) == resolved
-          and raw == _protected_read(resolved, maximum=128), "COLLECTOR_LEGACY_MARKER_DRIFT")
-    commit = raw.decode("ascii").strip()
-    _need(_SHA.fullmatch(commit) is not None, "COLLECTOR_LEGACY_MARKER_VALUE")
-    return commit
+    actor = pwd.getpwnam("cripta")
+    gid = grp.getgrnam("cripta").gr_gid
+    _need(actor.pw_uid != 0 and actor.pw_gid == gid != 0, "COLLECTOR_LEGACY_MARKER_ACTOR")
+    try:
+        return _legacy_marker_snapshot(_LEGACY_MARKER, _GLOBAL, uid=actor.pw_uid,
+                                       gid=gid, controller_uid=0)
+    except (BackfillBlocked, OSError, UnicodeError) as exc:
+        raise HealthShadowBlocked("HEALTH_SHADOW_COLLECTOR_LEGACY_MARKER_UNVERIFIED") from exc
 
 
 def _owner_status_snapshot(path: Path, uid: int, gid: int) -> bytes:

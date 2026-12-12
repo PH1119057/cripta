@@ -451,3 +451,74 @@ def test_fixed_collectors_own_their_legacy_verdicts():
     ):
         with pytest.raises(backfill.BackfillBlocked, match="INITIAL_COLLECTED"):
             backfill.bind_initial_collected_evidence(evidence, **{**args, **patch})
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "different-global", "wrong-link", "relative-link", "symlink-file",
+    "hardlink-file", "writable-file", "writable-parent", "changed-during-read",
+])
+def test_legacy_marker_snapshot_pins_both_chains(monkeypatch, tmp_path, fault):
+    import os
+
+    import component_registry_backfill as backfill
+
+    uid, gid = os.getuid(), os.getgid()
+    runtime = tmp_path / "runtime"
+    root = runtime / "releases" / COHORT
+    root.mkdir(parents=True)
+    for directory in (runtime, root.parent, root):
+        directory.chmod(0o750)
+    current = runtime / "current"
+    current.symlink_to(root, target_is_directory=True)
+    marker = root / "INSTALLED_COMMIT"
+    global_root = tmp_path / "state" / "release"
+    global_root.mkdir(parents=True)
+    for directory in (global_root.parent, global_root):
+        directory.chmod(0o750)
+    global_marker = global_root / "INSTALLED_COMMIT"
+    raw = (COHORT + "\n").encode("ascii")
+    for path in (marker, global_marker):
+        path.write_bytes(raw)
+        path.chmod(0o640)
+
+    # CI uses the unprivileged fixture owner for both actors. Only ancestors
+    # outside the two fixture chains differ from the deployed root-owned ones.
+    real = backfill._PinnedEvidenceRoot
+
+    class FixtureAnchor(real):
+        def _check_layout(self, path, info):
+            if path in self._layout:
+                super()._check_layout(path, info)
+
+        def read(self, path, maximum, **kwargs):
+            result = super().read(path, maximum, **kwargs)
+            if fault == "changed-during-read" and path == marker:
+                marker.write_bytes(b"d" * 40 + b"\n")
+            return result
+
+    monkeypatch.setattr(backfill, "_PinnedEvidenceRoot", FixtureAnchor)
+    if fault == "different-global":
+        global_marker.write_bytes(b"e"*40 + b"\n")
+    elif fault in ("wrong-link", "relative-link"):
+        current.unlink()
+        current.symlink_to(root.parent / ("f"*40) if fault == "wrong-link"
+                           else Path("releases") / COHORT, target_is_directory=True)
+    elif fault == "symlink-file":
+        marker.unlink()
+        marker.symlink_to(global_marker)
+    elif fault == "hardlink-file":
+        marker.unlink()
+        os.link(global_marker, marker)
+    elif fault == "writable-file":
+        marker.chmod(0o660)
+    elif fault == "writable-parent":
+        root.parent.chmod(0o770)
+
+    args = dict(uid=uid, gid=gid, controller_uid=uid)
+    if fault == "none":
+        assert health._legacy_marker_snapshot(
+            current / marker.name, global_marker, **args,
+        ) == COHORT
+    else:
+        with pytest.raises((RuntimeError, OSError)):
+            health._legacy_marker_snapshot(current / marker.name, global_marker, **args)
