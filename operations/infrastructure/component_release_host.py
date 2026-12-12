@@ -1505,19 +1505,31 @@ def _load_registry_shadow_verifiers(
 
     closure = Path(__file__).resolve().parent
     _need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None
-          and closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "REGISTRY_SHADOW_CLOSURE")
+          and _component_closure_matches(closure, state_root), "REGISTRY_SHADOW_CLOSURE")
     _protected(closure, directory=True)
     info = _protected(lock_path)
     held = os.fstat(lock_fd)
     _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    _need(all(name in sys.modules for name in (
-        "bybit_workbench.component_compatibility_registry",
-        "component_registry_writer", "component_registry_receipts", "component_registry_backfill",
-    )), "REGISTRY_SHADOW_PREREQUISITE")
+    base_paths = ()
+    if _OBSERVATION_CLOSURE.get():
+        # Pure in-memory plan construction only. Do NOT construct the
+        # registry writer/backend, peer connection or receipt delivery root.
+        _need("component_registry_backfill" in sys.modules, "REGISTRY_SHADOW_PREREQUISITE")
+        base_paths = (
+            ("bybit_workbench.component_compatibility_registry",
+             "src/bybit_workbench/component_compatibility_registry.py"),
+            ("component_registry_receipts", "operations/infrastructure/component_registry_receipts.py"),
+            ("component_registry_writer", "operations/infrastructure/component_registry_writer.py"),
+        )
+    else:
+        _need(all(name in sys.modules for name in (
+            "bybit_workbench.component_compatibility_registry",
+            "component_registry_writer", "component_registry_receipts", "component_registry_backfill",
+        )), "REGISTRY_SHADOW_PREREQUISITE")
     catalogue = "bybit_workbench.p90_component_contracts"
     paths = (
+        *base_paths,
         (catalogue, "src/bybit_workbench/p90_component_contracts.py"),
         *((name, "operations/infrastructure/" + name + ".py") for name in (
             "component_registry_health_shadow",
@@ -1558,6 +1570,176 @@ def _load_registry_shadow_verifiers(
         for name in reversed(loaded):
             sys.modules.pop(name, None)
         raise
+
+
+
+def _collect_registry_shadow_evidence(
+    *, reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    inventory: Any, stage: Any, backfill: Any, catalogue: Any,
+) -> tuple[Any, dict[str, Any], str]:
+    """The fixed observation operation owns every endpoint result.
+
+    Draft receipts exist only in memory. No caller evidence, registry backend,
+    database writes or service actuator. Legacy verdicts are derived from
+    actual verified observations; compatibility is not financial readiness.
+    """
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from component_registry_account_health_collector import collect_account_health
+    from component_registry_health_shadow import collect_owner_health
+    from component_registry_market_collector import collect_market_shadow
+    from component_registry_private_proof_collector import collect_private_proof
+    from component_registry_remaining_live import collect_remaining_live
+    from component_registry_remaining_sources import collect_remaining_replay
+    from component_registry_writer import build_plan
+
+    before = backfill.inventory_digest(inventory)
+    generation = "shadow-" + before
+    releases = tuple(member.release() for member in inventory)
+    provided = tuple(p for release in releases for p in catalogue.declared_provisions(release))
+    required = tuple(q for release in releases for q in catalogue.declared_requirements(release))
+    lanes = catalogue.declared_lane_scope()
+    _need(len(lanes) == len(required) == 28, "REGISTRY_SHADOW_SCOPE")
+    catalogue.require_declared_graph(releases, provided, required, lanes)
+    plan = build_plan(
+        generation_id=generation, previous_generation=None,
+        selected=tuple(ActiveSelection(generation, release, generation, release)
+                       for release in releases),
+        provided=provided, required=required,
+        installed_at={member.component: member.accepted_at for member in inventory},
+    )
+    args = dict(components=stage._COMPONENTS, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, inventory=inventory, plan=plan)
+    source_check()
+    # Replay may be the slower operation. Collect current market/health
+    # samples after it; each original reader owns its own freshness checks.
+    replay = collect_remaining_replay(**args)
+    remaining = collect_remaining_live(**args, replay=replay)
+    private = collect_private_proof(**args, observed_at=datetime.now(UTC))
+    account, entry_health, equality, baseline = collect_account_health(**args)
+    market = collect_market_shadow(**args)
+    owner = collect_owner_health(**args)
+
+    legacy: dict[tuple[str, str], str] = {}
+
+    def add(key: tuple[str, str], state: str) -> None:
+        _need(key in lanes and key not in legacy and state in (
+            "COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT",
+        ), "REGISTRY_SHADOW_LEGACY_SCOPE")
+        legacy[key] = state
+
+    for row in account:
+        add((row["consumer"], row["lane"]), row["legacy_state"])
+    for row in entry_health:
+        _need(row["legacy_ready"] is True and row["directed_ready"] is True,
+              "REGISTRY_SHADOW_ENTRY_HEALTH")
+        add((row["consumer"], row["lane"]), "COMPATIBLE")
+    # Gateway has two Strategy samples for its single directed R06 lane.
+    for consumer in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"):
+        values = [row["legacy_state"] for row in equality if row["consumer"] == consumer]
+        _need(len(values) == (2 if consumer == "GATEWAY" else 1)
+              and len(set(values)) == 1, "REGISTRY_SHADOW_R06_SCOPE")
+        add((consumer, "r06-checkpoint"), values[0])
+    for row in baseline:
+        _need(row["legacy_baseline_result"] == row["directed_baseline_result"],
+              "REGISTRY_SHADOW_BASELINE_PARITY")
+        add((row["consumer"], row["lane"]), "COMPATIBLE")
+    for row in market:
+        # The market collector has already independently verified all four
+        # lanes, including actual positive input and typed refusals.
+        add((row["consumer"], row["lane"]), row.get("legacy_state", "COMPATIBLE"))
+    evidence = backfill.InitialContractEvidence(
+        inventory_sha256=before, provided=provided, required=required,
+        reviewed_lanes=lanes, legacy=legacy, r06_equality=equality,
+        market_shadow=market, health_shadow=entry_health,
+        account_shadow=account, baseline_shadow=baseline,
+    )
+    evidence = backfill.bind_initial_collected_evidence(
+        evidence, owner_health=owner, private_proof=private, remaining=remaining,
+    )
+    result = backfill.verify_initial_shadow(
+        generation_id=generation, inventory=inventory, evidence=evidence,
+    )
+    _need(backfill.inventory_digest(inventory) == before
+          and result["inventory_sha256"] == before
+          and result["activation_authority"] is False and result["registry_written"] is False
+          and len(result["lanes"]) == 28, "REGISTRY_SHADOW_RESULT")
+    source_check()
+    return evidence, result, generation
+
+
+def _observe_registry_shadow(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Fixed full directed shadow/parity observation, no activation path."""
+    request = json.loads(raw)
+    _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
+          and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
+    source_check()
+    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+          "REGISTRY_SHADOW_SOURCE")
+    release_root, layout = _observation_layout(state_root, backup_root)
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    token = _OBSERVATION_CLOSURE.set(True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        module, stage = _load_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+        )
+        with module._pinned_inventory_roots(
+            state_root, backup_root, release_root=release_root, layout=layout,
+        ):
+            def collect() -> Any:
+                inventory = module.collect_inventory(
+                    stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, state_root=state_root, backup_root=backup_root,
+                    lock_path=lock_path, lock_fd=fd, observation_only=True,
+                )
+                _need({m.component for m in inventory} == set(stage.registered_component_scope())
+                      and len(inventory) == 23 and sum(len(m.processes) for m in inventory) == 24,
+                      "REGISTRY_SHADOW_PHYSICAL_SCOPE")
+                return inventory
+
+            inventory = collect()
+            catalogue = _load_registry_shadow_verifiers(
+                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+            )
+            evidence, result, generation = _collect_registry_shadow_evidence(
+                reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+                inventory=inventory, stage=stage, backfill=module, catalogue=catalogue,
+            )
+            before = module.inventory_digest(inventory)
+            _need(evidence.inventory_sha256 == result["inventory_sha256"] == before
+                  and module.inventory_digest(collect()) == before, "REGISTRY_SHADOW_COHORT_DRIFT")
+            _need(result["state"] == "SHADOW_PARITY_VERIFIED"
+                  and result["activation_authority"] is False and result["registry_written"] is False
+                  and len(result["lanes"]) == 28, "REGISTRY_SHADOW_RESULT")
+            data = _json({
+                "schema_version": 1, "state": "SHADOW_PARITY_VERIFIED",
+                "reviewed_main": reviewed_main, "request_sha256": _hash(raw),
+                "observed_at": datetime.now(UTC).isoformat(), "generation_id": generation,
+                "inventory_sha256": before, "physical_inventory": module.inventory_snapshot(inventory),
+                "comparison": result, "activation_authority": False, "registry_written": False,
+                "legacy": [[c, lane, evidence.legacy[c, lane]]
+                           for c, lane in sorted(evidence.reviewed_lanes)],
+                **{name: getattr(evidence, name) for name in (
+                    "r06_equality", "market_shadow", "health_shadow", "account_shadow",
+                    "baseline_shadow", "private_proof_shadow", "remaining_endpoint_shadow",
+                )},
+            })
+            source_check()
+            anchor = module._inventory_anchor(state_root)
+            _need(anchor is not None and anchor.path == state_root, "REGISTRY_SHADOW_RECEIPT_ROOT")
+            key = anchor.publish_shadow_receipt(data)
+            _need(key == _hash(data), "REGISTRY_SHADOW_RECEIPT")
+        print("REGISTRY_SHADOW_RECEIPT=" + key, flush=True)
+        print("REGISTRY_SHADOW_COUNTS=28/28 activation_authority=NO", flush=True)
+        return "COMPONENT_STATUS_OBSERVED"
+    finally:
+        _OBSERVATION_CLOSURE.reset(token)
+        os.close(fd)
 
 
 def _activate_initial_registry(
@@ -2182,10 +2364,14 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
-        if value.get("operation") == "OBSERVE_COMPONENT_REGISTRY_INVENTORY":
+        if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",
+                                      "OBSERVE_COMPONENT_REGISTRY_SHADOW"):
             _need(registry_evidence is None and compatibility_check is None
                   and observer_admission is None, "REGISTRY_OBSERVATION_CALLBACK_SCOPE")
-            return _observe_registry_inventory(
+            observe = (_observe_registry_inventory
+                       if value["operation"] == "OBSERVE_COMPONENT_REGISTRY_INVENTORY"
+                       else _observe_registry_shadow)
+            return observe(
                 raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
                 state_root=state_root, backup_root=backup_root, lock_path=lock_path,
             )

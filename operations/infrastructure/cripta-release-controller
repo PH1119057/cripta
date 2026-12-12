@@ -1014,7 +1014,8 @@ def _check_pinned_component_source(target: str, target_tree: str) -> None:
 
 def _component_work_parent(selection: dict[str, Any]) -> Path:
     """The observation loader must not import through a mutable state ancestor."""
-    if selection.get("operation") != "OBSERVE_COMPONENT_REGISTRY_INVENTORY":
+    if selection.get("operation") not in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",
+                                          "OBSERVE_COMPONENT_REGISTRY_SHADOW"):
         return CONTROLLER_STATE
     parent = Path("/tmp")
     info = parent.lstat()

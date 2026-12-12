@@ -260,3 +260,16 @@ def test_exact_parent_layout_is_rechecked(pinned):
         anchor.verify_bound()
     finally:
         anchor.close()
+
+
+def test_shadow_receipt_has_separate_fixed_namespace(pinned):
+    root, anchor = pinned
+    data = b'{"activation_authority":false,"registry_written":false}'
+    key = anchor.publish_shadow_receipt(data)
+    path = root / ("registry-shadow-" + key + ".json")
+    assert key == backfill.digest(data) and path.read_bytes() == data
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert not (root / ("registry-inventory-" + key + ".json")).exists()
+    with pytest.raises(FileExistsError):
+        anchor.publish_shadow_receipt(data)
+    assert path.read_bytes() == data

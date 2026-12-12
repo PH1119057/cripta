@@ -1132,13 +1132,19 @@ def test_registry_transition_required_only_after_actual_state(tmp_path, monkeypa
     assert not host._registry_transition_required(tmp_path, raw)
 
 
-def test_registry_observation_selector_is_fixed_and_has_no_actuator(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("operation", "function"), [
+    ("OBSERVE_COMPONENT_REGISTRY_INVENTORY", "_observe_registry_inventory"),
+    ("OBSERVE_COMPONENT_REGISTRY_SHADOW", "_observe_registry_shadow"),
+])
+def test_registry_observation_selector_is_fixed_and_has_no_actuator(
+    tmp_path, monkeypatch, operation, function,
+):
     from unittest.mock import Mock
 
-    raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_INVENTORY"}'
+    raw = json.dumps({"schema_version": 6, "operation": operation}).encode()
     execute = Mock(return_value="COMPONENT_STATUS_OBSERVED")
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(host, "_observe_registry_inventory", execute)
+    monkeypatch.setattr(host, function, execute)
     actuator = Mock(side_effect=AssertionError("must not load actuator"))
     monkeypatch.setattr(host, "_load_dependency_prepare", actuator)
     args = dict(reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(),
@@ -1282,3 +1288,162 @@ def test_observation_layout_rejects_foreign_roots_and_actor(monkeypatch):
     monkeypatch.setattr(host.os, "getegid", lambda: 109)
     with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_ROOT_SCOPE"):
         host._observation_layout(state, backup)
+
+
+def test_shadow_observation_receipt_rechecks_inventory_and_never_activates(tmp_path, monkeypatch):
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_backfill as module
+
+    raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_SHADOW"}'
+    names = tuple("C"+str(i) for i in range(23))
+    inventory = tuple(SimpleNamespace(component=name, processes=(1, 2) if i == 0 else (1,))
+                      for i, name in enumerate(names))
+    snapshot = [{"component": name} for name in names]
+    stage = SimpleNamespace(registered_component_scope=lambda: dict.fromkeys(names))
+    catalogue = object()
+    scope = frozenset(("C", "lane-" + str(i)) for i in range(28))
+    evidence = module.InitialContractEvidence(
+        inventory_sha256="b"*64, provided=(), required=(), reviewed_lanes=scope,
+        legacy=dict.fromkeys(scope, "COMPATIBLE"),
+    )
+    result = {"state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": "b"*64,
+              "activation_authority": False, "registry_written": False,
+              "lanes": [{"consumer": c, "lane": lane} for c, lane in sorted(scope)]}
+    monkeypatch.setattr(module, "inventory_digest", lambda rows: "b"*64 if rows == inventory else "c"*64)
+    monkeypatch.setattr(module, "inventory_snapshot", lambda _: snapshot)
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    collect = Mock(return_value=inventory)
+    monkeypatch.setattr(module, "collect_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_: (module, stage))
+    monkeypatch.setattr(host, "_load_registry_shadow_verifiers", lambda *_: catalogue)
+    compare = Mock(return_value=(evidence, result, "shadow-fixture"))
+    monkeypatch.setattr(host, "_collect_registry_shadow_evidence", compare)
+    monkeypatch.setattr(host, "_observation_layout", lambda *_: (tmp_path, None))
+    forbidden = Mock(side_effect=AssertionError("registry writer/activation forbidden"))
+    monkeypatch.setattr(host, "_load_registry_writer", forbidden)
+    monkeypatch.setattr(host, "_activate_initial_registry", forbidden)
+    lock = tmp_path / "lock"
+    lock.touch()
+    args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=lock)
+
+    with pytest.raises(RuntimeError, match="REGISTRY_SHADOW_REQUEST"):
+        host._observe_registry_shadow(raw[:-1]+b',"generation_id":"external"}', **args)
+    collect.assert_not_called()
+    assert host._observe_registry_shadow(raw, **args) == "COMPONENT_STATUS_OBSERVED"
+    assert collect.call_count == 2
+    assert all(call.kwargs["observation_only"] is True for call in collect.call_args_list)
+    assert compare.call_args.kwargs["inventory"] == inventory
+    assert compare.call_args.kwargs["catalogue"] is catalogue
+    assert not host._OBSERVATION_CLOSURE.get() and module._INVENTORY_ROOTS.get() == ()
+    path, = tmp_path.glob("registry-shadow-*.json")
+    receipt = json.loads(path.read_bytes())
+    assert path.stem == "registry-shadow-"+host._hash(path.read_bytes())
+    assert receipt["activation_authority"] is receipt["registry_written"] is False
+    assert receipt["physical_inventory"] == snapshot
+    assert receipt["comparison"] == result and len(receipt["legacy"]) == 28
+    assert not list(tmp_path.glob("registry-inventory-*.json"))
+    changed = (*inventory[:-1], SimpleNamespace(component=names[-1], processes=(9,)))
+    collect.side_effect = [inventory, changed]
+    with pytest.raises(RuntimeError, match="REGISTRY_SHADOW_COHORT_DRIFT"):
+        host._observe_registry_shadow(raw, **args)
+    assert list(tmp_path.glob("registry-shadow-*.json")) == [path]
+    assert not host._OBSERVATION_CLOSURE.get() and module._INVENTORY_ROOTS.get() == ()
+    forbidden.assert_not_called()
+
+
+def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_account_health_collector as db
+    import component_registry_backfill as backfill
+    import component_registry_health_shadow as health
+    import component_registry_market_collector as market
+    import component_registry_private_proof_collector as private
+    import component_registry_private_proof_shadow as private_scope
+    import component_registry_remaining_live as live
+    import component_registry_remaining_sources as remaining
+    from component_dependency_prepare import registered_component_scope
+
+    from bybit_workbench import p90_component_contracts as catalogue
+
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    inventory = []
+    pid = 100
+    for name, (_, units) in registered_component_scope().items():
+        processes = tuple(backfill.ProcessIdentity(unit, pid+i, "1000")
+                          for i, unit in enumerate(units))
+        pid += len(units)
+        inventory.append(backfill.PhysicalMember(
+            name, "a"*40, "b"*64, "c"*64, now, "d"*64, processes,
+        ))
+    inventory = tuple(inventory)
+    account = tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE"}
+                    for c, lane in sorted(db.account.account_lanes()))
+    entry_health = tuple({"consumer": c, "lane": lane,
+                          "legacy_ready": True, "directed_ready": True}
+                         for c, lane in sorted(health.entry_health_lanes()))
+    equality = tuple({"consumer": c, "strategy_id": strategy,
+                      "legacy_state": "BLOCKED_INPUT_CONTRACT"}
+                     for c, strategy in (("ENTRY_MAIN", db.r06.MAIN_ID),
+                                         ("ENTRY_SUB", db.r06.SUB_ID),
+                                         ("GATEWAY", db.r06.MAIN_ID),
+                                         ("GATEWAY", db.r06.SUB_ID)))
+    baseline = tuple({"consumer": c, "lane": lane,
+                      "legacy_baseline_result": "NOT_CURRENT",
+                      "directed_baseline_result": "NOT_CURRENT"}
+                     for c, lane in sorted(db.r06.baseline_lanes()))
+    market_rows = tuple({"consumer": c, "lane": lane} for c, lane in sorted(market._LANES))
+    def good(scope):
+        return tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE",
+                      "directed_state": "COMPATIBLE"} for c, lane in sorted(scope))
+
+    owner_scope = (("LIFECYCLE_SUPERVISOR", "observer-status"),
+                   ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"))
+    owner_rows = tuple({"consumer": c, "lane": lane, "legacy_ready": True,
+                        "directed_ready": True} for c, lane in owner_scope)
+    replay = object()
+    monkeypatch.setattr(db, "collect_account_health", Mock(return_value=(
+        account, entry_health, equality, baseline,
+    )))
+    monkeypatch.setattr(market, "collect_market_shadow", Mock(return_value=market_rows))
+    monkeypatch.setattr(remaining, "collect_remaining_replay", Mock(return_value=replay))
+    monkeypatch.setattr(live, "collect_remaining_live", Mock(return_value=good(remaining.remaining_lanes())))
+    monkeypatch.setattr(private, "collect_private_proof", Mock(return_value=good(private_scope.private_proof_lanes())))
+    monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=owner_rows))
+    scope = catalogue.declared_lane_scope()
+    calls = []
+
+    def verify(*, generation_id, inventory, evidence):
+        assert set(evidence.legacy) == scope
+        assert evidence.legacy["GATEWAY", "r06-checkpoint"] == "BLOCKED_INPUT_CONTRACT"
+        assert len(evidence.health_shadow) == 7 and len(evidence.remaining_endpoint_shadow) == 6
+        assert len(evidence.private_proof_shadow) == 3 and len(evidence.market_shadow) == 4
+        calls.append(evidence)
+        return {"state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": evidence.inventory_sha256,
+                "activation_authority": False, "registry_written": False, "lanes": tuple(scope)}
+
+    monkeypatch.setattr(backfill, "verify_initial_shadow", verify)
+    forbidden = Mock(side_effect=AssertionError("writer forbidden"))
+    monkeypatch.setattr(host, "_load_registry_writer", forbidden)
+    stage = SimpleNamespace(_COMPONENTS=Path("/srv/cripta/components"))
+    evidence, result, generation = host._collect_registry_shadow_evidence(
+        reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(), inventory=inventory,
+        stage=stage, backfill=backfill, catalogue=catalogue,
+    )
+    assert calls == [evidence] and len(result["lanes"]) == 28
+    assert generation == "shadow-" + backfill.inventory_digest(inventory)
+    assert live.collect_remaining_live.call_args.kwargs["replay"] is replay
+    assert all(fn.call_count == 1 for fn in (
+        db.collect_account_health, market.collect_market_shadow, remaining.collect_remaining_replay,
+        live.collect_remaining_live, private.collect_private_proof, health.collect_owner_health,
+    ))
+    forbidden.assert_not_called()

@@ -821,11 +821,20 @@ class _PinnedEvidenceRoot:
         return info
 
     def publish_inventory_receipt(self, data: bytes) -> str:
-        """Only the content-addressed observation receipt; no generic writer."""
-        need(0 < len(data) <= 1024 * 1024 and os.geteuid() == self._owner_uid,
+        """Only the content-addressed physical inventory observation receipt."""
+        return self._publish_observation_receipt(data, shadow=False)
+
+    def publish_shadow_receipt(self, data: bytes) -> str:
+        """Only a full nonauthorizing shadow observation receipt."""
+        return self._publish_observation_receipt(data, shadow=True)
+
+    def _publish_observation_receipt(self, data: bytes, *, shadow: bool) -> str:
+        """Two fixed namespaces; no caller-supplied filename or target path."""
+        maximum = (4 if shadow else 1) * 1024 * 1024
+        need(0 < len(data) <= maximum and os.geteuid() == self._owner_uid,
              "ANCHOR_RECEIPT_BOUNDS")
         key = digest(data)
-        name = "registry-inventory-" + key + ".json"
+        name = ("registry-shadow-" if shadow else "registry-inventory-") + key + ".json"
         self.verify_bound()
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(name, flags, 0o600, dir_fd=self._fd)
