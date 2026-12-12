@@ -1,13 +1,10 @@
 {
   "schema_version": 6,
-  "operation": "PREPARE_SEALED_SUCCESSOR",
-  "component": "ENTRY_OBSERVER",
-  "source_commit": "c581e7f7ba79bab1956f1c241b615a5e1927e439",
-  "baseline_commit": "77f040ed64302ef40a77fe15a46b860b80b0466c",
-  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-  "prior_manifest_sha256": "bad8793293cf42859d5596edee233fab735e63d21bca050bd0ff6ddb3e50feea",
-  "prior_unit_sha256": "d94d6cec5d015a6406b6490bfd61e8e5622c39dbeac6328592fe34e04bbf90fb",
-  "prior_binding_main": "604ffd35b195f53579dab7ef777b276a1217d4f0",
-  "prior_binding_request_sha256": "54790f0a153369dbc06e9abd53f581bf87f70114a55572d9fc7b5e33fe2e0c80",
-  "observer_successor_mode": "RUNNING"
+  "operation": "INSTALL_R06_DIRECTED_SCHEMA",
+  "forward_sha256": "603fca6df171a8bc9094e5f69be1915d34104a22579a7c65a3d3d7a9e4314acd",
+  "reverse_sha256": "8bc1f943b25d90128dcdce40864f963c75479d040a21ad24d333771d15b00560",
+  "catalog_sha256": "215f0053816902324dc41571fca80bda5cc44c1b0ae1996904b1a01d120b92c0",
+  "rehearsal_commit": "d3d931096f8e3a5f92183a6bf3257b7d4e515d22",
+  "rehearsal_run_id": "20261212T182940Z_c6d0bfa10c",
+  "rehearsal_sha256": "66452799d19d214bcdbf6dabb00567909c24a7e19c0dc78c4c5c13705bdb7196"
 }
