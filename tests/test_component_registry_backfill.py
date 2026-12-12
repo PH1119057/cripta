@@ -1197,3 +1197,62 @@ def test_observer_new_invocation_is_observation_not_acceptance():
             reviewed_lanes=frozenset(), legacy={},
         )
 
+
+@pytest.mark.parametrize("case", [
+    "exact", "descendant", "changed_request", "wrong_digest", "component", "source",
+    "dependency", "unrelated", "invalid_reference", "unreviewed_actual",
+])
+def test_observer_predecessor_preserves_exact_request_across_main(case):
+    from dataclasses import replace
+
+    reference, actual, current = "a"*40, "b"*40, "c"*40
+    raw = b'{"component":"ENTRY_OBSERVER"}\n'
+    request = backfill.digest(raw)
+    receipt = backfill.AcceptedBinding(
+        "ENTRY_OBSERVER", "d"*40, "e"*64, request, actual, "f"*64,
+        datetime(2026, 12, 8, tzinfo=UTC), {},
+    )
+    plan = {"prior_binding_main": reference, "prior_binding_request_sha256": request}
+    if case == "exact":
+        receipt = replace(receipt, reviewed_main=reference)
+    elif case == "wrong_digest":
+        plan["prior_binding_request_sha256"] = "0"*64
+    elif case == "component":
+        receipt = replace(receipt, component="EXIT")
+    elif case == "source":
+        receipt = replace(receipt, source_commit="0"*40)
+    elif case == "dependency":
+        receipt = replace(receipt, dependency_digest="0"*64)
+    elif case == "invalid_reference":
+        plan["prior_binding_main"] = "not-a-commit"
+
+    def git(*args):
+        if args[0] == "merge-base":
+            if ((case == "unrelated" and args[2:] == (reference, actual))
+                    or (case == "unreviewed_actual" and args[2:] == (actual, current))):
+                raise RuntimeError("not an ancestor")
+            assert args[1] == "--is-ancestor"
+            assert args[2:] in ((reference, receipt.reviewed_main),
+                                (receipt.reviewed_main, current))
+            return b""
+        assert args[0] == "show"
+        assert args[1] in (reference + ":" + backfill._REQUEST,
+                           actual + ":" + backfill._REQUEST)
+        if case == "changed_request" and args[1].startswith(actual):
+            return raw + b" "
+        return raw
+
+    def check():
+        return backfill._observer_predecessor_request(
+            receipt, plan, prior=Path("d"*40), dependency=Path("e"*64),
+            reviewed_main=current, git_bytes=git,
+        )
+
+    if case in ("exact", "descendant"):
+        assert check() == raw
+    elif case in ("unrelated", "unreviewed_actual"):
+        with pytest.raises(RuntimeError, match="not an ancestor"):
+            check()
+    else:
+        with pytest.raises(backfill.BackfillBlocked, match="OBSERVER_SUCCESSOR_PREDECESSOR"):
+            check()
