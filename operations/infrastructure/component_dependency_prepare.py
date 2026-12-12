@@ -3281,13 +3281,13 @@ def _verify_exit_predecessor(
 
 def _exit_successor_inputs(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
-    state_root: Path, backup_root: Path, dependency: Path, _depth: int = 0,
+    state_root: Path, backup_root: Path, dependency: Path,
 ) -> tuple[Any, dict[str, Any], Path, bytes, Path, dict[str, bytes], bytes]:
     """Rebuild the historical predecessor and candidate without staging or switching."""
     from component_release_host import _protected, _read_evidence
 
     plan = _successor_request(raw)
-    _need(plan["component"] == "EXIT" and 0 <= _depth <= 8, "SUCCESSOR_EXIT_SCOPE")
+    _need(plan["component"] == "EXIT", "SUCCESSOR_EXIT_SCOPE")
     if "prior_successor_main" in plan:
         # Only an exact, durably selected successor may be a predecessor.
         # Pending behavior is a repair/rollback input, never registry acceptance.
@@ -3310,7 +3310,7 @@ def _exit_successor_inputs(
         adapter, ancestor, old_root, old_files, prior_unit = (
             history._exit_successor_sealed_evidence(
                 sys.modules[__name__], dependency, selected, state_root,
-                backup_root, reviewed_main, git_bytes, _depth=_depth + 1,
+                backup_root, reviewed_main, git_bytes,
             )
         )
         marker = old_files["COMPONENT_MANIFEST.json"]
