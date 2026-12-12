@@ -1766,14 +1766,16 @@ def _collect_preinitial_evidence(
         _need(_hash(prepared) == ref["prepare_request_sha256"]
               and stage._successor_request(prepared)["component"] == component,
               "REGISTRY_PREINITIAL_PREPARATION_DRIFT")
-        observe(
-            component + "_prepared_private_proof",
-            lambda ref=ref, prepared=prepared: collect_prepared_private_proof(
+        def candidate_probe(
+            ref: dict[str, Any] = ref, prepared: bytes = prepared,
+        ) -> dict[str, Any]:
+            return collect_prepared_private_proof(
                 stage=stage, selection=ref, prepared=prepared, reviewed_main=reviewed_main,
                 git_bytes=git_bytes, source_check=source_check, state_root=state_root,
                 backup_root=backup_root, inventory=inventory, observed_at=datetime.now(UTC),
-            ), PrivateProofShadowBlocked,
-        )
+            )
+
+        observe(component + "_prepared_private_proof", candidate_probe, PrivateProofShadowBlocked)
         row = groups[component + "_prepared_private_proof"]
         if row["state"] == "OBSERVED":
             proof = row["evidence"]
@@ -1823,7 +1825,7 @@ def _collect_preinitial_evidence(
         },
     }
     assigned = set().union(*scopes.values())
-    scopes["account_health"] = lanes - assigned
+    scopes["account_health"] = set(lanes) - assigned
     _need(assigned <= lanes and len(scopes["account_health"]) == 12
           and sum(map(len, scopes.values())) == len(lanes), "REGISTRY_PREINITIAL_GROUP_SCOPE")
 
