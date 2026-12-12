@@ -1128,3 +1128,63 @@ def test_registry_transition_required_only_after_actual_state(tmp_path, monkeypa
         path.unlink()
     (root / ("transition-" + "0"*64 + "-intent.json")).touch()
     assert not host._registry_transition_required(tmp_path, raw)
+
+
+def test_registry_observation_selector_is_fixed_and_has_no_actuator(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_INVENTORY"}'
+    execute = Mock(return_value="COMPONENT_STATUS_OBSERVED")
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_observe_registry_inventory", execute)
+    actuator = Mock(side_effect=AssertionError("must not load actuator"))
+    monkeypatch.setattr(host, "_load_dependency_prepare", actuator)
+    args = dict(reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path/"lock")
+    assert host.run_component_release(raw, **args) == "COMPONENT_STATUS_OBSERVED"
+    execute.assert_called_once_with(raw, **args)
+    for name in ("registry_evidence", "observer_admission", "compatibility_check"):
+        with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_CALLBACK_SCOPE"):
+            host.run_component_release(raw, **args, **{name: Mock()})
+    actuator.assert_not_called()
+
+
+def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    raw = b'{"schema_version":6,"operation":"OBSERVE_COMPONENT_REGISTRY_INVENTORY"}'
+    names = tuple("C"+str(i) for i in range(23))
+    result = tuple(SimpleNamespace(component=name, processes=(1, 2) if i == 0 else (1,))
+                   for i, name in enumerate(names))
+    snapshot = [{"component": name} for name in names]
+    module = SimpleNamespace(inventory_digest=lambda _: "b"*64,
+                             inventory_snapshot=lambda _: snapshot)
+    stage = SimpleNamespace(registered_component_scope=lambda: dict.fromkeys(names))
+    monkeypatch.setitem(sys.modules, "component_registry_backfill", module)
+    monkeypatch.setitem(sys.modules, "component_dependency_prepare", stage)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(host, "_write", lambda path, data, *_a: path.write_bytes(data))
+    monkeypatch.setattr(host, "_syncdir", lambda _: None)
+    collect = Mock(return_value=result)
+    monkeypatch.setattr(host, "_collect_registry_inventory", collect)
+    lock = tmp_path / "lock"
+    lock.touch()
+    args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=lock)
+    with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_REQUEST"):
+        host._observe_registry_inventory(raw[:-1]+b',"path":"/tmp"}', **args)
+    collect.assert_not_called()
+    assert host._observe_registry_inventory(raw, **args) == "COMPONENT_STATUS_OBSERVED"
+    assert collect.call_args.kwargs == {"observation_only": True}
+    path, = tmp_path.glob("registry-inventory-*.json")
+    data = path.read_bytes()
+    receipt = json.loads(data)
+    assert path.stem == "registry-inventory-"+host._hash(data)
+    assert receipt["activation_authority"] is receipt["registry_written"] is False
+    assert receipt["physical_inventory"] == snapshot
+    collect.return_value = result[:-1]
+    with pytest.raises(RuntimeError, match="REGISTRY_OBSERVATION_SCOPE"):
+        host._observe_registry_inventory(raw, **args)
+    assert list(tmp_path.glob("registry-inventory-*.json")) == [path]
+

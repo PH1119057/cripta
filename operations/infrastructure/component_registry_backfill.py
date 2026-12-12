@@ -163,6 +163,8 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
+                                                 ("EXIT", "EXIT_SUCCESSOR_OBSERVED_PENDING"),
+                                                 ("ENTRY_OBSERVER", "OBSERVER_INVOCATION_OBSERVED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ROLLBACK"))
             and isinstance(m.selection_journal_sha256, str)
@@ -514,6 +516,12 @@ def verify_market_shadow_evidence(
     need(seen == scope, "MARKET_SHADOW_COVERAGE")
 
 
+def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
+    need(all(m.selection_kind not in ("EXIT_SUCCESSOR_OBSERVED_PENDING",
+                                      "OBSERVER_INVOCATION_OBSERVED")
+             for m in inventory), "OBSERVATION_ONLY_INVENTORY")
+
+
 def build_initial_plan(
     *, generation_id: str, inventory: tuple[PhysicalMember, ...],
     provided: tuple[Any, ...], required: tuple[Any, ...],
@@ -533,6 +541,7 @@ def build_initial_plan(
     The caller supplies reviewed endpoint contracts and actual legacy results;
     this function does not infer either from the physical inventory.
     """
+    _require_admissible_inventory(inventory)
     from bybit_workbench.component_compatibility_registry import ActiveSelection
     from component_registry_writer import build_plan
 
@@ -950,10 +959,23 @@ def _observer_recovery_history(
     return matches[0] if matches else None
 
 
+def _observer_invocation_matches(
+    current: dict[str, Any], historical: dict[str, Any], *, observation_only: bool,
+) -> bool:
+    if current == historical:
+        return True
+    # Current artifact, binding and process are independently verified by
+    # the caller. An old stability proof does not cover a new invocation.
+    return (observation_only and current["commit"] == historical["commit"]
+            and current["cwd"] == historical["cwd"]
+            and current["restarts"] == "0"
+            and (current["pid"], current["ticks"]) != (historical["pid"], historical["ticks"]))
+
+
 def _observer_recovery_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedObserverRecovery,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     """Rebuild the accepted successor from Git and immutable preparation proof."""
     from component_release_host import _ctl, _json, _load_observer_adapter, _verify_rollback_checkpoint
@@ -1060,7 +1082,8 @@ def _observer_recovery_artifact(
                           (), f"{root}/src:{root}:{site}", cohort=root.name)
     # Historical acceptance is linked to the actual accepted invocation.
     # A later restart needs separate attestation; never invent its stability.
-    need(current == selected.process and process.pid == current["pid"]
+    need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
+         and process.pid == current["pid"]
          and process.start_ticks == current["ticks"] and process.n_restarts == 0
          and stage._binding_unit(observer._OWNER) == fields, "OBSERVER_SUCCESSOR_PROCESS")
     return digest(manifest_raw), (process,)
@@ -1325,13 +1348,15 @@ class AcceptedExitSuccessor:
     accepted_at: datetime
     process: dict[str, Any]
     backup: Path
+    behavior_verified: bool = True
 
 
 def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
+    observation_only: bool = False,
 ) -> AcceptedExitSuccessor:
-    """Only a terminal behavior-accepted, exact reviewed sealed Exit successor."""
+    """Resolve acceptance or explicitly observation-only physical selection."""
     need(_DIGEST.fullmatch(key) is not None and 0 < len(body) <= 1024 * 1024
          and body.endswith(b"\n"), "EXIT_SUCCESSOR_JOURNAL_BOUNDS")
     rows = [json.loads(line) for line in body.splitlines()]
@@ -1339,11 +1364,25 @@ def exit_successor_selection(
          "EXIT_SUCCESSOR_JOURNAL")
     first, last = rows[0], rows[-1]
     phases = [row.get("phase") for row in rows]
-    need(phases[:5] == ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
-                        "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
-                        "SUCCESSOR_START_INTENT"]
-         and all(phase == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING" for phase in phases[5:-1])
-         and phases[-1] == "COMPONENT_RUNTIME_ACCEPTED", "EXIT_SUCCESSOR_JOURNAL_SEQUENCE")
+    if "exit_early_protocol" in first:
+        need(type(first["exit_early_protocol"]) is int and first["exit_early_protocol"] == 1
+             and isinstance(first.get("checkpoint_sha256"), str)
+             and _DIGEST.fullmatch(first["checkpoint_sha256"]) is not None,
+             "EXIT_SUCCESSOR_EARLY_PROTOCOL")
+        prefix = ["SUCCESSOR_ADMISSION",
+                  *("SUCCESSOR_" + step for step in stage._EXIT_WINDOW_STEPS)]
+    else:
+        prefix = ["SUCCESSOR_ADMISSION", "SUCCESSOR_STOP_INTENT",
+                  "SUCCESSOR_BINDING_INTENT", "SUCCESSOR_RELOAD_INTENT",
+                  "SUCCESSOR_START_INTENT"]
+    accepted = phases[-1] == "COMPONENT_RUNTIME_ACCEPTED"
+    pending = (observation_only and first.get("exit_early_protocol") == 1
+               and phases[-1] == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    need(phases[:len(prefix)] == prefix
+         and len(phases) > len(prefix)
+         and all(phase == "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+                 for phase in phases[len(prefix):-1])
+         and (accepted or pending), "EXIT_SUCCESSOR_JOURNAL_SEQUENCE")
     main, manifest, prior_pid = (first.get(k) for k in
                                  ("reviewed_main", "manifest_sha256", "prior_pid"))
     backup = backup_root / ("exit-successor-" + key)
@@ -1367,19 +1406,27 @@ def exit_successor_selection(
          "EXIT_SUCCESSOR_IDENTITY")
     git_bytes("merge-base", "--is-ancestor", expected[0], main)
     evidence = last.get("evidence")
-    need(isinstance(evidence, dict) and evidence.get("runtime_behavior_verified") is True
-         and evidence.get("financial_readiness") == "NOT_CHECKED_HERE"
-         and evidence.get("real_position_exit") == "NOT_EXERCISED"
+    need(isinstance(evidence, dict)
+         and evidence.get("runtime_behavior_verified") is accepted
          and type(evidence.get("samples")) is int and evidence["samples"] >= 3
          and type(evidence.get("seconds")) in (int, float) and 30 <= evidence["seconds"] <= 120,
          "EXIT_SUCCESSOR_BEHAVIOR")
+    if accepted:
+        need(evidence.get("financial_readiness") == "NOT_CHECKED_HERE"
+             and evidence.get("real_position_exit") == "NOT_EXERCISED", "EXIT_SUCCESSOR_BEHAVIOR")
+    else:
+        need(last.get("runtime_behavior_verified") is False
+             and evidence.get("financial_readiness") == "NOT_VERIFIED"
+             and evidence.get("reason") in ("DEPENDENT_READ_UNAVAILABLE",
+                                            "SCOPED_BEHAVIOR_UNVERIFIED"),
+             "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
     process = evidence.get("process")
     need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == expected[0]
          and process.get("expected_dependency_digest") == expected[1]
          and type(process.get("pid")) is int and process["pid"] > 0
          and process["pid"] == evidence.get("pid") and process["pid"] != prior_pid
          and process.get("n_restarts") == 0, "EXIT_SUCCESSOR_PROCESS")
-    for pending in rows[5:-1]:
+    for pending in rows[len(prefix):-1]:
         previous = pending.get("evidence")
         need(pending.get("source_commit") == expected[0]
              and pending.get("dependency_digest") == expected[1]
@@ -1394,12 +1441,12 @@ def exit_successor_selection(
     except (KeyError, ValueError, TypeError) as exc:
         raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_EXIT_SUCCESSOR_CLOCK") from exc
     return AcceptedExitSuccessor(key, digest(body), main, selection, prepared, plan,
-                                 manifest, prior_pid, stamps[-1], process, backup)
+                                 manifest, prior_pid, stamps[-1], process, backup, accepted)
 
 
 def _exit_successor_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> AcceptedExitSuccessor | None:
     paths = tuple(islice(state_root.glob("exit-successor-*.jsonl"), _MAX_JOURNALS + 1))
     need(len(paths) <= _MAX_JOURNALS, "EXIT_SUCCESSOR_HISTORY_BOUNDS")
@@ -1410,16 +1457,67 @@ def _exit_successor_history(
         body = _protected_read(path, 1024 * 1024)
         need(body.endswith(b"\n"), "EXIT_SUCCESSOR_HISTORY_INCOMPLETE")
         last = json.loads(body.splitlines()[-1])
-        if (last.get("phase"), last.get("source_commit"), last.get("dependency_digest")) != (
-            "COMPONENT_RUNTIME_ACCEPTED", *expected,
-        ):
+        phases = ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+                  ) if observation_only else ("COMPONENT_RUNTIME_ACCEPTED",)
+        if (last.get("phase") not in phases
+                or (last.get("source_commit"), last.get("dependency_digest")) != expected):
             continue
         matches.append(exit_successor_selection(
             stage, key, body, expected=expected, reviewed_main=reviewed_main,
-            git_bytes=git_bytes, backup_root=backup_root,
+            git_bytes=git_bytes, backup_root=backup_root, observation_only=observation_only,
         ))
     need(len(matches) <= 1, "EXIT_SUCCESSOR_HISTORY_AMBIGUOUS")
     return matches[0] if matches else None
+
+
+def _verify_exit_early_checkpoint(
+    stage: Any, selected: AcceptedExitSuccessor, state_root: Path,
+    *, prior: bytes, unit: bytes, manifest: bytes, receipt: bytes,
+) -> None:
+    """Reconcile the newer actuator's proved command history and sealed checkpoint.
+
+    Legacy receipts retain their original reader. New receipts must prove the
+    original predecessor snapshot, not simply omit the additional phases.
+    """
+    journal = _protected_read(
+        state_root / ("exit-successor-" + selected.request_digest + ".jsonl"), 1024 * 1024,
+    )
+    need(digest(journal) == selected.journal_digest, "EXIT_SUCCESSOR_JOURNAL_DRIFT")
+    rows = [json.loads(line) for line in journal.splitlines()]
+    first = rows[0]
+    if "exit_early_protocol" not in first:
+        return
+    need(type(first["exit_early_protocol"]) is int and first["exit_early_protocol"] == 1,
+         "EXIT_SUCCESSOR_EARLY_PROTOCOL")
+    raw = _protected_read(selected.backup / "checkpoint.json", 8 * 1024 * 1024)
+    need(digest(raw) == first.get("checkpoint_sha256"), "EXIT_SUCCESSOR_CHECKPOINT_HASH")
+    proof = json.loads(raw)
+    need(isinstance(proof, dict) and set(proof) == {
+        "prior_identity", "prior_commit", "boot_id", "manager_policy", "neighbors",
+        "backup", "binding_sha256",
+    }, "EXIT_SUCCESSOR_CHECKPOINT_FORMAT")
+    identity = proof["prior_identity"]
+    need(isinstance(identity, dict) and identity.get("pid") == selected.prior_pid
+         and identity.get("loaded_exit_component_commit") == selected.plan["baseline_commit"]
+         and identity.get("expected_dependency_digest") == selected.plan["dependency_digest"]
+         and proof["prior_commit"] == selected.plan["baseline_commit"]
+         and proof["binding_sha256"] == {
+             name: digest(data) for name, data in {
+                 "prior.service": prior, "candidate.service": unit,
+                 "manifest.json": manifest, "preparation.json": receipt,
+             }.items()
+         }, "EXIT_SUCCESSOR_CHECKPOINT_IDENTITY")
+    for name, value in (("backup.json", proof["backup"]), ("neighbors.json", proof["neighbors"])):
+        need(_protected_read(selected.backup / name, 8 * 1024 * 1024) == _canonical(value),
+             "EXIT_SUCCESSOR_CHECKPOINT_DRIFT")
+    new, history, _ = stage._exit_recovery_route(
+        rows, prior=prior, candidate=unit, prior_identity=identity,
+    )
+    terminal = ("COMPONENT_RUNTIME_ACCEPTED" if selected.behavior_verified
+                else "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    need(new and history[-1]["phase"] == terminal
+         and history[-1]["evidence"]["process"] == selected.process,
+         "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
 
 
 def _exit_successor_artifact(
@@ -1453,6 +1551,9 @@ def _exit_successor_artifact(
     for name, data in (("prior.service", prior), ("candidate.service", unit),
                        ("manifest.json", manifest), ("preparation.json", receipt)):
         need(_protected_read(selected.backup / name) == data, "EXIT_SUCCESSOR_BACKUP")
+    _verify_exit_early_checkpoint(
+        stage, selected, state_root, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
+    )
     fields = stage._binding_unit(stage._EXIT_OWNER)
     need(stage._unit_file(stage._EXIT_OWNER.unit_path) == unit, "EXIT_SUCCESSOR_UNIT")
     current = adapter.loaded({**prior_plan, "source_commit": root.name}, dependency, new=True)
@@ -1559,7 +1660,7 @@ def running_observer_selection(
 def _running_observer_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], *,
-    process_identity: tuple[int, str],
+    process_identity: tuple[int, str], observation_only: bool = False,
 ) -> AcceptedRunningObserver | None:
     paths = tuple(islice(state_root.glob("observer-successor-*.jsonl"), _MAX_JOURNALS + 1))
     need(len(paths) <= _MAX_JOURNALS, "RUNNING_OBSERVER_HISTORY_BOUNDS")
@@ -1583,6 +1684,8 @@ def _running_observer_history(
     # Resolve its journal by the observed process identity, not timestamp.
     current = [match for match in matches
                if (match.process["pid"], match.process["ticks"]) == process_identity]
+    if not current and observation_only and len(matches) == 1:
+        return matches[0]
     need(len(current) == 1, "RUNNING_OBSERVER_HISTORY_PROCESS")
     return current[0]
 
@@ -1590,7 +1693,7 @@ def _running_observer_history(
 def _running_observer_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedRunningObserver,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     from component_release_host import _ctl, _verify_rollback_checkpoint
     from component_release_runtime import observer_recovery_manager_matches
@@ -1648,7 +1751,8 @@ def _running_observer_artifact(
     site = str(dependency / "usr/lib/python3.12/site-packages")
     process = _unit_proof(observer._UNIT, root, dependency, root / observer._ENTRY, (),
                           f"{root}/src:{root}:{site}", cohort=root.name)
-    need(current == selected.process and process.pid == current["pid"]
+    need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
+         and process.pid == current["pid"]
          and process.start_ticks == current["ticks"] and process.n_restarts == 0
          and stage._binding_unit(observer._OWNER) == fields, "RUNNING_OBSERVER_PROCESS")
     package["verify_prior"]()
@@ -2049,7 +2153,7 @@ def _special_successor_artifact(
 def collect_inventory(
     *, stage: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
-    lock_path: Path, lock_fd: int,
+    lock_path: Path, lock_fd: int, observation_only: bool = False,
 ) -> tuple[PhysicalMember, ...]:
     """Re-observe the fixed accepted cohort under the existing controller lock.
 
@@ -2106,12 +2210,14 @@ def collect_inventory(
     running_observer = _running_observer_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
         process_identity=(observer_pid, observer_ticks.split()[19]),
+        **({"observation_only": True} if observation_only else {}),
     )
     observer_successor = (None if running_observer is not None else _observer_recovery_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
     ))
     exit_successor = _exit_successor_history(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
+        **({"observation_only": True} if observation_only else {}),
     )
     historical = {component: value for component, value in expected.items()
                   if component not in file_successors and component not in special_successors}
@@ -2160,13 +2266,19 @@ def collect_inventory(
             artifact, processes = _running_observer_artifact(
                 stage, root, bundles[dependency_digest], running_observer,
                 state_root, backup_root, reviewed_main, git_bytes,
+                **({"observation_only": True} if observation_only else {}),
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            kind = ("OBSERVER_RUNNING_ROLLBACK" if running_observer.rolled_back
+                    else "OBSERVER_RUNNING_ACCEPTED")
+            if (processes[0].pid, processes[0].start_ticks) != (
+                running_observer.process["pid"], running_observer.process["ticks"],
+            ):
+                kind = "OBSERVER_INVOCATION_OBSERVED"
             inventory.append(PhysicalMember(
                 component, commit, artifact, dependency_digest, running_observer.accepted_at,
                 running_observer.request_digest, processes,
-                "OBSERVER_RUNNING_ROLLBACK" if running_observer.rolled_back
-                else "OBSERVER_RUNNING_ACCEPTED", running_observer.journal_digest,
+                kind, running_observer.journal_digest,
             ))
             continue
         binding = receipts[component]
@@ -2181,7 +2293,8 @@ def collect_inventory(
             inventory.append(PhysicalMember(
                 component, root.name, artifact, dependency.name, exit_successor.accepted_at,
                 exit_successor.request_digest, processes,
-                "EXIT_SUCCESSOR_ACCEPTED", exit_successor.journal_digest,
+                ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified
+                 else "EXIT_SUCCESSOR_OBSERVED_PENDING"), exit_successor.journal_digest,
             ))
             continue
         if component == "ENTRY_OBSERVER" and observer_successor is not None:
@@ -2190,12 +2303,18 @@ def collect_inventory(
             artifact, processes = _observer_recovery_artifact(
                 stage, root, dependency, observer_successor, binding, state_root,
                 backup_root, reviewed_main, git_bytes,
+                **({"observation_only": True} if observation_only else {}),
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            kind = "OBSERVER_RECOVERY_ACCEPTED"
+            if (processes[0].pid, processes[0].start_ticks) != (
+                observer_successor.process["pid"], observer_successor.process["ticks"],
+            ):
+                kind = "OBSERVER_INVOCATION_OBSERVED"
             inventory.append(PhysicalMember(
                 component, root.name, artifact, dependency.name, observer_successor.accepted_at,
                 observer_successor.request_digest, processes,
-                "OBSERVER_RECOVERY_ACCEPTED", observer_successor.journal_digest,
+                kind, observer_successor.journal_digest,
             ))
             continue
         if component == _RECOVERY and successor is not None:
@@ -2719,6 +2838,7 @@ def activate_initial_registry(
         source_check()
         result = collect()
         inventory_digest(result)
+        _require_admissible_inventory(result)
         need({m.component for m in result} == expected_components
              and sum(len(m.processes) for m in result) == expected_processes,
              "INITIAL_SCOPE")

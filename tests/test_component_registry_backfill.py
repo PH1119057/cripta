@@ -1046,3 +1046,154 @@ def test_special_successor_terminal_proof(component, units, rollback):
             select([*rows[:-1], {**terminal, **change}])
     with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_TERMINAL"):
         select([rows[0], terminal])
+
+def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import component_dependency_prepare as stage
+
+    main, previous, commit, dependency = "a"*40, "b"*40, "c"*40, "d"*64
+    raw, prepared = b"activation", b"preparation"
+    key = backfill.digest(raw)
+    backup = tmp_path / ("exit-successor-" + key)
+    backup.mkdir()
+    prior, unit, manifest, receipt = b"prior", b"candidate", b"manifest", b"receipt"
+    plan = {"component": "EXIT", "baseline_commit": previous,
+            "source_commit": commit, "dependency_digest": dependency}
+    identity = {"pid": 100, "loaded_exit_component_commit": previous,
+                "expected_dependency_digest": dependency}
+    process = {"pid": 200, "loaded_exit_component_commit": commit,
+               "expected_dependency_digest": dependency, "n_restarts": 0}
+    proof = {
+        "prior_identity": identity, "prior_commit": previous, "boot_id": "fixture",
+        "manager_policy": {"UnitFileState": "enabled"}, "neighbors": {"pid": 300},
+        "backup": {"mode": "COMPONENT_IMMUTABLE_REFERENCE", "db_scope": "NONE"},
+        "binding_sha256": {name: backfill.digest(data) for name, data in {
+            "prior.service": prior, "candidate.service": unit,
+            "manifest.json": manifest, "preparation.json": receipt,
+        }.items()},
+    }
+    checkpoint = backfill._canonical(proof)
+    for name, data in (("checkpoint.json", checkpoint),
+                       ("backup.json", backfill._canonical(proof["backup"])),
+                       ("neighbors.json", backfill._canonical(proof["neighbors"]))):
+        (backup / name).write_bytes(data)
+    header = {
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": main, "request_sha256": key,
+        "prepare_request_sha256": backfill.digest(prepared),
+        "manifest_sha256": backfill.digest(manifest), "prior_pid": 100,
+        "backup": str(backup), "exit_early_protocol": 1,
+        "checkpoint_sha256": backfill.digest(checkpoint),
+    }
+    at = "2026-12-11T12:00:00+00:00"
+    rows = [header, *({"phase": "SUCCESSOR_" + step, "at": at}
+                     for step in stage._EXIT_WINDOW_STEPS)]
+    rows[1]["snapshot"] = {"process": identity, "binding_sha256": backfill.digest(prior)}
+    rows[-1]["process"] = process
+    rows.append({
+        "phase": "COMPONENT_RUNTIME_ACCEPTED", "at": at,
+        "source_commit": commit, "dependency_digest": dependency,
+        "neighbors_unchanged": True, "trading_effect": "NONE",
+        "evidence": {"pid": 200, "process": process, "runtime_behavior_verified": True,
+                     "financial_readiness": "NOT_CHECKED_HERE",
+                     "real_position_exit": "NOT_EXERCISED", "samples": 3, "seconds": 31},
+    })
+    monkeypatch.setattr(stage, "_selected_successor_preparation", Mock(return_value=({}, prepared)))
+    monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
+    monkeypatch.setattr(backfill, "_protected_read", lambda path, *args, **kw: path.read_bytes())
+
+    def select(events, *, observation_only=False):
+        journal = b"".join(backfill._canonical(row) + b"\n" for row in events)
+        (tmp_path / ("exit-successor-" + key + ".jsonl")).write_bytes(journal)
+        return backfill.exit_successor_selection(
+            stage, key, journal, expected=(commit, dependency), reviewed_main=main,
+            git_bytes=lambda *args: raw, backup_root=tmp_path, observation_only=observation_only,
+        )
+
+    def verify(selected):
+        backfill._verify_exit_early_checkpoint(
+            stage, selected, tmp_path, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
+        )
+
+    selected = select(rows)
+    verify(selected)
+    # Missing proof steps, rollback and malformed protocol cannot be accepted.
+    for events in (rows[:3] + rows[4:], rows[:-2] + rows[-1:],
+                   rows[:-1] + [{**rows[-1], "phase": "SUCCESSOR_ROLLBACK_VERIFIED"}],
+                   [{**header, "exit_early_protocol": True}, *rows[1:]]):
+        with pytest.raises(backfill.BackfillBlocked):
+            select(events)
+    selected = select(rows)
+    (backup / "neighbors.json").write_bytes(b"{}")
+    with pytest.raises(backfill.BackfillBlocked, match="CHECKPOINT_DRIFT"):
+        verify(selected)
+    (backup / "neighbors.json").write_bytes(backfill._canonical(proof["neighbors"]))
+    (backup / "checkpoint.json").write_bytes(b"{}")
+    with pytest.raises(backfill.BackfillBlocked, match="CHECKPOINT_HASH"):
+        verify(selected)
+    (backup / "checkpoint.json").write_bytes(checkpoint)
+    changed = [*rows[:-2], {**rows[-2], "process": {**process, "pid": 999}}, rows[-1]]
+    with pytest.raises(RuntimeError, match="EVIDENCE_DRIFT"):
+        verify(select(changed))
+    # Exact historical legacy format is still readable.
+    legacy = [dict(header), *[row for row in rows[1:] if row["phase"] not in (
+        "SUCCESSOR_STOP_COMMAND_INTENT", "SUCCESSOR_STOP_PROVEN", "SUCCESSOR_START_PROVEN",
+    )]]
+    legacy[0].pop("exit_early_protocol")
+    legacy[0].pop("checkpoint_sha256")
+    verify(select(legacy))
+    pending = {**rows[-1], "phase": "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+               "runtime_behavior_verified": False,
+               "evidence": {"pid": 200, "process": process, "runtime_behavior_verified": False,
+                            "financial_readiness": "NOT_VERIFIED",
+                            "reason": "SCOPED_BEHAVIOR_UNVERIFIED", "samples": 30, "seconds": 117}}
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_SEQUENCE"):
+        select([*rows[:-1], pending])
+    observed = select([*rows[:-1], pending], observation_only=True)
+    assert observed.behavior_verified is False
+    verify(observed)
+    with pytest.raises(backfill.BackfillBlocked, match="PENDING_BEHAVIOR"):
+        select([*rows[:-1], {**pending, "evidence": {
+            **pending["evidence"], "financial_readiness": "NOT_CHECKED_HERE",
+        }}], observation_only=True)
+    with pytest.raises(backfill.BackfillBlocked, match="JOURNAL_SEQUENCE"):
+        select([*rows[:-2], pending], observation_only=True)
+
+
+def test_exit_physical_observation_cannot_admit_initial_activation():
+    from dataclasses import replace
+
+    kind = "EXIT_SUCCESSOR_OBSERVED_PENDING"
+    row = replace(member("EXIT"), selection_kind=kind, selection_journal_sha256="f"*64)
+    assert backfill.inventory_snapshot((row,))[0]["selection_kind"] == kind
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((row,))
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(row,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+
+
+def test_observer_new_invocation_is_observation_not_acceptance():
+    from dataclasses import replace
+
+    before = {"commit": "a"*40, "pid": 100, "ticks": "1000", "restarts": "0",
+              "cwd": "/sealed/observer"}
+    after = {**before, "pid": 200, "ticks": "2000"}
+    assert backfill._observer_invocation_matches(before, before, observation_only=False)
+    assert not backfill._observer_invocation_matches(after, before, observation_only=False)
+    assert backfill._observer_invocation_matches(after, before, observation_only=True)
+    for changed in ({**after, "commit": "b"*40}, {**after, "cwd": "/other"},
+                    {**after, "restarts": "1"}, {**before, "restarts": "1"}):
+        assert not backfill._observer_invocation_matches(changed, before, observation_only=True)
+    kind = "OBSERVER_INVOCATION_OBSERVED"
+    row = replace(member("ENTRY_OBSERVER"), selection_kind=kind,
+                  selection_journal_sha256="f"*64)
+    assert backfill.inventory_snapshot((row,))[0]["selection_kind"] == kind
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial", inventory=(row,), provided=(), required=(),
+            reviewed_lanes=frozenset(), legacy={},
+        )
+
