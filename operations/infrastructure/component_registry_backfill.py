@@ -1892,18 +1892,47 @@ def _verify_exit_early_checkpoint(
 def _exit_successor_sealed_evidence(
     stage: Any, dependency: Path, selected: AcceptedExitSuccessor,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes], *, _depth: int = 0,
+    git_bytes: Callable[..., bytes],
 ) -> tuple[Any, dict[str, Any], Path, dict[str, bytes], bytes]:
     """Historical artifact/rollback proof, independent of current live PID.
 
     This never promotes a pending predecessor to behavior-accepted. The
     outer inventory path separately checks the current selected invocation.
     """
-    adapter, prior_plan, _, prior, candidate_root, files, unit = stage._exit_successor_inputs(
-        selected.prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
-        state_root=state_root, backup_root=backup_root, dependency=dependency,
-        **({"_depth": _depth} if _depth else {}),
-    )
+    plan = selected.plan
+    if "prior_successor_main" in plan:
+        # A selected repeat successor already has its own protected
+        # preparation and selection evidence. Reconstruct it directly
+        # from Git rather than depend on every older physical release.
+        key = plan["prior_binding_request_sha256"]
+        binding = accepted_binding(
+            key, _protected_read(state_root / ("dependency-bind-" + key + ".jsonl")),
+            reviewed_main=reviewed_main, git_bytes=git_bytes,
+            members=stage._binding_members, parse_request=stage.parse_binding_request,
+        )
+        need(binding.component == "EXIT" and binding.reviewed_main == plan["prior_binding_main"]
+             and binding.dependency_digest == dependency.name, "EXIT_SUCCESSOR_ORIGINAL_BINDING")
+        original = binding.plan
+        _protected_chain(selected.backup)
+        prior = _protected_read(selected.backup / "prior.service", 16384)
+        adapter = _verified_adapter(
+            stage, "component_dependency_exit", stage._load_exit_binding,
+            reviewed_main, git_bytes, state_root,
+        )
+        candidate_root, files, unit = adapter.historical_successor_source_plan(
+            plan, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_unit=prior, dependency=dependency,
+        )
+        prior_plan = {
+            **original, "source_commit": plan["baseline_commit"],
+            "manifest_sha256": plan["prior_manifest_sha256"],
+            "original_binding_plan": original,
+        }
+    else:
+        adapter, prior_plan, _, prior, candidate_root, files, unit = stage._exit_successor_inputs(
+            selected.prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root, dependency=dependency,
+        )
     need(candidate_root.name == selected.plan["source_commit"], "EXIT_SUCCESSOR_PLAN")
     stage._sealed_successor_files(candidate_root, files)
     manifest = files["COMPONENT_MANIFEST.json"]
