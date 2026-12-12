@@ -1,4 +1,4 @@
 {
   "schema_version": 6,
-  "operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"
 }
