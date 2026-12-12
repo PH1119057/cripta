@@ -1667,14 +1667,158 @@ def _collect_registry_shadow_evidence(
     return evidence, result, generation
 
 
+def _preinitial_references(request: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    """Only the two proved FLAT-parser prerequisites; not an activation request."""
+    _need(set(request) == {"schema_version", "operation", "mode", "prepared"}
+          and type(request["schema_version"]) is int and request["schema_version"] == 6
+          and request["operation"] == "OBSERVE_COMPONENT_REGISTRY_SHADOW"
+          and request["mode"] == "PREINITIAL_PREREQUISITE"
+          and isinstance(request["prepared"], list) and len(request["prepared"]) == 2,
+          "REGISTRY_PREINITIAL_REQUEST")
+    refs = tuple(request["prepared"])
+    for row, component in zip(refs, ("ENTRY_OBSERVER", "GATEWAY"), strict=True):
+        _need(isinstance(row, dict) and set(row) == {
+            "component", "prepare_commit", "prepare_request_sha256", "prepare_receipt_sha256",
+        } and row["component"] == component
+              and isinstance(row["prepare_commit"], str)
+              and _SHA.fullmatch(row["prepare_commit"]) is not None
+              and all(isinstance(row[k], str) and _DIGEST.fullmatch(row[k]) is not None
+                      for k in ("prepare_request_sha256", "prepare_receipt_sha256")),
+              "REGISTRY_PREINITIAL_REFERENCE")
+    return refs
+
+
+def _collect_preinitial_evidence(
+    *, refs: tuple[dict[str, Any], ...], reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], inventory: Any, stage: Any, backfill: Any, catalogue: Any,
+    state_root: Path, backup_root: Path,
+) -> dict[str, Any]:
+    """Observe prepared bytes separately from the real installed endpoint graph.
+
+    No registry backend, candidate delivery, actuator or ACTIVE generation.
+    Successful groups are observations, not a substitute for final shadow
+    verification; domain refusals stay visible in the separate receipt.
+    """
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from component_registry_account_health_collector import (
+        AccountHealthCollectorBlocked, collect_account_health,
+    )
+    from component_registry_health_shadow import HealthShadowBlocked, collect_owner_health
+    from component_registry_market_collector import MarketCollectorBlocked, collect_market_shadow
+    from component_registry_private_proof_collector import (
+        collect_preinitial_exit_private_proof, collect_prepared_private_proof,
+    )
+    from component_registry_private_proof_shadow import PrivateProofShadowBlocked
+    from component_registry_remaining_live import collect_remaining_live
+    from component_registry_remaining_sources import RemainingSourceBlocked, collect_remaining_replay
+    from component_registry_writer import build_plan
+
+    before = backfill.inventory_digest(inventory)
+    releases = tuple(member.release() for member in inventory)
+    provided = tuple(p for release in releases for p in catalogue.declared_provisions(release))
+    required = tuple(q for release in releases for q in catalogue.declared_requirements(release))
+    lanes = catalogue.declared_lane_scope()
+    _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
+    catalogue.require_declared_graph(releases, provided, required, lanes)
+    changed = frozenset({"ENTRY_OBSERVER", "GATEWAY"})
+    affected = {(q.component_id, q.lane_id) for q in required
+                if q.component_id in changed or q.provider_component_id in changed}
+    _need(len(affected) == 13 and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
+    # Exactly the same *in-memory draft* as installed shadow. Its temporary
+    # receipts only bind the current collectors; never written or activated.
+    draft = "shadow-" + before
+    plan = build_plan(
+        generation_id=draft, previous_generation=None,
+        selected=tuple(ActiveSelection(draft, release, draft, release) for release in releases),
+        provided=provided, required=required,
+        installed_at={member.component: member.accepted_at for member in inventory},
+    )
+    args = dict(components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, inventory=inventory, plan=plan)
+    groups: dict[str, Any] = {}
+
+    def observe(name: str, call: Callable[[], Any], blocked: type[RuntimeError]) -> None:
+        source_check()
+        try:
+            rows = call()
+        except blocked as exc:
+            # Only the existing typed collector refusal is recorded, never
+            # arbitrary exceptions, raw SQL/IPC output or tool-policy bypass.
+            reason = str(exc).partition(":")[0]
+            _need(re.fullmatch(r"[A-Z][A-Z0-9_]{1,127}", reason) is not None,
+                  "REGISTRY_PREINITIAL_REFUSAL_FORMAT")
+            groups[name] = {"state": "BLOCKED", "reason": reason}
+        else:
+            groups[name] = {"state": "OBSERVED", "evidence": rows}
+        source_check()
+        _need(backfill.inventory_digest(inventory) == before,
+              "REGISTRY_PREINITIAL_INVENTORY_DRIFT")
+
+    # Verify the exact protected preparation and actual prior/provider roots.
+    # A prepared endpoint is never passed as an installed inventory member.
+    for ref in refs:
+        component = ref["component"]
+        commit = ref["prepare_commit"]
+        git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+        prepared = git_bytes("show", commit + ":" + _SELECTOR_PATH)
+        _need(_hash(prepared) == ref["prepare_request_sha256"]
+              and stage._successor_request(prepared)["component"] == component,
+              "REGISTRY_PREINITIAL_PREPARATION_DRIFT")
+        observe(
+            component + "_prepared_private_proof",
+            lambda ref=ref, prepared=prepared: collect_prepared_private_proof(
+                stage=stage, selection=ref, prepared=prepared, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+                backup_root=backup_root, inventory=inventory, observed_at=datetime.now(UTC),
+            ), PrivateProofShadowBlocked,
+        )
+        row = groups[component + "_prepared_private_proof"]
+        if row["state"] == "OBSERVED":
+            proof = row["evidence"]
+            _need(proof["evidence_kind"] == "PREPARED_PRIVATE_PROOF_ENDPOINT"
+                  and proof["consumer"] == component
+                  and proof["prepare_receipt_sha256"] == ref["prepare_receipt_sha256"]
+                  and proof["inventory_sha256"] == before
+                  and proof["candidate_loaded"] is False
+                  and proof["activation_authority"] is False
+                  and proof["registry_written"] is False,
+                  "REGISTRY_PREINITIAL_PREPARED_AUTHORITY")
+
+    # The previous full shadow stopped on the first installed FLAT parser.
+    # Collect every independent *installed* group without substituting
+    # the candidates, preserving exact failures as diagnostic evidence.
+    observe("remaining_replay", lambda: collect_remaining_replay(**args), RemainingSourceBlocked)
+    if groups["remaining_replay"]["state"] == "OBSERVED":
+        observe("remaining_live", lambda: collect_remaining_live(
+            **args, replay=groups["remaining_replay"]["evidence"],
+        ), RemainingSourceBlocked)
+    else:
+        groups["remaining_live"] = {"state": "NOT_CHECKED", "reason": "REPLAY_REQUIRED"}
+    observe("exit_private_proof", lambda: collect_preinitial_exit_private_proof(
+        **args, observed_at=datetime.now(UTC),
+    ), PrivateProofShadowBlocked)
+    observe("account_health", lambda: collect_account_health(**args), AccountHealthCollectorBlocked)
+    observe("market", lambda: collect_market_shadow(**args), MarketCollectorBlocked)
+    observe("owner_health", lambda: collect_owner_health(**args), HealthShadowBlocked)
+    return {
+        "state": "PREINITIAL_EVIDENCE_OBSERVED", "inventory_sha256": before,
+        "declared_lane_count": len(lanes), "affected_lanes": sorted(affected),
+        "groups": groups, "activation_authority": False, "registry_written": False,
+        "runtime_behavior_verified": False, "full_shadow_verified": False,
+    }
+
+
 def _observe_registry_shadow(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
 ) -> str:
     """Fixed full directed shadow/parity observation, no activation path."""
     request = json.loads(raw)
-    _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
-          and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
+    preinitial = isinstance(request, dict) and request.get("mode") == "PREINITIAL_PREREQUISITE"
+    refs = _preinitial_references(request) if preinitial else ()
+    if not preinitial:
+        _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
+              and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
     source_check()
     _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
           "REGISTRY_SHADOW_SOURCE")
@@ -1706,6 +1850,35 @@ def _observe_registry_shadow(
             catalogue = _load_registry_shadow_verifiers(
                 reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
             )
+            if preinitial:
+                result = _collect_preinitial_evidence(
+                    refs=refs, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, inventory=inventory, stage=stage,
+                    backfill=module, catalogue=catalogue, state_root=state_root,
+                    backup_root=backup_root,
+                )
+                before = module.inventory_digest(inventory)
+                _need(result["inventory_sha256"] == before
+                      and module.inventory_digest(collect()) == before,
+                      "REGISTRY_PREINITIAL_COHORT_DRIFT")
+                data = _json({
+                    **result, "schema_version": 1, "reviewed_main": reviewed_main,
+                    "request_sha256": _hash(raw), "observed_at": datetime.now(UTC).isoformat(),
+                    "physical_inventory": module.inventory_snapshot(inventory),
+                })
+                source_check()
+                anchor = module._inventory_anchor(state_root)
+                _need(anchor is not None and anchor.path == state_root,
+                      "REGISTRY_PREINITIAL_RECEIPT_ROOT")
+                key = anchor.publish_preinitial_receipt(data)
+                _need(key == _hash(data), "REGISTRY_PREINITIAL_RECEIPT")
+                print("REGISTRY_PREINITIAL_RECEIPT=" + key, flush=True)
+                print("REGISTRY_PREINITIAL_GROUPS=" + _json({
+                    name: {k: row[k] for k in ("state", "reason") if k in row}
+                    for name, row in result["groups"].items()
+                }).decode("ascii"), flush=True)
+                print("REGISTRY_PREINITIAL_FULL_SHADOW_VERIFIED=NO", flush=True)
+                return "COMPONENT_STATUS_OBSERVED"
             evidence, result, generation = _collect_registry_shadow_evidence(
                 reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
                 inventory=inventory, stage=stage, backfill=module, catalogue=catalogue,
