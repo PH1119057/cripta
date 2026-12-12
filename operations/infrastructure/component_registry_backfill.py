@@ -828,13 +828,29 @@ class _PinnedEvidenceRoot:
         """Only a full nonauthorizing shadow observation receipt."""
         return self._publish_observation_receipt(data, shadow=True)
 
-    def _publish_observation_receipt(self, data: bytes, *, shadow: bool) -> str:
-        """Two fixed namespaces; no caller-supplied filename or target path."""
-        maximum = (4 if shadow else 1) * 1024 * 1024
+    def publish_preinitial_receipt(self, data: bytes) -> str:
+        """Separate partial evidence namespace; never accepted as full shadow."""
+        row = json.loads(data)
+        need(isinstance(row, dict)
+             and row.get("state") == "PREINITIAL_EVIDENCE_OBSERVED"
+             and row.get("activation_authority") is False
+             and row.get("registry_written") is False
+             and row.get("runtime_behavior_verified") is False
+             and row.get("full_shadow_verified") is False,
+             "PREINITIAL_RECEIPT_AUTHORITY")
+        return self._publish_observation_receipt(data, shadow=False, preinitial=True)
+
+    def _publish_observation_receipt(self, data: bytes, *, shadow: bool,
+                                     preinitial: bool = False) -> str:
+        """Fixed namespaces; no caller-supplied filename or target path."""
+        need(not (shadow and preinitial), "ANCHOR_RECEIPT_SCOPE")
+        maximum = (4 if shadow or preinitial else 1) * 1024 * 1024
         need(0 < len(data) <= maximum and os.geteuid() == self._owner_uid,
              "ANCHOR_RECEIPT_BOUNDS")
         key = digest(data)
-        name = ("registry-shadow-" if shadow else "registry-inventory-") + key + ".json"
+        prefix = ("registry-preinitial-" if preinitial else
+                  "registry-shadow-" if shadow else "registry-inventory-")
+        name = prefix + key + ".json"
         self.verify_bound()
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
         fd = os.open(name, flags, 0o600, dir_fd=self._fd)

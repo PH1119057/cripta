@@ -208,11 +208,37 @@ def collect_private_proof(
     *, components: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], inventory, plan, observed_at: datetime,
 ) -> tuple[dict[str, Any], ...]:
-    """Fixed three lanes, derived from physical members and exact draft receipt.
+    """All three installed lanes or a typed refusal; no candidate substitution."""
+    return _collect_private_proof_scope(
+        components=components, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, inventory=inventory, plan=plan, observed_at=observed_at,
+        names=tuple(sorted(source._KINDS)),
+    )
 
-    All rows or a typed refusal. The callback cannot supply positive probe
-    outcomes. No live signed evidence is requested, and no registry write occurs.
+
+def collect_preinitial_exit_private_proof(
+    *, components: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], inventory, plan, observed_at: datetime,
+) -> tuple[dict[str, Any], ...]:
+    """Only the unchanged installed Exit lane in the pre-initial diagnostic.
+
+    The two prepared FLAT consumers have their separate nonauthorizing
+    evidence. This cannot replace the all-three-lane live shadow verifier.
     """
+    return _collect_private_proof_scope(
+        components=components, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, inventory=inventory, plan=plan, observed_at=observed_at,
+        names=("EXIT",),
+    )
+
+
+def _collect_private_proof_scope(
+    *, components: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], inventory, plan, observed_at: datetime,
+    names: tuple[str, ...],
+) -> tuple[dict[str, Any], ...]:
+    """Fixed internal scopes; no request-selected endpoint or positive result."""
+    _need(names in (tuple(sorted(source._KINDS)), ("EXIT",)), "LANE_SCOPE")
     import pwd
 
     from component_dependency_closure import verify_bundle
@@ -234,7 +260,7 @@ def collect_private_proof(
     runner = _runner(root, dependency, modules, uid)
     receipts = dict(plan.receipts)
     rows = []
-    for name in sorted(source._KINDS):
+    for name in names:
         member = members[name]
         installed, reviewed = _read_sources(components, member, provider, git_bytes)
         rows.append(endpoint.attest_private_proof_endpoint(
