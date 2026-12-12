@@ -1312,7 +1312,8 @@ def test_shadow_observation_receipt_rechecks_inventory_and_never_activates(tmp_p
     result = {"state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": "b"*64,
               "activation_authority": False, "registry_written": False,
               "lanes": [{"consumer": c, "lane": lane} for c, lane in sorted(scope)]}
-    monkeypatch.setattr(module, "inventory_digest", lambda rows: "b"*64 if rows == inventory else "c"*64)
+    monkeypatch.setattr(module, "inventory_digest",
+                        lambda rows: "b"*64 if rows == inventory else "c"*64)
     monkeypatch.setattr(module, "inventory_snapshot", lambda _: snapshot)
     real = module._PinnedEvidenceRoot
     monkeypatch.setattr(module, "_PinnedEvidenceRoot",
@@ -1416,8 +1417,10 @@ def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
     )))
     monkeypatch.setattr(market, "collect_market_shadow", Mock(return_value=market_rows))
     monkeypatch.setattr(remaining, "collect_remaining_replay", Mock(return_value=replay))
-    monkeypatch.setattr(live, "collect_remaining_live", Mock(return_value=good(remaining.remaining_lanes())))
-    monkeypatch.setattr(private, "collect_private_proof", Mock(return_value=good(private_scope.private_proof_lanes())))
+    monkeypatch.setattr(live, "collect_remaining_live",
+                        Mock(return_value=good(remaining.remaining_lanes())))
+    monkeypatch.setattr(private, "collect_private_proof",
+                        Mock(return_value=good(private_scope.private_proof_lanes())))
     monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=owner_rows))
     scope = catalogue.declared_lane_scope()
     calls = []
@@ -1447,3 +1450,36 @@ def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
         live.collect_remaining_live, private.collect_private_proof, health.collect_owner_health,
     ))
     forbidden.assert_not_called()
+
+
+def test_observation_shadow_loads_pure_plan_modules_without_backend(
+    registry_shadow_closure, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    f = registry_shadow_closure
+    base = ("bybit_workbench.component_compatibility_registry",
+            "component_registry_receipts", "component_registry_writer")
+    previous = {name: sys.modules.pop(name, None) for name in base}
+    forbidden = Mock(side_effect=AssertionError("registry backend forbidden"))
+    monkeypatch.setattr(host, "_load_registry_writer", forbidden)
+    monkeypatch.setattr(host, "_component_closure_matches",
+                        lambda closure, state: closure == f.closure and state == f.state)
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        catalogue = host._load_registry_shadow_verifiers(
+            f.main, f.git, f.check, f.state, f.lock, f.fd,
+        )
+        assert catalogue is sys.modules[f.names[0]]
+        assert len(f.reads) == len(f.names) + len(base)
+        assert all(sys.modules[name].__file__.startswith("<reviewed:" + f.main + ":")
+                   for name in (*base, *f.names))
+        assert len(catalogue.declared_lane_scope()) == 28
+        assert not list(f.closure.iterdir())
+        forbidden.assert_not_called()
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+        for name, module in previous.items():
+            sys.modules.pop(name, None)
+            if module is not None:
+                sys.modules[name] = module

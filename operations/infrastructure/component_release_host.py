@@ -1511,7 +1511,7 @@ def _load_registry_shadow_verifiers(
     held = os.fstat(lock_fd)
     _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    base_paths = ()
+    base_paths: tuple[tuple[str, str], ...] = ()
     if _OBSERVATION_CLOSURE.get():
         # Pure in-memory plan construction only. Do NOT construct the
         # registry writer/backend, peer connection or receipt delivery root.
