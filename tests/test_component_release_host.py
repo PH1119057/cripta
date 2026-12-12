@@ -1188,3 +1188,36 @@ def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
         host._observe_registry_inventory(raw, **args)
     assert list(tmp_path.glob("registry-inventory-*.json")) == [path]
 
+
+
+def test_observation_closure_requires_private_root_owned_tmp(monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    legacy = Path("/legacy/component-verified-fixture")
+    closure = Path("/tmp/component-verified-fixture")
+    root = Path("/legacy")
+    assert host._component_closure_matches(legacy, root)
+    assert not host._component_closure_matches(closure, root)
+    actual_lstat = Path.lstat
+    metadata = {
+        Path("/tmp"): SimpleNamespace(st_mode=stat.S_IFDIR | 0o1777, st_uid=0, st_gid=0),
+        closure: SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=0, st_gid=0),
+    }
+
+    def lstat(path):
+        return metadata[path] if path in metadata else actual_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        assert host._component_closure_matches(closure, root)
+        assert not host._component_closure_matches(legacy, root)
+        metadata[closure].st_uid = 107
+        assert not host._component_closure_matches(closure, root)
+        metadata[closure].st_uid = 0
+        metadata[Path("/tmp")].st_mode = stat.S_IFDIR | 0o777
+        assert not host._component_closure_matches(closure, root)
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+    assert host._component_closure_matches(legacy, root)

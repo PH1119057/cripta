@@ -893,11 +893,10 @@ def _parse_exit_dependency_request(row: dict[str, Any], raw: bytes) -> dict[str,
 def _load_exit_binding(reviewed_main: str, git_bytes: Callable[..., bytes],
                        state_root: Path) -> Any:
     """Only this owner loads the additional fixed reviewed readback modules."""
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_EXIT_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_EXIT_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     names = (
         "component_release_exit_rollback_attestation",
@@ -5954,11 +5953,10 @@ def bind_dependency(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., 
 
 def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes],
                               state_root: Path) -> Any:
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_OBSERVER_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_OBSERVER_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     name = "component_dependency_observer"
     path = closure / (name + ".py")
@@ -5979,11 +5977,10 @@ def _load_observer_dependency(reviewed_main: str, git_bytes: Callable[..., bytes
 
 def _load_gateway_dependency(reviewed_main: str, git_bytes: Callable[..., bytes],
                              state_root: Path) -> Any:
-    from component_release_host import _protected, _write
+    from component_release_host import _component_closure_matches, _protected, _write
 
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "BIND_GATEWAY_MANAGEMENT_CLOSURE")
+    _need(_component_closure_matches(closure, state_root), "BIND_GATEWAY_MANAGEMENT_CLOSURE")
     _protected(closure, directory=True)
     name = "component_dependency_gateway"
     path = closure / (name + ".py")

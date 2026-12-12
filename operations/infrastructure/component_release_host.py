@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -77,6 +78,27 @@ _GLOBAL_ENV = Path("/etc/cripta/release.env")
 _BACKUP_MARKER = Path("/var/lib/cripta/backup/latest.json")
 _BACKUP_PARENT = Path("/data/cripta/backups/system")
 _STATUS = Path("/var/lib/cripta/private_runtime")
+
+
+_OBSERVATION_CLOSURE: ContextVar[bool] = ContextVar("observation_closure", default=False)
+
+
+def _component_closure_matches(closure: Path, state_root: Path) -> bool:
+    """Only the fixed observation selector may use the private sticky tmp root."""
+    if not closure.name.startswith("component-verified-"):
+        return False
+    if not _OBSERVATION_CLOSURE.get():
+        return closure.parent == state_root
+    if closure.parent != Path("/tmp") or closure.resolve() != closure:
+        return False
+    try:
+        parent, info = closure.parent.lstat(), closure.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISDIR(parent.st_mode) and parent.st_uid == parent.st_gid == 0
+            and stat.S_IMODE(parent.st_mode) == 0o1777
+            and stat.S_ISDIR(info.st_mode) and info.st_uid == info.st_gid == 0
+            and stat.S_IMODE(info.st_mode) == 0o700)
 
 
 def _need(condition: bool, reason: str) -> None:
@@ -1186,8 +1208,7 @@ def _load_observer_adapter(
 ) -> Any:
     """Load fixed reviewed evidence/adapter modules in the controller's sealed closure."""
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "OBSERVER_CLOSURE_IDENTITY")
+    _need(_component_closure_matches(closure, state_root), "OBSERVER_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     names = (
         "observer_gap_acceptance_865", "observer_retained_resume_865",
@@ -1312,8 +1333,8 @@ def _load_registry_inventory(
     shadow probes before registry preparation/activation.
     """
     closure = Path(__file__).resolve().parent
-    _need(os.geteuid() == 0 and closure.parent == state_root
-          and closure.name.startswith("component-verified-"), "REGISTRY_CLOSURE_IDENTITY")
+    _need(os.geteuid() == 0 and _component_closure_matches(closure, state_root),
+          "REGISTRY_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     info = _protected(lock_path)
     held = os.fstat(lock_fd)
@@ -1383,6 +1404,7 @@ def _observe_registry_inventory(
     _protected(state_root, directory=True)
     _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    token = _OBSERVATION_CLOSURE.set(True)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = _collect_registry_inventory(
@@ -1413,6 +1435,7 @@ def _observe_registry_inventory(
         print("REGISTRY_INVENTORY_COUNTS=23/24 activation_authority=NO", flush=True)
         return "COMPONENT_STATUS_OBSERVED"
     finally:
+        _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
 
 
@@ -1947,8 +1970,7 @@ def _load_dependency_prepare(
 ) -> Any:
     """Load only fixed reviewed modules in the controller's protected closure."""
     closure = Path(__file__).resolve().parent
-    _need(closure.parent == state_root and closure.name.startswith("component-verified-"),
-          "DEPENDENCY_CLOSURE_IDENTITY")
+    _need(_component_closure_matches(closure, state_root), "DEPENDENCY_CLOSURE_IDENTITY")
     _protected(closure, directory=True)
     names = ("component_dependency_closure", "component_dependency_prepare")
     for name in names:

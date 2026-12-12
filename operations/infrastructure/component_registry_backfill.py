@@ -2321,11 +2321,10 @@ def collect_inventory(
     backup bytes are read-only. Shared dependency verified once per digest.
     A completed observation is not a registry write or fresh signed proof.
     """
-    from component_release_host import _protected
+    from component_release_host import _component_closure_matches, _protected
 
     need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None, "ACTOR")
-    need(Path(stage.__file__).resolve().parent.parent == state_root
-         and Path(stage.__file__).resolve().parent.name.startswith("component-verified-"),
+    need(_component_closure_matches(Path(stage.__file__).resolve().parent, state_root),
          "MANAGEMENT_CLOSURE")
     _protected_chain(state_root)
     _protected_chain(backup_root)

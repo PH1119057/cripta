@@ -130,12 +130,12 @@ def test_anchor_context_resets_even_after_exception(tmp_path, monkeypatch):
     real = backfill._PinnedEvidenceRoot
     monkeypatch.setattr(backfill, "_PinnedEvidenceRoot",
                         lambda path: real(path, owner_uid=os.geteuid()))
-    with pytest.raises(RuntimeError, match="fixture"):
-        with backfill._pinned_inventory_roots(state, backup):
-            assert backfill._inventory_anchor(state / "journal") is not None
-            assert backfill._inventory_anchor(backup / "journal") is not None
-            assert backfill._inventory_anchor(tmp_path / "outside") is None
-            raise RuntimeError("fixture")
+    with (pytest.raises(RuntimeError, match="fixture"),
+          backfill._pinned_inventory_roots(state, backup)):
+        assert backfill._inventory_anchor(state / "journal") is not None
+        assert backfill._inventory_anchor(backup / "journal") is not None
+        assert backfill._inventory_anchor(tmp_path / "outside") is None
+        raise RuntimeError("fixture")
     assert backfill._INVENTORY_ROOTS.get() == ()
 
 
