@@ -146,3 +146,22 @@ def test_refuses_unreviewed_reader_and_foreign_provider(monkeypatch):
             **args, "provider": replace(args["provider"], source_commit="0"*40),
         })
     read_pin.assert_not_called()
+
+
+def test_observer_peer_uses_exact_legacy_abi_bytes_without_git_child(monkeypatch):
+    args, kwargs, plan, _, read_pin, compat = setup(monkeypatch)
+    abi = {path: (path.encode(), path.encode()) for path in shadow._ABI_PATHS}
+    proof = shadow.attest_observer_market_input(**args, reviewed_abi_sources=abi)
+    assert backfill.build_initial_plan(**kwargs, market_shadow=(proof,)) == plan
+    compat.assert_not_called()
+    assert read_pin.call_count == 2
+    read_pin.reset_mock()
+    for changed in (
+        {},
+        {**abi, shadow._ABI_PATHS[0]: (b"producer", b"consumer")},
+        {**abi, "foreign.py": (b"same", b"same")},
+    ):
+        with pytest.raises(shadow.ObserverMarketShadowBlocked, match="LEGACY_ABI"):
+            shadow.attest_observer_market_input(**args, reviewed_abi_sources=changed)
+    compat.assert_not_called()
+    read_pin.assert_not_called()

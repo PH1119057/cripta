@@ -25,6 +25,12 @@ _WORKER = "operations/monitoring/r06_pg_only_entry.py"
 _READER = "src/bybit_workbench/market_data/entry_publication_reader.py"
 _COMPAT = "src/bybit_workbench/universal_entry/p90l90_scoped_native_source.py"
 _SCOPE = "operations/monitoring/r06_entry_publication_shadow_probe.py"
+_ABI_PATHS = (
+    "operations/monitoring/native_public_trade_source.py",
+    "src/bybit_workbench/market_data/native_public_trade_journal.py",
+    "src/bybit_workbench/market_identity.py",
+    "operations/systemd/cripta-native-public-trade-source.service",
+)
 _SOURCE_BLOBS = {
     _WORKER: "63e5ca8de639e73f8a8ac67473cfaa4573352b70",
     _READER: "1405f183a37ebe88b774a82e082f7f6c6f348106",
@@ -112,10 +118,20 @@ def _identity(consumer: ComponentRelease, provider: ComponentRelease, receipt: b
     }
 
 
+def verify_legacy_abi_bytes(sources: Mapping[str, tuple[bytes, bytes]]) -> None:
+    """Same exact producer/consumer Git-byte comparison as the historical reader."""
+    _need(set(sources) == set(_ABI_PATHS), "LEGACY_ABI_SCOPE")
+    _need(all(isinstance(pair, (list, tuple)) and len(pair) == 2
+              and all(isinstance(raw, bytes) and 0 < len(raw) <= 1024 * 1024 for raw in pair)
+              and hashlib.sha256(pair[0]).digest() == hashlib.sha256(pair[1]).digest()
+              for pair in sources.values()), "LEGACY_ABI_DRIFT")
+
+
 def attest_observer_market_input(
     connection: Any, *, consumer: ComponentRelease, provider: ComponentRelease,
     receipt: bytes, installed_sources: Mapping[str, bytes],
     reviewed_sources: Mapping[str, bytes], observed_at: datetime, source_checkout: Path,
+    reviewed_abi_sources: Mapping[str, tuple[bytes, bytes]] | None = None,
 ) -> dict[str, Any]:
     """The caller independently attests the actual provider/consumer artifacts."""
     from bybit_workbench.market_data import entry_publication_reader as reader
@@ -142,10 +158,17 @@ def attest_observer_market_input(
         ("ms-bybit-mainnet-public-v1",),
     ).fetchall()
     _need(len(sessions) == 1 and sessions[0][1] == provider.source_commit, "SOURCE_EPOCH")
-    accepted = source.verify_native_producer_code_compatibility(
-        source_checkout=source_checkout, claimed_producer_commit=sessions[0][1],
-        loaded_consumer_commit=consumer.source_commit,
-    )
+    if reviewed_abi_sources is None:
+        accepted = source.verify_native_producer_code_compatibility(
+            source_checkout=source_checkout, claimed_producer_commit=sessions[0][1],
+            loaded_consumer_commit=consumer.source_commit,
+        )
+    else:
+        # The fixed controller supplies the exact two Git objects for each
+        # legacy ABI path. No subprocess or mutable checkout in the peer child.
+        _need(tuple(source._PRODUCER_ABI_PATHS) == _ABI_PATHS, "LEGACY_ABI_READER")
+        verify_legacy_abi_bytes(reviewed_abi_sources)
+        accepted = frozenset({sessions[0][1]})
     _need(accepted == frozenset({provider.source_commit}), "LEGACY_PRODUCER")
     # Exact installed R06 reader settings, including the closed-ref wait predicate.
     legacy = reader.read_entry_publication_pin(

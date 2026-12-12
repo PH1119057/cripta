@@ -99,6 +99,8 @@ def test_observation_component_work_parent_requires_private_tmp(monkeypatch):
 
     monkeypatch.setattr(Path, "lstat", lstat)
     assert choose(selector) == Path("/tmp")
+    shadow = {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
+    assert choose(shadow) == Path("/tmp")
     assert choose({"operation": "ACTIVATE_SEALED_SUCCESSOR"}) == Path("/legacy")
     ns["_run"] = lambda _: "no"
     with pytest.raises(ns["ControllerError"], match="PRIVATE_TMP_UNVERIFIED"):

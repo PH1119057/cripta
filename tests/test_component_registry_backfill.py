@@ -1295,3 +1295,126 @@ def test_recovery_invocation_observation_cannot_activate_registry():
                     replace(row, selection_journal_sha256=None)):
         with pytest.raises(backfill.BackfillBlocked, match="SELECTION_PROVENANCE"):
             backfill.inventory_snapshot((invalid,))
+
+
+def _complete_shadow_fixture():
+    from dataclasses import replace
+
+    from component_dependency_prepare import registered_component_scope
+
+    from bybit_workbench.p90_component_contracts import (
+        declared_lane_scope,
+        declared_provisions,
+        declared_requirements,
+    )
+
+    observed = {
+        "EXIT": "EXIT_SUCCESSOR_OBSERVED_PENDING",
+        "ENTRY_OBSERVER": "OBSERVER_INVOCATION_OBSERVED",
+        "RUNTIME_RECOVERY_SUPERVISOR": "RECOVERY_INVOCATION_OBSERVED",
+    }
+    inventory = []
+    pid = 100
+    for component, (_, units) in registered_component_scope().items():
+        processes = tuple(backfill.ProcessIdentity(unit, pid + i, "1000")
+                          for i, unit in enumerate(units))
+        pid += len(units)
+        kind = observed.get(component, "DEPENDENCY_BIND_ACCEPTED")
+        inventory.append(replace(
+            member(component), processes=processes, selection_kind=kind,
+            selection_journal_sha256="f"*64 if component in observed else None,
+        ))
+    inventory = tuple(inventory)
+    releases = tuple(m.release() for m in inventory)
+    scope = declared_lane_scope()
+    evidence = backfill.InitialContractEvidence(
+        inventory_sha256=backfill.inventory_digest(inventory),
+        provided=tuple(p for r in releases for p in declared_provisions(r)),
+        required=tuple(q for r in releases for q in declared_requirements(r)),
+        reviewed_lanes=scope, legacy={key: "COMPATIBLE" for key in scope},
+    )
+    return inventory, evidence
+
+
+def test_complete_shadow_observation_reaches_endpoint_verification_not_activation():
+    inventory, evidence = _complete_shadow_fixture()
+    # Real verifier: declarations and physical identity alone are insufficient.
+    with pytest.raises(RuntimeError) as caught:
+        backfill.verify_initial_shadow(
+            generation_id="initial-shadow", inventory=inventory, evidence=evidence,
+        )
+    assert "OBSERVATION_ONLY_INVENTORY" not in str(caught.value)
+    assert "REMAINING" in str(caught.value)
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial-shadow", inventory=inventory,
+            provided=evidence.provided, required=evidence.required,
+            reviewed_lanes=evidence.reviewed_lanes, legacy=evidence.legacy,
+        )
+
+
+def test_complete_shadow_observation_rejects_scope_and_evidence_drift():
+    from dataclasses import replace
+
+    inventory, evidence = _complete_shadow_fixture()
+    for changed, proof, reason in (
+        (inventory[:-1], evidence, "SHADOW_PHYSICAL_SCOPE"),
+        (inventory, replace(evidence, inventory_sha256="0"*64), "INITIAL_ATTESTATION_DRIFT"),
+        (inventory, replace(evidence, reviewed_lanes=frozenset()), "SHADOW_DECLARED_SCOPE"),
+    ):
+        with pytest.raises(backfill.BackfillBlocked, match=reason):
+            backfill.verify_initial_shadow(
+                generation_id="initial-shadow", inventory=changed, evidence=proof,
+            )
+    with pytest.raises(ValueError, match="P90_REGISTRY_DECLARED_LANE_SCOPE"):
+        backfill.verify_initial_shadow(
+            generation_id="initial-shadow", inventory=inventory,
+            evidence=replace(evidence, required=evidence.required[:-1]),
+        )
+
+
+def test_complete_shadow_result_has_no_activation_plan(monkeypatch):
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    inventory, evidence = _complete_shadow_fixture()
+    calls = []
+
+    def verified(**kwargs):
+        # Synthetic orchestration test only: endpoint validators are covered
+        # separately, and the real missing-proof path is tested above.
+        calls.append(kwargs)
+        generation = kwargs["generation_id"]
+        releases = tuple(m.release() for m in inventory)
+        return build_plan(
+            generation_id=generation, previous_generation=None,
+            selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases),
+            provided=evidence.provided, required=evidence.required,
+            installed_at={m.component: m.accepted_at for m in inventory},
+        )
+
+    monkeypatch.setattr(backfill, "_build_initial_shadow_plan", verified)
+    result = backfill.verify_initial_shadow(
+        generation_id="initial-shadow", inventory=inventory, evidence=evidence,
+    )
+    assert len(calls) == 1
+    assert calls[0]["inventory"] == inventory
+    assert calls[0]["remaining_endpoint_shadow"] == evidence.remaining_endpoint_shadow
+    assert result["inventory_sha256"] == evidence.inventory_sha256
+    assert result["activation_authority"] is False
+    assert result["registry_written"] is False
+    assert set(result) == {
+        "state", "inventory_sha256", "draft_index_sha256", "lanes",
+        "activation_authority", "registry_written",
+    }
+    assert len(result["lanes"]) == 28
+    assert {(r["consumer"], r["lane"]) for r in result["lanes"]} == evidence.reviewed_lanes
+    assert all(r["directed"] == r["legacy"] == "COMPATIBLE" for r in result["lanes"])
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill.build_initial_plan(
+            generation_id="initial-shadow", inventory=inventory,
+            provided=evidence.provided, required=evidence.required,
+            reviewed_lanes=evidence.reviewed_lanes, legacy=evidence.legacy,
+        )
+    assert len(calls) == 1
