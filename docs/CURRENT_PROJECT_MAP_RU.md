@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.54
-**Дата:** 2026-12-11
+**Версия:** 12.55
+**Дата:** 2026-12-12
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -2583,7 +2583,7 @@ exact commit/test/package/backup/deploy/runtime evidence chain, with no
 automatic real re-arm.
 
 
-## 34. R1 Observer timestamp / Entry structural-lifetime repair (2026-10-08)
+## 33.1 R1 Observer timestamp / Entry structural-lifetime repair (2026-10-08)
 
 OWNER DECISION: восстановить исходный структурный критерий valid resting R1 Entry;
 ATR200 отвечает за ширину зоны, но не является отдельным условием отмены.
@@ -2597,7 +2597,7 @@ mainnet gate OFF. Это blocker штатного installer; все pending oper
 объекты должны быть сверены независимо от заявления о ручном управлении.
 
 
-## 35. Prepared release-rail independence (2026-10-08)
+## 33.2 Prepared release-rail independence (2026-10-08)
 
 Isolated PR #50 branch prepares an installer that does not require flat Bybit,
 zero pending commands, disabled Strategy execution permissions, or disarmed
@@ -2605,7 +2605,7 @@ mainnet gate. Installer does not close active live-arm sessions and observes
 post-start private runtime reconciliation (Exchange -> DB). Full production
 installation remains **NOT DEPLOYED** pending exact release verification.
 
-## 36. Release-bound LIVE-arm mismatch and missing operator banner — OWNER DECISION 2026-10-09
+## 33.3 Release-bound LIVE-arm mismatch and missing operator banner — OWNER DECISION 2026-10-09
 
 CHECKED HERE (pre-implementation forensic): production checkpoint showed loaded
 application release `78ac93a1fa67c5ab6842cd6552ae1547c5ba2aea` but five
@@ -4373,7 +4373,7 @@ pre-read/routing and Project Source count remain unchanged.
 
 ## 2026-10-18 PostgreSQL physical offload — OWNER DECISION, NOT IMPLEMENTED
 
-ARCH §50 and DEVELOPMENT_RELEASE §49 govern the one-time exception. Last observed: production PostgreSQL 16 runs from /var/lib/postgresql/16/main on System SSD; isolated restored test cluster at /data/cripta/pg_restore_validation_20261018 is STOPPED, not a physical rollback. Verified logical dump is under /data/cripta/script_archive/postgresql_preclean_20261018. Data filesystem mount is /data/cripta; /data itself is System SSD. Last free space approx. 90–100 MB System and 13 GB Data; refresh before action. CRIPTA production services remain running; mainnet gate=0 and active LIVE arm=0; independent Bybit open position/order check NOT CHECKED HERE. Full physical rollback NOT VERIFIED. All owner/path, available space and consumer gates require current evidence.
+ARCH §50.0 and DEVELOPMENT_RELEASE §49 govern the one-time exception. Last observed: production PostgreSQL 16 runs from /var/lib/postgresql/16/main on System SSD; isolated restored test cluster at /data/cripta/pg_restore_validation_20261018 is STOPPED, not a physical rollback. Verified logical dump is under /data/cripta/script_archive/postgresql_preclean_20261018. Data filesystem mount is /data/cripta; /data itself is System SSD. Last free space approx. 90–100 MB System and 13 GB Data; refresh before action. CRIPTA production services remain running; mainnet gate=0 and active LIVE arm=0; independent Bybit open position/order check NOT CHECKED HERE. Full physical rollback NOT VERIFIED. All owner/path, available space and consumer gates require current evidence.
 
 MIGRATION PREPARED=NO; MIGRATION IMPLEMENTED=NO; CUTOVER=NO. R10b/R11/R12 remain open. LIVE UNCHANGED.
 

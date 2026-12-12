@@ -258,6 +258,37 @@ def test_documentation_index_section_numbering_is_continuous() -> None:
     assert numbers == list(range(1, max(numbers) + 1))
 
 
+def test_current_canonical_section_identifiers_are_unique() -> None:
+    import re
+
+    current_docs = (
+        "docs/CHATGPT_INTERACTION_RULES_RU.md",
+        "docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md",
+        "docs/CRIPTA_ARCHITECTURE_RULES_RU_V1.md",
+        "docs/DOCUMENTATION_INDEX_RU.md",
+        "docs/CRIPTA_GLOSSARY_RU.md",
+        "docs/CURRENT_PROJECT_MAP_RU.md",
+        "docs/TRADING_CONTOUR_RU.md",
+        "docs/OBSERVATION_ANALYTICS_RU.md",
+        "docs/DEVELOPMENT_RELEASE_RULES_RU.md",
+        "docs/RESEARCH_COMPUTE_RULES_RU.md",
+        "docs/SECURITY.md",
+    )
+    heading = re.compile(r"^#{1,6}\s+(\d+(?:\.\d+)*)(?:\.)?(?:\s|$)")
+
+    for relative_path in current_docs:
+        occurrences: dict[str, list[int]] = {}
+        for line_number, line in enumerate(_read(relative_path).splitlines(), start=1):
+            match = heading.match(line)
+            if match:
+                occurrences.setdefault(match.group(1), []).append(line_number)
+        duplicates = {
+            section_id: lines
+            for section_id, lines in occurrences.items()
+            if len(lines) > 1
+        }
+        assert duplicates == {}, f"{relative_path}: duplicate section IDs {duplicates}"
+
 
 def test_current_server_profile_is_explicit_and_routed() -> None:
     work = _read("docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md")
@@ -487,7 +518,7 @@ def test_pre_owner_blocker_gate_transitions_and_stops_are_scoped() -> None:
     assert "не выполнять зависимую mutation" in stop
     assert "RECOVERY_PASS ≠ TASK_COMPLETED" in stop
 
-def test_maintenance_workstream_is_canonical_but_not_claimed_implemented() -> None:
+def test_maintenance_workstream_separates_source_from_runtime_acceptance() -> None:
     development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
     index = _read("docs/DOCUMENTATION_INDEX_RU.md")
     interaction = _read("docs/CHATGPT_INTERACTION_RULES_RU.md")
@@ -508,18 +539,44 @@ def test_maintenance_workstream_is_canonical_but_not_claimed_implemented() -> No
     ):
         assert path in development
 
-    for token in (
+    source_status = (
         "MAINTENANCE_CANON=YES",
+        "MAINTENANCE_SCOPE_ENFORCEMENT=SOURCE_IMPLEMENTED",
+        "MAINTENANCE_SCOPE_TESTS=SOURCE_PRESENT",
+        "MAINTENANCE_CI_SOURCE_PRESENT=YES",
+        "MAINTENANCE_COMPONENT_RAIL=SOURCE_PRESENT",
+    )
+    runtime_status = (
+        "MAINTENANCE_GITHUB_ENFORCEMENT=NOT_CHECKED_HERE",
+        "MAINTENANCE_PRODUCTION_INSTALLED=NOT_CHECKED_HERE",
+        "MAINTENANCE_LOADED_IDENTITY=NOT_CHECKED_HERE",
+        "MAINTENANCE_RUNTIME_BEHAVIOR=NOT_CHECKED_HERE",
+        "MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE",
+    )
+    for token in source_status + runtime_status:
+        assert token in development
+        assert token in index
+
+    for stale_token in (
         "MAINTENANCE_SCOPE_ENFORCEMENT=NOT_IMPLEMENTED",
         "MAINTENANCE_COMPONENT_RAIL=NOT_IMPLEMENTED",
     ):
-        assert token in development
-        assert token in index
+        assert stale_token not in development
+        assert stale_token not in index
+
+    for relative_path in (
+        ".github/scripts/workstream-scope.js",
+        ".github/scripts/workstream-scope.test.js",
+        ".github/workflows/workstream-boundary.yml",
+        ".github/workflows/maintenance-release-transaction.yml",
+        "operations/maintenance/release_transaction.py",
+        "tests/maintenance/test_release_transaction.py",
+    ):
+        assert (ROOT / relative_path).is_file()
 
     assert "SOURCE MERGED" in development
     assert "!= MAINTENANCE TOOL INSTALLED" in development
     assert "!= MAINTENANCE JOB AUTHORIZED" in development
-    assert "MAINTENANCE_PRODUCTION_EXECUTION=NOT_AUTHORIZED_BY_THIS_DOCS_CHANGE" in development
 
 
 def test_default_ci_workflows_do_not_run_windows_jobs() -> None:
