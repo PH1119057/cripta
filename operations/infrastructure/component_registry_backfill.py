@@ -1204,6 +1204,27 @@ def _observer_invocation_matches(
             and (current["pid"], current["ticks"]) != (historical["pid"], historical["ticks"]))
 
 
+def _observer_predecessor_request(
+    predecessor: AcceptedBinding, plan: dict[str, Any], *, prior: Path, dependency: Path,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    """Bind the planned request to the actual accepted descendant, not a stale main SHA."""
+    reference = plan["prior_binding_main"]
+    need(predecessor.component == "ENTRY_OBSERVER"
+         and predecessor.source_commit == prior.name
+         and predecessor.dependency_digest == dependency.name
+         and predecessor.request_digest == plan["prior_binding_request_sha256"]
+         and isinstance(reference, str) and _SHA.fullmatch(reference) is not None,
+         "OBSERVER_SUCCESSOR_PREDECESSOR")
+    git_bytes("merge-base", "--is-ancestor", reference, predecessor.reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", predecessor.reviewed_main, reviewed_main)
+    prior_raw = git_bytes("show", reference + ":" + _REQUEST)
+    actual_raw = git_bytes("show", predecessor.reviewed_main + ":" + _REQUEST)
+    need(prior_raw == actual_raw and digest(prior_raw) == predecessor.request_digest,
+         "OBSERVER_SUCCESSOR_PREDECESSOR_REQUEST")
+    return prior_raw
+
+
 def _observer_recovery_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedObserverRecovery,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
@@ -1228,12 +1249,10 @@ def _observer_recovery_artifact(
     _protected_chain(selected.backup)
     old_backup = backup_root / ("dependency-bind-" + predecessor.request_digest)
     _protected_chain(old_backup)
-    need(predecessor.component == "ENTRY_OBSERVER"
-         and predecessor.source_commit == prior.name
-         and predecessor.dependency_digest == dependency.name
-         and predecessor.reviewed_main == plan["prior_binding_main"]
-         and predecessor.request_digest == plan["prior_binding_request_sha256"],
-         "OBSERVER_SUCCESSOR_PREDECESSOR")
+    prior_raw = _observer_predecessor_request(
+        predecessor, plan, prior=prior, dependency=dependency,
+        reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
     pinned = observer.artifact(predecessor.plan, prior, dependency, git_bytes, reviewed_main)
     bound = _protected_read(old_backup / "candidate.service")
     old_journal = _protected_read(
@@ -1242,7 +1261,6 @@ def _observer_recovery_artifact(
     old_proof = _protected_read(old_backup / "manifest.json")
     _verify_rollback_checkpoint(old_backup, old_proof,
                                 {"prior.service": pinned, "candidate.service": bound})
-    prior_raw = git_bytes("show", predecessor.reviewed_main + ":" + _REQUEST)
     observer.recovery_prior_receipt(
         plan, prior_raw, journal_raw=old_journal, backup_raw=old_proof,
         pinned=pinned, bound=bound, reviewed_main=reviewed_main, git_bytes=git_bytes,
