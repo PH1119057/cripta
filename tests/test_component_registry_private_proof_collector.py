@@ -161,6 +161,16 @@ def test_collect_exact_sources_and_reject_drift(monkeypatch, tmp_path):
     rows = collector.collect_private_proof(**args)
     assert calls == sorted(names)
     assert backfill.build_initial_plan(**kwargs, private_proof_shadow=rows) == plan
+    calls.clear()
+    exit_rows = collector.collect_preinitial_exit_private_proof(**args)
+    assert calls == ["EXIT"]
+    assert exit_rows == tuple(row for row in rows if row["source"]["consumer"] == "EXIT")
+    with pytest.raises(source.PrivateProofShadowBlocked):
+        endpoint.verify_private_proof_endpoints(
+            plan, kwargs["legacy"], kwargs["reviewed_lanes"], exit_rows, inventory,
+        )
+    with pytest.raises(source.PrivateProofShadowBlocked, match="LANE_SCOPE"):
+        collector._collect_private_proof_scope(**args, names=("GATEWAY",))
     target = collector._root(components, members["EXIT"]) / source._IPC
     target.write_bytes(b"changed")
     with pytest.raises(source.PrivateProofShadowBlocked, match="INSTALLED_GIT_DRIFT"):
