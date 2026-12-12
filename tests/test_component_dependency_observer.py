@@ -1460,3 +1460,34 @@ def test_running_observer_full_adapter_durable_acceptance(tmp_path, monkeypatch,
         assert state["consumer"] == root.name and state["disk"] == unit
     assert journal.exists() and backup.is_dir()
     assert verify_prior.call_count > 0
+
+
+def test_running_successor_import_requires_directed_child_entrypoints(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType
+
+    root = tmp_path
+    resume = ModuleType("operations.monitoring.r06_entry_resume")
+    resume.__file__ = str(root / "operations/monitoring/r06_entry_resume.py")
+    worker = ModuleType("operations.monitoring.r06_pg_only_entry")
+    worker._bundles = lambda db: ()
+    import operations.monitoring as monitoring
+
+    monkeypatch.setitem(sys.modules, resume.__name__, resume)
+    monkeypatch.setitem(sys.modules, worker.__name__, worker)
+    monkeypatch.setattr(monitoring, "r06_entry_resume", resume, raising=False)
+    resume._require_safe_existing_checkpoint_bridge = lambda db: None
+    namespace = {"Path": Path, "root": root}
+    assert obs._RUNNING_IMPORT.count(obs._DIRECTED_IMPORTS) == 1
+    assert obs._DIRECTED_IMPORTS not in obs._IMPORT
+    assert obs._RUNNING_IMPORT.index(obs._DIRECTED_IMPORTS) < obs._RUNNING_IMPORT.index(
+        "print(json.dumps"
+    )
+    with pytest.raises(ImportError, match="DirectedCursorTransfer"):
+        exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
+    for name in ("DirectedCursorTransfer", "transfer_directed_cursors", "reconcile_directed_cursors"):
+        setattr(resume, name, lambda *args: None)
+    exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
+    resume.__file__ = str(root / "foreign.py")
+    with pytest.raises(AssertionError):
+        exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
