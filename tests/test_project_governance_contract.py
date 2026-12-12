@@ -518,6 +518,156 @@ def test_pre_owner_blocker_gate_transitions_and_stops_are_scoped() -> None:
     assert "не выполнять зависимую mutation" in stop
     assert "RECOVERY_PASS ≠ TASK_COMPLETED" in stop
 
+def test_capability_family_schema_is_typed_and_not_claimed_as_deployed() -> None:
+    security = _read("docs/SECURITY.md")
+    current_map = _read("docs/CURRENT_PROJECT_MAP_RU.md")
+    capability = security.split("## Tool capability families", 1)[1].split(
+        "## Public repository security gate", 1
+    )[0]
+
+    for field in (
+        "CAPABILITY_ID",
+        "EFFECTIVE_ACTOR",
+        "ABSOLUTE_EXECUTABLE",
+        "FIXED_SUBCOMMAND",
+        "ALLOWED_FLAGS",
+        "DYNAMIC_ARGUMENT_SCHEMA",
+        "ALLOWED_ROOTS / SERVICES / SCHEMAS / REPOSITORIES",
+        "COMMAND_SIDE_EFFECT_CLASS = READ_ONLY | WRITE | ADMIN | FINANCIAL",
+        "PROJECT_AUTHORIZATION_CLASS",
+        "OUTPUT / TIME BOUNDS",
+        "DENIAL / RECOVERY ROUTE",
+    ):
+        assert field in capability
+
+    for unsafe_wildcard in (
+        "`sudo *`",
+        "`git *`",
+        "`systemctl *`",
+        "`journalctl *`",
+        "`python -c *`",
+        "`psql -c *`",
+    ):
+        assert unsafe_wildcard in capability
+
+    assert "TARGET_COMMAND_SIDE_EFFECT = READ_ONLY" in capability
+    assert "POLICY_CHANGE_SIDE_EFFECT  = ADMIN" in capability
+    for status in (
+        "CAPABILITY_FAMILY_CANON=YES",
+        "SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO",
+        "SENTINEL_CONFIG_MIGRATED=NO",
+        "PRODUCTION_POLICY_CHANGED=NO",
+    ):
+        assert status in capability
+    assert "CURRENT_SENTINEL_CAPABILITY_INVENTORY=NOT_CHECKED_HERE" in current_map
+    assert "PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO" in current_map
+
+
+def test_operation_actor_capability_matrix_has_one_canonical_owner() -> None:
+    development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
+    index = _read("docs/DOCUMENTATION_INDEX_RU.md")
+    work = _read("docs/CRIPTA_ASSISTANT_WORK_RULES_RU_V1.md")
+    readme = _read("README.md")
+    agents = _read("AGENTS.md")
+    matrix = development.split("## 13.1 ", 1)[1].split("## 13.2 ", 1)[0]
+
+    assert "single canonical owner" in matrix
+    expected_routes = {
+        "PostgreSQL runtime forensic": "Unix `cripta`, exact runtime DB role",
+        "PostgreSQL administrative/schema audit": "Unix `postgres`, exact audit DB role",
+        "DDL, migration, schema repair, historical backfill": "normally `postgres`",
+        "SentinelX policy edit/restart": "`sentinel.policy.edit`",
+        "Exchange/financial mutation": "all LIVE/financial/identity/reconciliation gates",
+    }
+    for operation, route in expected_routes.items():
+        row = next(line for line in matrix.splitlines() if f"| {operation} |" in line)
+        assert route in row
+    assert "target classification, not current physical\nimplementation" in matrix
+
+    ownership = index.split("## 17.17 ", 1)[1].split("# 18.", 1)[0]
+    for owner in (
+        "SECURITY v1.6",
+        "DEVELOPMENT_RELEASE §13.1/§19.5–19.6.4",
+        "CHATGPT_INTERACTION_RULES §11.1/§17.3",
+        "CRIPTA_GLOSSARY §15",
+        "CURRENT_PROJECT_MAP §1.4",
+    ):
+        assert owner in ownership
+    assert "WORK does not copy\nthose matrices" in work
+    assert "README не дублирует эти\nконтракты" in readme
+    assert "этот bootstrap не копирует\nматрицу" in agents
+
+
+def test_pre_owner_blocker_receipt_has_exact_required_fields() -> None:
+    interaction = _read("docs/CHATGPT_INTERACTION_RULES_RU.md")
+    start = interaction.index("```text\nPRE_OWNER_BLOCKER_RECEIPT") + len("```text\n")
+    receipt = interaction[start:].split("\n```", 1)[0].splitlines()
+    assert receipt == [
+        "PRE_OWNER_BLOCKER_RECEIPT",
+        "REQUESTED_OPERATION",
+        "CANONICAL_OPERATION_OWNER",
+        "CANONICAL_ACTOR",
+        "EFFECTIVE_ACTOR",
+        "CAPABILITY_ID",
+        "COMMAND_SCHEMA",
+        "SIDE_EFFECT_CLASS",
+        "FAILURE_LAYER / DISPOSITION",
+        "TARGET_RECONCILIATION",
+        "RECOVERY_ROUTE / ACTIONS / RESULT",
+        "INDEPENDENT_WORK_CONTINUED",
+        "REMAINING_MANDATORY_GATE",
+        "OWNER_ACTION = NONE | exact decision/action",
+    ]
+    gate = interaction.split("### PRE_OWNER_BLOCKER_GATE", 1)[1].split("# 12.", 1)[0]
+    assert "Неизвестное поле записывается как `NOT_CHECKED_HERE`" in gate
+    assert "не превращается автоматически в `OWNER_ACTION_REQUIRED`" in gate
+    refusal = interaction.split("## 17.3 ", 1)[1].split("## 17.4 ", 1)[0]
+    assert "заполнить\n`PRE_OWNER_BLOCKER_RECEIPT`" in refusal
+    assert "operation, canonical\nactor и capability по DEV §13.1" in refusal
+
+
+def test_failure_layers_are_distinct_from_stable_controller_dispositions() -> None:
+    glossary = _read("docs/CRIPTA_GLOSSARY_RU.md")
+    development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
+    vocabulary = glossary.split("Operation/capability vocabulary:", 1)[1].split(
+        "**Architecture capability**", 1
+    )[0]
+    layers = (
+        "ACTOR_MISMATCH",
+        "COMMAND_SCHEMA_REJECTED",
+        "DB_GRANT_GAP",
+        "SECURITY_POLICY_CHANGE_REQUIRED",
+    )
+    for layer in layers:
+        assert f"**{layer}**" in vocabulary
+
+    states = development.split("### 19.6.3 ", 1)[1].split("### 19.6.4 ", 1)[0]
+    enum = states.split("```text\n", 1)[1].split("\n```", 1)[0].splitlines()
+    for layer in layers:
+        assert layer not in enum
+        assert layer in states
+    assert "`FAILURE_LAYER` уточняет disposition" in states
+    assert "`DB_GRANT_GAP` относится к correct DB role/current_user/grant/owner proof" in states
+
+
+def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
+    current_map = _read("docs/CURRENT_PROJECT_MAP_RU.md")
+    profile = current_map.split("## 1.4 ", 1)[1].split("## 1.5 ", 1)[0]
+
+    for stale in (
+        "87 разрешённых командных префиксов",
+        "config.yaml.bak.20261027-190436-916974",
+        "dbecd991566484fdfb0724f308fbd023ca6d455a",
+        "29edfcaa693bd35c8f97e8ed81cadb325bead937",
+        "### SentinelX scoped postgres installer rail",
+        "### Read-only access route — CHECKED HERE 2026-10-15",
+    ):
+        assert stale not in profile
+    assert "### SentinelX capability snapshot — NOT CHECKED HERE 2026-12-12" in profile
+    assert "Этот MAP не хранит reusable literal commands" in profile
+    assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
+
+
 def test_maintenance_workstream_separates_source_from_runtime_acceptance() -> None:
     development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
     index = _read("docs/DOCUMENTATION_INDEX_RU.md")

@@ -1718,20 +1718,35 @@ class AcceptedExitSuccessor:
     process: dict[str, Any]
     backup: Path
     behavior_verified: bool = True
+    # A restored invocation has its own journal, not the PID or behavior
+    # evidence of the earlier forward selection of the same immutable bytes.
+    artifact_selection: AcceptedExitSuccessor | None = None
+    rollback_plan: dict[str, Any] | None = None
 
 
 def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
-    observation_only: bool = False,
+    observation_only: bool = False, state_root: Path | None = None,
+    seen: frozenset[str] = frozenset(),
 ) -> AcceptedExitSuccessor:
     """Resolve acceptance or explicitly observation-only physical selection."""
+    need(key not in seen and len(seen) < 32, "EXIT_SUCCESSOR_LINEAGE_BOUNDS")
     need(_DIGEST.fullmatch(key) is not None and 0 < len(body) <= 1024 * 1024
          and body.endswith(b"\n"), "EXIT_SUCCESSOR_JOURNAL_BOUNDS")
     rows = [json.loads(line) for line in body.splitlines()]
     need(len(rows) >= 6 and all(isinstance(row, dict) for row in rows),
          "EXIT_SUCCESSOR_JOURNAL")
     first, last = rows[0], rows[-1]
+    if last.get("phase") in ("SUCCESSOR_ROLLBACK_VERIFIED",
+                             "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING"):
+        need(state_root is not None, "EXIT_SUCCESSOR_ROLLBACK_STATE_ROOT")
+        assert state_root is not None
+        return _exit_rollback_selection(
+            stage, key, body, rows, expected=expected, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+            observation_only=observation_only, seen=seen | {key},
+        )
     phases = [row.get("phase") for row in rows]
     if "exit_early_protocol" in first:
         need(type(first["exit_early_protocol"]) is int and first["exit_early_protocol"] == 1
@@ -1813,35 +1828,133 @@ def exit_successor_selection(
                                  manifest, prior_pid, stamps[-1], process, backup, accepted)
 
 
+def _exit_rollback_selection(
+    stage: Any, key: str, body: bytes, rows: list[dict[str, Any]], *,
+    expected: tuple[str, str], reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, observation_only: bool, seen: frozenset[str],
+) -> AcceptedExitSuccessor:
+    """Read a repeat-successor rollback without relabeling its predecessor PID.
+
+    Only the protected selection named by the reviewed rollback request may
+    supply artifact lineage. The restored process and its behavior must be
+    proved by this distinct journal and its sealed early-window checkpoint.
+    """
+    first, last = rows[0], rows[-1]
+    accepted = last["phase"] == "SUCCESSOR_ROLLBACK_VERIFIED"
+    need(accepted or observation_only, "EXIT_SUCCESSOR_ROLLBACK_PENDING")
+    main, manifest, prior_pid = (first.get(k) for k in
+                                 ("reviewed_main", "manifest_sha256", "prior_pid"))
+    backup = backup_root / ("exit-successor-" + key)
+    need(first.get("phase") == "SUCCESSOR_ADMISSION"
+         and type(first.get("exit_early_protocol")) is int and first["exit_early_protocol"] == 1
+         and isinstance(first.get("checkpoint_sha256"), str)
+         and _DIGEST.fullmatch(first["checkpoint_sha256"]) is not None
+         and isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and isinstance(manifest, str) and _DIGEST.fullmatch(manifest) is not None
+         and type(prior_pid) is int and prior_pid > 0
+         and first.get("request_sha256") == key and first.get("backup") == str(backup),
+         "EXIT_SUCCESSOR_ROLLBACK_ADMISSION")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    raw = git_bytes("show", main + ":" + _REQUEST)
+    need(digest(raw) == key, "EXIT_SUCCESSOR_ROLLBACK_REQUEST")
+    selection, prepared = stage._selected_successor_preparation(
+        raw, reviewed_main=main, git_bytes=git_bytes,
+    )
+    plan = stage._successor_request(prepared)
+    prior_key = plan.get("prior_successor_request_sha256")
+    need(plan["component"] == "EXIT" and (plan["baseline_commit"], plan["dependency_digest"]) == expected
+         and plan["source_commit"] != expected[0] and isinstance(prior_key, str)
+         and _DIGEST.fullmatch(prior_key) is not None
+         and first.get("prepare_request_sha256") == digest(prepared)
+         and (last.get("source_commit"), last.get("dependency_digest")) == expected
+         and last.get("neighbors_unchanged") is True and last.get("trading_effect") == "NONE",
+         "EXIT_SUCCESSOR_ROLLBACK_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", expected[0], plan["source_commit"])
+    git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
+    previous = exit_successor_selection(
+        stage, prior_key, _protected_read(state_root / ("exit-successor-" + prior_key + ".jsonl"),
+                                         1024 * 1024),
+        expected=expected, reviewed_main=main, git_bytes=git_bytes, backup_root=backup_root,
+        observation_only=True, state_root=state_root, seen=seen,
+    )
+    need(previous.reviewed_main == plan["prior_successor_main"]
+         and previous.plan["prior_binding_main"] == plan["prior_binding_main"]
+         and previous.plan["prior_binding_request_sha256"] == plan["prior_binding_request_sha256"]
+         and previous.process["pid"] == prior_pid, "EXIT_SUCCESSOR_ROLLBACK_LINEAGE")
+    evidence = last.get("evidence")
+    need(isinstance(evidence, dict)
+         and evidence.get("runtime_behavior_verified") is accepted
+         and type(evidence.get("samples")) is int and evidence["samples"] >= 3
+         and type(evidence.get("seconds")) in (int, float) and 30 <= evidence["seconds"] <= 120,
+         "EXIT_SUCCESSOR_ROLLBACK_BEHAVIOR")
+    if accepted:
+        need(evidence.get("financial_readiness") == "NOT_CHECKED_HERE"
+             and evidence.get("real_position_exit") == "NOT_EXERCISED",
+             "EXIT_SUCCESSOR_ROLLBACK_BEHAVIOR")
+    else:
+        need(last.get("runtime_behavior_verified") is False
+             and evidence.get("financial_readiness") == "NOT_VERIFIED"
+             and evidence.get("reason") in ("DEPENDENT_READ_UNAVAILABLE",
+                                            "SCOPED_BEHAVIOR_UNVERIFIED"),
+             "EXIT_SUCCESSOR_ROLLBACK_PENDING")
+    process = evidence.get("process")
+    need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == expected[0]
+         and process.get("expected_dependency_digest") == expected[1]
+         and type(process.get("pid")) is int and process["pid"] > 0
+         and process["pid"] == evidence.get("pid") and process["pid"] != prior_pid
+         and str(process.get("pid_start_ticks", "")).isdigit()
+         and process.get("n_restarts") == 0, "EXIT_SUCCESSOR_ROLLBACK_PROCESS")
+    try:
+        stamps = [datetime.fromisoformat(row["at"]) for row in rows[1:]]
+        need(all(stamp.utcoffset() is not None for stamp in stamps)
+             and stamps == sorted(stamps) and previous.accepted_at <= stamps[0],
+             "EXIT_SUCCESSOR_ROLLBACK_CLOCK")
+    except (KeyError, ValueError, TypeError) as exc:
+        raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_EXIT_SUCCESSOR_ROLLBACK_CLOCK") from exc
+    return AcceptedExitSuccessor(
+        key, digest(body), main, selection, prepared, previous.plan, manifest,
+        prior_pid, stamps[-1], process, backup, accepted, previous, plan,
+    )
+
+
 def _exit_successor_history(
     stage: Any, state_root: Path, backup_root: Path, expected: tuple[str, str],
-    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
+    reviewed_main: str, git_bytes: Callable[..., bytes], *,
+    process_identity: tuple[int, str], observation_only: bool = False,
 ) -> AcceptedExitSuccessor | None:
     paths = _inventory_history_paths(state_root, "exit-successor-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "EXIT_SUCCESSOR_HISTORY_BOUNDS")
-    matches = []
+    matching = []
+    forward = ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    restored = ("SUCCESSOR_ROLLBACK_VERIFIED", "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING")
     for path in paths:
         key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
         need(_DIGEST.fullmatch(key) is not None, "EXIT_SUCCESSOR_HISTORY_PATH")
         body = _protected_read(path, 1024 * 1024)
         need(body.endswith(b"\n"), "EXIT_SUCCESSOR_HISTORY_INCOMPLETE")
         last = json.loads(body.splitlines()[-1])
-        phases = ("COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
-                  ) if observation_only else ("COMPONENT_RUNTIME_ACCEPTED",)
-        if (last.get("phase") not in phases
-                or (last.get("source_commit"), last.get("dependency_digest")) != expected):
-            continue
-        matches.append(exit_successor_selection(
-            stage, key, body, expected=expected, reviewed_main=reviewed_main,
-            git_bytes=git_bytes, backup_root=backup_root, observation_only=observation_only,
-        ))
-    need(len(matches) <= 1, "EXIT_SUCCESSOR_HISTORY_AMBIGUOUS")
-    return matches[0] if matches else None
+        if (last.get("phase") in (*forward, *restored)
+                and (last.get("source_commit"), last.get("dependency_digest")) == expected):
+            matching.append((key, body, last["phase"]))
+    # The original dependency-bind artifact still uses its original reader.
+    # A sealed successor must instead prove its exact forward or restored invocation.
+    if not any(phase in forward for _, _, phase in matching):
+        return None
+    matches = [exit_successor_selection(
+        stage, key, body, expected=expected, reviewed_main=reviewed_main,
+        git_bytes=git_bytes, backup_root=backup_root, observation_only=True, state_root=state_root,
+    ) for key, body, _ in matching]
+    current = [item for item in matches
+               if (item.process["pid"], str(item.process.get("pid_start_ticks", ""))) == process_identity]
+    need(len(current) == 1, "EXIT_SUCCESSOR_HISTORY_PROCESS")
+    need(observation_only or current[0].behavior_verified, "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
+    return current[0]
 
 
 def _verify_exit_early_checkpoint(
     stage: Any, selected: AcceptedExitSuccessor, state_root: Path,
     *, prior: bytes, unit: bytes, manifest: bytes, receipt: bytes,
+    rollback_reference: Mapping[str, Any] | None = None,
 ) -> None:
     """Reconcile the newer actuator's proved command history and sealed checkpoint.
 
@@ -1866,10 +1979,11 @@ def _verify_exit_early_checkpoint(
         "backup", "binding_sha256",
     }, "EXIT_SUCCESSOR_CHECKPOINT_FORMAT")
     identity = proof["prior_identity"]
+    plan = selected.rollback_plan if selected.rollback_plan is not None else selected.plan
     need(isinstance(identity, dict) and identity.get("pid") == selected.prior_pid
-         and identity.get("loaded_exit_component_commit") == selected.plan["baseline_commit"]
-         and identity.get("expected_dependency_digest") == selected.plan["dependency_digest"]
-         and proof["prior_commit"] == selected.plan["baseline_commit"]
+         and identity.get("loaded_exit_component_commit") == plan["baseline_commit"]
+         and identity.get("expected_dependency_digest") == plan["dependency_digest"]
+         and proof["prior_commit"] == plan["baseline_commit"]
          and proof["binding_sha256"] == {
              name: digest(data) for name, data in {
                  "prior.service": prior, "candidate.service": unit,
@@ -1882,9 +1996,18 @@ def _verify_exit_early_checkpoint(
     new, history, _ = stage._exit_recovery_route(
         rows, prior=prior, candidate=unit, prior_identity=identity,
     )
-    terminal = ("COMPONENT_RUNTIME_ACCEPTED" if selected.behavior_verified
-                else "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
-    need(new and history[-1]["phase"] == terminal
+    restored = selected.artifact_selection is not None
+    if restored:
+        assert selected.artifact_selection is not None
+        need(rollback_reference is not None and proof["backup"] == rollback_reference
+             and identity == selected.artifact_selection.process,
+             "EXIT_SUCCESSOR_ROLLBACK_REFERENCE")
+        terminal = ("SUCCESSOR_ROLLBACK_VERIFIED" if selected.behavior_verified
+                    else "SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING")
+    else:
+        terminal = ("COMPONENT_RUNTIME_ACCEPTED" if selected.behavior_verified
+                    else "SUCCESSOR_SELECTED_BEHAVIOR_PENDING")
+    need(new is (not restored) and bool(history) and history[-1]["phase"] == terminal
          and history[-1]["evidence"]["process"] == selected.process,
          "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
 
@@ -1900,6 +2023,51 @@ def _exit_successor_sealed_evidence(
     outer inventory path separately checks the current selected invocation.
     """
     plan = selected.plan
+    if selected.artifact_selection is not None:
+        previous = selected.artifact_selection
+        rollback = selected.rollback_plan
+        assert rollback is not None
+        artifact = _exit_successor_sealed_evidence(
+            stage, dependency, previous, state_root, backup_root, reviewed_main, git_bytes,
+        )
+        adapter, ancestor, root, files, prior = artifact
+        original = ancestor.get("original_binding_plan", ancestor)
+        prior_manifest = digest(files["COMPONENT_MANIFEST.json"])
+        need(root.name == rollback["baseline_commit"]
+             and rollback["prior_manifest_sha256"] == prior_manifest
+             and rollback["prior_unit_sha256"] == digest(prior),
+             "EXIT_SUCCESSOR_ROLLBACK_ARTIFACT")
+        _, failed_files, candidate = adapter.historical_successor_source_plan(
+            rollback, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_unit=prior, dependency=dependency,
+        )
+        manifest = failed_files["COMPONENT_MANIFEST.json"]
+        need(digest(manifest) == selected.manifest_digest, "EXIT_SUCCESSOR_ROLLBACK_MANIFEST")
+        receipt = _protected_read(
+            state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096,
+        )
+        stage._verify_successor_prepared_receipt(
+            selected.selection, selected.prepared, receipt, manifest=manifest,
+            candidate_unit=candidate, prior_pid=selected.prior_pid,
+        )
+        _protected_chain(selected.backup)
+        for name, data in (("prior.service", prior), ("candidate.service", candidate),
+                           ("manifest.json", manifest), ("preparation.json", receipt)):
+            need(_protected_read(selected.backup / name) == data, "EXIT_SUCCESSOR_ROLLBACK_BACKUP")
+        reference = {
+            "mode": "COMPONENT_IMMUTABLE_REFERENCE", "component": "EXIT",
+            "prior_commit": root.name, "prior_root": str(root),
+            "prior_manifest_sha256": prior_manifest,
+            "prior_successor_request_sha256": previous.request_digest,
+            "prior_successor_journal_sha256": previous.journal_digest,
+            "prior_unit_sha256": digest(prior), "dependency_digest": dependency.name,
+            "dependency_lock_sha256": original["dependency_lock_sha256"], "db_scope": "NONE",
+        }
+        _verify_exit_early_checkpoint(
+            stage, selected, state_root, prior=prior, unit=candidate, manifest=manifest,
+            receipt=receipt, rollback_reference=reference,
+        )
+        return artifact
     if "prior_successor_main" in plan:
         # A selected repeat successor already has its own protected
         # preparation and selection evidence. Reconstruct it directly
@@ -2664,8 +2832,14 @@ def _collect_inventory_body(
     observer_successor = (None if running_observer is not None else _observer_recovery_history(
         stage, state_root, backup_root, expected["ENTRY_OBSERVER"], reviewed_main, git_bytes,
     ))
+    exit_units = scope["EXIT"][1]
+    need(len(exit_units) == 1, "EXIT_SUCCESSOR_UNIT_SCOPE")
+    exit_pid = int(before[exit_units[0]]["MainPID"])
+    need(exit_pid > 0, "EXIT_SUCCESSOR_PID")
+    exit_ticks = (Path("/proc") / str(exit_pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
     exit_successor = _exit_successor_history(
         stage, state_root, backup_root, expected["EXIT"], reviewed_main, git_bytes,
+        process_identity=(exit_pid, exit_ticks),
         **({"observation_only": True} if observation_only else {}),
     )
     historical = {component: value for component, value in expected.items()

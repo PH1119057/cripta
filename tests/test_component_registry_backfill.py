@@ -1418,3 +1418,137 @@ def test_complete_shadow_result_has_no_activation_plan(monkeypatch):
             reviewed_lanes=evidence.reviewed_lanes, legacy=evidence.legacy,
         )
     assert len(calls) == 1
+
+
+
+def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import component_dependency_prepare as stage
+
+    main, next_main = "a" * 40, "b" * 40
+    original, current, failed, dependency = "c" * 40, "d" * 40, "e" * 40, "f" * 64
+    forward_raw, rollback_raw = b"first-select", b"second-select"
+    forward_prepared, rollback_prepared = b"first-prepare", b"second-prepare"
+    forward_key, rollback_key = backfill.digest(forward_raw), backfill.digest(rollback_raw)
+    binding = {"prior_binding_main": "1" * 40, "prior_binding_request_sha256": "2" * 64}
+    first_plan = {"component": "EXIT", "baseline_commit": original, "source_commit": current,
+                  "dependency_digest": dependency, **binding}
+    second_plan = {**first_plan, "baseline_commit": current, "source_commit": failed,
+                   "prior_successor_main": main, "prior_successor_request_sha256": forward_key}
+    plans = {forward_prepared: first_plan, rollback_prepared: second_plan}
+    preparations = {forward_raw: forward_prepared, rollback_raw: rollback_prepared}
+    monkeypatch.setattr(stage, "_selected_successor_preparation",
+                        Mock(side_effect=lambda raw, **kw: ({}, preparations[raw])))
+    monkeypatch.setattr(stage, "_successor_request", Mock(side_effect=plans.__getitem__))
+    monkeypatch.setattr(backfill, "_protected_read", lambda path, *a, **kw: path.read_bytes())
+    monkeypatch.setattr(backfill, "_inventory_history_paths",
+                        lambda root, pattern: sorted(root.glob(pattern)))
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        return {main: forward_raw, next_main: rollback_raw}[args[1].split(":")[0]]
+
+    at = "2026-12-11T12:00:00+00:00"
+
+    def process(pid, commit):
+        return {"pid": pid, "pid_start_ticks": str(pid * 10), "n_restarts": 0,
+                "loaded_exit_component_commit": commit, "expected_dependency_digest": dependency}
+
+    def terminal(phase, identity, accepted):
+        evidence = {"pid": identity["pid"], "process": identity, "runtime_behavior_verified": accepted,
+                    "samples": 3, "seconds": 31, "financial_readiness":
+                    "NOT_CHECKED_HERE" if accepted else "NOT_VERIFIED"}
+        if accepted:
+            evidence["real_position_exit"] = "NOT_EXERCISED"
+        else:
+            evidence["reason"] = "SCOPED_BEHAVIOR_UNVERIFIED"
+        return {"phase": phase, "at": at, "source_commit": identity["loaded_exit_component_commit"],
+                "dependency_digest": dependency, "neighbors_unchanged": True, "trading_effect": "NONE",
+                "runtime_behavior_verified": accepted, "evidence": evidence}
+
+    def save(key, events):
+        path = tmp_path / ("exit-successor-" + key + ".jsonl")
+        raw = b"".join(backfill._canonical(row) + b"\n" for row in events)
+        path.write_bytes(raw)
+        return raw
+
+    selected, attempted, restored = process(200, current), process(300, failed), process(400, current)
+    forward_backup = tmp_path / ("exit-successor-" + forward_key)
+    forward_header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+                      "request_sha256": forward_key, "manifest_sha256": "3" * 64,
+                      "prior_pid": 100, "prepare_request_sha256": backfill.digest(forward_prepared),
+                      "backup": str(forward_backup)}
+    forward = [forward_header, *({"phase": "SUCCESSOR_" + phase, "at": at} for phase in (
+        "STOP_INTENT", "BINDING_INTENT", "RELOAD_INTENT", "START_INTENT",
+    )), terminal("COMPONENT_RUNTIME_ACCEPTED", selected, True)]
+    save(forward_key, forward)
+
+    backup = tmp_path / ("exit-successor-" + rollback_key)
+    backup.mkdir()
+    prior, unit, manifest, receipt = b"prior", b"candidate", b"manifest", b"receipt"
+    reference = {"mode": "COMPONENT_IMMUTABLE_REFERENCE", "db_scope": "NONE"}
+    proof = {"prior_identity": selected, "prior_commit": current, "boot_id": "fixture",
+             "manager_policy": {"UnitFileState": "enabled"}, "neighbors": {"pid": 500},
+             "backup": reference, "binding_sha256": {name: backfill.digest(data) for name, data in {
+                 "prior.service": prior, "candidate.service": unit,
+                 "manifest.json": manifest, "preparation.json": receipt,
+             }.items()}}
+    checkpoint = backfill._canonical(proof)
+    for name, value in (("checkpoint.json", checkpoint),
+                        ("backup.json", backfill._canonical(reference)),
+                        ("neighbors.json", backfill._canonical(proof["neighbors"]))):
+        (backup / name).write_bytes(value)
+    header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": next_main,
+              "request_sha256": rollback_key, "manifest_sha256": backfill.digest(manifest),
+              "prior_pid": 200, "prepare_request_sha256": backfill.digest(rollback_prepared),
+              "backup": str(backup), "exit_early_protocol": 1,
+              "checkpoint_sha256": backfill.digest(checkpoint)}
+    rows = [header, *({"phase": "SUCCESSOR_" + step, "at": at}
+                      for step in stage._EXIT_WINDOW_STEPS)]
+    rows[1]["snapshot"] = {"process": selected, "binding_sha256": backfill.digest(prior)}
+    rows[-1]["process"] = attempted
+    snapshot = {"process": attempted, "binding_sha256": backfill.digest(unit)}
+    rows.append({"phase": "SUCCESSOR_FORWARD_FAILED", "at": at, "rollback_snapshot": snapshot})
+    reverse = [{"phase": "SUCCESSOR_ROLLBACK_" + step, "at": at}
+               for step in stage._EXIT_WINDOW_STEPS]
+    reverse[0]["snapshot"] = snapshot
+    reverse[-1]["process"] = restored
+    rows.extend(reverse)
+    rows.append(terminal("SUCCESSOR_ROLLBACK_VERIFIED", restored, True))
+
+    def select(events, *, observation_only=False):
+        save(rollback_key, events)
+        return backfill._exit_successor_history(
+            stage, tmp_path, tmp_path, (current, dependency), next_main, git_bytes,
+            process_identity=(400, "4000"), observation_only=observation_only,
+        )
+
+    def verify(item):
+        backfill._verify_exit_early_checkpoint(
+            stage, item, tmp_path, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
+            rollback_reference=reference,
+        )
+
+    accepted = select(rows)
+    assert accepted is not None and accepted.behavior_verified
+    assert accepted.request_digest == rollback_key and accepted.plan == first_plan
+    assert accepted.process == restored
+    assert accepted.artifact_selection.process == selected
+    verify(accepted)
+    pending = [*rows[:-1], terminal("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING", restored, False)]
+    with pytest.raises(backfill.BackfillBlocked, match="PENDING_BEHAVIOR"):
+        select(pending)
+    observed = select(pending, observation_only=True)
+    assert observed is not None and not observed.behavior_verified
+    verify(observed)
+    with pytest.raises(backfill.BackfillBlocked, match="HISTORY_PROCESS"):
+        select([*rows[:-1], terminal("SUCCESSOR_ROLLBACK_VERIFIED", process(401, current), True)])
+    changed = [*rows[:-2], {**rows[-2], "process": process(401, current)}, rows[-1]]
+    with pytest.raises(RuntimeError, match="EVIDENCE_DRIFT"):
+        verify(select(changed))
+    accepted = select(rows)
+    (backup / "checkpoint.json").write_bytes(b"{}")
+    with pytest.raises(backfill.BackfillBlocked, match="CHECKPOINT_HASH"):
+        verify(accepted)

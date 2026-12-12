@@ -1,7 +1,7 @@
 # CRIPTA — правила взаимодействия ChatGPT с владельцем
 
-**Версия:** 1.21
-**Дата:** 2026-12-10
+**Версия:** 1.22
+**Дата:** 2026-12-12
 **Статус:** обязательный канонический META-контракт взаимодействия
 
 Этот документ регулирует способ совместной работы владельца проекта и ChatGPT.
@@ -207,7 +207,13 @@ mainnet gate, Strategy activation или фактических данных с�
 
 ## 11.1 Точная коммуникация об отказах доступа
 
-Сообщать владельцу точный уровень отказа: OpenAI tool-security gate, SentinelX allowlist, Unix EACCES, host/job timeout или GitHub/API error; не заменять всё словами «нет доступа». Без evidence не просить перезапуск агента и не обвинять effective actor. При инструментальной блокировке сохранять уже проверенный прогресс и не обещать последующее завершение без запланированной задачи. **Уточнять, какой именно слой отказал:** отсутствующий SentinelX allowlist-префикс (например, `sudo -u cripta git`, хотя `git` есть) — не ошибка GitHub и не запрет владельца. «Полный доступ» в интерфейсе не доказывает `exec_mode=unrestricted` для подключённого агента. Однократный ручной retry по явному распоряжению владельца рассматривается по `DEVELOPMENT_RELEASE §19.6.1` только при допускающем вызов security gate; это не разрешение изменить actor, команду или transport для обхода защиты. GitHub read/other write PASS не доказывает доступность конкретного отклонённого GitHub write, и наоборот. Обязательные operational детали — `DEVELOPMENT_RELEASE §19.5–19.6`, `RESEARCH_COMPUTE` и `CURRENT_PROJECT_MAP §1.4`.
+Сообщать владельцу точный уровень отказа; не заменять OpenAI tool-security,
+SentinelX policy/parser, actor mismatch, Unix EACCES, PostgreSQL grant,
+host/job timeout или GitHub/API error словами «нет доступа». Операция, штатный
+actor и capability сначала выбираются по DEVELOPMENT_RELEASE §13.1; форма
+capability и запреты wildcard принадлежат SECURITY; точные термины — GLOSSARY
+§15; current physical snapshot — CURRENT_PROJECT_MAP §1.4. META владеет только
+owner-facing gate и формой отчёта, а не технической матрицей доступа.
 
 Отказ одной tool operation не означает автоматический Hard Stop всей задачи.
 После точной классификации исполнитель продолжает независимые разрешённые
@@ -263,6 +269,31 @@ mutation; непосредственном риске позиции, ордер
 по SECURITY или обязательный Hard Stop. При завершении сообщить terminal
 result. Честный progress/checkpoint без запроса вмешательства допустим,
 но не заменяет исполнение и не выдаёт промежуточный отказ за окончательный.
+
+Перед owner-facing blocker обязательна единая квитанция; свободный рассказ о
+попытках её не заменяет:
+
+```text
+PRE_OWNER_BLOCKER_RECEIPT
+REQUESTED_OPERATION
+CANONICAL_OPERATION_OWNER
+CANONICAL_ACTOR
+EFFECTIVE_ACTOR
+CAPABILITY_ID
+COMMAND_SCHEMA
+SIDE_EFFECT_CLASS
+FAILURE_LAYER / DISPOSITION
+TARGET_RECONCILIATION
+RECOVERY_ROUTE / ACTIONS / RESULT
+INDEPENDENT_WORK_CONTINUED
+REMAINING_MANDATORY_GATE
+OWNER_ACTION = NONE | exact decision/action
+```
+
+Неизвестное поле записывается как `NOT_CHECKED_HERE`; оно не заполняется
+предположением и не превращается автоматически в `OWNER_ACTION_REQUIRED`.
+Технические допустимые значения и переходы определяет DEVELOPMENT_RELEASE
+§13.1/§19.5–19.6.4, а META требует только понятный владельцу полный receipt.
 
 Явный security denial (`SECURITY_DENIED_EXACT_PATH`) прекращает exact путь:
 не повторять автоматически, не обходить изменением прав/actor/tool/transport/
@@ -432,7 +463,12 @@ Project Source не является конкурирующим каноном, 
 
 ## 17.3 Перед отказом, возражением или сообщением о невозможности
 
-До фраз «не могу», «нет прав», «запрещено», «запусти вручную» требуется **вначале определить тип операции и её штатного actor по DEV §13.1 (DDL/migration не выполняется от runtime `cripta`)**; затем прочитать действующие DEV §19.5–19.6 и MAP §1.4 или relevant route; проверить connected tool и точные host capabilities; установить requested operation, effective actor, Unix path/permissions/systemd sandbox или DB role/grants и отдельно owner/project authorization; по безопасному разрешённому read-only пути выполнить bounded smoke. Затем пройти PRE_OWNER_BLOCKER_GATE (§11.1, DEV §19.6.4); не объявлять отказ terminal до проверки применимых recovery routes. Один ошибочно выбранный инструмент или actor не доказывает отсутствия штатного разрешённого пути. `TEST_FIXTURE_GRANTS`, `CANONICAL_SQL_GRANTS` и `PRODUCTION_EFFECTIVE_GRANTS` — независимы. `SELECT`-only test fixture не доказывает отсутствие `UPDATE` в production; transaction race не лечится выдачей прав.
+До фраз «не могу», «нет прав», «запрещено», «запусти вручную» заполнить
+`PRE_OWNER_BLOCKER_RECEIPT` по §11.1: сначала определить operation, canonical
+actor и capability по DEV §13.1, затем проверить current capability/effective
+actor/Unix/DB/project-authorization evidence и пройти DEV §19.5–19.6.4.
+Ошибочно выбранный actor не доказывает отсутствия штатного пути; test fixture,
+canonical SQL grants и production effective grants — независимые факты.
 
 Если владелец говорит «прочитай правила», выполнить такую проверку в текущем ходе без повторения закрытых вопросов и спора по предположению. Owner instruction — действующее поручение и согласие в данном scope; уже разрешённый административный prerequisite проверять по DEV §19.5 без повторного вопроса. Это не отменяет OpenAI tool-security, SentinelX policy, Unix/DB gates, архитектурный Hard Stop или LIVE/Exchange gates. Запрещено обходить защиту подменой actor, команд, кодированием либо transport.
 

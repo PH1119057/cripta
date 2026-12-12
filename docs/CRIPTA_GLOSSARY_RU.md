@@ -1,6 +1,6 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.21
+**Версия:** 3.22
 **Дата:** 2026-12-12
 **Статус:** обязательный канонический терминологический контракт
 
@@ -689,6 +689,43 @@ Process-state vocabulary для development/research/compute/install:
 Эти process-state terms не заменяют META evidence/status vocabulary
 `CHECKED HERE / NOT CHECKED HERE / FINDING / RESEARCH RESULT / OWNER DECISION /
 CANON / IMPLEMENTED / DEPLOYED / RUNTIME VERIFIED`.
+
+Operation/capability vocabulary:
+
+- **CAPABILITY_ID** — стабильный semantic identifier узкой capability family;
+  это не shell wildcard и не доказательство, что capability физически внедрена.
+- **COMMAND_SCHEMA** — проверяемая форма вызова: executable/subcommand,
+  допустимые flags, типизированные dynamic arguments, actors, roots/targets и
+  output/time bounds.
+- **ACTOR_MISMATCH** — вызов сформирован или выполнен не тем canonical Unix/DB/
+  service actor, которого требует operation. Не равен отсутствию прав у
+  правильного actor.
+- **COMMAND_SCHEMA_REJECTED** — tool/parser отклонил форму вызова до целевой
+  операции. Не равен Unix `EACCES`, DB grant denial или project prohibition.
+- **SENTINEL_POLICY_GAP** — доказано отсутствие минимальной current SentinelX
+  capability для уже разрешённой exact operation при существующем штатном
+  admin route. Не равен автоматическому разрешению менять policy.
+- **UNIX_PERMISSION_GAP** — правильный effective Unix actor достиг host, но
+  exact path/ACL/sandbox не допускает требуемую операцию.
+- **DB_GRANT_GAP** — правильная доказанная PostgreSQL role достигла DB, но
+  actual grant/ownership не допускает canonical operation. `SELECT` другой
+  роли или fixture этого не доказывает и не опровергает.
+- **SECURITY_POLICY_CHANGE_REQUIRED** — требуемая capability отсутствует и её
+  добавление/расширение является отдельной administrative mutation; одного
+  denial недостаточно для такого решения.
+- **SECURITY_DENIED_EXACT_PATH** — явный security denial прекращает exact
+  actor/tool/transport/payload path без автоматического retry или обхода; он не
+  является global hard stop для независимой разрешённой работы.
+- **OUTCOME_UNKNOWN** — неизвестно, исполнилась ли mutation; до reconciliation
+  повтор запрещён.
+- **STOP_OPERATION**, **STOP_RELEASE**, **TERMINAL_HARD_STOP** — соответственно
+  остановка exact operation, запрет release до PASS и доказанная невозможность
+  обязательной зависимой задачи. Эти состояния не взаимозаменяемы.
+
+`TOOL_TRANSIENT`, `APPLICATION_BLOCKED`, `OWNER_ACTION_REQUIRED`, `COMPLETED`,
+legacy evidence tokens `SECURITY_DENIED`/`BLOCKED_UPSTREAM_OPENAI` и их точные
+переходы принадлежат DEVELOPMENT_RELEASE §19.6.3–19.6.4. Термины словаря не
+выдают полномочия и не заменяют operation/actor/capability evidence.
 
 **Architecture capability** — требуемая системная способность с exact owner,
 contract, consumer/provider path и доказательством реализации.
