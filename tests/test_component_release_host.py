@@ -1171,6 +1171,7 @@ def test_registry_observation_receipt_is_not_activation(tmp_path, monkeypatch):
     collect = Mock(return_value=result)
     monkeypatch.setattr(module, "collect_inventory", collect)
     monkeypatch.setattr(host, "_load_registry_inventory", lambda *_: (module, stage))
+    monkeypatch.setattr(host, "_observation_layout", lambda *_: (tmp_path, None))
     lock = tmp_path / "lock"
     lock.touch()
     args = dict(reviewed_main="a"*40, git_bytes=lambda *_: raw, source_check=Mock(),
@@ -1227,3 +1228,33 @@ def test_observation_closure_requires_private_root_owned_tmp(monkeypatch):
     finally:
         host._OBSERVATION_CLOSURE.reset(token)
     assert host._component_closure_matches(legacy, root)
+
+
+def test_observation_anchors_do_not_relax_strict_chain(tmp_path, monkeypatch):
+    import os
+
+    import component_registry_backfill as module
+
+    state, backup, release = (tmp_path / name for name in ("state", "backup", "release"))
+    for root in (state, backup, release):
+        root.mkdir(mode=0o700)
+    marker = release / "GATEWAY_COMPONENT_DEPLOY.json"
+    marker.write_bytes(b"verified")
+    marker.chmod(0o600)
+    real = module._PinnedEvidenceRoot
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(state)
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        with module._pinned_inventory_roots(state, backup, release_root=release):
+            for root in (state, backup, release):
+                module._protected_chain(root)
+            assert host._read_evidence(marker) == b"verified"
+            with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+                module._protected_chain(tmp_path)
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(state)

@@ -15,6 +15,7 @@ import importlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -1410,6 +1411,32 @@ def _collect_registry_inventory(
     )
 
 
+def _observation_layout(state_root: Path, backup_root: Path) -> tuple[
+    Path, dict[Path, tuple[int, int, int]],
+]:
+    """Exact existing evidence roots; no caller-supplied parent exceptions."""
+    state_parent = Path("/var/lib/cripta")
+    data_parent = Path("/data/cripta")
+    archive = data_parent / "script_archive"
+    release_root = state_parent / "release"
+    _need(os.geteuid() == os.getegid() == 0
+          and state_root == state_parent / "release-controller"
+          and backup_root == archive / "release_backups"
+          and _GLOBAL.parent == release_root, "REGISTRY_OBSERVATION_ROOT_SCOPE")
+    actor = pwd.getpwnam("cripta")
+    gid = grp.getgrnam("cripta").gr_gid
+    _need(actor.pw_uid != 0 and actor.pw_gid == gid != 0,
+          "REGISTRY_OBSERVATION_PARENT_ACTOR")
+    return release_root, {
+        state_parent: (actor.pw_uid, gid, 0o750),
+        data_parent: (actor.pw_uid, gid, 0o750),
+        archive: (0, gid, 0o750),
+        state_root: (0, 0, 0o700),
+        backup_root: (0, 0, 0o700),
+        release_root: (0, gid, 0o750),
+    }
+
+
 def _observe_registry_inventory(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
@@ -1421,6 +1448,7 @@ def _observe_registry_inventory(
     source_check()
     _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
           "REGISTRY_OBSERVATION_SOURCE")
+    release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
     _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
@@ -1430,7 +1458,9 @@ def _observe_registry_inventory(
         module, stage = _load_registry_inventory(
             reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
         )
-        with module._pinned_inventory_roots(state_root, backup_root):
+        with module._pinned_inventory_roots(
+            state_root, backup_root, release_root=release_root, layout=layout,
+        ):
             result = module.collect_inventory(
                 stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, state_root=state_root, backup_root=backup_root,

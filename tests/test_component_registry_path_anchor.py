@@ -239,3 +239,24 @@ def test_receipt_write_stays_in_pinned_directory(pinned, monkeypatch):
         anchor.publish_inventory_receipt(data)
     assert (retained / filename).read_bytes() == data
     assert not (root / filename).exists()
+
+
+def test_exact_parent_layout_is_rechecked(pinned):
+    import stat
+
+    root, _ = pinned
+    layout = {}
+    for path in (*root.parents, root):
+        info = path.lstat()
+        layout[path] = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+    anchor = backfill._PinnedEvidenceRoot(root, owner_uid=os.geteuid(), layout=layout)
+    try:
+        assert anchor.read(root / "journal.jsonl", 8) == b"original"
+        mode = layout[root.parent][2]
+        root.parent.chmod(mode ^ 0o100)
+        with pytest.raises((backfill.BackfillBlocked, PermissionError)):
+            anchor.verify_bound()
+        root.parent.chmod(mode)
+        anchor.verify_bound()
+    finally:
+        anchor.close()

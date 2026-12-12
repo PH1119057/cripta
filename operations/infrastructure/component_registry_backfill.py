@@ -14,7 +14,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -599,9 +599,11 @@ class _PinnedEvidenceRoot:
     existing strict chain, Git, receipt and loaded-process gates remain required.
     """
 
-    def __init__(self, path: Path, *, owner_uid: int = 0) -> None:
+    def __init__(self, path: Path, *, owner_uid: int = 0,
+                 layout: Mapping[Path, tuple[int, int, int]] | None = None) -> None:
         self.path = path
         self._owner_uid = owner_uid
+        self._layout = dict(layout) if layout is not None else None
         self._fd = self._open_absolute(path)
         try:
             self._directory(os.fstat(self._fd))
@@ -611,16 +613,29 @@ class _PinnedEvidenceRoot:
             os.close(self._fd)
             raise
 
-    @staticmethod
-    def _open_absolute(path: Path) -> int:
+    def _check_layout(self, path: Path, info: os.stat_result) -> None:
+        if self._layout is None:
+            return
+        expected = self._layout.get(path)
+        if expected is not None:
+            need((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == expected,
+                 "ANCHOR_PARENT_LAYOUT")
+        else:
+            need(info.st_uid == 0 and not info.st_mode & 0o022, "ANCHOR_PARENT_LAYOUT")
+
+    def _open_absolute(self, path: Path) -> int:
         need(path.anchor == "/" and ".." not in path.parts, "ANCHOR_PATH")
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        fd = os.open("/", flags)
+        current = Path("/")
+        fd = os.open(current, flags)
         try:
+            self._check_layout(current, os.fstat(fd))
             for name in path.parts[1:]:
                 child = os.open(name, flags, dir_fd=fd)
                 os.close(fd)
                 fd = child
+                current /= name
+                self._check_layout(current, os.fstat(fd))
             return fd
         except BaseException:
             os.close(fd)
@@ -759,12 +774,20 @@ _INVENTORY_ROOTS: ContextVar[tuple[_PinnedEvidenceRoot, ...]] = ContextVar(
 
 
 @contextmanager
-def _pinned_inventory_roots(state_root: Path, backup_root: Path) -> Iterator[None]:
-    """Scope retained roots to one observation; do not waive strict admission."""
+def _pinned_inventory_roots(
+    state_root: Path, backup_root: Path, *, release_root: Path | None = None,
+    layout: Mapping[Path, tuple[int, int, int]] | None = None,
+) -> Iterator[None]:
+    """The fixed observation dispatcher supplies the exact host layout."""
+    need(not _INVENTORY_ROOTS.get(), "ANCHOR_CONTEXT_REENTRY")
+    paths = (state_root, backup_root) if release_root is None else (
+        state_root, backup_root, release_root,
+    )
     with ExitStack() as stack:
         roots = []
-        for path in (state_root, backup_root):
-            anchor = _PinnedEvidenceRoot(path)
+        for path in paths:
+            anchor = (_PinnedEvidenceRoot(path, layout=layout) if layout is not None
+                      else _PinnedEvidenceRoot(path))
             stack.callback(anchor.close)
             roots.append(anchor)
         token = _INVENTORY_ROOTS.set(tuple(roots))
@@ -810,8 +833,13 @@ def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
 
 
 def _protected_chain(path: Path) -> None:
-    from component_release_host import _protected
+    from component_release_host import _OBSERVATION_CLOSURE, _protected
 
+    if _OBSERVATION_CLOSURE.get():
+        anchor = _inventory_anchor(path)
+        if anchor is not None:
+            anchor.inspect(path, directory=True)
+            return
     for parent in (*reversed(path.parents), path):
         _protected(parent, directory=True)
 
@@ -2366,6 +2394,7 @@ def collect_inventory(
     A completed observation is not a registry write or fresh signed proof.
     """
     from component_release_host import (
+        _GLOBAL,
         _OBSERVATION_CLOSURE,
         _component_closure_matches,
         _protected,
@@ -2375,6 +2404,13 @@ def collect_inventory(
     need(observation_only == _OBSERVATION_CLOSURE.get(), "OBSERVATION_SCOPE")
     need(_component_closure_matches(Path(stage.__file__).resolve().parent, state_root),
          "MANAGEMENT_CLOSURE")
+    active = _INVENTORY_ROOTS.get()
+    if observation_only:
+        need(tuple(root.path for root in active) == (state_root, backup_root, _GLOBAL.parent),
+             "ANCHOR_OBSERVATION_SCOPE")
+        _protected_chain(_GLOBAL.parent)
+    else:
+        need(not active, "ANCHOR_OBSERVATION_SCOPE")
     _protected_chain(state_root)
     _protected_chain(backup_root)
     info = _protected(lock_path)
@@ -2382,18 +2418,11 @@ def collect_inventory(
     need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     source_check()
-    active = _INVENTORY_ROOTS.get()
-    if active:
-        need(observation_only and tuple(root.path for root in active) == (state_root, backup_root),
-             "ANCHOR_OBSERVATION_SCOPE")
-    context = (_pinned_inventory_roots(state_root, backup_root)
-               if observation_only and not active else nullcontext())
-    with context:
-        return _collect_inventory_body(
-            stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            source_check=source_check, state_root=state_root, backup_root=backup_root,
-            observation_only=observation_only,
-        )
+    return _collect_inventory_body(
+        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        observation_only=observation_only,
+    )
 
 
 def _collect_inventory_body(
@@ -2404,6 +2433,8 @@ def _collect_inventory_body(
     from component_release_host import _unit
 
     scope = stage.registered_component_scope()
+    if observation_only:
+        _protected_chain(stage._COMPONENTS)
     expected = {}
     before = {}
     for component, (name, units) in sorted(scope.items()):
@@ -2415,6 +2446,8 @@ def _collect_inventory_body(
             need(root.parent == parent and _SHA.fullmatch(root.name) is not None
                  and fields["ActiveState"] == "active" and fields["SubState"] == "running",
                  "UNIT_SOURCE_ROOT")
+            if observation_only:
+                _protected_chain(root)
             matches = set(re.findall(re.escape(str(stage._COMPONENTS / "dependencies")) +
                                      r"/([a-f0-9]{64})/usr/bin/python(?: |;|$)",
                                      fields["ExecStart"]))
@@ -2465,8 +2498,11 @@ def _collect_inventory_body(
             successor.plan["baseline_commit"], successor.plan["dependency_digest"],
         )
     receipts = _history(stage, state_root, historical, reviewed_main, git_bytes)
-    bundles = {key: stage._verify_binding_dependency(state_root, key)
-               for key in sorted({dep for _, dep in expected.values()})}
+    digests = sorted({dep for _, dep in expected.values()})
+    if observation_only:
+        for key in digests:
+            _protected_chain(stage._COMPONENTS / "dependencies" / key)
+    bundles = {key: stage._verify_binding_dependency(state_root, key) for key in digests}
     inventory = []
     for component, (name, units) in sorted(scope.items()):
         if component in special_successors:
