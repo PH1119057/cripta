@@ -252,10 +252,6 @@ def test_actual_pg_append_only_acl_and_changed_consumer_block(pg, tmp_path):
         pg.execute(f"DELETE FROM {TABLE}")
 
 
-@pytest.mark.skipif(
-    not DSN or "/cripta_adoption_ci" not in DSN,
-    reason="requires dedicated disposable adoption database, never the shared lifecycle fixture",
-)
 def _check_r06_audit_schema_roundtrip(admin, runtime):
     """Execute the exact reviewed migration pair on the dedicated PG16 clone."""
     import psycopg
@@ -317,6 +313,10 @@ def _check_r06_audit_schema_roundtrip(admin, runtime):
     print("R06_DIRECTED_SCHEMA_EMPTY_ROUNDTRIP_AND_ACTOR_ACL=PASS", flush=True)
 
 
+@pytest.mark.skipif(
+    not DSN or "/cripta_adoption_ci" not in DSN,
+    reason="requires dedicated disposable adoption database, never the shared lifecycle fixture",
+)
 def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path, monkeypatch):
     """Real registration + real bridge + real producer frame commits, one outer tx."""
     import hashlib
