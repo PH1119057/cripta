@@ -1,10 +1,19 @@
 {
   "schema_version": 6,
-  "operation": "INSTALL_R06_DIRECTED_SCHEMA",
-  "forward_sha256": "603fca6df171a8bc9094e5f69be1915d34104a22579a7c65a3d3d7a9e4314acd",
-  "reverse_sha256": "8bc1f943b25d90128dcdce40864f963c75479d040a21ad24d333771d15b00560",
-  "catalog_sha256": "215f0053816902324dc41571fca80bda5cc44c1b0ae1996904b1a01d120b92c0",
-  "rehearsal_commit": "d3d931096f8e3a5f92183a6bf3257b7d4e515d22",
-  "rehearsal_run_id": "20261212T182940Z_c6d0bfa10c",
-  "rehearsal_sha256": "66452799d19d214bcdbf6dabb00567909c24a7e19c0dc78c4c5c13705bdb7196"
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+  "mode": "PREINITIAL_PREREQUISITE",
+  "prepared": [
+    {
+      "component": "ENTRY_OBSERVER",
+      "prepare_commit": "03e78e49614dcd420b8d08a5aa74e66a3b45a7de",
+      "prepare_request_sha256": "aea78aa861c2afd9ddd01096ca4e9e716ed7cea01620d8b483ea7917847946b0",
+      "prepare_receipt_sha256": "4016c8a192243504a084ff0da483a90403b3ddf37be4962965554a045ac298f6"
+    },
+    {
+      "component": "GATEWAY",
+      "prepare_commit": "cd7ebcda9b7e0f2b223cf941e6ae9c310c737ff7",
+      "prepare_request_sha256": "e09e634b2da944f2c375993024e7ceac20373668c43ed18ad3090e7da0db3fcb",
+      "prepare_receipt_sha256": "520308ab871c47442b42f862e403f7860e49bea446b6fc953c505085494e25ea"
+    }
+  ]
 }
