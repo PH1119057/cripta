@@ -1374,8 +1374,9 @@ def test_complete_shadow_observation_rejects_scope_and_evidence_drift():
 
 
 def test_complete_shadow_result_has_no_activation_plan(monkeypatch):
-    from bybit_workbench.component_compatibility_registry import ActiveSelection
     from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
 
     inventory, evidence = _complete_shadow_fixture()
     calls = []
