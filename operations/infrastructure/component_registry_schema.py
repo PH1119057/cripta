@@ -394,7 +394,8 @@ DO $r06_absent$ BEGIN
 END $r06_absent$;
 """
 _R06_EMPTY = ("DO $r06_empty$ BEGIN IF EXISTS (SELECT 1 FROM " + _R06_TABLE
-              + ") THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_EMPTY'; END IF; END $r06_empty$;\n")
+              + ") THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_EMPTY'; "
+              "END IF; END $r06_empty$;\n")
 _R06_PARENTS = """
 (SELECT jsonb_agg(jsonb_build_array(n.nspname,c.relname,c.oid,
   pg_get_userbyid(c.relowner),c.relacl::text,
@@ -413,7 +414,8 @@ R06_READ = ("SELECT jsonb_build_object('catalog',catalog,'catalog_sha256',"
 def _r06_parse(raw: bytes) -> dict[str, Any]:
     need(0 < len(raw) <= 4096, "R06_REQUEST_BOUNDS")
     row = json.loads(raw)
-    need(isinstance(row, dict) and row.get("operation") in R06_OPERATIONS, "R06_OPERATION")
+    need(isinstance(row, dict) and isinstance(row.get("operation"), str)
+         and row["operation"] in R06_OPERATIONS, "R06_OPERATION")
     # Apply the same strict request field/type/hash validation; preserve the
     # real operation in the returned plan and its independently pinned bytes.
     parse(canonical({**row, "operation": "INSTALL_COMPONENT_REGISTRY_SCHEMA"}))
@@ -455,7 +457,8 @@ def _r06_absent(row: dict[str, Any]) -> bool:
             and all(v == [] for k, v in cat.items() if k != "relation"))
 
 
-def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str, git_bytes: Any) -> tuple[bytes, bytes]:
+def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str,
+                        git_bytes: Any) -> tuple[bytes, bytes]:
     forward, reverse = (git_bytes("show", reviewed_main + ":" + p)
                         for p in (R06_FORWARD, R06_REVERSE))
     need(digest(forward) == plan["forward_sha256"] and digest(reverse) == plan["reverse_sha256"],
@@ -482,7 +485,7 @@ def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str, git_bytes: Any
          and row.get("r06_schema_roundtrip") == "PASS"
          and row.get("r06_schema_negative_cases") == "PASS"
          and row.get("r06_schema_preservation") == "PASS"
-         and row.get("r06_schema_controller_tests") == "8/8 PASS"
+         and row.get("r06_schema_controller_tests") == "9/9 PASS"
          and row.get("r06_schema_catalog_sha256") == plan["catalog_sha256"],
          "R06_REHEARSAL_RECEIPT_STATE")
     return forward, reverse
@@ -498,7 +501,8 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
     import component_release_host as host
 
     value = json.loads(raw) if 0 < len(raw) <= 4096 else None
-    r06 = isinstance(value, dict) and value.get("operation") in R06_OPERATIONS
+    r06 = (isinstance(value, dict) and isinstance(value.get("operation"), str)
+           and value["operation"] in R06_OPERATIONS)
     plan = _r06_parse(raw) if r06 else parse(raw)
     reverse = plan["operation"] in ("ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
                                     "ROLLBACK_R06_DIRECTED_SCHEMA")
@@ -578,7 +582,8 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
         if phase in ("APPLY_INTENT", "APPLY_OUTCOME_UNKNOWN",
                      "ROLLBACK_INTENT", "ROLLBACK_OUTCOME_UNKNOWN"):
             intent = next(e for e in reversed(events) if e["phase"].endswith("_INTENT"))
-            need(intent["neighbors"] == neighbors and all(intent.get(k) == v for k, v in _preservation(current, r06).items()),
+            need(intent["neighbors"] == neighbors
+                 and all(intent.get(k) == v for k, v in _preservation(current, r06).items()),
                  "OUTCOME_UNKNOWN_PRESERVATION")
             was_reverse = intent["phase"] == "ROLLBACK_INTENT"
             if installed and not was_reverse:
@@ -614,7 +619,8 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
              "PRE_INTENT_DRIFT")
         adapter._require_ws_migration_capabilities()
         action = "ROLLBACK" if reverse else "APPLY"
-        sql = sql_program(backward if reverse else forward, expected, reverse=reverse, production=True)
+        sql = sql_program(backward if reverse else forward, expected,
+                          reverse=reverse, production=True)
         record(action + "_INTENT", sql_sha256=digest(sql), reviewed_main=reviewed_main,
                request_sha256=digest(raw), actor=actor,
                neighbors=neighbors, **_preservation(current, r06))
