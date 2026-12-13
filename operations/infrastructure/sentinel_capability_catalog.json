@@ -184,11 +184,13 @@
     },
     "postgres.audit.runtime": {
       "capability_id": "postgres.audit.runtime",
-      "implementation_status": "TARGET_WRAPPER_NOT_INSTALLED",
+      "implementation_status": "SOURCE_IMPLEMENTED_NOT_INSTALLED",
       "effective_actor": "cripta",
       "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
       "fixed_subcommand": "runtime",
-      "allowed_flags": [],
+      "allowed_flags": [
+        "--query-id"
+      ],
       "dynamic_argument_schema": {
         "query_id": {
           "type": "enum",
@@ -208,17 +210,19 @@
       "project_authorization_class": "POSTGRES_RUNTIME_FORENSIC",
       "output_time_bounds": {
         "max_output_bytes": 131072,
-        "timeout_seconds": 30
+        "timeout_seconds": 15
       },
       "denial_recovery_route": "DEV §13.1/§19.5–19.6.4; prove current_user and use a read-only transaction"
     },
     "postgres.audit.admin": {
       "capability_id": "postgres.audit.admin",
-      "implementation_status": "TARGET_WRAPPER_NOT_INSTALLED",
+      "implementation_status": "SOURCE_IMPLEMENTED_NOT_INSTALLED",
       "effective_actor": "postgres",
       "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
       "fixed_subcommand": "admin",
-      "allowed_flags": [],
+      "allowed_flags": [
+        "--query-id"
+      ],
       "dynamic_argument_schema": {
         "query_id": {
           "type": "enum",
@@ -238,7 +242,7 @@
       "project_authorization_class": "POSTGRES_ADMIN_FORENSIC",
       "output_time_bounds": {
         "max_output_bytes": 131072,
-        "timeout_seconds": 30
+        "timeout_seconds": 15
       },
       "denial_recovery_route": "DEV §13.1/§19.5–19.6.4; do not substitute the cripta runtime role"
     },
