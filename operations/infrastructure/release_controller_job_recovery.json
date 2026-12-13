@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "purpose": "GITHUB_READ_TRANSPORT_RECOVERY",
+  "prior_main": "2674d67c5ed7a2db9e053461ac8d215c52e8c87a",
+  "prior_tree": "0b473ccb7b68d1436bdff4dc8b0c733886c1f674",
+  "files": {
+    "operations/infrastructure/cripta-release-controller": "86c8fa2be59f71f5a9e40093c05e860520bda8c2585cbba9d79d679cb0a0bedd",
+    "tests/test_release_controller_component_source_advance.py": "af73af6a120664b8f4b77a08efc6f05c0f843fbcce2838600a85162425b0561a",
+    "operations/infrastructure/release_controller_github.py": "7e14e3d97f03f7964a43b8ce5fff7d12a65d5c7ff9c75e6e3f1abe35277eb597",
+    "tests/test_release_controller_github.py": "ad2a39f582caef6a8d54ae3c5fef413ccca203cd103ca766cdd9cca5db01836c"
+  }
+}

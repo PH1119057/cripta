@@ -628,3 +628,135 @@ def test_job_source_advance_rejects_policy_revocation_and_executable_overlap(mon
     monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(rows))
     with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
         github.component_job_advance(TARGET, HEAD)
+
+class _ReadRetryClock:
+    def __init__(self):
+        self.ns = 100_000_000_000
+        self.delays = []
+
+    def now(self):
+        return self.ns
+
+    def sleep(self, seconds):
+        self.delays.append(seconds)
+        self.ns += int(seconds * 1e9)
+
+
+@pytest.fixture
+def read_retry_ledger(tmp_path, monkeypatch):
+    clock = _ReadRetryClock()
+    ledger = github.OperationLedger(tmp_path / "transport.sqlite3", clock=clock.now)
+    payload = {"method": "GET", "path": "/commits/main", "params": {}}
+    op = github.OperationSpec(
+        logical_id="github-auth-get:" + github.safe_payload_hash(payload),
+        tool="urllib.request.urlopen", surface="github-public-api",
+        actor="root:github-read-only", transport="https", encoding="json",
+        credential_ref="release-controller-pat", side_effect="READ_ONLY", payload=payload,
+    )
+    monkeypatch.setattr(github, "_read_github_pat", lambda: "github_pat_" + "A" * 40)
+    monkeypatch.setattr(github.time, "sleep", clock.sleep)
+    github.configure_operation_ledger(ledger)
+    try:
+        yield ledger, op, clock
+    finally:
+        github.configure_operation_ledger(None)
+
+
+def _fake_read_network(monkeypatch, failures):
+    calls = []
+
+    def read(path, params=None, *, observe=None, read_pat=None):
+        calls.append((path, params, read_pat is not None))
+        if len(calls) <= failures:
+            observe(github.ToolResult(code="network_error"))
+            raise github.GitHubEvidenceError("GITHUB_NETWORK_ERROR")
+        observe(github.ToolResult(http_status=200, returncode=0, output_valid=True,
+                                  host_reached="YES", request_id="fresh-read"))
+        return {"sha": TARGET, "commit": {"tree": {"sha": TREE}}}
+
+    monkeypatch.setattr(github, "_get_json_http", read)
+    return calls
+
+
+def test_exact_read_transport_failure_recovers_without_new_job(read_retry_ledger, monkeypatch):
+    ledger, op, clock = read_retry_ledger
+    calls = _fake_read_network(monkeypatch, 1)
+    assert github.current_main() == (TARGET, TREE)
+    assert calls == [("/commits/main", None, True)] * 2
+    assert clock.delays == [10]
+    old, new = ledger.history(op)
+    assert old["observed_result"] == "OUTCOME_UNKNOWN"
+    assert old["result"] == "TOOL_TRANSIENT"
+    assert old["host_reached"] == "UNKNOWN"
+    assert old["reconciliation_sha256"]
+    assert old["provider_code"] == "network_error"
+    assert new["result"] == "COMPLETED"
+    assert new["attempt"] == 2
+
+
+def test_exact_legacy_read_failure_resumes_only_after_valid_prior_read(
+    read_retry_ledger, monkeypatch,
+):
+    ledger, op, clock = read_retry_ledger
+    calls = _fake_read_network(monkeypatch, 0)
+    assert github.current_main() == (TARGET, TREE)
+    ticket = ledger.begin(op, fresh_read=True)
+    record = ledger.finish(op, ticket["attempt"], github.ToolResult(code="network_error"))
+    # Reproduce the pre-fix on-disk record in the temporary test ledger.
+    with ledger._transaction() as db:
+        record.pop("provider_code")
+        ledger._store(db, record)
+    assert github.current_main() == (TARGET, TREE)
+    assert clock.delays == [10]
+    assert len(calls) == 2
+    assert [row["attempt"] for row in ledger.history(op)] == [1, 2, 3]
+
+
+def test_exact_read_transport_retries_are_bounded(read_retry_ledger, monkeypatch):
+    ledger, op, clock = read_retry_ledger
+    calls = _fake_read_network(monkeypatch, 100)
+    with pytest.raises(github.GitHubEvidenceError, match="GITHUB_NETWORK_ERROR"):
+        github.current_main()
+    assert len(calls) == 6
+    assert clock.delays == [10, 30, 60, 120, 300]
+    assert ledger.state(op)["retry_budget_remaining"]["transient"] == 0
+    with pytest.raises(github.OperationDenied, match="OPERATION_REQUIRES_RECONCILIATION_OR_REPAIR"):
+        github.current_main()
+    assert len(calls) == 6
+
+
+def test_exact_read_backoff_survives_interruption(read_retry_ledger, monkeypatch):
+    ledger, op, clock = read_retry_ledger
+    calls = _fake_read_network(monkeypatch, 0)
+    ticket = ledger.begin(op)
+    ledger.finish(op, ticket["attempt"], github.ToolResult(code="network_error"))
+    assert ledger.github_read_transport_retry(op) == 10
+    clock.ns += 3_000_000_000
+    assert github.current_main() == (TARGET, TREE)
+    assert clock.delays == [7]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["inflight", "internal", "denied", "legacy_no_prior", "mutation"])
+def test_read_transport_recovery_preserves_other_blocks(read_retry_ledger, monkeypatch, kind):
+    from dataclasses import replace
+
+    ledger, op, clock = read_retry_ledger
+    calls = _fake_read_network(monkeypatch, 0)
+    if kind == "mutation":
+        op = replace(op, side_effect="MUTATION")
+    ticket = ledger.begin(op)
+    if kind != "inflight":
+        response = {
+            "internal": github.ToolResult(code="internal_error"),
+            "denied": github.ToolResult(http_status=403, host_reached="YES"),
+        }.get(kind, github.ToolResult(code="network_error"))
+        record = ledger.finish(op, ticket["attempt"], response)
+        if kind == "legacy_no_prior":
+            with ledger._transaction() as db:
+                record.pop("provider_code")
+                ledger._store(db, record)
+    before = ledger.state(op)
+    assert ledger.github_read_transport_retry(op) is None
+    assert ledger.state(op) == before
+    assert not calls and not clock.delays

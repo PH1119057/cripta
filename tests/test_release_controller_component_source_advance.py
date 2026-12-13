@@ -68,3 +68,116 @@ def test_job_source_guard_uses_separate_reviewed_independent_scope(guard):
     guard["component_job_advance"].assert_called_once_with(TARGET, REMOTE)
     guard["component_maintenance_advance"].assert_not_called()
     assert guard["_audit"].call_args.args == ("COMPONENT_JOB_INDEPENDENT_ADVANCE",)
+
+@pytest.fixture
+def recovery_delta():
+    import hashlib
+    import json
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    names = {"ControllerError", "_verify_job_management_recovery_delta", "_job_resume_source"}
+    constants = {"_JOB_MANAGEMENT_RECOVERY", "_JOB_MANAGEMENT_RECOVERY_FILES"}
+    nodes = [
+        node for node in tree.body
+        if (isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names)
+        or (isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in constants for target in node.targets
+        ))
+    ]
+    ns = {"hashlib": hashlib, "json": json, "re": re, "SHA": re.compile(r"[0-9a-f]{40}")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    manifest = ns["_JOB_MANAGEMENT_RECOVERY"]
+    files = ns["_JOB_MANAGEMENT_RECOVERY_FILES"]
+    raw = {name: ("candidate:" + name).encode() for name in files}
+    descriptor = {
+        "schema_version": 1, "purpose": "GITHUB_READ_TRANSPORT_RECOVERY",
+        "prior_main": TARGET, "prior_tree": TREE,
+        "files": {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()},
+    }
+    diff = ["M\t" + name for name in files] + ["A\t" + manifest]
+    modes = {**files, manifest: "100644"}
+
+    def git(*args):
+        if args[0] == "rev-parse":
+            return {TARGET + "^{tree}": TREE, REMOTE + "^{tree}": REMOTE_TREE}[args[1]]
+        if args[0] == "merge-base":
+            return TARGET
+        if args[0] == "diff":
+            assert args == ("diff", "--name-status", "--no-renames", TARGET, REMOTE)
+            return "\n".join(diff)
+        if args[0] == "ls-tree":
+            name = args[-1]
+            return modes[name] + " blob " + "e" * 40 + "\t" + name
+        raise AssertionError(args)
+
+    def git_bytes(command, ref):
+        assert command == "show"
+        commit, name = ref.split(":", 1)
+        assert commit == REMOTE
+        return json.dumps(descriptor).encode() if name == manifest else raw[name]
+
+    ns.update(_git=git, _component_git_bytes=git_bytes)
+    return ns, descriptor, raw, diff, modes
+
+
+def test_exact_reviewed_management_recovery_delta(recovery_delta):
+    ns, _, _, _, _ = recovery_delta
+    ns["_verify_job_management_recovery_delta"](TARGET, TREE, REMOTE, REMOTE_TREE)
+
+
+@pytest.mark.parametrize("fault", ["extra", "rename", "missing", "pin", "bytes", "mode", "schema"])
+def test_management_recovery_does_not_whitelist_overlap(recovery_delta, fault):
+    ns, descriptor, raw, diff, modes = recovery_delta
+    path = "operations/infrastructure/release_controller_github.py"
+    if fault == "extra":
+        diff.append("M\tsrc/bybit_workbench/execution.py")
+    elif fault == "rename":
+        diff[0] = "R100\told\t" + diff[0].split("\t")[1]
+    elif fault == "missing":
+        diff.pop()
+    elif fault == "pin":
+        descriptor["prior_main"] = "f" * 40
+    elif fault == "bytes":
+        raw[path] += b" changed"
+    elif fault == "mode":
+        modes[path] = "100755"
+    else:
+        descriptor["schema_version"] = True
+    with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_"):
+        ns["_verify_job_management_recovery_delta"](TARGET, TREE, REMOTE, REMOTE_TREE)
+
+
+def test_existing_job_resume_recovery_uses_separate_source_gate(recovery_delta):
+    ns, _, _, _, _ = recovery_delta
+    ns.update(
+        GitHubEvidenceError=RuntimeError,
+        _check_pinned_component_source=Mock(side_effect=[
+            RuntimeError("COMPONENT_SOURCE_OVERLAP"), None,
+        ]),
+        _verified_job_management_recovery=Mock(return_value=(REMOTE, REMOTE_TREE)),
+        _audit=Mock(),
+    )
+    assert ns["_job_resume_source"](TARGET, TREE) == (REMOTE, REMOTE_TREE)
+    ns["_verified_job_management_recovery"].assert_called_once_with(TARGET, TREE)
+    calls = ns["_check_pinned_component_source"].call_args_list
+    assert calls[0].args == (TARGET, TREE)
+    assert calls[1].args == (REMOTE, REMOTE_TREE)
+    assert all(call.kwargs == {"job_scope": True} for call in calls)
+
+
+@pytest.mark.parametrize("failure", ["COMPONENT_SOURCE_UNVERIFIED", "GITHUB_NETWORK_ERROR"])
+def test_resume_does_not_recover_unrelated_source_failure(recovery_delta, failure):
+    ns, _, _, _, _ = recovery_delta
+    ns.update(
+        GitHubEvidenceError=RuntimeError,
+        _check_pinned_component_source=Mock(side_effect=RuntimeError(failure)),
+        _verified_job_management_recovery=Mock(),
+        _audit=Mock(),
+    )
+    with pytest.raises(RuntimeError, match=failure):
+        ns["_job_resume_source"](TARGET, TREE)
+    ns["_verified_job_management_recovery"].assert_not_called()
+    ns["_audit"].assert_not_called()
