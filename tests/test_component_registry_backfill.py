@@ -1457,7 +1457,8 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
                 "loaded_exit_component_commit": commit, "expected_dependency_digest": dependency}
 
     def terminal(phase, identity, accepted):
-        evidence = {"pid": identity["pid"], "process": identity, "runtime_behavior_verified": accepted,
+        evidence = {"pid": identity["pid"], "process": identity,
+                    "runtime_behavior_verified": accepted,
                     "samples": 3, "seconds": 31, "financial_readiness":
                     "NOT_CHECKED_HERE" if accepted else "NOT_VERIFIED"}
         if accepted:
@@ -1465,7 +1466,8 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
         else:
             evidence["reason"] = "SCOPED_BEHAVIOR_UNVERIFIED"
         return {"phase": phase, "at": at, "source_commit": identity["loaded_exit_component_commit"],
-                "dependency_digest": dependency, "neighbors_unchanged": True, "trading_effect": "NONE",
+                "dependency_digest": dependency, "neighbors_unchanged": True,
+                "trading_effect": "NONE",
                 "runtime_behavior_verified": accepted, "evidence": evidence}
 
     def save(key, events):
@@ -1474,7 +1476,9 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
         path.write_bytes(raw)
         return raw
 
-    selected, attempted, restored = process(200, current), process(300, failed), process(400, current)
+    selected = process(200, current)
+    attempted = process(300, failed)
+    restored = process(400, current)
     forward_backup = tmp_path / ("exit-successor-" + forward_key)
     forward_header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
                       "request_sha256": forward_key, "manifest_sha256": "3" * 64,
