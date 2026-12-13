@@ -242,21 +242,41 @@ def _get_json(path: str, params: dict[str, object] | None = None) -> Any:
         credential_ref="release-controller-pat" if auth else "none",
         side_effect="READ_ONLY", payload=payload,
     )
-    instruction = ledger.github_retry_instruction(operation)
-    ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
-    responses: list[ToolResult] = []
-    try:
-        value = _get_json_http(path, params, observe=responses.append, **auth_kwargs)
-    except Exception as exc:
-        result = responses[-1] if responses else ToolResult(
-            code="internal_error", message=type(exc).__name__ if auth else str(exc),
-        )
-        ledger.finish(operation, ticket["attempt"], result)
-        raise
-    result = ledger.finish(operation, ticket["attempt"], responses[-1])
-    if result["result"] != "COMPLETED":
-        raise GitHubEvidenceError(result["result"])
-    return value
+    while True:
+        instruction = ledger.github_retry_instruction(operation)
+        try:
+            ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
+        except OperationDenied as exc:
+            if str(exc) not in {
+                "OPERATION_REQUIRES_RECONCILIATION_OR_REPAIR",
+                "TRANSIENT_RETRY_NOT_PROVEN_OR_DUE",
+            }:
+                raise
+            delay = ledger.github_read_transport_retry(operation)
+            if delay is None:
+                raise
+            if delay:
+                time.sleep(delay)
+            ticket = ledger.begin(operation, fresh_read=True, owner_instruction=instruction)
+        responses: list[ToolResult] = []
+        try:
+            value = _get_json_http(path, params, observe=responses.append, **auth_kwargs)
+        except Exception as exc:
+            response = responses[-1] if responses else ToolResult(
+                code="internal_error", message=type(exc).__name__ if auth else str(exc),
+            )
+            ledger.finish(operation, ticket["attempt"], response)
+            if response.code == "network_error":
+                delay = ledger.github_read_transport_retry(operation)
+                if delay is not None:
+                    if delay:
+                        time.sleep(delay)
+                    continue
+            raise
+        result = ledger.finish(operation, ticket["attempt"], responses[-1])
+        if result["result"] != "COMPLETED":
+            raise GitHubEvidenceError(result["result"])
+        return value
 
 def _pages(
     path: str,
@@ -1270,6 +1290,15 @@ class OperationLedger:
                                 response.retry_after_seconds)
                     record["retry_not_before_monotonic_ns"] = now + int(delay * 1e9)
                     record["retry_reconciled"] = True
+            elif (
+                result == "OUTCOME_UNKNOWN" and reason == "TRANSPORT_OUTCOME_UNPROVEN"
+                and (_public_github_get(operation) or _authenticated_github_get(operation))
+            ):
+                # Store a closed diagnostic enum, never raw exception text.
+                record["provider_code"] = (
+                    "network_error" if response.code == "network_error"
+                    else "unclassified_transport_error"
+                )
             elif result in {"APPLICATION_BLOCKED", "COMPLETED"}:
                 budget["transient"] = 0
                 if result == "COMPLETED" and record["owner_retry_used"]:
@@ -1279,6 +1308,93 @@ class OperationLedger:
                     )
             self._store(db, record)
             return record
+
+    def github_read_transport_retry(self, operation: OperationSpec) -> float | None:
+        """Reconcile a finished, exact GitHub GET with no accepted result.
+
+        The remote delivery remains unknown. A GET cannot create a release job
+        or mutate production, and no response was accepted by this adapter.
+        Preserve the observed outcome, exact attempt, actor and credential.
+        No generic unknown-operation, in-flight, or security-denial retry.
+        """
+        if not (_public_github_get(operation) or _authenticated_github_get(operation)):
+            return None
+        identity = operation.identity()
+        with self._transaction() as db:
+            record = self._load(db, operation.operation_id)
+            if record is None:
+                return None
+            self._same(record, identity)
+            if db.execute(
+                "SELECT 1 FROM denied_paths WHERE path_hash=?",
+                (identity["exact_path_hash"],),
+            ).fetchone() is not None:
+                return None
+            now = self.clock()
+            finished = record["finished_monotonic_ns"]
+            budget = record["retry_budget_remaining"]["transient"]
+            if (
+                record["reason"] != "TRANSPORT_OUTCOME_UNPROVEN"
+                or record["observed_result"] != "OUTCOME_UNKNOWN"
+                or type(finished) is not int or not 0 <= finished <= now
+                or type(budget) is not int or not 0 < budget <= len(RETRY_DELAYS)
+                or record["owner_retry_used"]
+                or record["host_reached"] != "UNKNOWN"
+                or any(record[key] is not None for key in (
+                    "request_id", "job_id", "http_status", "returncode",
+                ))
+            ):
+                return None
+            if record["result"] == "OUTCOME_UNKNOWN":
+                if record["reconciliation_sha256"] is not None:
+                    return None
+                code = record.get("provider_code")
+                if code is None:
+                    # Old ledgers did not persist the provider code. Only a
+                    # finished transport failure immediately following a valid
+                    # read of the identical request is eligible for recovery.
+                    row = db.execute(
+                        "SELECT record FROM attempts WHERE operation_id=? AND attempt=?",
+                        (operation.operation_id, record["attempt"] - 1),
+                    ).fetchone()
+                    if row is None:
+                        return None
+                    previous = json.loads(row[0])
+                    self._same(previous, identity)
+                    prior_finish = previous["finished_monotonic_ns"]
+                    if (
+                        previous["result"] != "COMPLETED"
+                        or previous["observed_result"] != "COMPLETED"
+                        or previous["http_status"] != 200
+                        or previous["returncode"] != 0
+                        or previous["host_reached"] != "YES"
+                        or type(prior_finish) is not int
+                        or not 0 <= prior_finish <= record["started_monotonic_ns"]
+                    ):
+                        return None
+                elif code != "network_error":
+                    return None
+                record["reconciliation_sha256"] = _digest({
+                    "kind": "EXACT_GITHUB_GET_NO_ACCEPTED_RESULT_V1",
+                    "attempt": record,
+                })
+                record["reconciled_monotonic_ns"] = now
+                record["result"] = "TOOL_TRANSIENT"
+                record["retry_reconciled"] = True
+                delay = max(
+                    RETRY_DELAYS[len(RETRY_DELAYS) - budget],
+                    record["retry_after_seconds"],
+                )
+                record["retry_not_before_monotonic_ns"] = now + int(delay * 1e9)
+                self._store(db, record)
+            if (
+                record["result"] != "TOOL_TRANSIENT"
+                or record["retry_reconciled"] is not True
+                or not _HASH256.fullmatch(record["reconciliation_sha256"] or "")
+                or type(record["retry_not_before_monotonic_ns"]) is not int
+            ):
+                return None
+            return max(0, record["retry_not_before_monotonic_ns"] - now) / 1e9
 
     def reconcile(
         self, operation: OperationSpec, proof: Reconciliation,
