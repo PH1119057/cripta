@@ -1903,3 +1903,34 @@ def test_exit_history_reuses_only_exact_observation_roots(exit_history_roots, mo
     finally:
         host._OBSERVATION_CLOSURE.reset(token)
     assert not module._INVENTORY_ROOTS.get()
+
+
+def test_shared_lock_bootstrap_never_replaces_existing_inode(tmp_path):
+    import os
+    import stat
+
+    lock = tmp_path / host._SHARED_RELEASE_LOCK.name
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        host._create_shared_lock(fd)
+        initial = lock.stat()
+        assert stat.S_IMODE(initial.st_mode) == 0o600
+        lock.write_bytes(b"existing lock")
+        host._create_shared_lock(fd)
+        assert lock.stat().st_ino == initial.st_ino
+        assert lock.read_bytes() == b"existing lock"
+        lock.unlink()
+        target = tmp_path / "unrelated"
+        target.write_bytes(b"preserve")
+        lock.symlink_to(target)
+        host._create_shared_lock(fd)
+        assert lock.is_symlink() and target.read_bytes() == b"preserve"
+    finally:
+        os.close(fd)
+
+
+def test_shared_lock_bootstrap_rejects_foreign_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    with pytest.raises(RuntimeError, match="LOCK_BOOTSTRAP_SCOPE"):
+        host._ensure_shared_release_lock(tmp_path / "foreign")
+    assert not list(tmp_path.iterdir())

@@ -311,6 +311,54 @@ def _protected(path: Path, *, directory: bool = False) -> os.stat_result:
     return info
 
 
+_SHARED_RELEASE_LOCK = Path("/run/lock/cripta-install-verified-release.lock")
+
+
+def _create_shared_lock(parent_fd: int) -> None:
+    """Exclusive creation of the fixed transient lock; never replace an inode."""
+    try:
+        fd = os.open(
+            _SHARED_RELEASE_LOCK.name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd,
+        )
+    except FileExistsError:
+        # A concurrent approved creator may have won. The caller verifies
+        # the existing inode and uses the ordinary exclusive flock gate.
+        return
+    try:
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_shared_release_lock(lock_path: Path) -> None:
+    """Restore the existing lock after /run is recreated, no generic path writer."""
+    _need(os.geteuid() == 0 and lock_path == _SHARED_RELEASE_LOCK, "LOCK_BOOTSTRAP_SCOPE")
+    _protected(lock_path.parent.parent, directory=True)
+    parent = lock_path.parent
+    info = parent.lstat()
+    _need(parent.resolve() == parent and stat.S_ISDIR(info.st_mode)
+          and info.st_uid == info.st_gid == 0
+          and stat.S_IMODE(info.st_mode) in (0o755, 0o1777), "LOCK_BOOTSTRAP_PARENT")
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        _need((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino)
+              and opened.st_mode == info.st_mode and opened.st_uid == opened.st_gid == 0,
+              "LOCK_BOOTSTRAP_PARENT_DRIFT")
+        _create_shared_lock(fd)
+        checked = _protected(lock_path)
+        relative = os.stat(lock_path.name, dir_fd=fd, follow_symlinks=False)
+        current = parent.lstat()
+        _need((checked.st_dev, checked.st_ino) == (relative.st_dev, relative.st_ino)
+              and (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+              and checked.st_gid == 0 and stat.S_IMODE(checked.st_mode) in (0o600, 0o644),
+              "LOCK_BOOTSTRAP_IDENTITY")
+    finally:
+        os.close(fd)
+
+
 def _dir(path: Path, gid: int) -> None:
     _protected(path.parent, directory=True)
     if not path.exists():
@@ -2595,6 +2643,13 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
+        if lock_path == _SHARED_RELEASE_LOCK and not os.path.lexists(lock_path):
+            # The source-verified permanent controller owns this one
+            # transient lock path. All existing actuator flock gates remain.
+            source_check()
+            _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+                  "LOCK_BOOTSTRAP_SOURCE")
+            _ensure_shared_release_lock(lock_path)
         if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",
                                       "OBSERVE_COMPONENT_REGISTRY_SHADOW"):
             _need(registry_evidence is None and compatibility_check is None
