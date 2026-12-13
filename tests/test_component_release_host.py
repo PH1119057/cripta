@@ -1878,3 +1878,28 @@ def test_preinitial_market_history_scope_closes_before_replay(
         candidate_dependency=dep_root,
     )
     assert module._inventory_anchor(receipt) is None
+
+
+def test_exit_history_reuses_only_exact_observation_roots(exit_history_roots, monkeypatch):
+    module, state, backup = exit_history_roots
+    release = state.parent / "release"
+    release.mkdir(mode=0o700)
+    monkeypatch.setattr(host, "_GLOBAL", release / "DEPLOY.json")
+    token = host._OBSERVATION_CLOSURE.set(True)
+    try:
+        with (pytest.raises(RuntimeError, match="EXIT_HISTORY_SCOPE"),
+              module._pinned_exit_history(state, backup)):
+            pytest.fail("missing observation roots")
+        with module._pinned_inventory_roots(state, backup, release_root=release):
+            original = module._INVENTORY_ROOTS.get()
+            with module._pinned_exit_history(state, backup):
+                assert module._INVENTORY_ROOTS.get() is original
+                assert not module._EXIT_HISTORY_READ.get()
+                module._protected_chain(backup)
+            assert module._INVENTORY_ROOTS.get() is original
+            with (pytest.raises(RuntimeError, match="EXIT_HISTORY_SCOPE"),
+                  module._pinned_exit_history(backup, state)):
+                pytest.fail("foreign roots")
+    finally:
+        host._OBSERVATION_CLOSURE.reset(token)
+    assert not module._INVENTORY_ROOTS.get()
