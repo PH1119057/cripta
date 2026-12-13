@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -1239,31 +1240,45 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     job = _load_reviewed_job(target, target_tree)
     ledger = job.ReleaseJobLedger(operations)
     known = ledger.known(key)
+
+    def remaining() -> int:
+        output = _run([
+            "/usr/bin/systemctl", "show", SERVICE, "-p", "TimeoutStartUSec",
+            "-p", "MainPID", "-p", "ExecMainStartTimestampMonotonic",
+        ])
+        fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        start = fields.get("ExecMainStartTimestampMonotonic", "")
+        if (fields.get("TimeoutStartUSec") != "6h" or fields.get("MainPID") != str(os.getpid())
+                or not re.fullmatch(r"[0-9]{1,20}", start)):
+            raise ControllerError("RELEASE_JOB_AGGREGATE_DEADLINE_UNVERIFIED")
+        elapsed = time.monotonic_ns() // 1000 - int(start)
+        if int(start) <= 0 or elapsed < 0:
+            raise ControllerError("RELEASE_JOB_AGGREGATE_DEADLINE_UNVERIFIED")
+        return job.JOB_UNIT_BUDGET_SECONDS - (elapsed + 999999) // 1000000
+
+    def admission(plan: Any) -> None:
+        families = _run([
+            "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "RestrictAddressFamilies",
+        ])
+        if set(families.split()) != {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"}:
+            raise ControllerError("RELEASE_JOB_SOCKET_SANDBOX_UNVERIFIED")
+        job.verify_job_budget(plan, 0, remaining_seconds=remaining())
+
     plan, _ = job.admit_verified_job(
         raw, authenticated_sha256=key, reviewed_main=target, reviewed_tree=target_tree,
         git_bytes=_component_git_bytes, verify_publication=published_release_evidence,
         current_main=current_main, registered_components=job.REGISTERED_COMPONENTS, ledger=ledger,
+        admission_check=None if known else admission,
     )
     if known:
         # An identical submission is a status request, not resume authority.
         return str(ledger.snapshot(plan)[0])
-    families = _run([
-        "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "RestrictAddressFamilies",
-    ])
-    if set(families.split()) != {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"}:
-        raise ControllerError("RELEASE_JOB_SOCKET_SANDBOX_UNVERIFIED")
-    # Preserve existing acceptance/rollback windows. The multi-step rail
-    # must not start with the old single-component 90-minute unit budget.
-    timeout = _run([
-        "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "TimeoutStartUSec",
-    ])
-    if timeout != "6h":
-        raise ControllerError("RELEASE_JOB_AGGREGATE_DEADLINE_UNVERIFIED")
 
     def check() -> None:
         _check_pinned_component_source(target, target_tree)
 
     def execute(ordinal: int, step: Any) -> None:
+        job.verify_job_budget(plan, ordinal, remaining_seconds=remaining())
         _job_step_worker(job, plan, ledger, ordinal, step, target=target, target_tree=target_tree)
 
     return str(job.execute_admitted_job(plan, ledger, execute_step=execute, source_check=check))

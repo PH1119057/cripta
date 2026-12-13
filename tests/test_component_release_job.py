@@ -464,3 +464,14 @@ def test_historical_artifact_preparation_ref_is_independent_of_controller_main(o
     activation_raw = ledger.next_request(p, published_preparation=lambda _: raw)
     assert json.loads(activation_raw)["prepare_commit"] == item.publication
     assert ledger.historical_request("7" * 40, claim.request_sha256) == raw
+
+
+def test_aggregate_budget_preserves_observer_rollback_reserve():
+    p = plan([artifact("ENTRY_OBSERVER"), artifact("GATEWAY")], "PREINITIAL_PARITY")
+    assert job.job_remaining_budget(p, 0) == 18600
+    job.verify_job_budget(p, 0, remaining_seconds=21600)
+    with pytest.raises(job.JobDenied, match="INSUFFICIENT_AGGREGATE_BUDGET"):
+        job.verify_job_budget(p, 0, remaining_seconds=5400)
+    with pytest.raises(job.JobDenied, match="INSUFFICIENT_AGGREGATE_BUDGET"):
+        job.verify_job_budget(p, 3, remaining_seconds=9000)
+    assert job.job_remaining_budget(p, len(p.steps)) == 600

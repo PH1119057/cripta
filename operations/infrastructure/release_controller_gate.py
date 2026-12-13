@@ -227,6 +227,9 @@ def decode_job_submission(token):
               and all(isinstance(ref, str) and _JOB_DIGEST.fullmatch(ref)
                       for ref in row["artifacts"])
               and len(set(row["artifacts"])) == len(row["artifacts"]), "JOB_SUBMISSION_FIELDS")
+    _job_need(raw == json.dumps(row, sort_keys=True, separators=(",", ":"),
+                                ensure_ascii=True, allow_nan=False).encode("ascii"),
+              "JOB_SUBMISSION_CANONICAL_INTENT")
     return raw, hashlib.sha256(raw).hexdigest()
 
 

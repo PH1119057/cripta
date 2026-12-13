@@ -104,6 +104,7 @@ def parse_intent(raw: bytes, *, authenticated_sha256: str) -> ReleaseIntent:
     require(isinstance(refs, list) and 0 < len(refs) <= _MAX_ARTIFACTS
             and all(_hex(ref, _DIGEST) for ref in refs)
             and len(set(refs)) == len(refs), "RELEASE_JOB_ARTIFACTS")
+    require(raw == canonical(row), "RELEASE_JOB_CANONICAL_INTENT")
     return ReleaseIntent(authenticated_sha256, row["purpose"], tuple(refs))
 
 
@@ -332,6 +333,7 @@ def admit_verified_job(
     verify_publication: Callable[[str], PublishedReleaseEvidence],
     current_main: Callable[[], tuple[str, str]],
     registered_components: frozenset[str], ledger: ReleaseJobLedger,
+    admission_check: Callable[[JobPlan], None] | None = None,
 ) -> tuple[JobPlan, str]:
     """Internal admission after authenticated transport; no invocation authority.
 
@@ -345,6 +347,9 @@ def admit_verified_job(
         git_bytes=git_bytes, verify_publication=verify_publication, current_main=current_main,
     )
     plan = compile_plan(intent, catalogue=catalogue, registered_components=registered_components)
+    if admission_check is not None:
+        admission_check(plan)
+    require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_JOB_ADMISSION_MAIN_MOVED")
     return plan, ledger.admit(plan)
 
 
@@ -722,3 +727,35 @@ def execute_admitted_job(
                 and after in ("RUNNING", "COMPLETE", "ROLLED_BACK"),
                 "RELEASE_JOB_WORKER_OUTCOME_UNPROVEN")
     raise JobDenied("RELEASE_JOB_SEQUENCE_BOUNDS")
+
+
+# Reserve rather than truncate mandatory component acceptance/rollback.
+# Observer/Private/Exit may use two 3300-second verification windows,
+# startup and bounded subprocess/DB readbacks. The other owners retain
+# their individual adapter gates. This is a scheduling admission budget,
+# not a declaration that an unmeasured physical transition is safe.
+JOB_UNIT_BUDGET_SECONDS = 21600
+_JOB_RESERVE_SECONDS = 600
+
+
+def job_remaining_budget(plan: JobPlan, ordinal: int) -> int:
+    require(type(ordinal) is int and 0 <= ordinal <= len(plan.steps),
+            "RELEASE_JOB_BUDGET_ORDINAL")
+    reserved = _JOB_RESERVE_SECONDS
+    for step in plan.steps[ordinal:]:
+        if step.operation == "PREPARE":
+            reserved += 900
+        elif step.operation in ("OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW"):
+            reserved += 1800
+        elif step.operation == "ACTIVATE":
+            reserved += (9000 if step.component in ("ENTRY_OBSERVER", "PRIVATE_RUNTIME", "EXIT")
+                         else 1800)
+        else:
+            raise JobDenied("RELEASE_JOB_BUDGET_OPERATION")
+    return reserved
+
+
+def verify_job_budget(plan: JobPlan, ordinal: int, *, remaining_seconds: int) -> None:
+    require(type(remaining_seconds) is int
+            and job_remaining_budget(plan, ordinal) <= remaining_seconds <= JOB_UNIT_BUDGET_SECONDS,
+            "RELEASE_JOB_INSUFFICIENT_AGGREGATE_BUDGET")

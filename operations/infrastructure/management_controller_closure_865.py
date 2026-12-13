@@ -387,8 +387,8 @@ def inventory(root: Path) -> dict:
 
 
 
-# Existing v2 installations are updated as one directory generation. The
-# systemd unit and the gate helper are deliberately outside the changed scope.
+# Existing v2 installations are updated as one directory generation.
+# Legacy code-only updates still cannot replace the security gate or unit.
 UPDATE_FILES = frozenset({
     "operations/infrastructure/cripta-release-controller",
     "operations/infrastructure/release_controller_github.py",
@@ -399,6 +399,11 @@ COMPONENT_UPDATE_FILES = frozenset({
     "operations/infrastructure/cripta-release-controller",
     "operations/systemd/cripta-release-controller.service",
 })
+
+
+# DEV §50.7.3: the one reviewed aggregate-job closure changes all three
+# code files and only the exact controller deadline, not sandbox/actor/paths.
+JOB_UPDATE_FILES = frozenset(source for source, _, _ in FILES)
 
 
 def _unit_source() -> str:
@@ -422,6 +427,11 @@ def _update_scope(old: dict[str, bytes], material: dict[str, bytes]) -> frozense
                 and old[unit].replace(b"NoNewPrivileges=yes\n",
                                       _MIGRATION_ACTOR_DELTA) == material[unit],
                 "UPDATE_MIGRATION_ACTOR_EXACT_UNIT_SCOPE")
+    elif changed == JOB_UPDATE_FILES:
+        require(old[unit].count(b"TimeoutStartSec=5400\n") == 1
+                and old[unit].replace(b"TimeoutStartSec=5400\n",
+                                      b"TimeoutStartSec=21600\n") == material[unit],
+                "UPDATE_JOB_EXACT_UNIT_SCOPE")
     elif changed == COMPONENT_UPDATE_FILES:
         timeout = (old[unit].count(b"TimeoutStartSec=1800\n") == 1
                    and old[unit].replace(b"TimeoutStartSec=1800\n", b"TimeoutStartSec=5400\n")
@@ -561,7 +571,9 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
     stage = DIR.parent / (".management-865-update-" + commit)
     intent_path = backup / "intent.json"
     unit_source = _unit_source()
-    if backup.exists() and b"TimeoutStartSec=5400\n" in material[unit_source]:
+    if backup.exists() and any(value in material[unit_source] for value in (
+        b"TimeoutStartSec=5400\n", b"TimeoutStartSec=21600\n",
+    )):
         directory(backup, 0, 0, 0o700)
         _inactive_reconcile()
     else:
@@ -695,8 +707,10 @@ def update_existing(commit: str, tree: str, reviewed: str, material: dict[str, b
             run(["/usr/bin/systemctl", "daemon-reload"], timeout=30)
             inject("after_unit_reload")
             inactive()
-            require(show(SERVICE, ("TimeoutStartUSec",)).get("TimeoutStartUSec") == "1h 30min",
-                    "COMPONENT_MANAGEMENT_TIMEOUT_NOT_LOADED")
+            expected_timeout = ("6h" if b"TimeoutStartSec=21600\n" in material[unit_source]
+                                else "1h 30min")
+            require(show(SERVICE, ("TimeoutStartUSec",)).get("TimeoutStartUSec")
+                    == expected_timeout, "COMPONENT_MANAGEMENT_TIMEOUT_NOT_LOADED")
             journal_event(backup, "UNIT_RELOADED")
         inject("before_identity")
         proof = inspect(commit, tree, reviewed, material)

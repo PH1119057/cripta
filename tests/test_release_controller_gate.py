@@ -331,7 +331,7 @@ def test_typed_job_submission_preserves_exact_bytes_and_digest():
     import base64
     import hashlib
 
-    raw = b'{ "schema_version":1,"purpose":"PREINITIAL_PARITY","artifacts":["' + b"a"*64 + b'"]}'
+    raw = b'{"artifacts":["' + b"a"*64 + b'"],"purpose":"PREINITIAL_PARITY","schema_version":1}'
     token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
     assert gate.decode_job_submission(token) == (raw, hashlib.sha256(raw).hexdigest())
     envelope = gate._job_envelope(token, 100, "boot")
@@ -363,3 +363,63 @@ def test_typed_job_submission_rejects_unbounded_or_arbitrary_command(raw):
 def test_typed_job_submission_rejects_noncanonical_or_injection(token):
     with pytest.raises(gate.ReleaseDenied):
         gate.decode_job_submission(token)
+
+
+def test_noncanonical_intent_cannot_generate_another_job_identity():
+    import base64
+
+    raw = b'{ "schema_version":1,"purpose":"DEPLOY_COMPONENTS","artifacts":["' + b"a"*64 + b'"]}'
+    with pytest.raises(gate.ReleaseDenied, match="CANONICAL_INTENT"):
+        gate.decode_job_submission(base64.urlsafe_b64encode(raw).decode().rstrip("="))
+
+
+def test_job_handoff_uses_one_locked_claim_and_never_replays(tmp_path, monkeypatch):
+    import base64
+    import fcntl
+    import os
+    import stat
+
+    # Substitute only fixture ownership; actual descriptor open/read/rename,
+    # flock and durable namespace checks are exercised without root.
+    monkeypatch.setattr(gate, "_job_root",
+                        lambda root: os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+    def fixture_file(fd):
+        info = os.fstat(fd)
+        assert stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+        assert stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+        return info
+    monkeypatch.setattr(gate, "_job_file", fixture_file)
+    monkeypatch.setattr(gate, "_job_boot_id", lambda: "boot")
+    monkeypatch.setattr(gate.time, "monotonic_ns", lambda: 101)
+    raw = b'{"artifacts":["' + b"a"*64 + b'"],"purpose":"DEPLOY_COMPONENTS","schema_version":1}'
+    token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    data = gate._job_envelope(token, 100, "boot")
+    assert gate.take_job_submission(tmp_path) is None
+    parent = gate._job_root(tmp_path)
+    try:
+        fd = os.open(gate._JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o600, dir_fd=parent)
+        try:
+            gate._job_write(parent, gate._JOB_PENDING, data)
+            with pytest.raises(gate.ReleaseDenied, match="NOT_AUTHENTICATED"):
+                gate.take_job_submission(tmp_path)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            request, key = gate.take_job_submission(tmp_path)
+            assert request == raw
+            assert not (tmp_path / gate._JOB_PENDING).exists()
+            assert (tmp_path / gate._JOB_CLAIMED).read_bytes() == data
+            with pytest.raises(gate.ReleaseDenied, match="RECONCILE"):
+                gate.take_job_submission(tmp_path)
+            with pytest.raises(gate.ReleaseDenied, match="DIGEST"):
+                gate.finish_job_submission(tmp_path, "b"*64)
+            gate.finish_job_submission(tmp_path, key)
+            assert gate.take_job_submission(tmp_path) is None
+            unrelated = tmp_path / "unrelated"
+            unrelated.write_bytes(data)
+            (tmp_path / gate._JOB_PENDING).symlink_to(unrelated)
+            with pytest.raises(OSError):
+                gate.take_job_submission(tmp_path)
+            assert unrelated.read_bytes() == data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
