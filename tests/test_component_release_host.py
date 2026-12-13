@@ -1699,3 +1699,182 @@ def test_preinitial_observation_publishes_only_separate_receipt(tmp_path, monkey
     assert not host._OBSERVATION_CLOSURE.get() and module._INVENTORY_ROOTS.get() == ()
     assert collect.call_count == 2
     forbidden.assert_not_called()
+
+
+
+@pytest.fixture
+def exit_history_roots(tmp_path, monkeypatch):
+    import os
+
+    import component_registry_backfill as module
+
+    state, backup = (tmp_path / name for name in ("state", "backup"))
+    for root in (state, backup):
+        root.mkdir(mode=0o700)
+    real = module._PinnedEvidenceRoot
+    # Only the fixture replaces the production layout/owner; the real fd
+    # traversal, context, chain and host evidence reader remain exercised.
+    monkeypatch.setattr(module, "_PinnedEvidenceRoot",
+                        lambda path: real(path, owner_uid=os.geteuid()))
+
+    def layout(actual_state, actual_backup):
+        assert (actual_state, actual_backup) == (state, backup)
+        return tmp_path, None
+
+    monkeypatch.setattr(host, "_observation_layout", layout)
+    return module, state, backup
+
+
+def test_exit_history_scoped_reads_preserve_strict_chain(exit_history_roots):
+    module, state, backup = exit_history_roots
+    marker = backup / "receipt.json"
+    marker.write_bytes(b"verified")
+    marker.chmod(0o600)
+    assert not host._OBSERVATION_CLOSURE.get()
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(backup)
+    with module._pinned_exit_history(state, backup):
+        assert not host._OBSERVATION_CLOSURE.get()
+        module._protected_chain(backup)
+        info = host._protected(marker)
+        assert host._read_evidence(marker, 8, expected=info) == b"verified"
+        with pytest.raises(RuntimeError, match="FILE_BOUNDS"):
+            host._read_evidence(marker, 7)
+        with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+            module._protected_chain(backup.parent)
+        with pytest.raises(RuntimeError, match="ANCHOR_CONTEXT_REENTRY"):
+            with module._pinned_exit_history(state, backup):
+                pytest.fail("nested scope")
+        link = backup / "link.json"
+        link.symlink_to(marker)
+        with pytest.raises((OSError, RuntimeError)):
+            host._read_evidence(link)
+    assert module._exit_history_anchor(marker) is None
+    assert module._inventory_anchor(marker) is None
+    with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
+        module._protected_chain(backup)
+
+
+def test_repeat_exit_input_enters_history_scope(exit_history_roots, monkeypatch):
+    import component_dependency_prepare as stage
+
+    module, state, backup = exit_history_roots
+    key = "a" * 64
+    journal = state / ("exit-successor-" + key + ".jsonl")
+    journal.write_bytes(b"history")
+    journal.chmod(0o600)
+    plan = {"component": "EXIT", "prior_successor_main": "b" * 40,
+            "prior_successor_request_sha256": key,
+            "baseline_commit": "c" * 40, "dependency_digest": "d" * 64}
+    monkeypatch.setattr(stage, "_successor_request", lambda _: plan)
+    monkeypatch.setattr(stage, "_load_exit_successor_history", lambda *_: module)
+
+    def select(_stage, request_key, body, **_kwargs):
+        assert request_key == key and body == b"history"
+        assert not host._OBSERVATION_CLOSURE.get()
+        module._protected_chain(backup)
+        raise ValueError("fixture stop")
+
+    monkeypatch.setattr(module, "exit_successor_selection", select)
+    with pytest.raises(ValueError, match="fixture stop"):
+        stage._exit_successor_inputs(
+            b"request", reviewed_main="e" * 40, git_bytes=lambda *_: b"",
+            state_root=state, backup_root=backup, dependency=state / "dependency",
+        )
+    assert module._inventory_anchor(journal) is None
+    assert not module._EXIT_HISTORY_READ.get()
+
+
+@pytest.mark.parametrize("successor", [False, True])
+def test_preinitial_market_history_scope_closes_before_replay(
+    exit_history_roots, monkeypatch, successor,
+):
+    from dataclasses import asdict
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    module, state, backup = exit_history_roots
+    key = "a" * 64
+    receipt = state / ("registry-preinitial-" + key + ".json")
+    receipt.write_bytes(b"observation")
+    receipt.chmod(0o600)
+    # Production receipt is root:root 0600; preserve the mode test and
+    # substitute the fixture GID only on the returned metadata.
+    real_protected = host._protected
+
+    def protected(path, *, directory=False):
+        info = real_protected(path, directory=directory)
+        if path == receipt:
+            return SimpleNamespace(st_gid=0, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(host, "_protected", protected)
+    market, exit_commit, dep = "b" * 40, "c" * 40, "d" * 64
+    unit = "fixture-market.service"
+    dep_root = state / dep
+    components = state / "components"
+    candidate = components / "exit" / "releases" / exit_commit
+    accepted = datetime(2026, 12, 8, tzinfo=UTC)
+    process = module.ProcessIdentity(unit, 100, "1000")
+    member = module.PhysicalMember(
+        "MARKET_SOURCE", market, "e" * 64, dep, accepted, "f" * 64, (process,),
+    )
+    observed = {**asdict(member), "accepted_at": accepted.isoformat()}
+
+    def check_observation(raw, *_):
+        assert raw == b"observation"
+        module._protected_chain(state)
+        module._protected_chain(backup)
+        assert not host._OBSERVATION_CLOSURE.get()
+        return observed
+
+    monkeypatch.setattr(module, "_exit_preinitial_observation", check_observation)
+    monkeypatch.setattr(host, "_unit", lambda _unit: {"MainPID": "100"})
+    monkeypatch.setattr(module, "_special_successor_history",
+                        lambda *_: {"MARKET_SOURCE": object()} if successor else {})
+    if successor:
+        def special_successor(*_):
+            module._protected_chain(backup)
+            return member
+
+        monkeypatch.setattr(module, "_special_successor_artifact", special_successor)
+    else:
+        old = backup / ("dependency-bind-" + member.request_digest)
+        old.mkdir(mode=0o700)
+        (old / "manifest.json").write_bytes(b"manifest")
+        (old / "manifest.json").chmod(0o600)
+        binding = SimpleNamespace(
+            request_digest=member.request_digest,
+            admission_manifest_digest=module.digest(b"manifest"),
+            accepted_at=accepted,
+        )
+        monkeypatch.setattr(module, "_history", lambda *_: {"MARKET_SOURCE": binding})
+
+        def special(*_):
+            module._protected_chain(old)
+            return member.artifact_digest, member.processes
+
+        monkeypatch.setattr(module, "_special_artifact", special)
+
+    def replay(**_):
+        assert not module._EXIT_HISTORY_READ.get()
+        assert module._inventory_anchor(receipt) is None
+        assert not host._OBSERVATION_CLOSURE.get()
+        return {"postfill-source": "PASS_SYNTHETIC", "native-mfe-closed5m": "PASS_SYNTHETIC"}
+
+    stage = SimpleNamespace(
+        registered_component_scope=lambda: {"MARKET_SOURCE": ("market", (unit,))},
+        _COMPONENTS=components,
+        _verify_binding_dependency=lambda *_: dep_root,
+        _load_exit_market_replay_sources=lambda *_: SimpleNamespace(
+            replay_exit_market_candidate=replay,
+        ),
+    )
+    module.verify_exit_preinitial_market(
+        stage, {"preinitial_market_observation_sha256": key, "source_commit": exit_commit,
+                "dependency_digest": dep},
+        reviewed_main="1" * 40, git_bytes=lambda *_: b"", state_root=state,
+        backup_root=backup, source_check=lambda: None, candidate_root=candidate,
+        candidate_dependency=dep_root,
+    )
+    assert module._inventory_anchor(receipt) is None
