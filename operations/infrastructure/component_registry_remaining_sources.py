@@ -208,6 +208,17 @@ def collect_source_diagnostics(*, components, git_bytes, source_check, inventory
 _REPLAY_PATH = "operations/infrastructure/component_registry_remaining_replay.py"
 _REPLAY_MAX = 8 * 1024 * 1024
 _REPLAY_LANES = frozenset(lane for _, lane in _SCOPE)
+_EXIT_MARKET_REPLAY_LANES = frozenset({"postfill-source", "native-mfe-closed5m"})
+
+
+def exit_market_source_pairs():
+    return frozenset(
+        (component, path)
+        for (consumer, lane), (provider, _, inputs, outputs) in _SCOPE.items()
+        if consumer == "EXIT" and lane in _EXIT_MARKET_REPLAY_LANES
+        for component, files in ((consumer, inputs), (provider, outputs))
+        for path in files
+    )
 
 # A fixed management child, not a runtime entrypoint or user-selected command.
 # No external socket, subprocess or persistent writes are permitted by this
@@ -239,7 +250,10 @@ if not 0<len(data)<=1048576: raise RuntimeError('REPLAY_MODULE_BOUNDS')
 exec(compile(data,module.__file__,'exec'),module.__dict__)
 sources={(c,p):bytes.fromhex(b) for c,p,b in req['sources']}
 if len(sources)!=len(req['sources']): raise RuntimeError('REPLAY_DUPLICATE_SOURCE')
-result=module.replay(sources)
+if req.get('exit_market') is True:
+    result=module.replay_exit_market(sources)
+else:
+    result=module.replay(sources)
 out={'schema':1,'uid':os.geteuid(),'request_sha256':hashlib.sha256(raw).hexdigest(),
      'replay':result}
 sys.stdout.buffer.write(json.dumps(out,sort_keys=True,separators=(',',':')).encode('ascii'))
@@ -253,12 +267,14 @@ def _canonical(value):
                       ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
-def _replay_request(installed, module, uid, nonce):
-    if (set(installed) != source_pairs() or not 0 < len(module) <= 1024 * 1024
+def _replay_request(installed, module, uid, nonce, *, exit_market=False):
+    expected = exit_market_source_pairs() if exit_market else source_pairs()
+    if (set(installed) != expected or not 0 < len(module) <= 1024 * 1024
             or uid <= 0 or len(nonce) != 32):
         raise RemainingSourceBlocked("REMAINING_REPLAY_REQUEST_SCOPE")
     raw = _canonical({
         "uid": uid, "nonce": nonce, "module": module.hex(),
+        **({"exit_market": True} if exit_market else {}),
         "sources": [[c, p, b.hex()] for (c, p), b in sorted(installed.items())],
     })
     if not 0 < len(raw) <= _REPLAY_MAX:
@@ -266,7 +282,7 @@ def _replay_request(installed, module, uid, nonce):
     return raw
 
 
-def _replay_result(result, raw, uid):
+def _replay_result(result, raw, uid, *, exit_market=False):
     import json
 
     if result.returncode != 0 or not 0 < len(result.stdout) <= 65536:
@@ -281,7 +297,8 @@ def _replay_result(result, raw, uid):
             or _canonical(row) != result.stdout):
         raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_IDENTITY")
     outcomes = row["replay"]
-    if (not isinstance(outcomes, dict) or set(outcomes) != _REPLAY_LANES
+    expected = _EXIT_MARKET_REPLAY_LANES if exit_market else _REPLAY_LANES
+    if (not isinstance(outcomes, dict) or set(outcomes) != expected
             or any(state != "PASS_SYNTHETIC"
                    and (lane, state) != ("private-position", "BLOCKED_POSITION_PLAN_REPLAY")
                    for lane, state in outcomes.items())):
@@ -359,3 +376,57 @@ def require_synthetic_replay(rows):
                 or row.get("activation_authority") is not False
                 or row.get("signed_exchange_proof") != "NOT_CHECKED_HERE"):
             raise RemainingSourceBlocked("REMAINING_REPLAY_AUTHORITY")
+
+
+
+def replay_exit_market_candidate(
+    *, candidate_root, market_root, dependency, reviewed_main, git_bytes, source_check,
+):
+    """Fixed two-lane no-I/O probe against sealed candidate and verified provider."""
+    import os
+    import pwd
+    import re
+    import secrets
+    import subprocess
+    import sys
+
+    from component_registry_backfill import _protected_chain, _protected_read
+
+    if (os.geteuid() != 0 or sys.platform != "linux"
+            or re.fullmatch(r"[a-f0-9]{40}", reviewed_main) is None):
+        raise RemainingSourceBlocked("REMAINING_REPLAY_ACTOR")
+    roots = {"EXIT": candidate_root, "MARKET_SOURCE": market_root}
+
+    def read():
+        result = {}
+        for component, path in sorted(exit_market_source_pairs()):
+            root = roots[component]
+            file = root / path
+            _protected_chain(file.parent)
+            raw = _protected_read(file, maximum=1024 * 1024)
+            if not raw or raw != git_bytes("show", root.name + ":" + path):
+                raise RemainingSourceBlocked("REMAINING_REPLAY_CANDIDATE_SOURCE_DRIFT")
+            result[component, path] = raw
+        return result
+
+    source_check()
+    installed = read()
+    uid = pwd.getpwnam("cripta").pw_uid
+    module = git_bytes("show", reviewed_main + ":" + _REPLAY_PATH)
+    raw = _replay_request(installed, module, uid, secrets.token_hex(16), exit_market=True)
+    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "PYTHONPATH": str(candidate_root / "src") + ":"
+           + str(dependency / "usr/lib/python3.12/site-packages")}
+    try:
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", "cripta", "--", str(dependency / "usr/bin/python"),
+             "-B", "-S", "-P", "-c", _REPLAY_PROGRAM],
+            input=raw, capture_output=True, cwd="/", env=env, timeout=45, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CHILD_UNVERIFIED") from exc
+    outcomes = _replay_result(result, raw, uid, exit_market=True)
+    if read() != installed:
+        raise RemainingSourceBlocked("REMAINING_REPLAY_CANDIDATE_SOURCE_DRIFT")
+    source_check()
+    return outcomes

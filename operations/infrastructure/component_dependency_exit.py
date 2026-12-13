@@ -105,8 +105,6 @@ def successor_source_plan(
     and runtime assets), not the old component venv. The locked caller must
     independently verify the historical journal, artifact and live binding.
     """
-    from component_release_host import archive_files
-
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
     _need(prior_plan["component"] == "EXIT"
           and prior_plan["source_commit"] == baseline and baseline != commit
@@ -120,29 +118,103 @@ def successor_source_plan(
           and dep.digest(prior_unit) == plan["prior_unit_sha256"],
           "SUCCESSOR_PRIOR_PINS")
     old = json.loads(prior_manifest)
-    _need(isinstance(old, dict) and old.get("state") == "IMMUTABLE_EXIT_CANDIDATE_PREPARED"
-          and old.get("component_id") == "EXIT" and old.get("source_commit") == baseline
-          and old.get("archive_sha256") == prior_plan["archive_sha256"]
-          and old.get("payload_sha256") == prior_plan["payload_sha256"]
-          and old.get("cutover_authorized") is False
-          and old.get("financial_mutation_authorized") is False,
-          "SUCCESSOR_PRIOR_MANIFEST")
-    fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
-
-    def closure(source: str) -> dict[str, bytes]:
-        files = archive_files(git_bytes("archive", "--format=tar", source, "--", "src", *fixed))
-        _need(set(fixed) <= set(files)
-              and "src/bybit_workbench/__init__.py" in files
-              and all(name in fixed or name.startswith("src/") for name in files),
-              "SUCCESSOR_CLOSURE")
-        return files
-
-    previous = closure(baseline)
-    _need(old.get("blob_sha256") == {name: dep.digest(data) for name, data in previous.items()}
-          and dep.digest(previous[_ENTRY]) == prior_plan["source_sha256"]
-          and dep.digest(previous[_LOCK]) == prior_plan["dependency_lock_sha256"],
+    repeated = prior_plan.get("sealed_successor") is True
+    _need(repeated == ("prior_successor_main" in plan)
+          and repeated == ("prior_successor_request_sha256" in plan),
+          "SUCCESSOR_PRIOR_LINEAGE")
+    if repeated:
+        # The controller has independently reconstructed the preceding
+        # successor's sealed bytes and journal. A physically selected
+        # predecessor need not have completed its behavior gate to be
+        # retained for rollback of a causal repair.
+        _need(isinstance(old, dict) and old.get("schema") == 1
+              and old.get("component") == "EXIT" and old.get("source_commit") == baseline
+              and old.get("entrypoint") == str(_PARENT / baseline / _ENTRY)
+              and old.get("dependency_digest") == dependency.name
+              and old.get("source_compatibility_commit") == prior_plan["source_compatibility_commit"]
+              and old.get("unit_sha256") == dep.digest(prior_unit)
+              and old.get("rollback") == "SEALED_PREDECESSOR"
+              and plan["prior_successor_main"] == prior_plan["selected_reviewed_main"]
+              and plan["prior_successor_request_sha256"] == prior_plan["selected_request_sha256"],
+              "SUCCESSOR_PRIOR_MANIFEST")
+    else:
+        _need(isinstance(old, dict) and old.get("state") == "IMMUTABLE_EXIT_CANDIDATE_PREPARED"
+              and old.get("component_id") == "EXIT" and old.get("source_commit") == baseline
+              and old.get("archive_sha256") == prior_plan["archive_sha256"]
+              and old.get("payload_sha256") == prior_plan["payload_sha256"]
+              and old.get("cutover_authorized") is False
+              and old.get("financial_mutation_authorized") is False,
+              "SUCCESSOR_PRIOR_MANIFEST")
+    previous = _exit_source_closure(baseline, git_bytes)
+    hashes = {name: dep.digest(data) for name, data in previous.items()}
+    if repeated:
+        _need(old.get("local_sources") == {name: value for name, value in hashes.items()
+                                          if name != _ENTRY}
+              and old.get("source_sha256") == hashes[_ENTRY],
+              "SUCCESSOR_PRIOR_GIT_CLOSURE")
+    else:
+        _need(old.get("blob_sha256") == hashes, "SUCCESSOR_PRIOR_GIT_CLOSURE")
+    _need(hashes[_ENTRY] == prior_plan["source_sha256"]
+          and hashes[_LOCK] == prior_plan["dependency_lock_sha256"],
           "SUCCESSOR_PRIOR_GIT_CLOSURE")
-    files = closure(commit)
+    return _derive_exit_successor_package(
+        plan, prior_plan, git_bytes=git_bytes, previous=previous,
+        prior_unit=prior_unit, dependency=dependency,
+    )
+
+
+def _exit_source_closure(source: str, git_bytes: Callable[..., bytes]) -> dict[str, bytes]:
+    from component_release_host import archive_files
+
+    fixed = (_ENTRY, _LOCK, *_SIBLINGS, *_RUNTIME_ASSETS)
+    files = archive_files(git_bytes("archive", "--format=tar", source, "--", "src", *fixed))
+    _need(set(fixed) <= set(files)
+          and "src/bybit_workbench/__init__.py" in files
+          and all(name in fixed or name.startswith("src/") for name in files),
+          "SUCCESSOR_CLOSURE")
+    return files
+
+
+def historical_successor_source_plan(
+    plan: dict[str, Any], original: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes],
+    prior_unit: bytes, dependency: Path,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    """Reconstruct an already journaled artifact from immutable Git.
+
+    This is historical readback only, never preparation or activation
+    authority. The caller must verify the protected selection journal,
+    preparation receipt, backup and the selected physical artifact. Older
+    no-longer-selected release directories need not be retained forever.
+    """
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    _need(plan["component"] == original["component"] == "EXIT"
+          and plan["dependency_digest"] == original["dependency_digest"]
+          and dependency == _PARENT.parent.parent / "dependencies" / plan["dependency_digest"]
+          and baseline != commit
+          and (baseline != original["source_commit"]) == ("prior_successor_main" in plan)
+          and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+          "SUCCESSOR_HISTORICAL_IDENTITY")
+    git_bytes("merge-base", "--is-ancestor", original["source_commit"], baseline)
+    git_bytes("merge-base", "--is-ancestor", baseline, commit)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    previous = _exit_source_closure(baseline, git_bytes)
+    _need(dep.digest(previous[_LOCK]) == original["dependency_lock_sha256"],
+          "SUCCESSOR_HISTORICAL_LOCK")
+    return _derive_exit_successor_package(
+        plan, original, git_bytes=git_bytes, previous=previous,
+        prior_unit=prior_unit, dependency=dependency,
+    )
+
+
+def _derive_exit_successor_package(
+    plan: dict[str, Any], prior_plan: dict[str, Any], *,
+    git_bytes: Callable[..., bytes], previous: dict[str, bytes],
+    prior_unit: bytes, dependency: Path,
+) -> tuple[Path, dict[str, bytes], bytes]:
+    baseline, commit = plan["baseline_commit"], plan["source_commit"]
+    repeated = "prior_successor_main" in plan
+    files = _exit_source_closure(commit, git_bytes)
     _need(files[_LOCK] == previous[_LOCK], "SUCCESSOR_DEPENDENCY_LOCK")
     template_path = "operations/systemd/cripta-universal-exit-consumer.service"
     template = git_bytes("show", baseline + ":" + template_path)
@@ -168,7 +240,17 @@ def successor_source_plan(
         "prior_manifest_sha256": plan["prior_manifest_sha256"],
         "prior_binding_main": plan["prior_binding_main"],
         "prior_binding_request_sha256": plan["prior_binding_request_sha256"],
+        **({key: plan[key] for key in (
+            "prior_successor_main", "prior_successor_request_sha256",
+        )} if repeated else {}),
         "source_compatibility_commit": prior_plan["source_compatibility_commit"],
+        **({"preinitial_market": {
+            "observation_sha256": plan["preinitial_market_observation_sha256"],
+            "market_source_commit": plan["preinitial_market_source_commit"],
+            "market_artifact_digest": plan["preinitial_market_artifact_digest"],
+            "market_dependency_digest": plan["preinitial_market_dependency_digest"],
+            "catalogue_sha256": dep.digest(files["src/bybit_workbench/p90_component_contracts.py"]),
+        }} if "preinitial_market_observation_sha256" in plan else {}),
         "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
         "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
     })

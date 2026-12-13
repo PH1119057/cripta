@@ -22,6 +22,10 @@ from bybit_workbench.universal_entry.p90l90_real_account_routes import (
     read_p90_real_account_routes,
 )
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
+from bybit_workbench.p90_exit_source_identity import (
+    ExitSourceResolver,
+    ExitSourceUse,
+)
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     inspect_real_source_identity,
 )
@@ -227,6 +231,7 @@ def run_p90_persistent_trail_once(
     *,
     loaded_commit: str,
     now: datetime | None = None,
+    source_resolver: ExitSourceResolver | None = None,
 ) -> str:
     """One current-position recovery attempt, never a REST POST or an ARM."""
     row = _candidate(connection)
@@ -275,11 +280,14 @@ def run_p90_persistent_trail_once(
                     WHERE status='ACTIVE'"""
             ).fetchall()
             _require(len(epoch_rows) == 1, "SOURCE_EPOCH_UNVERIFIED")
-            identity = inspect_real_source_identity(
-                db,
-                epoch_id=str(epoch_rows[0][0]),
-                loaded_commit=loaded_commit,
-                bundles=bundles,
+            identity = (
+                inspect_real_source_identity(
+                    db, epoch_id=str(epoch_rows[0][0]), loaded_commit=loaded_commit,
+                    bundles=bundles,
+                ) if source_resolver is None else source_resolver.inspect(
+                    db, epoch_id=str(epoch_rows[0][0]), legacy_cohort=loaded_commit,
+                    bundles=bundles, use=ExitSourceUse.TRAIL_RECOVERY,
+                )
             )
         _require(
             p90_real_exit_no_pending(

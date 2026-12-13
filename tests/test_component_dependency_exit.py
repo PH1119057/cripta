@@ -440,3 +440,173 @@ def test_exit_registry_accepts_only_terminal_exact_successor(tmp_path):
     ):
         with pytest.raises(BackfillBlocked):
             read(rows[:-1] + [{**rows[-1], **patch}])
+
+
+def repeated_successor_fixture():
+    plan, prior, _, files, kwargs = successor_fixture()
+    old_root, sealed, old_unit = ex.successor_source_plan(plan, prior, **kwargs)
+    marker = sealed["COMPONENT_MANIFEST.json"]
+    main, key = "f" * 40, "1" * 64
+    next_plan = {
+        **plan, "baseline_commit": old_root.name, "source_commit": "d" * 40,
+        "prior_successor_main": main, "prior_successor_request_sha256": key,
+        "prior_manifest_sha256": ex.dep.digest(marker),
+        "prior_unit_sha256": ex.dep.digest(old_unit),
+    }
+    effective = {
+        **prior, "source_commit": old_root.name, "manifest_sha256": ex.dep.digest(marker),
+        "source_sha256": ex.dep.digest(files[ex._ENTRY]), "sealed_successor": True,
+        "selected_reviewed_main": main, "selected_request_sha256": key,
+    }
+    next_files = {**files, "src/bybit_workbench/new_contract.py": b"repaired contract"}
+    original_git = kwargs["git_bytes"]
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        if args[0] == "archive" and args[2] == next_plan["source_commit"]:
+            out = io.BytesIO()
+            with tarfile.open(fileobj=out, mode="w") as tar:
+                for name, data in next_files.items():
+                    member = tarfile.TarInfo(name)
+                    member.size = len(data)
+                    tar.addfile(member, io.BytesIO(data))
+            return out.getvalue()
+        if args[0] == "show":
+            return original_git(
+                "show", plan["source_commit"] +
+                ":operations/systemd/cripta-universal-exit-consumer.service",
+            )
+        return original_git(*args)
+
+    next_kwargs = {
+        **kwargs, "git_bytes": git_bytes, "prior_manifest": marker, "prior_unit": old_unit,
+    }
+    return next_plan, effective, next_kwargs, plan, prior, old_root, sealed, next_files
+
+
+def test_repeat_exit_source_plan_keeps_original_binding_and_immediate_rollback():
+    plan, effective, kwargs, old, _, old_root, _, expected = repeated_successor_fixture()
+    root, files, unit = ex.successor_source_plan(plan, effective, **kwargs)
+    manifest = json.loads(files.pop("COMPONENT_MANIFEST.json"))
+    assert files == expected
+    assert root.name == plan["source_commit"]
+    assert manifest["baseline_commit"] == old_root.name
+    assert manifest["prior_binding_main"] == old["prior_binding_main"]
+    assert manifest["prior_binding_request_sha256"] == old["prior_binding_request_sha256"]
+    assert manifest["prior_successor_request_sha256"] == plan["prior_successor_request_sha256"]
+    assert manifest["prior_manifest_sha256"] == ex.dep.digest(kwargs["prior_manifest"])
+    assert manifest["source_compatibility_commit"] == effective["source_compatibility_commit"]
+    assert manifest["changed_sources"] == ["src/bybit_workbench/new_contract.py"]
+    assert unit.replace(root.name.encode(), old_root.name.encode()) == kwargs["prior_unit"]
+    assert stage._successor_request(ex.dep.canonical(plan)) == plan
+
+
+@pytest.mark.parametrize("fault", ["wrong-main", "wrong-request", "wrong-manifest",
+                                   "wrong-unit", "missing-pair", "wrong-owner"])
+def test_repeat_exit_rejects_foreign_or_incomplete_lineage(fault):
+    plan, effective, kwargs, *_ = repeated_successor_fixture()
+    if fault == "wrong-main":
+        plan["prior_successor_main"] = "e" * 40
+    elif fault == "wrong-request":
+        plan["prior_successor_request_sha256"] = "2" * 64
+    elif fault == "wrong-manifest":
+        plan["prior_manifest_sha256"] = "2" * 64
+    elif fault == "wrong-unit":
+        plan["prior_unit_sha256"] = "2" * 64
+    elif fault == "missing-pair":
+        del plan["prior_successor_main"]
+    elif fault == "wrong-owner":
+        plan["component"] = "GATEWAY"
+    with pytest.raises(RuntimeError):
+        stage._successor_request(ex.dep.canonical(plan))
+        ex.successor_source_plan(plan, effective, **kwargs)
+
+
+def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import component_release_host as host
+
+    plan, _, kwargs, old, original, old_root, sealed, _ = repeated_successor_fixture()
+    key = plan["prior_successor_request_sha256"]
+    journal = tmp_path / ("exit-successor-" + key + ".jsonl")
+    journal.write_bytes(b"historical journal")
+    process = {"pid": 11, "loaded_exit_component_commit": old_root.name}
+    selected = SimpleNamespace(
+        reviewed_main=plan["prior_successor_main"], plan=old, process=process,
+        behavior_verified=False, journal_digest=ex.dep.digest(journal.read_bytes()),
+    )
+    history = Mock()
+    history.exit_successor_selection.return_value = selected
+    history._exit_successor_sealed_evidence.return_value = (
+        ex, original, old_root, sealed, kwargs["prior_unit"],
+    )
+    monkeypatch.setattr(stage, "_load_exit_successor_history", Mock(return_value=history))
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(stage, "_sealed_successor_files", Mock())
+    args = dict(reviewed_main=kwargs["reviewed_main"], git_bytes=kwargs["git_bytes"],
+                state_root=tmp_path, backup_root=tmp_path, dependency=kwargs["dependency"])
+    adapter, effective, predecessor, unit, root, files, candidate = stage._exit_successor_inputs(
+        ex.dep.canonical(plan), **args,
+    )
+    assert adapter is ex and predecessor == old_root and unit == kwargs["prior_unit"]
+    assert effective["selected_process"] == process
+    assert effective["original_binding_plan"] == original
+    assert effective["sealed_files"] == sealed
+    assert effective["source_commit"] == old_root.name and effective["sealed_successor"] is True
+    assert effective["manifest_sha256"] == ex.dep.digest(sealed["COMPONENT_MANIFEST.json"])
+    assert root.name == plan["source_commit"] and files and candidate
+    assert history.exit_successor_selection.call_args.kwargs["observation_only"] is True
+    assert selected.behavior_verified is False
+    history._exit_successor_sealed_evidence.assert_called_once()
+    stage._verify_exit_predecessor(
+        adapter, effective, predecessor, kwargs["dependency"], kwargs["git_bytes"],
+        kwargs["reviewed_main"], tmp_path,
+    )
+    journal.write_bytes(b"changed historical journal")
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_JOURNAL_DRIFT"):
+        stage._verify_exit_predecessor(
+            adapter, effective, predecessor, kwargs["dependency"], kwargs["git_bytes"],
+            kwargs["reviewed_main"], tmp_path,
+        )
+
+
+def test_historical_repeat_exit_reconstructs_same_bytes_without_old_physical_tree():
+    plan, effective, kwargs, _, original, _, _, _ = repeated_successor_fixture()
+    expected = ex.successor_source_plan(plan, effective, **kwargs)
+    historical = {k: v for k, v in kwargs.items() if k != "prior_manifest"}
+    assert ex.historical_successor_source_plan(plan, original, **historical) == expected
+    with pytest.raises(RuntimeError, match="SUCCESSOR_HISTORICAL_IDENTITY"):
+        ex.historical_successor_source_plan(
+            {**plan, "prior_unit_sha256": "0" * 64}, original, **historical,
+        )
+
+
+def test_preinitial_market_request_is_exit_only_and_pinned_to_manifest():
+    plan, effective, kwargs, _, _, _, _, next_files = repeated_successor_fixture()
+    catalogue = b"reviewed catalogue"
+    next_files["src/bybit_workbench/p90_component_contracts.py"] = catalogue
+    pins = {
+        "preinitial_market_observation_sha256": "3" * 64,
+        "preinitial_market_source_commit": "4" * 40,
+        "preinitial_market_artifact_digest": "5" * 64,
+        "preinitial_market_dependency_digest": "6" * 64,
+    }
+    request = {**plan, **pins}
+    assert stage._successor_request(ex.dep.canonical(request)) == request
+    _, files, _ = ex.successor_source_plan(request, effective, **kwargs)
+    proof = json.loads(files["COMPONENT_MANIFEST.json"])["preinitial_market"]
+    assert proof == {
+        "observation_sha256": pins["preinitial_market_observation_sha256"],
+        "market_source_commit": pins["preinitial_market_source_commit"],
+        "market_artifact_digest": pins["preinitial_market_artifact_digest"],
+        "market_dependency_digest": pins["preinitial_market_dependency_digest"],
+        "catalogue_sha256": ex.dep.digest(catalogue),
+    }
+    for fault in ({**request, "component": "GATEWAY"},
+                  {k: v for k, v in request.items() if k not in (
+                      "preinitial_market_source_commit",
+                  )}, {**request, "preinitial_market_artifact_digest": "bad"}):
+        with pytest.raises(RuntimeError):
+            stage._successor_request(ex.dep.canonical(fault))

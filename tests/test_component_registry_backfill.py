@@ -1418,3 +1418,230 @@ def test_complete_shadow_result_has_no_activation_plan(monkeypatch):
             reviewed_lanes=evidence.reviewed_lanes, legacy=evidence.legacy,
         )
     assert len(calls) == 1
+
+
+
+def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import component_dependency_prepare as stage
+
+    main, next_main = "a" * 40, "b" * 40
+    original, current, failed, dependency = "c" * 40, "d" * 40, "e" * 40, "f" * 64
+    forward_raw, rollback_raw = b"first-select", b"second-select"
+    forward_prepared, rollback_prepared = b"first-prepare", b"second-prepare"
+    forward_key, rollback_key = backfill.digest(forward_raw), backfill.digest(rollback_raw)
+    binding = {"prior_binding_main": "1" * 40, "prior_binding_request_sha256": "2" * 64}
+    first_plan = {"component": "EXIT", "baseline_commit": original, "source_commit": current,
+                  "dependency_digest": dependency, **binding}
+    second_plan = {**first_plan, "baseline_commit": current, "source_commit": failed,
+                   "prior_successor_main": main, "prior_successor_request_sha256": forward_key}
+    plans = {forward_prepared: first_plan, rollback_prepared: second_plan}
+    preparations = {forward_raw: forward_prepared, rollback_raw: rollback_prepared}
+    monkeypatch.setattr(stage, "_selected_successor_preparation",
+                        Mock(side_effect=lambda raw, **kw: ({}, preparations[raw])))
+    monkeypatch.setattr(stage, "_successor_request", Mock(side_effect=plans.__getitem__))
+    monkeypatch.setattr(backfill, "_protected_read", lambda path, *a, **kw: path.read_bytes())
+    monkeypatch.setattr(backfill, "_inventory_history_paths",
+                        lambda root, pattern: sorted(root.glob(pattern)))
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        return {main: forward_raw, next_main: rollback_raw}[args[1].split(":")[0]]
+
+    at = "2026-12-11T12:00:00+00:00"
+
+    def process(pid, commit):
+        return {"pid": pid, "pid_start_ticks": str(pid * 10), "n_restarts": 0,
+                "loaded_exit_component_commit": commit, "expected_dependency_digest": dependency}
+
+    def terminal(phase, identity, accepted):
+        evidence = {"pid": identity["pid"], "process": identity,
+                    "runtime_behavior_verified": accepted,
+                    "samples": 3, "seconds": 31, "financial_readiness":
+                    "NOT_CHECKED_HERE" if accepted else "NOT_VERIFIED"}
+        if accepted:
+            evidence["real_position_exit"] = "NOT_EXERCISED"
+        else:
+            evidence["reason"] = "SCOPED_BEHAVIOR_UNVERIFIED"
+        return {"phase": phase, "at": at, "source_commit": identity["loaded_exit_component_commit"],
+                "dependency_digest": dependency, "neighbors_unchanged": True,
+                "trading_effect": "NONE",
+                "runtime_behavior_verified": accepted, "evidence": evidence}
+
+    def save(key, events):
+        path = tmp_path / ("exit-successor-" + key + ".jsonl")
+        raw = b"".join(backfill._canonical(row) + b"\n" for row in events)
+        path.write_bytes(raw)
+        return raw
+
+    selected = process(200, current)
+    attempted = process(300, failed)
+    restored = process(400, current)
+    forward_backup = tmp_path / ("exit-successor-" + forward_key)
+    forward_header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+                      "request_sha256": forward_key, "manifest_sha256": "3" * 64,
+                      "prior_pid": 100, "prepare_request_sha256": backfill.digest(forward_prepared),
+                      "backup": str(forward_backup)}
+    forward = [forward_header, *({"phase": "SUCCESSOR_" + phase, "at": at} for phase in (
+        "STOP_INTENT", "BINDING_INTENT", "RELOAD_INTENT", "START_INTENT",
+    )), terminal("COMPONENT_RUNTIME_ACCEPTED", selected, True)]
+    save(forward_key, forward)
+
+    backup = tmp_path / ("exit-successor-" + rollback_key)
+    backup.mkdir()
+    prior, unit, manifest, receipt = b"prior", b"candidate", b"manifest", b"receipt"
+    reference = {"mode": "COMPONENT_IMMUTABLE_REFERENCE", "db_scope": "NONE"}
+    proof = {"prior_identity": selected, "prior_commit": current, "boot_id": "fixture",
+             "manager_policy": {"UnitFileState": "enabled"}, "neighbors": {"pid": 500},
+             "backup": reference, "binding_sha256": {name: backfill.digest(data) for name, data in {
+                 "prior.service": prior, "candidate.service": unit,
+                 "manifest.json": manifest, "preparation.json": receipt,
+             }.items()}}
+    checkpoint = backfill._canonical(proof)
+    for name, value in (("checkpoint.json", checkpoint),
+                        ("backup.json", backfill._canonical(reference)),
+                        ("neighbors.json", backfill._canonical(proof["neighbors"]))):
+        (backup / name).write_bytes(value)
+    header = {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": next_main,
+              "request_sha256": rollback_key, "manifest_sha256": backfill.digest(manifest),
+              "prior_pid": 200, "prepare_request_sha256": backfill.digest(rollback_prepared),
+              "backup": str(backup), "exit_early_protocol": 1,
+              "checkpoint_sha256": backfill.digest(checkpoint)}
+    rows = [header, *({"phase": "SUCCESSOR_" + step, "at": at}
+                      for step in stage._EXIT_WINDOW_STEPS)]
+    rows[1]["snapshot"] = {"process": selected, "binding_sha256": backfill.digest(prior)}
+    rows[-1]["process"] = attempted
+    snapshot = {"process": attempted, "binding_sha256": backfill.digest(unit)}
+    rows.append({"phase": "SUCCESSOR_FORWARD_FAILED", "at": at, "rollback_snapshot": snapshot})
+    reverse = [{"phase": "SUCCESSOR_ROLLBACK_" + step, "at": at}
+               for step in stage._EXIT_WINDOW_STEPS]
+    reverse[0]["snapshot"] = snapshot
+    reverse[-1]["process"] = restored
+    rows.extend(reverse)
+    rows.append(terminal("SUCCESSOR_ROLLBACK_VERIFIED", restored, True))
+
+    def select(events, *, observation_only=False):
+        save(rollback_key, events)
+        return backfill._exit_successor_history(
+            stage, tmp_path, tmp_path, (current, dependency), next_main, git_bytes,
+            process_identity=(400, "4000"), observation_only=observation_only,
+        )
+
+    def verify(item):
+        backfill._verify_exit_early_checkpoint(
+            stage, item, tmp_path, prior=prior, unit=unit, manifest=manifest, receipt=receipt,
+            rollback_reference=reference,
+        )
+
+    accepted = select(rows)
+    assert accepted is not None and accepted.behavior_verified
+    assert accepted.request_digest == rollback_key and accepted.plan == first_plan
+    assert accepted.process == restored
+    assert accepted.artifact_selection.process == selected
+    verify(accepted)
+    pending = [*rows[:-1], terminal("SUCCESSOR_ROLLBACK_BEHAVIOR_PENDING", restored, False)]
+    with pytest.raises(backfill.BackfillBlocked, match="PENDING_BEHAVIOR"):
+        select(pending)
+    observed = select(pending, observation_only=True)
+    assert observed is not None and not observed.behavior_verified
+    verify(observed)
+    with pytest.raises(backfill.BackfillBlocked, match="HISTORY_PROCESS"):
+        select([*rows[:-1], terminal("SUCCESSOR_ROLLBACK_VERIFIED", process(401, current), True)])
+    changed = [*rows[:-2], {**rows[-2], "process": process(401, current)}, rows[-1]]
+    with pytest.raises(RuntimeError, match="EVIDENCE_DRIFT"):
+        verify(select(changed))
+    accepted = select(rows)
+    (backup / "checkpoint.json").write_bytes(b"{}")
+    with pytest.raises(backfill.BackfillBlocked, match="CHECKPOINT_HASH"):
+        verify(accepted)
+
+
+def _exit_preinitial_fixture():
+    from copy import deepcopy
+
+    provider = {"component": "MARKET_SOURCE", "source_commit": "a" * 40,
+                "artifact_digest": "b" * 64, "dependency_digest": "c" * 64}
+    owner = {"component": "EXIT", "source_commit": "d" * 40,
+             "artifact_digest": "e" * 64, "dependency_digest": "f" * 64}
+    inventory = [owner, provider, *({"component": "OTHER_" + str(i)} for i in range(21))]
+    physical = backfill.digest(backfill._canonical(inventory))
+    plan = {"source_commit": "1" * 40, "baseline_commit": owner["source_commit"],
+            "dependency_digest": owner["dependency_digest"],
+            "preinitial_market_source_commit": provider["source_commit"],
+            "preinitial_market_artifact_digest": provider["artifact_digest"],
+            "preinitial_market_dependency_digest": provider["dependency_digest"]}
+    groups = {}
+    for lane, (group, contract) in backfill._EXIT_PREINITIAL_LANES.items():
+        value = groups.setdefault(group, {
+            "state": "OBSERVED", "evidence_scope": "CURRENT_INSTALLED", "evidence": [],
+        })
+        row = {"consumer": "EXIT", "lane": lane, "contract_id": contract,
+               "consumer_release": backfill._observed_release(owner),
+               "provider_release": backfill._observed_release(provider),
+               "activation_authority": False, "trading_effect": "NONE"}
+        if group == "market":
+            row.update(evidence_kind="R08_R10_EXACT_INPUT_SHADOW",
+                       results=[{"data_available": True}])
+        else:
+            row.update(evidence_kind="REMAINING_ENDPOINT_CONTRACT_SHADOW",
+                       endpoint_attestation="VERIFIED_CONTRACT_ONLY",
+                       synthetic_replay="PASS_SYNTHETIC", inventory_sha256=physical,
+                       consumer_sources={"src/reader.py": backfill.digest(b"exact reader")})
+        value["evidence"].append(row)
+    body = {"schema_version": 1, "state": "PREINITIAL_EVIDENCE_OBSERVED",
+            "reviewed_main": "2" * 40, "physical_inventory": inventory,
+            "inventory_sha256": physical, "activation_authority": False,
+            "registry_written": False, "runtime_behavior_verified": False,
+            "full_shadow_verified": False, "groups": groups}
+
+    def verify(value, *, git_bytes=lambda *args: b"exact reader", changed=None):
+        raw = backfill._canonical(value)
+        pinned = {**plan, "preinitial_market_observation_sha256": backfill.digest(raw)}
+        return backfill._exit_preinitial_observation(
+            raw, {**pinned, **(changed or {})}, "3" * 40, git_bytes,
+        )
+
+    return deepcopy(body), provider, plan, verify
+
+
+def test_exit_preinitial_observation_is_exact_and_not_registry_authority():
+    body, provider, _, verify = _exit_preinitial_fixture()
+    assert verify(body) == provider
+    for change in ("activation_authority", "registry_written", "full_shadow_verified"):
+        with pytest.raises(backfill.BackfillBlocked, match="RECEIPT_SCOPE"):
+            verify({**body, change: True})
+    with pytest.raises(backfill.BackfillBlocked, match="RECEIPT_HASH"):
+        verify(body, changed={"preinitial_market_observation_sha256": "0" * 64})
+    with pytest.raises(backfill.BackfillBlocked, match="RELEASE_DRIFT"):
+        verify(body, changed={"preinitial_market_source_commit": "0" * 40})
+
+
+@pytest.mark.parametrize("fault", ["missing-lane", "foreign-provider", "no-positive", "reader"])
+def test_exit_preinitial_observation_rejects_missing_or_changed_contract(fault):
+    body, _, _, verify = _exit_preinitial_fixture()
+    if fault == "missing-lane":
+        body["groups"]["market"]["evidence"].pop()
+    elif fault == "foreign-provider":
+        body["groups"]["market"]["evidence"][0]["provider_release"]["source_commit"] = "0" * 40
+    elif fault == "no-positive":
+        body["groups"]["market"]["evidence"][0]["results"] = [{"data_available": False}]
+    else:
+        body["groups"]["remaining_live"]["evidence"][0]["consumer_sources"]["src/reader.py"] = (
+            "0" * 64
+        )
+    with pytest.raises(backfill.BackfillBlocked, match="EXIT_PREINITIAL_"):
+        verify(body)
+
+
+def test_exit_preinitial_observation_rejects_changed_catalogue():
+    body, _, plan, verify = _exit_preinitial_fixture()
+
+    def git_bytes(*args):
+        if args[0] == "show" and args[1] == plan["source_commit"] + ":" + backfill._EXIT_CATALOGUE:
+            return b"changed catalogue"
+        return b"exact reader"
+
+    with pytest.raises(backfill.BackfillBlocked, match="CATALOGUE_DRIFT"):
+        verify(body, git_bytes=git_bytes)

@@ -2652,6 +2652,19 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     )
     if special:
         fields.update(prior_binding_main=40, prior_binding_request_sha256=64)
+    prior_successor = {"prior_successor_main", "prior_successor_request_sha256"}
+    if isinstance(row, dict) and prior_successor & row.keys():
+        _need(row.get("component") == "EXIT" and prior_successor <= row.keys(),
+              "SUCCESSOR_PRIOR_SUCCESSOR_SCOPE")
+        fields.update(prior_successor_main=40, prior_successor_request_sha256=64)
+    market = {"preinitial_market_observation_sha256": 64,
+              "preinitial_market_source_commit": 40,
+              "preinitial_market_artifact_digest": 64,
+              "preinitial_market_dependency_digest": 64}
+    if isinstance(row, dict) and market.keys() & row.keys():
+        _need(row.get("component") == "EXIT" and market.keys() <= row.keys()
+              and prior_successor <= row.keys(), "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
+        fields.update(market)
     mode = {"observer_successor_mode"} if isinstance(row, dict) and (
         "observer_successor_mode" in row
     ) else set()
@@ -3226,6 +3239,83 @@ def _persist_successor_preparation(
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
 
 
+def _load_exit_successor_history(
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+) -> Any:
+    """Load the same fixed read-only journal verifier in the locked closure."""
+    from component_release_host import _component_closure_matches, _protected, _write
+
+    closure = Path(__file__).resolve().parent
+    _need(_component_closure_matches(closure, state_root), "SUCCESSOR_EXIT_HISTORY_CLOSURE")
+    _protected(closure, directory=True)
+    name = "component_registry_backfill"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024 * 1024, "SUCCESSOR_EXIT_HISTORY_BOUNDS")
+    if path.exists():
+        _protected(path)
+        _need(path.read_bytes() == data, "SUCCESSOR_EXIT_HISTORY_DRIFT")
+    else:
+        _need(name not in sys.modules, "SUCCESSOR_EXIT_HISTORY_PREEXISTING")
+        compile(data, name, "exec")
+        _write(path, data, 0, 0o400)
+    module = importlib.import_module(name)
+    _need(Path(module.__file__).resolve() == path, "SUCCESSOR_EXIT_HISTORY_IDENTITY")
+    return module
+
+
+def _load_exit_market_replay_sources(
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+) -> Any:
+    """Load fixed candidate replay dispatcher in the locked closure."""
+    from component_release_host import _component_closure_matches, _protected, _write
+
+    closure = Path(__file__).resolve().parent
+    _need(_component_closure_matches(closure, state_root), "SUCCESSOR_EXIT_HISTORY_CLOSURE")
+    _protected(closure, directory=True)
+    name = "component_registry_remaining_sources"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024 * 1024, "SUCCESSOR_EXIT_HISTORY_BOUNDS")
+    if path.exists():
+        _protected(path)
+        _need(path.read_bytes() == data, "SUCCESSOR_EXIT_HISTORY_DRIFT")
+    else:
+        _need(name not in sys.modules, "SUCCESSOR_EXIT_HISTORY_PREEXISTING")
+        compile(data, name, "exec")
+        _write(path, data, 0, 0o400)
+    module = importlib.import_module(name)
+    _need(Path(module.__file__).resolve() == path, "SUCCESSOR_EXIT_HISTORY_IDENTITY")
+    return module
+
+
+def _verify_exit_predecessor(
+    adapter: Any, prior_plan: dict[str, Any], root: Path, dependency: Path,
+    git_bytes: Callable[..., bytes], reviewed_main: str, state_root: Path,
+) -> None:
+    from component_release_host import _protected, _read_evidence
+
+    if prior_plan.get("sealed_successor") is not True:
+        adapter.verify_artifact(prior_plan, root, dependency, git_bytes, reviewed_main)
+        return
+    _need(root == _COMPONENTS / "exit" / "releases" / prior_plan["source_commit"]
+          and dependency.name == prior_plan["dependency_digest"],
+          "SUCCESSOR_EXIT_PRIOR_SEALED_IDENTITY")
+    files = prior_plan["sealed_files"]
+    _need(dep.digest(files["COMPONENT_MANIFEST.json"]) == prior_plan["manifest_sha256"],
+          "SUCCESSOR_EXIT_PRIOR_SEALED_MANIFEST")
+    _sealed_successor_files(root, files)
+    pins = prior_plan.get("selected_lineage_journals", {
+        prior_plan["selected_request_sha256"]: prior_plan["selected_journal_sha256"],
+    })
+    for key, checksum in pins.items():
+        path = state_root / ("exit-successor-" + key + ".jsonl")
+        info = _protected(path)
+        _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
+        _need(dep.digest(_read_evidence(path, 1024 * 1024, expected=info))
+              == checksum, "SUCCESSOR_EXIT_PRIOR_JOURNAL_DRIFT")
+
+
 def _exit_successor_inputs(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, dependency: Path,
@@ -3235,6 +3325,57 @@ def _exit_successor_inputs(
 
     plan = _successor_request(raw)
     _need(plan["component"] == "EXIT", "SUCCESSOR_EXIT_SCOPE")
+    if "prior_successor_main" in plan:
+        # Only an exact, durably selected successor may be a predecessor.
+        # Pending behavior is a repair/rollback input, never registry acceptance.
+        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+        key = plan["prior_successor_request_sha256"]
+        path = state_root / ("exit-successor-" + key + ".jsonl")
+        info = _protected(path)
+        _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
+        body = _read_evidence(path, 1024 * 1024, expected=info)
+        selected = history.exit_successor_selection(
+            sys.modules[__name__], key, body,
+            expected=(plan["baseline_commit"], plan["dependency_digest"]),
+            reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
+            observation_only=True, state_root=state_root,
+        )
+        _need(selected.reviewed_main == plan["prior_successor_main"]
+              and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
+              and selected.plan["prior_binding_request_sha256"]
+              == plan["prior_binding_request_sha256"], "SUCCESSOR_EXIT_PRIOR_LINEAGE")
+        adapter, ancestor, old_root, old_files, prior_unit = (
+            history._exit_successor_sealed_evidence(
+                sys.modules[__name__], dependency, selected, state_root,
+                backup_root, reviewed_main, git_bytes,
+            )
+        )
+        marker = old_files["COMPONENT_MANIFEST.json"]
+        _need(old_root.name == plan["baseline_commit"]
+              and dep.digest(marker) == plan["prior_manifest_sha256"]
+              and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+              "SUCCESSOR_EXIT_PRIOR_PINS")
+        lineage_pins = {key: selected.journal_digest}
+        ancestor_selection = getattr(selected, "artifact_selection", None)
+        while ancestor_selection is not None:
+            lineage_pins[ancestor_selection.request_digest] = ancestor_selection.journal_digest
+            ancestor_selection = ancestor_selection.artifact_selection
+        prior_plan = {
+            **ancestor, "source_commit": old_root.name,
+            "selected_lineage_journals": lineage_pins,
+            "source_sha256": json.loads(marker)["source_sha256"],
+            "manifest_sha256": dep.digest(marker), "sealed_successor": True,
+            "original_binding_plan": ancestor.get("original_binding_plan", ancestor),
+            "sealed_files": old_files, "selected_process": selected.process,
+            "selected_journal_sha256": selected.journal_digest,
+            "selected_request_sha256": key, "selected_reviewed_main": selected.reviewed_main,
+        }
+        root, files, unit = adapter.successor_source_plan(
+            plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            prior_manifest=marker, prior_unit=prior_unit, dependency=dependency,
+        )
+        return adapter, prior_plan, old_root, prior_unit, root, files, unit
+
     old_main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
     git_bytes("merge-base", "--is-ancestor", old_main, reviewed_main)
     matches = tuple(child for child in _binding_members(git_bytes("show", old_main + ":" + _REQUEST))
@@ -3309,8 +3450,17 @@ def _prepare_exit_successor_locked(
     pid = int(initial["MainPID"])
     loaded = adapter.loaded(prior_plan, dependency, new=True,
                             expected_restarts=int(initial["NRestarts"]))
-    _need(int(str(loaded["pid"])) == pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    _need(int(str(loaded["pid"])) == pid
+          and loaded == prior_plan.get("selected_process", loaded), "SUCCESSOR_EXIT_PRIOR_PID")
+    plan = _successor_request(raw)
     _stage_sealed_successor_files(root, files)
+    if "preinitial_market_observation_sha256" in plan:
+        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+        history.verify_exit_preinitial_market(
+            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root, source_check=source_check,
+            candidate_root=root, candidate_dependency=dependency,
+        )
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     source_check()
     _need(_binding_unit(_EXIT_OWNER) == initial
@@ -4099,8 +4249,13 @@ def _activate_exit_successor_locked(
         "mode": "COMPONENT_IMMUTABLE_REFERENCE", "component": "EXIT",
         "prior_commit": old_root.name, "prior_root": str(old_root),
         "prior_manifest_sha256": prior_plan["manifest_sha256"],
-        "prior_payload_sha256": prior_plan["payload_sha256"],
-        "prior_archive_sha256": prior_plan["archive_sha256"],
+        **({
+            "prior_successor_request_sha256": prior_plan["selected_request_sha256"],
+            "prior_successor_journal_sha256": prior_plan["selected_journal_sha256"],
+        } if prior_plan.get("sealed_successor") is True else {
+            "prior_payload_sha256": prior_plan["payload_sha256"],
+            "prior_archive_sha256": prior_plan["archive_sha256"],
+        }),
         "prior_unit_sha256": dep.digest(prior),
         "dependency_digest": dependency.name,
         "dependency_lock_sha256": prior_plan["dependency_lock_sha256"],
@@ -4110,7 +4265,9 @@ def _activate_exit_successor_locked(
     def local_rollback() -> dict[str, Any]:
         _need(_verify_binding_dependency(state_root, dependency.name) == dependency,
               "SUCCESSOR_EXIT_ROLLBACK_DEPENDENCY")
-        adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+        _verify_exit_predecessor(
+            adapter, prior_plan, old_root, dependency, git_bytes, reviewed_main, state_root,
+        )
         return reference
 
     def neighbors() -> dict[str, Any]:
@@ -4219,7 +4376,9 @@ def _activate_exit_successor_locked(
                 _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
                       and (backup / name).read_bytes() == data, "SUCCESSOR_EXIT_CHECKPOINT_DRIFT")
             _sealed_successor_files(root, files)
-            adapter.verify_artifact(prior_plan, old_root, dependency, git_bytes, reviewed_main)
+            _verify_exit_predecessor(
+                adapter, prior_plan, old_root, dependency, git_bytes, reviewed_main, state_root,
+            )
             check_neighbors()
 
         def running(new: bool) -> dict[str, Any]:
@@ -4400,12 +4559,22 @@ def _activate_exit_successor_locked(
                runtime_behavior_verified=False)
         return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
 
+    plan = _successor_request(prepared)
+    if "preinitial_market_observation_sha256" in plan:
+        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+        history.verify_exit_preinitial_market(
+            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root, source_check=source_check,
+            candidate_root=root, candidate_dependency=dependency,
+        )
     initial = _binding_unit(owner)
     _need(int(initial["MainPID"]) == receipt_pid
           and _unit_file(owner.unit_path) == prior, "SUCCESSOR_EXIT_PRIOR_DRIFT")
     prior_identity = adapter.loaded(prior_plan, dependency, new=True,
                                     expected_restarts=int(initial["NRestarts"]))
-    _need(prior_identity["pid"] == receipt_pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    _need(prior_identity["pid"] == receipt_pid
+          and prior_identity == prior_plan.get("selected_process", prior_identity),
+          "SUCCESSOR_EXIT_PRIOR_PID")
     adapter.sample(prior_plan, adapter.read_status(), started=time.time() - 30, previous=0)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     fresh = local_rollback()

@@ -45,6 +45,11 @@ from bybit_workbench.universal_entry.p90l90_real_contract_v3 import (
     ALLOWED_SYMBOLS,
     VERSION,
 )
+from bybit_workbench.p90_exit_source_identity import (
+    ExitSourceResolver,
+    ExitSourceUse,
+    DirectedExitSourceIdentity,
+)
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     P90RealSourceIdentity,
     inspect_real_source_identity,
@@ -114,7 +119,7 @@ class P90R06ExitBlocked(RuntimeError):
 class _RuntimeScope:
     bundles: tuple[object, ...]
     routes: P90RealAccountRoutes
-    identity: P90RealSourceIdentity
+    identity: P90RealSourceIdentity | DirectedExitSourceIdentity
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +246,7 @@ def _runtime_scope(
     *,
     loaded_commit: str,
     now: datetime,
+    source_resolver: ExitSourceResolver | None = None,
 ) -> _RuntimeScope:
     if (
         len(loaded_commit) != 40
@@ -267,11 +273,14 @@ def _runtime_scope(
                 ORDER BY created_at DESC"""
         ).fetchall()
         _need(len(epochs) == 1, "P90_R06_EXIT_SOURCE_EPOCH_NOT_EXACT")
-        identity = inspect_real_source_identity(
-            evidence_db,
-            epoch_id=str(epochs[0][0]),
-            loaded_commit=loaded_commit,
-            bundles=bundles,
+        identity = (
+            inspect_real_source_identity(
+                evidence_db, epoch_id=str(epochs[0][0]), loaded_commit=loaded_commit,
+                bundles=bundles,
+            ) if source_resolver is None else source_resolver.inspect(
+                evidence_db, epoch_id=str(epochs[0][0]), legacy_cohort=loaded_commit,
+                bundles=bundles, use=ExitSourceUse.CONTINUOUS,
+            )
         )
         routes = read_p90_real_account_routes(
             evidence_db,
@@ -1219,10 +1228,12 @@ def run_p90_r06_exit_once(
     *,
     loaded_commit: str,
     now: datetime | None = None,
+    source_resolver: ExitSourceResolver | None = None,
 ) -> str:
     """One bounded R06 Exit cycle. No public network and no direct Exchange write."""
     current = (now or datetime.now(UTC)).astimezone(UTC)
-    scope = _runtime_scope(connection, loaded_commit=loaded_commit, now=current)
+    scope = _runtime_scope(connection, loaded_commit=loaded_commit, now=current,
+                           source_resolver=source_resolver)
     positions = _open_positions(connection, scope=scope)
     if not positions:
         _flat_source_ready(source_connection, scope=scope, now=current)

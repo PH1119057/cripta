@@ -74,3 +74,39 @@ def test_child_result_is_bound_and_cannot_claim_activation():
         sources.require_synthetic_replay(({**rows[0], "activation_authority": True}, *rows[1:]))
     with pytest.raises(sources.RemainingSourceBlocked, match="ATTESTATION_MISSING"):
         sources.require_endpoint_attestation(sources.remaining_lanes())
+
+
+
+@pytest.mark.parametrize("old_endpoint", ["EXIT", "MARKET_SOURCE"])
+def test_mixed_version_postfill_wire_and_strict_native_reader(old_endpoint):
+    data = _data()
+    ipc = (ROOT / "tests/fixtures/p90_private_ipc_legacy.py.txt").read_bytes()
+    data[old_endpoint, sources.EXIT_LIB + "p90l90_real_private_ipc.py"] = ipc
+    expected = {"postfill-source": "PASS_SYNTHETIC", "native-mfe-closed5m": "PASS_SYNTHETIC"}
+    assert replay.replay_exit_market(data) == expected
+    actual = replay.replay(data)
+    assert {key: actual[key] for key in expected} == expected
+
+
+def test_candidate_replay_rejects_broken_provider_wire():
+    data = _data()
+    key = ("MARKET_SOURCE", sources.EXIT_LIB + "p90l90_real_private_ipc.py")
+    data[key] += b"\ndef _frame(value):\n    return b'invalid'\n"
+    with pytest.raises(RuntimeError):
+        replay.replay_exit_market(data)
+
+
+
+def test_candidate_replay_request_is_two_lanes_only():
+    data = {key: raw for key, raw in _data().items()
+            if key in sources.exit_market_source_pairs()}
+    raw = sources._replay_request(data, b"probe", 107, "1" * 32, exit_market=True)
+    outcomes = {"postfill-source": "PASS_SYNTHETIC", "native-mfe-closed5m": "PASS_SYNTHETIC"}
+    result = {"schema": 1, "uid": 107, "request_sha256": hashlib.sha256(raw).hexdigest(),
+              "replay": outcomes}
+    reply = SimpleNamespace(returncode=0, stdout=sources._canonical(result))
+    assert sources._replay_result(reply, raw, 107, exit_market=True) == outcomes
+    with pytest.raises(sources.RemainingSourceBlocked, match="CHILD_SCOPE"):
+        sources._replay_result(reply, raw, 107)
+    with pytest.raises(sources.RemainingSourceBlocked, match="REQUEST_SCOPE"):
+        sources._replay_request(_data(), b"probe", 107, "1" * 32, exit_market=True)
