@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.39 · 2026-12-12
+**Версия:** 2.40 · 2026-12-13
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -2622,6 +2622,8 @@ Discovery в порядке:
 
 ## 50.5 Permanent bounded Release Controller — OWNER DECISION 2026-10-30 / 2026-11-03; revised 2026-11-09 (#470)
 
+**OWNER DECISION 2026-12-13:** §50.7.3 separates verified artifact publication from operational release execution. The exact-latest-main selector and its per-operation CI loop below describe the existing transitional rail until the replacement is installed and accepted for the applicable scope. Preserve the no-argument privileged entrypoint, authenticated deliberate invocation, required CI provenance, actor, lock, backup, rollback and financial boundaries.
+
 Permanent controller is the single approved no-argument management rail for an exact verified Git-first deployment. It does not give financial authorization, trading/Exchange permissions, LIVE or OWNER ARM. It must never start automatically as a side effect of CI, a new main commit or source mirror sync.
 
 **OWNER DECISION 2026-11-09:** Ordinary production code release must NOT require a second per-commit owner-authored GitHub Issue #291 comment/nonce/expiry. The deliberate authenticated management action via the existing scoped SentinelX rail is the deployment trigger; the controller independently validates the published artifact and environment. This replaces the earlier per-request GitHub comment requirement only for release operations. It does not remove or weaken financial approval or exchange-related safety gates.
@@ -2681,7 +2683,7 @@ This is an **owner-approved exact #642 P90_MINIMAL recovery path**. It does not 
 
 ## 50.6 Independent component release method — OWNER DECISION 2026-11-18 (#849)
 
-ARCH §50.1 is the single architecture authority. The previous `EXACT_VERIFIED_SOURCE_RELEASE` / global `runtime/current`/single `.venv`/common `managed_services` lifecycle is a **legacy transitional implementation**, not the default target for independently owned processes. A full release remains available only when a shared dependency/ABI/schema upgrade is **proved** to need a coordinated cutover; component-only changes do not acquire authority to mutate other owners by being merged into `main`.
+ARCH §50.1 is the single architecture authority. For the owner-approved release execution redesign see ARCH §50.1.2 and DEV §50.7.3; existing component-local safety and migration requirements remain mandatory. The previous `EXACT_VERIFIED_SOURCE_RELEASE` / global `runtime/current`/single `.venv`/common `managed_services` lifecycle is a **legacy transitional implementation**, not the default target for independently owned processes. A full release remains available only when a shared dependency/ABI/schema upgrade is **proved** to need a coordinated cutover; component-only changes do not acquire authority to mutate other owners by being merged into `main`.
 
 For each service the deployment planner must publish a reviewed immutable **ComponentReleaseManifest**:
 
@@ -2873,6 +2875,13 @@ decision. Transitional adapter обязан быть минимальным, rev
 включён в generic rail либо удалён; он не создаёт новый постоянный release
 protocol.
 
+**Complete scope once.** До реализации составить единую матрицу обязательных
+сценариев, causal gaps, prerequisites и acceptance критериев текущей задачи.
+Не открывать новую задачу или повторять полный аудит при каждом исправлении.
+Использовать targeted + impacted regressions в цикле разработки; все required
+CI/acceptance gates на exact final candidate обязательны. Не отключать CI и
+не подменять изменившееся evidence прежним PASS. Отчётность — META §17.7.
+
 **Reuse verified evidence.** Exact immutable candidate, CI result, backup и
 compatibility receipt повторно используются, пока не изменились SHA/bytes,
 affected contract, target state или установленный freshness deadline.
@@ -3030,6 +3039,8 @@ claim of a repaired production controller.
 
 ### 50.7.2 Обязательный roadmap независимых компонентов — OWNER DECISION 2026-12-10 (#849 / #865 / #511)
 
+**OWNER DECISION 2026-12-13:** перед дальнейшими selector-only релизами в 2.3 выполнить причинный repair управляющего процесса по §50.7.3. Это возврат к дефекту release rail, а не отмена принятых стадий 0–2.2 или дробление 2.3. После приёмки нового контроллера завершить текущий 2.3 как его E2E canary; 2.4 только после 28/28 PASS.
+
 `CORE_COMPONENT_INDEPENDENCE_20261210` — единый порядок оставшейся CORE
 работы по #849/#865, PR A = #968; зависимая приёмка #511 и последующий PR B.
 Это план исполнения действующих ARCH §50.1–50.1.1 и DEV §50.6.1, §50.7.1,
@@ -3089,12 +3100,166 @@ PR #968, #849, #511 и впоследствии PR B). Сам roadmap и кри�
 канон. Перед каждым substantive проходом по задаче прочитать последний
 подтверждённый checkpoint и exact main/PR/job state по §50.4. Новый чат
 продолжает первый незакрытый подэтап, а не начинает новый PR. До перехода
-доказать acceptance и записать terminal checkpoint. Перед каждым итоговым
-ответом владельцу по этой задаче записать результат прохода в #865 и
-проверить readback; формат META §17.7. Не коммитить канон на каждый progress
-report: это создаёт лишний CI и source drift. Если публикация checkpoint
-не удалась, сообщить exact failure и сохранить доступный WIP, не говорить
-«все результаты внесены» без подтверждения.
+доказать acceptance и записать terminal checkpoint. Записывать и проверять
+readback в #865 при существенном изменении durable state/WIP/job, evidence/gate,
+приёмке или перед прерыванием/передачей; неизменившийся checkpoint использовать
+по ссылке. Разговорный ответ и повтор неизменившегося evidence не требуют
+новой записи. Краткая отчётность и контроль застоя — META §17.7.
+Не коммитить канон на каждый progress report: это создаёт лишний CI и source
+drift. Если обязательная публикация checkpoint не удалась, сообщить exact
+failure и сохранить доступный WIP, не утверждать запись без подтверждения.
+
+
+### 50.7.3 Release Controller: отделение выпуска артефакта от исполнения — OWNER DECISION 2026-12-13 (#849 / #865)
+
+`CORE_RELEASE_CONTROLLER_REDESIGN_20261213` — одна causal CORE repair task
+в существующей цепочке #865; ARCH §50.1.2 задаёт ownership, этот раздел
+владеет operational contract и roadmap. Владелец одобрил все пункты
+предложения 2026-12-13 (Issue #865 / checkpoint 7674265305).
+Причина: исходник `operations/infrastructure/component_release_request.json`
+совмещает reviewed release selection и изменяемую операционную команду;
+`component_release_host.py` и adapters требуют exact selector в reviewed
+main, последующая команда зависит от квитанции предыдущей.
+`.github/workflows/quality.yml` запускает полный Linux CI на push и PR даже
+при изменении только селектора. #1130 и #1131 — фактический пример.
+Это дефект release orchestration, не отказ SentinelX и не отсутствие
+прав на техническое обновление. Не лечить его отключением required CI.
+
+**Разделение authority.**
+
+1. Development/publishing: защищённый GitHub PH1119057/cripta:main остаётся
+   единственным источником reviewed executable source, manifest/policy и
+   provenance. Изменение кода, schema, dependency, release policy или
+   контракта проходит scope, review, required CI и применимые DEV §59.7
+   pre-release tests. Publisher отделён от deploy actor; deploy host не
+   получает GitHub write credential. Immutable component release manifest
+   из §50.6 связывает exact reviewed commit/tree, source/file digests,
+   dependency closure, owner/units, ABI/schema, verified tests и rollback
+   scope. Catalogue — проверяемая проекция published evidence, не второй
+   source authority и не новый runtime registry writer. Нельзя принимать
+   произвольный архив или SHA лишь потому, что он существует в Git.
+2. Operations: одна explicit authenticated management invocation через
+   approved typed SentinelX rail принимает один ограниченный release job
+   с exact immutable approved artifact refs, purpose, affected scope,
+   actual baseline/expected identities, permitted operation sequence и
+   acceptance/rollback policy. Privileged controller сохраняет fixed
+   no-argument entrypoint. Реализация transport/inbox должна связать
+   авторизованный запрос и точные байты/digest с этой invocation; до
+   protected admission входные данные недоверенные. Не считать запись
+   файла, merge, CI, source sync, timer или writable inbox authorization.
+   Job schema closed/versioned, bounds, enum operations, fixed owner
+   mapping, exact protected references, reject unknown fields, arbitrary
+   path/unit/SHA/script/SQL/flags/env, injection, symlink/TOCTOU,
+   substituted/duplicate/stale job, cross-scope authority, replay and
+   revocation. Не создавать generic sudo/shell или новые финансовые
+   capabilities; SECURITY и DEV §13.1/§19.1–19.6 действуют полностью.
+   Exact actor/capability/physical path и rollback проверяются при
+   implementation/migration, а не объявляются установленными в docs.
+3. Execution: one permanent controller and existing verified component
+   adapters; fixed logical operations STATUS, PLAN, PREPARE, DEPLOY,
+   VERIFY, RESUME, ROLLBACK (backup/preflight/compatibility are internal
+   required gates). Read-only observations не дают activation authority.
+   No free-form workflow code. Plan defines finite allowed ordered
+   transitions and typed predecessor receipt references resolved by
+   controller from its protected durable evidence; caller cannot invent
+   evidence or extend admitted plan. Each side effect has durable intent,
+   exact result and readback before next dependent mutation. Hold the
+   existing mutually exclusive release lock for protected transitions,
+   fence the job scope durably across interruption and reconcile actual
+   state before resume. No concurrent publishers of same scope, no
+   indefinite lock waiting for unrelated work. Retry only classified
+   safe transient failures within bounded policy; unknown outcome ->
+   reconciliation, not rerun. Scope-limited rollback restores exact prior
+   code/unit/contract and preserved history, not current market/trading
+   rows; failure is not success. Installed/loaded identity, actual behavior
+   and financial readiness remain separate. Successful PREPARE is its own
+   typed completed operation, not an unsuccessful release or whole-job
+   ACCEPTED; terminal job status and process exit code must have an
+   unambiguous tested mapping.
+
+**Independent main movement and CI.** At admission verify current canonical
+main and protected review/provenance of the pinned artifact and controller
+closure. Pin exact relevant executable bytes, policy, dependency, ABI,
+affected owners, verified baseline and CI evidence; compare changed paths
+(including renames), contracts and revocation at applicable mutation gates.
+An unrelated docs/research/component change does not invalidate unchanged
+evidence or interrupt an admitted job; actual overlap, relevant policy,
+contract/schema/dependency change, revoked/unknown artifact, unknown diff
+or unresolved physical mutation blocks the affected transition pending
+reconciliation and required tests. No implicit latest-version selection
+and no blanket deployment. Preserve reviewed previous artifacts for rollback;
+do not require a new source commit to restore an admitted exact baseline.
+No GitHub write or selector-only PR/CI for prepare, install, observe,
+verify, resume or rollback of already verified artifacts. Existing
+GitHub required scope/quality remain mandatory. Reuse exact verified evidence
+only for the same bytes/closure, policy, target and required checks; do not
+skip required PR/main checks or claim equivalence for changed executable
+scope. CI optimisation for exact tree equivalence, if needed, must be a
+reviewed fail-closed check with negative tests and verified required-check
+enforcement, never a broad path-ignore bypass. Dynamic runtime and
+financial evidence is freshly verified as required by its own gate.
+
+**Protected invariants.** Existing one controller/one registry writer,
+per-component immutable roots, actual upstream compatibility, reciprocal
+protocol proof, backup/rollback, exact actors/ACL/sandbox, lock/intent,
+unchanged neighbors, unique writer and existing-position Exit protection
+are preserved. No forced FLAT, no automatic LIVE/ARM/disarm/order or
+Strategy/permission mutation, no bypass of trading gates, no new stable
+timer/start from CI. Dashboard remains isolated per §8.1/§50.6.
+No shorter mandatory stability windows, synthetic proof promoted to C3
+or extension of legacy cohort digest. No active registry before §50.7.2
+stage 2.4. Keep fixed privileged management entrypoint and old rail for
+the necessary controller bootstrap/verified recovery only until the new
+mechanism is proved for the applicable scope; no parallel conflicting
+controller or uncontrolled fallback. Retain legacy evidence; remove obsolete
+selector-driven operational enforcement only after new rail acceptance
+and exact preservation proof, not by premature cleanup.
+
+**Roadmap (one causal repair, no PR per row).** RC0 is the documentation
+changeset. RC1–RC5 are one cohesive implementation/release chain under
+§50.7/§52; RC6 is its actual end-to-end acceptance using current stage 2.3.
+Use one scope/acceptance matrix, targeted regressions while developing,
+required final CI and reuse valid previous proof. No additional roadmap
+hierarchy, incident-specific controller, duplicated PR, restart of an
+accepted component or report-only stop per row. If an essential defect is
+found, fix the same causal scope; new source changes do require reviewed CI.
+
+| ID | Этап | Обязательный результат / terminal acceptance |
+|---|---|---|
+| RC0 | Канон и порядок | Exact reviewed merge этого решения; актуальные ARCH/DEV/INDEX/META согласованы, действующие security/financial gates сохранены. |
+| RC1 | Аудит и scope | One full gap/acceptance matrix: existing launcher, adapters, selector and history paths, CI, artifacts, locks, actors, journals, rollback, all 23 logical owners/24 instances; classify retain/replace/retire; reproduce selector-only CI and restart/resume coupling; protected surfaces and precise trust model. No rewrite of unrelated component code. |
+| RC2 | Выпуск отдельно от установки | Verified immutable catalogue/provenance and manifest admission; positive exact artifact reuse plus tampered/unreviewed/revoked/wrong owner/baseline/dependency/CI and injection negative tests. Same published code can be prepared, deployed, verified or rolled back without new source commit, PR or CI for operational command. |
+| RC3 | Единое исполнение | Authenticated bounded job admission, fixed no-argument controller, closed typed operations, protected durable plan/intent/outcome and receipt chaining; existing adapters implement backup, compatibility, cutover, verify/rollback. One invocation runs the complete admitted sequence through terminal result, no caller-created next selector or manual copy of receipt. Demonstrate same mechanism for the registered owner matrix, not a special Observer/Gateway script. |
+| RC4 | Independence/resume/rollback | Pinned reviewed closure and actual affected-scope recheck; tests for unrelated main moving vs relevant overlap/revocation/unknown diff; interruption before/after stop, switch, DB commit and final receipt, process/reboot/response loss, duplicate invocation, concurrent lock, stale evidence, idempotent resume and verified rollback. No silent financial/neighbor changes. Preserve ordinary full/native/dashboard/special legacy semantics wherever still applicable. |
+| RC5 | CI, установка и приёмка контроллера | Exact final changeset, diff/actor/security audit, targeted+impacted, required quality/scope/PG and applicable C0–C2, isolated failure/rollback and preservation tests. Install only the management mechanism using existing approved rail; prove protected loaded/installed identity, capabilities/ACL/sandbox, lock, prior backup/rollback, actual host bounded canary/status and no unexpected runtime replacement. |
+| RC6 | Реальный E2E на текущем 2.3 | Reconcile actual existing prepared packages/schema and runtime state; one approved bounded job refreshes needed Gateway preparation, reuses applicable Observer evidence, observes required lanes, switches Observer/Gateway only if needed, verifies affected transitions and rollback readiness, and finishes full actual 28/28 shadow. No selector-only Git commit/PR/CI between operations on unchanged artifacts; no repeat Exit installation; preserve other owners and trading gates. Job terminal result, protected receipts and independent runtime/DB/physical readback; 2.3 ACCEPTED only on 28/28, then resume §50.7.2 at 2.4. |
+
+**CHECKED HERE 2026-12-13 (pre-publication checkpoint, not current live
+assertion):** main f16054bf9870e2346c2564466260ffede7132cd5,
+quality49119860061 SUCCESS; job_33f4182f80e0 production preinitial schema
+accepted; job_34a765bcf09a corrected Observer preparation accepted, not
+activated; Gateway refresh selector #1131 merged, prepare not launched at
+checkpoint 7674265305. Previously accepted Exit and all unchanged 2.1/2.2
+evidence retained subject to exact revalidation. Existing 2.3 PARTIAL /
+2.4 NOT_STARTED, C3 NOT VERIFIED. No job in progress at the proposal check.
+RC0 owner decision approved, canonical only after merge; RC1 initial
+causal diagnosis exists, full matrix/implementation NOT STARTED; RC2–RC6
+NOT STARTED. This docs-only decision grants no new physical permissions,
+does not install a controller or authorize an actual financial action.
+
+**Progress accounting:** single journal Issue #865 with RC0–RC6 IDs,
+PASS/PARTIAL/BLOCKED/NOT_STARTED/NOT_CHECKED_HERE, exact evidence and
+next allowed action; no invented percentages or separate journal.
+Acceptance counts only terminal milestones. RC6 audit measures number of
+selector-only source PRs/CI invocations (target 0 after new rail for
+unchanged verified artifacts), authenticated job invocations (one for
+the admitted sequence), reused vs invalidated evidence, verified runtime
+lanes (28/28), unaffected owner parity and remaining safety/readiness
+gates. Report actual durations by CI, deploy and stability observation,
+not an unsupported time promise. META §17.7 governs concise delta reports
+and durable checkpoints. Preserve roadmap state in Issue, not new doc
+commits for each result.
+
 
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 
@@ -3420,9 +3585,10 @@ first fill/Exit/restart; systemctl active не доказывает service beha
 ОЖИДАЕМЫЙ РЕЗУЛЬТАТ
 ~~~
 
-Каждый существенный checkpoint и финал обязан отвечать минимум:
+Каждый существенный checkpoint и финал сохраняет минимум:
 ПОЧИНЕНО / НЕ ПОЧИНЕНО / ТЕКУЩИЙ BLOCKER / СЛЕДУЮЩЕЕ РАЗРЕШЁННОЕ ДЕЙСТВИЕ.
-Промежуточный tool log не заменяет законченный статус.
+Owner-facing формат и частота записей — META §17.7; не дублировать неизменные
+technical evidence. Промежуточный tool log не заменяет законченный статус.
 
 ## 53. Bounded runtime self-recovery — OWNER DECISION 2026-11-04 (Issue #415)
 

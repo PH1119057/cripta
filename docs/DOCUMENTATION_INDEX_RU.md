@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.84
-**Дата:** 2026-12-12
+**Версия:** 3.85
+**Дата:** 2026-12-13
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -668,8 +668,8 @@ Canonical owner: DEVELOPMENT_RELEASE §52.8–52.11. Для CORE mutation
 вместо попутных repairs, и serialized completion через exact deploy,
 runtime-behavior verification и stability gate до следующей независимой
 mutation-задачи. Audit обязан отделять proven от not-proven paths; owner-facing
-long-task checkpoints используют Проблема / Что делаю / Ожидаемый результат
-и явный конечный status.
+long-task checkpoints сохраняют доказательства и конечный status; краткий
+owner-facing формат и частота — META §17.7 (уточнение 2026-12-11).
 
 Это serialization одной CORE repair-chain конкретного executor/task owner, а
 не repository-wide lock. Открытая CORE-ветка, PR или незавершённый runtime gate
@@ -730,9 +730,12 @@ canonical ownership and bootstrap consistency, not model behavior.
 
 ## 17.15 CORE component independence roadmap — OWNER DECISION 2026-12-10 (#849 / #865)
 
-Canonical process owner: DEVELOPMENT_RELEASE §50.7.2. Owner-facing
-checklist, measured per-pass self-assessment, verified durable checkpoint
-and cross-chat resume: META §17.7, DEV §50.4. Existing tracker Issue #865;
+Canonical process owner: DEVELOPMENT_RELEASE §50.7.2. OWNER DECISION
+2026-12-11: краткие delta reports, полный scope/acceptance audit один раз,
+verified durable checkpoint при существенном изменении/приёмке/передаче,
+контроль застоя вместо обязательной самооценки каждого ответа — META §17.7,
+DEV §50.4/§50.7. Без ослабления required CI, E2E или safety gates.
+Existing tracker Issue #865;
 PR A #968 and subsequent PR B only after PR A acceptance per DEV §50.6.1.
 This is the ordered remaining CORE task, not the historical #470 R00–R14
 roadmap, not architecture/financial authorization. MAINTENANCE/disk and
@@ -782,6 +785,25 @@ The 11-file Project Source set, mandatory pre-read and routed-reading paths do
 not change. Therefore the exact ChatGPT UI Project Instructions template is not
 modified in Stage 1; it is redesigned only after documentation and governance
 stages are complete. README/AGENTS receive only concise current pointers.
+
+## 17.18 Release Controller artifact/job separation — OWNER DECISION 2026-12-13 (#849 / #865)
+
+Single architecture owner: ARCH §50.1.2. Single process and roadmap owner:
+DEVELOPMENT_RELEASE §50.7.3 (CORE_RELEASE_CONTROLLER_REDESIGN_20261213,
+RC0–RC6). Existing §50.7.2 roadmap pauses further selector-only operations
+at 2.3 for the causal management repair and resumes at 2.4 only after actual
+28/28. META §17.7 owns concise progress reports, DEV §50.4 continuity,
+SECURITY and DEV §13.1/§19.5–19.6 actual capability/actor gates.
+GitHub remains sole reviewed source authority, explicit authenticated
+controller job separates artifact admission from operations. No new
+source PR/CI for a command using unchanged verified artifacts; required CI,
+protected no-argument entrypoint, financial and runtime safeguards remain.
+One tracker #865, one cohesive implementation, no additional document,
+role, permission, production service or LIVE action created by docs.
+Existing 11 Source files, paths and reading routes unchanged. Canon after
+reviewed merge; implementation/installed/runtime acceptance separately
+proved. This integration also retains owner-approved 2026-12-11 reporting
+changes from existing PR #1093 without overwriting the later 2026-12-12 canon.
 
 # 18. Observation contour / capability-conservation registry
 

@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.21
-**Дата:** 2026-12-12
+**Версия:** 3.22
+**Дата:** 2026-12-13
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -1352,7 +1352,7 @@ Never discard irreplaceable trading, execution, fee, ownership, operator, safety
 
 ## 50. Permanent bounded Release Controller — OWNER DECISION 2026-10-30 / 2026-11-03
 
-Release Controller — control-plane capability, not Strategy, Entry, Exit or Execution owner. Permanent bounded SentinelX command may invoke only a uniquely authorized exact-release request, never an arbitrary privileged shell. One stable no-argument controller supports two explicitly separated release purposes:
+Release Controller — control-plane capability, not Strategy, Entry, Exit or Execution owner. Permanent bounded SentinelX command may invoke only a uniquely authorized exact-release request, never an arbitrary privileged shell. The original two release purposes below remain separate; independently versioned components and artifact/job separation are defined in §50.1–50.1.2. One stable no-argument controller preserves these distinct release purposes:
 
 - `EXACT_VERIFIED_SOURCE_RELEASE`: existing full application/trading runtime release through the verified full installer;
 - `DASHBOARD_PRESENTATION_RELEASE`: independent presentation/read-model Dashboard release through the canonical Dashboard verifier/deployer.
@@ -1448,6 +1448,32 @@ Historical rows remain immutable audit evidence. DEV §50.6.1 owns the physical
 schema, permissions, rollout and acceptance. GLOSSARY §48 owns stable terms.
 Publishing this decision changes no production database, unit, process,
 financial gate, Exchange state or current release identity.
+
+#### 50.1.2 Verified artifacts and bounded release execution — OWNER DECISION 2026-12-13 (#849 / #865)
+
+GitHub PH1119057/cripta:main is the sole reviewed source and policy authority;
+an immutable published release artifact with exact CI/provenance is distinct
+from an operational install/verify/resume/rollback request. Release Controller
+is the single permanent bounded management owner, not a GitHub selector
+editor, not another trading layer and not a second registry writer. Its
+explicit authenticated management invocation admits an exact bounded job;
+the fixed no-argument privileged entrypoint resolves only reviewed artifacts,
+typed operation scopes and protected evidence. No arbitrary code, path,
+service or financial instruction from the requester; no implicit deploy from
+CI, source sync or timer. Internal sequencing and receipt resolution belong
+to the controller, not a fresh Git commit per operation.
+
+A component release pins the verified relevant executable/dependency/contract
+closure, current physical baseline and policy; unrelated main movement does
+not invalidate that exact evidence. Actual affected overlap, changed contract,
+revocation or unknown state requires reconciliation before the dependent
+mutation. Preserve one writer, directed consumer compatibility, component
+isolation, backups, rollback and actual runtime acceptance. No financial
+authority, new Strategy/Entry/Exit/Execution owner, or relaxation of
+SECURITY, trading gates or existing-position protection. The process owner
+and one acceptance roadmap are DEV §50.7.3; transition retains existing
+physical enforcement until new controller is installed and accepted.
+Publication is architecture target, not deployed runtime evidence.
 
 ## 52. Generic REAL readiness recovery control plane — OWNER DECISION 2026-11-02 (Issue #343)
 
