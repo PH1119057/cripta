@@ -1724,18 +1724,21 @@ def _preinitial_references(request: dict[str, Any]) -> tuple[dict[str, Any], ...
           and type(request["schema_version"]) is int and request["schema_version"] == 6
           and request["operation"] == "OBSERVE_COMPONENT_REGISTRY_SHADOW"
           and request["mode"] == "PREINITIAL_PREREQUISITE"
-          and isinstance(request["prepared"], list) and len(request["prepared"]) == 2,
+          and isinstance(request["prepared"], list) and 1 <= len(request["prepared"]) <= 2,
           "REGISTRY_PREINITIAL_REQUEST")
     refs = tuple(request["prepared"])
-    for row, component in zip(refs, ("ENTRY_OBSERVER", "GATEWAY"), strict=True):
+    for row in refs:
         _need(isinstance(row, dict) and set(row) == {
             "component", "prepare_commit", "prepare_request_sha256", "prepare_receipt_sha256",
-        } and row["component"] == component
+        } and row["component"] in ("ENTRY_OBSERVER", "GATEWAY")
               and isinstance(row["prepare_commit"], str)
               and _SHA.fullmatch(row["prepare_commit"]) is not None
               and all(isinstance(row[k], str) and _DIGEST.fullmatch(row[k]) is not None
                       for k in ("prepare_request_sha256", "prepare_receipt_sha256")),
               "REGISTRY_PREINITIAL_REFERENCE")
+    components = tuple(row["component"] for row in refs)
+    _need(components in (("ENTRY_OBSERVER",), ("GATEWAY",), ("ENTRY_OBSERVER", "GATEWAY")),
+          "REGISTRY_PREINITIAL_REFERENCE_SCOPE")
     return refs
 
 
@@ -1773,10 +1776,16 @@ def _collect_preinitial_evidence(
     lanes = catalogue.declared_lane_scope()
     _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
     catalogue.require_declared_graph(releases, provided, required, lanes)
-    changed = frozenset({"ENTRY_OBSERVER", "GATEWAY"})
+    changed = frozenset(ref["component"] for ref in refs)
+    expected_counts = {
+        frozenset({"ENTRY_OBSERVER"}): 6,
+        frozenset({"GATEWAY"}): 8,
+        frozenset({"ENTRY_OBSERVER", "GATEWAY"}): 13,
+    }
     affected = {(q.component_id, q.requirement_id) for q in required
                 if q.component_id in changed or q.provider_component_id in changed}
-    _need(len(affected) == 13 and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
+    _need(changed in expected_counts and len(affected) == expected_counts[changed]
+          and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
     # Exactly the same *in-memory draft* as installed shadow. Its temporary
     # receipts only bind the current collectors; never written or activated.
     draft = "shadow-" + before
@@ -1788,7 +1797,12 @@ def _collect_preinitial_evidence(
     )
     args = dict(components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, inventory=inventory, plan=plan)
-    groups: dict[str, Any] = {}
+    groups: dict[str, Any] = {
+        component + "_prepared_private_proof": {
+            "state": "NOT_CHECKED", "reason": "NO_PREPARED_REFERENCE",
+        }
+        for component in ("ENTRY_OBSERVER", "GATEWAY") if component not in changed
+    }
 
     def observe(name: str, call: Callable[[], Any], blocked: type[RuntimeError]) -> None:
         source_check()

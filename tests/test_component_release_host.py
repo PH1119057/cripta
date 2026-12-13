@@ -1501,7 +1501,9 @@ def _preinitial_request_fixture():
             "mode": "PREINITIAL_PREREQUISITE", "prepared": prepared}
 
 
-@pytest.mark.parametrize("fault", ["extra", "wrong-owner", "duplicate", "digest", "generation"])
+@pytest.mark.parametrize("fault", [
+    "extra", "wrong-owner", "duplicate", "digest", "generation", "empty", "reverse",
+])
 def test_preinitial_reference_scope_rejects_activation_inputs(fault):
     request = _preinitial_request_fixture()
     assert host._preinitial_references(request) == tuple(request["prepared"])
@@ -1513,13 +1515,19 @@ def test_preinitial_reference_scope_rejects_activation_inputs(fault):
         request["prepared"][1] = request["prepared"][0]
     elif fault == "digest":
         request["prepared"][0]["prepare_receipt_sha256"] = "wrong"
+    elif fault == "empty":
+        request["prepared"] = []
+    elif fault == "reverse":
+        request["prepared"].reverse()
     else:
         request["prepared"][0]["generation_id"] = "fake-active"
     with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_"):
         host._preinitial_references(request)
 
 
-@pytest.mark.parametrize("fault", ["none", "replay-refused", "candidate-refused", "wrong-scope"])
+@pytest.mark.parametrize("fault", [
+    "none", "replay-refused", "candidate-refused", "wrong-scope", "observer-only", "gateway-only",
+])
 def test_preinitial_collector_preserves_current_and_candidate_evidence(
     monkeypatch, tmp_path, fault,
 ):
@@ -1552,6 +1560,10 @@ def test_preinitial_collector_preserves_current_and_candidate_evidence(
     inventory = tuple(inventory)
     before = backfill.inventory_digest(inventory)
     request = _preinitial_request_fixture()
+    if fault == "observer-only":
+        request["prepared"] = request["prepared"][:1]
+    elif fault == "gateway-only":
+        request["prepared"] = request["prepared"][1:]
     refs = host._preinitial_references(request)
     blobs = {ref["prepare_commit"]: ref["component"].encode() for ref in refs}
 
@@ -1620,7 +1632,8 @@ def test_preinitial_collector_preserves_current_and_candidate_evidence(
         return
     result = host._collect_preinitial_evidence(**args)
     assert result["state"] == "PREINITIAL_EVIDENCE_OBSERVED"
-    assert result["declared_lane_count"] == 28 and len(result["affected_lanes"]) == 13
+    expected = {"observer-only": 6, "gateway-only": 8}.get(fault, 13)
+    assert result["declared_lane_count"] == 28 and len(result["affected_lanes"]) == expected
     assert result["inventory_sha256"] == before
     assert all(result[key] is False for key in (
         "activation_authority", "registry_written", "full_shadow_verified",
@@ -1629,6 +1642,13 @@ def test_preinitial_collector_preserves_current_and_candidate_evidence(
     groups = result["groups"]
     assert groups["GATEWAY_prepared_private_proof"]["evidence_scope"] == "PREPARED_ISOLATED"
     assert groups["exit_private_proof"]["evidence_scope"] == "CURRENT_INSTALLED"
+    for component in ("ENTRY_OBSERVER", "GATEWAY"):
+        if component not in {ref["component"] for ref in refs}:
+            assert groups[component + "_prepared_private_proof"] == {
+                "state": "NOT_CHECKED", "reason": "NO_PREPARED_REFERENCE",
+                "lanes": [(component, "private-proof")], "evidence_scope": "PREPARED_ISOLATED",
+            }
+    assert private.collect_prepared_private_proof.call_count == len(refs)
     if fault == "candidate-refused":
         assert groups["ENTRY_OBSERVER_prepared_private_proof"]["state"] == "BLOCKED"
         assert "evidence" not in groups["ENTRY_OBSERVER_prepared_private_proof"]
