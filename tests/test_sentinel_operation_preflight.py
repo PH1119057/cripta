@@ -58,6 +58,7 @@ def test_catalog_has_security_v16_fields_and_is_explicitly_not_migrated() -> Non
         assert set(operation) == required
         assert operation["absolute_executable"].startswith("/")
         assert operation["implementation_status"] in {
+            "SOURCE_IMPLEMENTED",
             "SOURCE_IMPLEMENTED_NOT_INSTALLED",
             "TARGET_SCHEMA_ONLY",
             "TARGET_WRAPPER_NOT_INSTALLED",

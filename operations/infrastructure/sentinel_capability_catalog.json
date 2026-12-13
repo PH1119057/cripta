@@ -184,7 +184,7 @@
     },
     "postgres.audit.runtime": {
       "capability_id": "postgres.audit.runtime",
-      "implementation_status": "SOURCE_IMPLEMENTED_NOT_INSTALLED",
+      "implementation_status": "SOURCE_IMPLEMENTED",
       "effective_actor": "cripta",
       "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
       "fixed_subcommand": "runtime",
@@ -197,8 +197,7 @@
           "required": true,
           "values": [
             "current_identity",
-            "runtime_grants",
-            "runtime_registry_state"
+            "runtime_grants"
           ]
         }
       },
@@ -216,7 +215,7 @@
     },
     "postgres.audit.admin": {
       "capability_id": "postgres.audit.admin",
-      "implementation_status": "SOURCE_IMPLEMENTED_NOT_INSTALLED",
+      "implementation_status": "SOURCE_IMPLEMENTED",
       "effective_actor": "postgres",
       "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
       "fixed_subcommand": "admin",
@@ -230,7 +229,8 @@
           "values": [
             "current_identity",
             "object_owners",
-            "schema_grants"
+            "schema_grants",
+            "component_registry_state"
           ]
         }
       },

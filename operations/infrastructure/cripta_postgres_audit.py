@@ -41,16 +41,15 @@ SELECT current_user AS db_current_user,
        has_schema_privilege(current_user, 'runtime', 'USAGE') AS runtime_usage,
        has_schema_privilege(current_user, 'component_registry', 'USAGE')
            AS component_registry_usage,
-       has_table_privilege(
-           current_user,
-           'component_registry.deployment_generation',
-           'SELECT'
-       ) AS deployment_generation_select;
-""",
-        "runtime_registry_state": """
-SELECT current_user AS db_current_user,
-       count(*)::bigint AS deployment_generation_count
-FROM component_registry.deployment_generation;
+       CASE
+           WHEN has_schema_privilege(current_user, 'component_registry', 'USAGE')
+           THEN has_table_privilege(
+               current_user,
+               'component_registry.deployment_generation',
+               'SELECT'
+           )
+           ELSE false
+       END AS deployment_generation_select;
 """,
     },
     "admin": {
@@ -84,6 +83,11 @@ FROM information_schema.role_table_grants
 WHERE table_schema IN ('component_registry', 'runtime')
 ORDER BY table_schema, table_name, grantee, privilege_type
 LIMIT 2000;
+""",
+        "component_registry_state": """
+SELECT current_user AS db_current_user,
+       count(*)::bigint AS deployment_generation_count
+FROM component_registry.deployment_generation;
 """,
     },
 }

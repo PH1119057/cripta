@@ -27,9 +27,9 @@ def test_runtime_and_admin_routes_are_actor_specific() -> None:
     assert set(MODULE.QUERIES["runtime"]) == {
         "current_identity",
         "runtime_grants",
-        "runtime_registry_state",
     }
     assert set(MODULE.QUERIES["admin"]) == {
+        "component_registry_state",
         "current_identity",
         "object_owners",
         "schema_grants",
@@ -44,7 +44,7 @@ def test_catalog_contract_matches_wrapper() -> None:
     )
     for route in ("runtime", "admin"):
         operation = catalog["operations"][f"postgres.audit.{route}"]
-        assert operation["implementation_status"] == "SOURCE_IMPLEMENTED_NOT_INSTALLED"
+        assert operation["implementation_status"] == "SOURCE_IMPLEMENTED"
         assert operation["effective_actor"] == MODULE.EXPECTED_ACTOR[route]
         assert operation["absolute_executable"] == "/usr/local/sbin/cripta-postgres-audit"
         assert operation["fixed_subcommand"] == route
@@ -59,7 +59,7 @@ def test_catalog_contract_matches_wrapper() -> None:
 
 
 def test_command_is_fixed_psql_read_only_without_shell() -> None:
-    command = MODULE.build_command("runtime", "runtime_registry_state")
+    command = MODULE.build_command("admin", "component_registry_state")
     assert command[0] == "/usr/bin/psql"
     assert command[1:6] == [
         "--no-psqlrc",
@@ -74,6 +74,19 @@ def test_command_is_fixed_psql_read_only_without_shell() -> None:
     assert sql.rstrip().endswith("COMMIT;")
     for forbidden in ("INSERT ", "UPDATE ", "DELETE ", "ALTER ", "DROP ", "CREATE ", "COPY "):
         assert forbidden not in sql.upper()
+
+
+def test_runtime_grant_probe_does_not_resolve_an_inaccessible_table() -> None:
+    sql = MODULE.build_command("runtime", "runtime_grants")[-1]
+    assert "WHEN has_schema_privilege" in sql
+    assert "THEN has_table_privilege" in sql
+    assert "ELSE false" in sql
+
+
+def test_component_registry_state_belongs_to_admin_route() -> None:
+    assert "component_registry_state" not in MODULE.QUERIES["runtime"]
+    sql = MODULE.build_command("admin", "component_registry_state")[-1]
+    assert "FROM component_registry.deployment_generation" in sql
 
 
 def test_wrong_unix_actor_is_rejected_before_runner() -> None:
@@ -150,9 +163,9 @@ def test_postgres_permission_error_is_db_grant_gap_without_raw_stderr() -> None:
 
     with pytest.raises(MODULE.AuditFailure) as error:
         MODULE.execute_audit(
-            "runtime",
-            "runtime_registry_state",
-            effective_actor="cripta",
+            "admin",
+            "component_registry_state",
+            effective_actor="postgres",
             runner=runner,
         )
     assert error.value.failure_layer == "DB_GRANT_GAP"
