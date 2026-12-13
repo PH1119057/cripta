@@ -5452,5 +5452,5 @@ def test_job_owner_vocabulary_matches_existing_registered_physical_scope():
     from component_release_job import REGISTERED_COMPONENTS
 
     scope = stage.registered_component_scope()
-    assert REGISTERED_COMPONENTS == frozenset(scope)
+    assert frozenset(scope) == REGISTERED_COMPONENTS
     assert len(scope) == 23 and sum(len(units) for _, units in scope.values()) == 24

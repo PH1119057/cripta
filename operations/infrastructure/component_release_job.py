@@ -493,9 +493,15 @@ class ReleaseJobLedger:
         require(plan.steps[record.ordinal].operation == "PREPARE"
                 and record.state == "PREPARED"
                 and _hex(record.receipt_sha256, _DIGEST), "RELEASE_JOB_PREPARE_PROOF")
+        artifact = next(item for item in plan.artifacts
+                        if item.reference == plan.steps[record.ordinal].artifact)
+        # An exact previously published preparation carries its original
+        # artifact provenance even when the job executes newer controller code.
+        require(record.request_sha256 == artifact.prepare_request_sha256,
+                "RELEASE_JOB_PREPARE_PUBLICATION")
         return {
-            "component": plan.steps[record.ordinal].component,
-            "prepare_commit": record.reviewed_main,
+            "component": artifact.component,
+            "prepare_commit": artifact.publication,
             "prepare_request_sha256": record.request_sha256,
             "prepare_receipt_sha256": record.receipt_sha256,
         }

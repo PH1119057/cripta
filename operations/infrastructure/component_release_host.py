@@ -2067,6 +2067,20 @@ def _observe_registry_shadow(
 _JOB_PREPARATION_RECEIPT: ContextVar[Callable[[Path, bytes, bytes], None] | None] = ContextVar(
     "job_preparation_receipt", default=None,
 )
+_JOB_PREPARATION_PUBLICATION: ContextVar[tuple[str, str] | None] = ContextVar(
+    "job_preparation_publication", default=None,
+)
+
+
+def _job_preparation_publication(raw: bytes, reviewed_main: str) -> str:
+    """Separate immutable artifact provenance from the loaded controller tree."""
+    context = _JOB_PREPARATION_PUBLICATION.get()
+    if context is None:
+        return reviewed_main
+    publication, expected = context
+    _need(_SHA.fullmatch(publication) is not None and expected == _hash(raw),
+          "JOB_PREPARATION_PUBLICATION")
+    return publication
 
 
 def _notify_job_preparation(path: Path, raw: bytes, receipt: bytes) -> None:
@@ -2148,7 +2162,13 @@ def run_job_preparation(
           and plan.steps[len(records)].operation == "PREPARE", "JOB_PREPARATION_NEXT_STEP")
     raw = ledger.next_request(plan, published_preparation=published_preparation)
     assert raw is not None
-    _need(_JOB_PREPARATION_RECEIPT.get() is None, "JOB_PREPARATION_REENTRY")
+    _need(_JOB_PREPARATION_RECEIPT.get() is None
+          and _JOB_PREPARATION_PUBLICATION.get() is None, "JOB_PREPARATION_REENTRY")
+    item = next(a for a in plan.artifacts if a.reference == plan.steps[len(records)].artifact)
+    _need(_hash(raw) == item.prepare_request_sha256, "JOB_PREPARATION_PUBLICATION")
+    git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
+    _need(git_bytes("show", item.publication + ":" + _SELECTOR_PATH) == raw,
+          "JOB_PREPARATION_PUBLICATION_BYTES")
     source_check()
     claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
     receipts: list[str] = []
@@ -2159,6 +2179,7 @@ def run_job_preparation(
         receipts.append(_job_preparation_outcome(raw, stored))
 
     token = _JOB_PREPARATION_RECEIPT.set(capture)
+    publication_token = _JOB_PREPARATION_PUBLICATION.set((item.publication, _hash(raw)))
     try:
         with _pinned_request_history(ledger.historical_request):
             result = run_component_release(
@@ -2167,6 +2188,7 @@ def run_job_preparation(
                 lock_path=lock_path,
             )
     finally:
+        _JOB_PREPARATION_PUBLICATION.reset(publication_token)
         _JOB_PREPARATION_RECEIPT.reset(token)
     _need(result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
           and len(receipts) == 1, "JOB_PREPARATION_OUTCOME_UNPROVEN")
@@ -3127,7 +3149,17 @@ def _run_preinitial_successor_locked(
         selection, plan, request_sha256=key, target_manifest=artifact.release.artifact_digest,
         guard=guard,
     )
-    result = actuate(compatibility, admission, preinitial=True)
+    try:
+        result = actuate(compatibility, admission, preinitial=True)
+    except RuntimeError as exc:
+        if _JOB_ACTIVATION_RECEIPT.get() is None or str(exc) not in (
+            "COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED",
+            "COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED",
+        ):
+            raise
+        # Only these existing exact adapter outcomes plus the subsequently
+        # read protected terminal rollback journal may close the job.
+        result = "COMPONENT_GENERATION_ROLLED_BACK"
     guard()
     schema.verify_preinitial_empty(stage)
     _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",

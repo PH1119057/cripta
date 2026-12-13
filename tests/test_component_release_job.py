@@ -451,3 +451,16 @@ def test_controller_executes_one_finite_sequence_and_stops_on_unproven_worker(op
         p, ledger, execute_step=execute, source_check=lambda: None,
     ) == "ROLLED_BACK"
     assert calls == [0, 1]
+
+
+def test_historical_artifact_preparation_ref_is_independent_of_controller_main(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    claim = ledger.claim(p, reviewed_main="7" * 40, raw=raw)
+    ledger.finish(p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="1" * 64, protected_receipt_verified=True)
+    activation_raw = ledger.next_request(p, published_preparation=lambda _: raw)
+    assert json.loads(activation_raw)["prepare_commit"] == item.publication
+    assert ledger.historical_request("7" * 40, claim.request_sha256) == raw

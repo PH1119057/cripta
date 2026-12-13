@@ -1199,7 +1199,8 @@ def prepare_running_locked(
     need(os.geteuid() == 0, "RUNNING_ACTOR")
     source_check()
     package = _running_successor_inputs(
-        raw, prepare_main=reviewed_main, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        raw, prepare_main=host._job_preparation_publication(raw, reviewed_main),
+        reviewed_main=reviewed_main, git_bytes=git_bytes,
         state_root=state_root, backup_root=backup_root, dependency=dependency,
     )
     old, root = package["old"], package["root"]

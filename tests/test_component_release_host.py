@@ -2173,8 +2173,11 @@ def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_pa
     from unittest.mock import Mock
 
     ledger = Mock()
-    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE"),))
     raw = b'{"schema_version":6,"operation":"PREPARE_SEALED_SUCCESSOR"}'
+    artifact = SimpleNamespace(reference="ref", publication="a"*40,
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
     ledger.snapshot.return_value = ("ADMITTED", ())
     ledger.next_request.return_value = raw
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
@@ -2182,9 +2185,9 @@ def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_pa
                         Mock(return_value="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"))
     with pytest.raises(RuntimeError, match="JOB_PREPARATION_OUTCOME_UNPROVEN"):
         host.run_job_preparation(
-            plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
-            state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path / "lock",
-            published_preparation=Mock(),
+            plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(return_value=raw),
+            source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+            lock_path=tmp_path / "lock", published_preparation=Mock(),
         )
     ledger.claim.assert_called_once()
     ledger.finish.assert_not_called()
@@ -2254,3 +2257,16 @@ def test_job_registry_terminal_receipt_is_bound_to_scope():
         host._job_registry_terminal_outcome(
             raw, receipt, result="ACTIVATED", scope={"component": "GATEWAY"},
         )
+
+
+def test_job_preparation_publication_is_not_latest_controller_commit():
+    raw = b"exact previously published request"
+    main = "b" * 40
+    assert host._job_preparation_publication(raw, main) == main
+    token = host._JOB_PREPARATION_PUBLICATION.set(("a" * 40, host._hash(raw)))
+    try:
+        assert host._job_preparation_publication(raw, main) == "a" * 40
+        with pytest.raises(RuntimeError, match="JOB_PREPARATION_PUBLICATION"):
+            host._job_preparation_publication(b"changed", main)
+    finally:
+        host._JOB_PREPARATION_PUBLICATION.reset(token)
