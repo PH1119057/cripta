@@ -1,19 +1,18 @@
 {
   "schema_version": 6,
-  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
-  "mode": "PREINITIAL_PREREQUISITE",
-  "prepared": [
-    {
-      "component": "ENTRY_OBSERVER",
-      "prepare_commit": "03e78e49614dcd420b8d08a5aa74e66a3b45a7de",
-      "prepare_request_sha256": "aea78aa861c2afd9ddd01096ca4e9e716ed7cea01620d8b483ea7917847946b0",
-      "prepare_receipt_sha256": "4016c8a192243504a084ff0da483a90403b3ddf37be4962965554a045ac298f6"
-    },
-    {
-      "component": "GATEWAY",
-      "prepare_commit": "cd7ebcda9b7e0f2b223cf941e6ae9c310c737ff7",
-      "prepare_request_sha256": "e09e634b2da944f2c375993024e7ceac20373668c43ed18ad3090e7da0db3fcb",
-      "prepare_receipt_sha256": "520308ab871c47442b42f862e403f7860e49bea446b6fc953c505085494e25ea"
-    }
-  ]
+  "operation": "PREPARE_SEALED_SUCCESSOR",
+  "component": "EXIT",
+  "source_commit": "5804a2c389fa7af7a6042ecdb50b39b29acc7261",
+  "baseline_commit": "72d566d9979e93c2d49a7429128a8f1b5112f4e7",
+  "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+  "prior_manifest_sha256": "eec82c1175038fcd5ab6e486c6cdf22067582681989108fa8303bb518e03a7c4",
+  "prior_unit_sha256": "4112b3aa4c84355b3af957feef2cda0afa2050a571f182601442539043a3f31b",
+  "prior_binding_main": "f5313d8867c6491bfd84dff402fdebe64c6dcc19",
+  "prior_binding_request_sha256": "534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a",
+  "prior_successor_main": "be8703f419f7f7fe4589394135754ccf703baae3",
+  "prior_successor_request_sha256": "0a0dc6cc3f74a69f5faf26092142a459e5eb135df452a77973e6dd516305853a",
+  "preinitial_market_observation_sha256": "f29bae54e5d7ed6ab539509428db3a4caaf04061b10ef77987712087b2226978",
+  "preinitial_market_source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+  "preinitial_market_artifact_digest": "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47",
+  "preinitial_market_dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
 }
