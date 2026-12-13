@@ -544,3 +544,52 @@ def test_r09_invalid_mode_fails_before_any_account_or_exchange_work(
     assert subject.run_p90_exit_once(
         object(), now=AT,
     ) == "R09_NATIVE_PUBLICATION_MODE_INVALID"
+
+
+def test_directed_source_identity_reaches_firstfill_without_legacy_fallback(monkeypatch):
+    from unittest.mock import Mock
+
+    _live_proofs(monkeypatch)
+    monkeypatch.setenv("CRIPTA_RELEASE_COMMIT", "e" * 40)
+    resolver = Mock()
+    resolver.inspect.return_value = SimpleNamespace(
+        origin_commit="b" * 40, approved_producers=frozenset({"c" * 40}),
+    )
+    old = Mock(side_effect=AssertionError("legacy source predicate must not run"))
+    monkeypatch.setattr(subject, "inspect_real_source_identity", old)
+    seen = []
+    monkeypatch.setattr(subject, "P90RealPostfillExitPort", lambda *_a, **_kw:
+                        lambda **kw: seen.append(kw) or SimpleNamespace(
+                            status=subject.ExitEvaluationStatus.DECISION_CREATED,
+                        ))
+    assert subject.run_p90_exit_once(
+        ExitConnection(), now=AT, source_resolver=resolver,
+    ) == "P90_EXIT_TRAIL035_REQUEST_PUBLISHED"
+    assert resolver.inspect.call_args.kwargs["use"] is subject.ExitSourceUse.FIRST_FILL
+    assert resolver.inspect.call_args.kwargs["legacy_cohort"] == "e" * 40
+    assert len(seen) == 1
+    old.assert_not_called()
+
+
+def test_component_cycle_passes_one_explicit_resolver_to_all_three_owners(monkeypatch):
+    from unittest.mock import Mock
+
+    consumer = import_module("operations.connectivity.universal_exit_consumer")
+    recovery = import_module("operations.connectivity.p90_real_persistent_trail")
+    continuous = import_module("operations.connectivity.p90_r06_exit_owner")
+    monkeypatch.setattr(consumer, "P90_R06_OWNER", "ENABLED")
+    resolver = Mock()
+    first = Mock(return_value="P90_NO_PROTECTED_POSITION_REQUIRING_TRAIL")
+    trail = Mock(return_value="P90_TRAIL_RECOVERY_NO_ELIGIBLE_POSITION")
+    cycle = Mock(return_value="P90_R06_EXIT_OWNER_READY_FLAT")
+    monkeypatch.setattr(subject, "run_p90_exit_once", first)
+    monkeypatch.setattr(subject, "audit_firstfill_exit_result", Mock())
+    monkeypatch.setattr(recovery, "run_p90_persistent_trail_once", trail)
+    monkeypatch.setattr(continuous, "run_p90_r06_exit_once", cycle)
+    result = consumer.run_once(
+        object(), source_connection=object(), now=AT, run_generic=False,
+        source_resolver=resolver,
+    )
+    assert result.endswith("P90_R06_EXIT_OWNER_READY_FLAT")
+    for owner in (first, trail, cycle):
+        assert owner.call_args.kwargs["source_resolver"] is resolver

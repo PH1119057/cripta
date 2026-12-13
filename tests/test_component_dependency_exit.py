@@ -581,3 +581,21 @@ def test_historical_repeat_exit_reconstructs_same_bytes_without_old_physical_tre
         ex.historical_successor_source_plan(
             {**plan, "prior_unit_sha256": "0" * 64}, original, **historical,
         )
+
+
+def test_preinitial_market_request_is_exit_only_and_pinned_to_manifest():
+    plan, effective, kwargs, _, _, _, _, _ = repeated_successor_fixture()
+    pins = {
+        "preinitial_market_observation_sha256": "3" * 64,
+        "preinitial_market_source_commit": "4" * 40,
+        "preinitial_market_artifact_digest": "5" * 64,
+        "preinitial_market_dependency_digest": "6" * 64,
+    }
+    request = {**plan, **pins}
+    assert stage._successor_request(ex.dep.canonical(request)) == request
+    for fault in ({**request, "component": "GATEWAY"},
+                  {k: v for k, v in request.items() if k not in (
+                      "preinitial_market_source_commit",
+                  )}, {**request, "preinitial_market_artifact_digest": "bad"}):
+        with pytest.raises(RuntimeError):
+            stage._successor_request(ex.dep.canonical(fault))

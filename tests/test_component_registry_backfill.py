@@ -1556,3 +1556,92 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
     (backup / "checkpoint.json").write_bytes(b"{}")
     with pytest.raises(backfill.BackfillBlocked, match="CHECKPOINT_HASH"):
         verify(accepted)
+
+
+def _exit_preinitial_fixture():
+    from copy import deepcopy
+
+    provider = {"component": "MARKET_SOURCE", "source_commit": "a" * 40,
+                "artifact_digest": "b" * 64, "dependency_digest": "c" * 64}
+    owner = {"component": "EXIT", "source_commit": "d" * 40,
+             "artifact_digest": "e" * 64, "dependency_digest": "f" * 64}
+    inventory = [owner, provider, *({"component": "OTHER_" + str(i)} for i in range(21))]
+    physical = backfill.digest(backfill._canonical(inventory))
+    plan = {"source_commit": "1" * 40, "baseline_commit": owner["source_commit"],
+            "dependency_digest": owner["dependency_digest"],
+            "preinitial_market_source_commit": provider["source_commit"],
+            "preinitial_market_artifact_digest": provider["artifact_digest"],
+            "preinitial_market_dependency_digest": provider["dependency_digest"]}
+    groups = {}
+    for lane, (group, contract) in backfill._EXIT_PREINITIAL_LANES.items():
+        value = groups.setdefault(group, {
+            "state": "OBSERVED", "evidence_scope": "CURRENT_INSTALLED", "evidence": [],
+        })
+        row = {"consumer": "EXIT", "lane": lane, "contract_id": contract,
+               "consumer_release": backfill._observed_release(owner),
+               "provider_release": backfill._observed_release(provider),
+               "activation_authority": False, "trading_effect": "NONE"}
+        if group == "market":
+            row.update(evidence_kind="R08_R10_EXACT_INPUT_SHADOW",
+                       results=[{"data_available": True}])
+        else:
+            row.update(evidence_kind="REMAINING_ENDPOINT_CONTRACT_SHADOW",
+                       endpoint_attestation="VERIFIED_CONTRACT_ONLY",
+                       synthetic_replay="PASS_SYNTHETIC", inventory_sha256=physical,
+                       consumer_sources={"src/reader.py": backfill.digest(b"exact reader")})
+        value["evidence"].append(row)
+    body = {"schema_version": 1, "state": "PREINITIAL_EVIDENCE_OBSERVED",
+            "reviewed_main": "2" * 40, "physical_inventory": inventory,
+            "inventory_sha256": physical, "activation_authority": False,
+            "registry_written": False, "runtime_behavior_verified": False,
+            "full_shadow_verified": False, "groups": groups}
+
+    def verify(value, *, git_bytes=lambda *args: b"exact reader", changed=None):
+        raw = backfill._canonical(value)
+        pinned = {**plan, "preinitial_market_observation_sha256": backfill.digest(raw)}
+        return backfill._exit_preinitial_observation(
+            raw, {**pinned, **(changed or {})}, "3" * 40, git_bytes,
+        )
+
+    return deepcopy(body), provider, plan, verify
+
+
+def test_exit_preinitial_observation_is_exact_and_not_registry_authority():
+    body, provider, _, verify = _exit_preinitial_fixture()
+    assert verify(body) == provider
+    for change in ("activation_authority", "registry_written", "full_shadow_verified"):
+        with pytest.raises(backfill.BackfillBlocked, match="RECEIPT_SCOPE"):
+            verify({**body, change: True})
+    with pytest.raises(backfill.BackfillBlocked, match="RECEIPT_HASH"):
+        verify(body, changed={"preinitial_market_observation_sha256": "0" * 64})
+    with pytest.raises(backfill.BackfillBlocked, match="RELEASE_DRIFT"):
+        verify(body, changed={"preinitial_market_source_commit": "0" * 40})
+
+
+@pytest.mark.parametrize("fault", ["missing-lane", "foreign-provider", "no-positive", "reader"])
+def test_exit_preinitial_observation_rejects_missing_or_changed_contract(fault):
+    body, _, _, verify = _exit_preinitial_fixture()
+    if fault == "missing-lane":
+        body["groups"]["market"]["evidence"].pop()
+    elif fault == "foreign-provider":
+        body["groups"]["market"]["evidence"][0]["provider_release"]["source_commit"] = "0" * 40
+    elif fault == "no-positive":
+        body["groups"]["market"]["evidence"][0]["results"] = [{"data_available": False}]
+    else:
+        body["groups"]["remaining_live"]["evidence"][0]["consumer_sources"]["src/reader.py"] = (
+            "0" * 64
+        )
+    with pytest.raises(backfill.BackfillBlocked, match="EXIT_PREINITIAL_"):
+        verify(body)
+
+
+def test_exit_preinitial_observation_rejects_changed_catalogue():
+    body, _, plan, verify = _exit_preinitial_fixture()
+
+    def git_bytes(*args):
+        if args[0] == "show" and args[1] == plan["source_commit"] + ":" + backfill._EXIT_CATALOGUE:
+            return b"changed catalogue"
+        return b"exact reader"
+
+    with pytest.raises(backfill.BackfillBlocked, match="CATALOGUE_DRIFT"):
+        verify(body, git_bytes=git_bytes)

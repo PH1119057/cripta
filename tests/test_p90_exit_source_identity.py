@@ -191,7 +191,9 @@ def test_explicit_preinitial_mode_keeps_history_and_current_provider_separate(mo
     assert not isinstance(proof, RuntimeSelection)
 
 
-@pytest.mark.parametrize("fault", ["missing", "wrong-consumer", "wrong-cohort", "catalogue", "scope"])
+@pytest.mark.parametrize("fault", [
+    "missing", "wrong-consumer", "wrong-cohort", "catalogue", "scope",
+])
 def test_preinitial_does_not_infer_provider_or_accept_wrong_artifact(fault):
     raw, catalogue = preinitial_proof()
     value = json.loads(raw)
