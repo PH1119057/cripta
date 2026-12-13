@@ -29,7 +29,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from component_release_job import JobPlan, ReleaseJobLedger
 
 from component_release_exit_legacy_prepare import _fingerprint_venv
 from component_release_runtime import (
@@ -1939,6 +1942,7 @@ def _collect_preinitial_evidence(
 def _observe_registry_shadow(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+    job_receipt: Callable[[str, bytes], None] | None = None,
 ) -> str:
     """Fixed full directed shadow/parity observation, no activation path."""
     request = json.loads(raw)
@@ -2001,6 +2005,14 @@ def _observe_registry_shadow(
                       "REGISTRY_PREINITIAL_RECEIPT_ROOT")
                 key = anchor.publish_preinitial_receipt(data)
                 _need(key == _hash(data), "REGISTRY_PREINITIAL_RECEIPT")
+                if job_receipt is not None:
+                    path = state_root / ("registry-preinitial-" + key + ".json")
+                    info = anchor.inspect(path)
+                    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                          "JOB_OBSERVATION_RECEIPT_MODE")
+                    stored = anchor.read(path, 4 * 1024 * 1024, expected=info)
+                    _need(stored == data, "JOB_OBSERVATION_RECEIPT_DRIFT")
+                    job_receipt(key, stored)
                 print("REGISTRY_PREINITIAL_RECEIPT=" + key, flush=True)
                 print("REGISTRY_PREINITIAL_GROUPS=" + _json({
                     name: {k: row[k] for k in ("state", "reason") if k in row}
@@ -2036,12 +2048,120 @@ def _observe_registry_shadow(
             _need(anchor is not None and anchor.path == state_root, "REGISTRY_SHADOW_RECEIPT_ROOT")
             key = anchor.publish_shadow_receipt(data)
             _need(key == _hash(data), "REGISTRY_SHADOW_RECEIPT")
+            if job_receipt is not None:
+                path = state_root / ("registry-shadow-" + key + ".json")
+                info = anchor.inspect(path)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                      "JOB_OBSERVATION_RECEIPT_MODE")
+                stored = anchor.read(path, 4 * 1024 * 1024, expected=info)
+                _need(stored == data, "JOB_OBSERVATION_RECEIPT_DRIFT")
+                job_receipt(key, stored)
         print("REGISTRY_SHADOW_RECEIPT=" + key, flush=True)
         print("REGISTRY_SHADOW_COUNTS=28/28 activation_authority=NO", flush=True)
         return "COMPONENT_STATUS_OBSERVED"
     finally:
         _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
+
+
+def _job_observation_outcome(
+    raw: bytes, receipt: bytes, key: str, *, reviewed_main: str,
+    expected_lanes: frozenset[tuple[str, str]],
+    git_bytes: Callable[..., bytes], boot_id: str,
+) -> str:
+    """Classify anchored receipt bytes, never stdout or a caller's PASS flag."""
+    _need(0 < len(receipt) <= 4 * 1024 * 1024 and _hash(receipt) == key,
+          "JOB_OBSERVATION_RECEIPT_HASH")
+    row = json.loads(receipt)
+    request = json.loads(raw)
+    _need(isinstance(row, dict) and row.get("schema_version") == 1
+          and row.get("reviewed_main") == reviewed_main
+          and row.get("request_sha256") == _hash(raw)
+          and row.get("activation_authority") is False
+          and row.get("registry_written") is False, "JOB_OBSERVATION_IDENTITY")
+    if request.get("mode") == "PREINITIAL_PREREQUISITE":
+        refs = _preinitial_references(request)
+        _need(len(refs) == 1, "JOB_OBSERVATION_SCOPE")
+        ref = refs[0]
+        prepared = _reviewed_request_bytes(
+            ref["prepare_commit"], ref["prepare_request_sha256"], git_bytes,
+        )
+        _need(_hash(prepared) == ref["prepare_request_sha256"],
+              "JOB_OBSERVATION_PREPARE")
+        plan = json.loads(prepared)
+        _preinitial_activation_receipt(
+            receipt, {**ref, "preinitial_observation_sha256": key}, plan,
+            reviewed_main=reviewed_main, git_bytes=git_bytes, boot_id=boot_id,
+        )
+        return "PREINITIAL_EVIDENCE_OBSERVED"
+    comparison = row.get("comparison")
+    _need(row.get("state") == "SHADOW_PARITY_VERIFIED"
+          and isinstance(comparison, dict)
+          and comparison.get("state") == "SHADOW_PARITY_VERIFIED"
+          and comparison.get("activation_authority") is False
+          and comparison.get("registry_written") is False
+          and comparison.get("inventory_sha256") == row.get("inventory_sha256"),
+          "JOB_OBSERVATION_SHADOW")
+    lanes = comparison.get("lanes")
+    _need(isinstance(lanes, list) and len(lanes) == len(expected_lanes) == 28
+          and all(isinstance(lane, dict) for lane in lanes)
+          and {(lane.get("consumer"), lane.get("lane")) for lane in lanes} == expected_lanes,
+          "JOB_OBSERVATION_LANES")
+    return "SHADOW_PARITY_VERIFIED_28_OF_28"
+
+
+def run_job_observation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Internal verified-controller adapter for one newly claimed observation.
+
+    Admission, publication verification and the job-wide fence remain the
+    enclosing controller's responsibility. A lost reply leaves the intent
+    unresolved; this entry never dispatches an existing in-flight claim.
+    The fixed observation adapter retains its own lock and physical gates.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+          and plan.steps[len(records)].operation in (
+              "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+          ), "JOB_OBSERVATION_NEXT_STEP")
+
+    def no_prepare(_: Any) -> bytes:
+        raise RuntimeError("COMPONENT_HOST_JOB_OBSERVATION_PREPARE_FORBIDDEN")
+
+    raw = ledger.next_request(plan, published_preparation=no_prepare)
+    assert raw is not None
+    source_check()
+    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    outcomes: list[tuple[str, str]] = []
+
+    def capture(key: str, receipt: bytes) -> None:
+        _need(not outcomes, "JOB_OBSERVATION_MULTIPLE_RECEIPTS")
+        # The verified observation closure loaded the canonical catalogue.
+        from bybit_workbench.p90_component_contracts import declared_lane_scope
+
+        result = _job_observation_outcome(
+            raw, receipt, key, reviewed_main=reviewed_main,
+            expected_lanes=declared_lane_scope(), git_bytes=git_bytes,
+            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        )
+        outcomes.append((result, key))
+
+    with _pinned_request_history(ledger.historical_request):
+        status = _observe_registry_shadow(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+            lock_path=lock_path, job_receipt=capture,
+        )
+    _need(status == "COMPONENT_STATUS_OBSERVED" and len(outcomes) == 1,
+          "JOB_OBSERVATION_OUTCOME_UNPROVEN")
+    result, key = outcomes[0]
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=result, receipt_sha256=key,
+                         protected_receipt_verified=True)
 
 
 def _activate_initial_registry(

@@ -2108,3 +2108,61 @@ def test_corrupt_operational_history_cannot_fall_back_to_git():
             host._pinned_request_history(lambda commit, key: None),
         ):
             pass
+
+
+def test_job_shadow_receipt_requires_exact_declared_lanes_and_no_authority():
+    from bybit_workbench.p90_component_contracts import declared_lane_scope
+
+    scope = declared_lane_scope()
+    raw = host._json({"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"})
+    comparison = {
+        "state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": "b" * 64,
+        "activation_authority": False, "registry_written": False,
+        "lanes": [{"consumer": c, "lane": lane} for c, lane in sorted(scope)],
+    }
+    row = {"schema_version": 1, "state": "SHADOW_PARITY_VERIFIED",
+           "reviewed_main": "a" * 40, "request_sha256": host._hash(raw),
+           "inventory_sha256": "b" * 64, "comparison": comparison,
+           "activation_authority": False, "registry_written": False}
+
+    def verify():
+        receipt = host._json(row)
+        return host._job_observation_outcome(
+            raw, receipt, host._hash(receipt), reviewed_main="a" * 40,
+            expected_lanes=scope, git_bytes=lambda *_: b"", boot_id="boot",
+        )
+
+    assert verify() == "SHADOW_PARITY_VERIFIED_28_OF_28"
+    original = comparison["lanes"]
+    comparison["lanes"] = original[:-1] + [original[0]]
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_LANES"):
+        verify()
+    comparison["lanes"] = original
+    row["registry_written"] = True
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_IDENTITY"):
+        verify()
+
+
+def test_job_observation_status_alone_cannot_finish(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ledger = Mock()
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="OBSERVE_FULL_SHADOW"),))
+    raw = host._json({"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"})
+    ledger.snapshot.return_value = ("RUNNING", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_observe_registry_shadow",
+                        Mock(return_value="COMPONENT_STATUS_OBSERVED"))
+    args = dict(reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path / "lock")
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_OUTCOME_UNPROVEN"):
+        host.run_job_observation(plan, ledger, **args)
+    ledger.claim.assert_called_once()
+    ledger.finish.assert_not_called()
+    assert host._REQUEST_HISTORY.get() is None
+    ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", ())
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_NEXT_STEP"):
+        host.run_job_observation(plan, ledger, **args)
+    ledger.claim.assert_called_once()
