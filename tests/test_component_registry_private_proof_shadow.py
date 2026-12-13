@@ -140,3 +140,21 @@ def test_guard_does_not_extend_to_unrelated_lanes():
     shadow.require_private_proof_endpoint_attestation(
         frozenset({("ENTRY_MAIN", "private-account"), ("EXIT", "market-quote")}),
     )
+
+def test_directed_exit_scope_is_exact_release_not_mixed_hashes():
+    legacy = shadow.source_blobs("EXIT", shadow._PROVIDER)
+    directed = shadow.source_blobs(
+        "EXIT", shadow._PROVIDER, source_commit=shadow._EXIT_DIRECTED_COMMIT,
+    )
+    assert set(directed) - set(legacy) == {
+        ("EXIT", "src/bybit_workbench/p90_exit_source_identity.py"),
+    }
+    assert {key for key in directed if directed[key] != legacy.get(key)} == {
+        ("EXIT", path) for path in shadow._EXIT_DIRECTED_FILES
+    }
+    assert shadow.source_blobs("EXIT", shadow._PROVIDER, source_commit="f"*40) == legacy
+    assert shadow.source_blobs(
+        "GATEWAY", shadow._PROVIDER, source_commit=shadow._EXIT_DIRECTED_COMMIT,
+    ) == shadow.source_blobs("GATEWAY", shadow._PROVIDER)
+    with pytest.raises(shadow.PrivateProofShadowBlocked, match="CLIENT_SOURCE"):
+        shadow.source_blobs("EXIT", shadow._LEGACY, source_commit=shadow._EXIT_DIRECTED_COMMIT)

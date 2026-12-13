@@ -241,3 +241,80 @@ def test_v2_recovery_requires_exact_v1_ancestor_and_all_reviewed_bytes():
     diffs[middle].append("M\tforeign.py")
     with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)
+
+def test_v3_recovery_requires_exact_predecessor_and_relative_scope():
+    import hashlib
+    import json
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    module = ast.parse(path.read_text())
+    names = {"ControllerError", "_verify_job_management_recovery_delta"}
+    constants = {"_JOB_MANAGEMENT_RECOVERY", "_JOB_MANAGEMENT_RECOVERY_FILES",
+                 "_JOB_OBSERVER_RECOVERY_FILES", "_JOB_EXIT_SHADOW_RECOVERY_CHANGED",
+                 "_JOB_EXIT_SHADOW_RECOVERY_FILES"}
+    nodes = [
+        node for node in module.body
+        if (isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names)
+        or (isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in constants for target in node.targets
+        ))
+    ]
+    ns = {"hashlib": hashlib, "json": json, "re": re, "SHA": re.compile(r"[0-9a-f]{40}")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    manifest = ns["_JOB_MANAGEMENT_RECOVERY"]
+    v1, v2 = "e"*40, "f"*40
+    v1tree, v2tree = "1"*40, "2"*40
+    first, second, third = (ns[key] for key in (
+        "_JOB_MANAGEMENT_RECOVERY_FILES", "_JOB_OBSERVER_RECOVERY_FILES",
+        "_JOB_EXIT_SHADOW_RECOVERY_FILES",
+    ))
+    modes = {**third, manifest: "100644"}
+    raw = {name: name.encode() for name in third}
+    descriptors = {}
+    for version, commit, paths, purpose, previous in (
+        (1, v1, first, "GITHUB_READ_TRANSPORT_RECOVERY", None),
+        (2, v2, second, "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY",
+         (v1, v1tree)),
+        (3, REMOTE, third, "GITHUB_READ_OBSERVER_AND_EXIT_SHADOW_RECOVERY", (v2, v2tree)),
+    ):
+        descriptors[commit] = {
+            "schema_version": version, "purpose": purpose, "prior_main": TARGET,
+            "prior_tree": TREE, "files": {p: hashlib.sha256(raw[p]).hexdigest() for p in paths},
+            **({"intermediate_main": previous[0], "intermediate_tree": previous[1]}
+               if previous else {}),
+        }
+    diffs = {(TARGET, c): ["M\t" + p for p in paths] + ["A\t" + manifest]
+             for c, paths in ((v1, first), (v2, second), (REMOTE, third))}
+    diffs[v2, REMOTE] = ["M\t" + p for p in ns["_JOB_EXIT_SHADOW_RECOVERY_CHANGED"]]
+    diffs[v2, REMOTE].append("M\t" + manifest)
+
+    def git(*args):
+        if args[0] == "rev-parse":
+            return {TARGET+"^{tree}": TREE, v1+"^{tree}": v1tree, v2+"^{tree}": v2tree,
+                    REMOTE+"^{tree}": REMOTE_TREE}[args[1]]
+        if args[0] == "merge-base":
+            return args[1]
+        if args[0] == "diff":
+            return "\n".join(diffs[args[-2:]])
+        if args[0] == "ls-tree":
+            p = args[-1]
+            return modes[p] + " blob " + "1"*40 + "\t" + p
+        raise AssertionError(args)
+
+    def git_bytes(command, ref):
+        commit, p = ref.split(":", 1)
+        assert command == "show"
+        return json.dumps(descriptors[commit]).encode() if p == manifest else raw[p]
+
+    ns.update(_git=git, _component_git_bytes=git_bytes)
+    check = ns["_verify_job_management_recovery_delta"]
+    check(TARGET, TREE, REMOTE, REMOTE_TREE)
+    diffs[v2, REMOTE].append("M\toperations/infrastructure/component_release_host.py")
+    with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
+        check(TARGET, TREE, REMOTE, REMOTE_TREE)
+    diffs[v2, REMOTE].pop()
+    descriptors[REMOTE].update(intermediate_main=v1, intermediate_tree=v1tree)
+    with pytest.raises(ns["ControllerError"], match="RECOVERY_SOURCE"):
+        check(TARGET, TREE, REMOTE, REMOTE_TREE)

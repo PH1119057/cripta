@@ -153,3 +153,70 @@ def test_market_child_evidence_request_hash_and_verifiers(monkeypatch):
         collector._read_result(result({
             **payload, "snapshot": [first, {**other[0], "publication_id": 43}, *other[1:]],
         }), raw, 107, plan)
+
+@pytest.mark.parametrize("case", ["pending", "closed_ref", "exhausted", "structural"])
+def test_market_retries_only_typed_temporary_whole_snapshot(monkeypatch, case):
+    import psycopg
+
+    from bybit_workbench.market_data import entry_publication_reader as reader
+
+    calls, rolled, sleeps = [], [], []
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def rollback(self):
+            rolled.append(self)
+
+    def connect(**kwargs):
+        assert "default_transaction_read_only=on" in kwargs["options"]
+        db = DB()
+        calls.append(db)
+        return db
+
+    def attest(connection, request, *, observed_at):
+        assert connection.read_only
+        assert connection.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
+        if case == "structural":
+            raise reader.EntryPublicationUnavailable("R06_NATIVE_REF_MALFORMED")
+        if case == "exhausted" or len(calls) == 1:
+            if case == "closed_ref":
+                raise reader.ClosedRefTemporarilyUnavailable(())
+            raise reader.ObserverPublicationPending(42, "a"*32)
+        return ("all four lanes",)
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(collector, "attest_snapshot", attest)
+    monkeypatch.setattr(collector.time, "sleep", sleeps.append)
+    if case == "structural":
+        with pytest.raises(reader.EntryPublicationUnavailable, match="NATIVE_REF_MALFORMED"):
+            collector.serve_snapshot({})
+        assert len(calls) == 1 and not sleeps
+    elif case == "exhausted":
+        with pytest.raises(reader.ObserverPublicationPending):
+            collector.serve_snapshot({})
+        assert len(calls) == 3 and sleeps == [0.5, 1.0]
+    else:
+        assert collector.serve_snapshot({}) == ("all four lanes",)
+        assert len(calls) == 2 and sleeps == [0.5]
+    assert rolled == calls
+
+
+def test_market_child_refusal_is_diagnostic_only():
+    for raw, expected in (
+        (b"Traceback...\nObserverPublicationPending: R06_PUBLICATION_IDENTITY_OR_AGE_INVALID",
+         "CHILD_R06_PUBLICATION_IDENTITY_OR_AGE_INVALID"),
+        (b"EntryPublicationUnavailable: R06_NATIVE_REF_MALFORMED",
+         "CHILD_R06_NATIVE_REF_MALFORMED"),
+        (b"RuntimeError: R06_NATIVE_REF_MALFORMED", "CHILD_REFUSED"),
+        (b"EntryPublicationUnavailable: SECRET_DATA", "CHILD_REFUSED"),
+        (b"EntryPublicationUnavailable: R06_HAS secret body", "CHILD_REFUSED"),
+    ):
+        result = SimpleNamespace(returncode=1, stderr=raw, stdout=b"")
+        assert collector._child_refusal(result) == expected
+        with pytest.raises(collector.MarketCollectorBlocked, match=expected):
+            collector._read_result(result, b"x", 107, object())

@@ -14,6 +14,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -208,24 +209,60 @@ def serve_snapshot(request):
     import psycopg
     from psycopg import IsolationLevel
 
-    with psycopg.connect(
-        host="/var/run/postgresql", port=5432, dbname="cripta", user="cripta",
-        connect_timeout=5, requirepeer="postgres",
-        options=("-c default_transaction_read_only=on "
-                 "-c statement_timeout=5000 -c lock_timeout=1000"),
-    ) as connection:
-        connection.isolation_level = IsolationLevel.REPEATABLE_READ
-        connection.read_only = True
+    from bybit_workbench.market_data.entry_publication_reader import (
+        ClosedRefTemporarilyUnavailable,
+        ObserverPublicationPending,
+    )
+
+    # Only existing typed temporary refusals may request a new complete
+    # atomic snapshot. Structural, identity and other refusals stay fatal.
+    for attempt in range(3):
         try:
-            return attest_snapshot(connection, request, observed_at=datetime.now(UTC))
-        finally:
-            connection.rollback()
+            with psycopg.connect(
+                host="/var/run/postgresql", port=5432, dbname="cripta", user="cripta",
+                connect_timeout=5, requirepeer="postgres",
+                options=("-c default_transaction_read_only=on "
+                         "-c statement_timeout=5000 -c lock_timeout=1000"),
+            ) as connection:
+                connection.isolation_level = IsolationLevel.REPEATABLE_READ
+                connection.read_only = True
+                try:
+                    return attest_snapshot(connection, request, observed_at=datetime.now(UTC))
+                finally:
+                    connection.rollback()
+        except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending):
+            if attempt == 2:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    raise MarketCollectorBlocked("MARKET_SHADOW_COLLECTOR_SNAPSHOT_UNAVAILABLE")
+
+
+def _child_refusal(result):
+    """Bounded diagnostic only; stderr never grants retry or acceptance."""
+    raw = getattr(result, "stderr", b"")
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= 16384:
+        return "CHILD_REFUSED"
+    lines = raw.decode("ascii", errors="replace").strip().splitlines()
+    if not lines:
+        return "CHILD_REFUSED"
+    matched = re.fullmatch(
+        r"(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*"
+        r"(?:ObserverPublicationPending|ClosedRefTemporarilyUnavailable|"
+        r"ClosedRefStructuralError|EntryPublicationUnavailable|ExitPublicationUnavailable|"
+        r"R10ExecutionPublicationUnavailable|DirectedMarketInputBlocked|"
+        r"ObserverMarketShadowBlocked|MarketCollectorBlocked): ([A-Z][A-Z0-9_:]{1,90})",
+        lines[-1],
+    )
+    if matched and matched[1].startswith(("R06_", "R08_", "R10_", "MARKET_SHADOW_",
+                                          "OBSERVER_MARKET_SHADOW_", "BLOCKED_INPUT_CONTRACT:")):
+        return "CHILD_" + matched[1].replace(":", "_")
+    return "CHILD_REFUSED"
 
 
 def _read_result(result, raw, uid, plan):
     from component_registry_backfill import verify_market_shadow_evidence
 
-    _need(result.returncode == 0 and 0 < len(result.stdout) <= 65536, "CHILD_REFUSED")
+    _need(result.returncode == 0 and 0 < len(result.stdout) <= 65536, _child_refusal(result))
     try:
         row = json.loads(result.stdout)
     except (ValueError, UnicodeError) as exc:
