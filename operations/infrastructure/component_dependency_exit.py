@@ -244,6 +244,13 @@ def _derive_exit_successor_package(
             "prior_successor_main", "prior_successor_request_sha256",
         )} if repeated else {}),
         "source_compatibility_commit": prior_plan["source_compatibility_commit"],
+        **({"preinitial_market": {
+            "observation_sha256": plan["preinitial_market_observation_sha256"],
+            "market_source_commit": plan["preinitial_market_source_commit"],
+            "market_artifact_digest": plan["preinitial_market_artifact_digest"],
+            "market_dependency_digest": plan["preinitial_market_dependency_digest"],
+            "catalogue_sha256": dep.digest(files["src/bybit_workbench/p90_component_contracts.py"]),
+        }} if "preinitial_market_observation_sha256" in plan else {}),
         "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
         "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
     })

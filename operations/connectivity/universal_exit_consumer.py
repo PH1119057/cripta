@@ -14,6 +14,10 @@ from typing import Any
 import psycopg
 from psycopg.rows import dict_row, tuple_row
 
+from bybit_workbench.p90_exit_source_identity import (
+    ExitSourceResolver,
+    load_preinitial_exit_market_proof,
+)
 from bybit_workbench.universal_entry.contracts import FrozenPolicy
 from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION as P90_REAL_VERSION
@@ -270,6 +274,7 @@ def run_once(
     source_connection: psycopg.Connection[Any] | None = None,
     now: datetime | None = None,
     run_generic: bool = True,
+    source_resolver: ExitSourceResolver | None = None,
 ) -> str:
     current = (now or datetime.now(UTC)).astimezone(UTC)
     # A protected OPEN position is an Exit obligation even when new Entry is
@@ -279,7 +284,8 @@ def run_once(
         if __package__
         else "p90_real_independent_exit"
     )
-    p90 = str(firstfill_module.run_p90_exit_once(connection, now=current))
+    source_args = {} if source_resolver is None else {"source_resolver": source_resolver}
+    p90 = str(firstfill_module.run_p90_exit_once(connection, now=current, **source_args))
     firstfill_module.audit_firstfill_exit_result(
         connection, result=p90, observed_at=current,
     )
@@ -315,7 +321,7 @@ def run_once(
         try:
             recovery = recovery_module.run_p90_persistent_trail_once(
                 connection, source_connection,
-                loaded_commit=LOADED_COMMIT, now=current,
+                loaded_commit=LOADED_COMMIT, now=current, **source_args,
             )
         except Exception as exc:
             # An unsafe/currently unavailable proof blocks only this recovery
@@ -345,7 +351,7 @@ def run_once(
             connection,
             source_connection,
             loaded_commit=LOADED_COMMIT,
-            now=current,
+            now=current, **source_args,
         ))
         if not run_generic:
             if p90_firstfill_blocked:
@@ -420,14 +426,25 @@ def main() -> int:
         if P90_R06_OWNER == "ENABLED"
         else None
     )
+    # A scoped component has an explicit sealed migration input. Missing or
+    # invalid evidence must not trigger the broad legacy predicate fallback.
+    component_commit = os.environ.get("CRIPTA_EXIT_COMPONENT_COMMIT", "").strip().lower()
+    source_resolver = None
     try:
         while running:
             try:
+                if P90_R06_OWNER == "ENABLED" and component_commit and source_resolver is None:
+                    source_resolver = ExitSourceResolver(
+                        component_commit, load_preinitial_exit_market_proof(
+                            loaded_component_commit=component_commit, legacy_cohort=LOADED_COMMIT,
+                        ),
+                    )
                 result = (
                     run_once(
                         connection,
                         source_connection=source_connection,
                         run_generic=CONSUMER_ARM == "ENABLED",
+                        source_resolver=source_resolver,
                     )
                     if P90_R06_OWNER == "ENABLED"
                     else run_once(connection)

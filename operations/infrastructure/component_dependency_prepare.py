@@ -2657,6 +2657,14 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
         _need(row.get("component") == "EXIT" and prior_successor <= row.keys(),
               "SUCCESSOR_PRIOR_SUCCESSOR_SCOPE")
         fields.update(prior_successor_main=40, prior_successor_request_sha256=64)
+    market = {"preinitial_market_observation_sha256": 64,
+              "preinitial_market_source_commit": 40,
+              "preinitial_market_artifact_digest": 64,
+              "preinitial_market_dependency_digest": 64}
+    if isinstance(row, dict) and market.keys() & row.keys():
+        _need(row.get("component") == "EXIT" and market.keys() <= row.keys()
+              and prior_successor <= row.keys(), "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
+        fields.update(market)
     mode = {"observer_successor_mode"} if isinstance(row, dict) and (
         "observer_successor_mode" in row
     ) else set()
@@ -3419,6 +3427,13 @@ def _prepare_exit_successor_locked(
                             expected_restarts=int(initial["NRestarts"]))
     _need(int(str(loaded["pid"])) == pid
           and loaded == prior_plan.get("selected_process", loaded), "SUCCESSOR_EXIT_PRIOR_PID")
+    plan = _successor_request(raw)
+    if "preinitial_market_observation_sha256" in plan:
+        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+        history.verify_exit_preinitial_market(
+            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root, source_check=source_check,
+        )
     _stage_sealed_successor_files(root, files)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     source_check()
@@ -4518,6 +4533,13 @@ def _activate_exit_successor_locked(
                runtime_behavior_verified=False)
         return "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED"
 
+    plan = _successor_request(prepared)
+    if "preinitial_market_observation_sha256" in plan:
+        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+        history.verify_exit_preinitial_market(
+            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            state_root=state_root, backup_root=backup_root, source_check=source_check,
+        )
     initial = _binding_unit(owner)
     _need(int(initial["MainPID"]) == receipt_pid
           and _unit_file(owner.unit_path) == prior, "SUCCESSOR_EXIT_PRIOR_DRIFT")

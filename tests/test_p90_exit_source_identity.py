@@ -153,3 +153,71 @@ def test_missing_direct_input_and_split_provider_fail_closed():
         ex.select_exit_market_provider(
             selected(), loaded_component_commit=COHORT, use=ex.ExitSourceUse.CONTINUOUS,
         )
+
+
+def preinitial_proof():
+    catalogue = b"reviewed catalogue"
+    checksum = ex.hashlib.sha256(catalogue).hexdigest()
+    raw = ex._canonical({
+        "schema": 1, "component": "EXIT", "rollback": "SEALED_PREDECESSOR",
+        "source_commit": EXIT.source_commit, "source_compatibility_commit": COHORT,
+        "dependency_digest": EXIT.dependency_closure_digest,
+        "local_sources": {ex._CATALOGUE: checksum},
+        "preinitial_market": {
+            "observation_sha256": "7" * 64, "market_source_commit": MARKET.source_commit,
+            "market_artifact_digest": MARKET.artifact_digest,
+            "market_dependency_digest": MARKET.dependency_closure_digest,
+            "catalogue_sha256": checksum,
+        },
+    })
+    return raw, catalogue
+
+
+@pytest.mark.parametrize("use", list(ex.ExitSourceUse))
+def test_explicit_preinitial_mode_keeps_history_and_current_provider_separate(monkeypatch, use):
+    db, _, _, _, _ = fixture(monkeypatch)
+    raw, catalogue = preinitial_proof()
+    proof = ex.parse_preinitial_exit_market_proof(
+        raw, loaded_component_commit=EXIT.source_commit, legacy_cohort=COHORT,
+        catalogue=catalogue,
+    )
+    result = ex.ExitSourceResolver(EXIT.source_commit, proof).inspect(
+        db, epoch_id=EPOCH, legacy_cohort=COHORT, bundles=(), use=use,
+    )
+    assert result.origin_commit == ORIGIN
+    assert result.approved_producers == frozenset({MARKET.source_commit})
+    assert result.market_provider.artifact_digest == MARKET.artifact_digest
+    assert result.lineage.historical_writers == frozenset({ORIGIN, COHORT, WRITER})
+    assert not isinstance(proof, RuntimeSelection)
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong-consumer", "wrong-cohort", "catalogue", "scope"])
+def test_preinitial_does_not_infer_provider_or_accept_wrong_artifact(fault):
+    raw, catalogue = preinitial_proof()
+    value = json.loads(raw)
+    if fault == "missing":
+        value.pop("preinitial_market")
+    elif fault == "wrong-consumer":
+        value["source_commit"] = ORIGIN
+    elif fault == "wrong-cohort":
+        value["source_compatibility_commit"] = ORIGIN
+    elif fault == "catalogue":
+        catalogue = b"other catalogue"
+    else:
+        value["preinitial_market"]["generation_id"] = "invented"
+    with pytest.raises(ex.ExitSourceIdentityBlocked):
+        ex.parse_preinitial_exit_market_proof(
+            ex._canonical(value), loaded_component_commit=EXIT.source_commit,
+            legacy_cohort=COHORT, catalogue=catalogue,
+        )
+
+
+def test_explicit_online_failure_has_no_preinitial_fallback(monkeypatch):
+    db, _, _, _, _ = fixture(monkeypatch)
+    invalid = replace(selected(), database_verified=False)
+    with pytest.raises(RuntimeRegistryBlocked, match="ONLINE_SELECTION_REQUIRED"):
+        ex.ExitSourceResolver(EXIT.source_commit, invalid).inspect(
+            db, epoch_id=EPOCH, legacy_cohort=COHORT, bundles=(),
+            use=ex.ExitSourceUse.CONTINUOUS,
+        )
+    db.execute.assert_not_called()

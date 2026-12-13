@@ -99,7 +99,7 @@ def test_independent_exit_runs_before_generic_consumer_and_ignores_entry_gate():
     )
     body = ast.get_source_segment(source, main)
     assert body is not None
-    assert "run_p90_exit_once(connection, now=current)" in body
+    assert "run_p90_exit_once(connection, now=current, **source_args)" in body
     assert body.index("run_p90_exit_once(") < body.index("materialize_once(")
     assert "_execution_gate_enabled(" not in body
     assert "OWNER_ARM" not in body

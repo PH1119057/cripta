@@ -3572,3 +3572,168 @@ def activate_initial_registry(
     source_check()
     # Unknown response leaves the fence for explicit reconciliation above.
     return str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
+
+
+# One-time transitional Exit prerequisite, only for the existing sealed
+# successor actuator. No registry generation is synthesized or activated.
+_EXIT_PREINITIAL_LANES = {
+    "market-publication": ("market", "p90.market.publication"),
+    "market-quote": ("market", "p90.market.execution-quote"),
+    "postfill-source": ("remaining_live", "p90.market.postfill-window"),
+    "native-mfe-closed5m": ("remaining_live", "p90.market.native-mfe-closed5m"),
+}
+_EXIT_CATALOGUE = "src/bybit_workbench/p90_component_contracts.py"
+_EXIT_OWNER_SOURCES = frozenset({
+    "operations/connectivity/p90_r06_exit_owner.py",
+    "operations/connectivity/p90_real_independent_exit.py",
+    "operations/connectivity/p90_real_persistent_trail.py",
+    "operations/connectivity/universal_exit_consumer.py",
+})
+_EXIT_MARKET_READERS = (
+    "src/bybit_workbench/market_data/exit_publication_reader.py",
+    "src/bybit_workbench/market_data/r10_execution_publication.py",
+    "src/bybit_workbench/market_data/shared_closed_candles.py",
+    "src/bybit_workbench/domain/models.py",
+    "src/bybit_workbench/market_identity.py",
+)
+
+
+def _observed_release(row: Mapping[str, Any]) -> dict[str, str]:
+    component, commit, artifact, dependency = (row[key] for key in (
+        "component", "source_commit", "artifact_digest", "dependency_digest",
+    ))
+    return {
+        "component_id": component, "source_commit": commit,
+        "release_id": "artifact-" + digest(_canonical([component, commit, artifact, dependency])),
+        "artifact_digest": artifact, "dependency_closure_digest": dependency,
+    }
+
+
+def _exit_preinitial_observation(
+    raw: bytes, plan: dict[str, Any], reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, Any]:
+    """Validate the exact protected prior observation, not its health verdict.
+
+    The candidate changes only the identity-resolution boundary of the
+    relevant owner paths. The underlying observed reader bytes and catalogue
+    must remain unchanged; changed owners still require candidate CI and
+    actual post-install behavior acceptance. The observation itself never
+    supplies an ACTIVE registry generation or a financial authorization.
+    """
+    need(0 < len(raw) <= 4 * 1024 * 1024
+         and digest(raw) == plan["preinitial_market_observation_sha256"],
+         "EXIT_PREINITIAL_RECEIPT_HASH")
+    body = json.loads(raw)
+    need(isinstance(body, dict) and body.get("schema_version") == 1
+         and body.get("state") == "PREINITIAL_EVIDENCE_OBSERVED"
+         and body.get("activation_authority") is False and body.get("registry_written") is False
+         and body.get("runtime_behavior_verified") is False
+         and body.get("full_shadow_verified") is False, "EXIT_PREINITIAL_RECEIPT_SCOPE")
+    main, inventory = body.get("reviewed_main"), body.get("physical_inventory")
+    need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+         and isinstance(inventory, list) and len(inventory) == 23
+         and digest(_canonical(inventory)) == body.get("inventory_sha256"),
+         "EXIT_PREINITIAL_INVENTORY")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    git_bytes("merge-base", "--is-ancestor", plan["source_commit"], reviewed_main)
+    need(git_bytes("show", main + ":" + _EXIT_CATALOGUE)
+         == git_bytes("show", plan["source_commit"] + ":" + _EXIT_CATALOGUE),
+         "EXIT_PREINITIAL_CATALOGUE_DRIFT")
+    members = {row["component"]: row for row in inventory}
+    need(len(members) == len(inventory) and {"EXIT", "MARKET_SOURCE"} <= members.keys(),
+         "EXIT_PREINITIAL_MEMBERS")
+    market, exit_owner = members["MARKET_SOURCE"], members["EXIT"]
+    need(market["source_commit"] == plan["preinitial_market_source_commit"]
+         and market["artifact_digest"] == plan["preinitial_market_artifact_digest"]
+         and market["dependency_digest"] == plan["preinitial_market_dependency_digest"]
+         and exit_owner["source_commit"] == plan["baseline_commit"]
+         and exit_owner["dependency_digest"] == plan["dependency_digest"],
+         "EXIT_PREINITIAL_RELEASE_DRIFT")
+    provider, consumer = _observed_release(market), _observed_release(exit_owner)
+    groups = body["groups"]
+    for lane, (group, contract) in _EXIT_PREINITIAL_LANES.items():
+        data = groups[group]
+        need(data["state"] == "OBSERVED" and data["evidence_scope"] == "CURRENT_INSTALLED",
+             "EXIT_PREINITIAL_GROUP:" + group)
+        matches = [row for row in data["evidence"]
+                   if row.get("consumer") == "EXIT" and row.get("lane") == lane]
+        need(len(matches) == 1, "EXIT_PREINITIAL_LANE:" + lane)
+        row = matches[0]
+        need(row.get("contract_id") == contract and row.get("provider_release") == provider
+             and row.get("consumer_release") == consumer
+             and row.get("activation_authority") is False and row.get("trading_effect") == "NONE",
+             "EXIT_PREINITIAL_LANE_IDENTITY:" + lane)
+        if group == "market":
+            need(row.get("evidence_kind") == "R08_R10_EXACT_INPUT_SHADOW"
+                 and any(item.get("data_available") is True
+                         for item in row["results"]), "EXIT_PREINITIAL_MARKET_POSITIVE")
+        else:
+            need(row.get("evidence_kind") == "REMAINING_ENDPOINT_CONTRACT_SHADOW"
+                 and row.get("endpoint_attestation") == "VERIFIED_CONTRACT_ONLY"
+                 and row.get("synthetic_replay") == "PASS_SYNTHETIC"
+                 and row.get("inventory_sha256") == body["inventory_sha256"],
+                 "EXIT_PREINITIAL_REMAINING_LANE")
+            for path, checksum in row["consumer_sources"].items():
+                if path not in _EXIT_OWNER_SOURCES:
+                    need(digest(git_bytes("show", plan["source_commit"] + ":" + path)) == checksum,
+                         "EXIT_PREINITIAL_READER_DRIFT:" + lane)
+    for path in _EXIT_MARKET_READERS:
+        need(git_bytes("show", plan["baseline_commit"] + ":" + path)
+             == git_bytes("show", plan["source_commit"] + ":" + path),
+             "EXIT_PREINITIAL_MARKET_READER_DRIFT")
+    return market
+
+
+def verify_exit_preinitial_market(
+    stage: Any, plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    state_root: Path, backup_root: Path, source_check: Callable[[], None],
+) -> None:
+    """Reprove only the observed upstream MarketSource in the existing lock.
+
+    The enclosing prepare/activate actuator owns the lock and source fence.
+    No runtime is started, no registry writer invoked, no DB mutation.
+    """
+    from component_release_host import _protected, _unit
+
+    source_check()
+    key = plan["preinitial_market_observation_sha256"]
+    need(_DIGEST.fullmatch(key) is not None, "EXIT_PREINITIAL_KEY")
+    path = state_root / ("registry-preinitial-" + key + ".json")
+    info = _protected(path)
+    need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+         "EXIT_PREINITIAL_RECEIPT_MODE")
+    observed = _exit_preinitial_observation(
+        _protected_read(path, 4 * 1024 * 1024), plan, reviewed_main, git_bytes,
+    )
+    name, units = stage.registered_component_scope()["MARKET_SOURCE"]
+    need(len(units) == 1, "EXIT_PREINITIAL_MARKET_SCOPE")
+    before = {unit: _unit(unit) for unit in units}
+    expected = (observed["source_commit"], observed["dependency_digest"])
+    dependency = stage._verify_binding_dependency(state_root, expected[1])
+    selected = _special_successor_history(
+        stage, state_root, {"MARKET_SOURCE": expected}, before, reviewed_main, git_bytes,
+    ).get("MARKET_SOURCE")
+    if selected is not None:
+        member = _special_successor_artifact(
+            stage, selected, dependency, state_root, backup_root, reviewed_main, git_bytes,
+        )
+    else:
+        binding = _history(
+            stage, state_root, {"MARKET_SOURCE": expected}, reviewed_main, git_bytes,
+        )["MARKET_SOURCE"]
+        root = stage._COMPONENTS / name / "releases" / expected[0]
+        backup = backup_root / ("dependency-bind-" + binding.request_digest)
+        need(digest(_protected_read(backup / "manifest.json")) == binding.admission_manifest_digest,
+             "EXIT_PREINITIAL_MARKET_BACKUP")
+        artifact, processes = _special_artifact(
+            stage, root, dependency, binding, units, backup, state_root, reviewed_main, git_bytes,
+        )
+        member = PhysicalMember("MARKET_SOURCE", expected[0], artifact, expected[1],
+                                binding.accepted_at, binding.request_digest, processes)
+    # Reuse only the very invocation observed by the preceding controller.
+    # A provider change requires a new upstream observation, not an allowlist.
+    current = {**asdict(member), "accepted_at": member.accepted_at.isoformat()}
+    need(_canonical(current) == _canonical(observed)
+         and {unit: _unit(unit) for unit in units} == before,
+         "EXIT_PREINITIAL_MARKET_PHYSICAL_DRIFT")
+    source_check()
