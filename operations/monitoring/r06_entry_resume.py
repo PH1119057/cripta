@@ -476,7 +476,52 @@ class DirectedCursorTransfer:
                 self.target_receipt_sha256, self.previous, self.target, self.session, self.producer)
 
 
-def _directed_cursor_rows(connection: Any, transfer: DirectedCursorTransfer) -> list[dict]:
+_PREINITIAL_TRANSFERS = "strategy_entry.p90_r06_preinitial_cursor_transfers"
+
+
+@dataclass(frozen=True, slots=True)
+class PreinitialCursorTransfer:
+    """Controller-attested artifact lineage before any ACTIVE registry generation."""
+
+    request_sha256: str
+    direction: str
+    previous_manifest_sha256: str
+    target_manifest_sha256: str
+    observation_sha256: str
+    prepare_receipt_sha256: str
+    previous: str
+    target: str
+    session: str
+    producer: str
+
+    def validate(self) -> None:
+        if not (
+            self.direction in ("FORWARD", "ROLLBACK")
+            and self.previous != self.target
+            and self.previous_manifest_sha256 != self.target_manifest_sha256
+            and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{64}", x) is not None
+                    for x in (self.request_sha256, self.previous_manifest_sha256,
+                              self.target_manifest_sha256, self.observation_sha256,
+                              self.prepare_receipt_sha256))
+            and all(isinstance(x, str) and re.fullmatch(r"[a-f0-9]{40}", x) is not None
+                    for x in (self.previous, self.target, self.producer))
+            and isinstance(self.session, str)
+            and re.fullmatch(r"[a-f0-9]{32}", self.session) is not None
+        ):
+            raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_IDENTITY")
+
+    def identity(self) -> tuple:
+        self.validate()
+        return (self.request_sha256, self.direction, self.previous_manifest_sha256,
+                self.target_manifest_sha256, self.observation_sha256,
+                self.prepare_receipt_sha256, self.previous, self.target, self.session,
+                self.producer)
+
+
+_CursorTransfer = DirectedCursorTransfer | PreinitialCursorTransfer
+
+
+def _directed_cursor_rows(connection: Any, transfer: _CursorTransfer) -> list[dict]:
     rows = connection.execute(
         "SELECT to_jsonb(c) FROM " + _CURSOR_TABLE +
         " c WHERE source_session_id=%s ORDER BY strategy_id FOR UPDATE", (transfer.session,),
@@ -497,7 +542,7 @@ def _directed_cursor_rows(connection: Any, transfer: DirectedCursorTransfer) -> 
 
 
 def _directed_expected(
-    transfer: DirectedCursorTransfer, expected: list[dict], bundles: tuple[Any, ...],
+    transfer: _CursorTransfer, expected: list[dict], bundles: tuple[Any, ...],
 ) -> list[dict]:
     transfer.validate()
     if len(bundles) != 2 or {b.card.strategy_id for b in bundles} != {MAIN_ID, SUB_ID}:
@@ -526,7 +571,7 @@ def _directed_expected(
     return json.loads(json.dumps(rows, sort_keys=True, allow_nan=False))
 
 
-def _directed_event(connection: Any, transfer: DirectedCursorTransfer, direction: str) -> Any:
+def _directed_event(connection: Any, transfer: _CursorTransfer, direction: str) -> Any:
     return connection.execute(
         "SELECT previous_generation,target_generation,previous_receipt_sha256,"
         "target_receipt_sha256,previous_release,target_release,source_session_id,"
@@ -545,6 +590,38 @@ def _directed_actor_lock(connection: Any) -> None:
         raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_OWNER_BUSY")
 
 
+def _cas_cursor_transfer(
+    connection: Any, transfer: _CursorTransfer, before: list[dict],
+) -> None:
+    """Existing exact dual-cursor CAS shared by the two typed audit paths."""
+    if _directed_cursor_rows(connection, transfer) != before:
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CURSOR_DRIFT")
+    for row in before:
+        ids = {row["bootstrap_publication_id"], row["last_publication_id"]}
+        found = connection.execute(
+            "SELECT publication_id FROM analytics.market_publications "
+            "WHERE publication_id=ANY(%s) AND source_session_id=%s "
+            "AND producer_release_commit=%s AND publication_status='WATERMARKS_ONLY'",
+            (sorted(ids), transfer.session, transfer.producer),
+        ).fetchall()
+        if {r[0] for r in found} != ids:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_PUBLICATION_LINEAGE")
+        changed = connection.execute(
+            "UPDATE " + _CURSOR_TABLE + " SET consumer_release_commit=%s "
+            "WHERE strategy_id=%s AND strategy_version=%s AND source_session_id=%s "
+            "AND consumer_release_commit=%s AND frame_number=%s AND frame_index=%s "
+            "AND last_publication_id=%s",
+            (transfer.target, row["strategy_id"], row["strategy_version"], transfer.session,
+             transfer.previous, row["frame_number"], row["frame_index"],
+             row["last_publication_id"]),
+        )
+        if changed.rowcount != 1:
+            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CAS")
+    after = [{**row, "consumer_release_commit": transfer.target} for row in before]
+    if _directed_cursor_rows(connection, transfer) != after:
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_POSTCONDITION")
+
+
 def transfer_directed_cursors(
     connection: Any, *, transfer: DirectedCursorTransfer, expected: list[dict],
     bundles: tuple[Any, ...], verify_admission: Callable[[DirectedCursorTransfer], None],
@@ -556,6 +633,8 @@ def transfer_directed_cursors(
     backend, with the reviewed release lock and both source artifacts verified
     by the controller. A durable existing event is reconciliation, not replay.
     """
+    if not isinstance(transfer, DirectedCursorTransfer):
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_IDENTITY")
     before = _directed_expected(transfer, expected, bundles)
     verify_admission(transfer)
     with guarded_adoption_transaction(connection, session=transfer.session,
@@ -575,32 +654,7 @@ def transfer_directed_cursors(
                 raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_ROLLBACK_LINEAGE")
         elif _directed_event(connection, transfer, "ROLLBACK") is not None:
             raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_RECONCILE_REQUIRED")
-        if _directed_cursor_rows(connection, transfer) != before:
-            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CURSOR_DRIFT")
-        for row in before:
-            ids = {row["bootstrap_publication_id"], row["last_publication_id"]}
-            found = connection.execute(
-                "SELECT publication_id FROM analytics.market_publications "
-                "WHERE publication_id=ANY(%s) AND source_session_id=%s "
-                "AND producer_release_commit=%s AND publication_status='WATERMARKS_ONLY'",
-                (sorted(ids), transfer.session, transfer.producer),
-            ).fetchall()
-            if {r[0] for r in found} != ids:
-                raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_PUBLICATION_LINEAGE")
-            changed = connection.execute(
-                "UPDATE " + _CURSOR_TABLE + " SET consumer_release_commit=%s "
-                "WHERE strategy_id=%s AND strategy_version=%s AND source_session_id=%s "
-                "AND consumer_release_commit=%s AND frame_number=%s AND frame_index=%s "
-                "AND last_publication_id=%s",
-                (transfer.target, row["strategy_id"], row["strategy_version"], transfer.session,
-                 transfer.previous, row["frame_number"], row["frame_index"],
-                 row["last_publication_id"]),
-            )
-            if changed.rowcount != 1:
-                raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CAS")
-        after = [{**row, "consumer_release_commit": transfer.target} for row in before]
-        if _directed_cursor_rows(connection, transfer) != after:
-            raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_POSTCONDITION")
+        _cas_cursor_transfer(connection, transfer, before)
         connection.execute(
             "INSERT INTO " + _DIRECTED_TRANSFERS +
             " (request_sha256,direction,previous_generation,target_generation,"
@@ -620,6 +674,8 @@ def reconcile_directed_cursors(
     Only while the stopped owner is fenced, before any next cursor progress.
     A missing event or different cursor is not permission to reissue DML.
     """
+    if not isinstance(transfer, DirectedCursorTransfer):
+        raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_IDENTITY")
     before = _directed_expected(transfer, expected, bundles)
     with guarded_adoption_transaction(connection, session=transfer.session,
                                       producer=transfer.producer):
@@ -630,6 +686,80 @@ def reconcile_directed_cursors(
         after = [{**row, "consumer_release_commit": transfer.target} for row in before]
         if _directed_cursor_rows(connection, transfer) != after:
             raise R06ResumeBlocked("R06_DIRECTED_TRANSFER_CURSOR_DRIFT")
+
+
+def _preinitial_event(connection: Any, transfer: PreinitialCursorTransfer, direction: str) -> Any:
+    return connection.execute(
+        "SELECT previous_manifest_sha256,target_manifest_sha256,observation_sha256,"
+        "prepare_receipt_sha256,previous_release,target_release,source_session_id,"
+        "producer_release_commit,before_cursors FROM " + _PREINITIAL_TRANSFERS +
+        " WHERE request_sha256=%s AND direction=%s",
+        (transfer.request_sha256, direction),
+    ).fetchone()
+
+
+def _preinitial_transfer_scope(connection: Any, transfer: PreinitialCursorTransfer) -> None:
+    if any(_directed_event(connection, transfer, direction) is not None
+           for direction in ("FORWARD", "ROLLBACK")):
+        raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_DIRECTED_REQUEST")
+
+
+def transfer_preinitial_cursors(
+    connection: Any, *, transfer: PreinitialCursorTransfer, expected: list[dict],
+    bundles: tuple[Any, ...], verify_admission: Callable[[PreinitialCursorTransfer], None],
+) -> None:
+    """Artifact-only bootstrap CAS; caller supplies fixed reviewed admission."""
+    if not isinstance(transfer, PreinitialCursorTransfer):
+        raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_IDENTITY")
+    before = _directed_expected(transfer, expected, bundles)
+    verify_admission(transfer)
+    with guarded_adoption_transaction(connection, session=transfer.session,
+                                      producer=transfer.producer):
+        _directed_actor_lock(connection)
+        _require_safe_existing_checkpoint_bridge(connection)
+        _preinitial_transfer_scope(connection, transfer)
+        if _preinitial_event(connection, transfer, transfer.direction) is not None:
+            raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_RECONCILE_REQUIRED")
+        if transfer.direction == "ROLLBACK":
+            forward = _preinitial_event(connection, transfer, "FORWARD")
+            reciprocal = (
+                transfer.target_manifest_sha256, transfer.previous_manifest_sha256,
+                transfer.observation_sha256, transfer.prepare_receipt_sha256,
+                transfer.target, transfer.previous, transfer.session, transfer.producer,
+            )
+            if forward is None or forward[:8] != reciprocal:
+                raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_ROLLBACK_LINEAGE")
+        elif _preinitial_event(connection, transfer, "ROLLBACK") is not None:
+            raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_RECONCILE_REQUIRED")
+        _cas_cursor_transfer(connection, transfer, before)
+        connection.execute(
+            "INSERT INTO " + _PREINITIAL_TRANSFERS +
+            " (request_sha256,direction,previous_manifest_sha256,target_manifest_sha256,"
+            "observation_sha256,prepare_receipt_sha256,previous_release,target_release,"
+            "source_session_id,producer_release_commit,before_cursors) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (*transfer.identity(), Jsonb(before)),
+        )
+
+
+def reconcile_preinitial_cursors(
+    connection: Any, *, transfer: PreinitialCursorTransfer, expected: list[dict],
+    bundles: tuple[Any, ...],
+) -> None:
+    """Reconcile the exact artifact event and both cursors, never repeat DML."""
+    if not isinstance(transfer, PreinitialCursorTransfer):
+        raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_IDENTITY")
+    before = _directed_expected(transfer, expected, bundles)
+    with guarded_adoption_transaction(connection, session=transfer.session,
+                                      producer=transfer.producer):
+        _directed_actor_lock(connection)
+        _preinitial_transfer_scope(connection, transfer)
+        event = _preinitial_event(connection, transfer, transfer.direction)
+        if event != (*transfer.identity()[2:], before):
+            raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_EVENT_UNVERIFIED")
+        after = [{**row, "consumer_release_commit": transfer.target} for row in before]
+        if _directed_cursor_rows(connection, transfer) != after:
+            raise R06ResumeBlocked("R06_PREINITIAL_TRANSFER_CURSOR_DRIFT")
 
 
 def scope_waits_at_bootstrap(connection: Any, *, pin: Any, strategy: str,
