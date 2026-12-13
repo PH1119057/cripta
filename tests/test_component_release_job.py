@@ -330,7 +330,7 @@ def test_new_job_can_observe_same_shadow_request_but_not_reuse_receipt(operation
         }
         for i, step in enumerate(p.steps):
             raw = ledger.next_request(
-                p, published_preparation=lambda item: raw_by_ref[item.reference],
+                p, published_preparation=lambda item, refs=raw_by_ref: refs[item.reference],
             )
             claim = ledger.claim(p, reviewed_main="a" * 40, raw=raw)
             receipt = f"{run * 10 + i + 1:064x}"
