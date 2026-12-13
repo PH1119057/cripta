@@ -350,7 +350,7 @@ def admit_verified_job(
     if admission_check is not None:
         admission_check(plan)
     require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_JOB_ADMISSION_MAIN_MOVED")
-    return plan, ledger.admit(plan)
+    return plan, ledger.admit(plan, source=(reviewed_main, reviewed_tree))
 
 
 def classify_adapter_result(step: JobStep, result: str, *,
@@ -417,6 +417,10 @@ class ReleaseJobLedger:
             "PRIMARY KEY(job_id, ordinal))"
         )
         db.execute(
+            "CREATE TABLE IF NOT EXISTS release_job_admissions ("
+            "job_id TEXT PRIMARY KEY, reviewed_main TEXT NOT NULL, reviewed_tree TEXT NOT NULL)"
+        )
+        db.execute(
             "CREATE INDEX IF NOT EXISTS release_job_request_history "
             "ON release_job_steps(reviewed_main, request_sha256)"
         )
@@ -447,7 +451,7 @@ class ReleaseJobLedger:
                         for i, record in enumerate(records)), "RELEASE_JOB_HISTORY_DRIFT")
         return records
 
-    def admit(self, plan: JobPlan) -> str:
+    def admit(self, plan: JobPlan, *, source: tuple[str, str] | None = None) -> str:
         """Persist an already authenticated, verified and derived plan exactly.
 
         Only one unfinished job is allowed on this existing serialized rail.
@@ -461,7 +465,13 @@ class ReleaseJobLedger:
                 (plan.intent.request_sha256,),
             ).fetchone()
             if existing is not None:
-                return self._plan(db, plan)
+                state = self._plan(db, plan)
+                if source is not None:
+                    self._source(db, plan)
+                return state
+            require(source is None or (len(source) == 2 and all(
+                _hex(value, _SHA) for value in source
+            )), "RELEASE_JOB_ADMISSION_SOURCE")
             other = db.execute(
                 "SELECT job_id FROM release_jobs WHERE state NOT IN "
                 "('COMPLETE','ROLLED_BACK','STOPPED') LIMIT 1",
@@ -473,7 +483,27 @@ class ReleaseJobLedger:
                 (plan.intent.request_sha256, plan.plan_sha256,
                  canonical(plan.identity()), "ADMITTED"),
             )
+            if source is not None:
+                db.execute("INSERT INTO release_job_admissions VALUES(?,?,?)",
+                           (plan.intent.request_sha256, *source))
             return "ADMITTED"
+
+    @staticmethod
+    def _source(db: sqlite3.Connection, plan: JobPlan) -> tuple[str, str]:
+        row = db.execute(
+            "SELECT reviewed_main,reviewed_tree FROM release_job_admissions WHERE job_id=?",
+            (plan.intent.request_sha256,),
+        ).fetchone()
+        require(row is not None and len(row) == 2
+                and all(_hex(value, _SHA) for value in row), "RELEASE_JOB_ADMISSION_SOURCE")
+        assert row is not None
+        return str(row[0]), str(row[1])
+
+    def pinned_source(self, plan: JobPlan) -> tuple[str, str]:
+        with self.operations._transaction() as db:
+            self._schema(db)
+            self._plan(db, plan)
+            return self._source(db, plan)
 
     def known(self, job_id: str) -> bool:
         require(_hex(job_id, _DIGEST), "RELEASE_JOB_IDENTITY")
@@ -606,6 +636,11 @@ class ReleaseJobLedger:
             require(state in ("ADMITTED", "RUNNING"), "RELEASE_JOB_TERMINAL")
             require(all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
                         for record in records), "RELEASE_JOB_OUTCOME_RECONCILE")
+            pin = db.execute(
+                "SELECT reviewed_main FROM release_job_admissions WHERE job_id=?",
+                (plan.intent.request_sha256,),
+            ).fetchone()
+            require(pin is None or pin[0] == reviewed_main, "RELEASE_JOB_PINNED_SOURCE")
             ordinal = len(records)
             require(ordinal < len(plan.steps), "RELEASE_JOB_NO_NEXT_STEP")
             require(all(0 <= pred < ordinal for pred in plan.steps[ordinal].predecessors),

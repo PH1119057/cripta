@@ -601,3 +601,30 @@ def test_publication_rejects_main_move_during_evidence(monkeypatch):
     monkeypatch.setattr(github, "current_main", lambda: next(observations))
     with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_MAIN_MOVED_DURING_VERIFY"):
         github.published_release_evidence(TARGET)
+
+
+def test_job_independent_research_advance_keeps_pinned_runtime(monkeypatch):
+    rows = [
+        {"status": "modified", "filename": "research/microstructure/report.md"},
+        {"status": "renamed", "filename": "tests/research/test_new.py",
+         "previous_filename": "tests/research/test_old.py"},
+    ]
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(rows))
+    assert github.component_job_advance(TARGET, HEAD) == (
+        "research/microstructure/report.md", "tests/research/test_new.py",
+        "tests/research/test_old.py",
+    )
+    with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+        github.component_maintenance_advance(TARGET, HEAD)
+
+
+@pytest.mark.parametrize("path", [
+    "docs/SECURITY.md", "operations/infrastructure/component_release_catalogue.json",
+    "research/server/connectivity/safety_observer.py", "src/bybit_workbench/execution.py",
+    ".github/workflows/quality.yml", "uv.lock",
+])
+def test_job_source_advance_rejects_policy_revocation_and_executable_overlap(monkeypatch, path):
+    rows = [{"status": "modified", "filename": path}]
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(rows))
+    with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+        github.component_job_advance(TARGET, HEAD)

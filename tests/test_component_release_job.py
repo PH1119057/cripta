@@ -475,3 +475,18 @@ def test_aggregate_budget_preserves_observer_rollback_reserve():
     with pytest.raises(job.JobDenied, match="INSUFFICIENT_AGGREGATE_BUDGET"):
         job.verify_job_budget(p, 3, remaining_seconds=9000)
     assert job.job_remaining_budget(p, len(p.steps)) == 600
+
+
+def test_job_admission_pins_original_tree_across_reopen(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    original = ("7" * 40, "8" * 40)
+    assert ledger.admit(p, source=original) == "ADMITTED"
+    reopened = job.ReleaseJobLedger(operations)
+    assert reopened.pinned_source(p) == original
+    assert reopened.admit(p, source=("9" * 40, "a" * 40)) == "ADMITTED"
+    assert reopened.pinned_source(p) == original
+    with pytest.raises(job.JobDenied, match="PINNED_SOURCE"):
+        reopened.claim(p, reviewed_main="9" * 40, raw=raw)
+    assert reopened.claim(p, reviewed_main=original[0], raw=raw).state == "INTENT"

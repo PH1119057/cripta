@@ -60,3 +60,11 @@ def test_real_source_fault_still_stops_exact_component(guard, fault):
     with pytest.raises(RuntimeError):
         guard["_check_pinned_component_source"](TARGET, TREE)
     guard["_audit"].assert_not_called()
+
+
+def test_job_source_guard_uses_separate_reviewed_independent_scope(guard):
+    guard["component_job_advance"] = Mock(return_value=("research/microstructure/report.md",))
+    guard["_check_pinned_component_source"](TARGET, TREE, job_scope=True)
+    guard["component_job_advance"].assert_called_once_with(TARGET, REMOTE)
+    guard["component_maintenance_advance"].assert_not_called()
+    assert guard["_audit"].call_args.args == ("COMPONENT_JOB_INDEPENDENT_ADVANCE",)

@@ -42,6 +42,7 @@ from release_controller_github import (
     ToolResult,
     configure_operation_ledger,
     configured_operation_ledger,
+    component_job_advance,
     component_maintenance_advance,
     current_main,
     published_release_evidence,
@@ -979,7 +980,7 @@ def _component_git_bytes(*args: str) -> bytes:
     return result.stdout
 
 
-def _check_pinned_component_source(target: str, target_tree: str) -> None:
+def _check_pinned_component_source(target: str, target_tree: str, *, job_scope: bool = False) -> None:
     """Keep the selected reviewed tree pinned across independent publication.
 
     The initial controller admission still requires exact current main and CI.
@@ -996,7 +997,8 @@ def _check_pinned_component_source(target: str, target_tree: str) -> None:
         return
     if _git("rev-parse", target + "^{tree}") != target_tree:
         raise ControllerError("COMPONENT_SOURCE_TREE_MISMATCH")
-    paths = component_maintenance_advance(target, remote)
+    compare = component_job_advance if job_scope else component_maintenance_advance
+    paths = compare(target, remote)
     if not paths:
         raise ControllerError("COMPONENT_SOURCE_MOVED")
     if head != target:
@@ -1004,7 +1006,7 @@ def _check_pinned_component_source(target: str, target_tree: str) -> None:
             if _git("rev-parse", head + "^{tree}") != remote_tree:
                 raise ControllerError("COMPONENT_SOURCE_TREE_MISMATCH")
         else:
-            component_maintenance_advance(target, head)
+            compare(target, head)
             if not source_can_fast_forward(head, remote):
                 raise ControllerError("COMPONENT_SOURCE_REMOTE_DIVERGENCE")
     # Neither remote movement during comparison nor dirty mirror is certified.
@@ -1013,7 +1015,8 @@ def _check_pinned_component_source(target: str, target_tree: str) -> None:
         raise ControllerError("COMPONENT_SOURCE_MOVED_DURING_VERIFY")
     if _source_state() != (head, True):
         raise ControllerError("COMPONENT_SOURCE_MOVED_DURING_VERIFY")
-    _audit("COMPONENT_INDEPENDENT_MAINTENANCE_ADVANCE",
+    _audit("COMPONENT_JOB_INDEPENDENT_ADVANCE" if job_scope
+           else "COMPONENT_INDEPENDENT_MAINTENANCE_ADVANCE",
            target=target, remote=remote, source=head, paths=list(paths))
 
 
@@ -1162,7 +1165,7 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
     import importlib
 
     def source_check() -> None:
-        _check_pinned_component_source(target, target_tree)
+        _check_pinned_component_source(target, target_tree, job_scope=True)
 
     def published(item: Any) -> bytes:
         return job.read_published_preparation(item, git_bytes=_component_git_bytes)
@@ -1274,8 +1277,11 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
         # An identical submission is a status request, not resume authority.
         return str(ledger.snapshot(plan)[0])
 
+    if ledger.pinned_source(plan) != (target, target_tree):
+        raise ControllerError("RELEASE_JOB_ADMISSION_SOURCE_DRIFT")
+
     def check() -> None:
-        _check_pinned_component_source(target, target_tree)
+        _check_pinned_component_source(target, target_tree, job_scope=True)
 
     def execute(ordinal: int, step: Any) -> None:
         job.verify_job_budget(plan, ordinal, remaining_seconds=remaining())

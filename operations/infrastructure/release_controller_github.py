@@ -434,6 +434,20 @@ def source_can_fast_forward(source_head: str, target: str) -> bool:
 
 
 def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
+    return _component_independent_advance(base, head, research=False)
+
+
+def component_job_advance(base: str, head: str) -> tuple[str, ...]:
+    """RC4: only reviewed, independently scoped Research/Maintenance paths.
+
+    Canonical policy, catalogue/revocation, shared code, CI, unknown paths
+    and both sides of cross-scope renames still block. No new source bytes
+    enter the admitted job's executable closure.
+    """
+    return _component_independent_advance(base, head, research=True)
+
+
+def _component_independent_advance(base: str, head: str, *, research: bool) -> tuple[str, ...]:
     """Prove a bounded independent source advance, not a new release admission.
 
     Only the explicitly isolated MAINTENANCE roots are eligible. A shared
@@ -463,6 +477,11 @@ def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
         "operations/maintenance/", "tests/maintenance/",
         "scripts/maintenance/", ".github/scripts/maintenance/",
     )
+    if research:
+        # DEV 50.1 isolates Research. Its historical research/server code
+        # is not assumed non-runtime merely because of the directory name.
+        allowed_prefixes += ("research/microstructure/", "research/history/",
+                             "research/examples/", "tests/research/", "scripts/research/")
 
     def independent(path: object) -> bool:
         return (
