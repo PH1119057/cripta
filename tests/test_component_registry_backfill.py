@@ -1645,3 +1645,18 @@ def test_exit_preinitial_observation_rejects_changed_catalogue():
 
     with pytest.raises(backfill.BackfillBlocked, match="CATALOGUE_DRIFT"):
         verify(body, git_bytes=git_bytes)
+
+
+def test_exit_reboot_observation_does_not_inherit_historical_acceptance():
+    prior = {"pid": 100, "pid_start_ticks": "1000", "n_restarts": 0,
+             "loaded_exit_component_commit": "a"*40,
+             "expected_dependency_digest": "b"*64, "loaded_release_commit": "c"*40}
+    actual = {**prior, "pid": 200, "pid_start_ticks": "2000"}
+    assert backfill._exit_invocation_matches(prior, prior, observation_only=False)
+    assert not backfill._exit_invocation_matches(actual, prior, observation_only=False)
+    assert backfill._exit_invocation_matches(actual, prior, observation_only=True)
+    for changed in ({**actual, "n_restarts": 1},
+                    {**actual, "loaded_exit_component_commit": "d"*40},
+                    {**actual, "expected_dependency_digest": "d"*64},
+                    {**actual, "loaded_release_commit": "d"*40}):
+        assert not backfill._exit_invocation_matches(changed, prior, observation_only=True)

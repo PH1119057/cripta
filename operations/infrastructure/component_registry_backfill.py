@@ -1980,6 +1980,10 @@ def _exit_successor_history(
     ) for key, body, _ in matching]
     current = [item for item in matches
                if (item.process["pid"], str(item.process.get("pid_start_ticks", ""))) == process_identity]
+    # A reboot may select the same sealed artifact under a new invocation.
+    # Observation can reprove that invocation; it cannot inherit acceptance.
+    if not current and observation_only and len(matches) == 1 and matches[0].behavior_verified:
+        return matches[0]
     need(len(current) == 1, "EXIT_SUCCESSOR_HISTORY_PROCESS")
     need(observation_only or current[0].behavior_verified, "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
     return current[0]
@@ -2156,10 +2160,20 @@ def _exit_successor_sealed_evidence(
     return adapter, prior_plan, candidate_root, files, unit
 
 
+def _exit_invocation_matches(current: dict[str, Any], historical: dict[str, Any], *,
+                             observation_only: bool) -> bool:
+    if current == historical:
+        return True
+    invocation = {"pid", "pid_start_ticks"}
+    return (observation_only and set(current) == set(historical)
+            and invocation <= current.keys() and current.get("n_restarts") == 0
+            and all(current[key] == historical[key] for key in current.keys() - invocation))
+
+
 def _exit_successor_artifact(
     stage: Any, root: Path, dependency: Path, selected: AcceptedExitSuccessor,
     predecessor: AcceptedBinding, state_root: Path, backup_root: Path,
-    reviewed_main: str, git_bytes: Callable[..., bytes],
+    reviewed_main: str, git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
     plan = selected.plan
     need(predecessor.component == "EXIT"
@@ -2182,7 +2196,8 @@ def _exit_successor_artifact(
     process = _unit_proof(adapter._UNIT, root, dependency, root / adapter._ENTRY, (),
                           f"{root}/src:{root}/operations/connectivity:{site}",
                           cohort=prior_plan["source_compatibility_commit"])
-    need(current == selected.process and process.pid == current["pid"]
+    need(_exit_invocation_matches(current, selected.process, observation_only=observation_only)
+         and process.pid == current["pid"]
          and process.start_ticks == str(current["pid_start_ticks"]) and process.n_restarts == 0
          and stage._binding_unit(stage._EXIT_OWNER) == fields, "EXIT_SUCCESSOR_PROCESS_DRIFT")
     return digest(manifest), (process,)
@@ -2959,13 +2974,16 @@ def _collect_inventory_body(
             dependency = bundles[exit_successor.plan["dependency_digest"]]
             artifact, processes = _exit_successor_artifact(
                 stage, root, dependency, exit_successor, binding, state_root,
-                backup_root, reviewed_main, git_bytes,
+                backup_root, reviewed_main, git_bytes, observation_only=observation_only,
             )
             need(tuple(p.unit for p in processes) == units, "PROCESS_SCOPE")
+            same_invocation = (processes[0].pid, processes[0].start_ticks) == (
+                exit_successor.process["pid"], str(exit_successor.process["pid_start_ticks"]),
+            )
             inventory.append(PhysicalMember(
                 component, root.name, artifact, dependency.name, exit_successor.accepted_at,
                 exit_successor.request_digest, processes,
-                ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified
+                ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified and same_invocation
                  else "EXIT_SUCCESSOR_OBSERVED_PENDING"), exit_successor.journal_digest,
             ))
             continue
