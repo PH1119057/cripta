@@ -245,3 +245,20 @@ class PreinitialSchemaControllerTests(R06SchemaControllerTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_preinitial_registry_fence_is_read_only_and_requires_empty_graph():
+    adapter = object()
+    with patch.object(schema, "_psql", return_value=b"1\n") as sql:
+        schema.verify_preinitial_empty(adapter)
+    program_bytes, actor = sql.call_args.args
+    assert actor is adapter
+    assert program_bytes.startswith(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;")
+    assert b"COMPONENT_REGISTRY_SCHEMA_NOT_EMPTY" in program_bytes
+    for table in schema._TABLES:
+        assert ("EXISTS (SELECT 1 FROM component_registry." + table + ")").encode() in program_bytes
+    with patch.object(schema, "_psql", return_value=b"0"), unittest.TestCase().assertRaisesRegex(
+        RuntimeError, "PREINITIAL_EMPTY_READBACK",
+    ):
+        schema.verify_preinitial_empty(adapter)

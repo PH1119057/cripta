@@ -1988,7 +1988,8 @@ def test_preinitial_activation_receipt_is_not_a_registry_verdict(fault):
     observed = host._json(request)
     body = {"schema_version": 1, "state": "PREINITIAL_EVIDENCE_OBSERVED", "boot_id": "boot",
             "reviewed_main": "5"*40, "request_sha256": host._hash(observed),
-            "physical_inventory": physical, "inventory_sha256": inventory, "declared_lane_count": 28,
+            "physical_inventory": physical, "inventory_sha256": inventory,
+            "declared_lane_count": 28,
             "groups": groups, "activation_authority": False, "registry_written": False,
             "runtime_behavior_verified": False, "full_shadow_verified": False}
     if fault == "boot":
@@ -2029,7 +2030,8 @@ def test_preinitial_callbacks_pin_exact_reciprocal_lineage():
                "previous_manifest_sha256": "c"*64, "target_manifest_sha256": "1"*64}
     rollback = {**common, "direction": "ROLLBACK", "previous": "b"*40, "target": "a"*40,
                 "previous_manifest_sha256": "1"*64, "target_manifest_sha256": "c"*64}
-    assert admit(**forward)["target_manifest_sha256"] == admit(**rollback)["previous_manifest_sha256"]
+    assert (admit(**forward)["target_manifest_sha256"]
+            == admit(**rollback)["previous_manifest_sha256"])
     for fields in ({**forward, "request_sha256": "0"*64}, {**rollback, "target": "0"*40}):
         with pytest.raises(RuntimeError, match="PREINITIAL_ACTIVATION_HANDOFF_SCOPE"):
             admit(**fields)
@@ -2042,3 +2044,33 @@ def test_preinitial_callbacks_pin_exact_reciprocal_lineage():
     ordinary("GATEWAY", "a"*40, "b"*40)
     with pytest.raises(RuntimeError, match="PREINITIAL_ACTIVATION_COMPATIBILITY_SCOPE"):
         ordinary("EXIT", "a"*40, "b"*40)
+
+
+
+@pytest.mark.parametrize("component", ["ENTRY_OBSERVER", "GATEWAY"])
+@pytest.mark.parametrize("fault", ["none", "extra-path", "helper-drift"])
+def test_preinitial_source_scope_rejects_unrelated_candidate_delta(component, fault):
+    from unittest.mock import Mock
+
+    helper = "operations/monitoring/r06_entry_resume.py"
+    expected = set(host._SHARED)
+    if component == "ENTRY_OBSERVER":
+        expected.add(helper)
+    changed = set(expected)
+    if fault == "extra-path":
+        changed.add("operations/connectivity/universal_exit_consumer.py")
+    plan = {"component": component, "baseline_commit": "a"*40, "source_commit": "b"*40,
+            "observer_successor_mode": "RUNNING"}
+
+    def git(*args):
+        if args[0] == "show":
+            return b"different" if fault == "helper-drift" and args[1].startswith("b") else b"helper"
+        assert args[:4] == ("diff", "--no-renames", "--name-only", "-z")
+        return ("\0".join(sorted(changed)) + "\0").encode()
+
+    call = Mock(side_effect=git)
+    if fault == "extra-path" or (fault == "helper-drift" and component == "ENTRY_OBSERVER"):
+        with pytest.raises(RuntimeError, match="PREINITIAL_"):
+            host._preinitial_source_scope(plan, "c"*40, call)
+    else:
+        host._preinitial_source_scope(plan, "c"*40, call)

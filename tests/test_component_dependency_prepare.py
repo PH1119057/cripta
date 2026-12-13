@@ -5395,3 +5395,54 @@ def test_gateway_preparation_nonce_selects_new_immutable_receipt_only():
                 {**plan, "preparation_nonce": "../other"}):
         with pytest.raises(RuntimeError, match="SUCCESSOR_"):
             stage._successor_request(stage.dep.canonical(row))
+
+
+
+@pytest.mark.parametrize("fault", ["none", "active", "callback"])
+def test_preinitial_successor_uses_only_fixed_locked_admission(tmp_path, monkeypatch, fault):
+    selection, _, _ = _activation_fixture()
+    selection.update(component="ENTRY_OBSERVER", preinitial_observation_sha256="7"*64)
+    raw = stage.dep.canonical(selection)
+    plan = {"component": "ENTRY_OBSERVER", "dependency_digest": "d"*64,
+            "observer_successor_mode": "RUNNING"}
+    lock = tmp_path / "lock"
+    lock.touch()
+    state, backup = tmp_path / "state", tmp_path / "backup"
+    state.mkdir()
+    backup.mkdir()
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(stage, "_selected_successor_preparation", Mock(
+        return_value=(selection, b"prepared"),
+    ))
+    monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=tmp_path))
+    monkeypatch.setattr(host, "_registry_transition_required", Mock(return_value=fault == "active"))
+    normal = Mock(side_effect=AssertionError("active registry route forbidden"))
+    monkeypatch.setattr(host, "_run_registry_successor_locked", normal)
+    mechanical = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(stage, "_activate_sealed_successor_locked", mechanical)
+    fixed_admission = Mock()
+
+    def fixed(*args, **kw):
+        assert args[:4] == (raw, selection, b"prepared", plan)
+        kw["source_check"]()
+        assert os.fstat(kw["lock_fd"]).st_ino == lock.stat().st_ino
+        return kw["actuate"](None, fixed_admission, preinitial=True)
+
+    controller = Mock(side_effect=fixed)
+    monkeypatch.setattr(host, "_run_preinitial_successor_locked", controller)
+    args = dict(reviewed_main="a"*40, git_bytes=Mock(return_value=raw), source_check=Mock(),
+                state_root=state, backup_root=backup, lock_path=lock)
+    if fault != "none":
+        if fault == "callback":
+            args["observer_admission"] = Mock()
+        with pytest.raises(RuntimeError, match="SUCCESSOR_PREINITIAL_AUTHORITY_SCOPE"):
+            stage.activate_sealed_successor(raw, **args)
+        controller.assert_not_called()
+        mechanical.assert_not_called()
+    else:
+        assert stage.activate_sealed_successor(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
+        assert mechanical.call_args.kwargs["preinitial"] is True
+        assert mechanical.call_args.kwargs["observer_admission"] is fixed_admission
+    normal.assert_not_called()
