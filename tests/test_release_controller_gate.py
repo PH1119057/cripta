@@ -427,3 +427,42 @@ def test_job_handoff_uses_one_locked_claim_and_never_replays(tmp_path, monkeypat
             os.close(fd)
     finally:
         os.close(parent)
+
+
+def test_resume_handoff_requires_fresh_authorization_for_exact_claim(tmp_path, monkeypatch):
+    import base64
+    import fcntl
+    import os
+
+    monkeypatch.setattr(gate, "_job_root",
+                        lambda root: os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+    monkeypatch.setattr(gate, "_job_file", os.fstat)
+    monkeypatch.setattr(gate, "_job_boot_id", lambda: "boot")
+    monkeypatch.setattr(gate.time, "monotonic_ns", lambda: 101)
+    raw = b'{"artifacts":["' + b"a"*64 + b'"],"purpose":"DEPLOY_COMPONENTS","schema_version":1}'
+    token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    data = gate._job_envelope(token, 100, "boot")
+    parent = gate._job_root(tmp_path)
+    try:
+        fd = os.open(gate._JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o600, dir_fd=parent)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            gate._job_write(parent, gate._JOB_PENDING, data)
+            request, key = gate.take_job_submission(tmp_path)
+            assert request == raw
+            with pytest.raises(gate.ReleaseDenied, match="RECONCILE"):
+                gate.take_job_submission(tmp_path)
+            gate._job_write(parent, gate._JOB_RESUME, data)
+            assert gate.take_job_submission(tmp_path) == (raw, key, True)
+            assert (tmp_path / gate._JOB_CLAIMED).read_bytes() == data
+            with pytest.raises(gate.ReleaseDenied, match="RECONCILE"):
+                gate.take_job_submission(tmp_path)
+            other = base64.urlsafe_b64encode(raw.replace(b"a"*64, b"b"*64)).decode().rstrip("=")
+            gate._job_write(parent, gate._JOB_RESUME, gate._job_envelope(other, 101, "boot"))
+            with pytest.raises(gate.ReleaseDenied, match="RESUME_IDENTITY"):
+                gate.take_job_submission(tmp_path)
+            assert (tmp_path / gate._JOB_CLAIMED).read_bytes() == data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)

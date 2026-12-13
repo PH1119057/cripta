@@ -188,6 +188,7 @@ _JOB_UNIT = "cripta-release-controller.service"
 _JOB_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
 _JOB_PENDING = "job-invocation.pending.json"
 _JOB_CLAIMED = "job-invocation.claimed.json"
+_JOB_RESUME = "job-resume.pending.json"
 _JOB_LOCK = "job-submission.lock"
 _JOB_MAX = 4096
 _JOB_TTL_NS = 120 * 1_000_000_000
@@ -342,7 +343,19 @@ def _job_terminal(root, key):
         os.close(parent)
 
 
-def _submit_job(token):
+def _job_claim_identity(parent):
+    data = _job_read(parent, _JOB_CLAIMED)
+    row = json.loads(data, object_pairs_hook=_job_unique)
+    _job_need(isinstance(row, dict) and set(row) == {
+        "schema_version", "token", "sha256", "submitted_ns", "boot_id",
+    } and type(row["schema_version"]) is int and row["schema_version"] == 1,
+              "JOB_SUBMISSION_CLAIM_DRIFT")
+    raw, key = decode_job_submission(row["token"])
+    _job_need(row["sha256"] == key, "JOB_SUBMISSION_DIGEST")
+    return data, raw, key
+
+
+def _submit_job(token, *, resume=False):
     """One authorized fixed command stages exact bytes and starts the same unit.
 
     This code is not an installed SentinelX capability or a general root shell.
@@ -363,9 +376,15 @@ def _submit_job(token):
             _job_file(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _job_need(not _job_exists(parent, _JOB_PENDING)
-                      and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
+                      and not _job_exists(parent, _JOB_RESUME), "JOB_SUBMISSION_RECONCILE")
+            claimed_exists = _job_exists(parent, _JOB_CLAIMED)
+            _job_need(claimed_exists == resume, "JOB_SUBMISSION_RECONCILE")
+            prior = None
+            if resume:
+                prior, _, old_key = _job_claim_identity(parent)
+                _job_need(old_key == key, "JOB_SUBMISSION_RESUME_IDENTITY")
             terminal = _job_terminal(_JOB_STATE, key)
-            if terminal is not None:
+            if terminal is not None and not resume:
                 print("RELEASE_JOB_SUBMISSION=ALREADY_TERMINAL status=" + terminal
                       + " job_id=" + key, flush=True)
                 return 0 if terminal == "COMPLETE" else 20
@@ -380,7 +399,8 @@ def _submit_job(token):
                       and (fields["ActiveState"], fields["SubState"]) in (
                           ("inactive", "dead"), ("failed", "failed"),
                       ), "JOB_SUBMISSION_UNIT_BUSY")
-            _job_write(parent, _JOB_PENDING, data)
+            pending = _JOB_RESUME if resume else _JOB_PENDING
+            _job_write(parent, pending, data)
             result = subprocess.run(
                 ["/usr/bin/systemctl", "start", "--no-block", _JOB_UNIT], env=_JOB_ENV,
                 timeout=15, check=False,
@@ -390,7 +410,7 @@ def _submit_job(token):
             # the SentinelX command timeout or claim it completed on queueing.
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
-                if not _job_exists(parent, _JOB_PENDING):
+                if not _job_exists(parent, pending):
                     terminal = _job_terminal(_JOB_STATE, key)
                     if terminal is not None:
                         print("RELEASE_JOB_SUBMISSION=TERMINAL status=" + terminal
@@ -401,7 +421,8 @@ def _submit_job(token):
                     except FileNotFoundError:
                         # Terminal publication precedes unlink; re-read.
                         continue
-                    _job_need(claimed == data, "JOB_SUBMISSION_CLAIM_DRIFT")
+                    _job_need(claimed == (prior if resume else data),
+                              "JOB_SUBMISSION_CLAIM_DRIFT")
                     print("RELEASE_JOB_SUBMISSION=HANDOFF_CLAIMED job_id=" + key,
                           flush=True)
                     return 0
@@ -421,8 +442,12 @@ def take_job_submission(root):
     """
     parent = _job_root(root)
     try:
-        _job_need(not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
-        if not _job_exists(parent, _JOB_PENDING):
+        claimed = _job_exists(parent, _JOB_CLAIMED)
+        resume = _job_exists(parent, _JOB_RESUME)
+        pending = _job_exists(parent, _JOB_PENDING)
+        _job_need(claimed == resume and not (pending and resume),
+                  "JOB_SUBMISSION_RECONCILE")
+        if not pending and not resume:
             return None
         fd = os.open(_JOB_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         try:
@@ -434,8 +459,18 @@ def take_job_submission(root):
             else:
                 raise ReleaseDenied("JOB_SUBMISSION_NOT_AUTHENTICATED")
             raw, key = _job_decode_envelope(
-                _job_read(parent, _JOB_PENDING), time.monotonic_ns(), _job_boot_id(),
+                _job_read(parent, _JOB_RESUME if resume else _JOB_PENDING),
+                time.monotonic_ns(), _job_boot_id(),
             )
+            if resume:
+                _, old_raw, old_key = _job_claim_identity(parent)
+                _job_need((old_raw, old_key) == (raw, key),
+                          "JOB_SUBMISSION_RESUME_IDENTITY")
+                # Consume only the new authorization. The original claim
+                # stays durable until terminal reconciliation.
+                os.unlink(_JOB_RESUME, dir_fd=parent)
+                os.fsync(parent)
+                return raw, key, True
             _job_need(not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
             os.rename(_JOB_PENDING, _JOB_CLAIMED, src_dir_fd=parent, dst_dir_fd=parent)
             os.fsync(parent)
@@ -451,7 +486,8 @@ def finish_job_submission(root, key, status):
     _job_need(status in ("COMPLETE", "ROLLED_BACK", "STOPPED"), "JOB_SUBMISSION_TERMINAL")
     parent = _job_root(root)
     try:
-        _job_need(not _job_exists(parent, _JOB_PENDING), "JOB_SUBMISSION_PENDING_DRIFT")
+        _job_need(not _job_exists(parent, _JOB_PENDING)
+                  and not _job_exists(parent, _JOB_RESUME), "JOB_SUBMISSION_PENDING_DRIFT")
         row = json.loads(_job_read(parent, _JOB_CLAIMED), object_pairs_hook=_job_unique)
         _, actual = decode_job_submission(row["token"])
         _job_need(actual == key == row["sha256"], "JOB_SUBMISSION_DIGEST")
@@ -473,8 +509,9 @@ def finish_job_submission(root, key, status):
 
 if __name__ == "__main__":
     try:
-        _job_need(len(sys.argv) == 3 and sys.argv[1] == "submit-job", "JOB_SUBMISSION_COMMAND")
-        raise SystemExit(_submit_job(sys.argv[2]))
+        _job_need(len(sys.argv) == 3 and sys.argv[1] in ("submit-job", "resume-job"),
+                  "JOB_SUBMISSION_COMMAND")
+        raise SystemExit(_submit_job(sys.argv[2], resume=sys.argv[1] == "resume-job"))
     except (ReleaseDenied, OSError, ValueError, subprocess.SubprocessError) as exc:
         print("RELEASE_JOB_SUBMISSION=BLOCKED reason=" + str(exc)[:240], file=sys.stderr)
         raise SystemExit(20) from None

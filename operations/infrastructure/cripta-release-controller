@@ -1236,7 +1236,7 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
 
 
 def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
-                      operations: OperationLedger) -> str:
+                      operations: OperationLedger, resume: bool = False) -> str:
     """Authenticated one-job admission and execution on the permanent unit."""
     if _source_state() != (target, True) or current_main() != (target, target_tree):
         raise ControllerError("RELEASE_JOB_SOURCE_MOVED")
@@ -1273,19 +1273,30 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
         current_main=current_main, registered_components=job.REGISTERED_COMPONENTS, ledger=ledger,
         admission_check=None if known else admission,
     )
-    if known:
+    state, records = ledger.snapshot(plan)
+    if known and not resume:
         # An identical submission is a status request, not resume authority.
-        return str(ledger.snapshot(plan)[0])
-
-    if ledger.pinned_source(plan) != (target, target_tree):
+        return str(state)
+    if state in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
+        return str(state)
+    if state == "OUTCOME_UNPROVEN":
+        # A new authorization is not proof that an unfinished mutation
+        # failed or that its adapter may be called again.
+        raise ControllerError("RELEASE_JOB_OUTCOME_RECONCILE")
+    pinned, pinned_tree = ledger.pinned_source(plan)
+    if not known and (pinned, pinned_tree) != (target, target_tree):
         raise ControllerError("RELEASE_JOB_ADMISSION_SOURCE_DRIFT")
+    if resume:
+        _check_pinned_component_source(pinned, pinned_tree, job_scope=True)
+        job.verify_job_budget(plan, len(records), remaining_seconds=remaining())
 
     def check() -> None:
-        _check_pinned_component_source(target, target_tree, job_scope=True)
+        _check_pinned_component_source(pinned, pinned_tree, job_scope=True)
 
     def execute(ordinal: int, step: Any) -> None:
         job.verify_job_budget(plan, ordinal, remaining_seconds=remaining())
-        _job_step_worker(job, plan, ledger, ordinal, step, target=target, target_tree=target_tree)
+        _job_step_worker(job, plan, ledger, ordinal, step,
+                         target=pinned, target_tree=pinned_tree)
 
     return str(job.execute_admitted_job(plan, ledger, execute_step=execute, source_check=check))
 
@@ -1387,9 +1398,9 @@ def main() -> int:
         # or to any global release, including on an unknown/rolled-back result.
         if submission is not None:
             purpose = "AUTHENTICATED_COMPONENT_JOB"
-            raw, key = submission
+            raw, key = submission[:2]
             status = _run_reviewed_job(raw, key, target=remote_main, target_tree=remote_tree,
-                                       operations=ledger)
+                                       operations=ledger, resume=len(submission) == 3)
             _audit("RELEASE_JOB_" + status, job_id=key, target=remote_main)
             print("RELEASE_CONTROLLER=RELEASE_JOB_" + status)
             print("RELEASE_JOB_ID=" + key)

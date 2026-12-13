@@ -135,3 +135,18 @@ def test_stale_job_handoff_blocks_legacy_dispatch(controller):
     controller["take_job_submission"] = reject
     controller["_run_reviewed_component"] = lambda *_: pytest.fail("legacy fallback")
     assert controller["main"]() == 20
+
+
+def test_resume_dispatch_is_explicit_and_stays_on_job_rail(controller):
+    key = "1" * 64
+    calls = []
+    def run(raw, digest, **kw):
+        calls.append((raw, digest, kw["resume"]))
+        return "OUTCOME_UNPROVEN"
+    controller.update(
+        take_job_submission=lambda _: (b"exact", key, True),
+        _run_reviewed_job=run,
+        _run_reviewed_component=lambda *_: pytest.fail("legacy fallback"),
+    )
+    assert controller["main"]() == 20
+    assert calls == [(b"exact", key, True)]
