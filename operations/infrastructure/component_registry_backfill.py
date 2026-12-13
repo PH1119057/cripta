@@ -910,6 +910,28 @@ def _inventory_anchor(path: Path) -> _PinnedEvidenceRoot | None:
                  if path.is_relative_to(root.path)), None)
 
 
+_EXIT_HISTORY_READ: ContextVar[bool] = ContextVar("exit_history_read", default=False)
+
+
+@contextmanager
+def _pinned_exit_history(state_root: Path, backup_root: Path) -> Iterator[None]:
+    """Pin only the existing controller history roots for locked Exit proofs."""
+    from component_release_host import _OBSERVATION_CLOSURE, _observation_layout
+
+    need(not _OBSERVATION_CLOSURE.get(), "EXIT_HISTORY_SCOPE")
+    _, layout = _observation_layout(state_root, backup_root)
+    with _pinned_inventory_roots(state_root, backup_root, layout=layout):
+        token = _EXIT_HISTORY_READ.set(True)
+        try:
+            yield
+        finally:
+            _EXIT_HISTORY_READ.reset(token)
+
+
+def _exit_history_anchor(path: Path) -> _PinnedEvidenceRoot | None:
+    return _inventory_anchor(path) if _EXIT_HISTORY_READ.get() else None
+
+
 def _inventory_history_paths(root: Path, pattern: str) -> tuple[Path, ...]:
     anchor = _inventory_anchor(root)
     if anchor is not None:
@@ -941,11 +963,11 @@ def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
 def _protected_chain(path: Path) -> None:
     from component_release_host import _OBSERVATION_CLOSURE, _protected
 
-    if _OBSERVATION_CLOSURE.get():
-        anchor = _inventory_anchor(path)
-        if anchor is not None:
-            anchor.inspect(path, directory=True)
-            return
+    anchor = (_inventory_anchor(path) if _OBSERVATION_CLOSURE.get()
+              else _exit_history_anchor(path))
+    if anchor is not None:
+        anchor.inspect(path, directory=True)
+        return
     for parent in (*reversed(path.parents), path):
         _protected(parent, directory=True)
 
@@ -3703,50 +3725,51 @@ def verify_exit_preinitial_market(
     from component_release_host import _protected, _unit
 
     source_check()
-    key = plan["preinitial_market_observation_sha256"]
-    need(_DIGEST.fullmatch(key) is not None, "EXIT_PREINITIAL_KEY")
-    path = state_root / ("registry-preinitial-" + key + ".json")
-    info = _protected(path)
-    need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
-         "EXIT_PREINITIAL_RECEIPT_MODE")
-    observed = _exit_preinitial_observation(
-        _protected_read(path, 4 * 1024 * 1024), plan, reviewed_main, git_bytes,
-    )
-    name, units = stage.registered_component_scope()["MARKET_SOURCE"]
-    need(len(units) == 1, "EXIT_PREINITIAL_MARKET_SCOPE")
-    before = {unit: _unit(unit) for unit in units}
-    expected = (observed["source_commit"], observed["dependency_digest"])
-    dependency = stage._verify_binding_dependency(state_root, expected[1])
-    selected = _special_successor_history(
-        stage, state_root, {"MARKET_SOURCE": expected}, before, reviewed_main, git_bytes,
-    ).get("MARKET_SOURCE")
-    if selected is not None:
-        member = _special_successor_artifact(
-            stage, selected, dependency, state_root, backup_root, reviewed_main, git_bytes,
+    with _pinned_exit_history(state_root, backup_root):
+        key = plan["preinitial_market_observation_sha256"]
+        need(_DIGEST.fullmatch(key) is not None, "EXIT_PREINITIAL_KEY")
+        path = state_root / ("registry-preinitial-" + key + ".json")
+        info = _protected(path)
+        need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+             "EXIT_PREINITIAL_RECEIPT_MODE")
+        observed = _exit_preinitial_observation(
+            _protected_read(path, 4 * 1024 * 1024), plan, reviewed_main, git_bytes,
         )
-    else:
-        binding = _history(
-            stage, state_root, {"MARKET_SOURCE": expected}, reviewed_main, git_bytes,
-        )["MARKET_SOURCE"]
-        root = stage._COMPONENTS / name / "releases" / expected[0]
-        backup = backup_root / ("dependency-bind-" + binding.request_digest)
-        need(digest(_protected_read(backup / "manifest.json")) == binding.admission_manifest_digest,
-             "EXIT_PREINITIAL_MARKET_BACKUP")
-        artifact, processes = _special_artifact(
-            stage, root, dependency, binding, units, backup, state_root, reviewed_main, git_bytes,
-        )
-        member = PhysicalMember("MARKET_SOURCE", expected[0], artifact, expected[1],
-                                binding.accepted_at, binding.request_digest, processes)
-    # Reuse only the very invocation observed by the preceding controller.
-    # A provider change requires a new upstream observation, not an allowlist.
-    current = {**asdict(member), "accepted_at": member.accepted_at.isoformat()}
-    need(_canonical(current) == _canonical(observed)
-         and {unit: _unit(unit) for unit in units} == before,
-         "EXIT_PREINITIAL_MARKET_PHYSICAL_DRIFT")
-    need(candidate_root == stage._COMPONENTS / "exit" / "releases" / plan["source_commit"]
-         and candidate_dependency == stage._verify_binding_dependency(
-             state_root, plan["dependency_digest"]),
-         "EXIT_PREINITIAL_CANDIDATE_SCOPE")
+        name, units = stage.registered_component_scope()["MARKET_SOURCE"]
+        need(len(units) == 1, "EXIT_PREINITIAL_MARKET_SCOPE")
+        before = {unit: _unit(unit) for unit in units}
+        expected = (observed["source_commit"], observed["dependency_digest"])
+        dependency = stage._verify_binding_dependency(state_root, expected[1])
+        selected = _special_successor_history(
+            stage, state_root, {"MARKET_SOURCE": expected}, before, reviewed_main, git_bytes,
+        ).get("MARKET_SOURCE")
+        if selected is not None:
+            member = _special_successor_artifact(
+                stage, selected, dependency, state_root, backup_root, reviewed_main, git_bytes,
+            )
+        else:
+            binding = _history(
+                stage, state_root, {"MARKET_SOURCE": expected}, reviewed_main, git_bytes,
+            )["MARKET_SOURCE"]
+            root = stage._COMPONENTS / name / "releases" / expected[0]
+            backup = backup_root / ("dependency-bind-" + binding.request_digest)
+            need(digest(_protected_read(backup / "manifest.json")) == binding.admission_manifest_digest,
+                 "EXIT_PREINITIAL_MARKET_BACKUP")
+            artifact, processes = _special_artifact(
+                stage, root, dependency, binding, units, backup, state_root, reviewed_main, git_bytes,
+            )
+            member = PhysicalMember("MARKET_SOURCE", expected[0], artifact, expected[1],
+                                    binding.accepted_at, binding.request_digest, processes)
+        # Reuse only the very invocation observed by the preceding controller.
+        # A provider change requires a new upstream observation, not an allowlist.
+        current = {**asdict(member), "accepted_at": member.accepted_at.isoformat()}
+        need(_canonical(current) == _canonical(observed)
+             and {unit: _unit(unit) for unit in units} == before,
+             "EXIT_PREINITIAL_MARKET_PHYSICAL_DRIFT")
+        need(candidate_root == stage._COMPONENTS / "exit" / "releases" / plan["source_commit"]
+             and candidate_dependency == stage._verify_binding_dependency(
+                 state_root, plan["dependency_digest"]),
+             "EXIT_PREINITIAL_CANDIDATE_SCOPE")
     replay = stage._load_exit_market_replay_sources(reviewed_main, git_bytes, state_root)
     outcomes = replay.replay_exit_market_candidate(
         candidate_root=candidate_root,
