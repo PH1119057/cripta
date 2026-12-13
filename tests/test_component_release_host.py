@@ -2103,6 +2103,8 @@ def test_corrupt_operational_history_cannot_fall_back_to_git():
     with host._pinned_request_history(lambda commit, key: b"wrong"):
         with pytest.raises(RuntimeError, match="REQUEST_HISTORY_DRIFT"):
             host._reviewed_request_bytes("a" * 40, "b" * 64, forbidden)
-        with pytest.raises(RuntimeError, match="REQUEST_HISTORY_ALREADY_BOUND"):
-            with host._pinned_request_history(lambda commit, key: None):
-                pass
+        with (
+            pytest.raises(RuntimeError, match="REQUEST_HISTORY_ALREADY_BOUND"),
+            host._pinned_request_history(lambda commit, key: None),
+        ):
+            pass
