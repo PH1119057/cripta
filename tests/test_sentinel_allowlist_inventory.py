@@ -54,6 +54,21 @@ def test_inventory_classifies_actor_family_and_dynamic_markers() -> None:
     assert rows[5]["family"] == "identity"
 
 
+def test_typed_postgres_wrapper_is_not_left_for_manual_review() -> None:
+    fixture = """
+allowed_commands:
+  - 'sudo -u cripta /usr/local/sbin/cripta-postgres-audit runtime --query-id'
+  - 'sudo -u postgres /usr/local/sbin/cripta-postgres-audit admin --query-id'
+"""
+    result = MODULE.build_inventory(fixture, expected_count=2)
+    assert result["family_counts"] == {"postgres": 2}
+    assert result["migration_disposition_counts"] == {"TYPED_SCHEMA_CANDIDATE": 2}
+    assert [row["actor_route"] for row in result["rows"]] == [
+        "sudo_to_cripta",
+        "sudo_to_postgres",
+    ]
+
+
 def test_inventory_count_mismatch_fails_closed() -> None:
     with pytest.raises(MODULE.InventoryError) as error:
         MODULE.build_inventory(FIXTURE, expected_count=549)

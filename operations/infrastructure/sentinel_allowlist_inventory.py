@@ -81,7 +81,7 @@ def command_family(command: str) -> str:
     stripped = re.sub(r"^sudo(?:\s+-u\s+\S+)?\s+", "", command)
     if re.search(r"(?:^|/)git(?:\s|$)", stripped):
         return "git"
-    if re.search(r"\bpsql\b|\bpg_restore\b", stripped):
+    if re.search(r"(?:^|/)cripta-postgres-audit\b|\bpsql\b|\bpg_restore\b", stripped):
         return "postgres"
     if re.search(r"\bsystemctl\b|\bsystemd-run\b", stripped):
         return "service_management"
