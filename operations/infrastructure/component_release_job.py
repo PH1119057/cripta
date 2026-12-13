@@ -706,6 +706,21 @@ class ReleaseJobLedger:
                        (state, plan.intent.request_sha256))
             return state
 
+    def unresolved_claim(self, plan: JobPlan, *, reviewed_main: str) -> StepRecord:
+        """Return only the exact retained in-flight intent, never a new claim."""
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(state == "RUNNING" and bool(records)
+                    and records[-1].state == "INTENT"
+                    and records[-1].reviewed_main == reviewed_main
+                    and all(r.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                            for r in records[:-1]), "RELEASE_JOB_RECONCILE_INTENT")
+            claim = records[-1]
+            self._validate_request(plan, claim.ordinal, claim.raw, records[:-1])
+            return claim
+
     def historical_request(self, reviewed_main: str, request_sha256: str) -> bytes | None:
         """Read exact operational intent, not fake a Git blob or accept its result.
 

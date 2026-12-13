@@ -2200,6 +2200,27 @@ def run_job_preparation(
 _JOB_ACTIVATION_RECEIPT: ContextVar[Callable[[bytes, str, str], None] | None] = ContextVar(
     "job_activation_receipt", default=None,
 )
+_JOB_ACTIVATION_RECONCILE: ContextVar[bool] = ContextVar(
+    "job_activation_reconcile", default=False,
+)
+
+
+def _require_job_activation_journal(raw: bytes, journal: Path, backup: Path,
+                                    reviewed_main: str) -> None:
+    """An in-flight claim is not permission to begin a new activation."""
+    _need(os.path.lexists(journal) and os.path.lexists(backup),
+          "JOB_ACTIVATION_RECONCILE_JOURNAL_REQUIRED")
+    _protected(backup, directory=True)
+    info = _protected(journal)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+          "JOB_ACTIVATION_JOURNAL_MODE")
+    data = _read_evidence(journal, 16 * 1024 * 1024, expected=info)
+    _need(bool(data) and data.endswith(b"\n"), "JOB_ACTIVATION_JOURNAL_BOUNDS")
+    first = json.loads(data.splitlines()[0])
+    _need(isinstance(first, dict) and first.get("phase") == "ADMISSION"
+          and first.get("request_sha256") == _hash(raw)
+          and first.get("reviewed_main") == reviewed_main,
+          "JOB_ACTIVATION_RECONCILE_JOURNAL_IDENTITY")
 
 
 def _job_activation_journal_outcome(raw: bytes, journal: bytes, result: str,
@@ -2241,21 +2262,28 @@ def run_job_activation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path,
+    reconcile: bool = False,
 ) -> str:
-    """Internal execution of a receipt-bound activation, never an arbitrary restart."""
+    """New activation or exact existing adapter journal reconciliation."""
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     state, records = ledger.snapshot(plan)
-    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
-          and plan.steps[len(records)].operation == "ACTIVATE", "JOB_ACTIVATION_NEXT_STEP")
-
-    def no_prepare(_: Any) -> bytes:
-        raise RuntimeError("COMPONENT_HOST_JOB_ACTIVATION_PREPARE_FORBIDDEN")
-
-    raw = ledger.next_request(plan, published_preparation=no_prepare)
-    assert raw is not None
     _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_REENTRY")
     source_check()
-    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "ACTIVATE",
+              "JOB_ACTIVATION_RECONCILE_SCOPE")
+        raw = claim.raw
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation == "ACTIVATE", "JOB_ACTIVATION_NEXT_STEP")
+
+        def no_prepare(_: Any) -> bytes:
+            raise RuntimeError("COMPONENT_HOST_JOB_ACTIVATION_PREPARE_FORBIDDEN")
+
+        raw = ledger.next_request(plan, published_preparation=no_prepare)
+        assert raw is not None
+        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
     receipts: list[tuple[str, str]] = []
 
     def capture(request: bytes, result: str, key: str) -> None:
@@ -2264,6 +2292,7 @@ def run_job_activation(
         receipts.append((result, key))
 
     token = _JOB_ACTIVATION_RECEIPT.set(capture)
+    reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
     try:
         with _pinned_request_history(ledger.historical_request):
             status = run_component_release(
@@ -2272,6 +2301,7 @@ def run_job_activation(
                 lock_path=lock_path,
             )
     finally:
+        _JOB_ACTIVATION_RECONCILE.reset(reconcile_token)
         _JOB_ACTIVATION_RECEIPT.reset(token)
     _need(len(receipts) == 1 and status == receipts[0][0], "JOB_ACTIVATION_OUTCOME_UNPROVEN")
     source_check()
@@ -2329,28 +2359,38 @@ def run_job_observation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path,
+    reconcile: bool = False,
 ) -> str:
-    """Internal verified-controller adapter for one newly claimed observation.
+    """Internal verified-controller adapter for an observation.
 
     Admission, publication verification and the job-wide fence remain the
-    enclosing controller's responsibility. A lost reply leaves the intent
-    unresolved; this entry never dispatches an existing in-flight claim.
+    enclosing controller's responsibility. Explicit reconciliation can
+    recollect only read-only observation evidence for the exact old claim.
     The fixed observation adapter retains its own lock and physical gates.
     """
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     state, records = ledger.snapshot(plan)
-    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
-          and plan.steps[len(records)].operation in (
-              "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
-          ), "JOB_OBSERVATION_NEXT_STEP")
-
-    def no_prepare(_: Any) -> bytes:
-        raise RuntimeError("COMPONENT_HOST_JOB_OBSERVATION_PREPARE_FORBIDDEN")
-
-    raw = ledger.next_request(plan, published_preparation=no_prepare)
-    assert raw is not None
     source_check()
-    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation in (
+            "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+        ), "JOB_OBSERVATION_RECONCILE_SCOPE")
+        # Read-only collection of a fresh proof, not re-execution of a
+        # runtime mutation or acceptance of an unverified old receipt.
+        raw = claim.raw
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation in (
+                  "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+              ), "JOB_OBSERVATION_NEXT_STEP")
+
+        def no_prepare(_: Any) -> bytes:
+            raise RuntimeError("COMPONENT_HOST_JOB_OBSERVATION_PREPARE_FORBIDDEN")
+
+        raw = ledger.next_request(plan, published_preparation=no_prepare)
+        assert raw is not None
+        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
     outcomes: list[tuple[str, str]] = []
 
     def capture(key: str, receipt: bytes) -> None:
@@ -3092,6 +3132,8 @@ def _run_preinitial_successor_locked(
     resume = os.path.lexists(journal) or os.path.lexists(backup)
     _need(not resume or (os.path.lexists(journal) and os.path.lexists(backup)),
           "PREINITIAL_ACTIVATION_OUTCOME_RECONCILE")
+    if _JOB_ACTIVATION_RECONCILE.get():
+        _require_job_activation_journal(raw, journal, backup, reviewed_main)
     with module._pinned_preinitial_inventory(state_root, backup_root):
         _load_registry_shadow_verifiers(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
@@ -3257,6 +3299,8 @@ def _run_registry_successor_locked(
     )
     key = _hash(raw)
     saved_transition = adapter.saved_transition(key, scope)
+    if _JOB_ACTIVATION_RECONCILE.get():
+        _need(saved_transition is not None, "JOB_REGISTRY_RECONCILE_INTENT_REQUIRED")
     candidate, readback = evidence(
         adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
         git_bytes=git_bytes, source_check=source_check, state_root=state_root,

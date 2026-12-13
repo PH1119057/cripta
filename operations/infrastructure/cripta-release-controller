@@ -1154,7 +1154,7 @@ def _load_reviewed_job(target: str, target_tree: str) -> Any:
 
 
 def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
-                     *, target: str, target_tree: str) -> None:
+                     *, target: str, target_tree: str, reconcile: bool = False) -> None:
     """One isolated fixed management closure per step.
 
     The parent owns the authenticated job fence; adapters own the existing
@@ -1172,9 +1172,14 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
 
     def run() -> None:
         state, records = ledger.snapshot(plan)
-        if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
-            raise ControllerError("RELEASE_JOB_STEP_DRIFT")
-        raw = ledger.next_request(plan, published_preparation=published)
+        if reconcile:
+            if state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
+                raise ControllerError("RELEASE_JOB_STEP_DRIFT")
+            raw = ledger.unresolved_claim(plan, reviewed_main=target).raw
+        else:
+            if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
+                raise ControllerError("RELEASE_JOB_STEP_DRIFT")
+            raw = ledger.next_request(plan, published_preparation=published)
         if raw is None:
             raise ControllerError("RELEASE_JOB_STEP_MISSING")
         selection = json.loads(raw)
@@ -1208,11 +1213,13 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                         source_check=source_check, state_root=CONTROLLER_STATE,
                         backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK)
             if step.operation == "PREPARE":
+                if reconcile:
+                    raise ControllerError("RELEASE_JOB_PREPARATION_RECONCILE_REQUIRED")
                 host.run_job_preparation(plan, ledger, published_preparation=published, **args)
             elif step.operation in ("OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW"):
-                host.run_job_observation(plan, ledger, **args)
+                host.run_job_observation(plan, ledger, reconcile=reconcile, **args)
             elif step.operation == "ACTIVATE":
-                host.run_job_activation(plan, ledger, **args)
+                host.run_job_activation(plan, ledger, reconcile=reconcile, **args)
             else:
                 raise ControllerError("RELEASE_JOB_STEP_SCOPE")
             sys.path.remove(str(closure))
@@ -1279,15 +1286,25 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
         return str(state)
     if state in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
         return str(state)
-    if state == "OUTCOME_UNPROVEN":
-        # A new authorization is not proof that an unfinished mutation
-        # failed or that its adapter may be called again.
-        raise ControllerError("RELEASE_JOB_OUTCOME_RECONCILE")
     pinned, pinned_tree = ledger.pinned_source(plan)
     if not known and (pinned, pinned_tree) != (target, target_tree):
         raise ControllerError("RELEASE_JOB_ADMISSION_SOURCE_DRIFT")
     if resume:
         _check_pinned_component_source(pinned, pinned_tree, job_scope=True)
+        if state == "OUTCOME_UNPROVEN":
+            claim = ledger.unresolved_claim(plan, reviewed_main=pinned)
+            job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
+            _job_step_worker(job, plan, ledger, claim.ordinal, plan.steps[claim.ordinal],
+                             target=pinned, target_tree=pinned_tree, reconcile=True)
+            state, updated = ledger.snapshot(plan)
+            if (len(updated) != len(records) or updated[:-1] != records[:-1]
+                    or updated[-1].state not in ("ACCEPTED", "ROLLED_BACK", "OBSERVED", "PREPARED")
+                    or updated[-1].receipt_sha256 is None
+                    or state not in ("RUNNING", "COMPLETE", "ROLLED_BACK")):
+                raise ControllerError("RELEASE_JOB_OUTCOME_RECONCILE")
+            records = updated
+            if state in ("COMPLETE", "ROLLED_BACK"):
+                return str(state)
         job.verify_job_budget(plan, len(records), remaining_seconds=remaining())
 
     def check() -> None:

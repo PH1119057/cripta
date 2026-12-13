@@ -2270,3 +2270,30 @@ def test_job_preparation_publication_is_not_latest_controller_commit():
             host._job_preparation_publication(b"changed", main)
     finally:
         host._JOB_PREPARATION_PUBLICATION.reset(token)
+
+
+def test_activation_reconciliation_requires_exact_existing_mechanical_journal(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    journal = tmp_path / "activation.jsonl"
+    backup = tmp_path / "backup"
+    raw = b"exact activation"
+    with pytest.raises(RuntimeError, match="JOURNAL_REQUIRED"):
+        host._require_job_activation_journal(raw, journal, backup, "a"*40)
+    backup.mkdir()
+    first = {"phase": "ADMISSION", "reviewed_main": "a"*40,
+             "request_sha256": host._hash(raw)}
+    journal.write_bytes(host._json(first) + b"\n")
+    monkeypatch.setattr(host, "_protected", Mock(return_value=journal.stat()))
+    monkeypatch.setattr(host, "_read_evidence", lambda *_a, **_kw: journal.read_bytes())
+    # The real owner/mode gate is independently tested; this fixture
+    # verifies exact admission bytes without requiring root.
+    from types import SimpleNamespace
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: SimpleNamespace(
+        st_gid=0, st_mode=0o100600,
+    ))
+    host._require_job_activation_journal(raw, journal, backup, "a"*40)
+    with pytest.raises(RuntimeError, match="JOURNAL_IDENTITY"):
+        host._require_job_activation_journal(b"other", journal, backup, "a"*40)
+    with pytest.raises(RuntimeError, match="JOURNAL_IDENTITY"):
+        host._require_job_activation_journal(raw, journal, backup, "b"*40)

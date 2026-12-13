@@ -490,3 +490,21 @@ def test_job_admission_pins_original_tree_across_reopen(operations):
     with pytest.raises(job.JobDenied, match="PINNED_SOURCE"):
         reopened.claim(p, reviewed_main="9" * 40, raw=raw)
     assert reopened.claim(p, reviewed_main=original[0], raw=raw).state == "INTENT"
+
+
+def test_reconciliation_reads_retained_intent_without_creating_second_claim(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p, source=("7"*40, "8"*40))
+    with pytest.raises(job.JobDenied, match="RECONCILE_INTENT"):
+        ledger.unresolved_claim(p, reviewed_main="7"*40)
+    claim = ledger.claim(p, reviewed_main="7"*40, raw=raw)
+    assert ledger.unresolved_claim(p, reviewed_main="7"*40) == claim
+    with pytest.raises(job.JobDenied, match="RECONCILE_INTENT"):
+        ledger.unresolved_claim(p, reviewed_main="9"*40)
+    assert ledger.snapshot(p) == ("OUTCOME_UNPROVEN", (claim,))
+    ledger.finish(p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="1"*64, protected_receipt_verified=True)
+    with pytest.raises(job.JobDenied, match="RECONCILE_INTENT"):
+        ledger.unresolved_claim(p, reviewed_main="7"*40)
