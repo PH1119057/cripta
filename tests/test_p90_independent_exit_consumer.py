@@ -582,8 +582,9 @@ def test_component_cycle_passes_one_explicit_resolver_to_all_three_owners(monkey
     first = Mock(return_value="P90_NO_PROTECTED_POSITION_REQUIRING_TRAIL")
     trail = Mock(return_value="P90_TRAIL_RECOVERY_NO_ELIGIBLE_POSITION")
     cycle = Mock(return_value="P90_R06_EXIT_OWNER_READY_FLAT")
-    monkeypatch.setattr(subject, "run_p90_exit_once", first)
-    monkeypatch.setattr(subject, "audit_firstfill_exit_result", Mock())
+    firstfill = import_module("operations.connectivity.p90_real_independent_exit")
+    monkeypatch.setattr(firstfill, "run_p90_exit_once", first)
+    monkeypatch.setattr(firstfill, "audit_firstfill_exit_result", Mock())
     monkeypatch.setattr(recovery, "run_p90_persistent_trail_once", trail)
     monkeypatch.setattr(continuous, "run_p90_r06_exit_once", cycle)
     result = consumer.run_once(

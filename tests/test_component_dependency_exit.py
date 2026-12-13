@@ -584,7 +584,9 @@ def test_historical_repeat_exit_reconstructs_same_bytes_without_old_physical_tre
 
 
 def test_preinitial_market_request_is_exit_only_and_pinned_to_manifest():
-    plan, effective, kwargs, _, _, _, _, _ = repeated_successor_fixture()
+    plan, effective, kwargs, _, _, _, _, next_files = repeated_successor_fixture()
+    catalogue = b"reviewed catalogue"
+    next_files["src/bybit_workbench/p90_component_contracts.py"] = catalogue
     pins = {
         "preinitial_market_observation_sha256": "3" * 64,
         "preinitial_market_source_commit": "4" * 40,
@@ -593,6 +595,11 @@ def test_preinitial_market_request_is_exit_only_and_pinned_to_manifest():
     }
     request = {**plan, **pins}
     assert stage._successor_request(ex.dep.canonical(request)) == request
+    _, files, _ = ex.successor_source_plan(request, effective, **kwargs)
+    proof = json.loads(files["COMPONENT_MANIFEST.json"])["preinitial_market"]
+    assert proof == {**{key.removeprefix("preinitial_market_"): value
+                         for key, value in pins.items()},
+                     "catalogue_sha256": ex.dep.digest(catalogue)}
     for fault in ({**request, "component": "GATEWAY"},
                   {k: v for k, v in request.items() if k not in (
                       "preinitial_market_source_commit",
