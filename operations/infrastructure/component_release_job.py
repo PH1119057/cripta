@@ -281,7 +281,11 @@ class ReleaseJobLedger:
             "job_id TEXT NOT NULL, ordinal INTEGER NOT NULL, "
             "reviewed_main TEXT NOT NULL, request_sha256 TEXT NOT NULL, "
             "raw BLOB NOT NULL, state TEXT NOT NULL, receipt_sha256 TEXT, "
-            "PRIMARY KEY(job_id, ordinal), UNIQUE(reviewed_main, request_sha256))"
+            "PRIMARY KEY(job_id, ordinal))"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS release_job_request_history "
+            "ON release_job_steps(reviewed_main, request_sha256)"
         )
 
     @staticmethod
@@ -462,11 +466,18 @@ class ReleaseJobLedger:
                     "RELEASE_JOB_PREDECESSORS")
             self._validate_request(plan, ordinal, raw, records)
             record = StepRecord(ordinal, reviewed_main, digest(raw), raw, "INTENT", None)
-            duplicate = db.execute(
-                "SELECT job_id FROM release_job_steps WHERE reviewed_main=? AND request_sha256=?",
+            duplicates = db.execute(
+                "SELECT raw,state FROM release_job_steps WHERE reviewed_main=? AND request_sha256=?",
                 (reviewed_main, record.request_sha256),
-            ).fetchone()
-            require(duplicate is None, "RELEASE_JOB_REQUEST_ALREADY_JOURNALED")
+            ).fetchall()
+            # A read-only observation may be repeated by a different admitted
+            # job. Mutating requests retain the existing replay fence.
+            if duplicates:
+                require(plan.steps[ordinal].operation in (
+                    "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+                ) and all(old_raw == raw and old_state == "OBSERVED"
+                          for old_raw, old_state in duplicates),
+                        "RELEASE_JOB_REQUEST_ALREADY_JOURNALED")
             db.execute(
                 "INSERT INTO release_job_steps VALUES(?,?,?,?,?,?,?)",
                 (plan.intent.request_sha256, ordinal, reviewed_main,
@@ -494,6 +505,13 @@ class ReleaseJobLedger:
                 plan.steps[claim.ordinal], adapter_result,
                 protected_receipt_verified=protected_receipt_verified,
             )
+            if result == "OBSERVED":
+                duplicate = db.execute(
+                    "SELECT 1 FROM release_job_steps WHERE reviewed_main=? "
+                    "AND request_sha256=? AND receipt_sha256=?",
+                    (claim.reviewed_main, claim.request_sha256, receipt_sha256),
+                ).fetchone()
+                require(duplicate is None, "RELEASE_JOB_OBSERVATION_RECEIPT_REPLAY")
             db.execute(
                 "UPDATE release_job_steps SET state=?,receipt_sha256=? "
                 "WHERE job_id=? AND ordinal=?",
@@ -518,15 +536,17 @@ class ReleaseJobLedger:
                 "RELEASE_JOB_HISTORY_IDENTITY")
         with self.operations._transaction() as db:
             self._schema(db)
-            row = db.execute(
+            rows = db.execute(
                 "SELECT s.raw,j.plan_sha256,j.plan FROM release_job_steps s "
                 "JOIN release_jobs j ON s.job_id=j.job_id "
                 "WHERE s.reviewed_main=? AND s.request_sha256=?",
                 (reviewed_main, request_sha256),
-            ).fetchone()
-            if row is None:
+            ).fetchall()
+            if not rows:
                 return None
-            require(isinstance(row[0], bytes) and digest(row[0]) == request_sha256
-                    and isinstance(row[2], bytes) and digest(row[2]) == row[1],
+            raw = rows[0][0]
+            require(isinstance(raw, bytes) and digest(raw) == request_sha256
+                    and all(row[0] == raw and isinstance(row[2], bytes)
+                            and digest(row[2]) == row[1] for row in rows),
                     "RELEASE_JOB_HISTORY_DRIFT")
-            return bytes(row[0])
+            return bytes(raw)

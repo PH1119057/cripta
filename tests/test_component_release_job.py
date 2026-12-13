@@ -152,14 +152,14 @@ def operations(tmp_path):
     return github.OperationLedger(tmp_path / "operations.sqlite3")
 
 
-def package(owner):
+def package(owner, source_commit="c" * 40):
     raw = job.canonical({
         "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
-        "component": owner, "source_commit": "c" * 40, "baseline_commit": "d" * 40,
+        "component": owner, "source_commit": source_commit, "baseline_commit": "d" * 40,
         "dependency_digest": "e" * 64, "prior_manifest_sha256": "f" * 64,
     })
     item = job.PublishedArtifact(
-        "a" * 40, job.digest(raw), owner, "c" * 40, "d" * 40, "e" * 64, "f" * 64,
+        "a" * 40, job.digest(raw), owner, source_commit, "d" * 40, "e" * 64, "f" * 64,
     )
     return item, raw
 
@@ -312,3 +312,55 @@ def test_derive_rejects_changed_publication_without_claim(operations):
     with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
         ledger.next_request(p, published_preparation=lambda _: job.canonical(changed))
     assert ledger.snapshot(p) == ("ADMITTED", ())
+
+
+def test_new_job_can_observe_same_shadow_request_but_not_reuse_receipt(operations):
+    ledger = job.ReleaseJobLedger(operations)
+    full_claims = []
+    for run, source_commit in enumerate(("c" * 40, "9" * 40)):
+        packages = [package(owner, source_commit) for owner in ("ENTRY_OBSERVER", "GATEWAY")]
+        p = plan([item for item, _ in packages], "PREINITIAL_PARITY")
+        raw_by_ref = {item.reference: raw for item, raw in packages}
+        assert ledger.admit(p) == "ADMITTED"
+        results = {
+            "PREPARE": "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+            "ACTIVATE": "COMPONENT_RUNTIME_ACCEPTED",
+            "OBSERVE_PREINITIAL": "PREINITIAL_EVIDENCE_OBSERVED",
+            "OBSERVE_FULL_SHADOW": "SHADOW_PARITY_VERIFIED_28_OF_28",
+        }
+        for i, step in enumerate(p.steps):
+            raw = ledger.next_request(
+                p, published_preparation=lambda item: raw_by_ref[item.reference],
+            )
+            claim = ledger.claim(p, reviewed_main="a" * 40, raw=raw)
+            receipt = f"{run * 10 + i + 1:064x}"
+            if step.operation == "OBSERVE_FULL_SHADOW":
+                full_claims.append(claim)
+                if run:
+                    with pytest.raises(job.JobDenied, match="OBSERVATION_RECEIPT_REPLAY"):
+                        ledger.finish(
+                            p, claim, adapter_result=results[step.operation],
+                            receipt_sha256=f"{7:064x}", protected_receipt_verified=True,
+                        )
+                    assert ledger.snapshot(p)[0] == "OUTCOME_UNPROVEN"
+            ledger.finish(
+                p, claim, adapter_result=results[step.operation],
+                receipt_sha256=receipt, protected_receipt_verified=True,
+            )
+        assert ledger.snapshot(p)[0] == "COMPLETE"
+    assert full_claims[0].request_sha256 == full_claims[1].request_sha256
+    assert ledger.historical_request("a" * 40, full_claims[0].request_sha256) == full_claims[0].raw
+
+
+def test_repeat_mutating_request_still_blocked_across_jobs(operations):
+    item, raw = package("EXIT")
+    ledger = job.ReleaseJobLedger(operations)
+    p = plan([item], "PREPARE_COMPONENTS")
+    ledger.admit(p)
+    accepted_preparation(ledger, p, raw)
+    assert ledger.snapshot(p)[0] == "COMPLETE"
+    second = plan([item])
+    ledger.admit(second)
+    with pytest.raises(job.JobDenied, match="REQUEST_ALREADY_JOURNALED"):
+        ledger.claim(second, reviewed_main="a" * 40, raw=raw)
+    assert ledger.snapshot(second) == ("ADMITTED", ())
