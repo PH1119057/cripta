@@ -223,7 +223,8 @@ def decode_job_submission(token):
               "JOB_SUBMISSION_BOUNDS")
     _job_need(isinstance(row, dict) and set(row) == {"schema_version", "purpose", "artifacts"}
               and type(row["schema_version"]) is int and row["schema_version"] == 1
-              and row["purpose"] in ("PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY")
+              and row["purpose"] in ("PREPARE_COMPONENTS", "DEPLOY_COMPONENTS",
+                                     "PREINITIAL_PARITY", "PLAN_PREINITIAL_PARITY")
               and isinstance(row["artifacts"], list) and 0 < len(row["artifacts"]) <= 23
               and all(isinstance(ref, str) and _JOB_DIGEST.fullmatch(ref)
                       for ref in row["artifacts"])
@@ -336,7 +337,7 @@ def _job_terminal(root, key):
         _job_need(isinstance(row, dict) and set(row) == {"schema_version", "job_id", "status"}
                   and type(row["schema_version"]) is int and row["schema_version"] == 1
                   and row["job_id"] == key
-                  and row["status"] in ("COMPLETE", "ROLLED_BACK", "STOPPED"),
+                  and row["status"] in ("COMPLETE", "ROLLED_BACK", "STOPPED", "PLANNED"),
                   "JOB_SUBMISSION_TERMINAL_DRIFT")
         return row["status"]
     finally:
@@ -353,6 +354,27 @@ def _job_claim_identity(parent):
     raw, key = decode_job_submission(row["token"])
     _job_need(row["sha256"] == key, "JOB_SUBMISSION_DIGEST")
     return data, raw, key
+
+
+def job_transport_status(root, key):
+    """Read-only protected transport status, not a runtime liveness proof."""
+    _job_need(isinstance(key, str) and _JOB_DIGEST.fullmatch(key), "JOB_SUBMISSION_DIGEST")
+    parent = _job_root(root)
+    try:
+        terminal = _job_terminal(root, key)
+        if terminal is not None:
+            return terminal
+        for name, status in ((_JOB_CLAIMED, "HANDOFF_CLAIMED"),
+                             (_JOB_PENDING, "PENDING"), (_JOB_RESUME, "RESUME_PENDING")):
+            if _job_exists(parent, name):
+                row = json.loads(_job_read(parent, name), object_pairs_hook=_job_unique)
+                _, actual = decode_job_submission(row["token"])
+                _job_need(row["sha256"] == actual, "JOB_SUBMISSION_DIGEST")
+                if actual == key:
+                    return status
+        return "NOT_FOUND"
+    finally:
+        os.close(parent)
 
 
 def _submit_job(token, *, resume=False):
@@ -387,7 +409,7 @@ def _submit_job(token, *, resume=False):
             if terminal is not None and not resume:
                 print("RELEASE_JOB_SUBMISSION=ALREADY_TERMINAL status=" + terminal
                       + " job_id=" + key, flush=True)
-                return 0 if terminal == "COMPLETE" else 20
+                return 0 if terminal in ("COMPLETE", "PLANNED") else 20
             check = subprocess.run(
                 ["/usr/bin/systemctl", "show", _JOB_UNIT, "-p", "ActiveState",
                  "-p", "MainPID", "-p", "Job", "-p", "SubState"],
@@ -415,7 +437,7 @@ def _submit_job(token, *, resume=False):
                     if terminal is not None:
                         print("RELEASE_JOB_SUBMISSION=TERMINAL status=" + terminal
                               + " job_id=" + key, flush=True)
-                        return 0 if terminal == "COMPLETE" else 20
+                        return 0 if terminal in ("COMPLETE", "PLANNED") else 20
                     try:
                         claimed = _job_read(parent, _JOB_CLAIMED)
                     except FileNotFoundError:
@@ -483,14 +505,16 @@ def take_job_submission(root):
 
 def finish_job_submission(root, key, status):
     """Durably publish terminal status before releasing the invocation fence."""
-    _job_need(status in ("COMPLETE", "ROLLED_BACK", "STOPPED"), "JOB_SUBMISSION_TERMINAL")
+    _job_need(status in ("COMPLETE", "ROLLED_BACK", "STOPPED", "PLANNED"), "JOB_SUBMISSION_TERMINAL")
     parent = _job_root(root)
     try:
         _job_need(not _job_exists(parent, _JOB_PENDING)
                   and not _job_exists(parent, _JOB_RESUME), "JOB_SUBMISSION_PENDING_DRIFT")
         row = json.loads(_job_read(parent, _JOB_CLAIMED), object_pairs_hook=_job_unique)
-        _, actual = decode_job_submission(row["token"])
+        raw, actual = decode_job_submission(row["token"])
         _job_need(actual == key == row["sha256"], "JOB_SUBMISSION_DIGEST")
+        plan_only = json.loads(raw)["purpose"] == "PLAN_PREINITIAL_PARITY"
+        _job_need((status == "PLANNED") == plan_only, "JOB_SUBMISSION_TERMINAL_SCOPE")
         used = _job_root(root / "used")
         try:
             name = "job-terminal-" + key + ".json"
@@ -509,8 +533,15 @@ def finish_job_submission(root, key, status):
 
 if __name__ == "__main__":
     try:
-        _job_need(len(sys.argv) == 3 and sys.argv[1] in ("submit-job", "resume-job"),
+        _job_need(len(sys.argv) == 3 and sys.argv[1] in ("submit-job", "resume-job", "status-job"),
                   "JOB_SUBMISSION_COMMAND")
+        if sys.argv[1] == "status-job":
+            _job_need(os.geteuid() == 0 and Path(__file__).resolve() == _JOB_GATE,
+                      "JOB_SUBMISSION_ACTOR")
+            key = sys.argv[2]
+            status = job_transport_status(_JOB_STATE, key)
+            print("RELEASE_JOB_TRANSPORT=" + status + " job_id=" + key, flush=True)
+            raise SystemExit(0)
         raise SystemExit(_submit_job(sys.argv[2], resume=sys.argv[1] == "resume-job"))
     except (ReleaseDenied, OSError, ValueError, subprocess.SubprocessError) as exc:
         print("RELEASE_JOB_SUBMISSION=BLOCKED reason=" + str(exc)[:240], file=sys.stderr)

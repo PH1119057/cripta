@@ -466,3 +466,28 @@ def test_resume_handoff_requires_fresh_authorization_for_exact_claim(tmp_path, m
             os.close(fd)
     finally:
         os.close(parent)
+
+
+def test_plan_terminal_status_is_distinct_from_runtime_completion(tmp_path, monkeypatch):
+    import base64
+    import os
+
+    monkeypatch.setattr(gate, "_job_root",
+                        lambda root: os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+    monkeypatch.setattr(gate, "_job_file", os.fstat)
+    (tmp_path / "used").mkdir(mode=0o700)
+    raw = (b'{"artifacts":["' + b"a"*64 + b'","' + b"b"*64
+           + b'"],"purpose":"PLAN_PREINITIAL_PARITY","schema_version":1}')
+    token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    _, key = gate.decode_job_submission(token)
+    parent = gate._job_root(tmp_path)
+    try:
+        assert gate.job_transport_status(tmp_path, key) == "NOT_FOUND"
+        gate._job_write(parent, gate._JOB_CLAIMED, gate._job_envelope(token, 100, "boot"))
+        assert gate.job_transport_status(tmp_path, key) == "HANDOFF_CLAIMED"
+        with pytest.raises(gate.ReleaseDenied, match="TERMINAL_SCOPE"):
+            gate.finish_job_submission(tmp_path, key, "COMPLETE")
+        gate.finish_job_submission(tmp_path, key, "PLANNED")
+        assert gate.job_transport_status(tmp_path, key) == "PLANNED"
+    finally:
+        os.close(parent)

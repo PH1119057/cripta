@@ -24,7 +24,10 @@ _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _COMPONENT = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
 _MAX_REQUEST = 4096
 _MAX_ARTIFACTS = 23
-_PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY"})
+_PURPOSES = frozenset({
+    "PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY", "PLAN_PREINITIAL_PARITY",
+})
+_PREINITIAL_PURPOSES = frozenset({"PREINITIAL_PARITY", "PLAN_PREINITIAL_PARITY"})
 _PREINITIAL_OWNERS = ("ENTRY_OBSERVER", "GATEWAY")
 # Fixed admission owner vocabulary, regression-checked against the existing
 # adapter's registered physical owner inventory. This is not live admission.
@@ -333,7 +336,7 @@ def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArti
         selected.append(item)
     owners = tuple(item.component for item in selected)
     require(len(set(owners)) == len(owners), "RELEASE_JOB_DUPLICATE_OWNER")
-    if intent.purpose == "PREINITIAL_PARITY":
+    if intent.purpose in _PREINITIAL_PURPOSES:
         require(owners == _PREINITIAL_OWNERS, "RELEASE_JOB_PREINITIAL_SCOPE")
     steps = [
         JobStep("PREPARE", item.component, item.reference, ())
@@ -344,13 +347,13 @@ def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArti
     last: int | None = None
     for i, item in enumerate(selected):
         prior = (i,) if last is None else (i, last)
-        if intent.purpose == "PREINITIAL_PARITY":
+        if intent.purpose in _PREINITIAL_PURPOSES:
             # Fresh actual inventory/proof after each previous cutover.
             steps.append(JobStep("OBSERVE_PREINITIAL", item.component, item.reference, prior))
             prior = (i, len(steps) - 1)
         steps.append(JobStep("ACTIVATE", item.component, item.reference, prior))
         last = len(steps) - 1
-    if intent.purpose == "PREINITIAL_PARITY":
+    if intent.purpose in _PREINITIAL_PURPOSES:
         assert last is not None
         steps.append(JobStep("OBSERVE_FULL_SHADOW", None, None, (last,)))
     return JobPlan(intent, tuple(selected), tuple(steps))
@@ -371,6 +374,7 @@ def admit_verified_job(
     caller-supplied digest + payload endpoint.
     """
     intent = parse_intent(raw, authenticated_sha256=authenticated_sha256)
+    require(intent.purpose != "PLAN_PREINITIAL_PARITY", "RELEASE_JOB_PLAN_ONLY")
     catalogue = verified_catalogue(
         intent, reviewed_main=reviewed_main, reviewed_tree=reviewed_tree,
         git_bytes=git_bytes, verify_publication=verify_publication, current_main=current_main,
@@ -380,6 +384,27 @@ def admit_verified_job(
         admission_check(plan)
     require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_JOB_ADMISSION_MAIN_MOVED")
     return plan, ledger.admit(plan, source=(reviewed_main, reviewed_tree))
+
+
+def verified_read_only_plan(
+    raw: bytes, *, authenticated_sha256: str, reviewed_main: str, reviewed_tree: str,
+    git_bytes: Callable[..., bytes],
+    verify_publication: Callable[[str], PublishedReleaseEvidence],
+    current_main: Callable[[], tuple[str, str]],
+    registered_components: frozenset[str],
+    admission_check: Callable[[JobPlan], None],
+) -> JobPlan:
+    """Canary: verify the catalogue and proposed ordered scope, never admit a job."""
+    intent = parse_intent(raw, authenticated_sha256=authenticated_sha256)
+    require(intent.purpose == "PLAN_PREINITIAL_PARITY", "RELEASE_JOB_PLAN_ONLY")
+    catalogue = verified_catalogue(
+        intent, reviewed_main=reviewed_main, reviewed_tree=reviewed_tree,
+        git_bytes=git_bytes, verify_publication=verify_publication, current_main=current_main,
+    )
+    plan = compile_plan(intent, catalogue=catalogue, registered_components=registered_components)
+    admission_check(plan)
+    require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_JOB_ADMISSION_MAIN_MOVED")
+    return plan
 
 
 def classify_adapter_result(step: JobStep, result: str, *,
@@ -487,6 +512,7 @@ class ReleaseJobLedger:
         Completed jobs are retained. Same identity is a status read, not a
         new execution permission. No financial or global deployment authority.
         """
+        require(plan.intent.purpose != "PLAN_PREINITIAL_PARITY", "RELEASE_JOB_PLAN_ONLY")
         with self.operations._transaction() as db:
             self._schema(db)
             existing = db.execute(

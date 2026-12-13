@@ -109,7 +109,7 @@ def test_observation_component_work_parent_requires_private_tmp(monkeypatch):
 
 
 @pytest.mark.parametrize("status,rc,terminal", [
-    ("COMPLETE", 0, True), ("ROLLED_BACK", 20, True),
+    ("COMPLETE", 0, True), ("PLANNED", 0, True), ("ROLLED_BACK", 20, True),
     ("STOPPED", 20, True), ("OUTCOME_UNPROVEN", 20, False),
 ])
 def test_authenticated_job_dispatch_never_falls_back(controller, status, rc, terminal, capsys):

@@ -562,3 +562,21 @@ def test_gateway_refresh_changes_only_nonce_and_is_reproducible(operations):
         claim.ordinal, claim.reviewed_main, claim.request_sha256, claim.raw, "PREPARED", "2"*64,
     ))["prepare_commit"] == pin
     assert ledger.historical_request(pin, claim.request_sha256) == fresh
+
+
+def test_plan_canary_derives_scope_but_cannot_admit_or_dispatch(operations):
+    items = [artifact("ENTRY_OBSERVER"), artifact("GATEWAY")]
+    p = plan(items, "PLAN_PREINITIAL_PARITY")
+    assert p.steps == plan(items, "PREINITIAL_PARITY").steps
+    ledger = job.ReleaseJobLedger(operations)
+    with pytest.raises(job.JobDenied, match="PLAN_ONLY"):
+        ledger.admit(p)
+    assert not ledger.known(p.intent.request_sha256)
+    raw = job.canonical({"schema_version": 1, "purpose": "PLAN_PREINITIAL_PARITY",
+                         "artifacts": [a.reference for a in items]})
+    with pytest.raises(job.JobDenied, match="PLAN_ONLY"):
+        job.admit_verified_job(
+            raw, authenticated_sha256=job.digest(raw), reviewed_main="a"*40,
+            reviewed_tree="b"*40, git_bytes=None, verify_publication=None,
+            current_main=None, registered_components=OWNERS, ledger=ledger,
+        )
