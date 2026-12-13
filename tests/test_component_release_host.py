@@ -2297,3 +2297,30 @@ def test_activation_reconciliation_requires_exact_existing_mechanical_journal(tm
         host._require_job_activation_journal(b"other", journal, backup, "a"*40)
     with pytest.raises(RuntimeError, match="JOURNAL_IDENTITY"):
         host._require_job_activation_journal(raw, journal, backup, "b"*40)
+
+
+def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    raw = b"exact prepared request"
+    artifact = SimpleNamespace(reference="ref", publication="a"*40,
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
+    ledger = Mock()
+    ledger.snapshot.return_value = ("ADMITTED", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_observation_layout", Mock(side_effect=RuntimeError("fixture stop")))
+    actuator = Mock(side_effect=AssertionError("must not stage"))
+    monkeypatch.setattr(host, "run_component_release", actuator)
+    with pytest.raises(RuntimeError, match="fixture stop"):
+        host.run_job_reuse_preparation(
+            plan, ledger, reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(),
+            state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path/"lock",
+            published_preparation=lambda _: raw,
+        )
+    actuator.assert_not_called()
+    ledger.claim.assert_not_called()
+    ledger.finish.assert_not_called()

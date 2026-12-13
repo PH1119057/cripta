@@ -1183,7 +1183,14 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
         if raw is None:
             raise ControllerError("RELEASE_JOB_STEP_MISSING")
         selection = json.loads(raw)
-        parent = _component_work_parent(selection)
+        reuse = step.operation == "PREPARE" and (reconcile or os.path.lexists(
+            CONTROLLER_STATE / ("successor-" + job.digest(raw) + ".json")
+        ))
+        # A previously sealed candidate is re-attested through the existing
+        # read-only inventory closure. Never re-stage on an unknown result.
+        parent = _component_work_parent(
+            {"operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"} if reuse else selection,
+        )
         with tempfile.TemporaryDirectory(prefix="component-verified-", dir=parent) as tmp:
             closure = Path(tmp)
             info = closure.lstat()
@@ -1213,9 +1220,12 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                         source_check=source_check, state_root=CONTROLLER_STATE,
                         backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK)
             if step.operation == "PREPARE":
-                if reconcile:
-                    raise ControllerError("RELEASE_JOB_PREPARATION_RECONCILE_REQUIRED")
-                host.run_job_preparation(plan, ledger, published_preparation=published, **args)
+                if reuse:
+                    host.run_job_reuse_preparation(
+                        plan, ledger, published_preparation=published, reconcile=reconcile, **args,
+                    )
+                else:
+                    host.run_job_preparation(plan, ledger, published_preparation=published, **args)
             elif step.operation in ("OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW"):
                 host.run_job_observation(plan, ledger, reconcile=reconcile, **args)
             elif step.operation == "ACTIVATE":

@@ -626,7 +626,8 @@ class ReleaseJobLedger:
         self._validate_request(plan, ordinal, raw, records)
         return raw
 
-    def claim(self, plan: JobPlan, *, reviewed_main: str, raw: bytes) -> StepRecord:
+    def claim(self, plan: JobPlan, *, reviewed_main: str, raw: bytes,
+              reuse_prepared: bool = False) -> StepRecord:
         """Persist exact step intent before invoking the existing actuator."""
         require(_hex(reviewed_main, _SHA), "RELEASE_JOB_REVIEWED_SOURCE")
         with self.operations._transaction() as db:
@@ -653,12 +654,16 @@ class ReleaseJobLedger:
             ).fetchall()
             # A read-only observation may be repeated by a different admitted
             # job. Mutating requests retain the existing replay fence.
+            require(not reuse_prepared or plan.steps[ordinal].operation == "PREPARE",
+                    "RELEASE_JOB_REUSE_SCOPE")
             if duplicates:
-                require(plan.steps[ordinal].operation in (
+                observation = plan.steps[ordinal].operation in (
                     "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
                 ) and all(old_raw == raw and old_state == "OBSERVED"
-                          for old_raw, old_state in duplicates),
-                        "RELEASE_JOB_REQUEST_ALREADY_JOURNALED")
+                          for old_raw, old_state in duplicates)
+                reuse = reuse_prepared and all(old_raw == raw and old_state == "PREPARED"
+                                              for old_raw, old_state in duplicates)
+                require(observation or reuse, "RELEASE_JOB_REQUEST_ALREADY_JOURNALED")
             db.execute(
                 "INSERT INTO release_job_steps VALUES(?,?,?,?,?,?,?)",
                 (plan.intent.request_sha256, ordinal, reviewed_main,

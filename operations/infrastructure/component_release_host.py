@@ -2197,6 +2197,96 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
+def run_job_reuse_preparation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    published_preparation: Callable[[PublishedArtifact], bytes], reconcile: bool = False,
+) -> str:
+    """Re-attest an existing seal without staging, changing units or writing SQL.
+
+    This also recovers a lost response after a durable preparation receipt.
+    Missing or stale evidence never falls through to a preparation actuator.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    source_check()
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "PREPARE",
+              "JOB_PREPARATION_RECONCILE_SCOPE")
+        raw = claim.raw
+        ordinal = claim.ordinal
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation == "PREPARE",
+              "JOB_PREPARATION_REUSE_SCOPE")
+        ordinal = len(records)
+        raw = ledger.next_request(plan, published_preparation=published_preparation)
+        assert raw is not None
+    item = next(a for a in plan.artifacts if a.reference == plan.steps[ordinal].artifact)
+    _need(_hash(raw) == item.prepare_request_sha256
+          and published_preparation(item) == raw, "JOB_PREPARATION_PUBLICATION")
+    git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
+    release_root, layout = _observation_layout(state_root, backup_root)
+    path = state_root / ("successor-" + _hash(raw) + ".json")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    token = _OBSERVATION_CLOSURE.set(True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _pinned_request_history(ledger.historical_request):
+            module, stage = _load_registry_inventory(
+                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+            )
+            with module._pinned_inventory_roots(
+                state_root, backup_root, release_root=release_root, layout=layout,
+            ):
+                anchor = module._inventory_anchor(path)
+                _need(anchor is not None and anchor.path == state_root,
+                      "JOB_PREPARATION_REUSE_ROOT")
+                info = anchor.inspect(path)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                      "JOB_PREPARATION_RECEIPT_MODE")
+                data = anchor.read(path, 4096, expected=info)
+                key = _job_preparation_outcome(raw, data)
+                selection = {
+                    "component": item.component, "prepare_commit": item.publication,
+                    "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
+                }
+                _load_registry_shadow_verifiers(
+                    reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+                )
+                def collect() -> Any:
+                    return module.collect_inventory(
+                        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                        source_check=source_check, state_root=state_root, backup_root=backup_root,
+                        lock_path=lock_path, lock_fd=fd, observation_only=True,
+                    )
+                inventory = collect()
+                artifact = module.prepared_registry_artifact(
+                    stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
+                    git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+                )
+                module.verify_prepared_registry_prior(artifact, inventory)
+                _need(artifact.receipt_digest == key
+                      and module.inventory_digest(collect()) == module.inventory_digest(inventory)
+                      and anchor.read(path, 4096, expected=info) == data,
+                      "JOB_PREPARATION_REUSE_DRIFT")
+                source_check()
+                if not reconcile:
+                    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
+                                         reuse_prepared=True)
+                return ledger.finish(
+                    plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                    receipt_sha256=key, protected_receipt_verified=True,
+                )
+    finally:
+        _OBSERVATION_CLOSURE.reset(token)
+        os.close(fd)
+
+
 _JOB_ACTIVATION_RECEIPT: ContextVar[Callable[[bytes, str, str], None] | None] = ContextVar(
     "job_activation_receipt", default=None,
 )

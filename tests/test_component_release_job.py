@@ -508,3 +508,23 @@ def test_reconciliation_reads_retained_intent_without_creating_second_claim(oper
                   receipt_sha256="1"*64, protected_receipt_verified=True)
     with pytest.raises(job.JobDenied, match="RECONCILE_INTENT"):
         ledger.unresolved_claim(p, reviewed_main="7"*40)
+
+
+def test_preparation_reuse_claim_never_reauthorizes_prior_mutation(operations):
+    item, raw = package("EXIT")
+    ledger = job.ReleaseJobLedger(operations)
+    prepare = plan([item], "PREPARE_COMPONENTS")
+    deploy = plan([item], "DEPLOY_COMPONENTS")
+    ledger.admit(prepare)
+    first = ledger.claim(prepare, reviewed_main="7"*40, raw=raw)
+    ledger.finish(prepare, first, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="1"*64, protected_receipt_verified=True)
+    ledger.admit(deploy)
+    with pytest.raises(job.JobDenied, match="REQUEST_ALREADY_JOURNALED"):
+        ledger.claim(deploy, reviewed_main="7"*40, raw=raw)
+    second = ledger.claim(deploy, reviewed_main="7"*40, raw=raw, reuse_prepared=True)
+    ledger.finish(deploy, second, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="1"*64, protected_receipt_verified=True)
+    next_raw = ledger.next_request(deploy, published_preparation=lambda _: raw)
+    with pytest.raises(job.JobDenied, match="REUSE_SCOPE"):
+        ledger.claim(deploy, reviewed_main="7"*40, raw=next_raw, reuse_prepared=True)
