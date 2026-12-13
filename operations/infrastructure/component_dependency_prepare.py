@@ -3264,6 +3264,31 @@ def _load_exit_successor_history(
     return module
 
 
+def _load_exit_market_replay_sources(
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path,
+) -> Any:
+    """Load fixed candidate replay dispatcher in the locked closure."""
+    from component_release_host import _component_closure_matches, _protected, _write
+
+    closure = Path(__file__).resolve().parent
+    _need(_component_closure_matches(closure, state_root), "SUCCESSOR_EXIT_HISTORY_CLOSURE")
+    _protected(closure, directory=True)
+    name = "component_registry_remaining_sources"
+    path = closure / (name + ".py")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 1024 * 1024, "SUCCESSOR_EXIT_HISTORY_BOUNDS")
+    if path.exists():
+        _protected(path)
+        _need(path.read_bytes() == data, "SUCCESSOR_EXIT_HISTORY_DRIFT")
+    else:
+        _need(name not in sys.modules, "SUCCESSOR_EXIT_HISTORY_PREEXISTING")
+        compile(data, name, "exec")
+        _write(path, data, 0, 0o400)
+    module = importlib.import_module(name)
+    _need(Path(module.__file__).resolve() == path, "SUCCESSOR_EXIT_HISTORY_IDENTITY")
+    return module
+
+
 def _verify_exit_predecessor(
     adapter: Any, prior_plan: dict[str, Any], root: Path, dependency: Path,
     git_bytes: Callable[..., bytes], reviewed_main: str, state_root: Path,
@@ -3428,13 +3453,14 @@ def _prepare_exit_successor_locked(
     _need(int(str(loaded["pid"])) == pid
           and loaded == prior_plan.get("selected_process", loaded), "SUCCESSOR_EXIT_PRIOR_PID")
     plan = _successor_request(raw)
+    _stage_sealed_successor_files(root, files)
     if "preinitial_market_observation_sha256" in plan:
         history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
         history.verify_exit_preinitial_market(
             sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             state_root=state_root, backup_root=backup_root, source_check=source_check,
+            candidate_root=root, candidate_dependency=dependency,
         )
-    _stage_sealed_successor_files(root, files)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     source_check()
     _need(_binding_unit(_EXIT_OWNER) == initial
@@ -4539,6 +4565,7 @@ def _activate_exit_successor_locked(
         history.verify_exit_preinitial_market(
             sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             state_root=state_root, backup_root=backup_root, source_check=source_check,
+            candidate_root=root, candidate_dependency=dependency,
         )
     initial = _binding_unit(owner)
     _need(int(initial["MainPID"]) == receipt_pid

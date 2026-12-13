@@ -3589,6 +3589,11 @@ _EXIT_OWNER_SOURCES = frozenset({
     "operations/connectivity/p90_real_persistent_trail.py",
     "operations/connectivity/universal_exit_consumer.py",
 })
+# Only the two readers covered by the mandatory candidate/installed replay.
+_EXIT_MARKET_REPLAY_READERS = frozenset({
+    "src/bybit_workbench/universal_exit/p90l90_real_private_ipc.py",
+    "src/bybit_workbench/market_data/entry_publication_reader.py",
+})
 _EXIT_MARKET_READERS = (
     "src/bybit_workbench/market_data/exit_publication_reader.py",
     "src/bybit_workbench/market_data/r10_execution_publication.py",
@@ -3614,10 +3619,9 @@ def _exit_preinitial_observation(
 ) -> dict[str, Any]:
     """Validate the exact protected prior observation, not its health verdict.
 
-    The candidate changes only the identity-resolution boundary of the
-    relevant owner paths. The underlying observed reader bytes and catalogue
-    must remain unchanged; changed owners still require candidate CI and
-    actual post-install behavior acceptance. The observation itself never
+    Original reader evidence stays pinned. Two readers may differ only via
+    the mandatory exact candidate/installed replay. Other readers and the
+    catalogue stay unchanged; CI and actual runtime acceptance remain required. The observation itself never
     supplies an ACTIVE registry generation or a financial authorization.
     """
     need(0 < len(raw) <= 4 * 1024 * 1024
@@ -3674,7 +3678,9 @@ def _exit_preinitial_observation(
                  and row.get("inventory_sha256") == body["inventory_sha256"],
                  "EXIT_PREINITIAL_REMAINING_LANE")
             for path, checksum in row["consumer_sources"].items():
-                if path not in _EXIT_OWNER_SOURCES:
+                need(digest(git_bytes("show", plan["baseline_commit"] + ":" + path)) == checksum,
+                     "EXIT_PREINITIAL_PRIOR_READER_DRIFT:" + lane)
+                if path not in _EXIT_OWNER_SOURCES | _EXIT_MARKET_REPLAY_READERS:
                     need(digest(git_bytes("show", plan["source_commit"] + ":" + path)) == checksum,
                          "EXIT_PREINITIAL_READER_DRIFT:" + lane)
     for path in _EXIT_MARKET_READERS:
@@ -3687,6 +3693,7 @@ def _exit_preinitial_observation(
 def verify_exit_preinitial_market(
     stage: Any, plan: dict[str, Any], *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, source_check: Callable[[], None],
+    candidate_root: Path, candidate_dependency: Path,
 ) -> None:
     """Reprove only the observed upstream MarketSource in the existing lock.
 
@@ -3736,4 +3743,18 @@ def verify_exit_preinitial_market(
     need(_canonical(current) == _canonical(observed)
          and {unit: _unit(unit) for unit in units} == before,
          "EXIT_PREINITIAL_MARKET_PHYSICAL_DRIFT")
+    need(candidate_root == stage._COMPONENTS / "exit" / "releases" / plan["source_commit"]
+         and candidate_dependency == stage._verify_binding_dependency(
+             state_root, plan["dependency_digest"]),
+         "EXIT_PREINITIAL_CANDIDATE_SCOPE")
+    replay = stage._load_exit_market_replay_sources(reviewed_main, git_bytes, state_root)
+    outcomes = replay.replay_exit_market_candidate(
+        candidate_root=candidate_root,
+        market_root=stage._COMPONENTS / name / "releases" / expected[0],
+        dependency=candidate_dependency, reviewed_main=reviewed_main,
+        git_bytes=git_bytes, source_check=source_check,
+    )
+    need(outcomes == {"postfill-source": "PASS_SYNTHETIC", "native-mfe-closed5m": "PASS_SYNTHETIC"}
+         and {unit: _unit(unit) for unit in units} == before,
+         "EXIT_PREINITIAL_CANDIDATE_REPLAY")
     source_check()
