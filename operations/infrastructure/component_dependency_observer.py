@@ -978,6 +978,7 @@ def prepare_recovery_locked(
         host._syncdir(state_root)
     host._protected(path)
     need(path.read_bytes() == receipt, "RECOVERY_PREPARE_RECEIPT_DRIFT")
+    host._notify_job_preparation(path, raw, receipt)
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
 
 _RUNNING_SCHEMA = "ENTRY_OBSERVER_COMPONENT_SEALED_SUCCESSOR_V1"

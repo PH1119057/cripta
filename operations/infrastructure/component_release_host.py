@@ -32,7 +32,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from component_release_job import JobPlan, ReleaseJobLedger
+    from component_release_job import JobPlan, PublishedArtifact, ReleaseJobLedger
 
 from component_release_exit_legacy_prepare import _fingerprint_venv
 from component_release_runtime import (
@@ -2062,6 +2062,117 @@ def _observe_registry_shadow(
     finally:
         _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
+
+
+_JOB_PREPARATION_RECEIPT: ContextVar[Callable[[Path, bytes, bytes], None] | None] = ContextVar(
+    "job_preparation_receipt", default=None,
+)
+
+
+def _notify_job_preparation(path: Path, raw: bytes, receipt: bytes) -> None:
+    """Called by the existing locked adapter only after preparation readback."""
+    capture = _JOB_PREPARATION_RECEIPT.get()
+    if capture is not None:
+        capture(path, raw, receipt)
+
+
+def _read_job_preparation(path: Path, *, state_root: Path, raw: bytes,
+                          expected: bytes) -> bytes:
+    """Read the fixed receipt by descriptor while the actuator owns its lock."""
+    _need(path == state_root / ("successor-" + _hash(raw) + ".json"),
+          "JOB_PREPARATION_RECEIPT_PATH")
+    root = _protected(state_root, directory=True)
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    parent = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        _need((os.fstat(parent).st_dev, os.fstat(parent).st_ino) == (root.st_dev, root.st_ino),
+              "JOB_PREPARATION_ROOT_DRIFT")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=parent)
+        try:
+            before = os.fstat(fd)
+            _need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0
+                  and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1
+                  and 0 < before.st_size <= 4096, "JOB_PREPARATION_RECEIPT_MODE")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                stored = stream.read(4097)
+            _need(len(stored) == before.st_size and stored == expected
+                  and identity(os.fstat(fd)) == identity(before)
+                  and identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                  == identity(before), "JOB_PREPARATION_RECEIPT_DRIFT")
+        finally:
+            os.close(fd)
+        after = _protected(state_root, directory=True)
+        _need((after.st_dev, after.st_ino) == (root.st_dev, root.st_ino),
+              "JOB_PREPARATION_ROOT_DRIFT")
+        return stored
+    finally:
+        os.close(parent)
+
+
+def _job_preparation_outcome(raw: bytes, receipt: bytes) -> str:
+    request = json.loads(raw)
+    row = json.loads(receipt)
+    _need(isinstance(row, dict) and row.get("state") == "SEALED_SUCCESSOR_PREPARED"
+          and row.get("request_sha256") == _hash(raw)
+          and all(row.get(name) == request.get(name) for name in (
+              "component", "source_commit", "dependency_digest", "prior_manifest_sha256",
+          ))
+          and all(row.get(name) is False for name in (
+              "activation_authority", "sql_applied", "runtime_behavior_verified",
+          ))
+          and all(isinstance(row.get(name), str) and _DIGEST.fullmatch(row[name])
+                  for name in ("manifest_sha256", "candidate_unit_sha256")),
+          "JOB_PREPARATION_RECEIPT_IDENTITY")
+    return _hash(receipt)
+
+
+def run_job_preparation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    published_preparation: Callable[[PublishedArtifact], bytes],
+) -> str:
+    """Execute the existing owner-specific preparation and bind actual readback.
+
+    This internal adapter does not authenticate an invocation or grant
+    activation authority. The enclosing controller must hold the job fence.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+          and plan.steps[len(records)].operation == "PREPARE", "JOB_PREPARATION_NEXT_STEP")
+    raw = ledger.next_request(plan, published_preparation=published_preparation)
+    assert raw is not None
+    _need(_JOB_PREPARATION_RECEIPT.get() is None, "JOB_PREPARATION_REENTRY")
+    source_check()
+    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    receipts: list[str] = []
+
+    def capture(path: Path, request: bytes, expected: bytes) -> None:
+        _need(not receipts and request == raw, "JOB_PREPARATION_SCOPE")
+        stored = _read_job_preparation(path, state_root=state_root, raw=raw, expected=expected)
+        receipts.append(_job_preparation_outcome(raw, stored))
+
+    token = _JOB_PREPARATION_RECEIPT.set(capture)
+    try:
+        with _pinned_request_history(ledger.historical_request):
+            result = run_component_release(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path,
+            )
+    finally:
+        _JOB_PREPARATION_RECEIPT.reset(token)
+    _need(result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+          and len(receipts) == 1, "JOB_PREPARATION_OUTCOME_UNPROVEN")
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=result, receipt_sha256=receipts[0],
+                         protected_receipt_verified=True)
 
 
 def _job_observation_outcome(

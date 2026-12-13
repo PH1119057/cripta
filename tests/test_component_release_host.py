@@ -2166,3 +2166,46 @@ def test_job_observation_status_alone_cannot_finish(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="JOB_OBSERVATION_NEXT_STEP"):
         host.run_job_observation(plan, ledger, **args)
     ledger.claim.assert_called_once()
+
+
+def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ledger = Mock()
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE"),))
+    raw = b'{"schema_version":6,"operation":"PREPARE_SEALED_SUCCESSOR"}'
+    ledger.snapshot.return_value = ("ADMITTED", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "run_component_release",
+                        Mock(return_value="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"))
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_OUTCOME_UNPROVEN"):
+        host.run_job_preparation(
+            plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
+            state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path / "lock",
+            published_preparation=Mock(),
+        )
+    ledger.claim.assert_called_once()
+    ledger.finish.assert_not_called()
+    assert host._JOB_PREPARATION_RECEIPT.get() is None
+    assert host._REQUEST_HISTORY.get() is None
+
+
+def test_job_preparation_receipt_binds_request_and_never_grants_activation():
+    plan = {"schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": "EXIT",
+            "source_commit": "a" * 40, "dependency_digest": "b" * 64,
+            "prior_manifest_sha256": "c" * 64}
+    raw = host._json(plan)
+    row = {**plan, "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": host._hash(raw),
+           "activation_authority": False, "sql_applied": False, "runtime_behavior_verified": False,
+           "manifest_sha256": "d" * 64, "candidate_unit_sha256": "e" * 64}
+    receipt = host._json(row)
+    assert host._job_preparation_outcome(raw, receipt) == host._hash(receipt)
+    row["activation_authority"] = True
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_RECEIPT_IDENTITY"):
+        host._job_preparation_outcome(raw, host._json(row))
+    row["activation_authority"] = False
+    row["component"] = "GATEWAY"
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_RECEIPT_IDENTITY"):
+        host._job_preparation_outcome(raw, host._json(row))

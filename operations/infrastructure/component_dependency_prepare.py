@@ -3239,7 +3239,7 @@ def _persist_successor_preparation(
     state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
 ) -> str:
-    from component_release_host import _protected, _syncdir, _write
+    from component_release_host import _notify_job_preparation, _protected, _syncdir, _write
 
     receipt = _successor_prepared_receipt(
         raw, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
@@ -3251,6 +3251,7 @@ def _persist_successor_preparation(
         _syncdir(state_root)
     _protected(path)
     _need(path.read_bytes() == receipt, "SUCCESSOR_RECEIPT_DRIFT")
+    _notify_job_preparation(path, raw, receipt)
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
 
 
