@@ -21,6 +21,6 @@
     "operations/infrastructure/component_registry_private_proof_shadow.py": "f4ae84e3484013e7b946faaa62240b43ac995c0aa799fa2d412f66aa3097b6cc",
     "operations/infrastructure/component_registry_market_collector.py": "451036ec15b2b847c218f9994d1651132731f9f4e46ed73177be44c17ea6acd5",
     "tests/test_component_registry_private_proof_shadow.py": "00b5a319ebe9a5c6f3b9721ff07121d667ebd2825b226ce415de732617fb01fd",
-    "tests/test_component_registry_market_collector.py": "61514446a0ae985540dc4eeac42573c3d3cf861d1e57403dd11a9d810608a09e"
+    "tests/test_component_registry_market_collector.py": "37938fa3e0d6157f35f6a33a8070be34591ba383d5d7b888b6723146dba120de"
   }
 }

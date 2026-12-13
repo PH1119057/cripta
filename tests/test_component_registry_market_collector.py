@@ -157,6 +157,7 @@ def test_market_child_evidence_request_hash_and_verifiers(monkeypatch):
 @pytest.mark.parametrize("case", ["pending", "closed_ref", "exhausted", "structural"])
 def test_market_retries_only_typed_temporary_whole_snapshot(monkeypatch, case):
     import psycopg
+
     from bybit_workbench.market_data import entry_publication_reader as reader
 
     calls, rolled, sleeps = [], [], []
