@@ -2363,7 +2363,9 @@ def _running_observer_artifact(
     state_root: Path, backup_root: Path, reviewed_main: str,
     git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> tuple[str, tuple[ProcessIdentity, ...]]:
-    from component_release_host import _ctl, _verify_rollback_checkpoint
+    from component_release_host import (
+        _ctl, _verified_preinitial_observer_process, _verify_rollback_checkpoint,
+    )
     from component_release_runtime import observer_recovery_manager_matches
 
     observer = _verified_adapter(
@@ -2392,8 +2394,15 @@ def _running_observer_artifact(
          and proof["request_sha256"] == selected.request_digest
          and proof["reviewed_main"] == selected.reviewed_main
          and proof["prepared_sha256"] == digest(selected.prepared)
-         and proof["receipt_sha256"] == digest(receipt)
-         and proof["prior_process"]["pid"] == pid, "RUNNING_OBSERVER_BACKUP")
+         and proof["receipt_sha256"] == digest(receipt), "RUNNING_OBSERVER_BACKUP")
+    if proof["prior_process"]["pid"] != pid:
+        need("preinitial_observation_sha256" in selected.selection, "RUNNING_OBSERVER_BACKUP")
+        observed_pid, ticks = _verified_preinitial_observer_process(
+            selected.selection, selected.plan, pid, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root, boot_id=proof["boot_id"],
+        )
+        need(proof["prior_process"]["pid"] == observed_pid
+             and proof["prior_process"]["ticks"] == ticks, "RUNNING_OBSERVER_BACKUP")
     _verify_rollback_checkpoint(
         selected.backup, proof_raw,
         {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt},
@@ -3331,6 +3340,59 @@ def verify_prepared_registry_prior(
          and matching[0].dependency_digest == artifact.release.dependency_closure_digest
          and tuple(p.pid for p in matching[0].processes) == artifact.prior_pids,
          "PREPARED_REGISTRY_PRIOR_PROCESS")
+
+
+def verify_preinitial_prepared_prior(
+    stage: Any, artifact: PreparedRegistryArtifact, inventory: tuple[PhysicalMember, ...], *,
+    selection: dict[str, Any], prepared: bytes, reviewed_main: str,
+    git_bytes: Callable[..., bytes], state_root: Path, backup_root: Path,
+) -> dict[str, Any] | None:
+    """Only a running Observer restart may obtain a fresh predecessor proof.
+
+    All other owners and permanent registry transitions retain the exact old
+    PID gate. A restarted process must pass the same live DB/owner/unit checks
+    as original preparation; the sealed artifact and receipt never change.
+    """
+    matching = [member for member in inventory if member.component == artifact.release.component_id]
+    need(len(matching) == 1 and matching[0].artifact_digest == artifact.prior_manifest
+         and matching[0].dependency_digest == artifact.release.dependency_closure_digest,
+         "PREPARED_REGISTRY_PRIOR_PROCESS")
+    member = matching[0]
+    if tuple(process.pid for process in member.processes) == artifact.prior_pids:
+        verify_prepared_registry_prior(artifact, inventory)
+        return None
+    need(member.component == selection["component"] == "ENTRY_OBSERVER"
+         and len(member.processes) == len(artifact.prior_pids) == 1
+         and artifact.prior_pids[0] > 0 and member.processes[0].pid > 0
+         and member.processes[0].n_restarts == 0, "PREPARED_REGISTRY_PRIOR_PROCESS")
+    plan = stage._successor_request(prepared)
+    need(plan["component"] == "ENTRY_OBSERVER" and plan.get("observer_successor_mode") == "RUNNING"
+         and plan["baseline_commit"] == member.source_commit
+         and plan["prior_manifest_sha256"] == member.artifact_digest
+         and plan["dependency_digest"] == member.dependency_digest,
+         "PREPARED_REGISTRY_PRIOR_PROCESS")
+    dependency = stage._verify_binding_dependency(state_root, plan["dependency_digest"])
+    observer = _verified_adapter(stage, "component_dependency_observer",
+                                 stage._load_observer_dependency, reviewed_main,
+                                 git_bytes, state_root)
+    package = observer._running_successor_inputs(
+        prepared, prepare_main=selection["prepare_commit"], reviewed_main=reviewed_main,
+        git_bytes=git_bytes, state_root=state_root, backup_root=backup_root, dependency=dependency,
+    )
+    observer._verify_recovery_artifact(package["root"], package["files"])
+    need(digest(package["previous_manifest"]) == artifact.prior_manifest
+         and digest(package["files"]["COMPONENT_MANIFEST.json"]) == artifact.release.artifact_digest,
+         "PREPARED_REGISTRY_PRIOR_PROCESS")
+    current = observer.revalidate_running_predecessor(package, dependency)
+    process = member.processes[0]
+    need(process.unit == observer._UNIT and current["commit"] == member.source_commit
+         and current["pid"] == process.pid and current["ticks"] == process.start_ticks
+         and current["restarts"] == str(process.n_restarts), "PREPARED_REGISTRY_PRIOR_PROCESS")
+    return {
+        "kind": "SAME_RELEASE_REATTESTED", "prepared_pid": artifact.prior_pids[0],
+        "observed_pid": process.pid, "start_ticks": process.start_ticks,
+        "n_restarts": process.n_restarts,
+    }
 
 
 def attest_contract_neutral_component(

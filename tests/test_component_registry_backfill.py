@@ -1660,3 +1660,69 @@ def test_exit_reboot_observation_does_not_inherit_historical_acceptance():
                     {**actual, "expected_dependency_digest": "d"*64},
                     {**actual, "loaded_release_commit": "d"*40}):
         assert not backfill._exit_invocation_matches(changed, prior, observation_only=True)
+
+@pytest.mark.parametrize("case", ["same", "reattested", "other_owner", "manifest", "dependency",
+                                  "wrong_pid", "wrong_ticks", "restarts", "unhealthy"])
+def test_preinitial_prior_requires_real_same_release_observer_reattestation(monkeypatch, case):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    name = "GATEWAY" if case == "other_owner" else "ENTRY_OBSERVER"
+    pid = 42 if case == "same" else 43
+    prior = member(name, pid=pid)
+    process = replace(prior.processes[0], unit="cripta-universal-entry-observer.service",
+                      n_restarts=1 if case == "restarts" else 0)
+    prior = replace(prior, processes=(process,))
+    candidate_manifest = b"candidate-manifest"
+    old_manifest = b"old-manifest"
+    prior = replace(prior, artifact_digest=backfill.digest(old_manifest))
+    release = replace(prior.release(), source_commit="f"*40,
+                      artifact_digest=backfill.digest(candidate_manifest))
+    artifact = backfill.PreparedRegistryArtifact(release, prior.artifact_digest, (42,), "d"*64)
+    plan = {"component": name, "observer_successor_mode": "RUNNING",
+            "baseline_commit": prior.source_commit, "prior_manifest_sha256": prior.artifact_digest,
+            "dependency_digest": prior.dependency_digest}
+    stage = SimpleNamespace(
+        _successor_request=lambda _: plan, _verify_binding_dependency=Mock(return_value=Path("dep")),
+        _load_observer_dependency=Mock(),
+    )
+    fresh = {"commit": prior.source_commit, "pid": pid, "ticks": process.start_ticks,
+             "restarts": str(process.n_restarts)}
+    observer = SimpleNamespace(
+        _UNIT=process.unit, _running_successor_inputs=Mock(return_value={
+            "root": Path("candidate"), "files": {"COMPONENT_MANIFEST.json": candidate_manifest},
+            "previous_manifest": old_manifest,
+        }),
+        _verify_recovery_artifact=Mock(),
+        revalidate_running_predecessor=Mock(return_value=fresh),
+    )
+    monkeypatch.setattr(backfill, "_verified_adapter", lambda *_a: observer)
+    if case == "manifest":
+        prior = replace(prior, artifact_digest="0"*64)
+    elif case == "dependency":
+        prior = replace(prior, dependency_digest="0"*64)
+    elif case == "wrong_pid":
+        fresh["pid"] = 44
+    elif case == "wrong_ticks":
+        fresh["ticks"] = "999"
+    elif case == "unhealthy":
+        observer.revalidate_running_predecessor.side_effect = RuntimeError("READY_PENDING")
+    def check():
+        return backfill.verify_preinitial_prepared_prior(
+            stage, artifact, (prior,), selection={"component": name, "prepare_commit": "a"*40},
+            prepared=b"exact", reviewed_main="b"*40, git_bytes=lambda *_a: b"",
+            state_root=Path("state"), backup_root=Path("backup"),
+        )
+    if case == "same":
+        assert check() is None
+        observer.revalidate_running_predecessor.assert_not_called()
+    elif case == "reattested":
+        assert check() == {"kind": "SAME_RELEASE_REATTESTED", "prepared_pid": 42,
+                           "observed_pid": 43, "start_ticks": "1000", "n_restarts": 0}
+        observer.revalidate_running_predecessor.assert_called_once()
+        with pytest.raises(backfill.BackfillBlocked, match="PREPARED_REGISTRY_PRIOR_PROCESS"):
+            backfill.verify_prepared_registry_prior(artifact, (prior,))
+    else:
+        with pytest.raises(RuntimeError):
+            check()

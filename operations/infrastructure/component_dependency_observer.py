@@ -1191,6 +1191,40 @@ def _stage_running_artifact(root: Path, files: dict[str, bytes]) -> None:
     _verify_recovery_artifact(root, files)
 
 
+def _read_running_predecessor(
+    package: dict[str, Any], dependency: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The existing physical preparation gate, also used for a fresh observation."""
+    old = package["old"]
+    plan = {"source_commit": old.name, "producer_commit": package["producer_commit"]}
+    fields = stage._binding_unit(_OWNER)
+    need(stage._unit_file(_OWNER.unit_path) == package["bound"]
+         and fields["ActiveState"] == "active" and fields["SubState"] == "running"
+         and not any(_UNIT in line.split() for line in
+                     host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
+         "RUNNING_PRIOR_UNIT")
+    identity = loaded(plan, old, dependency, candidate=True,
+                      expected_restarts=fields["NRestarts"])
+    snapshot = run_probe(dependency, old, _DB)
+    sample(plan, snapshot, stage._binding_status(_OWNER),
+           started=time.time()-30, now=time.time())
+    prove_owner(snapshot["owners"][0], identity["pid"])
+    need(stage._binding_unit(_OWNER) == fields, "RUNNING_PRIOR_PROCESS_DRIFT")
+    return {**identity, "restarts": fields["NRestarts"]}, snapshot
+
+
+def revalidate_running_predecessor(
+    package: dict[str, Any], dependency: Path,
+) -> dict[str, Any]:
+    """Read-only repeat of the original predecessor gate for unchanged bytes."""
+    identity, before = _read_running_predecessor(package, dependency)
+    package["verify_prior"]()
+    current, after = _read_running_predecessor(package, dependency)
+    need(current == identity, "RUNNING_PRIOR_PROCESS_DRIFT")
+    preserve(before, after)
+    return current
+
+
 def prepare_running_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, dependency: Path,
@@ -1204,25 +1238,7 @@ def prepare_running_locked(
         state_root=state_root, backup_root=backup_root, dependency=dependency,
     )
     old, root = package["old"], package["root"]
-    plan = {"source_commit": old.name, "producer_commit": package["producer_commit"]}
-
-    def read_prior() -> tuple[dict[str, Any], dict[str, Any]]:
-        fields = stage._binding_unit(_OWNER)
-        need(stage._unit_file(_OWNER.unit_path) == package["bound"]
-             and fields["ActiveState"] == "active" and fields["SubState"] == "running"
-             and not any(_UNIT in line.split() for line in
-                         host._ctl("list-jobs", "--no-legend", "--plain").splitlines()),
-             "RUNNING_PRIOR_UNIT")
-        identity = loaded(plan, old, dependency, candidate=True,
-                          expected_restarts=fields["NRestarts"])
-        snapshot = run_probe(dependency, old, _DB)
-        sample(plan, snapshot, stage._binding_status(_OWNER),
-               started=time.time()-30, now=time.time())
-        prove_owner(snapshot["owners"][0], identity["pid"])
-        need(stage._binding_unit(_OWNER) == fields, "RUNNING_PRIOR_PROCESS_DRIFT")
-        return {**identity, "restarts": fields["NRestarts"]}, snapshot
-
-    identity, before = read_prior()
+    identity, before = _read_running_predecessor(package, dependency)
     _stage_running_artifact(root, package["files"])
     _recovery_actor_preflight(dependency, root)
     versions = {}
@@ -1246,7 +1262,7 @@ def prepare_running_locked(
          "RUNNING_IMPORT_ABI")
     source_check()
     package["verify_prior"]()
-    current, after = read_prior()
+    current, after = _read_running_predecessor(package, dependency)
     need(current == identity, "RUNNING_PRIOR_PROCESS_DRIFT")
     preserve(before, after)
     return stage._persist_successor_preparation(
@@ -1675,11 +1691,20 @@ def activate_running_locked(
     info = host._protected(receipt_path)
     need(0 < info.st_size <= 4096, "RUNNING_RECEIPT_BOUNDS")
     receipt = receipt_path.read_bytes()
-    pid = json.loads(receipt)["prior_pid"]
+    prepared_pid = json.loads(receipt)["prior_pid"]
     stage._verify_successor_prepared_receipt(
         selection, prepared, receipt, manifest=files["COMPONENT_MANIFEST.json"],
-        candidate_unit=unit, prior_pid=pid,
+        candidate_unit=unit, prior_pid=prepared_pid,
     )
+    pid, prior_ticks = prepared_pid, None
+    if preinitial:
+        # The receipt seals historical preparation. The actual predecessor is
+        # bound by the separately protected, freshly verified observation.
+        pid, prior_ticks = host._verified_preinitial_observer_process(
+            selection, package["plan"], prepared_pid, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root,
+            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        )
     journal = state_root / ("observer-successor-" + key + ".jsonl")
     backup = backup_root / ("observer-successor-" + key)
     bindings = {"prior.service": bound, "candidate.service": unit, "preparation.json": receipt}
@@ -1772,14 +1797,17 @@ def activate_running_locked(
              and events[0].get("reviewed_main") == proof["reviewed_main"]
              and proof["receipt_sha256"] == dep.digest(receipt)
              and proof["prepared_sha256"] == dep.digest(prepared)
-             and proof["prior_process"]["pid"] == pid, "RUNNING_JOURNAL_IDENTITY")
+             and proof["prior_process"]["pid"] == pid
+             and (prior_ticks is None or proof["prior_process"]["ticks"] == prior_ticks),
+             "RUNNING_JOURNAL_IDENTITY")
         git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
         need(host._reviewed_request_bytes(proof["reviewed_main"], dep.digest(raw), git_bytes)
              == raw, "RUNNING_JOURNAL_SOURCE")
     else:
         need(disk() == bound, "RUNNING_PRIOR_BINDING")
         process, initial = capture(old.name)
-        need(process["pid"] == pid, "RUNNING_PREPARED_PID")
+        need(process["pid"] == pid and (prior_ticks is None or process["ticks"] == prior_ticks),
+             "RUNNING_PREPARED_PID")
         healthy(old.name, initial)
         _recovery_actor_preflight(dependency, root)
         socket_preflight()

@@ -2278,7 +2278,14 @@ def run_job_reuse_preparation(
                     stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
                     git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
                 )
-                module.verify_prepared_registry_prior(artifact, inventory)
+                if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
+                    module.verify_preinitial_prepared_prior(
+                        stage, artifact, inventory, selection=selection, prepared=raw,
+                        reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+                        backup_root=backup_root,
+                    )
+                else:
+                    module.verify_prepared_registry_prior(artifact, inventory)
                 _need(artifact.receipt_digest == key
                       and module.inventory_digest(collect()) == module.inventory_digest(inventory)
                       and anchor.read(path, 4096, expected=info) == data,
@@ -3123,6 +3130,52 @@ def _preinitial_activation_receipt(
     return body
 
 
+def _preinitial_observer_process(
+    body: dict[str, Any], prepared_pid: int,
+) -> tuple[int, str]:
+    """Resolve an explicitly re-attested prior invocation, not an artifact PID."""
+    members = [m for m in body["physical_inventory"] if m["component"] == "ENTRY_OBSERVER"]
+    _need(len(members) == 1 and len(members[0]["processes"]) == 1,
+          "PREINITIAL_OBSERVER_PROCESS")
+    process = members[0]["processes"][0]
+    pid, ticks, restarts = (process.get(k) for k in ("pid", "start_ticks", "n_restarts"))
+    _need(type(prepared_pid) is int and prepared_pid > 0
+          and process.get("unit") == "cripta-universal-entry-observer.service"
+          and type(pid) is int and pid > 0 and isinstance(ticks, str) and ticks.isdigit()
+          and type(restarts) is int and restarts == 0, "PREINITIAL_OBSERVER_PROCESS")
+    proof = body["groups"]["ENTRY_OBSERVER_prepared_private_proof"]["evidence"]
+    evidence = proof.get("prior_process_revalidation")
+    if pid == prepared_pid:
+        _need(evidence is None, "PREINITIAL_OBSERVER_PROCESS")
+    else:
+        _need(evidence == {
+            "kind": "SAME_RELEASE_REATTESTED", "prepared_pid": prepared_pid,
+            "observed_pid": pid, "start_ticks": ticks, "n_restarts": restarts,
+        }, "PREINITIAL_OBSERVER_PROCESS")
+    return pid, ticks
+
+
+def _verified_preinitial_observer_process(
+    selection: dict[str, Any], plan: dict[str, Any], prepared_pid: int, *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path, boot_id: str,
+) -> tuple[int, str]:
+    """Read the exact protected observation, including historical boot on readback."""
+    _need(plan["component"] == "ENTRY_OBSERVER"
+          and plan.get("observer_successor_mode") == "RUNNING", "PREINITIAL_OBSERVER_PROCESS")
+    key = selection["preinitial_observation_sha256"]
+    _need(isinstance(key, str) and _DIGEST.fullmatch(key) is not None,
+          "PREINITIAL_ACTIVATION_RECEIPT_HASH")
+    path = state_root / ("registry-preinitial-" + key + ".json")
+    info = _protected(path)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+          and 0 < info.st_size <= 4 * 1024 * 1024, "PREINITIAL_ACTIVATION_RECEIPT_MODE")
+    receipt = _read_evidence(path, 4 * 1024 * 1024, expected=info)
+    body = _preinitial_activation_receipt(
+        receipt, selection, plan, reviewed_main=reviewed_main, git_bytes=git_bytes, boot_id=boot_id,
+    )
+    return _preinitial_observer_process(body, prepared_pid)
+
+
 def _preinitial_source_scope(
     plan: dict[str, Any], reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> None:
@@ -3256,7 +3309,8 @@ def _run_preinitial_successor_locked(
             )
             _need(module.inventory_digest(inventory) == body["inventory_sha256"],
                   "PREINITIAL_ACTIVATION_PHYSICAL_DRIFT")
-            module.verify_prepared_registry_prior(artifact, inventory)
+            # The fresh collector retains strict PID checks for every owner
+            # except a fully re-attested same-release Observer predecessor.
             from component_registry_private_proof_collector import collect_prepared_private_proof
 
             fresh = collect_prepared_private_proof(
@@ -3267,7 +3321,8 @@ def _run_preinitial_successor_locked(
             _need(all(fresh[k] == proof[k] for k in (
                 "prior_release", "candidate_release", "provider_release", "source_blobs", "probe",
                 "inventory_sha256", "prepare_receipt_sha256",
-            )), "PREINITIAL_ACTIVATION_UPSTREAM_DRIFT")
+            )) and fresh.get("prior_process_revalidation") == proof.get("prior_process_revalidation"),
+                  "PREINITIAL_ACTIVATION_UPSTREAM_DRIFT")
         else:
             # Existing mechanical journal owns target reconciliation.
             # Other registered invocations must still be the observed ones.

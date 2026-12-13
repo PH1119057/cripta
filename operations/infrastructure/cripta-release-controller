@@ -1029,8 +1029,21 @@ _JOB_MANAGEMENT_RECOVERY_FILES = {
 }
 
 
+_JOB_OBSERVER_RECOVERY_FILES = {
+    **_JOB_MANAGEMENT_RECOVERY_FILES,
+    "operations/infrastructure/component_release_job.py": "100644",
+    "operations/infrastructure/component_release_host.py": "100644",
+    "operations/infrastructure/component_registry_backfill.py": "100644",
+    "operations/infrastructure/component_registry_private_proof_collector.py": "100644",
+    "operations/infrastructure/component_dependency_observer.py": "100644",
+    "tests/test_component_release_job.py": "100644",
+    "tests/test_component_release_host.py": "100644",
+    "tests/test_component_registry_backfill.py": "100644",
+}
+
+
 def _verify_job_management_recovery_delta(
-    pinned: str, pinned_tree: str, commit: str, tree: str,
+    pinned: str, pinned_tree: str, commit: str, tree: str, *, allow_v2: bool = True,
 ) -> None:
     """Only an exact reviewed management transport repair may bridge a pin.
 
@@ -1054,22 +1067,41 @@ def _verify_job_management_recovery_delta(
     if not 0 < len(raw) <= 8192:
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
     descriptor = json.loads(raw)
+    fields = {"schema_version", "purpose", "prior_main", "prior_tree", "files"}
+    if not isinstance(descriptor, dict) or type(descriptor.get("schema_version")) is not int:
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
+    version = descriptor["schema_version"]
+    if version == 1:
+        paths = _JOB_MANAGEMENT_RECOVERY_FILES
+        purpose = "GITHUB_READ_TRANSPORT_RECOVERY"
+    elif version == 2 and allow_v2:
+        paths = _JOB_OBSERVER_RECOVERY_FILES
+        purpose = "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY"
+        fields |= {"intermediate_main", "intermediate_tree"}
+    else:
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
     if (
-        not isinstance(descriptor, dict)
-        or set(descriptor) != {"schema_version", "purpose", "prior_main", "prior_tree", "files"}
-        or type(descriptor["schema_version"]) is not int or descriptor["schema_version"] != 1
-        or descriptor["purpose"] != "GITHUB_READ_TRANSPORT_RECOVERY"
+        set(descriptor) != fields or descriptor["purpose"] != purpose
         or descriptor["prior_main"] != pinned or descriptor["prior_tree"] != pinned_tree
-        or not isinstance(descriptor["files"], dict)
-        or set(descriptor["files"]) != set(_JOB_MANAGEMENT_RECOVERY_FILES)
+        or not isinstance(descriptor["files"], dict) or set(descriptor["files"]) != set(paths)
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
+    if version == 2:
+        middle, middle_tree = descriptor["intermediate_main"], descriptor["intermediate_tree"]
+        if (
+            not isinstance(middle, str) or not isinstance(middle_tree, str)
+            or not SHA.fullmatch(middle) or not SHA.fullmatch(middle_tree)
+            or middle in (pinned, commit) or _git("merge-base", middle, commit) != middle
+        ):
+            raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+        _verify_job_management_recovery_delta(pinned, pinned_tree, middle, middle_tree,
+                                              allow_v2=False)
     changed = _git("diff", "--name-status", "--no-renames", pinned, commit).splitlines()
-    expected = {"M\t" + path for path in _JOB_MANAGEMENT_RECOVERY_FILES}
+    expected = {"M\t" + path for path in paths}
     expected.add("A\t" + _JOB_MANAGEMENT_RECOVERY)
     if len(changed) != len(expected) or set(changed) != expected:
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_SCOPE")
-    for path, mode in _JOB_MANAGEMENT_RECOVERY_FILES.items():
+    for path, mode in paths.items():
         listing = _git("ls-tree", commit, "--", path)
         data = _component_git_bytes("show", commit + ":" + path)
         if (
@@ -1468,15 +1500,26 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     pinned, pinned_tree = ledger.pinned_source(plan)
     if not known and (pinned, pinned_tree) != (target, target_tree):
         raise ControllerError("RELEASE_JOB_ADMISSION_SOURCE_DRIFT")
-    source_gate = (pinned, pinned_tree)
+    source_gate = execution_source = (pinned, pinned_tree)
     if resume:
         source_gate = _job_resume_source(pinned, pinned_tree)
+        if source_gate != (pinned, pinned_tree):
+            # V1 repaired only the installed transport. V2 also repairs the
+            # reviewed observation closure; record separate execution provenance
+            # for the exact old read-only claim before loading that closure.
+            descriptor = _component_git_bytes("show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY)
+            if json.loads(descriptor)["schema_version"] == 2:
+                ledger.bind_observer_execution_recovery(
+                    plan, prior=(pinned, pinned_tree), execution=source_gate,
+                    descriptor_sha256=job.digest(descriptor),
+                )
+                execution_source = source_gate
         if state == "OUTCOME_UNPROVEN":
-            claim = ledger.unresolved_claim(plan, reviewed_main=pinned)
+            claim = ledger.unresolved_claim(plan, reviewed_main=execution_source[0])
             job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
             _job_step_worker(job, plan, ledger, claim.ordinal, plan.steps[claim.ordinal],
-                             target=pinned, target_tree=pinned_tree, reconcile=True,
-                             source_gate=source_gate)
+                             target=execution_source[0], target_tree=execution_source[1],
+                             reconcile=True, source_gate=source_gate)
             state, updated = ledger.snapshot(plan)
             if (len(updated) != len(records) or updated[:-1] != records[:-1]
                     or updated[-1].state not in ("ACCEPTED", "ROLLED_BACK", "OBSERVED", "PREPARED")
@@ -1494,7 +1537,8 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     def execute(ordinal: int, step: Any) -> None:
         job.verify_job_budget(plan, ordinal, remaining_seconds=remaining())
         _job_step_worker(job, plan, ledger, ordinal, step,
-                         target=pinned, target_tree=pinned_tree, source_gate=source_gate)
+                         target=execution_source[0], target_tree=execution_source[1],
+                         source_gate=source_gate)
 
     return str(job.execute_admitted_job(plan, ledger, execute_step=execute, source_check=check))
 

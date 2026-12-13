@@ -289,7 +289,7 @@ def collect_prepared_private_proof(
 
     from component_dependency_closure import verify_bundle
     from component_registry_backfill import (
-        inventory_digest, prepared_registry_artifact, verify_prepared_registry_prior,
+        inventory_digest, prepared_registry_artifact, verify_preinitial_prepared_prior,
     )
 
     _need(os.geteuid() == 0 and sys.platform == "linux"
@@ -307,7 +307,11 @@ def collect_prepared_private_proof(
         stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
         git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
     )
-    verify_prepared_registry_prior(artifact, inventory)
+    revalidation = verify_preinitial_prepared_prior(
+        stage, artifact, inventory, selection=selection, prepared=prepared,
+        reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        backup_root=backup_root,
+    )
     candidate = artifact.release
     _need(candidate.component_id == name and candidate.source_commit != prior.source_commit
           and artifact.receipt_digest == selection["prepare_receipt_sha256"],
@@ -349,6 +353,7 @@ def collect_prepared_private_proof(
         "inventory_sha256": before, "prior_release": asdict(prior.release()),
         "candidate_release": asdict(candidate), "provider_release": asdict(provider.release()),
         "prepare_receipt_sha256": artifact.receipt_digest,
+        **({"prior_process_revalidation": revalidation} if revalidation is not None else {}),
         "source_blobs": [[c, p, source._blob(raw)] for (c, p), raw in sorted(installed.items())],
         "prior_listener": listeners, "probe": probe,
         "probe_kind": "EXACT_CODE_SYNTHETIC_IN_MEMORY",
