@@ -195,7 +195,8 @@ def _read_source_scope(consumer: str, roots: dict[str, Path], commits: dict[str,
         return installed, reviewed
 
     client, _ = read(consumer, source._IPC)
-    expected = source.source_blobs(consumer, source._blob(client))
+    expected = source.source_blobs(consumer, source._blob(client),
+                                   source_commit=commits[consumer])
     installed, reviewed = {}, {}
     for (name, path), blob in expected.items():
         raw, git = read(name, path)
