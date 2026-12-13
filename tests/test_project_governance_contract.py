@@ -427,6 +427,17 @@ def test_version_controlled_project_instructions_template_is_within_ui_limits() 
     assert len(ACTIVE_PROJECT_SOURCE_FAMILIES) == 11
 
 
+def test_project_instructions_are_stable_bootstrap_not_task_status() -> None:
+    import re
+
+    template = _read("operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt")
+
+    assert len(template.replace("\n", "\r\n")) <= 6500
+    assert re.search(r"(?<!\S)#\d+", template) is None
+    assert "Scope checker/rail = NOT_IMPLEMENTED" not in template
+    assert "current status читать из DEV/INDEX" in template
+
+
 def test_pre_owner_blocker_gate_requires_recovery_before_escalation() -> None:
     interaction = _read("docs/CHATGPT_INTERACTION_RULES_RU.md")
     development = _read("docs/DEVELOPMENT_RELEASE_RULES_RU.md")
