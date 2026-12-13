@@ -118,7 +118,9 @@ def test_invocation_digest_and_duplicate_json_fields():
 def test_result_mapping_never_confuses_prepare_with_activation_or_rollback():
     prep, activate = plan([artifact("EXIT")]).steps
     deferred = "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
-    assert job.classify_adapter_result(prep, deferred, protected_receipt_verified=True) == "PREPARED"
+    assert job.classify_adapter_result(
+        prep, deferred, protected_receipt_verified=True,
+    ) == "PREPARED"
     with pytest.raises(job.JobDenied, match="ACTIVATION_RESULT"):
         job.classify_adapter_result(activate, deferred, protected_receipt_verified=True)
     with pytest.raises(job.JobDenied, match="RECEIPT_NOT_VERIFIED"):
@@ -138,3 +140,116 @@ def test_full_shadow_needs_actual_28_lane_receipt():
     assert job.classify_adapter_result(
         final, "SHADOW_PARITY_VERIFIED_28_OF_28", protected_receipt_verified=True,
     ) == "OBSERVED"
+
+
+@pytest.fixture
+def operations(tmp_path):
+    path = MODULE.with_name("release_controller_github.py")
+    module_spec = importlib.util.spec_from_file_location("release_controller_github", path)
+    github = importlib.util.module_from_spec(module_spec)
+    sys.modules[module_spec.name] = github
+    module_spec.loader.exec_module(github)
+    return github.OperationLedger(tmp_path / "operations.sqlite3")
+
+
+def package(owner):
+    raw = job.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": owner, "source_commit": "c" * 40, "baseline_commit": "d" * 40,
+        "dependency_digest": "e" * 64, "prior_manifest_sha256": "f" * 64,
+    })
+    item = job.PublishedArtifact(
+        "a" * 40, job.digest(raw), owner, "c" * 40, "d" * 40, "e" * 64, "f" * 64,
+    )
+    return item, raw
+
+
+def accepted_preparation(ledger, p, raw):
+    claim = ledger.claim(p, reviewed_main="a" * 40, raw=raw)
+    ledger.finish(
+        p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    )
+    return claim
+
+
+def activation(claim, owner="EXIT"):
+    return job.canonical({
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", "component": owner,
+        "prepare_commit": claim.reviewed_main, "prepare_request_sha256": claim.request_sha256,
+        "prepare_receipt_sha256": "1" * 64,
+    })
+
+
+def test_job_journal_resume_reconciles_same_intent(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    assert ledger.admit(p) == "ADMITTED"
+    claim = ledger.claim(p, reviewed_main="a" * 40, raw=raw)
+    restarted = job.ReleaseJobLedger(operations)
+    assert restarted.snapshot(p) == ("OUTCOME_UNPROVEN", (claim,))
+    with pytest.raises(job.JobDenied, match="OUTCOME_RECONCILE"):
+        restarted.claim(p, reviewed_main="a" * 40, raw=raw)
+    assert restarted.historical_request("a" * 40, claim.request_sha256) == raw
+    with pytest.raises(job.JobDenied, match="RECEIPT_NOT_VERIFIED"):
+        restarted.finish(
+            p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+            receipt_sha256="1" * 64, protected_receipt_verified=False,
+        )
+    assert restarted.finish(
+        p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    ) == "RUNNING"
+    assert restarted.snapshot(p)[1][0].state == "PREPARED"
+    next_claim = restarted.claim(p, reviewed_main="a" * 40, raw=activation(claim))
+    assert next_claim.request_sha256 != claim.request_sha256
+    assert restarted.historical_request("a" * 40, next_claim.request_sha256) == next_claim.raw
+    assert restarted.finish(
+        p, next_claim, adapter_result="COMPONENT_RUNTIME_ACCEPTED",
+        receipt_sha256="2" * 64, protected_receipt_verified=True,
+    ) == "COMPLETE"
+    assert restarted.admit(p) == "COMPLETE"
+    with pytest.raises(job.JobDenied, match="JOB_TERMINAL"):
+        restarted.claim(p, reviewed_main="a" * 40, raw=raw)
+
+
+def test_job_journal_rejects_forged_receipt_and_second_job(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    with pytest.raises(job.JobDenied, match="JOB_ACTIVE"):
+        ledger.admit(plan([package("MARKET_SOURCE")[0]]))
+    claim = accepted_preparation(ledger, p, raw)
+    row = json.loads(activation(claim))
+    row["prepare_receipt_sha256"] = "3" * 64
+    with pytest.raises(job.JobDenied, match="ACTIVATION_REQUEST"):
+        ledger.claim(p, reviewed_main="a" * 40, raw=job.canonical(row))
+    assert ledger.snapshot(p)[1][-1].state == "PREPARED"
+
+
+def test_job_journal_rollback_not_complete(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    prep = accepted_preparation(ledger, p, raw)
+    claim = ledger.claim(p, reviewed_main="a" * 40, raw=activation(prep))
+    assert ledger.finish(
+        p, claim, adapter_result="COMPONENT_GENERATION_ROLLED_BACK",
+        receipt_sha256="2" * 64, protected_receipt_verified=True,
+    ) == "ROLLED_BACK"
+    assert ledger.admit(p) == "ROLLED_BACK"
+
+
+def test_job_journal_requires_exact_published_preparation(operations):
+    item, raw = package("GATEWAY")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    row = json.loads(raw)
+    row["source_commit"] = "9" * 40
+    with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
+        ledger.claim(p, reviewed_main="a" * 40, raw=job.canonical(row))
+    assert ledger.snapshot(p) == ("ADMITTED", ())

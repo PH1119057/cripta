@@ -11,7 +11,12 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    import sqlite3
+
+    from release_controller_github import OperationLedger
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -239,3 +244,250 @@ def classify_adapter_result(step: JobStep, result: str, *,
         require(result == "SHADOW_PARITY_VERIFIED_28_OF_28", "RELEASE_JOB_SHADOW_RESULT")
         return "OBSERVED"
     raise JobDenied("RELEASE_JOB_OPERATION")
+
+
+@dataclass(frozen=True, slots=True)
+class StepRecord:
+    ordinal: int
+    reviewed_main: str
+    request_sha256: str
+    raw: bytes
+    state: str
+    receipt_sha256: str | None
+
+
+class ReleaseJobLedger:
+    """Job sequencing over the existing private OperationLedger database.
+
+    The enclosing controller owns authenticated admission, immutable closure,
+    actor/path and release-lock proofs. This journal neither opens a new
+    transport nor executes commands. An unfinished intent remains unresolved
+    across process loss; no repeat side effect is inferred from a missing reply.
+    """
+
+    def __init__(self, operations: OperationLedger) -> None:
+        self.operations = operations
+
+    @staticmethod
+    def _schema(db: sqlite3.Connection) -> None:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS release_jobs ("
+            "job_id TEXT PRIMARY KEY, plan_sha256 TEXT NOT NULL, "
+            "plan BLOB NOT NULL, state TEXT NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS release_job_steps ("
+            "job_id TEXT NOT NULL, ordinal INTEGER NOT NULL, "
+            "reviewed_main TEXT NOT NULL, request_sha256 TEXT NOT NULL, "
+            "raw BLOB NOT NULL, state TEXT NOT NULL, receipt_sha256 TEXT, "
+            "PRIMARY KEY(job_id, ordinal), UNIQUE(reviewed_main, request_sha256))"
+        )
+
+    @staticmethod
+    def _plan(db: sqlite3.Connection, plan: JobPlan) -> str:
+        row = db.execute(
+            "SELECT plan_sha256,plan,state FROM release_jobs WHERE job_id=?",
+            (plan.intent.request_sha256,),
+        ).fetchone()
+        require(row is not None, "RELEASE_JOB_NOT_ADMITTED")
+        assert row is not None
+        require(row[0] == plan.plan_sha256 and row[1] == canonical(plan.identity()),
+                "RELEASE_JOB_PLAN_DRIFT")
+        return str(row[2])
+
+    @staticmethod
+    def _steps(db: sqlite3.Connection, plan: JobPlan) -> tuple[StepRecord, ...]:
+        rows = db.execute(
+            "SELECT ordinal,reviewed_main,request_sha256,raw,state,receipt_sha256 "
+            "FROM release_job_steps WHERE job_id=? ORDER BY ordinal",
+            (plan.intent.request_sha256,),
+        ).fetchall()
+        records = tuple(StepRecord(*row) for row in rows)
+        require(len(records) <= len(plan.steps)
+                and all(record.ordinal == i and digest(record.raw) == record.request_sha256
+                        and _hex(record.reviewed_main, _SHA)
+                        for i, record in enumerate(records)), "RELEASE_JOB_HISTORY_DRIFT")
+        return records
+
+    def admit(self, plan: JobPlan) -> str:
+        """Persist an already authenticated, verified and derived plan exactly.
+
+        Only one unfinished job is allowed on this existing serialized rail.
+        Completed jobs are retained. Same identity is a status read, not a
+        new execution permission. No financial or global deployment authority.
+        """
+        with self.operations._transaction() as db:
+            self._schema(db)
+            existing = db.execute(
+                "SELECT state FROM release_jobs WHERE job_id=?",
+                (plan.intent.request_sha256,),
+            ).fetchone()
+            if existing is not None:
+                return self._plan(db, plan)
+            other = db.execute(
+                "SELECT job_id FROM release_jobs WHERE state NOT IN "
+                "('COMPLETE','ROLLED_BACK','STOPPED') LIMIT 1",
+            ).fetchone()
+            require(other is None, "RELEASE_JOB_ACTIVE")
+            require(bool(plan.steps), "RELEASE_JOB_EMPTY_PLAN")
+            db.execute(
+                "INSERT INTO release_jobs VALUES(?,?,?,?)",
+                (plan.intent.request_sha256, plan.plan_sha256,
+                 canonical(plan.identity()), "ADMITTED"),
+            )
+            return "ADMITTED"
+
+    def snapshot(self, plan: JobPlan) -> tuple[str, tuple[StepRecord, ...]]:
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            if records and records[-1].state == "INTENT":
+                # A live executor owns its in-flight claim; a returning
+                # executor must reconcile. The journal alone cannot tell.
+                state = "OUTCOME_UNPROVEN"
+            return state, records
+
+    @staticmethod
+    def _prepare_ref(plan: JobPlan, record: StepRecord) -> dict[str, Any]:
+        require(plan.steps[record.ordinal].operation == "PREPARE"
+                and record.state == "PREPARED"
+                and _hex(record.receipt_sha256, _DIGEST), "RELEASE_JOB_PREPARE_PROOF")
+        return {
+            "component": plan.steps[record.ordinal].component,
+            "prepare_commit": record.reviewed_main,
+            "prepare_request_sha256": record.request_sha256,
+            "prepare_receipt_sha256": record.receipt_sha256,
+        }
+
+    @classmethod
+    def _validate_request(cls, plan: JobPlan, ordinal: int, raw: bytes,
+                          records: tuple[StepRecord, ...]) -> None:
+        step = plan.steps[ordinal]
+        row = _read(raw)
+        require(type(row.get("schema_version")) is int and row["schema_version"] == 6,
+                "RELEASE_JOB_ADAPTER_SCHEMA")
+        if step.operation == "PREPARE":
+            item = next(a for a in plan.artifacts if a.reference == step.artifact)
+            # Initial implementation admits the exact published preparation
+            # bytes only. A dynamic refresh (Gateway nonce) requires a
+            # separately verified typed derivation before it can be added.
+            require(digest(raw) == item.prepare_request_sha256
+                    and row.get("operation") == "PREPARE_SEALED_SUCCESSOR"
+                    and row.get("component") == item.component
+                    and row.get("source_commit") == item.source_commit
+                    and row.get("baseline_commit") == item.baseline_commit
+                    and row.get("dependency_digest") == item.dependency_digest
+                    and row.get("prior_manifest_sha256") == item.prior_manifest_sha256,
+                    "RELEASE_JOB_PREPARE_IDENTITY")
+            return
+        if step.operation == "OBSERVE_FULL_SHADOW":
+            require(row == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"},
+                    "RELEASE_JOB_SHADOW_REQUEST")
+            return
+        ref = cls._prepare_ref(plan, records[step.predecessors[0]])
+        require(ref["component"] == step.component, "RELEASE_JOB_PREPARE_SCOPE")
+        if step.operation == "OBSERVE_PREINITIAL":
+            require(row == {
+                "schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+                "mode": "PREINITIAL_PREREQUISITE", "prepared": [ref],
+            }, "RELEASE_JOB_OBSERVE_REQUEST")
+            return
+        require(step.operation == "ACTIVATE", "RELEASE_JOB_OPERATION")
+        expected: dict[str, Any] = {
+            "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", **ref,
+        }
+        if plan.intent.purpose == "PREINITIAL_PARITY":
+            observation = records[step.predecessors[-1]]
+            require(plan.steps[observation.ordinal].operation == "OBSERVE_PREINITIAL"
+                    and plan.steps[observation.ordinal].component == step.component
+                    and observation.state == "OBSERVED"
+                    and _hex(observation.receipt_sha256, _DIGEST),
+                    "RELEASE_JOB_OBSERVATION_PROOF")
+            expected["preinitial_observation_sha256"] = observation.receipt_sha256
+        require(row == expected, "RELEASE_JOB_ACTIVATION_REQUEST")
+
+    def claim(self, plan: JobPlan, *, reviewed_main: str, raw: bytes) -> StepRecord:
+        """Persist exact step intent before invoking the existing actuator."""
+        require(_hex(reviewed_main, _SHA), "RELEASE_JOB_REVIEWED_SOURCE")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(state in ("ADMITTED", "RUNNING"), "RELEASE_JOB_TERMINAL")
+            require(all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                        for record in records), "RELEASE_JOB_OUTCOME_RECONCILE")
+            ordinal = len(records)
+            require(ordinal < len(plan.steps), "RELEASE_JOB_NO_NEXT_STEP")
+            require(all(0 <= pred < ordinal for pred in plan.steps[ordinal].predecessors),
+                    "RELEASE_JOB_PREDECESSORS")
+            self._validate_request(plan, ordinal, raw, records)
+            record = StepRecord(ordinal, reviewed_main, digest(raw), raw, "INTENT", None)
+            duplicate = db.execute(
+                "SELECT job_id FROM release_job_steps WHERE reviewed_main=? AND request_sha256=?",
+                (reviewed_main, record.request_sha256),
+            ).fetchone()
+            require(duplicate is None, "RELEASE_JOB_REQUEST_ALREADY_JOURNALED")
+            db.execute(
+                "INSERT INTO release_job_steps VALUES(?,?,?,?,?,?,?)",
+                (plan.intent.request_sha256, ordinal, reviewed_main,
+                 record.request_sha256, raw, record.state, None),
+            )
+            db.execute("UPDATE release_jobs SET state='RUNNING' WHERE job_id=?",
+                       (plan.intent.request_sha256,))
+            return record
+
+    def finish(self, plan: JobPlan, claim: StepRecord, *, adapter_result: str,
+               receipt_sha256: str, protected_receipt_verified: bool) -> str:
+        """Advance only an independently verified outcome for the same intent.
+
+        Also used after process-loss reconciliation, with the exact retained
+        claim and independently verified actual outcome; never dispatch here.
+        """
+        require(_hex(receipt_sha256, _DIGEST), "RELEASE_JOB_RECEIPT_IDENTITY")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(state == "RUNNING" and bool(records) and records[-1] == claim
+                    and claim.state == "INTENT", "RELEASE_JOB_INTENT_DRIFT")
+            result = classify_adapter_result(
+                plan.steps[claim.ordinal], adapter_result,
+                protected_receipt_verified=protected_receipt_verified,
+            )
+            db.execute(
+                "UPDATE release_job_steps SET state=?,receipt_sha256=? "
+                "WHERE job_id=? AND ordinal=?",
+                (result, receipt_sha256, plan.intent.request_sha256, claim.ordinal),
+            )
+            if result == "ROLLED_BACK":
+                state = "ROLLED_BACK"
+            elif len(records) == len(plan.steps):
+                state = "COMPLETE"
+            db.execute("UPDATE release_jobs SET state=? WHERE job_id=?",
+                       (state, plan.intent.request_sha256))
+            return state
+
+    def historical_request(self, reviewed_main: str, request_sha256: str) -> bytes | None:
+        """Read exact operational intent, not fake a Git blob or accept its result.
+
+        Historical adapters must still validate their existing journal/receipt
+        and ancestry. Absence allows the separate legacy Git reader; mismatch
+        or corruption is never silently substituted with another request.
+        """
+        require(_hex(reviewed_main, _SHA) and _hex(request_sha256, _DIGEST),
+                "RELEASE_JOB_HISTORY_IDENTITY")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            row = db.execute(
+                "SELECT s.raw,j.plan_sha256,j.plan FROM release_job_steps s "
+                "JOIN release_jobs j ON s.job_id=j.job_id "
+                "WHERE s.reviewed_main=? AND s.request_sha256=?",
+                (reviewed_main, request_sha256),
+            ).fetchone()
+            if row is None:
+                return None
+            require(isinstance(row[0], bytes) and digest(row[0]) == request_sha256
+                    and isinstance(row[2], bytes) and digest(row[2]) == row[1],
+                    "RELEASE_JOB_HISTORY_DRIFT")
+            return bytes(row[0])
