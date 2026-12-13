@@ -37,6 +37,9 @@ LAUNCH_STAGE = LAUNCH.with_name(".cripta-management-closure-v3-stage")
 # Retain the original v2 predecessor at LAUNCH_STAGE. V4 promotion has its
 # own fixed staging path and journal; never overwrite a retained generation.
 LAUNCH_STAGE_V4 = LAUNCH.with_name(".cripta-management-closure-v4-stage")
+# DEV 50.7.3: one exact successor to the sealed V4 installer. Preserve V2/V3/V4
+# histories; no new permanent controller or runtime permission.
+LAUNCH_STAGE_V5 = LAUNCH.with_name(".cripta-management-closure-v5-stage")
 _MIGRATION_ACTOR_PRIOR_UNIT_SHA256 = (
     "d37fabb215d771403bc6de0277c1937dac93d58c2e92b55ebee6ed250fb7ee48"
 )
@@ -938,7 +941,7 @@ def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
     require(isinstance(seal, dict)
             and (set(seal) == fields
                  or (set(seal) == fields | {"schema_version"}
-                     and seal["schema_version"] in (3, 4)))
+                     and seal["schema_version"] in (3, 4, 5)))
             and seal["ci_pass"] is True and blob(raw) == seal["installer_blob"]
             and all(isinstance(seal[k], str) and re.fullmatch("[0-9a-f]{40}", seal[k])
                     is not None for k in ("commit", "tree", "reviewed_head")),
@@ -950,7 +953,7 @@ def _launcher_material(path: Path) -> tuple[dict, bytes, bytes]:
 def _launcher_promotion_intent(old: tuple[dict, bytes, bytes],
                                new: tuple[dict, bytes, bytes]) -> dict:
     require((old[0].get("schema_version"), new[0].get("schema_version"))
-            in ((None, 3), (3, 4)), "LAUNCH_PROMOTION_GENERATIONS")
+            in ((None, 3), (3, 4), (4, 5)), "LAUNCH_PROMOTION_GENERATIONS")
     return {
         "schema": "MANAGEMENT_LAUNCHER_PROMOTION_V1",
         "old_commit": old[0]["commit"], "new_commit": new[0]["commit"],
@@ -964,6 +967,12 @@ def _promotion_backup(commit: str) -> Path:
     return BACKUPS / ("management-launcher-promotion-" + commit)
 
 
+def _stage_version(stage: Path) -> int:
+    versions = {LAUNCH_STAGE: 3, LAUNCH_STAGE_V4: 4, LAUNCH_STAGE_V5: 5}
+    require(stage in versions, "LAUNCH_PROMOTION_STAGE_PATH")
+    return versions[stage]
+
+
 def _promote_permanent_launcher(gid: int, *, fault=None, stage: Path | None = None) -> dict:
     """One-time verified bootstrap using the existing management actor/lock.
 
@@ -972,10 +981,10 @@ def _promote_permanent_launcher(gid: int, *, fault=None, stage: Path | None = No
     """
     inject = fault if fault is not None else lambda point: None
     stage = LAUNCH_STAGE if stage is None else stage
-    require(stage in (LAUNCH_STAGE, LAUNCH_STAGE_V4), "LAUNCH_PROMOTION_STAGE_PATH")
+    version = _stage_version(stage)
     inactive()
     old, new = _launcher_material(LAUNCH), _launcher_material(stage)
-    require(new[0].get("schema_version") == (4 if stage == LAUNCH_STAGE_V4 else 3),
+    require(new[0].get("schema_version") == version,
             "LAUNCH_PROMOTION_STAGE_GENERATION")
     intent = _launcher_promotion_intent(old, new)
     bootstrap = source_material(old[0]["commit"], old[0]["tree"], old[0]["blobs"])
@@ -996,6 +1005,11 @@ def _promote_permanent_launcher(gid: int, *, fault=None, stage: Path | None = No
         # with the former permanent launcher and closure fully retained.
         require(_update_scope(prior, material) == frozenset({_unit_source()}),
                 "LAUNCH_V4_MANAGEMENT_SCOPE")
+    if stage == LAUNCH_STAGE_V5:
+        # The redesign updates exactly the three management code files and
+        # the reviewed deadline only; V4 retains the prior complete closure.
+        require(_update_scope(prior, material) == JOB_UPDATE_FILES,
+                "LAUNCH_V5_MANAGEMENT_SCOPE")
     before = snapshot()
     record = {**intent, "before": before}
     if backup.exists() or backup.is_symlink():
@@ -1037,15 +1051,14 @@ def _promote_permanent_launcher(gid: int, *, fault=None, stage: Path | None = No
 def _reconcile_launcher_promotion(gid: int, *, stage: Path | None = None) -> None:
     """Recover only the exact atomic exchange; never replay an unknown write."""
     stage = LAUNCH_STAGE if stage is None else stage
-    require(stage in (LAUNCH_STAGE, LAUNCH_STAGE_V4), "LAUNCH_RECONCILE_STAGE_PATH")
+    version = _stage_version(stage)
     if not stage.exists() and not stage.is_symlink():
         # A separately sealed initial v3 installation has no legacy stage.
-        require(stage == LAUNCH_STAGE, "LAUNCH_V4_PREDECESSOR_MISSING")
+        require(stage == LAUNCH_STAGE, "LAUNCH_PREDECESSOR_MISSING")
         return
     inactive()
     new, old = _launcher_material(LAUNCH), _launcher_material(stage)
-    require(new[0].get("schema_version") == (4 if stage == LAUNCH_STAGE_V4 else 3),
-            "LAUNCH_RECONCILE_STAGE_GENERATION")
+    require(new[0].get("schema_version") == version, "LAUNCH_RECONCILE_STAGE_GENERATION")
     intent = _launcher_promotion_intent(old, new)
     backup = _promotion_backup(new[0]["commit"])
     directory(backup, 0, 0, 0o700)
@@ -1069,14 +1082,14 @@ def main() -> int:
 
     launch_path = Path(__file__).parent
     require(sys.platform == "linux" and os.geteuid() == 0 and len(sys.argv) == 1
-            and launch_path in (LAUNCH, LAUNCH_STAGE, LAUNCH_STAGE_V4)
+            and launch_path in (LAUNCH, LAUNCH_STAGE, LAUNCH_STAGE_V4, LAUNCH_STAGE_V5)
             and Path(__file__) == launch_path / "controller.py",
             "SEALED_ROOT_NOARG_REQUIRED")
     seal, _raw, _manifest = _launcher_material(launch_path)
     version = seal.get("schema_version")
-    permanent = version in (3, 4)
-    promoting = launch_path in (LAUNCH_STAGE, LAUNCH_STAGE_V4)
-    require(not promoting or version == (4 if launch_path == LAUNCH_STAGE_V4 else 3),
+    permanent = version in (3, 4, 5)
+    promoting = launch_path in (LAUNCH_STAGE, LAUNCH_STAGE_V4, LAUNCH_STAGE_V5)
+    require(not promoting or version == _stage_version(launch_path),
             "LAUNCH_PROMOTION_STAGE_REQUIRED")
     commit, tree = seal["commit"], seal["tree"]
     material = source_material(commit, tree, seal["blobs"])
@@ -1095,11 +1108,12 @@ def main() -> int:
         if promoting:
             if launch_path == LAUNCH_STAGE_V4:
                 _reconcile_launcher_promotion(gid)
+            elif launch_path == LAUNCH_STAGE_V5:
+                _reconcile_launcher_promotion(gid, stage=LAUNCH_STAGE_V4)
             proof = _promote_permanent_launcher(gid, stage=launch_path)
         elif permanent:
-            _reconcile_launcher_promotion(
-                gid, stage=LAUNCH_STAGE_V4 if version == 4 else LAUNCH_STAGE,
-            )
+            stage = {3: LAUNCH_STAGE, 4: LAUNCH_STAGE_V4, 5: LAUNCH_STAGE_V5}[version]
+            _reconcile_launcher_promotion(gid, stage=stage)
             proof = _permanent_update(seal, material, gid)
         else:
             _verify_source_head(commit, tree)

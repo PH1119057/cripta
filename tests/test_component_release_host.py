@@ -2272,8 +2272,8 @@ def test_job_preparation_publication_is_not_latest_controller_commit():
         host._JOB_PREPARATION_PUBLICATION.reset(token)
 
 
-def test_activation_reconciliation_requires_exact_existing_mechanical_journal(tmp_path, monkeypatch):
-    from unittest.mock import Mock
+def test_activation_reconcile_requires_exact_existing_journal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
 
     journal = tmp_path / "activation.jsonl"
     backup = tmp_path / "backup"
@@ -2284,11 +2284,9 @@ def test_activation_reconciliation_requires_exact_existing_mechanical_journal(tm
     first = {"phase": "ADMISSION", "reviewed_main": "a"*40,
              "request_sha256": host._hash(raw)}
     journal.write_bytes(host._json(first) + b"\n")
-    monkeypatch.setattr(host, "_protected", Mock(return_value=journal.stat()))
     monkeypatch.setattr(host, "_read_evidence", lambda *_a, **_kw: journal.read_bytes())
     # The real owner/mode gate is independently tested; this fixture
     # verifies exact admission bytes without requiring root.
-    from types import SimpleNamespace
     monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: SimpleNamespace(
         st_gid=0, st_mode=0o100600,
     ))
