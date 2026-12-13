@@ -323,16 +323,37 @@ def _job_decode_envelope(envelope, now_ns, boot):
     return raw, key
 
 
+
+def _job_terminal(root, key):
+    _job_need(isinstance(key, str) and _JOB_DIGEST.fullmatch(key), "JOB_SUBMISSION_DIGEST")
+    parent = _job_root(root / "used")
+    try:
+        name = "job-terminal-" + key + ".json"
+        if not _job_exists(parent, name):
+            return None
+        row = json.loads(_job_read(parent, name), object_pairs_hook=_job_unique)
+        _job_need(isinstance(row, dict) and set(row) == {"schema_version", "job_id", "status"}
+                  and type(row["schema_version"]) is int and row["schema_version"] == 1
+                  and row["job_id"] == key
+                  and row["status"] in ("COMPLETE", "ROLLED_BACK", "STOPPED"),
+                  "JOB_SUBMISSION_TERMINAL_DRIFT")
+        return row["status"]
+    finally:
+        os.close(parent)
+
+
 def _submit_job(token):
     """One authorized fixed command stages exact bytes and starts the same unit.
 
     This code is not an installed SentinelX capability or a general root shell.
     An uncertain start leaves a protected marker; it must be reconciled, not
     automatically reissued or removed. The root wrapper holds the invocation
-    lock until systemctl returns. The controller consumes the marker once.
+    lock until the service durably claims it, not throughout the long job.
+    A handoff receipt is not release admission or runtime acceptance.
     """
     _job_need(os.geteuid() == 0 and Path(__file__).resolve() == _JOB_GATE,
               "JOB_SUBMISSION_ACTOR")
+    _, key = decode_job_submission(token)
     data = _job_envelope(token, time.monotonic_ns(), _job_boot_id())
     parent = _job_root(_JOB_STATE)
     try:
@@ -343,6 +364,11 @@ def _submit_job(token):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             _job_need(not _job_exists(parent, _JOB_PENDING)
                       and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
+            terminal = _job_terminal(_JOB_STATE, key)
+            if terminal is not None:
+                print("RELEASE_JOB_SUBMISSION=ALREADY_TERMINAL status=" + terminal
+                      + " job_id=" + key, flush=True)
+                return 0 if terminal == "COMPLETE" else 20
             check = subprocess.run(
                 ["/usr/bin/systemctl", "show", _JOB_UNIT, "-p", "ActiveState",
                  "-p", "MainPID", "-p", "Job", "-p", "SubState"],
@@ -356,12 +382,31 @@ def _submit_job(token):
                       ), "JOB_SUBMISSION_UNIT_BUSY")
             _job_write(parent, _JOB_PENDING, data)
             result = subprocess.run(
-                ["/usr/bin/systemctl", "start", _JOB_UNIT], env=_JOB_ENV,
-                timeout=21700, check=False,
+                ["/usr/bin/systemctl", "start", "--no-block", _JOB_UNIT], env=_JOB_ENV,
+                timeout=15, check=False,
             )
-            _job_need(not _job_exists(parent, _JOB_PENDING)
-                      and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_OUTCOME_UNPROVEN")
-            return 0 if result.returncode == 0 else 20
+            _job_need(result.returncode == 0, "JOB_SUBMISSION_START_OUTCOME_UNPROVEN")
+            # The unit owns the long operation. Do not bind its lifetime to
+            # the SentinelX command timeout or claim it completed on queueing.
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                if not _job_exists(parent, _JOB_PENDING):
+                    terminal = _job_terminal(_JOB_STATE, key)
+                    if terminal is not None:
+                        print("RELEASE_JOB_SUBMISSION=TERMINAL status=" + terminal
+                              + " job_id=" + key, flush=True)
+                        return 0 if terminal == "COMPLETE" else 20
+                    try:
+                        claimed = _job_read(parent, _JOB_CLAIMED)
+                    except FileNotFoundError:
+                        # Terminal publication precedes unlink; re-read.
+                        continue
+                    _job_need(claimed == data, "JOB_SUBMISSION_CLAIM_DRIFT")
+                    print("RELEASE_JOB_SUBMISSION=HANDOFF_CLAIMED job_id=" + key,
+                          flush=True)
+                    return 0
+                time.sleep(0.25)
+            raise ReleaseDenied("JOB_SUBMISSION_OUTCOME_UNPROVEN")
         finally:
             os.close(fd)
     finally:
@@ -401,14 +446,25 @@ def take_job_submission(root):
         os.close(parent)
 
 
-def finish_job_submission(root, key):
-    """Only controller terminal readback may release this invocation fence."""
+def finish_job_submission(root, key, status):
+    """Durably publish terminal status before releasing the invocation fence."""
+    _job_need(status in ("COMPLETE", "ROLLED_BACK", "STOPPED"), "JOB_SUBMISSION_TERMINAL")
     parent = _job_root(root)
     try:
         _job_need(not _job_exists(parent, _JOB_PENDING), "JOB_SUBMISSION_PENDING_DRIFT")
         row = json.loads(_job_read(parent, _JOB_CLAIMED), object_pairs_hook=_job_unique)
         _, actual = decode_job_submission(row["token"])
         _job_need(actual == key == row["sha256"], "JOB_SUBMISSION_DIGEST")
+        used = _job_root(root / "used")
+        try:
+            name = "job-terminal-" + key + ".json"
+            terminal = json.dumps({"schema_version": 1, "job_id": key, "status": status},
+                                  sort_keys=True, separators=(",", ":")).encode("ascii")
+            if not _job_exists(used, name):
+                _job_write(used, name, terminal)
+            _job_need(_job_read(used, name) == terminal, "JOB_SUBMISSION_TERMINAL_DRIFT")
+        finally:
+            os.close(used)
         os.unlink(_JOB_CLAIMED, dir_fd=parent)
         os.fsync(parent)
     finally:

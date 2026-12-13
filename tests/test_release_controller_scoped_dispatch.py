@@ -122,10 +122,10 @@ def test_authenticated_job_dispatch_never_falls_back(controller, status, rc, ter
         _run_reviewed_component=forbidden,
         _run_reviewed_job=lambda raw, digest, **kw: status if (raw, digest) == (b"exact", key)
         else forbidden(),
-        finish_job_submission=lambda root, digest: calls.append((root, digest)),
+        finish_job_submission=lambda root, digest, result: calls.append((root, digest, result)),
     )
     assert controller["main"]() == rc
-    assert calls == ([(Path("/unused"), key)] if terminal else [])
+    assert calls == ([(Path("/unused"), key, status)] if terminal else [])
     assert "RELEASE_CONTROLLER=RELEASE_JOB_" + status in capsys.readouterr().out
 
 

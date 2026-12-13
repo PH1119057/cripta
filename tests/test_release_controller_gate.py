@@ -394,6 +394,7 @@ def test_job_handoff_uses_one_locked_claim_and_never_replays(tmp_path, monkeypat
     raw = b'{"artifacts":["' + b"a"*64 + b'"],"purpose":"DEPLOY_COMPONENTS","schema_version":1}'
     token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
     data = gate._job_envelope(token, 100, "boot")
+    (tmp_path / "used").mkdir(mode=0o700)
     assert gate.take_job_submission(tmp_path) is None
     parent = gate._job_root(tmp_path)
     try:
@@ -410,8 +411,11 @@ def test_job_handoff_uses_one_locked_claim_and_never_replays(tmp_path, monkeypat
             with pytest.raises(gate.ReleaseDenied, match="RECONCILE"):
                 gate.take_job_submission(tmp_path)
             with pytest.raises(gate.ReleaseDenied, match="DIGEST"):
-                gate.finish_job_submission(tmp_path, "b"*64)
-            gate.finish_job_submission(tmp_path, key)
+                gate.finish_job_submission(tmp_path, "b"*64, "COMPLETE")
+            with pytest.raises(gate.ReleaseDenied, match="TERMINAL"):
+                gate.finish_job_submission(tmp_path, key, "RUNNING")
+            gate.finish_job_submission(tmp_path, key, "COMPLETE")
+            assert gate._job_terminal(tmp_path, key) == "COMPLETE"
             assert gate.take_job_submission(tmp_path) is None
             unrelated = tmp_path / "unrelated"
             unrelated.write_bytes(data)

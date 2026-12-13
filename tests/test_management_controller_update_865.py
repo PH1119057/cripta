@@ -447,7 +447,9 @@ def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch, fa
         assert journal(fixture)[-1]["event"] == "COMMITTED"
 
 
-@pytest.mark.parametrize("point", [None, "after_exchange", "after_unit_replace", "after_unit_reload"])
+@pytest.mark.parametrize("point", [
+    None, "after_exchange", "after_unit_replace", "after_unit_reload",
+])
 def test_job_management_closure_exact_update_and_crash_reconcile(fixture, monkeypatch, point):
     component_fixture(fixture, monkeypatch)
     old, new = fixture[-2:]

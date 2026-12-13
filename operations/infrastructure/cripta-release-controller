@@ -1390,7 +1390,7 @@ def main() -> int:
             print("LEGACY_GLOBAL_RUNTIME_NOT_DEPLOYED=YES")
             print("OWNER_ARM=UNCHANGED")
             if status in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
-                finish_job_submission(CONTROLLER_STATE, key)
+                finish_job_submission(CONTROLLER_STATE, key, status)
             return 0 if status == "COMPLETE" else 20
         # Dispatch the explicitly selected component before inspecting the
         # unrelated legacy global runtime/tooling and Dashboard baselines.
