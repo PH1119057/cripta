@@ -251,6 +251,13 @@ def _psql(sql: bytes, adapter: Any) -> bytes:
     return result.stdout
 
 
+def verify_preinitial_empty(adapter: Any) -> None:
+    """Read-only DB fence for the two preinitial component prerequisites."""
+    raw = _psql(("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _SETUP
+                 + _PRODUCTION + _EMPTY + "SELECT 1;\nCOMMIT;\n").encode("utf-8"), adapter)
+    need(raw.strip() == b"1", "PREINITIAL_EMPTY_READBACK")
+
+
 def _snapshot(adapter: Any, expected: str) -> dict[str, Any]:
     need(_hex(expected), "CATALOG_DIGEST")
     check_empty = ("DO $empty_if_exact$ BEGIN IF (" + CATALOG_DIGEST + ") = '"

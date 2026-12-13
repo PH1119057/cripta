@@ -918,7 +918,7 @@ def _pinned_exit_history(state_root: Path, backup_root: Path) -> Iterator[None]:
     """Pin only the existing controller history roots for locked Exit proofs."""
     from component_release_host import _GLOBAL, _OBSERVATION_CLOSURE, _observation_layout
 
-    if _OBSERVATION_CLOSURE.get():
+    if _OBSERVATION_CLOSURE.get() or _PREINITIAL_INVENTORY_READ.get():
         # The read-only dispatcher already holds these exact root fds.
         # Reuse them without switching closure or opening another context.
         roots = _INVENTORY_ROOTS.get()
@@ -942,6 +942,29 @@ def _pinned_exit_history(state_root: Path, backup_root: Path) -> Iterator[None]:
 
 def _exit_history_anchor(path: Path) -> _PinnedEvidenceRoot | None:
     return _inventory_anchor(path) if _EXIT_HISTORY_READ.get() else None
+
+
+_PREINITIAL_INVENTORY_READ: ContextVar[bool] = ContextVar("preinitial_inventory_read", default=False)
+
+
+@contextmanager
+def _pinned_preinitial_inventory(state_root: Path, backup_root: Path) -> Iterator[None]:
+    """Read-only proof inside the existing locked activation closure."""
+    from component_release_host import _OBSERVATION_CLOSURE, _observation_layout
+
+    need(not _OBSERVATION_CLOSURE.get() and not _PREINITIAL_INVENTORY_READ.get()
+         and not _EXIT_HISTORY_READ.get(), "PREINITIAL_READ_SCOPE")
+    release_root, layout = _observation_layout(state_root, backup_root)
+    with _pinned_inventory_roots(state_root, backup_root, release_root=release_root, layout=layout):
+        token = _PREINITIAL_INVENTORY_READ.set(True)
+        try:
+            yield
+        finally:
+            _PREINITIAL_INVENTORY_READ.reset(token)
+
+
+def _preinitial_inventory_anchor(path: Path) -> _PinnedEvidenceRoot | None:
+    return _inventory_anchor(path) if _PREINITIAL_INVENTORY_READ.get() else None
 
 
 def _inventory_history_paths(root: Path, pattern: str) -> tuple[Path, ...]:
@@ -975,7 +998,8 @@ def _protected_read(path: Path, maximum: int = _MAX_JOURNAL, *,
 def _protected_chain(path: Path) -> None:
     from component_release_host import _OBSERVATION_CLOSURE, _protected
 
-    anchor = (_inventory_anchor(path) if _OBSERVATION_CLOSURE.get()
+    anchor = (_inventory_anchor(path)
+              if _OBSERVATION_CLOSURE.get() or _PREINITIAL_INVENTORY_READ.get()
               else _exit_history_anchor(path))
     if anchor is not None:
         anchor.inspect(path, directory=True)
@@ -2805,7 +2829,8 @@ def collect_inventory(
     )
 
     need(os.geteuid() == 0 and _SHA.fullmatch(reviewed_main) is not None, "ACTOR")
-    need(observation_only == _OBSERVATION_CLOSURE.get(), "OBSERVATION_SCOPE")
+    need(observation_only == (_OBSERVATION_CLOSURE.get() or _PREINITIAL_INVENTORY_READ.get()),
+         "OBSERVATION_SCOPE")
     need(_component_closure_matches(Path(stage.__file__).resolve().parent, state_root),
          "MANAGEMENT_CLOSURE")
     active = _INVENTORY_ROOTS.get()

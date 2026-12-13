@@ -1954,3 +1954,91 @@ def test_shared_lock_bootstrap_rejects_foreign_path(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="LOCK_BOOTSTRAP_SCOPE"):
         host._ensure_shared_release_lock(tmp_path / "foreign")
     assert not list(tmp_path.iterdir())
+
+
+
+@pytest.mark.parametrize("fault", ["none", "boot", "group", "hash", "preparation", "prior"])
+def test_preinitial_activation_receipt_is_not_a_registry_verdict(fault):
+    from unittest.mock import Mock
+
+    request = _preinitial_request_fixture()
+    ref = request["prepared"][0]
+    plan = {"component": ref["component"], "baseline_commit": "1"*40,
+            "source_commit": "2"*40, "prior_manifest_sha256": "3"*64,
+            "dependency_digest": "4"*64}
+    names = [ref["component"], "PRIVATE_RUNTIME", *[f"OTHER_{i}" for i in range(21)]]
+    physical = [{"component": name, "source_commit": plan["baseline_commit"],
+                 "artifact_digest": plan["prior_manifest_sha256"],
+                 "dependency_digest": plan["dependency_digest"],
+                 "processes": [{}] * (2 if name == "PRIVATE_RUNTIME" else 1)}
+                for name in names]
+    inventory = host._hash(host._json(physical))
+    proof = {"evidence_kind": "PREPARED_PRIVATE_PROOF_ENDPOINT",
+             "consumer": ref["component"], "lane": "private-proof",
+             "inventory_sha256": inventory, "prepare_receipt_sha256": ref["prepare_receipt_sha256"],
+             "candidate_loaded": False, "activation_authority": False,
+             "registry_written": False, "trading_effect": "NONE"}
+    groups = {name: {"state": "OBSERVED"} for name in (
+        "remaining_replay", "remaining_live", "exit_private_proof",
+        "account_health", "market", "owner_health",
+    )}
+    groups[ref["component"] + "_prepared_private_proof"] = {
+        "state": "OBSERVED", "evidence_scope": "PREPARED_ISOLATED", "evidence": proof,
+    }
+    observed = host._json(request)
+    body = {"schema_version": 1, "state": "PREINITIAL_EVIDENCE_OBSERVED", "boot_id": "boot",
+            "reviewed_main": "5"*40, "request_sha256": host._hash(observed),
+            "physical_inventory": physical, "inventory_sha256": inventory, "declared_lane_count": 28,
+            "groups": groups, "activation_authority": False, "registry_written": False,
+            "runtime_behavior_verified": False, "full_shadow_verified": False}
+    if fault == "boot":
+        body["boot_id"] = "old"
+    elif fault == "group":
+        groups["owner_health"]["state"] = "BLOCKED"
+    elif fault == "prior":
+        physical[0]["source_commit"] = "9"*40
+        body["inventory_sha256"] = host._hash(host._json(physical))
+        proof["inventory_sha256"] = body["inventory_sha256"]
+    raw = host._json(body)
+    selection = {**ref, "preinitial_observation_sha256": host._hash(raw)}
+    if fault == "hash":
+        selection["preinitial_observation_sha256"] = "0"*64
+    elif fault == "preparation":
+        selection["prepare_receipt_sha256"] = "0"*64
+    args = dict(reviewed_main="6"*40, git_bytes=Mock(side_effect=[b"", observed]), boot_id="boot")
+    if fault == "none":
+        assert host._preinitial_activation_receipt(raw, selection, plan, **args) == body
+    else:
+        with pytest.raises(RuntimeError, match="PREINITIAL_ACTIVATION_"):
+            host._preinitial_activation_receipt(raw, selection, plan, **args)
+
+
+def test_preinitial_callbacks_pin_exact_reciprocal_lineage():
+    from unittest.mock import Mock
+
+    plan = {"component": "ENTRY_OBSERVER", "baseline_commit": "a"*40, "source_commit": "b"*40,
+            "prior_manifest_sha256": "c"*64}
+    selection = {"preinitial_observation_sha256": "d"*64, "prepare_receipt_sha256": "e"*64}
+    guard = Mock()
+    ordinary, admit = host._preinitial_callbacks(
+        selection, plan, request_sha256="f"*64, target_manifest="1"*64, guard=guard,
+    )
+    assert ordinary is None and admit is not None
+    common = {"component": "ENTRY_OBSERVER", "request_sha256": "f"*64}
+    forward = {**common, "direction": "FORWARD", "previous": "a"*40, "target": "b"*40,
+               "previous_manifest_sha256": "c"*64, "target_manifest_sha256": "1"*64}
+    rollback = {**common, "direction": "ROLLBACK", "previous": "b"*40, "target": "a"*40,
+                "previous_manifest_sha256": "1"*64, "target_manifest_sha256": "c"*64}
+    assert admit(**forward)["target_manifest_sha256"] == admit(**rollback)["previous_manifest_sha256"]
+    for fields in ({**forward, "request_sha256": "0"*64}, {**rollback, "target": "0"*40}):
+        with pytest.raises(RuntimeError, match="PREINITIAL_ACTIVATION_HANDOFF_SCOPE"):
+            admit(**fields)
+    assert guard.call_count == 4
+    ordinary, admit = host._preinitial_callbacks(
+        selection, {**plan, "component": "GATEWAY"}, request_sha256="f"*64,
+        target_manifest="1"*64, guard=guard,
+    )
+    assert admit is None and ordinary is not None
+    ordinary("GATEWAY", "a"*40, "b"*40)
+    with pytest.raises(RuntimeError, match="PREINITIAL_ACTIVATION_COMPATIBILITY_SCOPE"):
+        ordinary("EXIT", "a"*40, "b"*40)

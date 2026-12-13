@@ -3064,6 +3064,18 @@ def test_activation_selector_and_preparation_receipt_are_exact():
         )
 
 
+def test_preinitial_selector_is_restricted_to_bootstrap_owners():
+    selection, _, _ = _activation_fixture()
+    for owner in ("ENTRY_OBSERVER", "GATEWAY"):
+        value = {**selection, "component": owner, "preinitial_observation_sha256": "a" * 64}
+        assert stage._successor_activation_request(stage.dep.canonical(value)) == value
+    for owner, key in (("EXIT", "a" * 64), ("PRIVATE_RUNTIME", "a" * 64),
+                       ("GATEWAY", "../receipt"), ("ENTRY_OBSERVER", "x" * 64)):
+        value = {**selection, "component": owner, "preinitial_observation_sha256": key}
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION"):
+            stage._successor_activation_request(stage.dep.canonical(value))
+
+
 def _schema_fixture():
     root = Path(__file__).resolve().parents[1]
     new = (root / stage._WS_SQL_PATH).read_text(encoding="utf-8")
