@@ -1521,3 +1521,66 @@ def test_running_successor_import_requires_directed_child_entrypoints(monkeypatc
     resume.__file__ = str(root / "foreign.py")
     with pytest.raises(AssertionError):
         exec(compile(obs._DIRECTED_IMPORTS, "<directed-import-test>", "exec"), namespace)
+
+@pytest.mark.parametrize("fault", [None, "ahead", "stale", "not_ready", "foreign_epoch"])
+def test_running_predecessor_pairs_status_before_db_snapshot(monkeypatch, fault):
+    """A newer file after the DB observation is not evidence of a stale owner."""
+    now = 1800000000.0
+    timestamp = obs.datetime.fromtimestamp(now - 1, obs.UTC).isoformat()
+    status = {
+        "service": obs._UNIT, "source_commit": "c", "observer_epoch_id": "old",
+        "observer_ready": True, "state": "R06_PG_NO_ORDER_SOURCE_ONLY",
+        "trading_effect": "NONE", "active_strategies": 2, "symbols": sorted(obs._SYMBOLS),
+        "updated_at": timestamp, "sensor_status": {
+            "publication_id": 11, "native_pg_delivery_scope": "R06_NO_ORDER_ENTRY_DECISION_ONLY",
+        },
+    }
+    if fault == "ahead":
+        status["sensor_status"]["publication_id"] = 12
+    elif fault == "stale":
+        status["updated_at"] = obs.datetime.fromtimestamp(now - 31, obs.UTC).isoformat()
+    elif fault == "not_ready":
+        status["observer_ready"] = False
+    elif fault == "foreign_epoch":
+        status["observer_epoch_id"] = "foreign"
+    snapshot = {
+        "source_count": 1, "source_owners": [701], "owners": [12],
+        "source": {"source_session_id": "old", "producer_release_commit": "p", "state": "ACTIVE"},
+        "rows": [{**row(), "strategy_id": scope, "checked_at": timestamp}
+                 for scope in sorted(obs._SCOPES)],
+        "cursors": [{"external_symbol": symbol, "accepted_at": timestamp}
+                    for symbol in obs._SYMBOLS],
+    }
+    fields = {"ActiveState": "active", "SubState": "running", "NRestarts": "0"}
+    identity = {"pid": 12, "commit": "c", "ticks": 100}
+    reads = []
+
+    def read_status(_):
+        reads.append("status")
+        return copy.deepcopy(status)
+
+    def read_db(*_):
+        reads.append("db")
+        # The writer can publish the next committed checkpoint before the
+        # reader returns its earlier, perfectly fresh DB snapshot.
+        status["sensor_status"]["publication_id"] += 1
+        return snapshot
+
+    monkeypatch.setattr(obs.time, "time", lambda: now)
+    monkeypatch.setattr(obs.stage, "_binding_unit", lambda _: fields)
+    monkeypatch.setattr(obs.stage, "_unit_file", lambda _: b"unit")
+    monkeypatch.setattr(obs.host, "_ctl", lambda *a: "")
+    monkeypatch.setattr(obs, "loaded", lambda *a, **k: identity)
+    monkeypatch.setattr(obs.stage, "_binding_status", read_status)
+    monkeypatch.setattr(obs, "run_probe", read_db)
+    monkeypatch.setattr(obs, "prove_owner", lambda owner, pid: owner == pid == 12)
+    package = {"old": Path("c"), "producer_commit": "p", "bound": b"unit"}
+    if fault is None:
+        actual, evidence = obs._read_running_predecessor(package, Path("dependency"))
+        assert actual == {**identity, "restarts": "0"}
+        assert evidence is snapshot
+    else:
+        with pytest.raises(RuntimeError, match="OBSERVER_READY_PENDING"):
+            obs._read_running_predecessor(package, Path("dependency"))
+    assert reads == ["status", "db"]
+
