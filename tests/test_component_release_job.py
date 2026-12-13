@@ -253,3 +253,62 @@ def test_job_journal_requires_exact_published_preparation(operations):
     with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
         ledger.claim(p, reviewed_main="a" * 40, raw=job.canonical(row))
     assert ledger.snapshot(p) == ("ADMITTED", ())
+
+
+def test_derive_entire_preinitial_sequence_from_durable_receipts(operations):
+    packages = [package("ENTRY_OBSERVER"), package("GATEWAY")]
+    p = plan([a for a, _ in packages], "PREINITIAL_PARITY")
+    by_ref = {a.reference: raw for a, raw in packages}
+    reads = []
+
+    def read(a):
+        reads.append(a.reference)
+        return by_ref[a.reference]
+
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    claims = []
+    results = {
+        "PREPARE": "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        "ACTIVATE": "COMPONENT_RUNTIME_ACCEPTED",
+        "OBSERVE_PREINITIAL": "PREINITIAL_EVIDENCE_OBSERVED",
+        "OBSERVE_FULL_SHADOW": "SHADOW_PARITY_VERIFIED_28_OF_28",
+    }
+    for i, step in enumerate(p.steps):
+        # Reopen each time: all receipt references come from durable history.
+        ledger = job.ReleaseJobLedger(operations)
+        raw = ledger.next_request(p, published_preparation=read)
+        claim = ledger.claim(p, reviewed_main="a" * 40, raw=raw)
+        claims.append(claim)
+        with pytest.raises(job.JobDenied, match="OUTCOME_RECONCILE"):
+            ledger.next_request(p, published_preparation=read)
+        ledger.finish(
+            p, claim, adapter_result=results[step.operation],
+            receipt_sha256=str(i + 1) * 64, protected_receipt_verified=True,
+        )
+    assert ledger.snapshot(p)[0] == "COMPLETE"
+    assert ledger.next_request(p, published_preparation=read) is None
+    assert reads == [a.reference for a, _ in packages]
+    for obs, activate, prep in [(2, 3, 0), (4, 5, 1)]:
+        observed = json.loads(claims[obs].raw)
+        activated = json.loads(claims[activate].raw)
+        ref = observed["prepared"][0]
+        assert ref["prepare_request_sha256"] == claims[prep].request_sha256
+        assert ref["prepare_receipt_sha256"] == str(prep + 1) * 64
+        assert activated["preinitial_observation_sha256"] == str(obs + 1) * 64
+        assert all(activated[key] == value for key, value in ref.items())
+    assert json.loads(claims[-1].raw) == {
+        "schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+    }
+
+
+def test_derive_rejects_changed_publication_without_claim(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    ledger.admit(p)
+    changed = json.loads(raw)
+    changed["baseline_commit"] = "9" * 40
+    with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
+        ledger.next_request(p, published_preparation=lambda _: job.canonical(changed))
+    assert ledger.snapshot(p) == ("ADMITTED", ())

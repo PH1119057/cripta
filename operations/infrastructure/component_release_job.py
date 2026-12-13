@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -381,19 +382,29 @@ class ReleaseJobLedger:
                     and row.get("prior_manifest_sha256") == item.prior_manifest_sha256,
                     "RELEASE_JOB_PREPARE_IDENTITY")
             return
+        expected = cls._dependent_request(plan, ordinal, records)
+        reason = {
+            "OBSERVE_FULL_SHADOW": "RELEASE_JOB_SHADOW_REQUEST",
+            "OBSERVE_PREINITIAL": "RELEASE_JOB_OBSERVE_REQUEST",
+            "ACTIVATE": "RELEASE_JOB_ACTIVATION_REQUEST",
+        }[step.operation]
+        require(row == expected, reason)
+
+    @classmethod
+    def _dependent_request(cls, plan: JobPlan, ordinal: int,
+                           records: tuple[StepRecord, ...]) -> dict[str, Any]:
+        step = plan.steps[ordinal]
         if step.operation == "OBSERVE_FULL_SHADOW":
-            require(row == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"},
-                    "RELEASE_JOB_SHADOW_REQUEST")
-            return
+            return {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
+        require(step.operation in ("OBSERVE_PREINITIAL", "ACTIVATE"),
+                "RELEASE_JOB_OPERATION")
         ref = cls._prepare_ref(plan, records[step.predecessors[0]])
         require(ref["component"] == step.component, "RELEASE_JOB_PREPARE_SCOPE")
         if step.operation == "OBSERVE_PREINITIAL":
-            require(row == {
+            return {
                 "schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
                 "mode": "PREINITIAL_PREREQUISITE", "prepared": [ref],
-            }, "RELEASE_JOB_OBSERVE_REQUEST")
-            return
-        require(step.operation == "ACTIVATE", "RELEASE_JOB_OPERATION")
+            }
         expected: dict[str, Any] = {
             "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", **ref,
         }
@@ -405,7 +416,35 @@ class ReleaseJobLedger:
                     and _hex(observation.receipt_sha256, _DIGEST),
                     "RELEASE_JOB_OBSERVATION_PROOF")
             expected["preinitial_observation_sha256"] = observation.receipt_sha256
-        require(row == expected, "RELEASE_JOB_ACTIVATION_REQUEST")
+        return expected
+
+    def next_request(self, plan: JobPlan, *,
+                     published_preparation: Callable[[PublishedArtifact], bytes]) -> bytes | None:
+        """Derive the next request without caller-supplied receipt references.
+
+        The reader must supply the exact reviewed preparation bytes. No lock,
+        authorization, dispatch or receipt validation is granted by derivation.
+        Claim revalidates the durable history before any actuator invocation.
+        An unresolved intent is never converted into a new request.
+        """
+        state, records = self.snapshot(plan)
+        if state in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
+            return None
+        require(state in ("ADMITTED", "RUNNING")
+                and all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                        for record in records), "RELEASE_JOB_OUTCOME_RECONCILE")
+        ordinal = len(records)
+        require(ordinal < len(plan.steps), "RELEASE_JOB_NO_NEXT_STEP")
+        step = plan.steps[ordinal]
+        require(all(0 <= pred < ordinal for pred in step.predecessors),
+                "RELEASE_JOB_PREDECESSORS")
+        if step.operation == "PREPARE":
+            item = next(a for a in plan.artifacts if a.reference == step.artifact)
+            raw = published_preparation(item)
+        else:
+            raw = canonical(self._dependent_request(plan, ordinal, records))
+        self._validate_request(plan, ordinal, raw, records)
+        return raw
 
     def claim(self, plan: JobPlan, *, reviewed_main: str, raw: bytes) -> StepRecord:
         """Persist exact step intent before invoking the existing actuator."""
