@@ -187,7 +187,8 @@ def test_v2_recovery_requires_exact_v1_ancestor_and_all_reviewed_bytes():
     import json
     import re
 
-    path = Path(__file__).resolve().parents[1] / "operations/infrastructure/cripta-release-controller"
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
     module = ast.parse(path.read_text())
     names = {"ControllerError", "_verify_job_management_recovery_delta"}
     constants = {"_JOB_MANAGEMENT_RECOVERY", "_JOB_MANAGEMENT_RECOVERY_FILES",
@@ -210,7 +211,8 @@ def test_v2_recovery_requires_exact_v1_ancestor_and_all_reviewed_bytes():
         middle: {"schema_version": 1, "purpose": "GITHUB_READ_TRANSPORT_RECOVERY",
                  "prior_main": TARGET, "prior_tree": TREE,
                  "files": {p: hashlib.sha256(raw[p]).hexdigest() for p in first}},
-        REMOTE: {"schema_version": 2, "purpose": "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY",
+        REMOTE: {"schema_version": 2,
+                 "purpose": "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY",
                  "prior_main": TARGET, "prior_tree": TREE, "intermediate_main": middle,
                  "intermediate_tree": mtree,
                  "files": {p: hashlib.sha256(raw[p]).hexdigest() for p in second}},

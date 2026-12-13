@@ -1684,7 +1684,8 @@ def test_preinitial_prior_requires_real_same_release_observer_reattestation(monk
             "baseline_commit": prior.source_commit, "prior_manifest_sha256": prior.artifact_digest,
             "dependency_digest": prior.dependency_digest}
     stage = SimpleNamespace(
-        _successor_request=lambda _: plan, _verify_binding_dependency=Mock(return_value=Path("dep")),
+        _successor_request=lambda _: plan,
+        _verify_binding_dependency=Mock(return_value=Path("dep")),
         _load_observer_dependency=Mock(),
     )
     fresh = {"commit": prior.source_commit, "pid": pid, "ticks": process.start_ticks,

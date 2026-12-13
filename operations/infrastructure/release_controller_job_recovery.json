@@ -12,10 +12,10 @@
     "operations/infrastructure/component_registry_backfill.py": "e1703393519a05a262a6ce2cf8526bb22f260815867b51a08ffe510170206c03",
     "operations/infrastructure/component_registry_private_proof_collector.py": "94c5679ae6e75d2d275e4eb97add35b9e1bfd2221b718d7e3379d9350fc32861",
     "operations/infrastructure/component_dependency_observer.py": "4a3b57e4061afd5193919c4f9b1fcb5c3335867749d3e9c9f6ed4cabb6b1955f",
-    "tests/test_release_controller_component_source_advance.py": "f27efd0f023f6e35886fdf92ebf416ef2b67da91f2f3cdb4f92caf60ac50cbba",
+    "tests/test_release_controller_component_source_advance.py": "b2748a5619b1c5f2a21cd0f2209fe4b4528d55bcb98a36915bbd3a130cf0bcbd",
     "tests/test_component_release_job.py": "64f931f3908317cfcd3902f8da9ef9d68e88414857b1ceeead241e0aad0e8920",
     "tests/test_component_release_host.py": "4df680c748dc3e321bd8931dbd463b70823facffaf07b797e2727bd09270731a",
-    "tests/test_component_registry_backfill.py": "b83bd40462ff24d89526eefc5d42884fb071176a812c76311c7ecd0372e7f39c",
+    "tests/test_component_registry_backfill.py": "a69e67013685908c76dd5cfbf2a5d32c9d31c949ddcadabbb32abac518e5e6d9",
     "operations/infrastructure/release_controller_github.py": "7e14e3d97f03f7964a43b8ce5fff7d12a65d5c7ff9c75e6e3f1abe35277eb597",
     "tests/test_release_controller_github.py": "ad2a39f582caef6a8d54ae3c5fef413ccca203cd103ca766cdd9cca5db01836c"
   }
