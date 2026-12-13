@@ -24,7 +24,8 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
@@ -1502,7 +1503,7 @@ def _observe_registry_inventory(
     _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"}
           and type(request["schema_version"]) is int, "REGISTRY_OBSERVATION_REQUEST")
     source_check()
-    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
           "REGISTRY_OBSERVATION_SOURCE")
     release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
@@ -1834,7 +1835,7 @@ def _collect_preinitial_evidence(
         component = ref["component"]
         commit = ref["prepare_commit"]
         git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
-        prepared = git_bytes("show", commit + ":" + _SELECTOR_PATH)
+        prepared = _reviewed_request_bytes(commit, ref["prepare_request_sha256"], git_bytes)
         _need(_hash(prepared) == ref["prepare_request_sha256"]
               and stage._successor_request(prepared)["component"] == component,
               "REGISTRY_PREINITIAL_PREPARATION_DRIFT")
@@ -1947,7 +1948,7 @@ def _observe_registry_shadow(
         _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
               and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
     source_check()
-    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
           "REGISTRY_SHADOW_SOURCE")
     release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
@@ -2371,6 +2372,47 @@ def _historical_neighbor_matcher(
 
 
 _SELECTOR_PATH = "operations/infrastructure/component_release_request.json"
+
+# Request authority and Git source authority are intentionally distinct.
+# Only the verified controller may bind its protected operational history.
+_REQUEST_HISTORY: ContextVar[Callable[[str, str], bytes | None] | None] = ContextVar(
+    "reviewed_release_request_history", default=None,
+)
+
+
+@contextmanager
+def _pinned_request_history(lookup: Callable[[str, str], bytes | None]) -> Iterator[None]:
+    """Bind one verified job ledger reader; never virtualize Git operations."""
+    _need(_REQUEST_HISTORY.get() is None, "REQUEST_HISTORY_ALREADY_BOUND")
+    token = _REQUEST_HISTORY.set(lookup)
+    try:
+        yield
+    finally:
+        _REQUEST_HISTORY.reset(token)
+
+
+def _reviewed_request_bytes(
+    main: str, request_sha256: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    """Exact protected operational intent, or the genuine legacy Git request.
+
+    The caller still verifies ancestry, request digest/legacy batch child,
+    admission, sealed artifact and outcome. An intent is not acceptance.
+    A corrupt operational record never falls back to a Git selector.
+    """
+    lookup = _REQUEST_HISTORY.get()
+    if lookup is not None:
+        _need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+              and isinstance(request_sha256, str) and _DIGEST.fullmatch(request_sha256) is not None,
+              "REQUEST_HISTORY_IDENTITY")
+        raw = lookup(main, request_sha256)
+        if raw is not None:
+            _need(isinstance(raw, bytes) and 0 < len(raw) <= 4096
+                  and _hash(raw) == request_sha256, "REQUEST_HISTORY_DRIFT")
+            return raw
+    return git_bytes("show", main + ":" + _SELECTOR_PATH)
+
+
 # Fixed registry, never a path/module/unit supplied by a request. A known
 # component without a complete adapter must fail before any host mutation.
 _SELECTED_PAYLOADS = {
@@ -2568,7 +2610,7 @@ def _preinitial_activation_receipt(
     _need(isinstance(main, str) and _SHA.fullmatch(main) is not None,
           "PREINITIAL_ACTIVATION_SOURCE")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    observed = git_bytes("show", main + ":" + _SELECTOR_PATH)
+    observed = _reviewed_request_bytes(main, body["request_sha256"], git_bytes)
     _need(_hash(observed) == body.get("request_sha256"), "PREINITIAL_ACTIVATION_SOURCE")
     refs = _preinitial_references(json.loads(observed))
     component = plan["component"]
@@ -2915,7 +2957,7 @@ def run_component_release(
             # The source-verified permanent controller owns this one
             # transient lock path. All existing actuator flock gates remain.
             source_check()
-            _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+            _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
                   "LOCK_BOOTSTRAP_SOURCE")
             _ensure_shared_release_lock(lock_path)
         if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",

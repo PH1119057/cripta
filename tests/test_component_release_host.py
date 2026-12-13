@@ -2075,3 +2075,34 @@ def test_preinitial_source_scope_rejects_unrelated_candidate_delta(component, fa
             host._preinitial_source_scope(plan, "c"*40, call)
     else:
         host._preinitial_source_scope(plan, "c"*40, call)
+
+
+def test_operational_history_is_distinct_from_real_git_bytes():
+    main = "a" * 40
+    first, second = b'{"operation":"prepare"}', b'{"operation":"activate"}'
+    rows = {(main, host._hash(raw)): raw for raw in (first, second)}
+    calls = []
+
+    def git(*args):
+        calls.append(args)
+        return b"legacy request"
+
+    with host._pinned_request_history(lambda commit, key: rows.get((commit, key))):
+        assert host._reviewed_request_bytes(main, host._hash(first), git) == first
+        assert host._reviewed_request_bytes(main, host._hash(second), git) == second
+        assert not calls
+        assert host._reviewed_request_bytes(main, "1" * 64, git) == b"legacy request"
+        assert calls == [("show", main + ":" + host._SELECTOR_PATH)]
+    assert host._reviewed_request_bytes(main, host._hash(first), git) == b"legacy request"
+
+
+def test_corrupt_operational_history_cannot_fall_back_to_git():
+    def forbidden(*args):
+        raise AssertionError("unexpected fallback")
+
+    with host._pinned_request_history(lambda commit, key: b"wrong"):
+        with pytest.raises(RuntimeError, match="REQUEST_HISTORY_DRIFT"):
+            host._reviewed_request_bytes("a" * 40, "b" * 64, forbidden)
+        with pytest.raises(RuntimeError, match="REQUEST_HISTORY_ALREADY_BOUND"):
+            with host._pinned_request_history(lambda commit, key: None):
+                pass

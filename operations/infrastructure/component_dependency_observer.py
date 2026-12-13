@@ -719,7 +719,8 @@ def recovery_prior_receipt(
          and stable["process"]["commit"] == previous["source_commit"]
          and int(stable["process"]["pid"]) > 0, "RECOVERY_PRIOR_ACCEPTANCE")
     git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
-    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == prior_raw,
+    need(host._reviewed_request_bytes(proof["reviewed_main"], dep.digest(prior_raw), git_bytes)
+         == prior_raw,
          "RECOVERY_PRIOR_REVIEWED_REQUEST")
     return stable["snapshot"]
 
@@ -772,11 +773,12 @@ def _recovery_admission(
          and os.geteuid() == 0, "RECOVERY_SCOPE")
     source_check()
     git_bytes("merge-base", "--is-ancestor", prepare_main, reviewed_main)
-    need(git_bytes("show", prepare_main + ":" + stage._REQUEST) == raw,
+    need(host._reviewed_request_bytes(prepare_main, dep.digest(raw), git_bytes) == raw,
          "RECOVERY_REQUEST_DRIFT")
     prior_main = plan["prior_binding_main"]
     git_bytes("merge-base", "--is-ancestor", prior_main, reviewed_main)
-    prior_raw = git_bytes("show", prior_main + ":" + stage._REQUEST)
+    prior_raw = host._reviewed_request_bytes(prior_main, plan["prior_binding_request_sha256"],
+                                            git_bytes)
     previous = stage.parse_binding_request(prior_raw)
     key = plan["prior_binding_request_sha256"]
     need(dep.digest(prior_raw) == key, "RECOVERY_PRIOR_REQUEST")
@@ -1051,10 +1053,10 @@ def _running_successor_inputs(
     need(plan.get("observer_successor_mode") == "RUNNING"
          and plan["component"] == "ENTRY_OBSERVER", "RUNNING_SCOPE")
     git_bytes("merge-base", "--is-ancestor", prepare_main, reviewed_main)
-    need(git_bytes("show", prepare_main + ":" + stage._REQUEST) == raw, "RUNNING_REQUEST")
+    need(host._reviewed_request_bytes(prepare_main, dep.digest(raw), git_bytes) == raw, "RUNNING_REQUEST")
     main, key = plan["prior_binding_main"], plan["prior_binding_request_sha256"]
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    previous_raw = git_bytes("show", main + ":" + stage._REQUEST)
+    previous_raw = host._reviewed_request_bytes(main, key, git_bytes)
     need(dep.digest(previous_raw) == key, "RUNNING_PRIOR_REQUEST")
     old = stage._COMPONENTS / "entry_observer/releases" / plan["baseline_commit"]
     root = old.parent / plan["source_commit"]
@@ -1769,7 +1771,8 @@ def activate_running_locked(
              and proof["prepared_sha256"] == dep.digest(prepared)
              and proof["prior_process"]["pid"] == pid, "RUNNING_JOURNAL_IDENTITY")
         git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
-        need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == raw,
+        need(host._reviewed_request_bytes(proof["reviewed_main"], dep.digest(raw), git_bytes)
+         == raw,
              "RUNNING_JOURNAL_SOURCE")
     else:
         need(disk() == bound, "RUNNING_PRIOR_BINDING")
@@ -2453,7 +2456,8 @@ def _retained_cutover_locked(
         prepared_sha=dep.digest(prepared), receipt_sha=dep.digest(receipt),
     )
     git_bytes("merge-base", "--is-ancestor", proof["reviewed_main"], reviewed_main)
-    need(git_bytes("show", proof["reviewed_main"] + ":" + stage._REQUEST) == raw,
+    need(host._reviewed_request_bytes(proof["reviewed_main"], dep.digest(raw), git_bytes)
+         == raw,
          "RETAINED_REQUEST_DRIFT")
     prior_unit = protected_bytes(backup / "prior.service", 16384)
     if admitted is None:
