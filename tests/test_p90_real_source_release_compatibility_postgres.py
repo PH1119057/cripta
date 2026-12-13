@@ -674,6 +674,86 @@ def test_actual_pg_concurrent_source_registration_and_dual_adoption(pg, tmp_path
         finance()
         print("R06_DIRECTED_SCHEMA_NONEMPTY_REVERSE_REFUSED=PASS", flush=True)
         print("DIRECTED_DUAL_CURSOR_FORWARD_REVERSE_REPEAT_RECONCILE_PG16=PASS", flush=True)
+        # Separate artifact audit must not alter the existing generation audit.
+        sql_root = Path(__file__).resolve().parents[1] / "operations/sql"
+        pre_forward = (sql_root / "20261213_r06_preinitial_cursor_transfer.sql").read_text()
+        pre_reverse = (
+            sql_root / "rollback/20261213_r06_preinitial_cursor_transfer.sql"
+        ).read_text()
+        pre_audit = "strategy_entry.p90_r06_preinitial_cursor_transfers"
+        assert admin.execute("SELECT to_regclass(%s)", (pre_audit,)).fetchone() == (None,)
+        admin.execute(pre_forward, prepare=False)
+        privileges = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+        assert tuple(pg.execute(
+            "SELECT has_table_privilege(current_user,%s,%s)", (pre_audit, privilege),
+        ).fetchone()[0] for privilege in privileges) == (
+            True, True, False, False, False, False, False,
+        )
+        try:
+            with pytest.raises(psycopg.errors.RaiseException, match="REVERSE_ACTOR"):
+                pg.execute(pre_reverse, prepare=False)
+        finally:
+            pg.execute("ROLLBACK")
+        admin.execute(pre_reverse, prepare=False)
+        assert admin.execute("SELECT to_regclass(%s)", (pre_audit,)).fetchone() == (None,)
+        admin.execute(pre_forward, prepare=False)
+        artifact = resume.PreinitialCursorTransfer(
+            "9"*64, "FORWARD", "a"*64, "b"*64, "c"*64, "d"*64,
+            LOADED, "f"*40, session, ORIGIN,
+        )
+        artifact_reverse = replace(
+            artifact, direction="ROLLBACK", previous_manifest_sha256="b"*64,
+            target_manifest_sha256="a"*64, previous="f"*40, target=LOADED,
+        )
+
+        def pre_transfer(spec, expected):
+            resume.transfer_preinitial_cursors(
+                pg, transfer=spec, expected=expected, bundles=plans, verify_admission=admit,
+            )
+
+        def pre_reconcile(spec, expected):
+            resume.reconcile_preinitial_cursors(
+                pg, transfer=spec, expected=expected, bundles=plans,
+            )
+
+        with pytest.raises(resume.R06ResumeBlocked, match="PREINITIAL_TRANSFER_IDENTITY"):
+            pre_transfer(forward, start)
+        with pytest.raises(resume.R06ResumeBlocked, match="DIRECTED_TRANSFER_IDENTITY"):
+            transfer(artifact, start)
+        with pytest.raises(resume.R06ResumeBlocked, match="PREINITIAL_TRANSFER_DIRECTED_REQUEST"):
+            pre_transfer(replace(artifact, request_sha256=forward.request_sha256), start)
+        with pytest.raises(resume.R06ResumeBlocked, match="EVENT_UNVERIFIED"):
+            pre_reconcile(artifact, start)
+        with pytest.raises(resume.R06ResumeBlocked, match="ROLLBACK_LINEAGE"):
+            pre_transfer(replace(artifact_reverse, previous=LOADED, target="f"*40), start)
+        with pytest.raises(resume.R06ResumeBlocked, match="CURSOR_DRIFT"):
+            pre_transfer(artifact, corrupted)
+        assert snapshot() == start
+        assert pg.execute("SELECT count(*) FROM " + pre_audit).fetchone() == (0,)
+        pre_transfer(artifact, start)
+        pre_reconcile(artifact, start)
+        assert rows() == before
+        with pytest.raises(resume.R06ResumeBlocked, match="RECONCILE_REQUIRED"):
+            pre_transfer(artifact, start)
+        moved = snapshot()
+        assert moved == [{**r, "consumer_release_commit": "f"*40} for r in start]
+        with pytest.raises(resume.R06ResumeBlocked, match="ROLLBACK_LINEAGE"):
+            pre_transfer(replace(artifact_reverse, observation_sha256="e"*64), moved)
+        pre_transfer(artifact_reverse, moved)
+        pre_reconcile(artifact_reverse, moved)
+        assert snapshot() == start and rows() == before
+        assert pg.execute("SELECT count(*) FROM " + pre_audit).fetchone() == (2,)
+        assert admin.execute(
+            "SELECT to_jsonb(t) FROM " + audit + " t ORDER BY request_sha256,direction",
+        ).fetchall() == retained
+        try:
+            with pytest.raises(psycopg.errors.RaiseException, match="REVERSE_NOT_EMPTY"):
+                admin.execute(pre_reverse, prepare=False)
+        finally:
+            admin.execute("ROLLBACK")
+        assert pg.execute("SELECT count(*) FROM " + pre_audit).fetchone() == (2,)
+        finance()
+        print("R06_PREINITIAL_ARTIFACT_DUAL_CURSOR_ROUNDTRIP_PG16=PASS", flush=True)
         # After commit, the original producer can transition normally.
         source._session_gap(writer, session, "ADOPTION_TEST_COMPLETE")
         assert writer.execute(

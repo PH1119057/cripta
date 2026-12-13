@@ -26,7 +26,12 @@ FORWARD = b"BEGIN;\nSELECT 1;\nCOMMIT;\n"
 REVERSE = b"BEGIN;\nSELECT 2;\nCOMMIT;\n"
 
 
-def request(*, reverse=False, r06=False):
+def request(*, reverse=False, r06=False, preinitial=False):
+    if preinitial:
+        raw = json.loads(request(reverse=reverse, r06=True))
+        raw["operation"] = ("ROLLBACK_R06_PREINITIAL_SCHEMA" if reverse else
+                            "INSTALL_R06_PREINITIAL_SCHEMA")
+        return schema.canonical(raw)
     return schema.canonical({
         "schema_version": 6,
         "operation": (("ROLLBACK_R06_DIRECTED_SCHEMA" if reverse else
@@ -41,6 +46,7 @@ def request(*, reverse=False, r06=False):
 
 class RegistrySchemaControllerTests(unittest.TestCase):
     r06 = False
+    preinitial = False
     stem = "component-registry-schema-v1"
     absent = ABSENT
     installed = INSTALLED
@@ -57,7 +63,7 @@ class RegistrySchemaControllerTests(unittest.TestCase):
         self.state.mkdir()
         self.backup.mkdir()
         self.lock.touch()
-        self.raw = request(r06=self.r06)
+        self.raw = request(r06=self.r06, preinitial=self.preinitial)
         self.database = self.absent
         self.neighbors = {"test": {"MainPID": "1", "NRestarts": "0"}}
         self.adapter = Mock()
@@ -112,7 +118,7 @@ class RegistrySchemaControllerTests(unittest.TestCase):
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ACCEPTED")
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ACCEPTED")
         self.assertEqual(self.sql.call_count, 1)
-        self.raw = request(reverse=True, r06=self.r06)
+        self.raw = request(reverse=True, r06=self.r06, preinitial=self.preinitial)
         self.assertEqual(self.run_schema(), "COMPONENT_REGISTRY_SCHEMA_ROLLED_BACK")
         self.assertEqual(self.sql.call_count, 2)
         self.assertEqual(self.phases(), [
@@ -154,7 +160,7 @@ class RegistrySchemaControllerTests(unittest.TestCase):
     def test_tampered_backup_prevents_reverse(self):
         self.run_schema()
         (self.backup / self.stem / "reverse.sql").write_bytes(b"tampered")
-        self.raw = request(reverse=True, r06=self.r06)
+        self.raw = request(reverse=True, r06=self.r06, preinitial=self.preinitial)
         with self.assertRaisesRegex(RuntimeError, "BACKUP_SQL_DRIFT"):
             self.run_schema()
         self.assertEqual(self.sql.call_count, 1)
@@ -175,7 +181,7 @@ class RegistrySchemaControllerTests(unittest.TestCase):
         self.sql.assert_not_called()
 
     def test_unexpected_fields_and_catalog_digest_rejected(self):
-        row = json.loads(request(r06=self.r06))
+        row = json.loads(request(r06=self.r06, preinitial=self.preinitial))
         row["sql"] = "SELECT 1;"
         with self.assertRaisesRegex(RuntimeError, "REQUEST"):
             self.parser(schema.canonical(row))
@@ -213,5 +219,46 @@ class R06SchemaControllerTests(RegistrySchemaControllerTests):
         self.assertFalse((self.state / "component-registry-schema-v1.jsonl").exists())
 
 
+class PreinitialSchemaControllerTests(R06SchemaControllerTests):
+    preinitial = True
+    stem = "r06-preinitial-schema-v1"
+    absent = {**R06SchemaControllerTests.absent,
+              "directed_audit": {"catalog": "c"*64, "rows": "d"*64}}
+    installed = {**R06SchemaControllerTests.installed,
+                 "directed_audit": absent["directed_audit"]}
+    review_name = "_preinitial_reviewed_bytes"
+    snapshot_name = "_preinitial_snapshot"
+    program = staticmethod(schema.preinitial_program)
+
+    def test_existing_directed_audit_drift_fenced(self):
+        def drift(sql, adapter):
+            self._apply(sql, adapter)
+            self.database = {**self.database, "directed_audit":
+                             {"catalog": "c"*64, "rows": "e"*64}}
+        self.sql.side_effect = drift
+        with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN"):
+            self.run_schema()
+        with self.assertRaisesRegex(RuntimeError, "OUTCOME_UNKNOWN_PRESERVATION"):
+            self.run_schema()
+        self.assertEqual(self.sql.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_preinitial_registry_fence_is_read_only_and_requires_empty_graph():
+    adapter = object()
+    with patch.object(schema, "_psql", return_value=b"1\n") as sql:
+        schema.verify_preinitial_empty(adapter)
+    program_bytes, actor = sql.call_args.args
+    assert actor is adapter
+    assert program_bytes.startswith(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;")
+    assert b"COMPONENT_REGISTRY_SCHEMA_NOT_EMPTY" in program_bytes
+    for table in schema._TABLES:
+        assert ("EXISTS (SELECT 1 FROM component_registry." + table + ")").encode() in program_bytes
+    with patch.object(schema, "_psql", return_value=b"0"), unittest.TestCase().assertRaisesRegex(
+        RuntimeError, "PREINITIAL_EMPTY_READBACK",
+    ):
+        schema.verify_preinitial_empty(adapter)

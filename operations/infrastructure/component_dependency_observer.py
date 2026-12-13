@@ -1293,6 +1293,48 @@ with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect
 print(json.dumps({"state":mode,"request_sha256":spec.request_sha256,
                   "direction":spec.direction},sort_keys=True))
 '''
+
+# Separate fixed child; no reinterpretation of generation fields.
+_PREINITIAL_CHILD = r'''
+import json,sys,psycopg
+from operations.monitoring.r06_pg_only_entry import _bundles
+from operations.monitoring.r06_entry_resume import (
+    PreinitialCursorTransfer, transfer_preinitial_cursors, reconcile_preinitial_cursors,
+    _require_safe_existing_checkpoint_bridge,
+)
+mode,raw,rows=sys.argv[1:]
+spec=PreinitialCursorTransfer(**json.loads(raw))
+spec.validate()
+expected=json.loads(rows)
+with psycopg.connect("dbname=cripta user=cripta host=/var/run/postgresql connect_timeout=5",
+    autocommit=True,options="-c statement_timeout=20000 -c lock_timeout=3000") as db:
+    if mode=="PREFLIGHT":
+        with db.transaction():
+            db.execute("SET TRANSACTION READ ONLY")
+            assert db.execute("SELECT current_user,session_user").fetchone()==("cripta","cripta")
+            relation="strategy_entry.p90_r06_preinitial_cursor_transfers"
+            privileges=db.execute(
+                "SELECT has_table_privilege(current_user,%s,'SELECT'),"
+                "has_table_privilege(current_user,%s,'INSERT'),"
+                "has_table_privilege(current_user,%s,'UPDATE'),"
+                "has_table_privilege(current_user,%s,'DELETE'),"
+                "has_table_privilege(current_user,%s,'TRUNCATE')",(relation,)*5).fetchone()
+            assert privileges==(True,True,False,False,False)
+            _require_safe_existing_checkpoint_bridge(db)
+    else:
+        bundles=_bundles(db)
+        if mode=="TRANSFER":
+            def attest(value):
+                assert value==spec
+            transfer_preinitial_cursors(db,transfer=spec,expected=expected,bundles=bundles,
+                                      verify_admission=attest)
+        elif mode=="RECONCILE":
+            reconcile_preinitial_cursors(db,transfer=spec,expected=expected,bundles=bundles)
+        else:
+            raise RuntimeError("R06_PREINITIAL_TRANSFER_MODE")
+print(json.dumps({"state":mode,"request_sha256":spec.request_sha256,
+                  "direction":spec.direction},sort_keys=True))
+'''
 # Independent source publication proof, read in the same transaction as cursors.
 _RUNNING_DB = _DB.replace(
     '    print(json.dumps({"source":source,',
@@ -1573,13 +1615,47 @@ def _directed_specs(
     return result
 
 
+def _preinitial_specs(
+    *, admit: Callable[..., dict[str, str]], key: str, old: str, target: str,
+    manifests: dict[str, bytes], session: str, producer: str,
+) -> dict[str, dict[str, str]]:
+    """Separate artifact-lineage admission; both directions fixed before STOP."""
+    fields = {"previous_manifest_sha256", "target_manifest_sha256",
+              "observation_sha256", "prepare_receipt_sha256"}
+    result = {}
+    for direction, previous, selected in (
+        ("FORWARD", old, target), ("ROLLBACK", target, old),
+    ):
+        prior_digest, target_digest = (dep.digest(manifests[name])
+                                       for name in (previous, selected))
+        proof = admit(
+            component="ENTRY_OBSERVER", request_sha256=key, direction=direction,
+            previous=previous, target=selected, previous_manifest_sha256=prior_digest,
+            target_manifest_sha256=target_digest,
+        )
+        need(isinstance(proof, dict) and set(proof) == fields
+             and all(isinstance(proof[k], str) and re.fullmatch(r"[a-f0-9]{64}", proof[k])
+                     for k in fields)
+             and proof["previous_manifest_sha256"] == prior_digest
+             and proof["target_manifest_sha256"] == target_digest
+             and prior_digest != target_digest, "RUNNING_PREINITIAL_ADMISSION")
+        result[direction] = {
+            **proof, "request_sha256": key, "direction": direction, "previous": previous,
+            "target": selected, "session": session, "producer": producer,
+        }
+    forward, rollback = result["FORWARD"], result["ROLLBACK"]
+    need(all(forward[k] == rollback[k] for k in ("observation_sha256", "prepare_receipt_sha256")),
+         "RUNNING_PREINITIAL_ROLLBACK_LINEAGE")
+    return result
+
+
 def activate_running_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *,
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, dependency: Path,
-    admit: Callable[..., dict[str, str]],
+    admit: Callable[..., dict[str, str]], preinitial: bool = False,
 ) -> str:
-    """Reuse the permanent physical actuator with a controller-owned cursor handoff."""
+    """Reuse the physical actuator with an explicitly selected typed handoff."""
     need(os.geteuid() == 0, "RUNNING_ACTOR")
     source_check()
     package = _running_successor_inputs(
@@ -1656,7 +1732,7 @@ def activate_running_locked(
                started=time.time()-30, now=time.time())
 
     def specs(session: str) -> dict[str, dict[str, str]]:
-        return _directed_specs(
+        return (_preinitial_specs if preinitial else _directed_specs)(
             admit=admit, key=key, old=old.name, target=root.name, manifests=manifests,
             session=session, producer=package["producer_commit"],
         )
@@ -1665,7 +1741,7 @@ def activate_running_locked(
         expected = [r for r in snapshot["rows"] if r["source_session_id"] == spec["session"]]
         need(len(expected) == 2, "RUNNING_CHILD_SCOPE")
         result = run_probe(
-            dependency, root, _DIRECTED_CHILD, isolated=True,
+            dependency, root, _PREINITIAL_CHILD if preinitial else _DIRECTED_CHILD, isolated=True,
             args=(mode, dep.canonical(spec).decode(), dep.canonical(expected).decode()),
         )
         need(result == {"state": mode, "request_sha256": key, "direction": spec["direction"]},

@@ -2671,6 +2671,9 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     _need(not mode or (row.get("component") == "ENTRY_OBSERVER"
                        and row["observer_successor_mode"] == "RUNNING"),
           "SUCCESSOR_OBSERVER_MODE")
+    if isinstance(row, dict) and "preparation_nonce" in row:
+        _need(row.get("component") == "GATEWAY", "SUCCESSOR_PREPARATION_NONCE_SCOPE")
+        fields["preparation_nonce"] = 64
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields, *mode}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
@@ -2975,6 +2978,10 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
     fields = {"prepare_commit": 40, "prepare_request_sha256": 64,
               "prepare_receipt_sha256": 64}
+    if isinstance(row, dict) and "preinitial_observation_sha256" in row:
+        _need(row.get("component") in ("ENTRY_OBSERVER", "GATEWAY"),
+              "SUCCESSOR_ACTIVATION_PREINITIAL_SCOPE")
+        fields["preinitial_observation_sha256"] = 64
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields}
           and type(row["schema_version"]) is int and row["schema_version"] == 6
@@ -5168,7 +5175,7 @@ def activate_sealed_successor(
     """
     from component_release_host import (
         _protected, _registry_successor_evidence, _registry_transition_required,
-        _run_registry_successor_locked,
+        _run_preinitial_successor_locked, _run_registry_successor_locked,
     )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
@@ -5192,15 +5199,26 @@ def activate_sealed_successor(
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
         def actuate(
             compatibility: Callable[[str, str, str], None] | None,
-            admission: Callable[..., dict[str, str]] | None,
+            admission: Callable[..., dict[str, str]] | None, *, preinitial: bool = False,
         ) -> str:
             return _activate_sealed_successor_locked(
                 raw, selection, prepared, plan, dependency=dependency, reviewed_main=reviewed_main,
                 git_bytes=git_bytes, reviewed_check=reviewed_check, state_root=state_root,
                 backup_root=backup_root, ordinary_compatibility=compatibility,
                 observer_admission=admission,
+                **({"preinitial": True} if preinitial else {}),
             )
 
+        if "preinitial_observation_sha256" in selection:
+            _need(registry_evidence is None and ordinary_compatibility is None
+                  and observer_admission is None
+                  and not _registry_transition_required(state_root, raw),
+                  "SUCCESSOR_PREINITIAL_AUTHORITY_SCOPE")
+            return _run_preinitial_successor_locked(
+                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path, lock_fd=fd, actuate=actuate,
+            )
         if registry_evidence is None and _registry_transition_required(state_root, raw):
             registry_evidence = _registry_successor_evidence
         if registry_evidence is not None:
@@ -5226,12 +5244,17 @@ def _activate_sealed_successor_locked(
     reviewed_check: Callable[[], None], state_root: Path, backup_root: Path,
     ordinary_compatibility: Callable[[str, str, str], None] | None,
     observer_admission: Callable[..., dict[str, str]] | None,
+    preinitial: bool = False,
 ) -> str:
     """Existing mechanical dispatch; caller already owns the release lock."""
     from component_release_host import (
         _ctl, _fresh_backup, _neighbor_unit, _neighbors, _protected, _record, _syncdir, _write,
     )
 
+    _need(not preinitial or (
+        plan["component"] == "GATEWAY" or (plan["component"] == "ENTRY_OBSERVER"
+                                           and plan.get("observer_successor_mode") == "RUNNING")
+    ), "SUCCESSOR_PREINITIAL_MECHANICAL_SCOPE")
     if plan["component"] == "ENTRY_OBSERVER":
         adapter = _load_observer_dependency(reviewed_main, git_bytes, state_root)
         if plan.get("observer_successor_mode") == "RUNNING":
@@ -5242,6 +5265,7 @@ def _activate_sealed_successor_locked(
                 raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 dependency=dependency, admit=observer_admission,
+                **({"preinitial": True} if preinitial else {}),
             ))
         return str(adapter.activate_recovery_locked(
             raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,

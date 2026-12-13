@@ -1096,6 +1096,34 @@ def test_running_observer_directed_admission_checks_both_directions():
     with pytest.raises(RuntimeError, match="RUNNING_DIRECTED_ADMISSION"):
         obs._directed_specs(admit=lambda **_: {}, **args)
 
+def test_running_observer_preinitial_admission_is_artifact_bound():
+    args = dict(key="c"*64, old="a"*40, target="b"*40,
+                manifests={"a"*40: b"old", "b"*40: b"new"}, session="d"*32, producer="e"*40)
+
+    def admit(**kwargs):
+        return {**{k: kwargs[k] for k in ("previous_manifest_sha256", "target_manifest_sha256")},
+                "observation_sha256": "1"*64, "prepare_receipt_sha256": "2"*64}
+
+    specs = obs._preinitial_specs(admit=admit, **args)
+    assert specs["FORWARD"]["target_manifest_sha256"] == specs["ROLLBACK"][
+        "previous_manifest_sha256"]
+    assert specs["FORWARD"]["observation_sha256"] == specs["ROLLBACK"]["observation_sha256"]
+    assert not any("generation" in k for k in specs["FORWARD"])
+    with pytest.raises(RuntimeError, match="RUNNING_DIRECTED_ADMISSION"):
+        obs._directed_specs(admit=admit, **args)
+    with pytest.raises(RuntimeError, match="RUNNING_PREINITIAL_ADMISSION"):
+        obs._preinitial_specs(admit=lambda **kw: {**admit(**kw),
+                                                 "target_manifest_sha256": "f"*64}, **args)
+    with pytest.raises(RuntimeError, match="RUNNING_PREINITIAL_ROLLBACK_LINEAGE"):
+        obs._preinitial_specs(
+            admit=lambda **kw: {**admit(**kw), "prepare_receipt_sha256":
+                                ("2" if kw["direction"] == "FORWARD" else "3")*64}, **args,
+        )
+    assert "p90_r06_preinitial_cursor_transfers" in obs._PREINITIAL_CHILD
+    assert "p90_r06_directed_cursor_transfers" not in obs._PREINITIAL_CHILD
+    compile(obs._PREINITIAL_CHILD, "<preinitial-child>", "exec")
+
+
 def _failed_start_fields():
     return dict(Id=obs._UNIT, ActiveState="failed", SubState="failed", MainPID="0",
                 NRestarts="0", Job="", InvocationID="b"*32, ExecMainPID="13",

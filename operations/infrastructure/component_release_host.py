@@ -283,6 +283,11 @@ def _observation_anchor(path: Path) -> Any:
     if module is not None:
         if _OBSERVATION_CLOSURE.get():
             return module._inventory_anchor(path)
+        preinitial_anchor = getattr(module, "_preinitial_inventory_anchor", None)
+        if preinitial_anchor is not None:
+            anchor = preinitial_anchor(path)
+            if anchor is not None:
+                return anchor
         history_anchor = getattr(module, "_exit_history_anchor", None)
         if history_anchor is not None:
             return history_anchor(path)
@@ -309,6 +314,54 @@ def _protected(path: Path, *, directory: bool = False) -> os.stat_result:
     if not directory:
         _need(info.st_nlink == 1, "PROTECTED_LINK")
     return info
+
+
+_SHARED_RELEASE_LOCK = Path("/run/lock/cripta-install-verified-release.lock")
+
+
+def _create_shared_lock(parent_fd: int) -> None:
+    """Exclusive creation of the fixed transient lock; never replace an inode."""
+    try:
+        fd = os.open(
+            _SHARED_RELEASE_LOCK.name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd,
+        )
+    except FileExistsError:
+        # A concurrent approved creator may have won. The caller verifies
+        # the existing inode and uses the ordinary exclusive flock gate.
+        return
+    try:
+        os.fchmod(fd, 0o600)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _ensure_shared_release_lock(lock_path: Path) -> None:
+    """Restore the existing lock after /run is recreated, no generic path writer."""
+    _need(os.geteuid() == 0 and lock_path == _SHARED_RELEASE_LOCK, "LOCK_BOOTSTRAP_SCOPE")
+    _protected(lock_path.parent.parent, directory=True)
+    parent = lock_path.parent
+    info = parent.lstat()
+    _need(parent.resolve() == parent and stat.S_ISDIR(info.st_mode)
+          and info.st_uid == info.st_gid == 0
+          and stat.S_IMODE(info.st_mode) in (0o755, 0o1777), "LOCK_BOOTSTRAP_PARENT")
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(fd)
+        _need((opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino)
+              and opened.st_mode == info.st_mode and opened.st_uid == opened.st_gid == 0,
+              "LOCK_BOOTSTRAP_PARENT_DRIFT")
+        _create_shared_lock(fd)
+        checked = _protected(lock_path)
+        relative = os.stat(lock_path.name, dir_fd=fd, follow_symlinks=False)
+        current = parent.lstat()
+        _need((checked.st_dev, checked.st_ino) == (relative.st_dev, relative.st_ino)
+              and (current.st_dev, current.st_ino) == (opened.st_dev, opened.st_ino)
+              and checked.st_gid == 0 and stat.S_IMODE(checked.st_mode) in (0o600, 0o644),
+              "LOCK_BOOTSTRAP_IDENTITY")
+    finally:
+        os.close(fd)
 
 
 def _dir(path: Path, gid: int) -> None:
@@ -1515,7 +1568,9 @@ def _load_registry_shadow_verifiers(
     _need((info.st_dev, info.st_ino) == (held.st_dev, held.st_ino), "REGISTRY_LOCK_IDENTITY")
     fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     base_paths: tuple[tuple[str, str], ...] = ()
-    if _OBSERVATION_CLOSURE.get():
+    backfill = sys.modules.get("component_registry_backfill")
+    read_scope = getattr(backfill, "_PREINITIAL_INVENTORY_READ", None)
+    if _OBSERVATION_CLOSURE.get() or (read_scope is not None and read_scope.get()):
         # Pure in-memory plan construction only. Do NOT construct the
         # registry writer/backend, peer connection or receipt delivery root.
         _need("component_registry_backfill" in sys.modules, "REGISTRY_SHADOW_PREREQUISITE")
@@ -1676,18 +1731,21 @@ def _preinitial_references(request: dict[str, Any]) -> tuple[dict[str, Any], ...
           and type(request["schema_version"]) is int and request["schema_version"] == 6
           and request["operation"] == "OBSERVE_COMPONENT_REGISTRY_SHADOW"
           and request["mode"] == "PREINITIAL_PREREQUISITE"
-          and isinstance(request["prepared"], list) and len(request["prepared"]) == 2,
+          and isinstance(request["prepared"], list) and 1 <= len(request["prepared"]) <= 2,
           "REGISTRY_PREINITIAL_REQUEST")
     refs = tuple(request["prepared"])
-    for row, component in zip(refs, ("ENTRY_OBSERVER", "GATEWAY"), strict=True):
+    for row in refs:
         _need(isinstance(row, dict) and set(row) == {
             "component", "prepare_commit", "prepare_request_sha256", "prepare_receipt_sha256",
-        } and row["component"] == component
+        } and row["component"] in ("ENTRY_OBSERVER", "GATEWAY")
               and isinstance(row["prepare_commit"], str)
               and _SHA.fullmatch(row["prepare_commit"]) is not None
               and all(isinstance(row[k], str) and _DIGEST.fullmatch(row[k]) is not None
                       for k in ("prepare_request_sha256", "prepare_receipt_sha256")),
               "REGISTRY_PREINITIAL_REFERENCE")
+    components = tuple(row["component"] for row in refs)
+    _need(components in (("ENTRY_OBSERVER",), ("GATEWAY",), ("ENTRY_OBSERVER", "GATEWAY")),
+          "REGISTRY_PREINITIAL_REFERENCE_SCOPE")
     return refs
 
 
@@ -1725,10 +1783,16 @@ def _collect_preinitial_evidence(
     lanes = catalogue.declared_lane_scope()
     _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
     catalogue.require_declared_graph(releases, provided, required, lanes)
-    changed = frozenset({"ENTRY_OBSERVER", "GATEWAY"})
+    changed = frozenset(ref["component"] for ref in refs)
+    expected_counts = {
+        frozenset({"ENTRY_OBSERVER"}): 6,
+        frozenset({"GATEWAY"}): 8,
+        frozenset({"ENTRY_OBSERVER", "GATEWAY"}): 13,
+    }
     affected = {(q.component_id, q.requirement_id) for q in required
                 if q.component_id in changed or q.provider_component_id in changed}
-    _need(len(affected) == 13 and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
+    _need(changed in expected_counts and len(affected) == expected_counts[changed]
+          and affected <= lanes, "REGISTRY_PREINITIAL_AFFECTED_SCOPE")
     # Exactly the same *in-memory draft* as installed shadow. Its temporary
     # receipts only bind the current collectors; never written or activated.
     draft = "shadow-" + before
@@ -1740,7 +1804,12 @@ def _collect_preinitial_evidence(
     )
     args = dict(components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, inventory=inventory, plan=plan)
-    groups: dict[str, Any] = {}
+    groups: dict[str, Any] = {
+        component + "_prepared_private_proof": {
+            "state": "NOT_CHECKED", "reason": "NO_PREPARED_REFERENCE",
+        }
+        for component in ("ENTRY_OBSERVER", "GATEWAY") if component not in changed
+    }
 
     def observe(name: str, call: Callable[[], Any], blocked: type[RuntimeError]) -> None:
         source_check()
@@ -1922,6 +1991,7 @@ def _observe_registry_shadow(
                 data = _json({
                     **result, "schema_version": 1, "reviewed_main": reviewed_main,
                     "request_sha256": _hash(raw), "observed_at": datetime.now(UTC).isoformat(),
+                    "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                     "physical_inventory": module.inventory_snapshot(inventory),
                 })
                 source_check()
@@ -2464,6 +2534,252 @@ def _registry_transition_required(state_root: Path, raw: bytes) -> bool:
     ))
 
 
+def _load_registry_schema(reviewed_main: str, git_bytes: Callable[..., bytes]) -> Any:
+    name = "component_registry_schema"
+    closure = Path(__file__).resolve().parent
+    _need(name not in sys.modules, "REGISTRY_SCHEMA_MODULE_PREEXISTING")
+    data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
+    _need(0 < len(data) <= 128 * 1024, "REGISTRY_SCHEMA_MODULE_BOUNDS")
+    compile(data, name, "exec")
+    _write(closure / (name + ".py"), data, 0, 0o400)
+    module = importlib.import_module(name)
+    _need(Path(module.__file__).resolve() == closure / (name + ".py"),
+          "REGISTRY_SCHEMA_MODULE_IDENTITY")
+    return module
+
+
+def _preinitial_activation_receipt(
+    raw: bytes, selection: dict[str, Any], plan: dict[str, Any], *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], boot_id: str,
+) -> dict[str, Any]:
+    """A protected diagnostic receipt binds an artifact, not a generation."""
+    key = selection["preinitial_observation_sha256"]
+    _need(0 < len(raw) <= 4 * 1024 * 1024 and _hash(raw) == key,
+          "PREINITIAL_ACTIVATION_RECEIPT_HASH")
+    body = json.loads(raw)
+    _need(isinstance(body, dict) and body.get("schema_version") == 1
+          and body.get("state") == "PREINITIAL_EVIDENCE_OBSERVED"
+          and body.get("boot_id") == boot_id and bool(boot_id)
+          and all(body.get(k) is False for k in (
+              "activation_authority", "registry_written", "runtime_behavior_verified",
+              "full_shadow_verified",
+          )), "PREINITIAL_ACTIVATION_RECEIPT_SCOPE")
+    main = body.get("reviewed_main")
+    _need(isinstance(main, str) and _SHA.fullmatch(main) is not None,
+          "PREINITIAL_ACTIVATION_SOURCE")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    observed = git_bytes("show", main + ":" + _SELECTOR_PATH)
+    _need(_hash(observed) == body.get("request_sha256"), "PREINITIAL_ACTIVATION_SOURCE")
+    refs = _preinitial_references(json.loads(observed))
+    component = plan["component"]
+    _need(component in ("ENTRY_OBSERVER", "GATEWAY") and selection["component"] == component
+          and any(all(ref[k] == selection[k] for k in ref) for ref in refs),
+          "PREINITIAL_ACTIVATION_PREPARATION")
+    physical = body.get("physical_inventory")
+    _need(isinstance(physical, list) and len(physical) == 23
+          and len({m["component"] for m in physical}) == 23
+          and sum(len(m["processes"]) for m in physical) == 24
+          and _hash(_json(physical)) == body.get("inventory_sha256")
+          and body.get("declared_lane_count") == 28, "PREINITIAL_ACTIVATION_INVENTORY")
+    members = {m["component"]: m for m in physical}
+    _need(component in members and "PRIVATE_RUNTIME" in members,
+          "PREINITIAL_ACTIVATION_MEMBERS")
+    prior = members[component]
+    _need(prior["source_commit"] == plan["baseline_commit"]
+          and prior["artifact_digest"] == plan["prior_manifest_sha256"]
+          and prior["dependency_digest"] == plan["dependency_digest"],
+          "PREINITIAL_ACTIVATION_PRIOR")
+    groups = body["groups"]
+    for name in ("remaining_replay", "remaining_live", "exit_private_proof",
+                 "account_health", "market", "owner_health"):
+        _need(groups[name]["state"] == "OBSERVED", "PREINITIAL_ACTIVATION_GROUP:" + name)
+    prepared = groups[component + "_prepared_private_proof"]
+    _need(prepared["state"] == "OBSERVED" and prepared["evidence_scope"] == "PREPARED_ISOLATED",
+          "PREINITIAL_ACTIVATION_CANDIDATE_GROUP")
+    proof = prepared["evidence"]
+    _need(proof["evidence_kind"] == "PREPARED_PRIVATE_PROOF_ENDPOINT"
+          and proof["consumer"] == component and proof["lane"] == "private-proof"
+          and proof["inventory_sha256"] == body["inventory_sha256"]
+          and proof["prepare_receipt_sha256"] == selection["prepare_receipt_sha256"]
+          and proof["candidate_loaded"] is False and proof["activation_authority"] is False
+          and proof["registry_written"] is False and proof["trading_effect"] == "NONE",
+          "PREINITIAL_ACTIVATION_CANDIDATE_PROOF")
+    return body
+
+
+def _preinitial_source_scope(
+    plan: dict[str, Any], reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> None:
+    component = plan["component"]
+    helper = "operations/monitoring/r06_entry_resume.py"
+    expected = set(_SHARED)
+    if component == "ENTRY_OBSERVER":
+        _need(plan.get("observer_successor_mode") == "RUNNING", "PREINITIAL_OBSERVER_MODE")
+        expected.add(helper)
+        _need(git_bytes("show", plan["source_commit"] + ":" + helper)
+              == git_bytes("show", reviewed_main + ":" + helper),
+              "PREINITIAL_OBSERVER_HELPER_DRIFT")
+    else:
+        _need(component == "GATEWAY", "PREINITIAL_ACTIVATION_COMPONENT")
+    changed = set(git_bytes("diff", "--no-renames", "--name-only", "-z",
+                            plan["baseline_commit"], plan["source_commit"], "--")
+                  .decode().split("\0")) - {""}
+    _need(changed == expected, "PREINITIAL_ACTIVATION_SOURCE_DELTA")
+
+
+def _preinitial_callbacks(
+    selection: dict[str, Any], plan: dict[str, Any], *, request_sha256: str,
+    target_manifest: str, guard: Callable[[], None],
+) -> tuple[Callable[[str, str, str], None] | None, Callable[..., dict[str, str]] | None]:
+    """One exact artifact pair; same immutable evidence for both directions."""
+    old, target = plan["baseline_commit"], plan["source_commit"]
+    prior_manifest = plan["prior_manifest_sha256"]
+    component = plan["component"]
+
+    def ordinary(owner: str, baseline: str, commit: str) -> None:
+        guard()
+        _need((owner, baseline, commit) == (component, old, target),
+              "PREINITIAL_ACTIVATION_COMPATIBILITY_SCOPE")
+
+    def observer(**fields: Any) -> dict[str, str]:
+        guard()
+        direction = fields.get("direction")
+        _need(direction in ("FORWARD", "ROLLBACK"), "PREINITIAL_ACTIVATION_DIRECTION")
+        previous, selected, before, after = (
+            (old, target, prior_manifest, target_manifest) if direction == "FORWARD"
+            else (target, old, target_manifest, prior_manifest)
+        )
+        _need(fields == {
+            "component": "ENTRY_OBSERVER", "request_sha256": request_sha256,
+            "direction": direction, "previous": previous, "target": selected,
+            "previous_manifest_sha256": before, "target_manifest_sha256": after,
+        }, "PREINITIAL_ACTIVATION_HANDOFF_SCOPE")
+        return {
+            "previous_manifest_sha256": before, "target_manifest_sha256": after,
+            "observation_sha256": selection["preinitial_observation_sha256"],
+            "prepare_receipt_sha256": selection["prepare_receipt_sha256"],
+        }
+
+    _need(component in ("ENTRY_OBSERVER", "GATEWAY"), "PREINITIAL_ACTIVATION_COMPONENT")
+    return (None, observer) if component == "ENTRY_OBSERVER" else (ordinary, None)
+
+
+def _run_preinitial_successor_locked(
+    raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
+    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
+    actuate: Callable[..., str],
+) -> str:
+    """Locked prerequisite only: never prepare/activate a registry generation."""
+    from dataclasses import asdict
+
+    key = _hash(raw)
+    component = plan["component"]
+    boot = Path("/proc/sys/kernel/random/boot_id")
+    boot_id = boot.read_text().strip()
+    path = state_root / ("registry-preinitial-" + selection["preinitial_observation_sha256"] + ".json")
+    info = _protected(path)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600
+          and 0 < info.st_size <= 4 * 1024 * 1024, "PREINITIAL_ACTIVATION_RECEIPT_MODE")
+    receipt = _read_evidence(path, 4 * 1024 * 1024, expected=info)
+    body = _preinitial_activation_receipt(
+        receipt, selection, plan, reviewed_main=reviewed_main, git_bytes=git_bytes, boot_id=boot_id,
+    )
+    _preinitial_source_scope(plan, reviewed_main, git_bytes)
+
+    def guard() -> None:
+        source_check()
+        held, current = os.fstat(lock_fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino),
+              "PREINITIAL_ACTIVATION_LOCK")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        root = state_root / "component-registry"
+        _need(not _registry_transition_required(state_root, raw),
+              "PREINITIAL_ACTIVATION_GENERATION_FENCE")
+        if os.path.lexists(root):
+            _protected(root, directory=True)
+            _need(not any(root.glob("transition-*-intent.json")),
+                  "PREINITIAL_ACTIVATION_TRANSITION_FENCE")
+        _need(boot.read_text().strip() == boot_id
+              and _protected(path).st_ino == info.st_ino
+              and path.read_bytes() == receipt, "PREINITIAL_ACTIVATION_RECEIPT_DRIFT")
+
+    guard()
+    module, stage = _load_registry_inventory(
+        reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+    )
+    schema = _load_registry_schema(reviewed_main, git_bytes)
+    schema.verify_preinitial_empty(stage)
+    stem = ("observer-successor-" if component == "ENTRY_OBSERVER" else "successor-activation-") + key
+    journal, backup = state_root / (stem + ".jsonl"), backup_root / stem
+    resume = os.path.lexists(journal) or os.path.lexists(backup)
+    _need(not resume or (os.path.lexists(journal) and os.path.lexists(backup)),
+          "PREINITIAL_ACTIVATION_OUTCOME_RECONCILE")
+    with module._pinned_preinitial_inventory(state_root, backup_root):
+        _load_registry_shadow_verifiers(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+        )
+        artifact = module.prepared_registry_artifact(
+            stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+        )
+        proof = body["groups"][component + "_prepared_private_proof"]["evidence"]
+        members = {m["component"]: m for m in body["physical_inventory"]}
+        _need(proof["prior_release"] == module._observed_release(members[component])
+              and proof["candidate_release"] == asdict(artifact.release)
+              and proof["provider_release"] == module._observed_release(members["PRIVATE_RUNTIME"])
+              and artifact.receipt_digest == selection["prepare_receipt_sha256"],
+              "PREINITIAL_ACTIVATION_ARTIFACT")
+        if not resume:
+            inventory = module.collect_inventory(
+                stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path, lock_fd=lock_fd, observation_only=True,
+            )
+            _need(module.inventory_digest(inventory) == body["inventory_sha256"],
+                  "PREINITIAL_ACTIVATION_PHYSICAL_DRIFT")
+            module.verify_prepared_registry_prior(artifact, inventory)
+            from component_registry_private_proof_collector import collect_prepared_private_proof
+
+            fresh = collect_prepared_private_proof(
+                stage=stage, selection=selection, prepared=prepared, reviewed_main=reviewed_main,
+                git_bytes=git_bytes, source_check=source_check, state_root=state_root,
+                backup_root=backup_root, inventory=inventory, observed_at=datetime.now(UTC),
+            )
+            _need(all(fresh[k] == proof[k] for k in (
+                "prior_release", "candidate_release", "provider_release", "source_blobs", "probe",
+                "inventory_sha256", "prepare_receipt_sha256",
+            )), "PREINITIAL_ACTIVATION_UPSTREAM_DRIFT")
+        else:
+            # Existing mechanical journal owns target reconciliation.
+            # Other registered invocations must still be the observed ones.
+            _protected(journal)
+            _protected(backup, directory=True)
+            for name, member in members.items():
+                if name == component:
+                    continue
+                for process in member["processes"]:
+                    fields = _unit(process["unit"])
+                    pid = process["pid"]
+                    ticks = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+                    _need(fields["MainPID"] == str(pid) and fields["ActiveState"] == "active"
+                          and fields["SubState"] == "running"
+                          and fields["NRestarts"] == str(process["n_restarts"])
+                          and ticks == process["start_ticks"], "PREINITIAL_ACTIVATION_NEIGHBOR_DRIFT")
+    # The anchored read-only context is closed before mechanical mutation.
+    guard()
+    compatibility, admission = _preinitial_callbacks(
+        selection, plan, request_sha256=key, target_manifest=artifact.release.artifact_digest,
+        guard=guard,
+    )
+    result = actuate(compatibility, admission, preinitial=True)
+    guard()
+    schema.verify_preinitial_empty(stage)
+    _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
+                     "COMPONENT_GENERATION_ROLLED_BACK"), "PREINITIAL_ACTIVATION_TERMINAL")
+    return result
+
+
 def _registry_successor_evidence(
     *, adapter: Any, scope: dict[str, str], request_sha256: str, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
@@ -2595,6 +2911,13 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
+        if lock_path == _SHARED_RELEASE_LOCK and not os.path.lexists(lock_path):
+            # The source-verified permanent controller owns this one
+            # transient lock path. All existing actuator flock gates remain.
+            source_check()
+            _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+                  "LOCK_BOOTSTRAP_SOURCE")
+            _ensure_shared_release_lock(lock_path)
         if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",
                                       "OBSERVE_COMPONENT_REGISTRY_SHADOW"):
             _need(registry_evidence is None and compatibility_check is None
@@ -2610,19 +2933,12 @@ def run_component_release(
         if value.get("operation") in ("INSTALL_COMPONENT_REGISTRY_SCHEMA",
                                       "ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
                                       "INSTALL_R06_DIRECTED_SCHEMA",
-                                      "ROLLBACK_R06_DIRECTED_SCHEMA"):
+                                      "ROLLBACK_R06_DIRECTED_SCHEMA",
+                                      "INSTALL_R06_PREINITIAL_SCHEMA",
+                                      "ROLLBACK_R06_PREINITIAL_SCHEMA"):
             _need(registry_evidence is None and compatibility_check is None
                   and observer_admission is None, "REGISTRY_SCHEMA_OPERATION_SCOPE")
-            name = "component_registry_schema"
-            closure = Path(__file__).resolve().parent
-            _need(name not in sys.modules, "REGISTRY_SCHEMA_MODULE_PREEXISTING")
-            data = git_bytes("show", reviewed_main + ":operations/infrastructure/" + name + ".py")
-            _need(0 < len(data) <= 128 * 1024, "REGISTRY_SCHEMA_MODULE_BOUNDS")
-            compile(data, name, "exec")
-            _write(closure / (name + ".py"), data, 0, 0o400)
-            module = importlib.import_module(name)
-            _need(Path(module.__file__).resolve() == closure / (name + ".py"),
-                  "REGISTRY_SCHEMA_MODULE_IDENTITY")
+            module = _load_registry_schema(reviewed_main, git_bytes)
             return str(module.run(
                 raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=source_check, state_root=state_root,
