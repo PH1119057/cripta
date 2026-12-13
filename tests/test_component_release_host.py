@@ -2322,3 +2322,38 @@ def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkey
     actuator.assert_not_called()
     ledger.claim.assert_not_called()
     ledger.finish.assert_not_called()
+
+@pytest.mark.parametrize("case", ["same", "reattested", "missing", "wrong_pid", "wrong_ticks",
+                                  "wrong_prepared", "restarts", "foreign_unit", "unneeded"])
+def test_preinitial_observer_process_revalidation_is_exact(case):
+    pid = 42 if case == "same" else 43
+    process = {"unit": "cripta-universal-entry-observer.service", "pid": pid,
+               "start_ticks": "1200", "n_restarts": 0}
+    proof = {}
+    revalidation = {
+        "kind": "SAME_RELEASE_REATTESTED", "prepared_pid": 42,
+        "observed_pid": 43, "start_ticks": "1200", "n_restarts": 0,
+    }
+    if case not in ("same", "missing"):
+        proof["prior_process_revalidation"] = revalidation
+    if case == "wrong_pid":
+        revalidation["observed_pid"] = 44
+    elif case == "wrong_ticks":
+        revalidation["start_ticks"] = "1201"
+    elif case == "wrong_prepared":
+        revalidation["prepared_pid"] = 41
+    elif case == "restarts":
+        process["n_restarts"] = 1
+    elif case == "foreign_unit":
+        process["unit"] = "cripta-universal-exit-consumer.service"
+    elif case == "unneeded":
+        process["pid"] = 42
+    body = {
+        "physical_inventory": [{"component": "ENTRY_OBSERVER", "processes": [process]}],
+        "groups": {"ENTRY_OBSERVER_prepared_private_proof": {"evidence": proof}},
+    }
+    if case in ("same", "reattested"):
+        assert host._preinitial_observer_process(body, 42) == (pid, "1200")
+    else:
+        with pytest.raises(RuntimeError, match="PREINITIAL_OBSERVER_PROCESS"):
+            host._preinitial_observer_process(body, 42)

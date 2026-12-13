@@ -1,11 +1,21 @@
 {
-  "schema_version": 1,
-  "purpose": "GITHUB_READ_TRANSPORT_RECOVERY",
+  "schema_version": 2,
+  "purpose": "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY",
   "prior_main": "2674d67c5ed7a2db9e053461ac8d215c52e8c87a",
   "prior_tree": "0b473ccb7b68d1436bdff4dc8b0c733886c1f674",
+  "intermediate_main": "e8908bb0065ee7a18c1a93376a2ad08e35ffab26",
+  "intermediate_tree": "be9fd9636639305e52e213f3bdebe4406b70d6b7",
   "files": {
-    "operations/infrastructure/cripta-release-controller": "86c8fa2be59f71f5a9e40093c05e860520bda8c2585cbba9d79d679cb0a0bedd",
-    "tests/test_release_controller_component_source_advance.py": "af73af6a120664b8f4b77a08efc6f05c0f843fbcce2838600a85162425b0561a",
+    "operations/infrastructure/cripta-release-controller": "792eeeed164257e14d2a1fe7a837f5ca63304a8ef6a60f3b4dc34adc08e1cc67",
+    "operations/infrastructure/component_release_job.py": "a3ebbb143b2f4002c1f2a958fb906d102e8b18ed8323abfbb0f834c3fa065332",
+    "operations/infrastructure/component_release_host.py": "eca96ebebbc2c14de6a1bc2fa5ce6e44445ae2f3c05c22e7769d9ce2dd20fe93",
+    "operations/infrastructure/component_registry_backfill.py": "e1703393519a05a262a6ce2cf8526bb22f260815867b51a08ffe510170206c03",
+    "operations/infrastructure/component_registry_private_proof_collector.py": "94c5679ae6e75d2d275e4eb97add35b9e1bfd2221b718d7e3379d9350fc32861",
+    "operations/infrastructure/component_dependency_observer.py": "4a3b57e4061afd5193919c4f9b1fcb5c3335867749d3e9c9f6ed4cabb6b1955f",
+    "tests/test_release_controller_component_source_advance.py": "b2748a5619b1c5f2a21cd0f2209fe4b4528d55bcb98a36915bbd3a130cf0bcbd",
+    "tests/test_component_release_job.py": "64f931f3908317cfcd3902f8da9ef9d68e88414857b1ceeead241e0aad0e8920",
+    "tests/test_component_release_host.py": "4df680c748dc3e321bd8931dbd463b70823facffaf07b797e2727bd09270731a",
+    "tests/test_component_registry_backfill.py": "a69e67013685908c76dd5cfbf2a5d32c9d31c949ddcadabbb32abac518e5e6d9",
     "operations/infrastructure/release_controller_github.py": "7e14e3d97f03f7964a43b8ce5fff7d12a65d5c7ff9c75e6e3f1abe35277eb597",
     "tests/test_release_controller_github.py": "ad2a39f582caef6a8d54ae3c5fef413ccca203cd103ca766cdd9cca5db01836c"
   }

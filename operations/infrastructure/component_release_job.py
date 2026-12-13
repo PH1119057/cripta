@@ -475,6 +475,13 @@ class ReleaseJobLedger:
             "job_id TEXT PRIMARY KEY, reviewed_main TEXT NOT NULL, reviewed_tree TEXT NOT NULL)"
         )
         db.execute(
+            "CREATE TABLE IF NOT EXISTS release_job_execution_recovery ("
+            "job_id TEXT PRIMARY KEY, prior_main TEXT NOT NULL, prior_tree TEXT NOT NULL, "
+            "execution_main TEXT NOT NULL, execution_tree TEXT NOT NULL, "
+            "observation_ordinal INTEGER NOT NULL, observation_sha256 TEXT NOT NULL, "
+            "descriptor_sha256 TEXT NOT NULL)"
+        )
+        db.execute(
             "CREATE INDEX IF NOT EXISTS release_job_request_history "
             "ON release_job_steps(reviewed_main, request_sha256)"
         )
@@ -559,6 +566,60 @@ class ReleaseJobLedger:
             self._schema(db)
             self._plan(db, plan)
             return self._source(db, plan)
+
+    @staticmethod
+    def _execution_recovery(db: sqlite3.Connection, plan: JobPlan) -> tuple[Any, ...] | None:
+        row = db.execute(
+            "SELECT prior_main,prior_tree,execution_main,execution_tree,"
+            "observation_ordinal,observation_sha256,descriptor_sha256 "
+            "FROM release_job_execution_recovery WHERE job_id=?",
+            (plan.intent.request_sha256,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+
+    def bind_observer_execution_recovery(
+        self, plan: JobPlan, *, prior: tuple[str, str], execution: tuple[str, str],
+        descriptor_sha256: str,
+    ) -> None:
+        """Record a verified execution generation without replacing the admission.
+
+        Only the authenticated controller, after exact reviewed diff and installed
+        seal verification, calls this. The sole old intent eligible for a new
+        execution source is the pending read-only Observer observation.
+        Original step bytes, receipt hashes and admission remain unchanged.
+        """
+        require(all(_hex(x, _SHA) for x in (*prior, *execution))
+                and prior[0] != execution[0] and _hex(descriptor_sha256, _DIGEST),
+                "RELEASE_JOB_RECOVERY_SOURCE")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(self._source(db, plan) == prior
+                    and plan.intent.purpose == "PREINITIAL_PARITY"
+                    and len(records) >= 3 and len(plan.steps) == 7
+                    and plan.steps[2].operation == "OBSERVE_PREINITIAL"
+                    and plan.steps[2].component == "ENTRY_OBSERVER"
+                    and all(r.state == "PREPARED" and r.reviewed_main == prior[0]
+                            and _hex(r.receipt_sha256, _DIGEST) for r in records[:2])
+                    and records[2].reviewed_main == prior[0],
+                    "RELEASE_JOB_RECOVERY_SCOPE")
+            self._validate_request(plan, 2, records[2].raw, records[:2])
+            expected = (*prior, *execution, 2, records[2].request_sha256, descriptor_sha256)
+            existing = self._execution_recovery(db, plan)
+            if existing is not None:
+                require(existing == expected
+                        and records[2].state in ("INTENT", "OBSERVED")
+                        and all(r.reviewed_main == execution[0] for r in records[3:]),
+                        "RELEASE_JOB_RECOVERY_DRIFT")
+                return
+            require(state == "RUNNING" and len(records) == 3
+                    and records[2].state == "INTENT" and records[2].receipt_sha256 is None,
+                    "RELEASE_JOB_RECOVERY_UNSAFE_INTENT")
+            db.execute(
+                "INSERT INTO release_job_execution_recovery VALUES(?,?,?,?,?,?,?,?)",
+                (plan.intent.request_sha256, *expected),
+            )
 
     def known(self, job_id: str) -> bool:
         require(_hex(job_id, _DIGEST), "RELEASE_JOB_IDENTITY")
@@ -708,7 +769,10 @@ class ReleaseJobLedger:
                 "SELECT reviewed_main FROM release_job_admissions WHERE job_id=?",
                 (plan.intent.request_sha256,),
             ).fetchone()
-            require(pin is None or pin[0] == reviewed_main, "RELEASE_JOB_PINNED_SOURCE")
+            recovery = self._execution_recovery(db, plan)
+            expected_main = recovery[2] if recovery is not None else (pin[0] if pin else None)
+            require(expected_main is None or expected_main == reviewed_main,
+                    "RELEASE_JOB_PINNED_SOURCE")
             ordinal = len(records)
             require(ordinal < len(plan.steps), "RELEASE_JOB_NO_NEXT_STEP")
             require(all(0 <= pred < ordinal for pred in plan.steps[ordinal].predecessors),
@@ -786,10 +850,21 @@ class ReleaseJobLedger:
             records = self._steps(db, plan)
             require(state == "RUNNING" and bool(records)
                     and records[-1].state == "INTENT"
-                    and records[-1].reviewed_main == reviewed_main
                     and all(r.state in ("PREPARED", "ACCEPTED", "OBSERVED")
                             for r in records[:-1]), "RELEASE_JOB_RECONCILE_INTENT")
             claim = records[-1]
+            recovery = self._execution_recovery(db, plan)
+            if recovery is None:
+                require(claim.reviewed_main == reviewed_main, "RELEASE_JOB_RECONCILE_INTENT")
+            else:
+                require(reviewed_main == recovery[2] and (
+                    claim.reviewed_main == reviewed_main or (
+                        claim.ordinal == recovery[4]
+                        and claim.reviewed_main == recovery[0]
+                        and claim.request_sha256 == recovery[5]
+                        and plan.steps[claim.ordinal].operation == "OBSERVE_PREINITIAL"
+                    )
+                ), "RELEASE_JOB_RECONCILE_INTENT")
             self._validate_request(plan, claim.ordinal, claim.raw, records[:-1])
             return claim
 
@@ -810,6 +885,23 @@ class ReleaseJobLedger:
                 "WHERE s.reviewed_main=? AND s.request_sha256=?",
                 (reviewed_main, request_sha256),
             ).fetchall()
+            # The only execution alias is the unchanged read-only observation
+            # retained from the old admitted source. This is operational history,
+            # not a fabricated Git object or a replacement admission/receipt.
+            aliases = db.execute(
+                "SELECT r.prior_main,r.observation_ordinal,s.reviewed_main,s.ordinal,"
+                "s.request_sha256,s.raw,j.plan_sha256,j.plan "
+                "FROM release_job_execution_recovery r "
+                "LEFT JOIN release_job_steps s ON s.job_id=r.job_id "
+                "AND s.ordinal=r.observation_ordinal "
+                "LEFT JOIN release_jobs j ON j.job_id=r.job_id "
+                "WHERE r.execution_main=? AND r.observation_sha256=?",
+                (reviewed_main, request_sha256),
+            ).fetchall()
+            for alias in aliases:
+                require(alias[0] == alias[2] and alias[1] == alias[3] == 2
+                        and alias[4] == request_sha256, "RELEASE_JOB_HISTORY_DRIFT")
+                rows.append((alias[5], alias[6], alias[7]))
             if not rows:
                 return None
             raw = rows[0][0]

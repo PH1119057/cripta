@@ -181,3 +181,63 @@ def test_resume_does_not_recover_unrelated_source_failure(recovery_delta, failur
         ns["_job_resume_source"](TARGET, TREE)
     ns["_verified_job_management_recovery"].assert_not_called()
     ns["_audit"].assert_not_called()
+
+def test_v2_recovery_requires_exact_v1_ancestor_and_all_reviewed_bytes():
+    import hashlib
+    import json
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    module = ast.parse(path.read_text())
+    names = {"ControllerError", "_verify_job_management_recovery_delta"}
+    constants = {"_JOB_MANAGEMENT_RECOVERY", "_JOB_MANAGEMENT_RECOVERY_FILES",
+                 "_JOB_OBSERVER_RECOVERY_FILES"}
+    nodes = [
+        node for node in module.body
+        if (isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names)
+        or (isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id in constants for target in node.targets
+        ))
+    ]
+    ns = {"hashlib": hashlib, "json": json, "re": re, "SHA": re.compile(r"[0-9a-f]{40}")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    middle, mtree = "e"*40, "f"*40
+    manifest = ns["_JOB_MANAGEMENT_RECOVERY"]
+    first, second = ns["_JOB_MANAGEMENT_RECOVERY_FILES"], ns["_JOB_OBSERVER_RECOVERY_FILES"]
+    modes = {**second, manifest: "100644"}
+    raw = {name: name.encode() for name in second}
+    descriptors = {
+        middle: {"schema_version": 1, "purpose": "GITHUB_READ_TRANSPORT_RECOVERY",
+                 "prior_main": TARGET, "prior_tree": TREE,
+                 "files": {p: hashlib.sha256(raw[p]).hexdigest() for p in first}},
+        REMOTE: {"schema_version": 2,
+                 "purpose": "GITHUB_READ_TRANSPORT_AND_OBSERVER_PREDECESSOR_RECOVERY",
+                 "prior_main": TARGET, "prior_tree": TREE, "intermediate_main": middle,
+                 "intermediate_tree": mtree,
+                 "files": {p: hashlib.sha256(raw[p]).hexdigest() for p in second}},
+    }
+    diffs = {c: ["M\t" + p for p in paths] + ["A\t" + manifest]
+             for c, paths in ((middle, first), (REMOTE, second))}
+    def git(*args):
+        if args[0] == "rev-parse":
+            return {TARGET+"^{tree}": TREE, middle+"^{tree}": mtree,
+                    REMOTE+"^{tree}": REMOTE_TREE}[args[1]]
+        if args[0] == "merge-base":
+            return args[1]
+        if args[0] == "diff":
+            return "\n".join(diffs[args[-1]])
+        if args[0] == "ls-tree":
+            p = args[-1]
+            return modes[p] + " blob " + "1"*40 + "\t" + p
+        raise AssertionError(args)
+    def git_bytes(command, ref):
+        commit, p = ref.split(":", 1)
+        assert command == "show"
+        return json.dumps(descriptors[commit]).encode() if p == manifest else raw[p]
+    ns.update(_git=git, _component_git_bytes=git_bytes)
+    check = ns["_verify_job_management_recovery_delta"]
+    check(TARGET, TREE, REMOTE, REMOTE_TREE)
+    diffs[middle].append("M\tforeign.py")
+    with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
+        check(TARGET, TREE, REMOTE, REMOTE_TREE)
