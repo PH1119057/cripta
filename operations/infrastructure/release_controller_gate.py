@@ -3,7 +3,18 @@
 Authentication evidence is supplied from GitHub's immutable comment metadata.
 This module performs no network or filesystem mutation.
 """
+import base64
+import binascii
+import fcntl
+import hashlib
+import json
+import os
 import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
 from datetime import UTC, datetime
 
 OWNER_LOGIN = "PH1119057"
@@ -166,3 +177,235 @@ def verify_management_release(
         if value is not True:
             raise ReleaseDenied(reason)
     return target, expected_baseline
+
+
+# The fixed submit port is part of the installed, reviewed management closure.
+# The permission to invoke it belongs to the independently installed typed
+# capability. Merely knowing a digest or writing an inbox is NOT authority.
+_JOB_STATE = Path("/var/lib/cripta/release-controller")
+_JOB_GATE = Path("/usr/local/libexec/cripta-release-controller/release_controller_gate.py")
+_JOB_UNIT = "cripta-release-controller.service"
+_JOB_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+_JOB_PENDING = "job-invocation.pending.json"
+_JOB_CLAIMED = "job-invocation.claimed.json"
+_JOB_LOCK = "job-submission.lock"
+_JOB_MAX = 4096
+_JOB_TTL_NS = 120 * 1_000_000_000
+_JOB_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_JOB_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,5462}\Z")
+
+
+def _job_need(condition, reason):
+    if not condition:
+        raise ReleaseDenied(reason)
+
+
+def _job_unique(pairs):
+    row = {}
+    for key, value in pairs:
+        _job_need(key not in row, "JOB_SUBMISSION_DUPLICATE_FIELD")
+        row[key] = value
+    return row
+
+
+def decode_job_submission(token):
+    """Closed argv schema, canonical base64url, exact bytes (not a path)."""
+    _job_need(isinstance(token, str) and _JOB_TOKEN.fullmatch(token) is not None,
+              "JOB_SUBMISSION_TOKEN")
+    try:
+        raw = base64.b64decode(token + "=" * (-len(token) % 4), altchars=b"-_", validate=True)
+        row = json.loads(raw.decode("utf-8"), object_pairs_hook=_job_unique)
+    except (ValueError, UnicodeError, binascii.Error) as exc:
+        raise ReleaseDenied("JOB_SUBMISSION_FORMAT") from exc
+    _job_need(0 < len(raw) <= _JOB_MAX
+              and base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=") == token,
+              "JOB_SUBMISSION_BOUNDS")
+    _job_need(isinstance(row, dict) and set(row) == {"schema_version", "purpose", "artifacts"}
+              and type(row["schema_version"]) is int and row["schema_version"] == 1
+              and row["purpose"] in ("PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY")
+              and isinstance(row["artifacts"], list) and 0 < len(row["artifacts"]) <= 23
+              and all(isinstance(ref, str) and _JOB_DIGEST.fullmatch(ref)
+                      for ref in row["artifacts"])
+              and len(set(row["artifacts"])) == len(row["artifacts"]), "JOB_SUBMISSION_FIELDS")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _job_root(root):
+    info = root.lstat()
+    _job_need(root.resolve() == root and stat.S_ISDIR(info.st_mode)
+              and info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
+              "JOB_SUBMISSION_STATE_ROOT")
+    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _job_exists(parent, name):
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _job_file(fd):
+    info = os.fstat(fd)
+    _job_need(stat.S_ISREG(info.st_mode) and info.st_uid == info.st_gid == 0
+              and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+              "JOB_SUBMISSION_FILE")
+    return info
+
+
+def _job_read(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        before = _job_file(fd)
+        _job_need(0 < before.st_size <= 8192, "JOB_SUBMISSION_ENVELOPE_BOUNDS")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(8193)
+        after = _job_file(fd)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        def identity(info):
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_uid,
+                    info.st_gid, info.st_nlink, info.st_mtime_ns, info.st_ctime_ns)
+        _job_need(len(raw) == before.st_size and identity(before) == identity(after)
+                  and identity(before) == identity(current), "JOB_SUBMISSION_FILE_DRIFT")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _job_write(parent, name, raw):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o600, dir_fd=parent)
+    try:
+        _job_file(fd)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(fd)
+        os.fsync(parent)
+    finally:
+        os.close(fd)
+
+
+def _job_boot_id():
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _job_envelope(token, now_ns, boot):
+    _, key = decode_job_submission(token)
+    return json.dumps({"schema_version": 1, "token": token, "sha256": key,
+                       "submitted_ns": now_ns, "boot_id": boot},
+                      sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def _job_decode_envelope(envelope, now_ns, boot):
+    row = json.loads(envelope, object_pairs_hook=_job_unique)
+    _job_need(isinstance(row, dict) and set(row) == {
+        "schema_version", "token", "sha256", "submitted_ns", "boot_id",
+    } and type(row["schema_version"]) is int and row["schema_version"] == 1
+              and type(row["submitted_ns"]) is int
+              and 0 <= now_ns - row["submitted_ns"] <= _JOB_TTL_NS
+              and bool(boot) and row["boot_id"] == boot, "JOB_SUBMISSION_STALE")
+    raw, key = decode_job_submission(row["token"])
+    _job_need(row["sha256"] == key, "JOB_SUBMISSION_DIGEST")
+    return raw, key
+
+
+def _submit_job(token):
+    """One authorized fixed command stages exact bytes and starts the same unit.
+
+    This code is not an installed SentinelX capability or a general root shell.
+    An uncertain start leaves a protected marker; it must be reconciled, not
+    automatically reissued or removed. The root wrapper holds the invocation
+    lock until systemctl returns. The controller consumes the marker once.
+    """
+    _job_need(os.geteuid() == 0 and Path(__file__).resolve() == _JOB_GATE,
+              "JOB_SUBMISSION_ACTOR")
+    data = _job_envelope(token, time.monotonic_ns(), _job_boot_id())
+    parent = _job_root(_JOB_STATE)
+    try:
+        fd = os.open(_JOB_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=parent)
+        try:
+            _job_file(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _job_need(not _job_exists(parent, _JOB_PENDING)
+                      and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
+            check = subprocess.run(
+                ["/usr/bin/systemctl", "show", _JOB_UNIT, "-p", "ActiveState",
+                 "-p", "MainPID", "-p", "Job", "-p", "SubState"],
+                env=_JOB_ENV, capture_output=True, text=True, timeout=15, check=True,
+            )
+            fields = dict(line.split("=", 1) for line in check.stdout.splitlines() if "=" in line)
+            _job_need(fields == {"ActiveState": "inactive", "MainPID": "0",
+                                 "Job": "", "SubState": "dead"}
+                      or fields == {"ActiveState": "failed", "MainPID": "0",
+                                    "Job": "", "SubState": "failed"}, "JOB_SUBMISSION_UNIT_BUSY")
+            _job_write(parent, _JOB_PENDING, data)
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "start", _JOB_UNIT], env=_JOB_ENV,
+                timeout=5500, check=False,
+            )
+            _job_need(not _job_exists(parent, _JOB_PENDING)
+                      and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_OUTCOME_UNPROVEN")
+            return 0 if result.returncode == 0 else 20
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def take_job_submission(root):
+    """Fixed no-argument service: consume a currently authorized handoff only.
+
+    A stale, already claimed, or malformed marker blocks legacy dispatch.
+    The durable claimed marker remains until independently terminal job proof.
+    """
+    parent = _job_root(root)
+    try:
+        _job_need(not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
+        if not _job_exists(parent, _JOB_PENDING):
+            return None
+        fd = os.open(_JOB_LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        try:
+            _job_file(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise ReleaseDenied("JOB_SUBMISSION_NOT_AUTHENTICATED")
+            raw, key = _job_decode_envelope(
+                _job_read(parent, _JOB_PENDING), time.monotonic_ns(), _job_boot_id(),
+            )
+            _job_need(not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_RECONCILE")
+            os.rename(_JOB_PENDING, _JOB_CLAIMED, src_dir_fd=parent, dst_dir_fd=parent)
+            os.fsync(parent)
+            return raw, key
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def finish_job_submission(root, key):
+    """Only controller terminal readback may release this invocation fence."""
+    parent = _job_root(root)
+    try:
+        _job_need(not _job_exists(parent, _JOB_PENDING), "JOB_SUBMISSION_PENDING_DRIFT")
+        row = json.loads(_job_read(parent, _JOB_CLAIMED), object_pairs_hook=_job_unique)
+        _, actual = decode_job_submission(row["token"])
+        _job_need(actual == key == row["sha256"], "JOB_SUBMISSION_DIGEST")
+        os.unlink(_JOB_CLAIMED, dir_fd=parent)
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+if __name__ == "__main__":
+    try:
+        _job_need(len(sys.argv) == 3 and sys.argv[1] == "submit-job", "JOB_SUBMISSION_COMMAND")
+        raise SystemExit(_submit_job(sys.argv[2]))
+    except (ReleaseDenied, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("RELEASE_JOB_SUBMISSION=BLOCKED reason=" + str(exc)[:240], file=sys.stderr)
+        raise SystemExit(20) from None

@@ -26,6 +26,17 @@ _MAX_REQUEST = 4096
 _MAX_ARTIFACTS = 23
 _PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY"})
 _PREINITIAL_OWNERS = ("ENTRY_OBSERVER", "GATEWAY")
+# Fixed admission owner vocabulary, regression-checked against the existing
+# adapter's registered physical owner inventory. This is not live admission.
+REGISTERED_COMPONENTS = frozenset({
+    "MARKET_SOURCE", "ENTRY_OBSERVER", "EXIT", "GATEWAY", "PRIVATE_RUNTIME",
+    "BYBIT_LATENCY", "HEALTH_MONITOR", "DISPATCHER_CONTEXT_CORRELATOR",
+    "M3_TRADE_ANALYST", "SAFETY_OBSERVER", "SHADOW_COMMAND_WORKER",
+    "OPPORTUNITY_TRACKER", "ACCOUNT_POSITION_SUB", "POSITION_SUPERVISOR",
+    "DISPATCHER_V2", "UNIVERSAL_EXIT_SHADOW", "LIFECYCLE_SUPERVISOR",
+    "ACCOUNT_LIFECYCLE_SUB", "ENTRY_MAIN", "ENTRY_SUB",
+    "RUNTIME_RECOVERY_SUPERVISOR", "JOB_INTAKE", "JOB_RUNNER",
+})
 _CATALOGUE_PATH = "operations/infrastructure/component_release_catalogue.json"
 _PREPARATION_PATH = "operations/infrastructure/component_release_request.json"
 
@@ -459,6 +470,13 @@ class ReleaseJobLedger:
             )
             return "ADMITTED"
 
+    def known(self, job_id: str) -> bool:
+        require(_hex(job_id, _DIGEST), "RELEASE_JOB_IDENTITY")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            return db.execute("SELECT 1 FROM release_jobs WHERE job_id=?",
+                              (job_id,)).fetchone() is not None
+
     def snapshot(self, plan: JobPlan) -> tuple[str, tuple[StepRecord, ...]]:
         with self.operations._transaction() as db:
             self._schema(db)
@@ -667,3 +685,34 @@ class ReleaseJobLedger:
                             and digest(row[2]) == row[1] for row in rows),
                     "RELEASE_JOB_HISTORY_DRIFT")
             return bytes(raw)
+
+
+def execute_admitted_job(
+    plan: JobPlan, ledger: ReleaseJobLedger, *,
+    execute_step: Callable[[int, JobStep], None],
+    source_check: Callable[[], None],
+) -> str:
+    """Execute one finite admitted plan; the isolated adapter owns each claim.
+
+    Do not infer outcome from the worker exit code, retry, skip a predecessor,
+    or dispatch a retained unresolved intent. The controller owns the
+    invocation fence and actual physical adapter/source gates.
+    """
+    for _ in range(len(plan.steps) + 1):
+        before, records = ledger.snapshot(plan)
+        if before in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
+            return before
+        require(before in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+                and all(r.state in ("PREPARED", "OBSERVED", "ACCEPTED") for r in records),
+                "RELEASE_JOB_OUTCOME_RECONCILE")
+        ordinal = len(records)
+        source_check()
+        execute_step(ordinal, plan.steps[ordinal])
+        after, updated = ledger.snapshot(plan)
+        require(len(updated) == ordinal + 1 and updated[:ordinal] == records
+                and updated[-1].ordinal == ordinal
+                and updated[-1].receipt_sha256 is not None
+                and updated[-1].state in ("PREPARED", "OBSERVED", "ACCEPTED", "ROLLED_BACK")
+                and after in ("RUNNING", "COMPLETE", "ROLLED_BACK"),
+                "RELEASE_JOB_WORKER_OUTCOME_UNPROVEN")
+    raise JobDenied("RELEASE_JOB_SEQUENCE_BOUNDS")

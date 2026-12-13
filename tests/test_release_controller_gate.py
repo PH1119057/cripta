@@ -325,3 +325,41 @@ def test_verified_release_installer_parses_with_linux_bash() -> None:
         check=False, text=True, capture_output=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_typed_job_submission_preserves_exact_bytes_and_digest():
+    import base64
+    import hashlib
+
+    raw = b'{ "schema_version":1,"purpose":"PREINITIAL_PARITY","artifacts":["' + b"a"*64 + b'"]}'
+    token = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    assert gate.decode_job_submission(token) == (raw, hashlib.sha256(raw).hexdigest())
+    envelope = gate._job_envelope(token, 100, "boot")
+    assert gate._job_decode_envelope(envelope, 101, "boot") == gate.decode_job_submission(token)
+    for now, boot in ((99, "boot"), (gate._JOB_TTL_NS + 101, "boot"), (101, "other")):
+        with pytest.raises(gate.ReleaseDenied, match="STALE"):
+            gate._job_decode_envelope(envelope, now, boot)
+    row = json.loads(envelope)
+    row["sha256"] = "b" * 64
+    with pytest.raises(gate.ReleaseDenied, match="DIGEST"):
+        gate._job_decode_envelope(json.dumps(row).encode(), 101, "boot")
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"schema_version":1,"purpose":"OWNER_ARM","artifacts":[]}',
+    b'{"schema_version":1,"purpose":"DEPLOY_COMPONENTS","artifacts":["../path"]}',
+    b'{"schema_version":1,"schema_version":1,"purpose":"DEPLOY_COMPONENTS","artifacts":[]}',
+    b'{"schema_version":1,"purpose":"DEPLOY_COMPONENTS","artifacts":[],"command":"sh"}',
+    b"x" * 4097,
+])
+def test_typed_job_submission_rejects_unbounded_or_arbitrary_command(raw):
+    import base64
+
+    with pytest.raises(gate.ReleaseDenied):
+        gate.decode_job_submission(base64.urlsafe_b64encode(raw).decode().rstrip("="))
+
+
+@pytest.mark.parametrize("token", ["", "a;id", "../path", "Zg==", "Zh", "-n", "a" * 5463])
+def test_typed_job_submission_rejects_noncanonical_or_injection(token):
+    with pytest.raises(gate.ReleaseDenied):
+        gate.decode_job_submission(token)

@@ -420,3 +420,34 @@ def test_verified_catalogue_and_admission_bind_historical_review(operations):
     with pytest.raises(job.JobDenied, match="CATALOGUE_PREPARATION"):
         job.admit_verified_job(req, **args)
     assert ledger.snapshot(admitted) == ("ADMITTED", ())
+
+
+def test_controller_executes_one_finite_sequence_and_stops_on_unproven_worker(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    assert not ledger.known(p.intent.request_sha256)
+    ledger.admit(p)
+    assert ledger.known(p.intent.request_sha256)
+    calls = []
+    def execute(i, step):
+        calls.append(i)
+        current = ledger.next_request(p, published_preparation=lambda _: raw)
+        claim = ledger.claim(p, reviewed_main="a"*40, raw=current)
+        if step.operation == "PREPARE":
+            ledger.finish(p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                          receipt_sha256="1"*64, protected_receipt_verified=True)
+        # Activation loses its response after durable intent.
+    with pytest.raises(job.JobDenied, match="WORKER_OUTCOME_UNPROVEN"):
+        job.execute_admitted_job(p, ledger, execute_step=execute, source_check=lambda: None)
+    assert calls == [0, 1]
+    with pytest.raises(job.JobDenied, match="OUTCOME_RECONCILE"):
+        job.execute_admitted_job(p, ledger, execute_step=execute, source_check=lambda: None)
+    assert calls == [0, 1]
+    _, records = ledger.snapshot(p)
+    ledger.finish(p, records[-1], adapter_result="COMPONENT_GENERATION_ROLLED_BACK",
+                  receipt_sha256="2"*64, protected_receipt_verified=True)
+    assert job.execute_admitted_job(
+        p, ledger, execute_step=execute, source_check=lambda: None,
+    ) == "ROLLED_BACK"
+    assert calls == [0, 1]
