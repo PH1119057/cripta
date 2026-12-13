@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Mapping
 
 if TYPE_CHECKING:
@@ -124,6 +124,9 @@ class PublishedArtifact:
     baseline_commit: str
     dependency_digest: str
     prior_manifest_sha256: str
+    # The exact published bytes are verified independently and pinned by
+    # prepare_request_sha256; not an extra caller-controlled catalogue field.
+    preparation_template: bytes | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         require(all(_hex(value, _SHA) for value in (
@@ -134,6 +137,11 @@ class PublishedArtifact:
                 self.prior_manifest_sha256,
             ))
             and _hex(self.component, _COMPONENT), "RELEASE_ARTIFACT_IDENTITY")
+        require(self.preparation_template is None or (
+            isinstance(self.preparation_template, bytes)
+            and 0 < len(self.preparation_template) <= _MAX_REQUEST
+            and digest(self.preparation_template) == self.prepare_request_sha256
+        ), "RELEASE_ARTIFACT_TEMPLATE")
 
     def identity(self) -> dict[str, str]:
         return {
@@ -238,8 +246,8 @@ def verified_catalogue(
         require(status == "APPROVED", "RELEASE_ARTIFACT_REVOKED")
         _check_publication(verify_publication(item.publication), publication=item.publication,
                            main=reviewed_main, tree=reviewed_tree, git_bytes=git_bytes)
-        read_published_preparation(item, git_bytes=git_bytes)
-        selected[ref] = item
+        template = read_published_preparation(item, git_bytes=git_bytes)
+        selected[ref] = replace(item, preparation_template=template)
     require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_CATALOGUE_MAIN_MOVED")
     return selected
 
@@ -278,6 +286,27 @@ class JobPlan:
     @property
     def plan_sha256(self) -> str:
         return digest(canonical(self.identity()))
+
+
+def derive_preparation_request(plan: JobPlan, item: PublishedArtifact, published: bytes) -> bytes:
+    """Only the Gateway refresh nonce is operational; all executable fields are pinned.
+
+    The digest of the original reviewed bytes remains the catalogue identity.
+    The finite job supplies a deterministic nonce; the caller cannot provide
+    new source/baseline/flags, or a nonce to replay an old preparation.
+    """
+    require(isinstance(published, bytes) and digest(published) == item.prepare_request_sha256,
+            "RELEASE_JOB_PREPARE_IDENTITY")
+    if item.component != "GATEWAY" or plan.intent.purpose != "PREINITIAL_PARITY":
+        return published
+    require(item.preparation_template == published, "RELEASE_JOB_PREPARE_TEMPLATE")
+    row = _read(published)
+    old = row.get("preparation_nonce")
+    require(old is None or _hex(old, _DIGEST), "RELEASE_JOB_PREPARE_NONCE")
+    nonce = digest(canonical(["GATEWAY_PREINITIAL_REFRESH_V1", plan.intent.request_sha256,
+                              item.reference]))
+    require(nonce != old, "RELEASE_JOB_PREPARE_NONCE_REPLAY")
+    return canonical({**row, "preparation_nonce": nonce})
 
 
 def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArtifact],
@@ -532,11 +561,19 @@ class ReleaseJobLedger:
                         if item.reference == plan.steps[record.ordinal].artifact)
         # An exact previously published preparation carries its original
         # artifact provenance even when the job executes newer controller code.
-        require(record.request_sha256 == artifact.prepare_request_sha256,
-                "RELEASE_JOB_PREPARE_PUBLICATION")
+        refresh = artifact.component == "GATEWAY" and plan.intent.purpose == "PREINITIAL_PARITY"
+        if refresh:
+            template = artifact.preparation_template
+            require(template is not None, "RELEASE_JOB_PREPARE_TEMPLATE")
+            assert template is not None
+            require(record.raw == derive_preparation_request(plan, artifact, template),
+                    "RELEASE_JOB_PREPARE_PUBLICATION")
+        else:
+            require(record.request_sha256 == artifact.prepare_request_sha256,
+                    "RELEASE_JOB_PREPARE_PUBLICATION")
         return {
             "component": artifact.component,
-            "prepare_commit": artifact.publication,
+            "prepare_commit": record.reviewed_main if refresh else artifact.publication,
             "prepare_request_sha256": record.request_sha256,
             "prepare_receipt_sha256": record.receipt_sha256,
         }
@@ -550,11 +587,15 @@ class ReleaseJobLedger:
                 "RELEASE_JOB_ADAPTER_SCHEMA")
         if step.operation == "PREPARE":
             item = next(a for a in plan.artifacts if a.reference == step.artifact)
-            # Initial implementation admits the exact published preparation
-            # bytes only. A dynamic refresh (Gateway nonce) requires a
-            # separately verified typed derivation before it can be added.
-            require(digest(raw) == item.prepare_request_sha256
-                    and row.get("operation") == "PREPARE_SEALED_SUCCESSOR"
+            if item.component == "GATEWAY" and plan.intent.purpose == "PREINITIAL_PARITY":
+                template = item.preparation_template
+                require(template is not None, "RELEASE_JOB_PREPARE_TEMPLATE")
+                assert template is not None
+                expected = derive_preparation_request(plan, item, template)
+                require(raw == expected, "RELEASE_JOB_PREPARE_IDENTITY")
+            else:
+                require(digest(raw) == item.prepare_request_sha256, "RELEASE_JOB_PREPARE_IDENTITY")
+            require(row.get("operation") == "PREPARE_SEALED_SUCCESSOR"
                     and row.get("component") == item.component
                     and row.get("source_commit") == item.source_commit
                     and row.get("baseline_commit") == item.baseline_commit
@@ -620,7 +661,7 @@ class ReleaseJobLedger:
                 "RELEASE_JOB_PREDECESSORS")
         if step.operation == "PREPARE":
             item = next(a for a in plan.artifacts if a.reference == step.artifact)
-            raw = published_preparation(item)
+            raw = derive_preparation_request(plan, item, published_preparation(item))
         else:
             raw = canonical(self._dependent_request(plan, ordinal, records))
         self._validate_request(plan, ordinal, raw, records)

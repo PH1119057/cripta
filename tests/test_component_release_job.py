@@ -160,6 +160,7 @@ def package(owner, source_commit="c" * 40):
     })
     item = job.PublishedArtifact(
         "a" * 40, job.digest(raw), owner, source_commit, "d" * 40, "e" * 64, "f" * 64,
+        preparation_template=raw,
     )
     return item, raw
 
@@ -528,3 +529,36 @@ def test_preparation_reuse_claim_never_reauthorizes_prior_mutation(operations):
     next_raw = ledger.next_request(deploy, published_preparation=lambda _: raw)
     with pytest.raises(job.JobDenied, match="REUSE_SCOPE"):
         ledger.claim(deploy, reviewed_main="7"*40, raw=next_raw, reuse_prepared=True)
+
+
+def test_gateway_refresh_changes_only_nonce_and_is_reproducible(operations):
+    observer, observer_raw = package("ENTRY_OBSERVER")
+    gateway, gateway_raw = package("GATEWAY")
+    p = plan([observer, gateway], "PREINITIAL_PARITY")
+    ledger = job.ReleaseJobLedger(operations)
+    pin = "7"*40
+    ledger.admit(p, source=(pin, "8"*40))
+    raw_by_ref = {observer.reference: observer_raw, gateway.reference: gateway_raw}
+    first = ledger.claim(p, reviewed_main=pin, raw=observer_raw)
+    ledger.finish(p, first, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="1"*64, protected_receipt_verified=True)
+    fresh = ledger.next_request(p, published_preparation=lambda a: raw_by_ref[a.reference])
+    row = json.loads(fresh)
+    assert row.pop("preparation_nonce") == job.digest(job.canonical(
+        ["GATEWAY_PREINITIAL_REFRESH_V1", p.intent.request_sha256, gateway.reference],
+    ))
+    assert row == json.loads(gateway_raw)
+    assert fresh == job.derive_preparation_request(p, gateway, gateway_raw)
+    with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
+        ledger.claim(p, reviewed_main=pin, raw=gateway_raw)
+    changed = json.loads(fresh)
+    changed["baseline_commit"] = "9"*40
+    with pytest.raises(job.JobDenied, match="PREPARE_IDENTITY"):
+        ledger.claim(p, reviewed_main=pin, raw=job.canonical(changed))
+    claim = ledger.claim(p, reviewed_main=pin, raw=fresh)
+    ledger.finish(p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                  receipt_sha256="2"*64, protected_receipt_verified=True)
+    assert ledger._prepare_ref(p, claim.__class__(
+        claim.ordinal, claim.reviewed_main, claim.request_sha256, claim.raw, "PREPARED", "2"*64,
+    ))["prepare_commit"] == pin
+    assert ledger.historical_request(pin, claim.request_sha256) == fresh

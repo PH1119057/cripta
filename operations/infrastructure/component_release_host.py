@@ -2164,11 +2164,16 @@ def run_job_preparation(
     assert raw is not None
     _need(_JOB_PREPARATION_RECEIPT.get() is None
           and _JOB_PREPARATION_PUBLICATION.get() is None, "JOB_PREPARATION_REENTRY")
+    from component_release_job import derive_preparation_request
+
     item = next(a for a in plan.artifacts if a.reference == plan.steps[len(records)].artifact)
-    _need(_hash(raw) == item.prepare_request_sha256, "JOB_PREPARATION_PUBLICATION")
+    published = published_preparation(item)
+    _need(derive_preparation_request(plan, item, published) == raw,
+          "JOB_PREPARATION_PUBLICATION")
     git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
-    _need(git_bytes("show", item.publication + ":" + _SELECTOR_PATH) == raw,
+    _need(git_bytes("show", item.publication + ":" + _SELECTOR_PATH) == published,
           "JOB_PREPARATION_PUBLICATION_BYTES")
+    publication = item.publication if raw == published else reviewed_main
     source_check()
     claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
     receipts: list[str] = []
@@ -2179,7 +2184,7 @@ def run_job_preparation(
         receipts.append(_job_preparation_outcome(raw, stored))
 
     token = _JOB_PREPARATION_RECEIPT.set(capture)
-    publication_token = _JOB_PREPARATION_PUBLICATION.set((item.publication, _hash(raw)))
+    publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
     try:
         with _pinned_request_history(ledger.historical_request):
             result = run_component_release(
@@ -2224,10 +2229,14 @@ def run_job_reuse_preparation(
         ordinal = len(records)
         raw = ledger.next_request(plan, published_preparation=published_preparation)
         assert raw is not None
+    from component_release_job import derive_preparation_request
+
     item = next(a for a in plan.artifacts if a.reference == plan.steps[ordinal].artifact)
-    _need(_hash(raw) == item.prepare_request_sha256
-          and published_preparation(item) == raw, "JOB_PREPARATION_PUBLICATION")
+    published = published_preparation(item)
+    _need(derive_preparation_request(plan, item, published) == raw,
+          "JOB_PREPARATION_PUBLICATION")
     git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
+    publication = item.publication if raw == published else reviewed_main
     release_root, layout = _observation_layout(state_root, backup_root)
     path = state_root / ("successor-" + _hash(raw) + ".json")
     _protected(state_root, directory=True)
@@ -2252,7 +2261,7 @@ def run_job_reuse_preparation(
                 data = anchor.read(path, 4096, expected=info)
                 key = _job_preparation_outcome(raw, data)
                 selection = {
-                    "component": item.component, "prepare_commit": item.publication,
+                    "component": item.component, "prepare_commit": publication,
                     "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
                 }
                 _load_registry_shadow_verifiers(

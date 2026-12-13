@@ -2174,7 +2174,7 @@ def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_pa
 
     ledger = Mock()
     raw = b'{"schema_version":6,"operation":"PREPARE_SEALED_SUCCESSOR"}'
-    artifact = SimpleNamespace(reference="ref", publication="a"*40,
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
                                prepare_request_sha256=host._hash(raw))
     plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
                            artifacts=(artifact,))
@@ -2187,7 +2187,7 @@ def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_pa
         host.run_job_preparation(
             plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(return_value=raw),
             source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
-            lock_path=tmp_path / "lock", published_preparation=Mock(),
+            lock_path=tmp_path / "lock", published_preparation=lambda _: raw,
         )
     ledger.claim.assert_called_once()
     ledger.finish.assert_not_called()
@@ -2302,7 +2302,7 @@ def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkey
     from unittest.mock import Mock
 
     raw = b"exact prepared request"
-    artifact = SimpleNamespace(reference="ref", publication="a"*40,
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
                                prepare_request_sha256=host._hash(raw))
     plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
                            artifacts=(artifact,))
