@@ -2064,7 +2064,8 @@ def test_preinitial_source_scope_rejects_unrelated_candidate_delta(component, fa
 
     def git(*args):
         if args[0] == "show":
-            return b"different" if fault == "helper-drift" and args[1].startswith("b") else b"helper"
+            drift = fault == "helper-drift" and args[1].startswith("b")
+            return b"different" if drift else b"helper"
         assert args[:4] == ("diff", "--no-renames", "--name-only", "-z")
         return ("\0".join(sorted(changed)) + "\0").encode()
 
