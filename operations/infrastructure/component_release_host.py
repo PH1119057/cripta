@@ -279,16 +279,19 @@ def archive_files(raw: bytes) -> dict[str, bytes]:
 
 
 def _observation_anchor(path: Path) -> Any:
-    if _OBSERVATION_CLOSURE.get():
-        module = sys.modules.get("component_registry_backfill")
-        if module is not None:
+    module = sys.modules.get("component_registry_backfill")
+    if module is not None:
+        if _OBSERVATION_CLOSURE.get():
             return module._inventory_anchor(path)
+        history_anchor = getattr(module, "_exit_history_anchor", None)
+        if history_anchor is not None:
+            return history_anchor(path)
     return None
 
 
 def _read_evidence(path: Path, maximum: int = 16 * 1024**2, *,
                    expected: os.stat_result | None = None) -> bytes:
-    """Anchored bytes for observation, unchanged pathname reader for legacy routes."""
+    """Anchored bytes for scoped proofs, unchanged reader for legacy routes."""
     anchor = _observation_anchor(path)
     if anchor is not None:
         return anchor.read(path, maximum, allow_empty=True, expected=expected)

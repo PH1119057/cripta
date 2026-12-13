@@ -524,6 +524,7 @@ def test_repeat_exit_rejects_foreign_or_incomplete_lineage(fault):
 
 
 def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkeypatch):
+    from contextlib import nullcontext
     from types import SimpleNamespace
 
     import component_release_host as host
@@ -538,6 +539,7 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
         behavior_verified=False, journal_digest=ex.dep.digest(journal.read_bytes()),
     )
     history = Mock()
+    history._pinned_exit_history.side_effect = lambda *_: nullcontext()
     history.exit_successor_selection.return_value = selected
     history._exit_successor_sealed_evidence.return_value = (
         ex, original, old_root, sealed, kwargs["prior_unit"],
@@ -557,6 +559,7 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
     assert effective["source_commit"] == old_root.name and effective["sealed_successor"] is True
     assert effective["manifest_sha256"] == ex.dep.digest(sealed["COMPONENT_MANIFEST.json"])
     assert root.name == plan["source_commit"] and files and candidate
+    history._pinned_exit_history.assert_called_once_with(tmp_path, tmp_path)
     assert history.exit_successor_selection.call_args.kwargs["observation_only"] is True
     assert selected.behavior_verified is False
     history._exit_successor_sealed_evidence.assert_called_once()

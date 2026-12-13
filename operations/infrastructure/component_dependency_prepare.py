@@ -3329,47 +3329,48 @@ def _exit_successor_inputs(
         # Only an exact, durably selected successor may be a predecessor.
         # Pending behavior is a repair/rollback input, never registry acceptance.
         history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
-        key = plan["prior_successor_request_sha256"]
-        path = state_root / ("exit-successor-" + key + ".jsonl")
-        info = _protected(path)
-        _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
-        body = _read_evidence(path, 1024 * 1024, expected=info)
-        selected = history.exit_successor_selection(
-            sys.modules[__name__], key, body,
-            expected=(plan["baseline_commit"], plan["dependency_digest"]),
-            reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
-            observation_only=True, state_root=state_root,
-        )
-        _need(selected.reviewed_main == plan["prior_successor_main"]
-              and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
-              and selected.plan["prior_binding_request_sha256"]
-              == plan["prior_binding_request_sha256"], "SUCCESSOR_EXIT_PRIOR_LINEAGE")
-        adapter, ancestor, old_root, old_files, prior_unit = (
-            history._exit_successor_sealed_evidence(
-                sys.modules[__name__], dependency, selected, state_root,
-                backup_root, reviewed_main, git_bytes,
+        with history._pinned_exit_history(state_root, backup_root):
+            key = plan["prior_successor_request_sha256"]
+            path = state_root / ("exit-successor-" + key + ".jsonl")
+            info = _protected(path)
+            _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
+            body = _read_evidence(path, 1024 * 1024, expected=info)
+            selected = history.exit_successor_selection(
+                sys.modules[__name__], key, body,
+                expected=(plan["baseline_commit"], plan["dependency_digest"]),
+                reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
+                observation_only=True, state_root=state_root,
             )
-        )
-        marker = old_files["COMPONENT_MANIFEST.json"]
-        _need(old_root.name == plan["baseline_commit"]
-              and dep.digest(marker) == plan["prior_manifest_sha256"]
-              and dep.digest(prior_unit) == plan["prior_unit_sha256"],
-              "SUCCESSOR_EXIT_PRIOR_PINS")
-        lineage_pins = {key: selected.journal_digest}
-        ancestor_selection = getattr(selected, "artifact_selection", None)
-        while ancestor_selection is not None:
-            lineage_pins[ancestor_selection.request_digest] = ancestor_selection.journal_digest
-            ancestor_selection = ancestor_selection.artifact_selection
-        prior_plan = {
-            **ancestor, "source_commit": old_root.name,
-            "selected_lineage_journals": lineage_pins,
-            "source_sha256": json.loads(marker)["source_sha256"],
-            "manifest_sha256": dep.digest(marker), "sealed_successor": True,
-            "original_binding_plan": ancestor.get("original_binding_plan", ancestor),
-            "sealed_files": old_files, "selected_process": selected.process,
-            "selected_journal_sha256": selected.journal_digest,
-            "selected_request_sha256": key, "selected_reviewed_main": selected.reviewed_main,
-        }
+            _need(selected.reviewed_main == plan["prior_successor_main"]
+                  and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
+                  and selected.plan["prior_binding_request_sha256"]
+                  == plan["prior_binding_request_sha256"], "SUCCESSOR_EXIT_PRIOR_LINEAGE")
+            adapter, ancestor, old_root, old_files, prior_unit = (
+                history._exit_successor_sealed_evidence(
+                    sys.modules[__name__], dependency, selected, state_root,
+                    backup_root, reviewed_main, git_bytes,
+                )
+            )
+            marker = old_files["COMPONENT_MANIFEST.json"]
+            _need(old_root.name == plan["baseline_commit"]
+                  and dep.digest(marker) == plan["prior_manifest_sha256"]
+                  and dep.digest(prior_unit) == plan["prior_unit_sha256"],
+                  "SUCCESSOR_EXIT_PRIOR_PINS")
+            lineage_pins = {key: selected.journal_digest}
+            ancestor_selection = getattr(selected, "artifact_selection", None)
+            while ancestor_selection is not None:
+                lineage_pins[ancestor_selection.request_digest] = ancestor_selection.journal_digest
+                ancestor_selection = ancestor_selection.artifact_selection
+            prior_plan = {
+                **ancestor, "source_commit": old_root.name,
+                "selected_lineage_journals": lineage_pins,
+                "source_sha256": json.loads(marker)["source_sha256"],
+                "manifest_sha256": dep.digest(marker), "sealed_successor": True,
+                "original_binding_plan": ancestor.get("original_binding_plan", ancestor),
+                "sealed_files": old_files, "selected_process": selected.process,
+                "selected_journal_sha256": selected.journal_digest,
+                "selected_request_sha256": key, "selected_reviewed_main": selected.reviewed_main,
+            }
         root, files, unit = adapter.successor_source_plan(
             plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=marker, prior_unit=prior_unit, dependency=dependency,
