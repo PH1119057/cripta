@@ -916,9 +916,21 @@ _EXIT_HISTORY_READ: ContextVar[bool] = ContextVar("exit_history_read", default=F
 @contextmanager
 def _pinned_exit_history(state_root: Path, backup_root: Path) -> Iterator[None]:
     """Pin only the existing controller history roots for locked Exit proofs."""
-    from component_release_host import _OBSERVATION_CLOSURE, _observation_layout
+    from component_release_host import _GLOBAL, _OBSERVATION_CLOSURE, _observation_layout
 
-    need(not _OBSERVATION_CLOSURE.get(), "EXIT_HISTORY_SCOPE")
+    if _OBSERVATION_CLOSURE.get():
+        # The read-only dispatcher already holds these exact root fds.
+        # Reuse them without switching closure or opening another context.
+        roots = _INVENTORY_ROOTS.get()
+        need(not _EXIT_HISTORY_READ.get()
+             and tuple(root.path for root in roots) == (state_root, backup_root, _GLOBAL.parent),
+             "EXIT_HISTORY_SCOPE")
+        for root in roots:
+            root.verify_bound()
+        yield
+        for root in roots:
+            root.verify_bound()
+        return
     _, layout = _observation_layout(state_root, backup_root)
     with _pinned_inventory_roots(state_root, backup_root, layout=layout):
         token = _EXIT_HISTORY_READ.set(True)
