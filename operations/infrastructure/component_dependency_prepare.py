@@ -5486,8 +5486,8 @@ def _activate_sealed_successor_locked(
                   and first.get("prior_pid") == receipt_pid and first.get("backup") == str(backup)
                   and retry_of is None and actor_repair is None, "WS_RESUME_ADMISSION")
             git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
-            _need(_reviewed_request_bytes(first["reviewed_main"], dep.digest(raw), git_bytes) == raw,
-                  "WS_RESUME_REQUEST_DRIFT")
+            _need(_reviewed_request_bytes(first["reviewed_main"], dep.digest(raw), git_bytes)
+                  == raw, "WS_RESUME_REQUEST_DRIFT")
 
             def resume_record(phase: str, **kw: object) -> None:
                 try:
