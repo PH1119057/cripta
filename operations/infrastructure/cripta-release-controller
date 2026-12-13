@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,8 @@ from release_controller_gate import (
     FULL_PURPOSE,
     NATIVE_CUTOVER_PURPOSE,
     ReleaseDenied,
+    finish_job_submission,
+    take_job_submission,
     verify_management_release,
 )
 from release_controller_github import (
@@ -40,6 +43,7 @@ from release_controller_github import (
     configured_operation_ledger,
     component_maintenance_advance,
     current_main,
+    published_release_evidence,
     release_evidence,
     safe_payload_hash,
     source_can_fast_forward,
@@ -1059,7 +1063,7 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
     timeout = _run([
         "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "TimeoutStartUSec",
     ])
-    if timeout not in ("1h 15min", "1h 20min", "1h 30min"):
+    if timeout not in ("1h 15min", "1h 20min", "1h 30min", "6h"):
         raise ControllerError("COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED")
     import importlib
 
@@ -1109,6 +1113,160 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
         finally:
             sys.dont_write_bytecode = old_bytecode
             sys.path.remove(str(closure))
+
+
+def _legacy_job_fence(operations: OperationLedger) -> None:
+    """No legacy fallback while a previously admitted job remains unresolved."""
+    with operations._transaction() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                            "AND name='release_jobs'").fetchone()
+        if exists and db.execute(
+            "SELECT 1 FROM release_jobs WHERE state NOT IN "
+            "('COMPLETE','ROLLED_BACK','STOPPED') LIMIT 1",
+        ).fetchone():
+            raise ControllerError("RELEASE_JOB_RECONCILE_REQUIRED")
+
+
+def _load_reviewed_job(target: str, target_tree: str) -> Any:
+    name = "component_release_job"
+    path = "operations/infrastructure/" + name + ".py"
+    if (name in sys.modules or _git("rev-parse", target + "^{tree}") != target_tree
+            or not re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(path),
+                                _git("ls-tree", target, "--", path))):
+        raise ControllerError("RELEASE_JOB_MODULE_IDENTITY")
+    raw = _component_git_bytes("show", target + ":" + path)
+    if not 0 < len(raw) <= 1024 * 1024:
+        raise ControllerError("RELEASE_JOB_MODULE_BOUNDS")
+    origin = "<reviewed:" + target + ":" + path + ">"
+    module = types.ModuleType(name)
+    module.__file__ = origin
+    sys.modules[name] = module
+    try:
+        exec(compile(raw, origin, "exec"), module.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
+                     *, target: str, target_tree: str) -> None:
+    """One isolated fixed management closure per step.
+
+    The parent owns the authenticated job fence; adapters own the existing
+    release lock and journal. Fork isolates the fixed lazy module imports
+    between steps, with no new executable path or caller-selected argv.
+    No SQLite transaction is open across fork.
+    """
+    import importlib
+
+    def source_check() -> None:
+        _check_pinned_component_source(target, target_tree)
+
+    def published(item: Any) -> bytes:
+        return job.read_published_preparation(item, git_bytes=_component_git_bytes)
+
+    def run() -> None:
+        state, records = ledger.snapshot(plan)
+        if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
+            raise ControllerError("RELEASE_JOB_STEP_DRIFT")
+        raw = ledger.next_request(plan, published_preparation=published)
+        if raw is None:
+            raise ControllerError("RELEASE_JOB_STEP_MISSING")
+        selection = json.loads(raw)
+        parent = _component_work_parent(selection)
+        with tempfile.TemporaryDirectory(prefix="component-verified-", dir=parent) as tmp:
+            closure = Path(tmp)
+            info = closure.lstat()
+            if (closure.resolve() != closure or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != 0 or info.st_gid != 0
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ControllerError("RELEASE_JOB_CLOSURE_IDENTITY")
+            for name in _COMPONENT_MODULES:
+                path = "operations/infrastructure/" + name
+                if not re.fullmatch(r"100644 blob [0-9a-f]{40}\t" + re.escape(path),
+                                    _git("ls-tree", target, "--", path)):
+                    raise ControllerError("RELEASE_JOB_MODULE_IDENTITY")
+                data = _component_git_bytes("show", target + ":" + path)
+                if not 0 < len(data) <= 1024 * 1024:
+                    raise ControllerError("RELEASE_JOB_MODULE_BOUNDS")
+                compile(data, name, "exec")
+                file = closure / name
+                with file.open("xb") as handle:
+                    handle.write(data)
+                file.chmod(0o400)
+            sys.path.insert(0, str(closure))
+            sys.dont_write_bytecode = True
+            host = importlib.import_module("component_release_host")
+            if Path(host.__file__).resolve() != closure / "component_release_host.py":
+                raise ControllerError("RELEASE_JOB_HOST_IMPORT_DRIFT")
+            args = dict(reviewed_main=target, git_bytes=_component_git_bytes,
+                        source_check=source_check, state_root=CONTROLLER_STATE,
+                        backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK)
+            if step.operation == "PREPARE":
+                host.run_job_preparation(plan, ledger, published_preparation=published, **args)
+            elif step.operation in ("OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW"):
+                host.run_job_observation(plan, ledger, **args)
+            elif step.operation == "ACTIVATE":
+                host.run_job_activation(plan, ledger, **args)
+            else:
+                raise ControllerError("RELEASE_JOB_STEP_SCOPE")
+            sys.path.remove(str(closure))
+
+    sys.stdout.flush()
+    sys.stderr.flush()
+    child = os.fork()
+    if child == 0:
+        try:
+            run()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except BaseException as exc:
+            print("RELEASE_JOB_WORKER=BLOCKED reason=" + str(exc)[:1000],
+                  file=sys.stderr, flush=True)
+            os._exit(20)
+        os._exit(0)
+    pid, status = os.waitpid(child, 0)
+    if pid != child or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+        raise ControllerError("RELEASE_JOB_WORKER_OUTCOME_UNPROVEN")
+
+
+def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
+                      operations: OperationLedger) -> str:
+    """Authenticated one-job admission and execution on the permanent unit."""
+    if _source_state() != (target, True) or current_main() != (target, target_tree):
+        raise ControllerError("RELEASE_JOB_SOURCE_MOVED")
+    job = _load_reviewed_job(target, target_tree)
+    ledger = job.ReleaseJobLedger(operations)
+    known = ledger.known(key)
+    plan, _ = job.admit_verified_job(
+        raw, authenticated_sha256=key, reviewed_main=target, reviewed_tree=target_tree,
+        git_bytes=_component_git_bytes, verify_publication=published_release_evidence,
+        current_main=current_main, registered_components=job.REGISTERED_COMPONENTS, ledger=ledger,
+    )
+    if known:
+        # An identical submission is a status request, not resume authority.
+        return str(ledger.snapshot(plan)[0])
+    families = _run([
+        "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "RestrictAddressFamilies",
+    ])
+    if set(families.split()) != {"AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"}:
+        raise ControllerError("RELEASE_JOB_SOCKET_SANDBOX_UNVERIFIED")
+    # Preserve existing acceptance/rollback windows. The multi-step rail
+    # must not start with the old single-component 90-minute unit budget.
+    timeout = _run([
+        "/usr/bin/systemctl", "show", SERVICE, "--value", "-p", "TimeoutStartUSec",
+    ])
+    if timeout != "6h":
+        raise ControllerError("RELEASE_JOB_AGGREGATE_DEADLINE_UNVERIFIED")
+
+    def check() -> None:
+        _check_pinned_component_source(target, target_tree)
+
+    def execute(ordinal: int, step: Any) -> None:
+        _job_step_worker(job, plan, ledger, ordinal, step, target=target, target_tree=target_tree)
+
+    return str(job.execute_admitted_job(plan, ledger, execute_step=execute, source_check=check))
 
 
 def _reviewed_github_read_retry() -> ReviewedGitHubReadRetry | None:
@@ -1169,6 +1327,9 @@ def main() -> int:
     ledger = OperationLedger(CONTROLLER_STATE / "operations.sqlite3")
     configure_operation_ledger(ledger)
     try:
+        submission = take_job_submission(CONTROLLER_STATE)
+        if submission is None:
+            _legacy_job_fence(ledger)
         source_head, source_clean = _source_state()
         ledger.set_reviewed_github_retry(_reviewed_github_read_retry())
 
@@ -1201,6 +1362,21 @@ def main() -> int:
         # This is only source-mirror fast-forward, never runtime deployment.
         if source_head != remote_main:
             _sync_source(remote_main)
+        # Authenticated operational jobs never fall back to the Git selector
+        # or to any global release, including on an unknown/rolled-back result.
+        if submission is not None:
+            purpose = "AUTHENTICATED_COMPONENT_JOB"
+            raw, key = submission
+            status = _run_reviewed_job(raw, key, target=remote_main, target_tree=remote_tree,
+                                       operations=ledger)
+            _audit("RELEASE_JOB_" + status, job_id=key, target=remote_main)
+            print("RELEASE_CONTROLLER=RELEASE_JOB_" + status)
+            print("RELEASE_JOB_ID=" + key)
+            print("LEGACY_GLOBAL_RUNTIME_NOT_DEPLOYED=YES")
+            print("OWNER_ARM=UNCHANGED")
+            if status in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
+                finish_job_submission(CONTROLLER_STATE, key)
+            return 0 if status == "COMPLETE" else 20
         # Dispatch the explicitly selected component before inspecting the
         # unrelated legacy global runtime/tooling and Dashboard baselines.
         component_result = _run_reviewed_component(remote_main, remote_tree)

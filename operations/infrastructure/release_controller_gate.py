@@ -235,7 +235,16 @@ def _job_root(root):
     _job_need(root.resolve() == root and stat.S_ISDIR(info.st_mode)
               and info.st_uid == info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o700,
               "JOB_SUBMISSION_STATE_ROOT")
-    return os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        actual = os.fstat(fd)
+        _job_need((actual.st_dev, actual.st_ino, actual.st_mode, actual.st_uid, actual.st_gid)
+                  == (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid),
+                  "JOB_SUBMISSION_STATE_ROOT_DRIFT")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _job_exists(parent, name):
@@ -337,14 +346,15 @@ def _submit_job(token):
                 env=_JOB_ENV, capture_output=True, text=True, timeout=15, check=True,
             )
             fields = dict(line.split("=", 1) for line in check.stdout.splitlines() if "=" in line)
-            _job_need(fields == {"ActiveState": "inactive", "MainPID": "0",
-                                 "Job": "", "SubState": "dead"}
-                      or fields == {"ActiveState": "failed", "MainPID": "0",
-                                    "Job": "", "SubState": "failed"}, "JOB_SUBMISSION_UNIT_BUSY")
+            _job_need(set(fields) == {"ActiveState", "MainPID", "Job", "SubState"}
+                      and fields["MainPID"] == "0" and fields["Job"] in ("", "0")
+                      and (fields["ActiveState"], fields["SubState"]) in (
+                          ("inactive", "dead"), ("failed", "failed"),
+                      ), "JOB_SUBMISSION_UNIT_BUSY")
             _job_write(parent, _JOB_PENDING, data)
             result = subprocess.run(
                 ["/usr/bin/systemctl", "start", _JOB_UNIT], env=_JOB_ENV,
-                timeout=5500, check=False,
+                timeout=21700, check=False,
             )
             _job_need(not _job_exists(parent, _JOB_PENDING)
                       and not _job_exists(parent, _JOB_CLAIMED), "JOB_SUBMISSION_OUTCOME_UNPROVEN")
