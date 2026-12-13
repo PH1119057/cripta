@@ -1742,9 +1742,9 @@ def test_exit_history_scoped_reads_preserve_strict_chain(exit_history_roots):
             host._read_evidence(marker, 7)
         with pytest.raises(RuntimeError, match="PROTECTED_PATH"):
             module._protected_chain(backup.parent)
-        with pytest.raises(RuntimeError, match="ANCHOR_CONTEXT_REENTRY"):
-            with module._pinned_exit_history(state, backup):
-                pytest.fail("nested scope")
+        with (pytest.raises(RuntimeError, match="ANCHOR_CONTEXT_REENTRY"),
+              module._pinned_exit_history(state, backup)):
+            pytest.fail("nested scope")
         link = backup / "link.json"
         link.symlink_to(marker)
         with pytest.raises((OSError, RuntimeError)):
