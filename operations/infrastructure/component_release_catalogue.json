@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "artifacts": [
+    {
+      "status": "APPROVED",
+      "artifact": {
+        "publication": "1811a29dbc4dc19e944ab5c0871d421174ef3de1",
+        "prepare_request_sha256": "f51234355a5873979669fee561b1715e8a826409a3480523d751851a25d6240c",
+        "component": "ENTRY_OBSERVER",
+        "source_commit": "0d9c1fdc7af01bc9ad1cb7ec9ef0653e56431c34",
+        "baseline_commit": "77f040ed64302ef40a77fe15a46b860b80b0466c",
+        "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+        "prior_manifest_sha256": "bad8793293cf42859d5596edee233fab735e63d21bca050bd0ff6ddb3e50feea"
+      }
+    },
+    {
+      "status": "APPROVED",
+      "artifact": {
+        "publication": "f16054bf9870e2346c2564466260ffede7132cd5",
+        "prepare_request_sha256": "3bdafb8e02d51f3c841f42d5163499bb4306be11eadb273e0c1d37a25f4ed878",
+        "component": "GATEWAY",
+        "source_commit": "aab0fa1bdf0adfa1d12c6c8b882045ce7508dfcb",
+        "baseline_commit": "1e032a3c050a6757df4f2e3ace714c47b5289c0a",
+        "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+        "prior_manifest_sha256": "c0b21ac42d2bf28b8d57e110c1c0ffb2608b2281407e179087318fa4c7279d91"
+      }
+    }
+  ]
+}

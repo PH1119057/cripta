@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Mapping
 if TYPE_CHECKING:
     import sqlite3
 
-    from release_controller_github import OperationLedger
+    from release_controller_github import OperationLedger, PublishedReleaseEvidence
 
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -26,6 +26,8 @@ _MAX_REQUEST = 4096
 _MAX_ARTIFACTS = 23
 _PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY"})
 _PREINITIAL_OWNERS = ("ENTRY_OBSERVER", "GATEWAY")
+_CATALOGUE_PATH = "operations/infrastructure/component_release_catalogue.json"
+_PREPARATION_PATH = "operations/infrastructure/component_release_request.json"
 
 
 class JobDenied(ValueError):
@@ -137,6 +139,99 @@ class PublishedArtifact:
         return digest(canonical(self.identity()))
 
 
+def _reviewed_blob(git_bytes: Callable[..., bytes], commit: str, path: str,
+                   maximum: int) -> bytes:
+    require(_hex(commit, _SHA) and path in (_CATALOGUE_PATH, _PREPARATION_PATH),
+            "RELEASE_CATALOGUE_SOURCE")
+    listing = git_bytes("ls-tree", commit, "--", path)
+    require(re.fullmatch(rb"100644 blob [0-9a-f]{40}\t" + re.escape(path.encode())
+                         + rb"\n?", listing) is not None, "RELEASE_CATALOGUE_BLOB")
+    raw = git_bytes("show", commit + ":" + path)
+    require(isinstance(raw, bytes) and 0 < len(raw) <= maximum,
+            "RELEASE_CATALOGUE_BOUNDS")
+    return raw
+
+
+def _check_publication(evidence: PublishedReleaseEvidence, *, publication: str,
+                       main: str, tree: str, git_bytes: Callable[..., bytes]) -> None:
+    require(evidence.publication_commit == publication
+            and evidence.reviewed_main == main and evidence.reviewed_main_tree == tree
+            and _hex(evidence.publication_tree, _SHA)
+            and git_bytes("rev-parse", publication + "^{tree}").strip()
+            == evidence.publication_tree.encode("ascii")
+            and (publication != main or evidence.publication_tree == tree)
+            and evidence.required_checks.get("scope") == "success"
+            and evidence.required_checks.get("quality") == "success"
+            and all(value == "success" for value in evidence.required_checks.values())
+            and type(evidence.main_quality_run_id) is int and evidence.main_quality_run_id > 0,
+            "RELEASE_CATALOGUE_PUBLICATION")
+
+
+def read_published_preparation(item: PublishedArtifact, *,
+                               git_bytes: Callable[..., bytes]) -> bytes:
+    """Read exact immutable reviewed preparation, not today's selector."""
+    raw = _reviewed_blob(git_bytes, item.publication, _PREPARATION_PATH, _MAX_REQUEST)
+    row = _read(raw)
+    require(type(row.get("schema_version")) is int and row["schema_version"] == 6
+            and row.get("operation") == "PREPARE_SEALED_SUCCESSOR"
+            and digest(raw) == item.prepare_request_sha256
+            and all(row.get(name) == getattr(item, name) for name in (
+                "component", "source_commit", "baseline_commit",
+                "dependency_digest", "prior_manifest_sha256",
+            )), "RELEASE_CATALOGUE_PREPARATION")
+    return raw
+
+
+def verified_catalogue(
+    intent: ReleaseIntent, *, reviewed_main: str, reviewed_tree: str,
+    git_bytes: Callable[..., bytes],
+    verify_publication: Callable[[str], PublishedReleaseEvidence],
+    current_main: Callable[[], tuple[str, str]],
+) -> dict[str, PublishedArtifact]:
+    """Resolve selected references solely from a reviewed, revocable catalogue.
+
+    The controller supplies the trusted GitHub and Git readers. The caller
+    never supplies commit/path or publication evidence. Host adapter admission
+    still verifies the full executable, dependency, ABI and physical baseline.
+    """
+    require(_hex(reviewed_main, _SHA) and _hex(reviewed_tree, _SHA)
+            and current_main() == (reviewed_main, reviewed_tree),
+            "RELEASE_CATALOGUE_MAIN")
+    _check_publication(verify_publication(reviewed_main), publication=reviewed_main,
+                       main=reviewed_main, tree=reviewed_tree, git_bytes=git_bytes)
+    raw = _reviewed_blob(git_bytes, reviewed_main, _CATALOGUE_PATH, 64 * 1024)
+    try:
+        catalogue = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (ValueError, UnicodeError) as exc:
+        raise JobDenied("RELEASE_CATALOGUE_JSON") from exc
+    require(isinstance(catalogue, dict) and set(catalogue) == {"schema_version", "artifacts"}
+            and type(catalogue["schema_version"]) is int and catalogue["schema_version"] == 1
+            and isinstance(catalogue["artifacts"], list)
+            and 0 < len(catalogue["artifacts"]) <= 128, "RELEASE_CATALOGUE_FIELDS")
+    entries: dict[str, tuple[PublishedArtifact, str]] = {}
+    fields = {"publication", "prepare_request_sha256", "component", "source_commit",
+              "baseline_commit", "dependency_digest", "prior_manifest_sha256"}
+    for entry in catalogue["artifacts"]:
+        require(isinstance(entry, dict) and set(entry) == {"artifact", "status"}
+                and entry["status"] in ("APPROVED", "REVOKED")
+                and isinstance(entry["artifact"], dict) and set(entry["artifact"]) == fields,
+                "RELEASE_CATALOGUE_ENTRY")
+        item = PublishedArtifact(**entry["artifact"])
+        require(item.reference not in entries, "RELEASE_CATALOGUE_DUPLICATE")
+        entries[item.reference] = (item, entry["status"])
+    selected = {}
+    for ref in intent.artifacts:
+        require(ref in entries, "RELEASE_ARTIFACT_NOT_PUBLISHED")
+        item, status = entries[ref]
+        require(status == "APPROVED", "RELEASE_ARTIFACT_REVOKED")
+        _check_publication(verify_publication(item.publication), publication=item.publication,
+                           main=reviewed_main, tree=reviewed_tree, git_bytes=git_bytes)
+        read_published_preparation(item, git_bytes=git_bytes)
+        selected[ref] = item
+    require(current_main() == (reviewed_main, reviewed_tree), "RELEASE_CATALOGUE_MAIN_MOVED")
+    return selected
+
+
 @dataclass(frozen=True, slots=True)
 class JobStep:
     operation: str
@@ -218,6 +313,28 @@ def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArti
         assert last is not None
         steps.append(JobStep("OBSERVE_FULL_SHADOW", None, None, (last,)))
     return JobPlan(intent, tuple(selected), tuple(steps))
+
+
+def admit_verified_job(
+    raw: bytes, *, authenticated_sha256: str, reviewed_main: str, reviewed_tree: str,
+    git_bytes: Callable[..., bytes],
+    verify_publication: Callable[[str], PublishedReleaseEvidence],
+    current_main: Callable[[], tuple[str, str]],
+    registered_components: frozenset[str], ledger: ReleaseJobLedger,
+) -> tuple[JobPlan, str]:
+    """Internal admission after authenticated transport; no invocation authority.
+
+    The transport must independently supply the authenticated digest and
+    establish the job-wide fence. This function must not be exposed as a
+    caller-supplied digest + payload endpoint.
+    """
+    intent = parse_intent(raw, authenticated_sha256=authenticated_sha256)
+    catalogue = verified_catalogue(
+        intent, reviewed_main=reviewed_main, reviewed_tree=reviewed_tree,
+        git_bytes=git_bytes, verify_publication=verify_publication, current_main=current_main,
+    )
+    plan = compile_plan(intent, catalogue=catalogue, registered_components=registered_components)
+    return plan, ledger.admit(plan)
 
 
 def classify_adapter_result(step: JobStep, result: str, *,

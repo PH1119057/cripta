@@ -364,3 +364,59 @@ def test_repeat_mutating_request_still_blocked_across_jobs(operations):
     with pytest.raises(job.JobDenied, match="REQUEST_ALREADY_JOURNALED"):
         ledger.claim(second, reviewed_main="a" * 40, raw=raw)
     assert ledger.snapshot(second) == ("ADMITTED", ())
+
+
+def test_verified_catalogue_and_admission_bind_historical_review(operations):
+    from types import SimpleNamespace
+
+    item, prepared = package("EXIT")
+    main, tree, prior_tree = "7" * 40, "8" * 40, "9" * 40
+    entry = {"status": "APPROVED", "artifact": item.identity()}
+    content = {"schema_version": 1, "artifacts": [entry]}
+    req = job.canonical({"schema_version": 1, "purpose": "PREPARE_COMPONENTS",
+                         "artifacts": [item.reference]})
+    calls = []
+
+    def github(commit):
+        calls.append(commit)
+        return SimpleNamespace(
+            publication_commit=commit, publication_tree=tree if commit == main else prior_tree,
+            reviewed_main=main, reviewed_main_tree=tree,
+            required_checks={"scope": "success", "quality": "success"}, main_quality_run_id=1,
+        )
+
+    def git(*args):
+        if args[0] == "ls-tree":
+            return ("100644 blob " + "b" * 40 + "\t" + args[-1] + "\n").encode()
+        if args == ("show", main + ":" + job._CATALOGUE_PATH):
+            return job.canonical(content)
+        if args == ("show", item.publication + ":" + job._PREPARATION_PATH):
+            return prepared
+        if args[0] == "rev-parse":
+            return (tree if args[1] == main + "^{tree}" else prior_tree).encode()
+        raise AssertionError(args)
+
+    ledger = job.ReleaseJobLedger(operations)
+    args = dict(authenticated_sha256=job.digest(req), reviewed_main=main, reviewed_tree=tree,
+                git_bytes=git, verify_publication=github, current_main=lambda: (main, tree),
+                registered_components=OWNERS, ledger=ledger)
+    entry["status"] = "REVOKED"
+    with pytest.raises(job.JobDenied, match="ARTIFACT_REVOKED"):
+        job.admit_verified_job(req, **args)
+    entry["status"] = "APPROVED"
+    with pytest.raises(job.JobDenied, match="INVOCATION_DIGEST"):
+        job.admit_verified_job(req, **{**args, "authenticated_sha256": "0" * 64})
+    calls.clear()
+    admitted, status = job.admit_verified_job(req, **args)
+    assert status == "ADMITTED"
+    assert calls == [main, item.publication]
+    assert admitted.artifacts == (item,)
+    assert ledger.next_request(
+        admitted, published_preparation=lambda a: job.read_published_preparation(a, git_bytes=git),
+    ) == prepared
+    changed = json.loads(prepared)
+    changed["source_commit"] = "6" * 40
+    prepared = job.canonical(changed)
+    with pytest.raises(job.JobDenied, match="CATALOGUE_PREPARATION"):
+        job.admit_verified_job(req, **args)
+    assert ledger.snapshot(admitted) == ("ADMITTED", ())
