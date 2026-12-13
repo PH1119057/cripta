@@ -4345,6 +4345,7 @@ def test_exit_activation_crash_reconciliation_uses_saved_neighbors(tmp_path, mon
     if not boot.exists():
         pytest.skip("Linux boot identity")
     raw, prepared = b"activation", b"preparation"
+    monkeypatch.setattr(stage, "_successor_request", lambda _: {})
     old, root = tmp_path / ("a" * 40), tmp_path / ("b" * 40)
     dependency = tmp_path / ("c" * 64)
     prior, candidate = b"prior", b"candidate"

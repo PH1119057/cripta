@@ -127,7 +127,7 @@ def test_consumer_records_exact_p90_result_before_any_ordinary_dispatch():
     )
     body = ast.get_source_segment(code, func)
     assert body is not None
-    assert body.index("run_p90_exit_once(connection, now=current)") < body.index(
+    assert body.index("run_p90_exit_once(connection, now=current, **source_args)") < body.index(
         "audit_firstfill_exit_result("
     ) < body.index("materialize_once(")
 

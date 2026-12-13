@@ -597,9 +597,13 @@ def test_preinitial_market_request_is_exit_only_and_pinned_to_manifest():
     assert stage._successor_request(ex.dep.canonical(request)) == request
     _, files, _ = ex.successor_source_plan(request, effective, **kwargs)
     proof = json.loads(files["COMPONENT_MANIFEST.json"])["preinitial_market"]
-    assert proof == {**{key.removeprefix("preinitial_market_"): value
-                         for key, value in pins.items()},
-                     "catalogue_sha256": ex.dep.digest(catalogue)}
+    assert proof == {
+        "observation_sha256": pins["preinitial_market_observation_sha256"],
+        "market_source_commit": pins["preinitial_market_source_commit"],
+        "market_artifact_digest": pins["preinitial_market_artifact_digest"],
+        "market_dependency_digest": pins["preinitial_market_dependency_digest"],
+        "catalogue_sha256": ex.dep.digest(catalogue),
+    }
     for fault in ({**request, "component": "GATEWAY"},
                   {k: v for k, v in request.items() if k not in (
                       "preinitial_market_source_commit",

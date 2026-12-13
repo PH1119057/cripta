@@ -148,7 +148,7 @@ def test_actual_entry_handler_finishes_initial_protection_without_exit_decision(
     consumer = Path("operations/connectivity/universal_exit_consumer.py").read_text(
         encoding="utf-8",
     )
-    assert "run_p90_exit_once(connection, now=current)" in consumer
+    assert "run_p90_exit_once(connection, now=current, **source_args)" in consumer
     owner = Path("operations/connectivity/p90_real_independent_exit.py").read_text(
         encoding="utf-8",
     )
