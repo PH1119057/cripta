@@ -2671,6 +2671,9 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
     _need(not mode or (row.get("component") == "ENTRY_OBSERVER"
                        and row["observer_successor_mode"] == "RUNNING"),
           "SUCCESSOR_OBSERVER_MODE")
+    if isinstance(row, dict) and "preparation_nonce" in row:
+        _need(row.get("component") == "GATEWAY", "SUCCESSOR_PREPARATION_NONCE_SCOPE")
+        fields["preparation_nonce"] = 64
     _need(len(raw) <= 4096 and isinstance(row, dict)
           and set(row) == {"schema_version", "operation", "component", *fields, *mode}
           and type(row["schema_version"]) is int and row["schema_version"] == 6

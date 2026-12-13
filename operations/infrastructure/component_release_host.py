@@ -2665,7 +2665,9 @@ def run_component_release(
         if value.get("operation") in ("INSTALL_COMPONENT_REGISTRY_SCHEMA",
                                       "ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
                                       "INSTALL_R06_DIRECTED_SCHEMA",
-                                      "ROLLBACK_R06_DIRECTED_SCHEMA"):
+                                      "ROLLBACK_R06_DIRECTED_SCHEMA",
+                                      "INSTALL_R06_PREINITIAL_SCHEMA",
+                                      "ROLLBACK_R06_PREINITIAL_SCHEMA"):
             _need(registry_evidence is None and compatibility_check is None
                   and observer_admission is None, "REGISTRY_SCHEMA_OPERATION_SCOPE")
             name = "component_registry_schema"

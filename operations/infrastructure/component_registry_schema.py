@@ -334,6 +334,12 @@ def _terminal(phase: str) -> str:
 R06_FORWARD = "operations/sql/20261211_r06_directed_cursor_transfer.sql"
 R06_REVERSE = "operations/sql/rollback/20261211_r06_directed_cursor_transfer.sql"
 R06_OPERATIONS = frozenset({"INSTALL_R06_DIRECTED_SCHEMA", "ROLLBACK_R06_DIRECTED_SCHEMA"})
+R06_PREINITIAL_FORWARD = "operations/sql/20261213_r06_preinitial_cursor_transfer.sql"
+R06_PREINITIAL_REVERSE = "operations/sql/rollback/20261213_r06_preinitial_cursor_transfer.sql"
+R06_PREINITIAL_OPERATIONS = frozenset({
+    "INSTALL_R06_PREINITIAL_SCHEMA", "ROLLBACK_R06_PREINITIAL_SCHEMA",
+})
+_R06_PREINITIAL_STEM = "r06-preinitial-schema-v1"
 _R06_TABLE = "strategy_entry.p90_r06_directed_cursor_transfers"
 _R06_STEM = "r06-directed-schema-v1"
 _R06_LOCK = "LOCK TABLE " + _R06_TABLE + " IN ACCESS EXCLUSIVE MODE;\n"
@@ -411,41 +417,75 @@ R06_READ = ("SELECT jsonb_build_object('catalog',catalog,'catalog_sha256',"
             + _FINANCIAL + ",'parents'," + _R06_PARENTS + ") FROM (" + R06_CATALOG + ") q;\n")
 
 
+# Fixed second additive audit profile, never a caller-provided relation name.
+def _preinitial_sql(sql: str) -> str:
+    return sql.replace("p90_r06_directed_cursor_transfers",
+                       "p90_r06_preinitial_cursor_transfers").replace(
+                           "R06_DIRECTED_SCHEMA_", "R06_PREINITIAL_SCHEMA_")
+
+
+R06_PREINITIAL_CATALOG = _preinitial_sql(R06_CATALOG)
+R06_PREINITIAL_CATALOG_DIGEST = _preinitial_sql(R06_CATALOG_DIGEST)
+_R06_PREINITIAL_LOCK = _preinitial_sql(_R06_LOCK)
+_R06_PREINITIAL_ABSENT = _preinitial_sql(_R06_ABSENT)
+_R06_PREINITIAL_EMPTY = _preinitial_sql(_R06_EMPTY)
+_R06_DIRECTED_PRESERVE = (
+    "jsonb_build_object('catalog',(" + R06_CATALOG_DIGEST + "),"
+    "'rows',(SELECT encode(sha256(convert_to(coalesce(jsonb_agg(to_jsonb(d) "
+    "ORDER BY request_sha256,direction)::text,'[]'),'UTF8')),'hex') FROM "
+    + _R06_TABLE + " d))"
+)
+R06_PREINITIAL_READ = ("SELECT jsonb_build_object('catalog',catalog,'catalog_sha256',"
+    "encode(sha256(convert_to(catalog::text,'UTF8')),'hex'),'financial',"
+    + _FINANCIAL + ",'parents'," + _R06_PARENTS + ",'directed_audit',"
+    + _R06_DIRECTED_PRESERVE + ") FROM (" + R06_PREINITIAL_CATALOG + ") q;\n")
+
+
 def _r06_parse(raw: bytes) -> dict[str, Any]:
     need(0 < len(raw) <= 4096, "R06_REQUEST_BOUNDS")
     row = json.loads(raw)
     need(isinstance(row, dict) and isinstance(row.get("operation"), str)
-         and row["operation"] in R06_OPERATIONS, "R06_OPERATION")
+         and row["operation"] in R06_OPERATIONS | R06_PREINITIAL_OPERATIONS, "R06_OPERATION")
     # Apply the same strict request field/type/hash validation; preserve the
     # real operation in the returned plan and its independently pinned bytes.
     parse(canonical({**row, "operation": "INSTALL_COMPONENT_REGISTRY_SCHEMA"}))
     return row
 
 
-def r06_program(source: bytes, expected: str, *, reverse: bool, production: bool) -> bytes:
+def r06_program(source: bytes, expected: str, *, reverse: bool, production: bool,
+                preinitial: bool = False) -> bytes:
     need(_hex(expected), "R06_CATALOG_DIGEST")
     exact = ("DO $r06_catalog$ BEGIN IF (" + R06_CATALOG_DIGEST + ") IS DISTINCT FROM '"
              + expected + "' THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_CATALOG_DRIFT'; "
              "END IF; END $r06_catalog$;\n")
-    pre, post = (_R06_LOCK + exact + _R06_EMPTY, _R06_ABSENT) if reverse else (
-        _R06_ABSENT, exact + _R06_EMPTY,
-    )
+    lock, empty, absent = _R06_LOCK, _R06_EMPTY, _R06_ABSENT
+    if preinitial:
+        exact = _preinitial_sql(exact)
+        lock, empty, absent = _R06_PREINITIAL_LOCK, _R06_PREINITIAL_EMPTY, _R06_PREINITIAL_ABSENT
+    pre, post = (lock + exact + empty, absent) if reverse else (absent, exact + empty)
     return ("BEGIN;\n" + _SETUP + (_PRODUCTION if production else "")
             + pre + _body(source) + post + "COMMIT;\n").encode("utf-8")
 
 
-def _r06_snapshot(adapter: Any, expected: str) -> dict[str, Any]:
+def _r06_snapshot(adapter: Any, expected: str, *, preinitial: bool = False) -> dict[str, Any]:
     need(_hex(expected), "R06_CATALOG_DIGEST")
     empty = ("DO $r06_if_exact$ BEGIN IF (" + R06_CATALOG_DIGEST + ") = '"
              + expected + "' THEN IF EXISTS (SELECT 1 FROM " + _R06_TABLE
              + ") THEN RAISE EXCEPTION 'R06_DIRECTED_SCHEMA_NOT_EMPTY'; "
              "END IF; END IF; END $r06_if_exact$;\n")
+    read = R06_READ
+    if preinitial:
+        empty, read = _preinitial_sql(empty), R06_PREINITIAL_READ
     raw = _psql(("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n" + _SETUP
-                 + _PRODUCTION + empty + R06_READ + "COMMIT;\n").encode("utf-8"), adapter)
+                 + _PRODUCTION + empty + read + "COMMIT;\n").encode("utf-8"), adapter)
     row = json.loads(raw)
     need(isinstance(row, dict) and _hex(row.get("catalog_sha256"))
          and isinstance(row.get("catalog"), dict) and isinstance(row.get("financial"), dict)
          and isinstance(row.get("parents"), list) and len(row["parents"]) == 2, "R06_READBACK")
+    if preinitial:
+        audit = row.get("directed_audit")
+        need(isinstance(audit, dict) and set(audit) == {"catalog", "rows"}
+             and all(_hex(v) for v in audit.values()), "R06_PREINITIAL_DIRECTED_AUDIT")
     return row
 
 
@@ -458,15 +498,17 @@ def _r06_absent(row: dict[str, Any]) -> bool:
 
 
 def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str,
-                        git_bytes: Any) -> tuple[bytes, bytes]:
-    forward, reverse = (git_bytes("show", reviewed_main + ":" + p)
-                        for p in (R06_FORWARD, R06_REVERSE))
+                        git_bytes: Any, *, preinitial: bool = False) -> tuple[bytes, bytes]:
+    paths = (R06_PREINITIAL_FORWARD, R06_PREINITIAL_REVERSE) if preinitial else (
+        R06_FORWARD, R06_REVERSE,
+    )
+    forward, reverse = (git_bytes("show", reviewed_main + ":" + p) for p in paths)
     need(digest(forward) == plan["forward_sha256"] and digest(reverse) == plan["reverse_sha256"],
          "R06_SQL_SOURCE_DRIFT")
     candidate = plan["rehearsal_commit"]
     git_bytes("merge-base", "--is-ancestor", candidate, reviewed_main)
-    for path in (R06_FORWARD, R06_REVERSE, MODULE, REHEARSAL,
-                 "tests/test_component_registry_schema.py"):
+    for path in (*paths, MODULE, REHEARSAL, "tests/test_component_registry_schema.py",
+                 *((R06_FORWARD, R06_REVERSE) if preinitial else ())):
         need(git_bytes("show", candidate + ":" + path)
              == git_bytes("show", reviewed_main + ":" + path), "R06_REHEARSAL_SOURCE_DRIFT")
     receipt = Path("/data/cripta/research/testenvs/p90_causal_pg16/runs") / (
@@ -478,21 +520,36 @@ def _r06_reviewed_bytes(plan: dict[str, Any], reviewed_main: str,
          and not info.st_mode & 0o022, "R06_REHEARSAL_RECEIPT_PATH")
     raw = receipt.read_bytes()
     need(digest(raw) == plan["rehearsal_sha256"], "R06_REHEARSAL_RECEIPT_DIGEST")
+    profile = "r06_preinitial_schema" if preinitial else "r06_schema"
     row = json.loads(raw)
     need(row.get("candidate_commit") == candidate and row.get("state") == "PASS"
          and row.get("cluster_stopped") is True and row.get("production_database") is False
          and row.get("exchange_mutation") is False and row.get("candidate_archive") is True
-         and row.get("r06_schema_roundtrip") == "PASS"
-         and row.get("r06_schema_negative_cases") == "PASS"
-         and row.get("r06_schema_preservation") == "PASS"
-         and row.get("r06_schema_controller_tests") == "9/9 PASS"
-         and row.get("r06_schema_catalog_sha256") == plan["catalog_sha256"],
+         and row.get(profile + "_roundtrip") == "PASS"
+         and row.get(profile + "_negative_cases") == "PASS"
+         and row.get(profile + "_preservation") == "PASS"
+         and row.get(profile + "_controller_tests") == ("10/10 PASS" if preinitial else "9/9 PASS")
+         and row.get(profile + "_catalog_sha256") == plan["catalog_sha256"],
          "R06_REHEARSAL_RECEIPT_STATE")
     return forward, reverse
 
 
+def _preinitial_snapshot(adapter: Any, expected: str) -> dict[str, Any]:
+    return _r06_snapshot(adapter, expected, preinitial=True)
+
+
+def _preinitial_reviewed_bytes(plan: dict[str, Any], reviewed_main: str,
+                               git_bytes: Any) -> tuple[bytes, bytes]:
+    return _r06_reviewed_bytes(plan, reviewed_main, git_bytes, preinitial=True)
+
+
+def preinitial_program(source: bytes, expected: str, *, reverse: bool, production: bool) -> bytes:
+    return r06_program(source, expected, reverse=reverse, production=production, preinitial=True)
+
+
 def _preservation(row: dict[str, Any], r06: bool) -> dict[str, Any]:
-    return {"financial": row["financial"], **({"parents": row["parents"]} if r06 else {})}
+    return {"financial": row["financial"], **({"parents": row["parents"]} if r06 else {}),
+            **({"directed_audit": row["directed_audit"]} if "directed_audit" in row else {})}
 
 
 def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
@@ -501,16 +558,19 @@ def run(raw: bytes, *, reviewed_main: str, git_bytes: Any, source_check: Any,
     import component_release_host as host
 
     value = json.loads(raw) if 0 < len(raw) <= 4096 else None
-    r06 = (isinstance(value, dict) and isinstance(value.get("operation"), str)
-           and value["operation"] in R06_OPERATIONS)
+    operation = value.get("operation") if isinstance(value, dict) else None
+    preinitial = isinstance(operation, str) and operation in R06_PREINITIAL_OPERATIONS
+    r06 = isinstance(operation, str) and operation in R06_OPERATIONS | R06_PREINITIAL_OPERATIONS
     plan = _r06_parse(raw) if r06 else parse(raw)
     reverse = plan["operation"] in ("ROLLBACK_COMPONENT_REGISTRY_SCHEMA",
-                                    "ROLLBACK_R06_DIRECTED_SCHEMA")
-    snapshot = _r06_snapshot if r06 else _snapshot
+                                    "ROLLBACK_R06_DIRECTED_SCHEMA",
+                                    "ROLLBACK_R06_PREINITIAL_SCHEMA")
+    snapshot = _preinitial_snapshot if preinitial else _r06_snapshot if r06 else _snapshot
     absent = _r06_absent if r06 else _absent
-    reviewed_bytes = _r06_reviewed_bytes if r06 else _reviewed_bytes
-    sql_program = r06_program if r06 else program
-    stem = _R06_STEM if r06 else "component-registry-schema-v1"
+    reviewed_bytes = (_preinitial_reviewed_bytes if preinitial else
+                      _r06_reviewed_bytes if r06 else _reviewed_bytes)
+    sql_program = preinitial_program if preinitial else r06_program if r06 else program
+    stem = _R06_PREINITIAL_STEM if preinitial else _R06_STEM if r06 else "component-registry-schema-v1"
     expected = plan["catalog_sha256"]
     need(os.geteuid() == 0, "ROOT_ACTOR")
     for path in (state_root, backup_root):

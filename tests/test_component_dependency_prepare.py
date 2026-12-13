@@ -5367,3 +5367,19 @@ def test_ws_status_actor_repair_is_exact_historical_lineage(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="COMPONENT_STATUS_ACTOR_REPAIR_RECEIPT"):
         status()
 
+
+
+def test_gateway_preparation_nonce_selects_new_immutable_receipt_only():
+    plan = dict(schema_version=6, operation="PREPARE_SEALED_SUCCESSOR", component="GATEWAY",
+                source_commit="a"*40, baseline_commit="b"*40, dependency_digest="c"*64,
+                prior_manifest_sha256="d"*64, prior_unit_sha256="e"*64,
+                prior_binding_main="f"*40, prior_binding_request_sha256="1"*64)
+    raw = stage.dep.canonical(plan)
+    changed = stage.dep.canonical({**plan, "preparation_nonce": "2"*64})
+    assert stage._successor_request(raw) == plan
+    assert stage._successor_request(changed)["preparation_nonce"] == "2"*64
+    assert stage.dep.digest(raw) != stage.dep.digest(changed)
+    for row in ({**plan, "component": "EXIT", "preparation_nonce": "2"*64},
+                {**plan, "preparation_nonce": "../other"}):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_"):
+            stage._successor_request(stage.dep.canonical(row))

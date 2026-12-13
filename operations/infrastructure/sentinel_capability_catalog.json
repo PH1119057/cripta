@@ -1,0 +1,279 @@
+{
+  "schema_version": 1,
+  "status": {
+    "catalog_implemented": true,
+    "preflight_only": true,
+    "executes_commands": false,
+    "sentinel_config_migrated": false,
+    "production_policy_changed": false,
+    "migration_coverage": "PILOT"
+  },
+  "authority": {
+    "capability_shape": "SECURITY v1.6",
+    "operation_actor_route": "DEVELOPMENT_RELEASE §13.1",
+    "denial_recovery": "DEVELOPMENT_RELEASE §19.5–19.6.4",
+    "physical_snapshot": "CURRENT_PROJECT_MAP §1.4"
+  },
+  "operations": {
+    "source.git.read": {
+      "capability_id": "git.read.source",
+      "implementation_status": "TARGET_SCHEMA_ONLY",
+      "effective_actor": "cripta",
+      "absolute_executable": "/usr/bin/git",
+      "fixed_subcommand": null,
+      "allowed_flags": [
+        "--name-only",
+        "--no-pager",
+        "--oneline",
+        "--stat"
+      ],
+      "dynamic_argument_schema": {
+        "repository": {
+          "type": "absolute_path",
+          "required": true,
+          "allowed_roots": [
+            "/srv/cripta/source_checkout"
+          ]
+        },
+        "revision": {
+          "type": "sha40",
+          "required": false
+        },
+        "subcommand": {
+          "type": "enum",
+          "required": true,
+          "values": [
+            "cat-file",
+            "diff",
+            "log",
+            "ls-tree",
+            "rev-parse",
+            "show",
+            "status"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "/srv/cripta/source_checkout"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "SOURCE_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 30
+      },
+      "denial_recovery_route": "DEV §19.5–19.6.4; host Git and GitHub authority remain independent"
+    },
+    "filesystem.runtime.hash": {
+      "capability_id": "filesystem.hash.runtime",
+      "implementation_status": "TARGET_SCHEMA_ONLY",
+      "effective_actor": "cripta",
+      "absolute_executable": "/usr/bin/sha256sum",
+      "fixed_subcommand": null,
+      "allowed_flags": [],
+      "dynamic_argument_schema": {
+        "path": {
+          "type": "absolute_path",
+          "required": true,
+          "allowed_roots": [
+            "/srv/cripta/runtime",
+            "/srv/cripta/source_checkout"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "/srv/cripta/runtime",
+        "/srv/cripta/source_checkout"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "RUNTIME_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 4096,
+        "timeout_seconds": 30
+      },
+      "denial_recovery_route": "DEV §19.5–19.6.4; verify exact data owner and path traversal"
+    },
+    "service.cripta.status": {
+      "capability_id": "service.status.cripta",
+      "implementation_status": "TARGET_SCHEMA_ONLY",
+      "effective_actor": "sentinelx",
+      "absolute_executable": "/usr/bin/systemctl",
+      "fixed_subcommand": "show",
+      "allowed_flags": [
+        "--no-pager"
+      ],
+      "dynamic_argument_schema": {
+        "service": {
+          "type": "enum",
+          "required": true,
+          "values": [
+            "cripta-dashboard.service",
+            "cripta-native-public-trade-source.service",
+            "cripta-release-controller.service",
+            "cripta-source-sync.service",
+            "cripta-universal-entry-consumer.service",
+            "cripta-universal-entry-observer.service",
+            "cripta-universal-exit-consumer.service"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "cripta-dashboard.service",
+        "cripta-native-public-trade-source.service",
+        "cripta-release-controller.service",
+        "cripta-source-sync.service",
+        "cripta-universal-entry-consumer.service",
+        "cripta-universal-entry-observer.service",
+        "cripta-universal-exit-consumer.service"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "SERVICE_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 131072,
+        "timeout_seconds": 30
+      },
+      "denial_recovery_route": "DEV §19.5–19.6.4; unknown or unlisted units remain blocked"
+    },
+    "service.cripta.logs": {
+      "capability_id": "service.logs.cripta",
+      "implementation_status": "TARGET_SCHEMA_ONLY",
+      "effective_actor": "sentinelx",
+      "absolute_executable": "/usr/bin/journalctl",
+      "fixed_subcommand": null,
+      "allowed_flags": [
+        "--no-pager",
+        "--output=short-iso-precise"
+      ],
+      "dynamic_argument_schema": {
+        "lines": {
+          "type": "bounded_int",
+          "required": true,
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "service": {
+          "type": "enum",
+          "required": true,
+          "values": [
+            "cripta-dashboard.service",
+            "cripta-native-public-trade-source.service",
+            "cripta-release-controller.service",
+            "cripta-source-sync.service",
+            "cripta-universal-entry-consumer.service",
+            "cripta-universal-entry-observer.service",
+            "cripta-universal-exit-consumer.service"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "cripta-dashboard.service",
+        "cripta-native-public-trade-source.service",
+        "cripta-release-controller.service",
+        "cripta-source-sync.service",
+        "cripta-universal-entry-consumer.service",
+        "cripta-universal-entry-observer.service",
+        "cripta-universal-exit-consumer.service"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "SERVICE_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 30
+      },
+      "denial_recovery_route": "DEV §19.5–19.6.4; keep unit, time and output bounds"
+    },
+    "postgres.audit.runtime": {
+      "capability_id": "postgres.audit.runtime",
+      "implementation_status": "SOURCE_IMPLEMENTED",
+      "effective_actor": "cripta",
+      "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
+      "fixed_subcommand": "runtime",
+      "allowed_flags": [
+        "--query-id"
+      ],
+      "dynamic_argument_schema": {
+        "query_id": {
+          "type": "enum",
+          "required": true,
+          "values": [
+            "current_identity",
+            "runtime_grants"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "component_registry",
+        "runtime"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "POSTGRES_RUNTIME_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 131072,
+        "timeout_seconds": 15
+      },
+      "denial_recovery_route": "DEV §13.1/§19.5–19.6.4; prove current_user and use a read-only transaction"
+    },
+    "postgres.audit.admin": {
+      "capability_id": "postgres.audit.admin",
+      "implementation_status": "SOURCE_IMPLEMENTED",
+      "effective_actor": "postgres",
+      "absolute_executable": "/usr/local/sbin/cripta-postgres-audit",
+      "fixed_subcommand": "admin",
+      "allowed_flags": [
+        "--query-id"
+      ],
+      "dynamic_argument_schema": {
+        "query_id": {
+          "type": "enum",
+          "required": true,
+          "values": [
+            "current_identity",
+            "object_owners",
+            "schema_grants",
+            "component_registry_state"
+          ]
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "component_registry",
+        "runtime"
+      ],
+      "command_side_effect_class": "READ_ONLY",
+      "project_authorization_class": "POSTGRES_ADMIN_FORENSIC",
+      "output_time_bounds": {
+        "max_output_bytes": 131072,
+        "timeout_seconds": 15
+      },
+      "denial_recovery_route": "DEV §13.1/§19.5–19.6.4; do not substitute the cripta runtime role"
+    },
+    "postgres.migration.apply": {
+      "capability_id": "postgres.migration",
+      "implementation_status": "TARGET_WRAPPER_NOT_INSTALLED",
+      "effective_actor": "postgres",
+      "absolute_executable": "/usr/local/sbin/cripta-postgres-migration",
+      "fixed_subcommand": "apply",
+      "allowed_flags": [],
+      "dynamic_argument_schema": {
+        "migration_id": {
+          "type": "identifier",
+          "required": true,
+          "pattern": "^[a-z][a-z0-9_.-]{0,63}$"
+        },
+        "source_sha": {
+          "type": "sha40",
+          "required": true
+        }
+      },
+      "allowed_roots_services_schemas_repositories": [
+        "operations/sql"
+      ],
+      "command_side_effect_class": "ADMIN",
+      "project_authorization_class": "RELEASE_MIGRATION_GATE",
+      "output_time_bounds": {
+        "max_output_bytes": 262144,
+        "timeout_seconds": 900
+      },
+      "denial_recovery_route": "DEV §5.1/§13.1/§19.1–19.6.4; backup, lock, reconciliation and release gates remain mandatory"
+    }
+  }
+}
