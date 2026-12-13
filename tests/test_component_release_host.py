@@ -2209,3 +2209,48 @@ def test_job_preparation_receipt_binds_request_and_never_grants_activation():
     row["component"] = "GATEWAY"
     with pytest.raises(RuntimeError, match="JOB_PREPARATION_RECEIPT_IDENTITY"):
         host._job_preparation_outcome(raw, host._json(row))
+
+
+def test_job_activation_terminal_identity_and_rollback():
+    raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
+    plan = {"source_commit": "a" * 40, "baseline_commit": "b" * 40,
+            "dependency_digest": "c" * 64}
+    main = "d" * 40
+    first = {"phase": "ADMISSION", "request_sha256": host._hash(raw), "reviewed_main": main}
+    last = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": plan["source_commit"],
+            "dependency_digest": plan["dependency_digest"], "neighbors_unchanged": True}
+
+    def journal():
+        return host._json(first) + b"\n" + host._json(last) + b"\n"
+
+    assert host._job_activation_journal_outcome(
+        raw, journal(), "COMPONENT_RUNTIME_ACCEPTED", plan, main,
+    ) == host._hash(journal())
+    last["neighbors_unchanged"] = False
+    with pytest.raises(RuntimeError, match="JOB_ACTIVATION_JOURNAL_IDENTITY"):
+        host._job_activation_journal_outcome(raw, journal(), "COMPONENT_RUNTIME_ACCEPTED",
+                                             plan, main)
+    last.update(phase="COMPONENT_ROLLBACK_VERIFIED", source_commit=plan["baseline_commit"],
+                neighbors_unchanged=True)
+    assert host._job_activation_journal_outcome(
+        raw, journal(), "COMPONENT_GENERATION_ROLLED_BACK", plan, main,
+    ) == host._hash(journal())
+
+
+def test_job_registry_terminal_receipt_is_bound_to_scope():
+    raw = b"activation"
+    scope = {"component": "EXIT"}
+    row = {"schema": 1, "request_sha256": host._hash(raw), "scope": scope,
+           "result": "ACTIVATED", "plan_sha256": "a" * 64}
+    receipt = host._json(row)
+    assert host._job_registry_terminal_outcome(
+        raw, receipt, result="ACTIVATED", scope=scope,
+    ) == host._hash(receipt)
+    with pytest.raises(RuntimeError, match="JOB_REGISTRY_TERMINAL_IDENTITY"):
+        host._job_registry_terminal_outcome(
+            raw, receipt, result="NOT_ACTIVATED", scope=scope,
+        )
+    with pytest.raises(RuntimeError, match="JOB_REGISTRY_TERMINAL_IDENTITY"):
+        host._job_registry_terminal_outcome(
+            raw, receipt, result="ACTIVATED", scope={"component": "GATEWAY"},
+        )

@@ -2175,6 +2175,88 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
+_JOB_ACTIVATION_RECEIPT: ContextVar[Callable[[bytes, str, str], None] | None] = ContextVar(
+    "job_activation_receipt", default=None,
+)
+
+
+def _job_activation_journal_outcome(raw: bytes, journal: bytes, result: str,
+                                    plan: dict[str, Any], reviewed_main: str) -> str:
+    """Only the terminal journal of the already verified mechanical transition."""
+    _need(0 < len(journal) <= 16 * 1024 * 1024 and journal.endswith(b"\n"),
+          "JOB_ACTIVATION_JOURNAL_BOUNDS")
+    rows = [json.loads(line) for line in journal.splitlines()]
+    first, last = rows[0], rows[-1]
+    _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
+                     "COMPONENT_GENERATION_ROLLED_BACK"), "JOB_ACTIVATION_RESULT")
+    new = result != "COMPONENT_GENERATION_ROLLED_BACK"
+    _need(first.get("phase") == "ADMISSION" and first.get("request_sha256") == _hash(raw)
+          and first.get("reviewed_main") == reviewed_main
+          and last.get("phase") == ("COMPONENT_RUNTIME_ACCEPTED" if new
+                                    else "COMPONENT_ROLLBACK_VERIFIED")
+          and last.get("source_commit") == plan["source_commit" if new else "baseline_commit"]
+          and last.get("dependency_digest") == plan["dependency_digest"]
+          and last.get("neighbors_unchanged") is True, "JOB_ACTIVATION_JOURNAL_IDENTITY")
+    return _hash(journal)
+
+
+def _job_registry_terminal_outcome(raw: bytes, terminal: bytes, *,
+                                    result: str, scope: dict[str, str]) -> str:
+    """Bind the already reconciled registry writer's immutable terminal phase."""
+    _need(0 < len(terminal) <= 64 * 1024
+          and result in ("ACTIVATED", "NOT_ACTIVATED"), "JOB_REGISTRY_TERMINAL")
+    row = json.loads(terminal)
+    _need(isinstance(row, dict) and row.get("schema") == 1
+          and row.get("request_sha256") == _hash(raw)
+          and row.get("scope") == scope and row.get("result") == result
+          and isinstance(row.get("plan_sha256"), str)
+          and _DIGEST.fullmatch(row["plan_sha256"]) is not None,
+          "JOB_REGISTRY_TERMINAL_IDENTITY")
+    return _hash(terminal)
+
+
+def run_job_activation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Internal execution of a receipt-bound activation, never an arbitrary restart."""
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+          and plan.steps[len(records)].operation == "ACTIVATE", "JOB_ACTIVATION_NEXT_STEP")
+
+    def no_prepare(_: Any) -> bytes:
+        raise RuntimeError("COMPONENT_HOST_JOB_ACTIVATION_PREPARE_FORBIDDEN")
+
+    raw = ledger.next_request(plan, published_preparation=no_prepare)
+    assert raw is not None
+    _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_REENTRY")
+    source_check()
+    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    receipts: list[tuple[str, str]] = []
+
+    def capture(request: bytes, result: str, key: str) -> None:
+        _need(not receipts and request == raw and _DIGEST.fullmatch(key) is not None,
+              "JOB_ACTIVATION_RECEIPT_SCOPE")
+        receipts.append((result, key))
+
+    token = _JOB_ACTIVATION_RECEIPT.set(capture)
+    try:
+        with _pinned_request_history(ledger.historical_request):
+            status = run_component_release(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path,
+            )
+    finally:
+        _JOB_ACTIVATION_RECEIPT.reset(token)
+    _need(len(receipts) == 1 and status == receipts[0][0], "JOB_ACTIVATION_OUTCOME_UNPROVEN")
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=status, receipt_sha256=receipts[0][1],
+                         protected_receipt_verified=True)
+
+
 def _job_observation_outcome(
     raw: bytes, receipt: bytes, key: str, *, reviewed_main: str,
     expected_lanes: frozenset[tuple[str, str]],
@@ -3050,6 +3132,18 @@ def _run_preinitial_successor_locked(
     schema.verify_preinitial_empty(stage)
     _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
                      "COMPONENT_GENERATION_ROLLED_BACK"), "PREINITIAL_ACTIVATION_TERMINAL")
+    capture = _JOB_ACTIVATION_RECEIPT.get()
+    if capture is not None:
+        with module._pinned_preinitial_inventory(state_root, backup_root):
+            anchor = module._preinitial_inventory_anchor(journal)
+            _need(anchor is not None and anchor.path == state_root, "JOB_ACTIVATION_JOURNAL_ROOT")
+            journal_info = anchor.inspect(journal)
+            _need(journal_info.st_gid == 0 and stat.S_IMODE(journal_info.st_mode) == 0o600,
+                  "JOB_ACTIVATION_JOURNAL_MODE")
+            stored = anchor.read(journal, 16 * 1024 * 1024, expected=journal_info)
+            key = _job_activation_journal_outcome(raw, stored, result, plan, reviewed_main)
+        guard()
+        capture(raw, result, key)
     return result
 
 
@@ -3170,8 +3264,17 @@ def _run_registry_successor_locked(
         request_sha256=key, scope=scope, source_check=guard, actuate=apply,
     )
     _need(result in ("ACTIVATED", "NOT_ACTIVATED"), "REGISTRY_SUCCESSOR_TERMINAL")
-    return ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
-            else "COMPONENT_GENERATION_ROLLED_BACK")
+    status = ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
+              else "COMPONENT_GENERATION_ROLLED_BACK")
+    capture = _JOB_ACTIVATION_RECEIPT.get()
+    if capture is not None:
+        terminal = adapter._writer.receipts.transition_phase(key, "terminal")
+        _need(isinstance(terminal, bytes), "JOB_REGISTRY_TERMINAL_MISSING")
+        guard()
+        capture(raw, status, _job_registry_terminal_outcome(
+            raw, terminal, result=result, scope=scope,
+        ))
+    return status
 
 
 def run_component_release(

@@ -5183,8 +5183,9 @@ def activate_sealed_successor(
     never creates a candidate, writes a recovery journal or clears a latch.
     """
     from component_release_host import (
-        _protected, _registry_successor_evidence, _registry_transition_required,
-        _run_preinitial_successor_locked, _run_registry_successor_locked,
+        _JOB_ACTIVATION_RECEIPT, _protected, _registry_successor_evidence,
+        _registry_transition_required, _run_preinitial_successor_locked,
+        _run_registry_successor_locked,
     )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
@@ -5242,6 +5243,7 @@ def activate_sealed_successor(
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
+        _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED")
         return actuate(ordinary_compatibility, observer_admission)
     finally:
         os.close(fd)
