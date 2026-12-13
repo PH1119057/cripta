@@ -465,7 +465,9 @@ def _postfill_replay(broker, client, mirror_type, fault):
             assert address == broker._ADDRESS
 
         def sendall(self, frame):
-            request = json.loads(frame)
+            incoming = Stream()
+            incoming.data = frame
+            request = broker._receive(incoming)
             position_id, account, symbol, nonce = broker.checked_request(
                 request, source_epoch_id=EPOCH,
             )
@@ -645,6 +647,12 @@ def _native_replay(reader, owner):
     db.original_matches = 0
     with _raises(reader.EntryPublicationUnavailable):
         reader.read_entry_publication_pin(db, **args)
+    for overrides in (
+        {"accepted_producer_commits": frozenset({"f" * 40})},
+        {"observed_at": OBSERVED + timedelta(seconds=60)},
+    ):
+        with _raises(reader.EntryPublicationUnavailable):
+            reader.read_entry_publication_pin(FakePG(), **{**args, **overrides})
     settles = _function(owner, "_pinned_closed_5m_is_settling",
                         {"datetime": datetime, "timedelta": timedelta})
     boundary = datetime.fromisoformat(pin.closed_refs["LTCUSDT"]["5"])
@@ -690,27 +698,46 @@ def replay(sources):
             outcomes["private-position"] = "BLOCKED_POSITION_PLAN_REPLAY"
         else:
             outcomes["private-position"] = "PASS_SYNTHETIC"
-        ipc_path = _XL + "p90l90_real_private_ipc.py"
-        # Both actual wire helpers must be identical for this replay. A new
-        # mixed-version IPC pair needs independently reviewed compatibility.
-        if sources["EXIT", ipc_path] != sources["MARKET_SOURCE", ipc_path]:
-            raise RuntimeError("REPLAY_POSTFILL_SHARED_IPC_DRIFT")
-        ipc = load("EXIT", ipc_path, "bybit_workbench.universal_exit", "wire")
-        mirror = load("MARKET_SOURCE", _EL + "trade_mirror.py",
-                      "bybit_workbench.universal_entry", "mirror")
-        broker = load("MARKET_SOURCE", _BROKER, "operations.monitoring", "broker")
-        client = load("EXIT", _CLIENT, "operations.connectivity", "client")
-        for module in (broker, client):
-            module._frame = ipc._frame
-            module._receive = ipc._receive
-        for fault in ("none", "nonce", "account", "epoch", "stale", "gap", "blocked"):
-            _postfill_replay(broker, client, mirror.PublicTradeMirrorBuffer, fault)
-        outcomes["postfill-source"] = "PASS_SYNTHETIC"
-        reader = load("EXIT", _ML + "entry_publication_reader.py",
-                      "bybit_workbench.market_data", "native_reader")
-        _native_replay(reader, sources["EXIT", _OWNER])
-        outcomes["native-mfe-closed5m"] = "PASS_SYNTHETIC"
+        outcomes.update(_exit_market_replay(sources, load))
         return outcomes
+    finally:
+        for name in reversed(loaded):
+            sys.modules.pop(name, None)
+
+
+
+def _exit_market_replay(sources, load):
+    outcomes = {}
+    ipc_path = _XL + "p90l90_real_private_ipc.py"
+    # Exercise each endpoint with its own reviewed wire helpers.
+    exit_ipc = load("EXIT", ipc_path, "bybit_workbench.universal_exit", "exit_wire")
+    market_ipc = load("MARKET_SOURCE", ipc_path, "bybit_workbench.universal_exit", "market_wire")
+    mirror = load("MARKET_SOURCE", _EL + "trade_mirror.py",
+                  "bybit_workbench.universal_entry", "mirror")
+    broker = load("MARKET_SOURCE", _BROKER, "operations.monitoring", "broker")
+    client = load("EXIT", _CLIENT, "operations.connectivity", "client")
+    for module, ipc in ((broker, market_ipc), (client, exit_ipc)):
+        module._frame = ipc._frame
+        module._receive = ipc._receive
+    for fault in ("none", "nonce", "account", "epoch", "stale", "gap", "blocked"):
+        _postfill_replay(broker, client, mirror.PublicTradeMirrorBuffer, fault)
+    outcomes["postfill-source"] = "PASS_SYNTHETIC"
+    reader = load("EXIT", _ML + "entry_publication_reader.py",
+                  "bybit_workbench.market_data", "native_reader")
+    _native_replay(reader, sources["EXIT", _OWNER])
+    outcomes["native-mfe-closed5m"] = "PASS_SYNTHETIC"
+    return outcomes
+
+
+def replay_exit_market(sources):
+    """Two-lane candidate replay, not a full registry shadow."""
+    loaded = []
+
+    def load(component, path, package, name):
+        return _module(sources[component, path], package, name, loaded)
+
+    try:
+        return _exit_market_replay(sources, load)
     finally:
         for name in reversed(loaded):
             sys.modules.pop(name, None)
