@@ -43,6 +43,14 @@ def need(ok: bool, reason: str) -> None:
         raise BackfillBlocked("COMPONENT_REGISTRY_BACKFILL_" + reason)
 
 
+def _reviewed_request_bytes(
+    main: str, request_sha256: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    from component_release_host import _reviewed_request_bytes as read
+
+    return read(main, request_sha256, git_bytes)
+
+
 def digest(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
@@ -1087,7 +1095,7 @@ def recovery_selection(
          and first.get("management_receipt_seal_sha256") == proof["management_seal"],
          "SUCCESSOR_ADMISSION_IDENTITY")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, key, git_bytes)
     need(digest(raw) == key, "SUCCESSOR_REVIEWED_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
@@ -1834,7 +1842,7 @@ def exit_successor_selection(
          and first.get("request_sha256") == key and first.get("backup") == str(backup),
          "EXIT_SUCCESSOR_ADMISSION")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, key, git_bytes)
     need(digest(raw) == key, "EXIT_SUCCESSOR_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
@@ -1913,7 +1921,7 @@ def _exit_rollback_selection(
          and first.get("request_sha256") == key and first.get("backup") == str(backup),
          "EXIT_SUCCESSOR_ROLLBACK_ADMISSION")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, key, git_bytes)
     need(digest(raw) == key, "EXIT_SUCCESSOR_ROLLBACK_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
@@ -2282,7 +2290,7 @@ def running_observer_selection(
         need(phases == forward and last.get("phase") == "COMPONENT_RUNTIME_ACCEPTED",
              "RUNNING_OBSERVER_SEQUENCE")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, request_digest, git_bytes)
     need(digest(raw) == request_digest, "RUNNING_OBSERVER_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
@@ -2456,7 +2464,7 @@ def file_successor_selection(
          and first.get("backup") == str(backup_root / ("successor-activation-" + key)),
          "FILE_SUCCESSOR_ADMISSION")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, key, git_bytes)
     need(digest(raw) == key, "FILE_SUCCESSOR_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
@@ -2632,7 +2640,7 @@ def special_successor_selection(
          and _DIGEST.fullmatch(first["manifest_sha256"]) is not None,
          "SPECIAL_SUCCESSOR_ADMISSION")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    activation = git_bytes("show", main + ":" + _REQUEST)
+    activation = _reviewed_request_bytes(main, key, git_bytes)
     need(digest(activation) == key, "SPECIAL_SUCCESSOR_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         activation, reviewed_main=main, git_bytes=git_bytes,
@@ -3234,7 +3242,8 @@ def prepared_registry_artifact(
     plan = stage._successor_request(prepared)
     component = plan["component"]
     git_bytes("merge-base", "--is-ancestor", selection["prepare_commit"], reviewed_main)
-    need(git_bytes("show", selection["prepare_commit"] + ":" + _REQUEST) == prepared
+    need(_reviewed_request_bytes(selection["prepare_commit"], selection["prepare_request_sha256"],
+                                 git_bytes) == prepared
          and selection["prepare_request_sha256"] == digest(prepared)
          and selection["component"] == component, "PREPARED_REGISTRY_REQUEST")
     dependency = stage._verify_binding_dependency(state_root, plan["dependency_digest"])

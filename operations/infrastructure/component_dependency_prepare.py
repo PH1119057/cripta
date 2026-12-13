@@ -41,6 +41,14 @@ def _need(ok: bool, reason: str) -> None:
         raise RuntimeError("COMPONENT_DEPENDENCY_PREPARE_" + reason)
 
 
+def _reviewed_request_bytes(
+    main: str, request_sha256: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    from component_release_host import _reviewed_request_bytes as read
+
+    return read(main, request_sha256, git_bytes)
+
+
 def parse_request(raw: bytes) -> dict[str, Any]:
     row = json.loads(raw)
     _need(len(raw) <= 16384 and isinstance(row, dict) and set(row) == _FIELDS
@@ -3006,7 +3014,7 @@ def _selected_successor_preparation(
     selection = _successor_activation_request(raw)
     commit = selection["prepare_commit"]
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
-    prepared = git_bytes("show", commit + ":" + _REQUEST)
+    prepared = _reviewed_request_bytes(commit, selection["prepare_request_sha256"], git_bytes)
     plan = _successor_request(prepared)
     _need(dep.digest(prepared) == selection["prepare_request_sha256"]
           and plan["component"] == selection["component"], "SUCCESSOR_PREPARATION_DRIFT")
@@ -3231,7 +3239,7 @@ def _persist_successor_preparation(
     state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
 ) -> str:
-    from component_release_host import _protected, _syncdir, _write
+    from component_release_host import _notify_job_preparation, _protected, _syncdir, _write
 
     receipt = _successor_prepared_receipt(
         raw, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
@@ -3243,6 +3251,7 @@ def _persist_successor_preparation(
         _syncdir(state_root)
     _protected(path)
     _need(path.read_bytes() == receipt, "SUCCESSOR_RECEIPT_DRIFT")
+    _notify_job_preparation(path, raw, receipt)
     return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
 
 
@@ -3500,7 +3509,7 @@ def prepare_sealed_successor(
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         source_check()
-        _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+        _need(_reviewed_request_bytes(reviewed_main, dep.digest(raw), git_bytes) == raw,
               "SUCCESSOR_REQUEST_DRIFT")
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
         if plan["component"] == "ENTRY_OBSERVER":
@@ -4514,7 +4523,7 @@ def _activate_exit_successor_locked(
               and first.get("prior_pid") == receipt_pid,
               "SUCCESSOR_EXIT_ADMISSION_DRIFT")
         git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
-        _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
+        _need(_reviewed_request_bytes(first["reviewed_main"], dep.digest(raw), git_bytes) == raw,
               "SUCCESSOR_EXIT_REQUEST_DRIFT")
         if first.get("exit_early_protocol") == 1:
             checkpoint = backup / "checkpoint.json"
@@ -5174,8 +5183,9 @@ def activate_sealed_successor(
     never creates a candidate, writes a recovery journal or clears a latch.
     """
     from component_release_host import (
-        _protected, _registry_successor_evidence, _registry_transition_required,
-        _run_preinitial_successor_locked, _run_registry_successor_locked,
+        _JOB_ACTIVATION_RECEIPT, _protected, _registry_successor_evidence,
+        _registry_transition_required, _run_preinitial_successor_locked,
+        _run_registry_successor_locked,
     )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
@@ -5188,7 +5198,7 @@ def activate_sealed_successor(
 
         def reviewed_check() -> None:
             source_check()
-            _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+            _need(_reviewed_request_bytes(reviewed_main, dep.digest(raw), git_bytes) == raw,
                   "SUCCESSOR_ACTIVATION_REQUEST_DRIFT")
 
         reviewed_check()
@@ -5233,6 +5243,7 @@ def activate_sealed_successor(
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
+        _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED")
         return actuate(ordinary_compatibility, observer_admission)
     finally:
         os.close(fd)
@@ -5478,8 +5489,8 @@ def _activate_sealed_successor_locked(
                   and first.get("prior_pid") == receipt_pid and first.get("backup") == str(backup)
                   and retry_of is None and actor_repair is None, "WS_RESUME_ADMISSION")
             git_bytes("merge-base", "--is-ancestor", first["reviewed_main"], reviewed_main)
-            _need(git_bytes("show", first["reviewed_main"] + ":" + _REQUEST) == raw,
-                  "WS_RESUME_REQUEST_DRIFT")
+            _need(_reviewed_request_bytes(first["reviewed_main"], dep.digest(raw), git_bytes)
+                  == raw, "WS_RESUME_REQUEST_DRIFT")
 
             def resume_record(phase: str, **kw: object) -> None:
                 try:
@@ -5804,7 +5815,7 @@ def _ws_status_attempt_chain(
         assert isinstance(main, str) and isinstance(pid, int) and manifest_sha is not None
         git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
         git_bytes("merge-base", "--is-ancestor", selection["prepare_commit"], main)
-        _need(git_bytes("show", main + ":" + _REQUEST) == raw,
+        _need(_reviewed_request_bytes(main, dep.digest(raw), git_bytes) == raw,
               "COMPONENT_STATUS_ATTEMPT_SOURCE")
         _protected(backup, directory=True)
         manifest = protected_bytes(backup / "manifest.json", 8 * 1024 * 1024)
@@ -5888,10 +5899,10 @@ def _component_status_locked(
     component = request["component"]
     revision, key = request["request_commit"], request["request_sha256"]
     source_check()
-    _need(git_bytes("show", reviewed_main + ":" + _REQUEST) == raw,
+    _need(_reviewed_request_bytes(reviewed_main, dep.digest(raw), git_bytes) == raw,
           "COMPONENT_STATUS_SOURCE_DRIFT")
     git_bytes("merge-base", "--is-ancestor", revision, reviewed_main)
-    prior = git_bytes("show", revision + ":" + _REQUEST)
+    prior = _reviewed_request_bytes(revision, key, git_bytes)
     operation = json.loads(prior).get("operation")
     selection: dict[str, Any] | None = None
     prepared: bytes | None = None
@@ -6929,7 +6940,7 @@ def _native_successor_inputs(
     _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"],
           "SUCCESSOR_NATIVE_PRIOR_MANIFEST")
     meta = json.loads(prior_manifest)
-    prior_raw = git_bytes("show", main + ":" + _REQUEST)
+    prior_raw = _reviewed_request_bytes(main, key, git_bytes)
     repeated = meta.get("schema") == _NATIVE_SUCCESSOR_SCHEMA
     if repeated:
         selection, prepared = _selected_successor_preparation(
@@ -8207,7 +8218,7 @@ def _private_successor_inputs(
     _need(dep.digest(prior_manifest) == plan["prior_manifest_sha256"],
           "SUCCESSOR_PRIVATE_PRIOR_MANIFEST")
     meta = json.loads(prior_manifest)
-    reviewed = git_bytes("show", main + ":" + _REQUEST)
+    reviewed = _reviewed_request_bytes(main, key, git_bytes)
     repeated = meta.get("schema") == _PRIVATE_SUCCESSOR_SCHEMA
     if repeated:
         selection, prepared = _selected_successor_preparation(
@@ -10139,7 +10150,7 @@ def _ordinary_successor_prior_acceptance(
           and dep.digest(prior_unit) == plan["prior_unit_sha256"],
           "SUCCESSOR_PRIOR_ACCEPTANCE_IDENTITY")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    raw = git_bytes("show", main + ":" + _REQUEST)
+    raw = _reviewed_request_bytes(main, key, git_bytes)
     manifest = json.loads(prior_manifest)
     mode = manifest.get("rollback")
     _need(mode in ("CURRENT_SYSTEM_RESTART", "SEALED_PREDECESSOR"),
@@ -10167,7 +10178,9 @@ def _ordinary_successor_prior_acceptance(
                   "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
         prepare_commit = selection["prepare_commit"]
         git_bytes("merge-base", "--is-ancestor", prepare_commit, main)
-        prepared = git_bytes("show", prepare_commit + ":" + _REQUEST)
+        prepared = _reviewed_request_bytes(
+            prepare_commit, selection["prepare_request_sha256"], git_bytes,
+        )
         _need(dep.digest(prepared) == selection["prepare_request_sha256"],
               "SUCCESSOR_PRIOR_REQUEST_IDENTITY")
         old = (_successor_request(prepared) if plan["component"] == "RUNTIME_RECOVERY_SUPERVISOR"

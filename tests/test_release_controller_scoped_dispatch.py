@@ -31,7 +31,8 @@ def controller(monkeypatch):
               release_evidence=lambda _: SimpleNamespace(
                   target_tree=tree, required_checks={"scope": "success", "quality": "success"}),
               source_can_fast_forward=lambda *_: True, _sandbox_ok=lambda: True,
-              _installer_lock_free=lambda: True, _audit=lambda *_a, **_kw: None)
+              _installer_lock_free=lambda: True, _audit=lambda *_a, **_kw: None,
+              take_job_submission=lambda _: None, _legacy_job_fence=lambda _: None)
 
     def forbidden(*args, **kwargs):
         pytest.fail("selected component touched unrelated legacy release scope")
@@ -105,3 +106,47 @@ def test_observation_component_work_parent_requires_private_tmp(monkeypatch):
     ns["_run"] = lambda _: "no"
     with pytest.raises(ns["ControllerError"], match="PRIVATE_TMP_UNVERIFIED"):
         choose(selector)
+
+
+@pytest.mark.parametrize("status,rc,terminal", [
+    ("COMPLETE", 0, True), ("PLANNED", 0, True), ("ROLLED_BACK", 20, True),
+    ("STOPPED", 20, True), ("OUTCOME_UNPROVEN", 20, False),
+])
+def test_authenticated_job_dispatch_never_falls_back(controller, status, rc, terminal, capsys):
+    key = "1" * 64
+    calls = []
+    def forbidden(*args, **kwargs):
+        pytest.fail("job fell back to legacy selector")
+    controller.update(
+        take_job_submission=lambda _: (b"exact", key), _legacy_job_fence=forbidden,
+        _run_reviewed_component=forbidden,
+        _run_reviewed_job=lambda raw, digest, **kw: status if (raw, digest) == (b"exact", key)
+        else forbidden(),
+        finish_job_submission=lambda root, digest, result: calls.append((root, digest, result)),
+    )
+    assert controller["main"]() == rc
+    assert calls == ([(Path("/unused"), key, status)] if terminal else [])
+    assert "RELEASE_CONTROLLER=RELEASE_JOB_" + status in capsys.readouterr().out
+
+
+def test_stale_job_handoff_blocks_legacy_dispatch(controller):
+    def reject(*_):
+        raise RuntimeError("JOB_SUBMISSION_RECONCILE")
+    controller["take_job_submission"] = reject
+    controller["_run_reviewed_component"] = lambda *_: pytest.fail("legacy fallback")
+    assert controller["main"]() == 20
+
+
+def test_resume_dispatch_is_explicit_and_stays_on_job_rail(controller):
+    key = "1" * 64
+    calls = []
+    def run(raw, digest, **kw):
+        calls.append((raw, digest, kw["resume"]))
+        return "OUTCOME_UNPROVEN"
+    controller.update(
+        take_job_submission=lambda _: (b"exact", key, True),
+        _run_reviewed_job=run,
+        _run_reviewed_component=lambda *_: pytest.fail("legacy fallback"),
+    )
+    assert controller["main"]() == 20
+    assert calls == [(b"exact", key, True)]

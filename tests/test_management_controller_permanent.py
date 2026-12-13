@@ -192,3 +192,44 @@ def test_v4_promotion_preserves_prior_generation_and_rejects_unrelated_scope(
     assert (legacy / "evidence").read_bytes() == b"retained"
     assert rail.last_event(backups / ("management-launcher-promotion-" + new)) == "COMMITTED"
     rail._reconcile_launcher_promotion(107, stage=stage)
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_v5_promotion_preserves_v4_and_only_admits_reviewed_job_closure(
+    launcher_pair, monkeypatch, interrupt,
+):
+    live, stage, backups, old, new = launcher_pair
+    legacy = stage.with_name("retained-v3")
+    legacy.mkdir()
+    (legacy / "evidence").write_bytes(b"retained")
+    monkeypatch.setattr(rail, "LAUNCH_STAGE_V5", stage)
+    monkeypatch.setattr(rail, "LAUNCH_STAGE", legacy)
+    for path, version in ((live, 4), (stage, 5)):
+        manifest = path / "SOURCE_MANIFEST.json"
+        row = json.loads(manifest.read_bytes())
+        row["schema_version"] = version
+        manifest.write_bytes(rail.canonical(row))
+    monkeypatch.setattr(rail, "_update_scope", lambda *a: frozenset({rail._unit_source()}))
+    with pytest.raises(rail.Blocked, match="LAUNCH_V5_MANAGEMENT_SCOPE"):
+        rail._promote_permanent_launcher(107, stage=stage)
+    assert (live / "controller.py").read_bytes() == old.encode()
+    monkeypatch.setattr(rail, "_update_scope", lambda *a: rail.JOB_UPDATE_FILES)
+
+    class Crash(BaseException):
+        pass
+
+    def fault(at):
+        if interrupt and at == "after_exchange":
+            raise Crash()
+
+    if interrupt:
+        with pytest.raises(Crash):
+            rail._promote_permanent_launcher(107, stage=stage, fault=fault)
+    else:
+        result = rail._promote_permanent_launcher(107, stage=stage)
+        assert not result["controller_updated"] and not result["worker_restarted"]
+    rail._reconcile_launcher_promotion(107, stage=stage)
+    assert (live / "controller.py").read_bytes() == new.encode()
+    assert (stage / "controller.py").read_bytes() == old.encode()
+    assert (legacy / "evidence").read_bytes() == b"retained"
+    assert rail.last_event(backups / ("management-launcher-promotion-" + new)) == "COMMITTED"

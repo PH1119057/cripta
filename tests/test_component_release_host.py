@@ -2075,3 +2075,250 @@ def test_preinitial_source_scope_rejects_unrelated_candidate_delta(component, fa
             host._preinitial_source_scope(plan, "c"*40, call)
     else:
         host._preinitial_source_scope(plan, "c"*40, call)
+
+
+def test_operational_history_is_distinct_from_real_git_bytes():
+    main = "a" * 40
+    first, second = b'{"operation":"prepare"}', b'{"operation":"activate"}'
+    rows = {(main, host._hash(raw)): raw for raw in (first, second)}
+    calls = []
+
+    def git(*args):
+        calls.append(args)
+        return b"legacy request"
+
+    with host._pinned_request_history(lambda commit, key: rows.get((commit, key))):
+        assert host._reviewed_request_bytes(main, host._hash(first), git) == first
+        assert host._reviewed_request_bytes(main, host._hash(second), git) == second
+        assert not calls
+        assert host._reviewed_request_bytes(main, "1" * 64, git) == b"legacy request"
+        assert calls == [("show", main + ":" + host._SELECTOR_PATH)]
+    assert host._reviewed_request_bytes(main, host._hash(first), git) == b"legacy request"
+
+
+def test_corrupt_operational_history_cannot_fall_back_to_git():
+    def forbidden(*args):
+        raise AssertionError("unexpected fallback")
+
+    with host._pinned_request_history(lambda commit, key: b"wrong"):
+        with pytest.raises(RuntimeError, match="REQUEST_HISTORY_DRIFT"):
+            host._reviewed_request_bytes("a" * 40, "b" * 64, forbidden)
+        with (
+            pytest.raises(RuntimeError, match="REQUEST_HISTORY_ALREADY_BOUND"),
+            host._pinned_request_history(lambda commit, key: None),
+        ):
+            pass
+
+
+def test_job_shadow_receipt_requires_exact_declared_lanes_and_no_authority():
+    from bybit_workbench.p90_component_contracts import declared_lane_scope
+
+    scope = declared_lane_scope()
+    raw = host._json({"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"})
+    comparison = {
+        "state": "SHADOW_PARITY_VERIFIED", "inventory_sha256": "b" * 64,
+        "activation_authority": False, "registry_written": False,
+        "lanes": [{"consumer": c, "lane": lane} for c, lane in sorted(scope)],
+    }
+    row = {"schema_version": 1, "state": "SHADOW_PARITY_VERIFIED",
+           "reviewed_main": "a" * 40, "request_sha256": host._hash(raw),
+           "inventory_sha256": "b" * 64, "comparison": comparison,
+           "activation_authority": False, "registry_written": False}
+
+    def verify():
+        receipt = host._json(row)
+        return host._job_observation_outcome(
+            raw, receipt, host._hash(receipt), reviewed_main="a" * 40,
+            expected_lanes=scope, git_bytes=lambda *_: b"", boot_id="boot",
+        )
+
+    assert verify() == "SHADOW_PARITY_VERIFIED_28_OF_28"
+    original = comparison["lanes"]
+    comparison["lanes"] = original[:-1] + [original[0]]
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_LANES"):
+        verify()
+    comparison["lanes"] = original
+    row["registry_written"] = True
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_IDENTITY"):
+        verify()
+
+
+def test_job_observation_status_alone_cannot_finish(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ledger = Mock()
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="OBSERVE_FULL_SHADOW"),))
+    raw = host._json({"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"})
+    ledger.snapshot.return_value = ("RUNNING", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_observe_registry_shadow",
+                        Mock(return_value="COMPONENT_STATUS_OBSERVED"))
+    args = dict(reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path / "lock")
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_OUTCOME_UNPROVEN"):
+        host.run_job_observation(plan, ledger, **args)
+    ledger.claim.assert_called_once()
+    ledger.finish.assert_not_called()
+    assert host._REQUEST_HISTORY.get() is None
+    ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", ())
+    with pytest.raises(RuntimeError, match="JOB_OBSERVATION_NEXT_STEP"):
+        host.run_job_observation(plan, ledger, **args)
+    ledger.claim.assert_called_once()
+
+
+def test_job_preparation_cannot_finish_on_adapter_status_without_readback(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ledger = Mock()
+    raw = b'{"schema_version":6,"operation":"PREPARE_SEALED_SUCCESSOR"}'
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
+    ledger.snapshot.return_value = ("ADMITTED", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "run_component_release",
+                        Mock(return_value="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"))
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_OUTCOME_UNPROVEN"):
+        host.run_job_preparation(
+            plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(return_value=raw),
+            source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+            lock_path=tmp_path / "lock", published_preparation=lambda _: raw,
+        )
+    ledger.claim.assert_called_once()
+    ledger.finish.assert_not_called()
+    assert host._JOB_PREPARATION_RECEIPT.get() is None
+    assert host._REQUEST_HISTORY.get() is None
+
+
+def test_job_preparation_receipt_binds_request_and_never_grants_activation():
+    plan = {"schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR", "component": "EXIT",
+            "source_commit": "a" * 40, "dependency_digest": "b" * 64,
+            "prior_manifest_sha256": "c" * 64}
+    raw = host._json(plan)
+    row = {**plan, "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": host._hash(raw),
+           "activation_authority": False, "sql_applied": False, "runtime_behavior_verified": False,
+           "manifest_sha256": "d" * 64, "candidate_unit_sha256": "e" * 64}
+    receipt = host._json(row)
+    assert host._job_preparation_outcome(raw, receipt) == host._hash(receipt)
+    row["activation_authority"] = True
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_RECEIPT_IDENTITY"):
+        host._job_preparation_outcome(raw, host._json(row))
+    row["activation_authority"] = False
+    row["component"] = "GATEWAY"
+    with pytest.raises(RuntimeError, match="JOB_PREPARATION_RECEIPT_IDENTITY"):
+        host._job_preparation_outcome(raw, host._json(row))
+
+
+def test_job_activation_terminal_identity_and_rollback():
+    raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
+    plan = {"source_commit": "a" * 40, "baseline_commit": "b" * 40,
+            "dependency_digest": "c" * 64}
+    main = "d" * 40
+    first = {"phase": "ADMISSION", "request_sha256": host._hash(raw), "reviewed_main": main}
+    last = {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": plan["source_commit"],
+            "dependency_digest": plan["dependency_digest"], "neighbors_unchanged": True}
+
+    def journal():
+        return host._json(first) + b"\n" + host._json(last) + b"\n"
+
+    assert host._job_activation_journal_outcome(
+        raw, journal(), "COMPONENT_RUNTIME_ACCEPTED", plan, main,
+    ) == host._hash(journal())
+    last["neighbors_unchanged"] = False
+    with pytest.raises(RuntimeError, match="JOB_ACTIVATION_JOURNAL_IDENTITY"):
+        host._job_activation_journal_outcome(raw, journal(), "COMPONENT_RUNTIME_ACCEPTED",
+                                             plan, main)
+    last.update(phase="COMPONENT_ROLLBACK_VERIFIED", source_commit=plan["baseline_commit"],
+                neighbors_unchanged=True)
+    assert host._job_activation_journal_outcome(
+        raw, journal(), "COMPONENT_GENERATION_ROLLED_BACK", plan, main,
+    ) == host._hash(journal())
+
+
+def test_job_registry_terminal_receipt_is_bound_to_scope():
+    raw = b"activation"
+    scope = {"component": "EXIT"}
+    row = {"schema": 1, "request_sha256": host._hash(raw), "scope": scope,
+           "result": "ACTIVATED", "plan_sha256": "a" * 64}
+    receipt = host._json(row)
+    assert host._job_registry_terminal_outcome(
+        raw, receipt, result="ACTIVATED", scope=scope,
+    ) == host._hash(receipt)
+    with pytest.raises(RuntimeError, match="JOB_REGISTRY_TERMINAL_IDENTITY"):
+        host._job_registry_terminal_outcome(
+            raw, receipt, result="NOT_ACTIVATED", scope=scope,
+        )
+    with pytest.raises(RuntimeError, match="JOB_REGISTRY_TERMINAL_IDENTITY"):
+        host._job_registry_terminal_outcome(
+            raw, receipt, result="ACTIVATED", scope={"component": "GATEWAY"},
+        )
+
+
+def test_job_preparation_publication_is_not_latest_controller_commit():
+    raw = b"exact previously published request"
+    main = "b" * 40
+    assert host._job_preparation_publication(raw, main) == main
+    token = host._JOB_PREPARATION_PUBLICATION.set(("a" * 40, host._hash(raw)))
+    try:
+        assert host._job_preparation_publication(raw, main) == "a" * 40
+        with pytest.raises(RuntimeError, match="JOB_PREPARATION_PUBLICATION"):
+            host._job_preparation_publication(b"changed", main)
+    finally:
+        host._JOB_PREPARATION_PUBLICATION.reset(token)
+
+
+def test_activation_reconcile_requires_exact_existing_journal(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    journal = tmp_path / "activation.jsonl"
+    backup = tmp_path / "backup"
+    raw = b"exact activation"
+    with pytest.raises(RuntimeError, match="JOURNAL_REQUIRED"):
+        host._require_job_activation_journal(raw, journal, backup, "a"*40)
+    backup.mkdir()
+    first = {"phase": "ADMISSION", "reviewed_main": "a"*40,
+             "request_sha256": host._hash(raw)}
+    journal.write_bytes(host._json(first) + b"\n")
+    monkeypatch.setattr(host, "_read_evidence", lambda *_a, **_kw: journal.read_bytes())
+    # The real owner/mode gate is independently tested; this fixture
+    # verifies exact admission bytes without requiring root.
+    monkeypatch.setattr(host, "_protected", lambda *_a, **_kw: SimpleNamespace(
+        st_gid=0, st_mode=0o100600,
+    ))
+    host._require_job_activation_journal(raw, journal, backup, "a"*40)
+    with pytest.raises(RuntimeError, match="JOURNAL_IDENTITY"):
+        host._require_job_activation_journal(b"other", journal, backup, "a"*40)
+    with pytest.raises(RuntimeError, match="JOURNAL_IDENTITY"):
+        host._require_job_activation_journal(raw, journal, backup, "b"*40)
+
+
+def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    raw = b"exact prepared request"
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
+    ledger = Mock()
+    ledger.snapshot.return_value = ("ADMITTED", ())
+    ledger.next_request.return_value = raw
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_observation_layout", Mock(side_effect=RuntimeError("fixture stop")))
+    actuator = Mock(side_effect=AssertionError("must not stage"))
+    monkeypatch.setattr(host, "run_component_release", actuator)
+    with pytest.raises(RuntimeError, match="fixture stop"):
+        host.run_job_reuse_preparation(
+            plan, ledger, reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(),
+            state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path/"lock",
+            published_preparation=lambda _: raw,
+        )
+    actuator.assert_not_called()
+    ledger.claim.assert_not_called()
+    ledger.finish.assert_not_called()

@@ -379,7 +379,9 @@ def test_management_snapshot_does_not_query_trading_inventory(tmp_path, monkeypa
 
 def test_migration_actor_unit_delta_is_exact_reviewed_prior():
     source = rail._unit_source()
-    current = (Path(__file__).resolve().parents[1] / source).read_bytes()
+    current = (Path(__file__).resolve().parents[1] / source).read_bytes().replace(
+        b"TimeoutStartSec=21600\n", b"TimeoutStartSec=5400\n",
+    )
     old_unit = current.replace(rail._MIGRATION_ACTOR_DELTA, b"NoNewPrivileges=yes\n")
     assert rail.digest(old_unit) == rail._MIGRATION_ACTOR_PRIOR_UNIT_SHA256
     old = {p: b"unchanged" for p, _, _ in rail.FILES}
@@ -404,7 +406,9 @@ def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch, fa
     component_fixture(fixture, monkeypatch)
     old, new = fixture[-2:]
     source = rail._unit_source()
-    current = (Path(__file__).resolve().parents[1] / source).read_bytes()
+    current = (Path(__file__).resolve().parents[1] / source).read_bytes().replace(
+        b"TimeoutStartSec=21600\n", b"TimeoutStartSec=5400\n",
+    )
     old[source] = current.replace(rail._MIGRATION_ACTOR_DELTA, b"NoNewPrivileges=yes\n")
     new.clear()
     new.update(old)
@@ -441,3 +445,38 @@ def test_migration_actor_unit_only_install_and_rollback(fixture, monkeypatch, fa
         assert result["effective_systemd"]["AmbientCapabilities"] == ["cap_setuid"]
         assert_material(fixture, new)
         assert journal(fixture)[-1]["event"] == "COMMITTED"
+
+
+@pytest.mark.parametrize("point", [
+    None, "after_exchange", "after_unit_replace", "after_unit_reload",
+])
+def test_job_management_closure_exact_update_and_crash_reconcile(fixture, monkeypatch, point):
+    component_fixture(fixture, monkeypatch)
+    old, new = fixture[-2:]
+    source = rail._unit_source()
+    old[source] = b"[Service]\nTimeoutStartSec=5400\n"
+    new.clear()
+    new.update(old)
+    for path in rail.JOB_UPDATE_FILES - {source}:
+        new[path] = b"# reviewed typed-job closure\n" + old[path]
+    new[source] = old[source].replace(b"5400", b"21600")
+    rail.UNIT.write_bytes(old[source])
+    proof = rail.record("a"*40, "b"*40, "c"*40, old, old, {})
+    fixture[1].write_bytes(rail.canonical(proof))
+    monkeypatch.setattr(rail, "show", lambda *args: {"TimeoutStartUSec": "6h"})
+    assert rail._update_scope(old, new) == rail.JOB_UPDATE_FILES
+    with pytest.raises(rail.Blocked, match="UPDATE_JOB_EXACT_UNIT_SCOPE"):
+        rail._update_scope(old, {**new, source: new[source] + b"ReadWritePaths=/\n"})
+    if point is None:
+        assert invoke(fixture)["management_controller_commit"] == "d"*40
+        assert_material(fixture, new)
+    else:
+        def fault(at):
+            if at == point:
+                raise Crash()
+        with pytest.raises(Crash):
+            invoke(fixture, fault)
+        with pytest.raises(rail.Blocked, match="RECOVERED"):
+            invoke(fixture)
+        assert_material(fixture, old)
+        assert journal(fixture)[-1]["event"] == "ROLLED_BACK"

@@ -5446,3 +5446,11 @@ def test_preinitial_successor_uses_only_fixed_locked_admission(tmp_path, monkeyp
         assert mechanical.call_args.kwargs["preinitial"] is True
         assert mechanical.call_args.kwargs["observer_admission"] is fixed_admission
     normal.assert_not_called()
+
+
+def test_job_owner_vocabulary_matches_existing_registered_physical_scope():
+    from component_release_job import REGISTERED_COMPONENTS
+
+    scope = stage.registered_component_scope()
+    assert frozenset(scope) == REGISTERED_COMPONENTS
+    assert len(scope) == 23 and sum(len(units) for _, units in scope.values()) == 24

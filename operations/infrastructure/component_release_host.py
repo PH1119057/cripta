@@ -24,11 +24,15 @@ import sys
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from component_release_job import JobPlan, PublishedArtifact, ReleaseJobLedger
 
 from component_release_exit_legacy_prepare import _fingerprint_venv
 from component_release_runtime import (
@@ -1502,7 +1506,7 @@ def _observe_registry_inventory(
     _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"}
           and type(request["schema_version"]) is int, "REGISTRY_OBSERVATION_REQUEST")
     source_check()
-    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
           "REGISTRY_OBSERVATION_SOURCE")
     release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
@@ -1834,7 +1838,7 @@ def _collect_preinitial_evidence(
         component = ref["component"]
         commit = ref["prepare_commit"]
         git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
-        prepared = git_bytes("show", commit + ":" + _SELECTOR_PATH)
+        prepared = _reviewed_request_bytes(commit, ref["prepare_request_sha256"], git_bytes)
         _need(_hash(prepared) == ref["prepare_request_sha256"]
               and stage._successor_request(prepared)["component"] == component,
               "REGISTRY_PREINITIAL_PREPARATION_DRIFT")
@@ -1938,6 +1942,7 @@ def _collect_preinitial_evidence(
 def _observe_registry_shadow(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+    job_receipt: Callable[[str, bytes], None] | None = None,
 ) -> str:
     """Fixed full directed shadow/parity observation, no activation path."""
     request = json.loads(raw)
@@ -1947,7 +1952,7 @@ def _observe_registry_shadow(
         _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
               and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
     source_check()
-    _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
           "REGISTRY_SHADOW_SOURCE")
     release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
@@ -2000,6 +2005,14 @@ def _observe_registry_shadow(
                       "REGISTRY_PREINITIAL_RECEIPT_ROOT")
                 key = anchor.publish_preinitial_receipt(data)
                 _need(key == _hash(data), "REGISTRY_PREINITIAL_RECEIPT")
+                if job_receipt is not None:
+                    path = state_root / ("registry-preinitial-" + key + ".json")
+                    info = anchor.inspect(path)
+                    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                          "JOB_OBSERVATION_RECEIPT_MODE")
+                    stored = anchor.read(path, 4 * 1024 * 1024, expected=info)
+                    _need(stored == data, "JOB_OBSERVATION_RECEIPT_DRIFT")
+                    job_receipt(key, stored)
                 print("REGISTRY_PREINITIAL_RECEIPT=" + key, flush=True)
                 print("REGISTRY_PREINITIAL_GROUPS=" + _json({
                     name: {k: row[k] for k in ("state", "reason") if k in row}
@@ -2035,12 +2048,474 @@ def _observe_registry_shadow(
             _need(anchor is not None and anchor.path == state_root, "REGISTRY_SHADOW_RECEIPT_ROOT")
             key = anchor.publish_shadow_receipt(data)
             _need(key == _hash(data), "REGISTRY_SHADOW_RECEIPT")
+            if job_receipt is not None:
+                path = state_root / ("registry-shadow-" + key + ".json")
+                info = anchor.inspect(path)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                      "JOB_OBSERVATION_RECEIPT_MODE")
+                stored = anchor.read(path, 4 * 1024 * 1024, expected=info)
+                _need(stored == data, "JOB_OBSERVATION_RECEIPT_DRIFT")
+                job_receipt(key, stored)
         print("REGISTRY_SHADOW_RECEIPT=" + key, flush=True)
         print("REGISTRY_SHADOW_COUNTS=28/28 activation_authority=NO", flush=True)
         return "COMPONENT_STATUS_OBSERVED"
     finally:
         _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
+
+
+_JOB_PREPARATION_RECEIPT: ContextVar[Callable[[Path, bytes, bytes], None] | None] = ContextVar(
+    "job_preparation_receipt", default=None,
+)
+_JOB_PREPARATION_PUBLICATION: ContextVar[tuple[str, str] | None] = ContextVar(
+    "job_preparation_publication", default=None,
+)
+
+
+def _job_preparation_publication(raw: bytes, reviewed_main: str) -> str:
+    """Separate immutable artifact provenance from the loaded controller tree."""
+    context = _JOB_PREPARATION_PUBLICATION.get()
+    if context is None:
+        return reviewed_main
+    publication, expected = context
+    _need(_SHA.fullmatch(publication) is not None and expected == _hash(raw),
+          "JOB_PREPARATION_PUBLICATION")
+    return publication
+
+
+def _notify_job_preparation(path: Path, raw: bytes, receipt: bytes) -> None:
+    """Called by the existing locked adapter only after preparation readback."""
+    capture = _JOB_PREPARATION_RECEIPT.get()
+    if capture is not None:
+        capture(path, raw, receipt)
+
+
+def _read_job_preparation(path: Path, *, state_root: Path, raw: bytes,
+                          expected: bytes) -> bytes:
+    """Read the fixed receipt by descriptor while the actuator owns its lock."""
+    _need(path == state_root / ("successor-" + _hash(raw) + ".json"),
+          "JOB_PREPARATION_RECEIPT_PATH")
+    root = _protected(state_root, directory=True)
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    parent = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        _need((os.fstat(parent).st_dev, os.fstat(parent).st_ino) == (root.st_dev, root.st_ino),
+              "JOB_PREPARATION_ROOT_DRIFT")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=parent)
+        try:
+            before = os.fstat(fd)
+            _need(stat.S_ISREG(before.st_mode) and before.st_uid == before.st_gid == 0
+                  and stat.S_IMODE(before.st_mode) == 0o600 and before.st_nlink == 1
+                  and 0 < before.st_size <= 4096, "JOB_PREPARATION_RECEIPT_MODE")
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                stored = stream.read(4097)
+            _need(len(stored) == before.st_size and stored == expected
+                  and identity(os.fstat(fd)) == identity(before)
+                  and identity(os.stat(path.name, dir_fd=parent, follow_symlinks=False))
+                  == identity(before), "JOB_PREPARATION_RECEIPT_DRIFT")
+        finally:
+            os.close(fd)
+        after = _protected(state_root, directory=True)
+        _need((after.st_dev, after.st_ino) == (root.st_dev, root.st_ino),
+              "JOB_PREPARATION_ROOT_DRIFT")
+        return stored
+    finally:
+        os.close(parent)
+
+
+def _job_preparation_outcome(raw: bytes, receipt: bytes) -> str:
+    request = json.loads(raw)
+    row = json.loads(receipt)
+    _need(isinstance(row, dict) and row.get("state") == "SEALED_SUCCESSOR_PREPARED"
+          and row.get("request_sha256") == _hash(raw)
+          and all(row.get(name) == request.get(name) for name in (
+              "component", "source_commit", "dependency_digest", "prior_manifest_sha256",
+          ))
+          and all(row.get(name) is False for name in (
+              "activation_authority", "sql_applied", "runtime_behavior_verified",
+          ))
+          and all(isinstance(row.get(name), str) and _DIGEST.fullmatch(row[name])
+                  for name in ("manifest_sha256", "candidate_unit_sha256")),
+          "JOB_PREPARATION_RECEIPT_IDENTITY")
+    return _hash(receipt)
+
+
+def run_job_preparation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    published_preparation: Callable[[PublishedArtifact], bytes],
+) -> str:
+    """Execute the existing owner-specific preparation and bind actual readback.
+
+    This internal adapter does not authenticate an invocation or grant
+    activation authority. The enclosing controller must hold the job fence.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+          and plan.steps[len(records)].operation == "PREPARE", "JOB_PREPARATION_NEXT_STEP")
+    raw = ledger.next_request(plan, published_preparation=published_preparation)
+    assert raw is not None
+    _need(_JOB_PREPARATION_RECEIPT.get() is None
+          and _JOB_PREPARATION_PUBLICATION.get() is None, "JOB_PREPARATION_REENTRY")
+    from component_release_job import derive_preparation_request
+
+    item = next(a for a in plan.artifacts if a.reference == plan.steps[len(records)].artifact)
+    published = published_preparation(item)
+    _need(derive_preparation_request(plan, item, published) == raw,
+          "JOB_PREPARATION_PUBLICATION")
+    git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
+    _need(git_bytes("show", item.publication + ":" + _SELECTOR_PATH) == published,
+          "JOB_PREPARATION_PUBLICATION_BYTES")
+    publication = item.publication if raw == published else reviewed_main
+    source_check()
+    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    receipts: list[str] = []
+
+    def capture(path: Path, request: bytes, expected: bytes) -> None:
+        _need(not receipts and request == raw, "JOB_PREPARATION_SCOPE")
+        stored = _read_job_preparation(path, state_root=state_root, raw=raw, expected=expected)
+        receipts.append(_job_preparation_outcome(raw, stored))
+
+    token = _JOB_PREPARATION_RECEIPT.set(capture)
+    publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
+    try:
+        with _pinned_request_history(ledger.historical_request):
+            result = run_component_release(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path,
+            )
+    finally:
+        _JOB_PREPARATION_PUBLICATION.reset(publication_token)
+        _JOB_PREPARATION_RECEIPT.reset(token)
+    _need(result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+          and len(receipts) == 1, "JOB_PREPARATION_OUTCOME_UNPROVEN")
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=result, receipt_sha256=receipts[0],
+                         protected_receipt_verified=True)
+
+
+def run_job_reuse_preparation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    published_preparation: Callable[[PublishedArtifact], bytes], reconcile: bool = False,
+) -> str:
+    """Re-attest an existing seal without staging, changing units or writing SQL.
+
+    This also recovers a lost response after a durable preparation receipt.
+    Missing or stale evidence never falls through to a preparation actuator.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    source_check()
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "PREPARE",
+              "JOB_PREPARATION_RECONCILE_SCOPE")
+        raw = claim.raw
+        ordinal = claim.ordinal
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation == "PREPARE",
+              "JOB_PREPARATION_REUSE_SCOPE")
+        ordinal = len(records)
+        raw = ledger.next_request(plan, published_preparation=published_preparation)
+        assert raw is not None
+    from component_release_job import derive_preparation_request
+
+    item = next(a for a in plan.artifacts if a.reference == plan.steps[ordinal].artifact)
+    published = published_preparation(item)
+    _need(derive_preparation_request(plan, item, published) == raw,
+          "JOB_PREPARATION_PUBLICATION")
+    git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
+    publication = item.publication if raw == published else reviewed_main
+    release_root, layout = _observation_layout(state_root, backup_root)
+    path = state_root / ("successor-" + _hash(raw) + ".json")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+    token = _OBSERVATION_CLOSURE.set(True)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with _pinned_request_history(ledger.historical_request):
+            module, stage = _load_registry_inventory(
+                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+            )
+            with module._pinned_inventory_roots(
+                state_root, backup_root, release_root=release_root, layout=layout,
+            ):
+                anchor = module._inventory_anchor(path)
+                _need(anchor is not None and anchor.path == state_root,
+                      "JOB_PREPARATION_REUSE_ROOT")
+                info = anchor.inspect(path)
+                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                      "JOB_PREPARATION_RECEIPT_MODE")
+                data = anchor.read(path, 4096, expected=info)
+                key = _job_preparation_outcome(raw, data)
+                selection = {
+                    "component": item.component, "prepare_commit": publication,
+                    "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
+                }
+                _load_registry_shadow_verifiers(
+                    reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+                )
+                def collect() -> Any:
+                    return module.collect_inventory(
+                        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                        source_check=source_check, state_root=state_root, backup_root=backup_root,
+                        lock_path=lock_path, lock_fd=fd, observation_only=True,
+                    )
+                inventory = collect()
+                artifact = module.prepared_registry_artifact(
+                    stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
+                    git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+                )
+                module.verify_prepared_registry_prior(artifact, inventory)
+                _need(artifact.receipt_digest == key
+                      and module.inventory_digest(collect()) == module.inventory_digest(inventory)
+                      and anchor.read(path, 4096, expected=info) == data,
+                      "JOB_PREPARATION_REUSE_DRIFT")
+                source_check()
+                if not reconcile:
+                    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
+                                         reuse_prepared=True)
+                return ledger.finish(
+                    plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                    receipt_sha256=key, protected_receipt_verified=True,
+                )
+    finally:
+        _OBSERVATION_CLOSURE.reset(token)
+        os.close(fd)
+
+
+_JOB_ACTIVATION_RECEIPT: ContextVar[Callable[[bytes, str, str], None] | None] = ContextVar(
+    "job_activation_receipt", default=None,
+)
+_JOB_ACTIVATION_RECONCILE: ContextVar[bool] = ContextVar(
+    "job_activation_reconcile", default=False,
+)
+
+
+def _require_job_activation_journal(raw: bytes, journal: Path, backup: Path,
+                                    reviewed_main: str) -> None:
+    """An in-flight claim is not permission to begin a new activation."""
+    _need(os.path.lexists(journal) and os.path.lexists(backup),
+          "JOB_ACTIVATION_RECONCILE_JOURNAL_REQUIRED")
+    _protected(backup, directory=True)
+    info = _protected(journal)
+    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+          "JOB_ACTIVATION_JOURNAL_MODE")
+    data = _read_evidence(journal, 16 * 1024 * 1024, expected=info)
+    _need(bool(data) and data.endswith(b"\n"), "JOB_ACTIVATION_JOURNAL_BOUNDS")
+    first = json.loads(data.splitlines()[0])
+    _need(isinstance(first, dict) and first.get("phase") == "ADMISSION"
+          and first.get("request_sha256") == _hash(raw)
+          and first.get("reviewed_main") == reviewed_main,
+          "JOB_ACTIVATION_RECONCILE_JOURNAL_IDENTITY")
+
+
+def _job_activation_journal_outcome(raw: bytes, journal: bytes, result: str,
+                                    plan: dict[str, Any], reviewed_main: str) -> str:
+    """Only the terminal journal of the already verified mechanical transition."""
+    _need(0 < len(journal) <= 16 * 1024 * 1024 and journal.endswith(b"\n"),
+          "JOB_ACTIVATION_JOURNAL_BOUNDS")
+    rows = [json.loads(line) for line in journal.splitlines()]
+    first, last = rows[0], rows[-1]
+    _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
+                     "COMPONENT_GENERATION_ROLLED_BACK"), "JOB_ACTIVATION_RESULT")
+    new = result != "COMPONENT_GENERATION_ROLLED_BACK"
+    _need(first.get("phase") == "ADMISSION" and first.get("request_sha256") == _hash(raw)
+          and first.get("reviewed_main") == reviewed_main
+          and last.get("phase") == ("COMPONENT_RUNTIME_ACCEPTED" if new
+                                    else "COMPONENT_ROLLBACK_VERIFIED")
+          and last.get("source_commit") == plan["source_commit" if new else "baseline_commit"]
+          and last.get("dependency_digest") == plan["dependency_digest"]
+          and last.get("neighbors_unchanged") is True, "JOB_ACTIVATION_JOURNAL_IDENTITY")
+    return _hash(journal)
+
+
+def _job_registry_terminal_outcome(raw: bytes, terminal: bytes, *,
+                                    result: str, scope: dict[str, str]) -> str:
+    """Bind the already reconciled registry writer's immutable terminal phase."""
+    _need(0 < len(terminal) <= 64 * 1024
+          and result in ("ACTIVATED", "NOT_ACTIVATED"), "JOB_REGISTRY_TERMINAL")
+    row = json.loads(terminal)
+    _need(isinstance(row, dict) and row.get("schema") == 1
+          and row.get("request_sha256") == _hash(raw)
+          and row.get("scope") == scope and row.get("result") == result
+          and isinstance(row.get("plan_sha256"), str)
+          and _DIGEST.fullmatch(row["plan_sha256"]) is not None,
+          "JOB_REGISTRY_TERMINAL_IDENTITY")
+    return _hash(terminal)
+
+
+def run_job_activation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    reconcile: bool = False,
+) -> str:
+    """New activation or exact existing adapter journal reconciliation."""
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_REENTRY")
+    source_check()
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "ACTIVATE",
+              "JOB_ACTIVATION_RECONCILE_SCOPE")
+        raw = claim.raw
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation == "ACTIVATE", "JOB_ACTIVATION_NEXT_STEP")
+
+        def no_prepare(_: Any) -> bytes:
+            raise RuntimeError("COMPONENT_HOST_JOB_ACTIVATION_PREPARE_FORBIDDEN")
+
+        raw = ledger.next_request(plan, published_preparation=no_prepare)
+        assert raw is not None
+        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    receipts: list[tuple[str, str]] = []
+
+    def capture(request: bytes, result: str, key: str) -> None:
+        _need(not receipts and request == raw and _DIGEST.fullmatch(key) is not None,
+              "JOB_ACTIVATION_RECEIPT_SCOPE")
+        receipts.append((result, key))
+
+    token = _JOB_ACTIVATION_RECEIPT.set(capture)
+    reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
+    try:
+        with _pinned_request_history(ledger.historical_request):
+            status = run_component_release(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path,
+            )
+    finally:
+        _JOB_ACTIVATION_RECONCILE.reset(reconcile_token)
+        _JOB_ACTIVATION_RECEIPT.reset(token)
+    _need(len(receipts) == 1 and status == receipts[0][0], "JOB_ACTIVATION_OUTCOME_UNPROVEN")
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=status, receipt_sha256=receipts[0][1],
+                         protected_receipt_verified=True)
+
+
+def _job_observation_outcome(
+    raw: bytes, receipt: bytes, key: str, *, reviewed_main: str,
+    expected_lanes: frozenset[tuple[str, str]],
+    git_bytes: Callable[..., bytes], boot_id: str,
+) -> str:
+    """Classify anchored receipt bytes, never stdout or a caller's PASS flag."""
+    _need(0 < len(receipt) <= 4 * 1024 * 1024 and _hash(receipt) == key,
+          "JOB_OBSERVATION_RECEIPT_HASH")
+    row = json.loads(receipt)
+    request = json.loads(raw)
+    _need(isinstance(row, dict) and row.get("schema_version") == 1
+          and row.get("reviewed_main") == reviewed_main
+          and row.get("request_sha256") == _hash(raw)
+          and row.get("activation_authority") is False
+          and row.get("registry_written") is False, "JOB_OBSERVATION_IDENTITY")
+    if request.get("mode") == "PREINITIAL_PREREQUISITE":
+        refs = _preinitial_references(request)
+        _need(len(refs) == 1, "JOB_OBSERVATION_SCOPE")
+        ref = refs[0]
+        prepared = _reviewed_request_bytes(
+            ref["prepare_commit"], ref["prepare_request_sha256"], git_bytes,
+        )
+        _need(_hash(prepared) == ref["prepare_request_sha256"],
+              "JOB_OBSERVATION_PREPARE")
+        plan = json.loads(prepared)
+        _preinitial_activation_receipt(
+            receipt, {**ref, "preinitial_observation_sha256": key}, plan,
+            reviewed_main=reviewed_main, git_bytes=git_bytes, boot_id=boot_id,
+        )
+        return "PREINITIAL_EVIDENCE_OBSERVED"
+    comparison = row.get("comparison")
+    _need(row.get("state") == "SHADOW_PARITY_VERIFIED"
+          and isinstance(comparison, dict)
+          and comparison.get("state") == "SHADOW_PARITY_VERIFIED"
+          and comparison.get("activation_authority") is False
+          and comparison.get("registry_written") is False
+          and comparison.get("inventory_sha256") == row.get("inventory_sha256"),
+          "JOB_OBSERVATION_SHADOW")
+    lanes = comparison.get("lanes")
+    _need(isinstance(lanes, list) and len(lanes) == len(expected_lanes) == 28
+          and all(isinstance(lane, dict) for lane in lanes)
+          and {(lane.get("consumer"), lane.get("lane")) for lane in lanes} == expected_lanes,
+          "JOB_OBSERVATION_LANES")
+    return "SHADOW_PARITY_VERIFIED_28_OF_28"
+
+
+def run_job_observation(
+    plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    state_root: Path, backup_root: Path, lock_path: Path,
+    reconcile: bool = False,
+) -> str:
+    """Internal verified-controller adapter for an observation.
+
+    Admission, publication verification and the job-wide fence remain the
+    enclosing controller's responsibility. Explicit reconciliation can
+    recollect only read-only observation evidence for the exact old claim.
+    The fixed observation adapter retains its own lock and physical gates.
+    """
+    _need(os.geteuid() == 0, "ROOT_REQUIRED")
+    state, records = ledger.snapshot(plan)
+    source_check()
+    if reconcile:
+        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation in (
+            "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+        ), "JOB_OBSERVATION_RECONCILE_SCOPE")
+        # Read-only collection of a fresh proof, not re-execution of a
+        # runtime mutation or acceptance of an unverified old receipt.
+        raw = claim.raw
+    else:
+        _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
+              and plan.steps[len(records)].operation in (
+                  "OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW",
+              ), "JOB_OBSERVATION_NEXT_STEP")
+
+        def no_prepare(_: Any) -> bytes:
+            raise RuntimeError("COMPONENT_HOST_JOB_OBSERVATION_PREPARE_FORBIDDEN")
+
+        raw = ledger.next_request(plan, published_preparation=no_prepare)
+        assert raw is not None
+        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    outcomes: list[tuple[str, str]] = []
+
+    def capture(key: str, receipt: bytes) -> None:
+        _need(not outcomes, "JOB_OBSERVATION_MULTIPLE_RECEIPTS")
+        # The verified observation closure loaded the canonical catalogue.
+        from bybit_workbench.p90_component_contracts import declared_lane_scope
+
+        result = _job_observation_outcome(
+            raw, receipt, key, reviewed_main=reviewed_main,
+            expected_lanes=declared_lane_scope(), git_bytes=git_bytes,
+            boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        )
+        outcomes.append((result, key))
+
+    with _pinned_request_history(ledger.historical_request):
+        status = _observe_registry_shadow(
+            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            source_check=source_check, state_root=state_root, backup_root=backup_root,
+            lock_path=lock_path, job_receipt=capture,
+        )
+    _need(status == "COMPONENT_STATUS_OBSERVED" and len(outcomes) == 1,
+          "JOB_OBSERVATION_OUTCOME_UNPROVEN")
+    result, key = outcomes[0]
+    source_check()
+    return ledger.finish(plan, claim, adapter_result=result, receipt_sha256=key,
+                         protected_receipt_verified=True)
 
 
 def _activate_initial_registry(
@@ -2371,6 +2846,47 @@ def _historical_neighbor_matcher(
 
 
 _SELECTOR_PATH = "operations/infrastructure/component_release_request.json"
+
+# Request authority and Git source authority are intentionally distinct.
+# Only the verified controller may bind its protected operational history.
+_REQUEST_HISTORY: ContextVar[Callable[[str, str], bytes | None] | None] = ContextVar(
+    "reviewed_release_request_history", default=None,
+)
+
+
+@contextmanager
+def _pinned_request_history(lookup: Callable[[str, str], bytes | None]) -> Iterator[None]:
+    """Bind one verified job ledger reader; never virtualize Git operations."""
+    _need(_REQUEST_HISTORY.get() is None, "REQUEST_HISTORY_ALREADY_BOUND")
+    token = _REQUEST_HISTORY.set(lookup)
+    try:
+        yield
+    finally:
+        _REQUEST_HISTORY.reset(token)
+
+
+def _reviewed_request_bytes(
+    main: str, request_sha256: str, git_bytes: Callable[..., bytes],
+) -> bytes:
+    """Exact protected operational intent, or the genuine legacy Git request.
+
+    The caller still verifies ancestry, request digest/legacy batch child,
+    admission, sealed artifact and outcome. An intent is not acceptance.
+    A corrupt operational record never falls back to a Git selector.
+    """
+    lookup = _REQUEST_HISTORY.get()
+    if lookup is not None:
+        _need(isinstance(main, str) and _SHA.fullmatch(main) is not None
+              and isinstance(request_sha256, str) and _DIGEST.fullmatch(request_sha256) is not None,
+              "REQUEST_HISTORY_IDENTITY")
+        raw = lookup(main, request_sha256)
+        if raw is not None:
+            _need(isinstance(raw, bytes) and 0 < len(raw) <= 4096
+                  and _hash(raw) == request_sha256, "REQUEST_HISTORY_DRIFT")
+            return raw
+    return git_bytes("show", main + ":" + _SELECTOR_PATH)
+
+
 # Fixed registry, never a path/module/unit supplied by a request. A known
 # component without a complete adapter must fail before any host mutation.
 _SELECTED_PAYLOADS = {
@@ -2568,7 +3084,7 @@ def _preinitial_activation_receipt(
     _need(isinstance(main, str) and _SHA.fullmatch(main) is not None,
           "PREINITIAL_ACTIVATION_SOURCE")
     git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
-    observed = git_bytes("show", main + ":" + _SELECTOR_PATH)
+    observed = _reviewed_request_bytes(main, body["request_sha256"], git_bytes)
     _need(_hash(observed) == body.get("request_sha256"), "PREINITIAL_ACTIVATION_SOURCE")
     refs = _preinitial_references(json.loads(observed))
     component = plan["component"]
@@ -2715,6 +3231,8 @@ def _run_preinitial_successor_locked(
     resume = os.path.lexists(journal) or os.path.lexists(backup)
     _need(not resume or (os.path.lexists(journal) and os.path.lexists(backup)),
           "PREINITIAL_ACTIVATION_OUTCOME_RECONCILE")
+    if _JOB_ACTIVATION_RECONCILE.get():
+        _require_job_activation_journal(raw, journal, backup, reviewed_main)
     with module._pinned_preinitial_inventory(state_root, backup_root):
         _load_registry_shadow_verifiers(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
@@ -2772,11 +3290,33 @@ def _run_preinitial_successor_locked(
         selection, plan, request_sha256=key, target_manifest=artifact.release.artifact_digest,
         guard=guard,
     )
-    result = actuate(compatibility, admission, preinitial=True)
+    try:
+        result = actuate(compatibility, admission, preinitial=True)
+    except RuntimeError as exc:
+        if _JOB_ACTIVATION_RECEIPT.get() is None or str(exc) not in (
+            "COMPONENT_DEPLOY_FAILED_ROLLBACK_VERIFIED",
+            "COMPONENT_DEPENDENCY_BIND_FAILED_ROLLBACK_VERIFIED",
+        ):
+            raise
+        # Only these existing exact adapter outcomes plus the subsequently
+        # read protected terminal rollback journal may close the job.
+        result = "COMPONENT_GENERATION_ROLLED_BACK"
     guard()
     schema.verify_preinitial_empty(stage)
     _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
                      "COMPONENT_GENERATION_ROLLED_BACK"), "PREINITIAL_ACTIVATION_TERMINAL")
+    capture = _JOB_ACTIVATION_RECEIPT.get()
+    if capture is not None:
+        with module._pinned_preinitial_inventory(state_root, backup_root):
+            anchor = module._preinitial_inventory_anchor(journal)
+            _need(anchor is not None and anchor.path == state_root, "JOB_ACTIVATION_JOURNAL_ROOT")
+            journal_info = anchor.inspect(journal)
+            _need(journal_info.st_gid == 0 and stat.S_IMODE(journal_info.st_mode) == 0o600,
+                  "JOB_ACTIVATION_JOURNAL_MODE")
+            stored = anchor.read(journal, 16 * 1024 * 1024, expected=journal_info)
+            key = _job_activation_journal_outcome(raw, stored, result, plan, reviewed_main)
+        guard()
+        capture(raw, result, key)
     return result
 
 
@@ -2858,6 +3398,8 @@ def _run_registry_successor_locked(
     )
     key = _hash(raw)
     saved_transition = adapter.saved_transition(key, scope)
+    if _JOB_ACTIVATION_RECONCILE.get():
+        _need(saved_transition is not None, "JOB_REGISTRY_RECONCILE_INTENT_REQUIRED")
     candidate, readback = evidence(
         adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
         git_bytes=git_bytes, source_check=source_check, state_root=state_root,
@@ -2897,8 +3439,17 @@ def _run_registry_successor_locked(
         request_sha256=key, scope=scope, source_check=guard, actuate=apply,
     )
     _need(result in ("ACTIVATED", "NOT_ACTIVATED"), "REGISTRY_SUCCESSOR_TERMINAL")
-    return ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
-            else "COMPONENT_GENERATION_ROLLED_BACK")
+    status = ("COMPONENT_RUNTIME_ACCEPTED" if result == "ACTIVATED"
+              else "COMPONENT_GENERATION_ROLLED_BACK")
+    capture = _JOB_ACTIVATION_RECEIPT.get()
+    if capture is not None:
+        terminal = adapter._writer.receipts.transition_phase(key, "terminal")
+        _need(isinstance(terminal, bytes), "JOB_REGISTRY_TERMINAL_MISSING")
+        guard()
+        capture(raw, status, _job_registry_terminal_outcome(
+            raw, terminal, result=result, scope=scope,
+        ))
+    return status
 
 
 def run_component_release(
@@ -2915,7 +3466,7 @@ def run_component_release(
             # The source-verified permanent controller owns this one
             # transient lock path. All existing actuator flock gates remain.
             source_check()
-            _need(git_bytes("show", reviewed_main + ":" + _SELECTOR_PATH) == raw,
+            _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
                   "LOCK_BOOTSTRAP_SOURCE")
             _ensure_shared_release_lock(lock_path)
         if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",

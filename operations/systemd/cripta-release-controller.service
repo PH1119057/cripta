@@ -15,7 +15,7 @@ Environment=PYTHONNOUSERSITE=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/bin/python3 /usr/local/libexec/cripta-release-controller/cripta-release-controller
-TimeoutStartSec=5400
+TimeoutStartSec=21600
 NoNewPrivileges=yes
 # Preserve the approved migration actor on systemd 255 (owner decision #511).
 AmbientCapabilities=CAP_SETUID

@@ -511,3 +511,120 @@ def test_credential_invalid_permissions_and_symlink(tmp_path, monkeypatch):
     path.symlink_to(tmp_path / "absent")
     with pytest.raises(github.GitHubEvidenceError, match="GITHUB_READ_CREDENTIAL_PERMISSIONS"):
         github._read_github_pat()
+
+
+# RC2: operational admission may reuse an exact previously reviewed publication.
+def _published_fixture(monkeypatch):
+    current = "e" * 40
+    current_tree = "f" * 40
+    main_runs = [{
+        "id": 400, "name": "quality", "event": "push",
+        "head_sha": TARGET, "head_branch": "main",
+        "status": "completed", "conclusion": "success",
+    }]
+    trees = {TARGET: TREE, HEAD: TREE}
+    compare = {
+        "status": "ahead", "base_commit": {"sha": TARGET},
+        "merge_base_commit": {"sha": TARGET}, "behind_by": 0,
+    }
+    def get(path, params=None):
+        if path == "/commits/main":
+            return {"sha": current, "commit": {"tree": {"sha": current_tree}}}
+        if path == f"/compare/{TARGET}...{current}":
+            return compare
+        for commit, tree in trees.items():
+            if path == f"/commits/{commit}":
+                return {"sha": commit, "commit": {"tree": {"sha": tree}}}
+        if path == "/actions/runs" and (params or {}).get("event") == "push":
+            return {"workflow_runs": main_runs}
+        return fake_get_json(path, params)
+    monkeypatch.setattr(github, "_get_json", get)
+    return current, current_tree, trees, compare, main_runs
+
+
+def test_publication_reuses_old_exact_review_without_new_ci(monkeypatch):
+    current, current_tree, _, _, _ = _published_fixture(monkeypatch)
+    evidence = github.published_release_evidence(TARGET)
+    assert evidence.publication_commit == TARGET
+    assert evidence.publication_tree == TREE
+    assert evidence.reviewed_main == current
+    assert evidence.reviewed_main_tree == current_tree
+    assert evidence.merged_pr_head == HEAD
+    assert evidence.required_checks == {"scope": "success", "quality": "success"}
+    assert evidence.main_quality_run_id == 400
+    # The legacy rail must retain its exact-current-main behavior.
+    with pytest.raises(github.GitHubEvidenceError, match="TARGET_NOT_CURRENT_MAIN"):
+        github.release_evidence(TARGET)
+
+
+def test_publication_rejects_nonancestor(monkeypatch):
+    _, _, _, compare, _ = _published_fixture(monkeypatch)
+    compare["status"] = "diverged"
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_NOT_ON_MAIN"):
+        github.published_release_evidence(TARGET)
+
+
+def test_publication_rejects_unreviewed_merged_tree(monkeypatch):
+    _, _, trees, _, _ = _published_fixture(monkeypatch)
+    trees[HEAD] = "1" * 40
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_REVIEWED_TREE_DRIFT"):
+        github.published_release_evidence(TARGET)
+
+
+@pytest.mark.parametrize("state, conclusion", [
+    ("queued", None), ("completed", "failure"), ("completed", "cancelled"),
+])
+def test_publication_requires_latest_main_quality(monkeypatch, state, conclusion):
+    _, _, _, _, runs = _published_fixture(monkeypatch)
+    runs.append({**runs[0], "id": 401, "status": state, "conclusion": conclusion})
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_MAIN_QUALITY_NOT_PASS"):
+        github.published_release_evidence(TARGET)
+
+
+def test_publication_rejects_wrong_push_branch(monkeypatch):
+    _, _, _, _, runs = _published_fixture(monkeypatch)
+    runs[0]["head_branch"] = "core/not-main"
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_MAIN_QUALITY_MISSING"):
+        github.published_release_evidence(TARGET)
+
+
+def test_publication_rejects_missing_main_quality(monkeypatch):
+    _, _, _, _, runs = _published_fixture(monkeypatch)
+    runs.clear()
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_MAIN_QUALITY_MISSING"):
+        github.published_release_evidence(TARGET)
+
+
+def test_publication_rejects_main_move_during_evidence(monkeypatch):
+    current, current_tree, _, _, _ = _published_fixture(monkeypatch)
+    observations = iter([(current, current_tree), ("2" * 40, "3" * 40)])
+    monkeypatch.setattr(github, "current_main", lambda: next(observations))
+    with pytest.raises(github.GitHubEvidenceError, match="PUBLICATION_MAIN_MOVED_DURING_VERIFY"):
+        github.published_release_evidence(TARGET)
+
+
+def test_job_independent_research_advance_keeps_pinned_runtime(monkeypatch):
+    rows = [
+        {"status": "modified", "filename": "research/microstructure/report.md"},
+        {"status": "renamed", "filename": "tests/research/test_new.py",
+         "previous_filename": "tests/research/test_old.py"},
+    ]
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(rows))
+    assert github.component_job_advance(TARGET, HEAD) == (
+        "research/microstructure/report.md", "tests/research/test_new.py",
+        "tests/research/test_old.py",
+    )
+    with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+        github.component_maintenance_advance(TARGET, HEAD)
+
+
+@pytest.mark.parametrize("path", [
+    "docs/SECURITY.md", "operations/infrastructure/component_release_catalogue.json",
+    "research/server/connectivity/safety_observer.py", "src/bybit_workbench/execution.py",
+    ".github/workflows/quality.yml", "uv.lock",
+])
+def test_job_source_advance_rejects_policy_revocation_and_executable_overlap(monkeypatch, path):
+    rows = [{"status": "modified", "filename": path}]
+    monkeypatch.setattr(github, "_get_json", lambda *_a: _maintenance_comparison(rows))
+    with pytest.raises(github.GitHubEvidenceError, match="COMPONENT_SOURCE_OVERLAP"):
+        github.component_job_advance(TARGET, HEAD)

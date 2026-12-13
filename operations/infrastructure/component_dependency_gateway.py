@@ -504,7 +504,7 @@ def successor_inputs(
     gid = grp.getgrnam("cripta").gr_gid
     prior_manifest = read_file(old / _MANIFEST, gid, 0o440, request["prior_manifest_sha256"])
     meta = unseal(prior_manifest)
-    reviewed = git_bytes("show", main + ":" + stage._REQUEST)
+    reviewed = host._reviewed_request_bytes(main, key, git_bytes)
     if json.loads(reviewed).get("operation") == "ACTIVATE_SEALED_SUCCESSOR":
         selection, previous = stage._selected_successor_preparation(
             reviewed, reviewed_main=main, git_bytes=git_bytes,

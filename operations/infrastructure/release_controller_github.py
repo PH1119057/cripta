@@ -434,6 +434,20 @@ def source_can_fast_forward(source_head: str, target: str) -> bool:
 
 
 def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
+    return _component_independent_advance(base, head, research=False)
+
+
+def component_job_advance(base: str, head: str) -> tuple[str, ...]:
+    """RC4: only reviewed, independently scoped Research/Maintenance paths.
+
+    Canonical policy, catalogue/revocation, shared code, CI, unknown paths
+    and both sides of cross-scope renames still block. No new source bytes
+    enter the admitted job's executable closure.
+    """
+    return _component_independent_advance(base, head, research=True)
+
+
+def _component_independent_advance(base: str, head: str, *, research: bool) -> tuple[str, ...]:
     """Prove a bounded independent source advance, not a new release admission.
 
     Only the explicitly isolated MAINTENANCE roots are eligible. A shared
@@ -463,6 +477,11 @@ def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
         "operations/maintenance/", "tests/maintenance/",
         "scripts/maintenance/", ".github/scripts/maintenance/",
     )
+    if research:
+        # DEV 50.1 isolates Research. Its historical research/server code
+        # is not assumed non-runtime merely because of the directory name.
+        allowed_prefixes += ("research/microstructure/", "research/history/",
+                             "research/examples/", "tests/research/", "scripts/research/")
 
     def independent(path: object) -> bool:
         return (
@@ -512,6 +531,95 @@ def release_evidence(target: str) -> ReleaseEvidence:
         merged_pr_head=head_sha,
         required_checks=checks,
         ruleset_ids=ruleset_ids,
+    )
+
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedReleaseEvidence:
+    """A reviewed immutable publication, distinct from today's operational HEAD."""
+
+    publication_commit: str
+    publication_tree: str
+    reviewed_main: str
+    reviewed_main_tree: str
+    merged_pr_number: int
+    merged_pr_head: str
+    required_checks: dict[str, str]
+    ruleset_ids: tuple[int, ...]
+    main_quality_run_id: int
+
+
+def _exact_commit_tree(commit: str) -> str:
+    if not isinstance(commit, str) or SHA.fullmatch(commit) is None:
+        raise GitHubEvidenceError("PUBLICATION_COMMIT_INVALID")
+    payload = _get_json(f"/commits/{commit}")
+    if not isinstance(payload, dict) or payload.get("sha") != commit:
+        raise GitHubEvidenceError("PUBLICATION_COMMIT_IDENTITY")
+    data = payload.get("commit")
+    tree = data.get("tree") if isinstance(data, dict) else None
+    digest = tree.get("sha") if isinstance(tree, dict) else None
+    if not isinstance(digest, str) or SHA.fullmatch(digest) is None:
+        raise GitHubEvidenceError("PUBLICATION_TREE_INVALID")
+    return digest
+
+
+def _publication_main_quality(commit: str) -> int:
+    runs = _pages(
+        "/actions/runs", list_key="workflow_runs",
+        params={"head_sha": commit, "event": "push"},
+    )
+    matches = [row for row in runs if row.get("name") == "quality"
+               and row.get("head_sha") == commit and row.get("event") == "push"
+               and row.get("head_branch") == "main"]
+    if not matches or any(type(row.get("id")) is not int or row["id"] <= 0
+                          for row in matches):
+        raise GitHubEvidenceError("PUBLICATION_MAIN_QUALITY_MISSING")
+    latest = max(matches, key=lambda row: row["id"])
+    if latest.get("status") != "completed" or latest.get("conclusion") != "success":
+        raise GitHubEvidenceError("PUBLICATION_MAIN_QUALITY_NOT_PASS")
+    return int(latest["id"])
+
+
+def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
+    """Re-attest an already published artifact without launching CI.
+
+    The publication must be an exact merged main commit, not a caller-selected
+    unreviewed candidate SHA. Current-main membership and required checks are
+    independently collected. A candidate contained in this publication still
+    needs the separately reviewed manifest, exact closure and host admission.
+    The old latest-main-only release_evidence() remains unchanged.
+    """
+    if not isinstance(publication, str) or SHA.fullmatch(publication) is None:
+        raise GitHubEvidenceError("PUBLICATION_COMMIT_INVALID")
+    main, main_tree = current_main()
+    if not source_can_fast_forward(publication, main):
+        raise GitHubEvidenceError("PUBLICATION_NOT_ON_MAIN")
+    tree = _exact_commit_tree(publication)
+    if publication == main and tree != main_tree:
+        raise GitHubEvidenceError("PUBLICATION_TREE_MISMATCH")
+    required, ruleset_ids = _required_status_checks()
+    pr = _merged_pr(publication)
+    pr_head = pr["head"]["sha"]
+    # This reusable publication path currently admits the exact reviewed
+    # tree only. A different merged tree needs an explicitly proved final
+    # tree review, not inference from the old head's successful scope.
+    if _exact_commit_tree(pr_head) != tree:
+        raise GitHubEvidenceError("PUBLICATION_REVIEWED_TREE_DRIFT")
+    checks = _status_checks(head_sha=pr_head, required=required)
+    main_quality = _publication_main_quality(publication)
+    if current_main() != (main, main_tree):
+        raise GitHubEvidenceError("PUBLICATION_MAIN_MOVED_DURING_VERIFY")
+    return PublishedReleaseEvidence(
+        publication_commit=publication,
+        publication_tree=tree,
+        reviewed_main=main,
+        reviewed_main_tree=main_tree,
+        merged_pr_number=pr["number"],
+        merged_pr_head=pr_head,
+        required_checks=checks,
+        ruleset_ids=ruleset_ids,
+        main_quality_run_id=main_quality,
     )
 
 
