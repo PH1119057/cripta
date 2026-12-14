@@ -408,6 +408,23 @@ their own single-writer and loaded-identity obligations. They cannot be safely
 represented by one generic `systemctl`/`journalctl` prefix, so this family
 produces no proven `DELETE` or `CONSOLIDATE` candidate.
 
+### Git REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The seven `GIT`-family entries remain `REVIEW`:
+
+```text
+source-checkout worktree/status/HEAD forensic  = 3
+remote ref/fetch provenance                    = 2
+generic Git/GitHub CLI placeholders            = 2
+TOTAL REVIEW                                  = 7
+```
+
+The source-checkout routes are read-only but actor- and path-specific
+(`cripta`, `/srv/cripta/source_checkout`). Remote fetch/refs routes have
+network and provenance effects, while generic `git`/`gh` entries are not proof
+that arbitrary Git operations are intended. These obligations are not
+equivalent, so no safe `DELETE` or `CONSOLIDATE` candidate is proven.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
