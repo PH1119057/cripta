@@ -1382,6 +1382,8 @@ def _load_registry_writer(
             sys.modules[name] = module
             loaded.append(name)
             exec(compile(data, module.__file__, "exec"), module.__dict__)
+            module.__dict__["__cripta_reviewed_main__"] = reviewed_main
+            module.__dict__["__cripta_source_sha256__"] = _hash(data)
         peer = sys.modules["component_registry_peer"]
         writer = sys.modules["component_registry_writer"]
         receipts = sys.modules["component_registry_receipts"]
