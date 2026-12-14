@@ -49,7 +49,7 @@ def controller(monkeypatch):
     ("COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED", 20),
 ])
 def test_selected_component_does_not_require_legacy_baselines(controller, status, rc, capsys):
-    controller["_run_reviewed_component"] = lambda *_: status
+    controller["_run_reviewed_component"] = lambda *_, **__: status
     assert controller["main"]() == rc
     output = capsys.readouterr().out
     assert "RELEASE_CONTROLLER=" + status in output
@@ -57,7 +57,7 @@ def test_selected_component_does_not_require_legacy_baselines(controller, status
 
 
 def test_unknown_component_failure_never_falls_back_to_full(controller):
-    def reject(*_):
+    def reject(*_, **__):
         raise controller["ControllerError"]("SELECTED_COMPONENT_SCOPE")
 
     controller["_run_reviewed_component"] = reject
@@ -71,7 +71,7 @@ def test_full_release_still_requires_legacy_baseline(controller):
         calls.append(root)
         raise controller["ControllerError"]("BASELINE_NOT_PROVEN")
 
-    controller.update(_run_reviewed_component=lambda *_: None,
+    controller.update(_run_reviewed_component=lambda *_, **__: None,
                       _commit_from_current=old_baseline, RUNTIME_ROOT=Path("/runtime"))
     assert controller["main"]() == 20
     assert calls == [Path("/runtime")]
@@ -133,7 +133,7 @@ def test_stale_job_handoff_blocks_legacy_dispatch(controller):
     def reject(*_):
         raise RuntimeError("JOB_SUBMISSION_RECONCILE")
     controller["take_job_submission"] = reject
-    controller["_run_reviewed_component"] = lambda *_: pytest.fail("legacy fallback")
+    controller["_run_reviewed_component"] = lambda *_, **__: pytest.fail("legacy fallback")
     assert controller["main"]() == 20
 
 
@@ -146,7 +146,7 @@ def test_resume_dispatch_is_explicit_and_stays_on_job_rail(controller):
     controller.update(
         take_job_submission=lambda _: (b"exact", key, True),
         _run_reviewed_job=run,
-        _run_reviewed_component=lambda *_: pytest.fail("legacy fallback"),
+        _run_reviewed_component=lambda *_, **__: pytest.fail("legacy fallback"),
     )
     assert controller["main"]() == 20
     assert calls == [(b"exact", key, True)]
