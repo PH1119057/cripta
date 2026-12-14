@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -172,6 +172,10 @@ def test_market_retries_only_typed_temporary_whole_snapshot(monkeypatch, case):
         def rollback(self):
             rolled.append(self)
 
+        def execute(self, sql):
+            assert sql == "SELECT pg_catalog.clock_timestamp()"
+            return SimpleNamespace(fetchone=lambda: (datetime(2026, 12, 14, tzinfo=UTC),))
+
     def connect(**kwargs):
         assert "default_transaction_read_only=on" in kwargs["options"]
         db = DB()
@@ -209,6 +213,8 @@ def test_market_retries_only_typed_temporary_whole_snapshot(monkeypatch, case):
 def test_market_child_refusal_is_diagnostic_only():
     for raw, expected in (
         (b"Traceback...\nObserverPublicationPending: R06_PUBLICATION_IDENTITY_OR_AGE_INVALID",
+         "CHILD_R06_PUBLICATION_AGE_PENDING"),
+        (b"EntryPublicationUnavailable: R06_PUBLICATION_IDENTITY_OR_AGE_INVALID",
          "CHILD_R06_PUBLICATION_IDENTITY_OR_AGE_INVALID"),
         (b"EntryPublicationUnavailable: R06_NATIVE_REF_MALFORMED",
          "CHILD_R06_NATIVE_REF_MALFORMED"),
@@ -220,3 +226,67 @@ def test_market_child_refusal_is_diagnostic_only():
         assert collector._child_refusal(result) == expected
         with pytest.raises(collector.MarketCollectorBlocked, match=expected):
             collector._read_result(result, b"x", 107, object())
+
+
+
+@pytest.mark.parametrize("offset", [0, -6, 1])
+def test_market_snapshot_clock_is_acquired_before_readers(monkeypatch, offset):
+    """A new second may become visible after Python starts the probe."""
+    import psycopg
+
+    from bybit_workbench.market_data import entry_publication_reader as reader
+
+    before_snapshot = datetime(2026, 12, 14, 0, 0, 0, 999000, tzinfo=UTC)
+    snapshot_at = before_snapshot + timedelta(milliseconds=2)
+    publication_at = snapshot_at.replace(microsecond=0) + timedelta(seconds=offset)
+    calls = []
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def execute(self, sql):
+            assert sql == "SELECT pg_catalog.clock_timestamp()"
+            assert self.read_only
+            assert self.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
+            calls.append("snapshot")
+            return SimpleNamespace(fetchone=lambda: (snapshot_at,))
+
+        def rollback(self):
+            calls.append("rollback")
+
+    def attest(connection, request, *, observed_at):
+        assert observed_at == snapshot_at
+        assert calls[-1] == "snapshot"
+        calls.append("reader")
+        if publication_at > observed_at:
+            raise reader.EntryPublicationUnavailable("R06_PUBLICATION_IDENTITY_OR_AGE_INVALID")
+        if observed_at - publication_at > timedelta(seconds=5):
+            raise reader.ObserverPublicationPending(42, "a"*32)
+        assert publication_at > before_snapshot
+        return ("four lanes",)
+
+    monkeypatch.setattr(psycopg, "connect", lambda **_: DB())
+    monkeypatch.setattr(collector, "attest_snapshot", attest)
+    monkeypatch.setattr(collector.time, "sleep", lambda _: None)
+    if offset == 0:
+        assert collector.serve_snapshot({}) == ("four lanes",)
+        assert calls == ["snapshot", "reader", "rollback"]
+    elif offset < 0:
+        with pytest.raises(reader.ObserverPublicationPending):
+            collector.serve_snapshot({})
+        assert calls == ["snapshot", "reader", "rollback"] * 3
+    else:
+        with pytest.raises(reader.EntryPublicationUnavailable):
+            collector.serve_snapshot({})
+        assert calls == ["snapshot", "reader", "rollback"]
+
+
+@pytest.mark.parametrize("value", [None, (), ("not a clock",), (datetime(2026, 12, 14),)])
+def test_market_snapshot_clock_rejects_invalid_evidence(value):
+    db = SimpleNamespace(execute=lambda _: SimpleNamespace(fetchone=lambda: value))
+    with pytest.raises(collector.MarketCollectorBlocked, match="SNAPSHOT_CLOCK"):
+        collector._snapshot_observed_at(db)

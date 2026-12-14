@@ -746,3 +746,68 @@ def test_coherence_repair_cannot_rebind_pending_activation(operations):
             execution=third, descriptor_sha256="3"*64,
         )
     assert ledger.snapshot(p) == before
+
+
+
+def _fourth_observation_generation(operations):
+    ledger, p, claim, prior, first, second, third = _third_observation_generation(operations)
+    ledger.bind_coherence_execution_recovery(
+        p, prior=prior, previous=second, previous_descriptor_sha256="2"*64,
+        execution=third, descriptor_sha256="3"*64,
+    )
+    return ledger, p, claim, prior, first, second, third, ("3"*40, "4"*40)
+
+
+def test_readonly_snapshot_repair_preserves_all_prior_provenance(operations):
+    ledger, p, claim, prior, first, second, third, fourth = _fourth_observation_generation(
+        operations,
+    )
+    before = ledger.snapshot(p)
+    kwargs = dict(prior=prior, previous=third, previous_descriptor_sha256="3"*64,
+                  execution=fourth, descriptor_sha256="4"*64)
+    with pytest.raises(job.JobDenied, match="RECOVERY_CHAIN"):
+        ledger.bind_readonly_execution_recovery(
+            p, **{**kwargs, "previous_descriptor_sha256": "5"*64},
+        )
+    with pytest.raises(job.JobDenied, match="RECOVERY_CHAIN"):
+        ledger.bind_readonly_execution_recovery(p, **{**kwargs, "execution": first})
+    ledger.bind_readonly_execution_recovery(p, **kwargs)
+    assert ledger.snapshot(p) == before and ledger.pinned_source(p) == prior
+    for source in (prior, first, second, third, fourth):
+        assert ledger.historical_request(source[0], claim.request_sha256) == claim.raw
+    assert ledger.unresolved_claim(p, reviewed_main=fourth[0]) == claim
+    with pytest.raises(job.JobDenied, match="RECONCILE_INTENT"):
+        ledger.unresolved_claim(p, reviewed_main=third[0])
+    with operations._transaction() as db:
+        assert ledger._initial_execution_recovery(db, p)[2:4] == first
+        assert ledger._observation_recovery(db, p)[3:5] == second
+        assert ledger._coherence_recovery(db, p)[3:5] == third
+        assert ledger._readonly_recovery(db, p)[3:5] == fourth
+    ledger.finish(p, claim, adapter_result="PREINITIAL_EVIDENCE_OBSERVED",
+                  receipt_sha256="5"*64, protected_receipt_verified=True)
+    raw = ledger.next_request(p, published_preparation=lambda _: b"forbidden")
+    with pytest.raises(job.JobDenied, match="PINNED_SOURCE"):
+        ledger.claim(p, reviewed_main=third[0], raw=raw)
+    activation = ledger.claim(p, reviewed_main=fourth[0], raw=raw)
+    ledger.bind_readonly_execution_recovery(p, **kwargs)
+    assert ledger.unresolved_claim(p, reviewed_main=fourth[0]) == activation
+    assert ledger.snapshot(p)[1][:2] == before[1][:2]
+    with pytest.raises(job.JobDenied, match="RECOVERY_DRIFT"):
+        ledger.bind_readonly_execution_recovery(
+            p, **{**kwargs, "descriptor_sha256": "6"*64},
+        )
+
+
+def test_readonly_snapshot_repair_cannot_rebind_pending_activation(operations):
+    ledger, p, claim, prior, _, _, third, fourth = _fourth_observation_generation(operations)
+    ledger.finish(p, claim, adapter_result="PREINITIAL_EVIDENCE_OBSERVED",
+                  receipt_sha256="5"*64, protected_receipt_verified=True)
+    ledger.claim(p, reviewed_main=third[0],
+                 raw=ledger.next_request(p, published_preparation=lambda _: b"forbidden"))
+    before = ledger.snapshot(p)
+    with pytest.raises(job.JobDenied, match="RECOVERY_UNSAFE_INTENT"):
+        ledger.bind_readonly_execution_recovery(
+            p, prior=prior, previous=third, previous_descriptor_sha256="3"*64,
+            execution=fourth, descriptor_sha256="4"*64,
+        )
+    assert ledger.snapshot(p) == before
