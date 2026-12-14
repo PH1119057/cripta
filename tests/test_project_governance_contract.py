@@ -571,7 +571,7 @@ def test_capability_family_schema_is_typed_and_not_claimed_as_deployed() -> None
     ):
         assert status in capability
     assert "CURRENT_SENTINEL_CAPABILITY_INVENTORY=CHECKED_HERE" in current_map
-    assert "CURRENT_ALLOWED_COMMANDS=532" in current_map
+    assert "CURRENT_ALLOWED_COMMANDS=525" in current_map
     assert "PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO" in current_map
 
 
@@ -676,7 +676,8 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     ):
         assert stale not in profile
     assert "### SentinelX capability snapshot — CHECKED HERE 2026-12-14" in profile
-    assert "SENTINEL_REDUNDANT_LINES_REMOVED=22" in profile
+    assert "SENTINEL_REDUNDANT_LINES_REMOVED=29" in profile
+    assert "SENTINEL_LEGACY_POSTGRES_REMOVED=7" in profile
     assert "MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP" in profile
     assert "RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile

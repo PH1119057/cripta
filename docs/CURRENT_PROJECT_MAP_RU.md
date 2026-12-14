@@ -175,7 +175,7 @@ Fresh `sentinel_capabilities(detail=summary)` on host `robot` returned agent
 `0.11.14`. The current policy summary after the bounded maintenance cleanup is:
 
 ```text
-allowed_commands = 532
+allowed_commands = 525
 services          = 22
 file_ops_paths    = 6
 writable_paths    = 1
@@ -187,19 +187,23 @@ This snapshot records one narrow administrative maintenance change. The
 SentinelX editor replaced ten current `recover`/`rollback` entries containing a
 specific SHA with SHA-independent prefixes for `storage_retention`,
 `rolling_state_retention`, `disk_housekeeping`, `disk_reclaim` and
-`disk_reclaim_pg_diagnostics`. It then removed 22 older entries that were
-strictly shadowed by those prefixes: 16 `rolling-controller-v2` lines and six
-`controller-v4` lines. `install`, `activate`, `deactivate`, `apply-canary`, all
-`system_backup` entries, older controller paths and unrelated command families
-were not changed.
+`disk_reclaim_pg_diagnostics`. It then removed 29 obsolete entries: 22 older
+entries strictly shadowed by those prefixes (16 `rolling-controller-v2` lines
+and six `controller-v4` lines), three legacy PostgreSQL diagnostics whose
+hard-coded OIDs no longer exist and are covered by the dynamic diagnostics
+rail, and four `pg_restore --list` entries for backup generations that no
+longer exist. The ACL/`GRANT` PostgreSQL command, `install`, `activate`,
+`deactivate`, `apply-canary`, all current `system_backup` entries, older
+controller paths and unrelated command families were not changed.
 
 The structured editor validated YAML after each edit and retained the
 pre-deletion backup at
-`/etc/sentinelx/config.yaml.bak.20261214-104507-045677`. SentinelX was
+`/etc/sentinelx/config.yaml.bak.20261214-111321-560400`; the earlier checkpoint
+backup remains available. SentinelX was
 restarted through its reviewed service route and returned `active (running)`;
-the agent reconnected successfully. Ten negative smoke tests with an invalid
-SHA were accepted by the new prefixes and rejected by the controllers before
-any journal operation or mutation.
+the agent reconnected successfully. The post-cleanup invalid-SHA smoke tests
+were accepted by the new prefixes and rejected by the controllers before any
+journal operation or mutation.
 
 This does not claim that typed capability families from SECURITY v1.6 are
 implemented. `detail=summary` was used, so the exact execution mode remains a
@@ -215,9 +219,10 @@ CAPABILITY_FAMILY_CANON=YES
 SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO
 CURRENT_SENTINEL_CAPABILITY_INVENTORY=CHECKED_HERE
 CURRENT_SENTINEL_DETAIL=SUMMARY
-CURRENT_ALLOWED_COMMANDS=532
+CURRENT_ALLOWED_COMMANDS=525
 SENTINEL_MAINTENANCE_PREFIX_PATCH=APPLIED
-SENTINEL_REDUNDANT_LINES_REMOVED=22
+SENTINEL_REDUNDANT_LINES_REMOVED=29
+SENTINEL_LEGACY_POSTGRES_REMOVED=7
 SENTINEL_RESTART_VERIFIED=YES
 PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO
 ```
