@@ -207,7 +207,8 @@ def test_preinitial_does_not_infer_provider_or_accept_wrong_artifact(fault):
         catalogue = b"other catalogue"
     else:
         value["preinitial_market"]["generation_id"] = "invented"
-    with pytest.raises(ex.ExitSourceIdentityBlocked):
+    expected = "P90_EXIT_SOURCE_IDENTITY_PREINITIAL_PROOF" if fault == "missing" else None
+    with pytest.raises(ex.ExitSourceIdentityBlocked, match=expected):
         ex.parse_preinitial_exit_market_proof(
             ex._canonical(value), loaded_component_commit=EXIT.source_commit,
             legacy_cohort=COHORT, catalogue=catalogue,
