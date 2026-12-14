@@ -464,6 +464,41 @@ network and provenance effects, while generic `git`/`gh` entries are not proof
 that arbitrary Git operations are intended. These obligations are not
 equivalent, so no safe `DELETE` or `CONSOLIDATE` candidate is proven.
 
+### GIT source-contract audit — CHECKED HERE 2026-12-14
+
+The seven entries were compared with the current route contracts rather than
+with the generic tokens `git`, `gh` and `sudo gh`:
+
+* the three source-checkout probes are bounded forensic reads under the
+  `cripta` actor and fixed roots; they report worktree membership, `HEAD` and
+  porcelain status, but do not form a general Git writer;
+* the two remote-ref/fetch routes have network and provenance effects and are
+  tied to an exact remote/ref or a named research worktree; a fetch is not
+  equivalent to a local status or `rev-parse` read;
+* the two generic CLI placeholders do not establish a safe command family:
+  they have no fixed path, actor, subcommand or output bound and therefore
+  cannot replace any of the typed routes.
+
+The source and bootstrap contracts separately require the authoritative
+GitHub `main`, isolated worktrees, exact actor selection and discovery of
+existing branches/jobs before resuming a task. A generic prefix would weaken
+those controls. No trusted invocation ledger or bounded job manifest was
+available here, so historical frequency remains unverified.
+
+```text
+GIT_CONTRACT_STATUS=KEEP
+GIT_SAFE_DELETE_CANDIDATES=0
+GIT_SAFE_CONSOLIDATE_CANDIDATES=0
+GIT_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+GIT_CONFIG_CHANGED=NO
+GIT_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the GIT read-only pass. Any future reduction requires an exact
+route-by-route replacement matrix that preserves actor, root, remote/ref
+provenance and output bounds. No SentinelX configuration, repository state,
+runtime, database or production data was changed by this pass.
+
 ### Dashboard REVIEW obligation map — CHECKED HERE 2026-12-14
 
 The four `DASHBOARD`-family entries split into two distinct routes:
