@@ -2447,3 +2447,97 @@ def test_initial_registry_request_is_the_current_reviewed_selector():
         "generation_id": "initial-865-20261214",
     }
 
+
+
+def test_initial_registry_base_attestation_is_fresh_and_cannot_supply_private_or_remaining(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    backfill = importlib.import_module("component_registry_backfill")
+    monkeypatch.setattr(backfill, "inventory_digest", lambda _inventory: "a" * 64)
+
+    account = tuple(
+        {"consumer": f"ACCOUNT_{i}", "lane": f"account-{i}", "legacy_state": "COMPATIBLE"}
+        for i in range(7)
+    )
+    entry_health = (
+        {"consumer": "ENTRY_MAIN", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
+        {"consumer": "ENTRY_SUB", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
+    )
+    equality = (
+        {"consumer": "ENTRY_MAIN", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "ENTRY_SUB", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+    )
+    baseline = ({
+        "consumer": "ENTRY_MAIN", "lane": "baseline",
+        "legacy_state": "COMPATIBLE", "legacy_baseline_result": "PASS",
+        "directed_baseline_result": "PASS",
+    },)
+    market = tuple(
+        {"consumer": f"MARKET_{i}", "lane": f"market-{i}", "legacy_state": "COMPATIBLE"}
+        for i in range(4)
+    )
+    base_lanes = {
+        (row["consumer"], row["lane"])
+        for rows in (account, entry_health, equality[:3], baseline, market)
+        for row in rows
+    }
+    extended_lanes = {
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"),
+        ("GATEWAY", "exit-status"),
+        ("ENTRY_OBSERVER", "private-proof"),
+        ("GATEWAY", "private-proof"),
+        ("PRIVATE_RUNTIME", "entry-main-command"),
+        ("PRIVATE_RUNTIME", "entry-sub-command"),
+        ("PRIVATE_RUNTIME", "exit-command"),
+        ("EXIT", "private-position"),
+        ("EXIT", "postfill-source"),
+        ("EXIT", "native-mfe-closed5m"),
+    }
+    lanes = base_lanes | extended_lanes
+    assert len(base_lanes) == 17 and len(lanes) == 28
+
+    account_module = ModuleType("component_registry_account_health_collector")
+    def collect_account_health(**kwargs):
+        assert kwargs["plan"] is plan
+        return account, entry_health, equality, baseline
+    account_module.collect_account_health = collect_account_health
+    market_module = ModuleType("component_registry_market_collector")
+    def collect_market_shadow(**kwargs):
+        assert kwargs["plan"] is plan
+        return market
+    market_module.collect_market_shadow = collect_market_shadow
+    monkeypatch.setitem(sys.modules, account_module.__name__, account_module)
+    monkeypatch.setitem(sys.modules, market_module.__name__, market_module)
+
+    required = tuple(f"required-{i}" for i in range(28))
+    catalogue = SimpleNamespace(
+        declared_provisions=lambda _release: ("provided-1",),
+        declared_requirements=lambda _release: required,
+        declared_lane_scope=lambda: lanes,
+        require_declared_graph=lambda *_args: None,
+    )
+    stage = SimpleNamespace(_COMPONENTS=())
+    inventory = (SimpleNamespace(release=lambda: "release-1"),)
+    plan = SimpleNamespace(generation_id="initial-865-20261214")
+    checks = []
+    evidence = host._collect_registry_initial_attestation(
+        inventory=inventory, plan=plan, reviewed_main="a" * 40,
+        git_bytes=lambda *_: b"", source_check=lambda: checks.append("source"),
+        stage=stage, backfill=backfill, catalogue=catalogue,
+    )
+    assert evidence.inventory_sha256 == "a" * 64
+    assert evidence.reviewed_lanes == lanes
+    assert len(evidence.legacy) == 17
+    assert len(evidence.health_shadow) == 2
+    assert evidence.private_proof_shadow == ()
+    assert evidence.remaining_endpoint_shadow == ()
+    assert len(checks) >= 2
+
+

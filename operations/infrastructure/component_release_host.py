@@ -2579,7 +2579,8 @@ def _activate_initial_registry(
     # and the PostgreSQL session/database identity before any registry write.
     adapter._writer.database.observe(generation_id)
     print("REGISTRY_INITIAL_POSTGRES_PEER_PREFLIGHT=PASS "
-          "os_actor=postgres db_user=postgres db_session_user=postgres", flush=True)
+          "os_actor=postgres db_user=postgres db_session_user=postgres "
+          "db_role=cripta_component_registry_writer", flush=True)
     module = _load_registry_shadow_verifiers(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
