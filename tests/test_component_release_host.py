@@ -2357,3 +2357,245 @@ def test_preinitial_observer_process_revalidation_is_exact(case):
     else:
         with pytest.raises(RuntimeError, match="PREINITIAL_OBSERVER_PROCESS"):
             host._preinitial_observer_process(body, 42)
+
+
+def test_initial_registry_request_is_exact_and_pinned():
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    assert host._parse_initial_registry_request(raw) == "initial-865-20261214"
+    for patch in (
+        {"extra": "value"},
+        {"generation_id": "initial-other"},
+        {"operation": "ACTIVATE_SEALED_SUCCESSOR"},
+        {"schema_version": 5},
+    ):
+        value = json.loads(raw)
+        value.update(patch)
+        with pytest.raises(RuntimeError, match="REGISTRY_INITIAL_REQUEST"):
+            host._parse_initial_registry_request(json.dumps(value).encode())
+
+
+def test_initial_registry_controller_capabilities_are_exact(monkeypatch):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.os, "getegid", lambda: 0)
+    good = "\n".join((
+        "CapEff:\t00000000000000c0",
+        "CapPrm:\t00000000000000c0",
+        "CapBnd:\t00000000000000c0",
+    ))
+    evidence = host._registry_writer_capability_evidence(good)
+    assert evidence["required_mask"] == "0xc0"
+    assert evidence["cap_eff"] == "00000000000000c0"
+    for field in ("CapEff", "CapPrm", "CapBnd"):
+        bad = good.replace(field + ":\t00000000000000c0",
+                           field + ":\t0000000000000080")
+        with pytest.raises(RuntimeError, match="REGISTRY_CONTROLLER_CAPABILITIES"):
+            host._registry_writer_capability_evidence(bad)
+
+
+def test_initial_registry_operation_routes_only_through_fixed_controller(monkeypatch, tmp_path):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    calls = []
+    monkeypatch.setattr(
+        host, "_run_initial_registry_activation",
+        lambda request, **kwargs: calls.append((request, kwargs)) or
+        "COMPONENT_REGISTRY_INITIAL_ACCEPTED",
+    )
+    def git_bytes(*_args):
+        return b""
+
+    def source_check():
+        return None
+    result = host.run_component_release(
+        raw, reviewed_main="a" * 40, git_bytes=git_bytes,
+        source_check=source_check, state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock",
+    )
+    assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert len(calls) == 1
+    assert calls[0][0] == raw
+    assert calls[0][1] == {
+        "reviewed_main": "a" * 40, "git_bytes": git_bytes,
+        "source_check": source_check, "state_root": tmp_path,
+        "backup_root": tmp_path, "lock_path": tmp_path / "lock",
+    }
+    with pytest.raises(RuntimeError, match="REGISTRY_INITIAL_CALLBACK_SCOPE"):
+        host.run_component_release(
+            raw, reviewed_main="a" * 40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            lock_path=tmp_path / "lock", registry_evidence=lambda *_: None,
+        )
+
+
+def test_controller_accepts_initial_registry_terminal_result():
+    controller = (Path(__file__).resolve().parents[1] /
+                  "operations/infrastructure/cripta-release-controller").read_text()
+    assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
+
+
+def test_initial_registry_request_is_the_current_reviewed_selector():
+    request = (Path(__file__).resolve().parents[1] /
+               "operations/infrastructure/component_release_request.json")
+    assert json.loads(request.read_bytes()) == {
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }
+
+
+
+def test_initial_registry_base_attestation_is_fresh_and_partial(monkeypatch):
+    from types import ModuleType, SimpleNamespace
+
+    backfill = importlib.import_module("component_registry_backfill")
+    monkeypatch.setattr(backfill, "inventory_digest", lambda _inventory: "a" * 64)
+
+    account = tuple(
+        {"consumer": f"ACCOUNT_{i}", "lane": f"account-{i}", "legacy_state": "COMPATIBLE"}
+        for i in range(7)
+    )
+    entry_health = (
+        {"consumer": "ENTRY_MAIN", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
+        {"consumer": "ENTRY_SUB", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
+    )
+    equality = (
+        {"consumer": "ENTRY_MAIN", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "ENTRY_SUB", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
+         "legacy_ready": True, "directed_ready": True},
+    )
+    baseline = ({
+        "consumer": "ENTRY_MAIN", "lane": "baseline",
+        "legacy_state": "COMPATIBLE", "legacy_baseline_result": "PASS",
+        "directed_baseline_result": "PASS",
+    },)
+    market = tuple(
+        {"consumer": f"MARKET_{i}", "lane": f"market-{i}", "legacy_state": "COMPATIBLE"}
+        for i in range(4)
+    )
+    base_lanes = {
+        (row["consumer"], row["lane"])
+        for rows in (account, entry_health, equality[:3], baseline, market)
+        for row in rows
+    }
+    extended_lanes = {
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"),
+        ("GATEWAY", "exit-status"),
+        ("ENTRY_OBSERVER", "private-proof"),
+        ("GATEWAY", "private-proof"),
+        ("PRIVATE_RUNTIME", "entry-main-command"),
+        ("PRIVATE_RUNTIME", "entry-sub-command"),
+        ("PRIVATE_RUNTIME", "exit-command"),
+        ("EXIT", "private-position"),
+        ("EXIT", "postfill-source"),
+        ("EXIT", "native-mfe-closed5m"),
+    }
+    lanes = base_lanes | extended_lanes
+    assert len(base_lanes) == 17 and len(lanes) == 28
+
+    account_module = ModuleType("component_registry_account_health_collector")
+    def collect_account_health(**kwargs):
+        assert kwargs["plan"] is plan
+        return account, entry_health, equality, baseline
+    account_module.collect_account_health = collect_account_health
+    market_module = ModuleType("component_registry_market_collector")
+    def collect_market_shadow(**kwargs):
+        assert kwargs["plan"] is plan
+        return market
+    market_module.collect_market_shadow = collect_market_shadow
+    monkeypatch.setitem(sys.modules, account_module.__name__, account_module)
+    monkeypatch.setitem(sys.modules, market_module.__name__, market_module)
+
+    required = tuple(f"required-{i}" for i in range(28))
+    catalogue = SimpleNamespace(
+        declared_provisions=lambda _release: ("provided-1",),
+        declared_requirements=lambda _release: required,
+        declared_lane_scope=lambda: lanes,
+        require_declared_graph=lambda *_args: None,
+    )
+    stage = SimpleNamespace(_COMPONENTS=())
+    inventory = (SimpleNamespace(release=lambda: "release-1"),)
+    plan = SimpleNamespace(generation_id="initial-865-20261214")
+    checks = []
+    evidence = host._collect_registry_initial_attestation(
+        inventory=inventory, plan=plan, reviewed_main="a" * 40,
+        git_bytes=lambda *_: b"", source_check=lambda: checks.append("source"),
+        stage=stage, backfill=backfill, catalogue=catalogue,
+    )
+    assert evidence.inventory_sha256 == "a" * 64
+    assert evidence.reviewed_lanes == lanes
+    assert len(evidence.legacy) == 17
+    assert len(evidence.health_shadow) == 2
+    assert evidence.private_proof_shadow == ()
+    assert evidence.remaining_endpoint_shadow == ()
+    assert len(checks) >= 2
+
+
+
+
+def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    state_root = tmp_path / "state"
+    backup_root = tmp_path / "backup"
+    release_root = tmp_path / "release"
+    for path in (state_root, backup_root, release_root):
+        path.mkdir()
+    lock_path = tmp_path / "release.lock"
+    lock_path.write_bytes(b"lock")
+    layout = {state_root: (0, 0, 0o700)}
+    pinned = []
+    activated = []
+    checks = []
+
+    @contextmanager
+    def pinned_roots(actual_state, actual_backup, *, release_root, layout):
+        pinned.append((actual_state, actual_backup, release_root, layout))
+        yield
+
+    module = SimpleNamespace(_pinned_inventory_roots=pinned_roots)
+    monkeypatch.setattr(host, "_reviewed_request_bytes", lambda *_args: raw)
+    monkeypatch.setattr(host, "_observation_layout", lambda *_args: (release_root, layout))
+    def protected(path, directory=False):
+        return Path(path).stat() if Path(path) == lock_path else None
+    monkeypatch.setattr(host, "_protected", protected)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_args: (module, object()))
+    def activate(*args, **kwargs):
+        activated.append((args, kwargs))
+        return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    monkeypatch.setattr(host, "_activate_initial_registry", activate)
+    def source_check():
+        checks.append("source")
+
+    result = host._run_initial_registry_activation(
+        raw, reviewed_main="a" * 40, git_bytes=lambda *_args: b"",
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        lock_path=lock_path,
+    )
+    assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert pinned == [(state_root, backup_root, release_root, layout)]
+    assert len(activated) == 1
+    assert activated[0][1]["generation_id"] == "initial-865-20261214"
+    assert activated[0][1]["request_sha256"] == host._hash(raw)
+    assert len(checks) >= 2
+
+

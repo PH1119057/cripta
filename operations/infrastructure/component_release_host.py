@@ -2525,16 +2525,47 @@ def run_job_observation(
                          protected_receipt_verified=True)
 
 
+
+def _registry_writer_capability_evidence(status_text: str | None = None) -> dict[str, Any]:
+    """Prove the exact capabilities required by the fixed postgres peer."""
+    _need(os.geteuid() == 0 and os.getegid() == 0, "REGISTRY_CONTROLLER_ACTOR")
+    if status_text is None:
+        try:
+            status_text = Path("/proc/self/status").read_text(encoding="ascii")
+        except OSError:
+            raise RuntimeError("REGISTRY_CONTROLLER_CAPABILITIES_UNAVAILABLE") from None
+    values: dict[str, str] = {}
+    for name in ("CapEff", "CapPrm", "CapBnd"):
+        rows = [line.split(":", 1)[1].strip() for line in status_text.splitlines()
+                if line.startswith(name + ":")]
+        _need(len(rows) == 1 and bool(rows[0])
+              and all(char in "0123456789abcdefABCDEF" for char in rows[0]),
+              "REGISTRY_CONTROLLER_CAPABILITIES_UNAVAILABLE")
+        values[name] = rows[0].lower()
+    required = (1 << 6) | (1 << 7)  # CAP_SETGID | CAP_SETUID; runuser's exact scope.
+    _need(all((int(value, 16) & required) == required for value in values.values()),
+          "REGISTRY_CONTROLLER_CAPABILITIES")
+    return {
+        "uid": os.geteuid(), "gid": os.getegid(),
+        "cap_eff": values["CapEff"], "cap_prm": values["CapPrm"],
+        "cap_bnd": values["CapBnd"], "required_mask": hex(required),
+    }
+
+
 def _activate_initial_registry(
     reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
-    *, generation_id: str, attest: Callable[..., Any],
+    *, generation_id: str, request_sha256: str,
 ) -> str:
     """Internal initial registration in the verified controller closure.
 
     Complete fixed endpoint attestation is required before a release selector
     may invoke this helper. No request-supplied module or implicit activation.
     """
+    actor = _registry_writer_capability_evidence()
+    print("REGISTRY_INITIAL_ACTOR_PREFLIGHT=" + _json({
+        **actor, "reviewed_main": reviewed_main, "request_sha256": request_sha256,
+    }).decode("ascii"), flush=True)
     first = _collect_registry_inventory(
         reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
     )
@@ -2544,19 +2575,20 @@ def _activate_initial_registry(
     adapter = _load_registry_writer(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
+    # This fixed read-only peer request proves runuser's actual postgres UID
+    # and the PostgreSQL session/database identity before any registry write.
+    adapter._writer.database.observe(generation_id)
+    print("REGISTRY_INITIAL_POSTGRES_PEER_PREFLIGHT=PASS "
+          "os_actor=postgres db_user=postgres db_session_user=postgres "
+          "db_role=cripta_component_registry_writer", flush=True)
     module = _load_registry_shadow_verifiers(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
 
     def checked_attestation(inventory: Any) -> Any:
-        evidence = attest(inventory)
-        module.require_declared_graph(
-            tuple(member.release() for member in inventory),
-            evidence.provided, evidence.required, evidence.reviewed_lanes,
-        )
-        # The caller cannot manufacture Private proof results. The controller
-        # derives the draft receipts itself and uses only the fixed sealed
-        # least-privilege collector, never an in-process root runtime probe.
+        # Build the exact reviewed graph before collecting any proof. The
+        # fixed collectors below are controller-owned; request bytes cannot
+        # supply a green lane, private proof, or remaining-endpoint result.
         from bybit_workbench.component_compatibility_registry import ActiveSelection
         from component_registry_health_shadow import collect_owner_health
         from component_registry_private_proof_collector import collect_private_proof
@@ -2565,36 +2597,44 @@ def _activate_initial_registry(
         from component_registry_writer import build_plan
 
         releases = tuple(member.release() for member in inventory)
+        provided = tuple(item for release in releases for item in module.declared_provisions(release))
+        required = tuple(item for release in releases for item in module.declared_requirements(release))
+        lanes = module.declared_lane_scope()
+        _need(len(lanes) == len(required) == 28, "REGISTRY_INITIAL_GRAPH_SCOPE")
+        module.require_declared_graph(releases, provided, required, lanes)
         plan = build_plan(
             generation_id=generation_id, previous_generation=None,
             selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
                            for release in releases),
-            provided=evidence.provided, required=evidence.required,
+            provided=provided, required=required,
             installed_at={member.component: member.accepted_at for member in inventory},
         )
-        _need(not evidence.private_proof_shadow, "REGISTRY_PRIVATE_PROOF_EXTERNAL")
-        # Always derive remaining-lane synthetic results from actual installed
-        # bytes; a caller cannot supply a green result. Full attestation is
-        # still checked separately by build_initial_plan before any write.
         remaining = collect_remaining_replay(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan,
         )
-        _need(not evidence.remaining_endpoint_shadow, "REGISTRY_REMAINING_PROOF_EXTERNAL")
         remaining_evidence = collect_remaining_live(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan, replay=remaining,
         )
-        rows = collect_private_proof(
+        private_proof = collect_private_proof(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan, observed_at=datetime.now(UTC),
         )
+        evidence = _collect_registry_initial_attestation(
+            inventory=inventory, plan=plan, reviewed_main=reviewed_main,
+            git_bytes=git_bytes, source_check=source_check, stage=stage,
+            backfill=backfill, catalogue=module,
+        )
+        _need(not evidence.private_proof_shadow, "REGISTRY_PRIVATE_PROOF_EXTERNAL")
+        _need(not evidence.remaining_endpoint_shadow, "REGISTRY_REMAINING_PROOF_EXTERNAL")
         owner_health = collect_owner_health(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
             source_check=source_check, inventory=inventory, plan=plan,
         )
         return backfill.bind_initial_collected_evidence(
-            evidence, owner_health=owner_health, private_proof=rows, remaining=remaining_evidence,
+            evidence, owner_health=owner_health, private_proof=private_proof,
+            remaining=remaining_evidence,
         )
 
     initial = [first]
@@ -2606,12 +2646,131 @@ def _activate_initial_registry(
             reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
         )
 
-    return str(backfill.activate_initial_registry(
+    result = str(backfill.activate_initial_registry(
         adapter=adapter, generation_id=generation_id, collect=collect,
         attest=checked_attestation, source_check=source_check,
         expected_components=scope, expected_processes=24,
     ))
+    _need(result in ("ACTIVATED", "ALREADY_ACTIVATED"),
+          "REGISTRY_INITIAL_OUTCOME_UNPROVEN")
+    print("REGISTRY_INITIAL_WRITER_ROLE=PASS "
+          "db_role=cripta_component_registry_writer", flush=True)
+    print("REGISTRY_INITIAL_RESULT=" + result + " generation_id=" + generation_id, flush=True)
+    return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
 
+
+
+def _collect_registry_initial_attestation(
+    *, inventory: Any, plan: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], stage: Any, backfill: Any, catalogue: Any,
+) -> Any:
+    """Collect only the fresh non-private base evidence for initial registration."""
+    from component_registry_account_health_collector import collect_account_health
+    from component_registry_market_collector import collect_market_shadow
+
+    before = backfill.inventory_digest(inventory)
+    releases = tuple(member.release() for member in inventory)
+    provided = tuple(item for release in releases for item in catalogue.declared_provisions(release))
+    required = tuple(item for release in releases for item in catalogue.declared_requirements(release))
+    lanes = catalogue.declared_lane_scope()
+    _need(len(lanes) == len(required) == 28, "REGISTRY_INITIAL_GRAPH_SCOPE")
+    catalogue.require_declared_graph(releases, provided, required, lanes)
+    args = {
+        "components": stage._COMPONENTS, "reviewed_main": reviewed_main,
+        "git_bytes": git_bytes, "source_check": source_check,
+        "inventory": inventory, "plan": plan,
+    }
+    source_check()
+    account, entry_health, equality, baseline = collect_account_health(**args)
+    market = collect_market_shadow(**args)
+    legacy: dict[tuple[str, str], str] = {}
+
+    def add(rows: Any) -> None:
+        for row in rows:
+            key = (row["consumer"], row["lane"])
+            state = row.get("legacy_state")
+            if state is not None:
+                _need(state in ("COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"),
+                      "REGISTRY_LEGACY_STATE")
+                if key in legacy:
+                    _need(legacy[key] == state, "REGISTRY_LEGACY_CONFLICT")
+                legacy[key] = state
+
+    add(account)
+    add(entry_health)
+    for consumer in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"):
+        values = [row for row in equality if row["consumer"] == consumer]
+        _need(len(values) == (2 if consumer == "GATEWAY" else 1), "REGISTRY_R06_EQUALITY")
+        _need(all(row["legacy_ready"] is True and row["directed_ready"] is True
+                  for row in values), "REGISTRY_R06_EQUALITY")
+        _need(len({row["legacy_state"] for row in values}) == 1, "REGISTRY_R06_EQUALITY")
+        add((values[0],))
+    for row in baseline:
+        _need(row["legacy_baseline_result"] == row["directed_baseline_result"],
+              "REGISTRY_BASELINE_EQUALITY")
+        add((row,))
+    add(market)
+    evidence = backfill.InitialContractEvidence(
+        inventory_sha256=before, provided=provided, required=required,
+        reviewed_lanes=lanes, legacy=legacy, r06_equality=equality,
+        market_shadow=market, health_shadow=entry_health,
+        account_shadow=account, baseline_shadow=baseline,
+    )
+    _need(backfill.inventory_digest(inventory) == before, "REGISTRY_INITIAL_INVENTORY_DRIFT")
+    source_check()
+    return evidence
+
+
+_INITIAL_REGISTRY_GENERATION = "initial-865-20261214"
+
+
+def _parse_initial_registry_request(raw: bytes) -> str:
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError("REGISTRY_INITIAL_REQUEST") from None
+    _need(isinstance(value, dict)
+          and set(value) == {"schema_version", "operation", "generation_id"}
+          and type(value.get("schema_version")) is int and value["schema_version"] == 6
+          and value.get("operation") == "ACTIVATE_INITIAL_COMPONENT_REGISTRY"
+          and value.get("generation_id") == _INITIAL_REGISTRY_GENERATION,
+          "REGISTRY_INITIAL_REQUEST")
+    return _INITIAL_REGISTRY_GENERATION
+
+
+def _run_initial_registry_activation(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    generation_id = _parse_initial_registry_request(raw)
+    source_check()
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
+          "REGISTRY_INITIAL_SOURCE")
+    release_root, parent_expectations = _observation_layout(state_root, backup_root)
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    os.set_inheritable(lock_fd, False)
+    try:
+        held, current = os.fstat(lock_fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino),
+              "REGISTRY_INITIAL_LOCK_DRIFT")
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        module, _stage = _load_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
+        )
+        with module._pinned_inventory_roots(
+            state_root, backup_root, release_root=release_root, layout=parent_expectations,
+        ):
+            result = _activate_initial_registry(
+                reviewed_main, git_bytes, source_check, state_root, backup_root,
+                lock_path, lock_fd, generation_id=generation_id, request_sha256=_hash(raw),
+            )
+        _need(result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED", "REGISTRY_INITIAL_TERMINAL")
+        source_check()
+        return result
+    finally:
+        os.close(lock_fd)
 
 def _verify_prior_successor(
     plan: dict[str, Any], main: str, git_bytes: Callable[..., bytes],
@@ -3524,6 +3683,14 @@ def run_component_release(
             _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
                   "LOCK_BOOTSTRAP_SOURCE")
             _ensure_shared_release_lock(lock_path)
+        if value.get("operation") == "ACTIVATE_INITIAL_COMPONENT_REGISTRY":
+            _need(registry_evidence is None and compatibility_check is None
+                  and observer_admission is None, "REGISTRY_INITIAL_CALLBACK_SCOPE")
+            return _run_initial_registry_activation(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+            )
         if value.get("operation") in ("OBSERVE_COMPONENT_REGISTRY_INVENTORY",
                                       "OBSERVE_COMPONENT_REGISTRY_SHADOW"):
             _need(registry_evidence is None and compatibility_check is None
