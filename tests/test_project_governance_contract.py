@@ -715,6 +715,10 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "Actual invocation frequency for the 298 `REVIEW` entries is" in profile
     assert "This is an evidence gap, not proof" in profile
     assert "additional `DELETE` or `CONSOLIDATE` is authorized" in profile
+    assert "PostgreSQL REVIEW bounded audit — CHECKED HERE 2026-12-14" in profile
+    assert "POSTGRES_INVOCATION_FREQUENCY=NOT_CHECKED_HERE" in profile
+    assert "POSTGRES_SAFE_DELETE_CANDIDATES=0" in profile
+    assert "all eight remain `REVIEW`" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 

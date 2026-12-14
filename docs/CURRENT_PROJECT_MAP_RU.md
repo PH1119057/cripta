@@ -483,7 +483,10 @@ separate, bounded equivalence proof for a named family.
 
 The live read-only checks used host `robot`, agent `0.11.14`, policy summary
 `allowed_commands=525`, and source checkout HEAD
-`883025cf8763c0e9b7a93ed326b8e3e91e2494ee`, matching current GitHub `main`.
+`883025cf8763c0e9b7a93ed326b8e3e91e2494ee`, which matched GitHub `main` when
+the audit started. GitHub `main` subsequently advanced to
+`da3a28ab5a2a89a30c20203ea1505cc4437065f2`; no SentinelX state changed, and
+any future mutation must rediscover/rebase against that newer head.
 The exposed file-operation paths are read-only `/etc`, `/var/log`, `/var/www`,
 `/opt`, `/srv` plus read/write Research; no new path or allowlist entry was
 added.
@@ -507,6 +510,49 @@ export or job/rollback manifest for a named family, then prove capability
 equivalence and preserve actor/path/backup/recovery obligations. Adding a new
 server audit path or allowlist command is a separate owner-approved
 configuration change and was not attempted here.
+
+### PostgreSQL REVIEW bounded audit — CHECKED HERE 2026-12-14
+
+The eight `POSTGRES` entries were audited as one bounded family without
+executing any new database command. The snapshot contains exactly:
+
+```text
+runtime wrapper (`cripta`, cripta-postgres-audit runtime)       = 1
+admin wrapper (`postgres`, cripta-postgres-audit admin)         = 1
+read-only table diagnostics (`postgres`, fixed Python routes)   = 2
+read-only index diagnostics (`postgres`, fixed Python routes)   = 2
+explicit ACL/grant contract (`postgres`, fixed psql)            = 1
+PostgreSQL data-directory capacity check                        = 1
+TOTAL                                                           = 8
+```
+
+The source capability catalog marks the two wrapper routes
+`SOURCE_IMPLEMENTED`, fixes the executable and database, restricts `query_id`
+to enums, requires the canonical Unix actor, and enforces a read-only
+transaction with 15-second/131072-byte bounds. The fixed diagnostics and ACL
+routes have distinct SQL, actor and failure obligations; none is a generic
+`psql` permission.
+
+The available read-only evidence did not provide historical invocation
+frequency. Searches of exposed text logs found no
+`cripta-postgres-audit-*`, `pgstattuple_approx`, `pgstatindex` or equivalent
+invocation records. PostgreSQL log files are present under `/var/log/postgresql`
+but are unreadable by the current SentinelX Unix user (`EACCES`); no privileged
+read route, ACL, or allowlist entry was added. Running one of the audit
+commands now would prove only a new invocation, not historical use, so it was
+not done.
+
+```text
+POSTGRES_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+POSTGRES_CONTRACT_STATUS=KEEP
+POSTGRES_SAFE_DELETE_CANDIDATES=0
+POSTGRES_SAFE_CONSOLIDATE_CANDIDATES=0
+```
+
+To continue this family, provide a trusted privileged read-only export of the
+PostgreSQL/auth/service audit history (or a bounded job manifest) covering the
+retention and rollback horizon. Only then can a per-entry capability matrix be
+completed. Until that evidence exists, all eight remain `REVIEW`.
 
 ### Current writable roots relevant to CRIPTA jobs/reports
 
