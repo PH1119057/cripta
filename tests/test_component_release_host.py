@@ -108,9 +108,10 @@ def test_controller_routes_component_before_legacy_installer():
     source = (Path(__file__).resolve().parents[1] /
               "operations/infrastructure/cripta-release-controller").read_text()
     main = source.split("def main() -> int:", 1)[1]
-    assert main.index("_run_reviewed_component(remote_main, remote_tree)") < main.index(
+    assert main.index("_run_reviewed_component(") < main.index(
         "_select_scoped_purpose("
     )
+    assert "operations=ledger" in main
     assert "COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED" in source
 
 
