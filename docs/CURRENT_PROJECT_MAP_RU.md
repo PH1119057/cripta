@@ -390,6 +390,24 @@ runtime or release route with a generic interpreter prefix. No obligation
 equivalence is proven from the config snapshot, so this family yields
 `DELETE=0` and `CONSOLIDATE=0`.
 
+### Service REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 20 `SERVICE`-family entries remain `REVIEW` and split by effect:
+
+```text
+unit/service and journal diagnostics          = 11
+exact unit-file/source hash evidence          =  2
+start/stop/reset-failed controls              =  5
+release-controller/source-sync routes         =  2
+TOTAL REVIEW                                  = 20
+```
+
+Diagnostics and hash checks are evidence routes; start, stop and reset-failed
+are operational mutations. Release-controller and source-sync controls have
+their own single-writer and loaded-identity obligations. They cannot be safely
+represented by one generic `systemctl`/`journalctl` prefix, so this family
+produces no proven `DELETE` or `CONSOLIDATE` candidate.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
