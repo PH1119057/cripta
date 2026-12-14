@@ -222,6 +222,34 @@ SENTINEL_RESTART_VERIFIED=YES
 PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO
 ```
 
+### Research worktree allowlist provenance — CHECKED HERE 2026-12-14
+
+Read-only inventory found 189 SentinelX allowlist entries for
+`/data/cripta/research/worktrees/`, covering 23 unique worktree names. Twenty-two
+directories currently exist. The only absent directory is
+`microstructure_joint_4f_20261023`.
+
+The absent directory is **not** a stale-entry deletion candidate. The canonical
+source checkout contains
+`research/microstructure/FIRSTMONTH_JOINT_4F_RUN_CONTRACT_2026-10-23.md`, which
+explicitly reserves that isolated worktree and the corresponding research run
+root. The run root exists and contains 11 result/source-snapshot subtrees. The
+contract and snapshots keep the work research-only and state that
+`RESEARCH-READY` is not implied; this is an obligation to preserve a controlled
+research route, not permission for LIVE, DB or production use.
+
+The worktree directory may be recreated under the documented actor/path
+contract. Therefore the current disposition is:
+
+```text
+MICROSTRUCTURE_JOINT_4F_WORKTREE=ABSENT
+MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP
+RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0
+```
+
+No allowlist edit, research-file change or job execution was performed during
+this provenance check.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text

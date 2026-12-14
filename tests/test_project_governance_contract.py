@@ -677,6 +677,8 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
         assert stale not in profile
     assert "### SentinelX capability snapshot — CHECKED HERE 2026-12-14" in profile
     assert "SENTINEL_REDUNDANT_LINES_REMOVED=22" in profile
+    assert "MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP" in profile
+    assert "RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 
