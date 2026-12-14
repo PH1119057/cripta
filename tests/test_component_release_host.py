@@ -2409,8 +2409,11 @@ def test_initial_registry_operation_routes_only_through_fixed_controller(monkeyp
         lambda request, **kwargs: calls.append((request, kwargs)) or
         "COMPONENT_REGISTRY_INITIAL_ACCEPTED",
     )
-    git_bytes = lambda *_: b""
-    source_check = lambda: None
+    def git_bytes(*_args):
+        return b""
+
+    def source_check():
+        return None
     result = host.run_component_release(
         raw, reviewed_main="a" * 40, git_bytes=git_bytes,
         source_check=source_check, state_root=tmp_path, backup_root=tmp_path,
@@ -2449,7 +2452,7 @@ def test_initial_registry_request_is_the_current_reviewed_selector():
 
 
 
-def test_initial_registry_base_attestation_is_fresh_and_cannot_supply_private_or_remaining(monkeypatch):
+def test_initial_registry_base_attestation_is_fresh_and_partial(monkeypatch):
     from types import ModuleType, SimpleNamespace
 
     backfill = importlib.import_module("component_registry_backfill")
