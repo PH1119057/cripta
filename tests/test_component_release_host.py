@@ -2661,14 +2661,15 @@ def test_initial_registry_inventory_uses_preinitial_anchor_scope(tmp_path, monke
     }
     try:
         with backfill._pinned_preinitial_inventory(state_root, backup_root):
-            roots = tuple(root.path for root in backfill._INVENTORY_ROOTS.get())
+            pinned_roots = backfill._INVENTORY_ROOTS.get()
+            roots = tuple(root.path for root in pinned_roots)
             assert roots == (state_root, backup_root, release_root)
             assert backfill._PREINITIAL_INVENTORY_READ.get()
             assert backfill.collect_inventory(**args, observation_only=True) == ("inventory",)
             with pytest.raises(RuntimeError, match="OBSERVATION_SCOPE"):
                 backfill.collect_inventory(**args, observation_only=False)
 
-            token = backfill._INVENTORY_ROOTS.set(roots[:2])
+            token = backfill._INVENTORY_ROOTS.set(pinned_roots[:2])
             try:
                 with pytest.raises(RuntimeError, match="ANCHOR_OBSERVATION_SCOPE"):
                     backfill.collect_inventory(**args, observation_only=True)
