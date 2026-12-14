@@ -724,6 +724,10 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "BACKUP_STALE_PATHS_CONFIRMED=YES" in profile
     assert "BACKUP_DELETE_AUTHORIZATION=NO" in profile
     assert "BACKUP_CONSOLIDATE_AUTHORIZATION=NO" in profile
+    assert "Backup capability-equivalence audit — CHECKED HERE 2026-12-14" in profile
+    assert "BACKUP_REVIEW_EQUIVALENCE=PARTIAL" in profile
+    assert "BACKUP_HASH_ARCHIVE_REPLACEMENT=NOT_PROVEN_BY_REVIEW_ONLY" in profile
+    assert "BACKUP_20_ENTRY_DELETE_AUTHORIZATION=NO" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 

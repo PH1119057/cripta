@@ -596,6 +596,47 @@ rollback horizon must be closed. Until that equivalence proof exists, the
 entries remain in `REVIEW`; no SentinelX configuration or backup data was
 changed by this audit.
 
+### Backup capability-equivalence audit — CHECKED HERE 2026-12-14
+
+The 20 stale-path entries were compared with the actual sealed controller
+route. The result is **partial equivalence**, not a blanket replacement:
+
+```text
+stale inventory routes (du/ls)                         =  5
+stale artifact/hash/archive routes (sha256/cat/tar)   = 15
+TOTAL                                                  = 20
+```
+
+`review-backup` enters `backup_control`, proves the installed release identity,
+acquires the maintenance interlocks, and calls the sealed job's `review()`.
+That review returns `ADMISSION_CHECK` and verifies exactly two canonical
+generations, root-owned sealed files, configuration inventory, database size,
+previous-archive size, free-space budget and timer window. It does **not** by
+itself produce a full archive hash/readback or restore receipt.
+
+The stronger evidence route is separate: `start-backup`/the file-restore
+worker records `ARCHIVE_FILE_RESTORE_VERIFIED`, validates project and
+configuration readback, checks cleanup, preserves the two protected
+generations, and records `rotation_authorized=false` and
+`full_server_restore=false`. Rollback consumes these receipts through the
+separate rollback-proof contract.
+
+Therefore:
+
+```text
+BACKUP_REVIEW_EQUIVALENCE=PARTIAL
+BACKUP_INVENTORY_REPLACEMENT=PROVISIONAL
+BACKUP_HASH_ARCHIVE_REPLACEMENT=NOT_PROVEN_BY_REVIEW_ONLY
+BACKUP_20_ENTRY_DELETE_AUTHORIZATION=NO
+```
+
+The five stale inventory routes may eventually be replaced by the generic
+current-root inventory plus sealed admission evidence. The fifteen hash/
+manifest/archive routes require an explicit proof that the authorized restore
+receipt is the canonical replacement for their historical forensic purpose.
+No `DELETE` or `CONSOLIDATE` was applied; SentinelX configuration, backup data,
+runtime, DB and production remain unchanged.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
