@@ -8,6 +8,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 
+from component_registry_writer import build_plan
+
 from bybit_workbench.component_compatibility_registry import (
     ActiveSelection,
     ComponentRelease,
@@ -18,7 +20,6 @@ from bybit_workbench.component_compatibility_registry import (
     ResolutionState,
     resolve_receipt_input,
 )
-from component_registry_writer import build_plan
 
 
 def test_writer_seals_transitional_admission_and_provider_block() -> None:
