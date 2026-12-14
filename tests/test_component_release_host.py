@@ -158,7 +158,10 @@ def test_controller_component_dispatch_binds_durable_request_history(monkeypatch
     monkeypatch.setattr(controller, "current_main", lambda: (target, tree))
     monkeypatch.setattr(controller, "_component_work_parent", lambda _selection: tmp_path)
     monkeypatch.setattr(controller, "_run", lambda _args: "1h 15min")
-    monkeypatch.setattr(controller, "_check_pinned_component_source", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        controller, "_check_pinned_component_source",
+        lambda *_args, **_kwargs: None,
+    )
 
     def git(*args):
         if args[0] == "ls-tree":
