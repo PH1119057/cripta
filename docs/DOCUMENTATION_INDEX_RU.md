@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.86
-**Дата:** 2026-12-14
+**Версия:** 3.87
+**Дата:** 2026-12-15
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -1685,3 +1685,32 @@ state or close #865.
 Project Source remains the same 11 files. No file path, mandatory BASE read or
 task routing changes. README, AGENTS and derived Project Instructions bootstrap
 are synchronized so a new executor reaches this decision before CORE mutation.
+
+
+## 88. Transitional initial-registry admission — OWNER DECISION 2026-12-15 (#865)
+
+Owner approved a bounded distinction between technical initial-registry
+admission and full component compatibility/runtime acceptance. When exact current
+artifact identity, actor/ACL/path boundaries and minimal owned function are
+proven but old PID/start-time/invocation lineage cannot be reconstructed, the
+Release Controller may record `TRANSITIONAL_ACCEPTED` with immutable
+`TRANSITIONAL_UNVERIFIED` lineage evidence. `OBSERVED_ONLY`, broken identity,
+wrong actor/ACL, forged receipt and unknown mutation remain inadmissible.
+
+Canonical owners:
+
+- stable terms and status meanings: `GLOSSARY §48`;
+- admission/architecture boundary and capability matrix:
+  `ARCH §50.1.1.1`;
+- schema/controller implementation and acceptance: `DEVELOPMENT_RELEASE §50.6.1`;
+- A1–A4 activation steps and roadmap relation: `DEVELOPMENT_RELEASE §50.7.1.1`;
+- dated runtime evidence and actual production state: `CURRENT_PROJECT_MAP` and
+  Issue `#865`.
+
+The transitional status is technical/observational only. It does not widen
+contracts, grant readiness/ARM, enable Entry/Execution or Exchange mutation,
+replace existing-position protection, or create a second registry writer.
+Dependent lanes remain `BLOCKED_INPUT_CONTRACT` until their own directed
+contract and behavior gates pass. Full initial-generation and 28/28 acceptance
+remain separate terminal evidence; the documentation merge itself changes no
+DB, unit, process, Exchange or financial state.

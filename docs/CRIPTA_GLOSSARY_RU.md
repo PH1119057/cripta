@@ -1383,6 +1383,26 @@ loaded release и выбранных provider contracts. Оно позволяе
 запрещены; health/alert/retry и несвязанные линии сохраняются. Само состояние
 не означает обязательный process exit и не даёт права остановить provider.
 
+**TRANSITIONAL_ACCEPTED / переходно допущен** — ограниченный статус технической
+регистрации component release в initial deployment generation, когда exact
+текущие source/artifact identity, actor/ACL/path boundaries и минимальная
+функциональная роль проверены, но историческая lineage (например, старый
+PID/start time или invocation receipt) не может быть доказан. Это **не** полный
+`ACCEPTED`, не доказательство upstream compatibility, не runtime stability,
+не readiness, не OWNER ARM и не разрешение нового финансового действия.
+Статус обязан содержать exact component/release identity, immutable reason,
+проверенные и пропущенные проверки, разрешённые lanes и точное условие
+закрытия/истечения. `TRANSITIONAL_ACCEPTED` допускается только через Release
+Controller и только для явно перечисленных технических/наблюдательных lanes.
+
+**TRANSITIONAL_UNVERIFIED / переходно не подтверждено** — значение lineage или
+historical-evidence поля, а не самостоятельный admission status. Оно означает,
+что старое invocation/observation доказательство не восстановлено; его нельзя
+повысить до `ACCEPTED` без новой проверки. Одного запуска, heartbeat или
+наблюдения процесса недостаточно: такой случай без отдельной текущей
+functional-role проверки классифицируется как `OBSERVED_ONLY` и не допускается
+в initial generation.
+
 **Legacy Cohort Compatibility / legacy cohort digest** — переходный механизм,
 который связывает несколько независимо выпускаемых компонентов общим digest,
 hard-coded commit allowlist или статическим compatibility JSON. Это не target

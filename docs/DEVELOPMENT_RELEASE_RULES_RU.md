@@ -2793,6 +2793,19 @@ Exit and reconciliation continue under their owners. Tests must prove that a
 provider never reads downstream consumer versions and that an unrelated
 registry row cannot alter its behavior.
 
+**Transitional initial-generation admission.** PR A may classify an inventory
+item as `TRANSITIONAL_ACCEPTED` when its exact current release identity, loaded
+artifact, actor/ACL/path boundaries and minimal owned function are proven, but
+historical PID/start-time/invocation lineage is not reconstructable. The
+controller records `TRANSITIONAL_UNVERIFIED` in the lineage evidence and keeps
+the item technically registered without calling it compatible or ready.
+`OBSERVED_ONLY` (launch/heartbeat without current role proof), wrong identity,
+broken function, forged receipt and unknown mutation remain rejected/blocked.
+The status does not widen a contract range, create a financial action, enable
+ARM, alter existing protection or allow an application process to write the
+registry. Every dependent consumer still resolves its own declared provider
+contract and can remain `BLOCKED_INPUT_CONTRACT`.
+
 **Bounded migration sequence (maximum two cohesive PRs):**
 
 - **PR A — expand + migrate:** additive schema/ACL, pure resolver, controller
@@ -3037,9 +3050,58 @@ incident-specific controller or unrelated registry/strategy migration.
 Until implemented, tested, installed and verified: target only, not a
 claim of a repaired production controller.
 
+#### 50.7.1.1 Transitional initial-registry activation — OWNER DECISION 2026-12-15 (#865)
+
+Это уточнение относится только к initial registry generation внутри этапа 2.4
+и не создаёт отдельный controller, отдельный registry или новую PR-иерархию.
+Оно предназначено для случая, когда старое runtime уже нельзя безопасно
+восстановить побайтно/по PID, но текущий компонент можно проверить как exact
+техническую роль. Полная compatibility/runtime acceptance остаётся отдельным
+результатом.
+
+**A1 — admission model and writer.** В Release Controller добавить
+типизированные top-level outcomes `ACCEPTED`, `TRANSITIONAL_ACCEPTED`,
+`OBSERVED_ONLY`, `REJECTED` и отдельное lineage reason
+`TRANSITIONAL_UNVERIFIED`. Сохранить одного writer, immutable audit,
+generation/receipt transaction, exact actor/ACL/path gates и backward-compatible
+rollback. Не добавлять application-side registry writes и не менять old
+historical evidence.
+
+**A2 — inventory classification.** Для каждого компонента отдельно доказать
+current source/artifact/loaded identity, actor/rights/DB/filesystem boundary,
+minimal owned function и отсутствие financial mutation. Пропущенная старая
+lineage фиксируется полями component, reason, checked/skipped evidence,
+allowed lanes и closure/expiry event. Один только launch, heartbeat или
+наблюдение получает `OBSERVED_ONLY`, а неверный artifact, actor, receipt или
+unknown outcome — `REJECTED`/BLOCKED.
+
+**A3 — bounded initial generation.** Атомарно записать одну initial generation
+с `TRANSITIONAL_ACCEPTED` только для доказанных технических/наблюдательных
+lanes, sealed receipts и machine-readable status. Consumer resolution остаётся
+directed: отсутствие полного upstream proof блокирует только зависимую lane;
+Entry/Execution/ARM, новая финансовая mutation и изменение existing-position
+protection не допускаются. Unrelated components не должны падать из-за этой
+классификации, но их реальные dependencies остаются отдельными gates.
+
+**A4 — terminal transition or rollback.** После записи проверить DB/receipt/
+physical readback, loaded identity, role behavior, unaffected-neighbor
+identity, restart/resume and exact rollback. Затем каждый transitional item
+либо повышается в `ACCEPTED` после полного contract/behavior/lineage proof,
+либо блокируется при expiry/новом release/defect. Не считать A1–A4 полной
+28/28 acceptance: её terminal result отдельно фиксируется как `ACCEPTED`,
+`PARTIAL` или `BLOCKED`.
+
+**Mandatory negative matrix:** stale/missing old PID; missing invocation
+receipt; current PID mismatch; current role not progressing; wrong artifact or
+actor; forged/stale receipt; partial generation write; controller crash;
+unrelated registry row; dependent contract mismatch; duplicate start;
+restart/resume; rollback; attempted Entry/Execution/ARM/Exchange mutation.
+Для каждого теста нужен typed outcome и доказательство, что process не падает
+только из-за compatibility mismatch, а зависимая lane остаётся fail-closed.
+
 ### 50.7.2 Обязательный roadmap независимых компонентов — OWNER DECISION 2026-12-10 (#849 / #865 / #511)
 
-**OWNER DECISION 2026-12-13:** перед дальнейшими selector-only релизами в 2.3 выполнить причинный repair управляющего процесса по §50.7.3. Это возврат к дефекту release rail, а не отмена принятых стадий 0–2.2 или дробление 2.3. После приёмки нового контроллера завершить текущий 2.3 как его E2E canary; 2.4 только после 28/28 PASS.
+**OWNER DECISION 2026-12-13:** перед дальнейшими selector-only релизами в 2.3 выполнить причинный repair управляющего процесса по §50.7.3. Это возврат к дефекту release rail, а не отмена принятых стадий 0–2.2 или дробление 2.3. После приёмки нового контроллера завершить текущий 2.3 как его E2E canary; затем 2.4 может записать ограниченную transitional initial generation по §50.7.1.1, а полная 2.4 acceptance остаётся только после 28/28 PASS.
 
 `CORE_COMPONENT_INDEPENDENCE_20261210` — единый порядок оставшейся CORE
 работы по #849/#865, PR A = #968; зависимая приёмка #511 и последующий PR B.
@@ -3056,7 +3118,10 @@ Exchange protection или OWNER ARM. Не создавать PR на кажды
 отменяет её технические зависимости, критерии приёмки или незакрытые задачи.
 
 Критический путь: (1) закончить уже допущенный 2.3 / RC6, actual 28/28;
-(2) выполнить 2.4 initial registry generation с действующими gates;
+(2) выполнить 2.4 initial registry generation с действующими gates; если
+историческая lineage отдельных компонентов не восстанавливается, применить
+внутри 2.4 A1–A4 по §50.7.1.1 и получить ограниченный
+`TRANSITIONAL_ACCEPTED`, не выдавая его за полную acceptance;
 (3) проверить весь текущий торговый контур no-order и exact installed/loaded
 dependencies: MarketSource → Observer → Entry → Execution → Exit, Private
 Runtime MAIN/SUB, Gateway и обязательные safety/recovery owners;
@@ -3103,7 +3168,7 @@ ownership, обязательные financial gates или делегирова�
 |---|---|---|
 | 0 | Инвентаризация | 0.1 exact Git/PR/job/lock и 23 logical packages / 24 process instances; 0.2 installed/loaded manifest, dependency closure, actors и уже принятые evidence; 0.3 матрица оставшихся gates и prerequisite, зафиксировать current stage. |
 | 1 | Release Controller — ПЕРВЫЙ активный этап | 1.1 полный gap audit существующего generic rail по всем 23 logical components, а не Exit-only; 1.2 permanent status/prepare/backup/deploy/verify/resume/rollback, typed requests и fixed adapters/manifest, exact source/CI/actor/lock, scope/neighbor parity; 1.3 registry writer/receipt integration и транзакционные crash/rollback/negative tests на isolated PG16; 1.4 targeted+impacted CI/C0–C2 и сохранение работающих функций; 1.5 проверенная installed/loaded identity управляющего механизма, штатный production management rail и безопасный E2E canary. Не требовать deployed registry для изолированной проверки его writer. Реальное registry activation — этап 2. |
-| 2 | Реестр совместимости | 2.1 additive production schema/ACL, backup/rollback; 2.2 фиксированный сбор actual installed/loaded inventory и receipts, заранее закрыть технические prerequisites (в т.ч. ExitPlan loader, если доказано); 2.3 shadow/parity всех 28 directed lanes с actual endpoint evidence; 2.4 атомарная initial generation, sealed receipts, DB/physical readback и rollback. |
+| 2 | Реестр совместимости | 2.1 additive production schema/ACL, backup/rollback; 2.2 фиксированный сбор actual installed/loaded inventory и receipts, заранее закрыть технические prerequisites (в т.ч. ExitPlan loader, если доказано); 2.3 shadow/parity всех 28 directed lanes с actual endpoint evidence; 2.4 атомарная initial generation, sealed receipts, DB/physical readback и rollback; для exact текущей роли с невосстановимой старой lineage допустим `TRANSITIONAL_ACCEPTED` по A1–A4, но полная 28/28/functional acceptance остаётся открытой до отдельного terminal proof. |
 | 3 | MarketSource | 3.1 market-publication, market-quote, postfill-source, native-mfe-closed5m PROVIDES; 3.2 actual source epoch, progression и provenance; 3.3 подтвердить совместимость установленной версии, не переустанавливать без необходимости. Provider не проверяет downstream. |
 | 4 | Private Runtime MAIN/SUB | 4.1 четыре REQUIRES: Entry MAIN/SUB command, Exit command, Market Quote; 4.2 Private Proof/Account/Position PROVIDES, exact account isolation, mixed-version coexistence; 4.3 scoped deploy/acceptance only if needed, WS/REST/IPC/reconciliation preservation. |
 | 5 | Observer | 5.1 Market Publication и Private Proof; 5.2 R06 checkpoint/status PROVIDES, source-only progression; 5.3 сохранить уже принятую recovery/identity, migrate/verify consumer contract без повторного ремонта без нового дефекта. |
