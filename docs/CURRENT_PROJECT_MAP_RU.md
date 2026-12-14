@@ -169,25 +169,56 @@ cripta-source-sync.timer          enabled/active
 - tool-generated `.bak.*`, temp/overlay files не допускаются в staged
   changeset и удаляются из isolated worktree до final status/staging.
 
-### SentinelX capability snapshot — NOT CHECKED HERE 2026-12-12
+### SentinelX capability snapshot — CHECKED HERE 2026-12-14
 
-SentinelX currently enforces exact command prefixes. Target typed capability
-families from SECURITY v1.6 are canonical but not physically implemented or
-migrated. Current prefix count, exact entries, admin edit availability and
-agent mode were not read during this documentation changeset and must be
-obtained from fresh `sentinel_capabilities(detail=full)` before use.
+Fresh `sentinel_capabilities(detail=summary)` on host `robot` returned agent
+`0.11.14`. The current policy summary after the bounded maintenance cleanup is:
 
-Historical counts, literal prefixes, backups and installer-specific receipts
-remain in Git history and dated Issues; they are not current authority and are
-not repeated here. A target command may be read-only while allowlist/config edit
-and SentinelX restart remain separate administrative mutations. Operation and
-actor selection: DEVELOPMENT_RELEASE §13.1; tool procedure: §19.5–19.6;
-capability schema: SECURITY; exact tokens: GLOSSARY §15.
+```text
+allowed_commands = 532
+services          = 22
+file_ops_paths    = 6
+writable_paths    = 1
+playbooks         = 13
+trusted_fetch_hosts = 2
+```
+
+This snapshot records one narrow administrative maintenance change. The
+SentinelX editor replaced ten current `recover`/`rollback` entries containing a
+specific SHA with SHA-independent prefixes for `storage_retention`,
+`rolling_state_retention`, `disk_housekeeping`, `disk_reclaim` and
+`disk_reclaim_pg_diagnostics`. It then removed 22 older entries that were
+strictly shadowed by those prefixes: 16 `rolling-controller-v2` lines and six
+`controller-v4` lines. `install`, `activate`, `deactivate`, `apply-canary`, all
+`system_backup` entries, older controller paths and unrelated command families
+were not changed.
+
+The structured editor validated YAML after each edit and retained the
+pre-deletion backup at
+`/etc/sentinelx/config.yaml.bak.20261214-104507-045677`. SentinelX was
+restarted through its reviewed service route and returned `active (running)`;
+the agent reconnected successfully. Ten negative smoke tests with an invalid
+SHA were accepted by the new prefixes and rejected by the controllers before
+any journal operation or mutation.
+
+This does not claim that typed capability families from SECURITY v1.6 are
+implemented. `detail=summary` was used, so the exact execution mode remains a
+separate live fact. Positive recovery/rollback execution, full capability
+payload, old-generation obligation mapping and runtime behavior were not
+performed here. No DB, trading, runtime or production service was changed.
+
+Operation and actor selection: DEVELOPMENT_RELEASE §13.1; tool procedure:
+§19.5–19.6; capability schema: SECURITY; exact tokens: GLOSSARY §15.
 
 ```text
 CAPABILITY_FAMILY_CANON=YES
 SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO
-CURRENT_SENTINEL_CAPABILITY_INVENTORY=NOT_CHECKED_HERE
+CURRENT_SENTINEL_CAPABILITY_INVENTORY=CHECKED_HERE
+CURRENT_SENTINEL_DETAIL=SUMMARY
+CURRENT_ALLOWED_COMMANDS=532
+SENTINEL_MAINTENANCE_PREFIX_PATCH=APPLIED
+SENTINEL_REDUNDANT_LINES_REMOVED=22
+SENTINEL_RESTART_VERIFIED=YES
 PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO
 ```
 
