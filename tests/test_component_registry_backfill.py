@@ -1175,6 +1175,25 @@ def test_exit_physical_observation_cannot_admit_initial_activation():
         )
 
 
+def test_transitional_lineage_admission_is_explicit_and_behavior_pending_stays_blocked():
+    from dataclasses import replace
+
+    transitional = replace(
+        member("EXIT"), selection_kind="EXIT_SUCCESSOR_TRANSITIONAL",
+        selection_journal_sha256="f"*64,
+    )
+    snapshot = backfill.inventory_snapshot((transitional,))[0]
+    assert snapshot["admission"]["status"] == "TRANSITIONAL_ACCEPTED"
+    assert snapshot["admission"]["lineage"] == "TRANSITIONAL_UNVERIFIED"
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((transitional,))
+    backfill._require_admissible_inventory((transitional,), allow_transitional=True)
+
+    pending = replace(transitional, selection_kind="EXIT_SUCCESSOR_OBSERVED_PENDING")
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((pending,), allow_transitional=True)
+
+
 def test_observer_new_invocation_is_observation_not_acceptance():
     from dataclasses import replace
 

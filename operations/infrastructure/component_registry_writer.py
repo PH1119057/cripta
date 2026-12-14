@@ -11,7 +11,7 @@ prevent offline stale selection after an interrupted cross-store commit.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -79,6 +79,7 @@ def build_plan(
     selected: tuple[ActiveSelection, ...], provided: tuple[ProvidedContract, ...],
     required: tuple[RequiredContract, ...], installed_at: dict[str, datetime],
     rollback_of: str | None = None,
+    admission: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> RegistryPlan:
     """Build the candidate graph from independently attested artifact identities.
 
@@ -86,6 +87,20 @@ def build_plan(
     from a caller-selected commit or inferred from a previous registry row.
     """
     releases_by_component = {s.release.component_id: s.release for s in selected}
+    admissions = dict(admission or {})
+    _need(set(admissions) <= set(releases_by_component), "ADMISSION_COMPONENT_SCOPE")
+    for component, value in admissions.items():
+        _need(set(value) == {
+            "status", "lineage", "reason", "checked", "skipped",
+            "allowed_lanes", "closure_event",
+        } and value["status"] == "TRANSITIONAL_ACCEPTED"
+              and value["lineage"] == "TRANSITIONAL_UNVERIFIED"
+              and isinstance(value["reason"], str) and bool(value["reason"])
+              and isinstance(value["closure_event"], str) and bool(value["closure_event"])
+              and all(isinstance(value[key], (tuple, list))
+                      and all(isinstance(item, str) for item in value[key])
+                      for key in ("checked", "skipped", "allowed_lanes")),
+              "ADMISSION_METADATA")
     _need(bool(generation_id) and bool(selected) and generation_id != previous_generation
           and generation_id != rollback_of
           and len(releases_by_component) == len(selected)
@@ -143,12 +158,17 @@ def build_plan(
                 "state": decision.state.value, "reason": decision.reason,
                 "provider": asdict(provider) if provider else None,
                 "provider_contract": asdict(contract) if contract else None,
+                **({"provider_admission": admissions[provider.component_id]}
+                   if provider is not None and provider.component_id in admissions else {}),
             })
-        raw = canonical({
+        body = {
             "schema": 1, "generation_id": generation_id, "release": asdict(release),
             "installed_at": installed.isoformat(), "contract_manifest_digest": manifest_digest,
             "resolutions": local,
-        })
+        }
+        if component in admissions:
+            body["admission"] = admissions[component]
+        raw = canonical(body)
         receipt_rows.append((component, raw))
         members.append((component, release.release_id, installed, digest(raw)))
         index_members[component] = {"release": asdict(release), "receipt_digest": digest(raw)}

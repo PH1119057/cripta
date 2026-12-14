@@ -265,6 +265,17 @@ def resolve_receipt_input(
             ResolutionState.BLOCKED_INPUT_CONTRACT, reason,
         )
 
+    admission = receipt.get("admission")
+    if admission is not None:
+        _need(isinstance(admission, dict)
+              and admission.get("status") == "TRANSITIONAL_ACCEPTED"
+              and admission.get("lineage") == "TRANSITIONAL_UNVERIFIED"
+              and isinstance(admission.get("allowed_lanes"), list)
+              and all(isinstance(item, str) for item in admission["allowed_lanes"]),
+              "ADMISSION_METADATA")
+        if requirement.requirement_id not in admission["allowed_lanes"]:
+            return denied("CONSUMER_TRANSITIONAL_ADMISSION")
+
     resolutions = receipt.get("resolutions")
     if not isinstance(resolutions, list):
         return denied("RECEIPT_RESOLUTIONS_INVALID")
@@ -281,6 +292,16 @@ def resolve_receipt_input(
     row = matches[0]
     if row["requirement"] != asdict(requirement):
         return denied("RECEIPT_REQUIREMENT_DRIFT")
+    provider_admission = row.get("provider_admission")
+    if provider_admission is not None:
+        _need(isinstance(provider_admission, dict)
+              and provider_admission.get("status") == "TRANSITIONAL_ACCEPTED"
+              and provider_admission.get("lineage") == "TRANSITIONAL_UNVERIFIED"
+              and isinstance(provider_admission.get("allowed_lanes"), list)
+              and all(isinstance(item, str) for item in provider_admission["allowed_lanes"]),
+              "ADMISSION_METADATA")
+        if requirement.requirement_id not in provider_admission["allowed_lanes"]:
+            return denied("PROVIDER_TRANSITIONAL_ADMISSION")
     if row.get("state") != ResolutionState.COMPATIBLE:
         expected = (ResolutionState.DEGRADED if requirement.optional else
                     ResolutionState.BLOCKED_INPUT_CONTRACT)
@@ -290,7 +311,8 @@ def resolve_receipt_input(
             "PROVIDER_RECEIPT_UNVERIFIED", "PROVIDER_RECEIPT_STALE",
             "PROVIDER_ARTIFACT_IDENTITY_MISMATCH", "PROVIDER_CONTRACT_MISSING",
             "CONTRACT_VERSION_INCOMPATIBLE", "CONTRACT_DIGEST_MISMATCH",
-            "PROVIDER_CONTRACT_AMBIGUOUS",
+            "PROVIDER_CONTRACT_AMBIGUOUS", "CONSUMER_TRANSITIONAL_ADMISSION",
+            "PROVIDER_TRANSITIONAL_ADMISSION",
         ) and row.get("provider_contract") is None:
             return denied(reason)
         return denied("RECEIPT_RESOLUTION_INVALID")

@@ -2673,12 +2673,16 @@ def _activate_initial_registry(
         attest=checked_attestation, source_check=source_check,
         expected_components=scope, expected_processes=24,
     ))
-    _need(result in ("ACTIVATED", "ALREADY_ACTIVATED"),
+    _need(result in ("ACTIVATED", "ALREADY_ACTIVATED",
+                     "ACTIVATED_TRANSITIONAL", "ALREADY_ACTIVATED_TRANSITIONAL",
+                     "RECONCILED_TRANSITIONAL"),
           "REGISTRY_INITIAL_OUTCOME_UNPROVEN")
     print("REGISTRY_INITIAL_WRITER_ROLE=PASS "
           "db_role=cripta_component_registry_writer", flush=True)
     print("REGISTRY_INITIAL_RESULT=" + result + " generation_id=" + generation_id, flush=True)
-    return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    return ("COMPONENT_REGISTRY_INITIAL_TRANSITIONAL_ACCEPTED"
+            if result.endswith("_TRANSITIONAL")
+            else "COMPONENT_REGISTRY_INITIAL_ACCEPTED")
 
 
 
@@ -2785,7 +2789,9 @@ def _run_initial_registry_activation(
                 reviewed_main, git_bytes, source_check, state_root, backup_root,
                 lock_path, lock_fd, generation_id=generation_id, request_sha256=_hash(raw),
             )
-        _need(result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED", "REGISTRY_INITIAL_TERMINAL")
+        _need(result in ("COMPONENT_REGISTRY_INITIAL_ACCEPTED",
+                         "COMPONENT_REGISTRY_INITIAL_TRANSITIONAL_ACCEPTED"),
+              "REGISTRY_INITIAL_TERMINAL")
         source_check()
         return result
     finally:

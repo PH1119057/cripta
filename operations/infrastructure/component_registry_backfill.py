@@ -32,6 +32,11 @@ _REQUEST = "operations/infrastructure/component_release_request.json"
 _MAX_JOURNAL = 16 * 1024**2
 _MAX_JOURNALS = 512
 _STATES = frozenset({"COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"})
+_TRANSITIONAL_SELECTION_KINDS = frozenset({
+    "EXIT_SUCCESSOR_TRANSITIONAL",
+    "OBSERVER_INVOCATION_OBSERVED",
+    "RECOVERY_INVOCATION_OBSERVED",
+})
 
 
 class BackfillBlocked(RuntimeError):
@@ -176,6 +181,7 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
+                                                  ("EXIT", "EXIT_SUCCESSOR_TRANSITIONAL"),
                                                  ("EXIT", "EXIT_SUCCESSOR_OBSERVED_PENDING"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_INVOCATION_OBSERVED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
@@ -184,10 +190,14 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         for m in inventory
     ), "SELECTION_PROVENANCE")
-    return tuple(
-        {**asdict(m), "accepted_at": m.accepted_at.isoformat()}
-        for m in sorted(inventory, key=lambda m: m.component)
-    )
+    rows = []
+    for member in sorted(inventory, key=lambda m: m.component):
+        row = {**asdict(member), "accepted_at": member.accepted_at.isoformat()}
+        admission = _transitional_admission(member)
+        if admission is not None:
+            row["admission"] = admission
+        rows.append(row)
+    return tuple(rows)
 
 
 def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
@@ -529,11 +539,43 @@ def verify_market_shadow_evidence(
     need(seen == scope, "MARKET_SHADOW_COVERAGE")
 
 
-def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
-    need(all(m.selection_kind not in ("EXIT_SUCCESSOR_OBSERVED_PENDING",
-                                      "OBSERVER_INVOCATION_OBSERVED",
-                                      "RECOVERY_INVOCATION_OBSERVED")
-             for m in inventory), "OBSERVATION_ONLY_INVENTORY")
+def _transitional_admission(member: PhysicalMember) -> dict[str, Any] | None:
+    if member.selection_kind not in _TRANSITIONAL_SELECTION_KINDS:
+        return None
+    return {
+        "status": "TRANSITIONAL_ACCEPTED",
+        "lineage": "TRANSITIONAL_UNVERIFIED",
+        "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+        "checked": (
+            "current_source_commit", "current_artifact_digest",
+            "current_dependency_digest", "loaded_process_identity",
+            "current_role_artifact_integrity",
+        ),
+        "skipped": ("historical_pid_start_time", "historical_invocation_receipt"),
+        "allowed_lanes": (),
+        "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+    }
+
+
+def _inventory_admission(
+    inventory: tuple[PhysicalMember, ...],
+) -> dict[str, dict[str, Any]]:
+    return {
+        member.component: admission
+        for member in inventory
+        if (admission := _transitional_admission(member)) is not None
+    }
+
+
+def _require_admissible_inventory(
+    inventory: tuple[PhysicalMember, ...], *, allow_transitional: bool = False,
+) -> None:
+    transitional = _inventory_admission(inventory)
+    need(allow_transitional or not transitional, "OBSERVATION_ONLY_INVENTORY")
+    # Pending behavioral proof is not historical lineage and remains a hard
+    # admission failure even when the bounded transitional route is enabled.
+    need(all(m.selection_kind != "EXIT_SUCCESSOR_OBSERVED_PENDING" for m in inventory),
+         "OBSERVATION_ONLY_INVENTORY")
 
 
 def build_initial_plan(
@@ -547,9 +589,10 @@ def build_initial_plan(
     baseline_shadow: tuple[Mapping[str, Any], ...] = (),
     private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
     remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
+    allow_transitional: bool = False,
 ) -> Any:
-    """Activation candidate: observation-only inventory is never admissible."""
-    _require_admissible_inventory(inventory)
+    """Build an activation candidate with explicit transitional admission."""
+    _require_admissible_inventory(inventory, allow_transitional=allow_transitional)
     return _build_initial_shadow_plan(
         generation_id=generation_id, inventory=inventory, provided=provided,
         required=required, reviewed_lanes=reviewed_lanes, legacy=legacy,
@@ -592,6 +635,7 @@ def _build_initial_shadow_plan(
                        for release in releases),
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
+        admission=_inventory_admission(inventory),
     )
     # A declared COMPATIBLE resolution is not an executable endpoint proof.
     require_endpoint_attestation(reviewed_lanes, plan=plan, inventory=inventory,
@@ -3026,6 +3070,7 @@ def _collect_inventory_body(
                 component, root.name, artifact, dependency.name, exit_successor.accepted_at,
                 exit_successor.request_digest, processes,
                 ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified and same_invocation
+                 else "EXIT_SUCCESSOR_TRANSITIONAL" if exit_successor.behavior_verified
                  else "EXIT_SUCCESSOR_OBSERVED_PENDING"), exit_successor.journal_digest,
             ))
             continue
@@ -3642,7 +3687,7 @@ def activate_initial_registry(
         source_check()
         result = collect()
         inventory_digest(result)
-        _require_admissible_inventory(result)
+        _require_admissible_inventory(result, allow_transitional=True)
         need({m.component for m in result} == expected_components
              and sum(len(m.processes) for m in result) == expected_processes,
              "INITIAL_SCOPE")
@@ -3656,9 +3701,11 @@ def activate_initial_registry(
         need(marker.get("previous_generation") is None
              and marker.get("candidate_generation") == generation_id, "INITIAL_FENCE_SCOPE")
         index = store._pending_index(marker, "candidate")
-        exact, pids = initial_readback(index, inventory(), store)
+        current = inventory()
+        exact, pids = initial_readback(index, current, store)
         source_check()
-        return str(adapter.reconcile_initial(verified_physical_index=exact, loaded_pids=pids))
+        result = str(adapter.reconcile_initial(verified_physical_index=exact, loaded_pids=pids))
+        return result + ("_TRANSITIONAL" if _inventory_admission(current) else "")
 
     # A fenced operation may only reconcile, never activate again.
     if store.pending() is not None:
@@ -3672,10 +3719,11 @@ def activate_initial_registry(
              and observed.activation_evidence == ({
                  "index_digest": digest(observed.active), "previous": None, "rollback_of": None,
              },), "INITIAL_ALREADY_SELECTED")
-        exact, pids = initial_readback(observed.active, inventory(), store)
+        current = inventory()
+        exact, pids = initial_readback(observed.active, current, store)
         adapter._loaded(exact, pids)
         source_check()
-        return "ALREADY_ACTIVATED"
+        return "ALREADY_ACTIVATED" + ("_TRANSITIONAL" if _inventory_admission(current) else "")
     need(store.active() is None and observed.candidate in (
         None, ("PREPARED", None, None),
     ) and not observed.activation_evidence, "INITIAL_PREPARED_SCOPE")
@@ -3691,6 +3739,7 @@ def activate_initial_registry(
         account_shadow=evidence.account_shadow, baseline_shadow=evidence.baseline_shadow,
         private_proof_shadow=evidence.private_proof_shadow,
         remaining_endpoint_shadow=evidence.remaining_endpoint_shadow,
+        allow_transitional=True,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -3719,7 +3768,8 @@ def activate_initial_registry(
     exact, pids = initial_readback(plan.index, current, store)
     source_check()
     # Unknown response leaves the fence for explicit reconciliation above.
-    return str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
+    result = str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
+    return result + ("_TRANSITIONAL" if _inventory_admission(before) else "")
 
 
 # One-time transitional Exit prerequisite, only for the existing sealed
