@@ -2589,13 +2589,46 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_initial_registry_request_is_the_current_reviewed_selector():
+def test_exit_successor_request_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
-        "generation_id": "initial-865-20261214",
+        "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "EXIT",
+        "source_commit": (
+            "0a9bc6af49eeb112cbf9141ea198a58ceee369f7"
+        ),
+        "baseline_commit": (
+            "5804a2c389fa7af7a6042ecdb50b39b29acc7261"
+        ),
+        "dependency_digest": (
+            "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
+        ),
+        "prior_manifest_sha256": (
+            "26b220bd7caee5546f716f81fc8e73f1823c298637398b307259a6a14c81940f"
+        ),
+        "prior_unit_sha256": (
+            "2147b0236b25a7e96038adab93006d94f2d68e33d88f7cc0009740eea08970d8"
+        ),
+        "prior_binding_main": "f5313d8867c6491bfd84dff402fdebe64c6dcc19",
+        "prior_binding_request_sha256": (
+            "534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a"
+        ),
+        "prior_successor_main": "a3d327cbdc00089d9851bcbe5b48a73ee0b8c36d",
+        "prior_successor_request_sha256": (
+            "363f3a1a22a6afaf3856dc4c473534cb956a0a0f5e8d643a3ed39576220eb9fb"
+        ),
+        "preinitial_market_observation_sha256": (
+            "f29bae54e5d7ed6ab539509428db3a4caaf04061b10ef77987712087b2226978"
+        ),
+        "preinitial_market_source_commit": "b41a00ebd84d1b9d46a8d35e8766c90600192992",
+        "preinitial_market_artifact_digest": (
+            "01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47"
+        ),
+        "preinitial_market_dependency_digest": (
+            "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
+        ),
     }
 
 
