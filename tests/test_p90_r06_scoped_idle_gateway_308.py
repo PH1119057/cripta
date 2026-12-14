@@ -113,6 +113,9 @@ def test_flat_exit_remains_fail_closed_for_shared_or_unproved_source(
 
 
 class _Connection:
+    def rollback(self):
+        return None
+
     def transaction(self):
         return nullcontext()
 
