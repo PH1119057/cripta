@@ -1382,6 +1382,8 @@ def _load_registry_writer(
             sys.modules[name] = module
             loaded.append(name)
             exec(compile(data, module.__file__, "exec"), module.__dict__)
+            module.__dict__["__cripta_reviewed_main__"] = reviewed_main
+            module.__dict__["__cripta_source_sha256__"] = _hash(data)
         peer = sys.modules["component_registry_peer"]
         writer = sys.modules["component_registry_writer"]
         receipts = sys.modules["component_registry_receipts"]
@@ -1607,10 +1609,28 @@ def _load_registry_shadow_verifiers(
             "component_registry_market_collector",
         )),
     )
-    _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
     source_check()
+    preloaded: set[str] = set()
+    for name, path in base_paths:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        data = git_bytes("show", reviewed_main + ":" + path)
+        _need(
+            module.__dict__.get("__name__") == name
+            and module.__dict__.get("__file__")
+                == str(closure / (name.rsplit(".", 1)[-1] + ".py"))
+            and module.__dict__.get("__cripta_reviewed_main__") == reviewed_main
+            and module.__dict__.get("__cripta_source_sha256__") == _hash(data),
+            "REGISTRY_SHADOW_PREEXISTING",
+        )
+        preloaded.add(name)
+    remaining = tuple((name, path) for name, path in paths if name not in preloaded)
+    _need(all(name not in sys.modules for name, _ in remaining), "REGISTRY_SHADOW_PREEXISTING")
     verified = []
     for name, path in paths:
+        if name in preloaded:
+            continue
         data = git_bytes("show", reviewed_main + ":" + path)
         _need(0 < len(data) <= 1024 * 1024, "REGISTRY_SHADOW_MODULE_BOUNDS")
         origin = "<reviewed:" + reviewed_main + ":" + path + ">"
