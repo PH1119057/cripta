@@ -114,6 +114,100 @@ def test_controller_routes_component_before_legacy_installer():
     assert "COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED" in source
 
 
+def test_controller_component_dispatch_binds_durable_request_history(monkeypatch, tmp_path):
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+    from types import SimpleNamespace
+
+    controller_path = (Path(__file__).resolve().parents[1] /
+                       "operations/infrastructure/cripta-release-controller")
+    source = controller_path.read_text()
+    loader = SourceFileLoader("cripta_release_controller_history_test", str(controller_path))
+    spec = spec_from_loader(loader.name, loader)
+    assert spec is not None
+    controller = module_from_spec(spec)
+    loader.exec_module(controller)
+
+    target, tree = "a" * 40, "b" * 40
+    selector = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    history_main = "c" * 40
+    history_raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
+    history_sha = host._hash(history_raw)
+    history_calls = []
+    fallback_calls = []
+    operations = object()
+
+    class FakeLedger:
+        def __init__(self, actual):
+            assert actual is operations
+
+        def historical_request(self, main, request_sha):
+            history_calls.append((main, request_sha))
+            return history_raw if (main, request_sha) == (history_main, history_sha) else None
+
+    job = SimpleNamespace(ReleaseJobLedger=FakeLedger)
+    monkeypatch.setattr(controller, "_load_reviewed_job", lambda *_args: job)
+    monkeypatch.setattr(controller, "CONTROLLER_STATE", tmp_path)
+    monkeypatch.setattr(controller, "BACKUP_ROOT", tmp_path)
+    monkeypatch.setattr(controller, "INSTALLER_LOCK", tmp_path / "release.lock")
+    monkeypatch.setattr(controller, "_source_state", lambda: (target, True))
+    monkeypatch.setattr(controller, "current_main", lambda: (target, tree))
+    monkeypatch.setattr(controller, "_component_work_parent", lambda _selection: tmp_path)
+    monkeypatch.setattr(controller, "_run", lambda _args: "1h 15min")
+    monkeypatch.setattr(controller, "_check_pinned_component_source", lambda *_args, **_kwargs: None)
+
+    def git(*args):
+        if args[0] == "ls-tree":
+            return f"100644 blob {'d' * 40}\t{controller._COMPONENT_REQUEST}"
+        if args[0] == "rev-parse":
+            return tree
+        raise AssertionError(args)
+
+    def git_bytes(*args):
+        if args == ("show", target + ":" + controller._COMPONENT_REQUEST):
+            return selector
+        if args[0] == "show":
+            return b"# reviewed fixture module\n"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(controller, "_git", git)
+    monkeypatch.setattr(controller, "_component_git_bytes", git_bytes)
+
+    def run_component_release(raw, **_kwargs):
+        assert raw == selector
+        observed = host._reviewed_request_bytes(
+            history_main, history_sha,
+            lambda *args: fallback_calls.append(args) or b"git-fallback",
+        )
+        assert observed == history_raw
+        return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+
+    fake_host = SimpleNamespace(
+        __file__="",
+        _pinned_request_history=host._pinned_request_history,
+        run_component_release=run_component_release,
+    )
+
+    def import_host(name):
+        assert name == "component_release_host"
+        fake_host.__file__ = str(Path(sys.path[0]) / "component_release_host.py")
+        return fake_host
+
+    monkeypatch.setattr(importlib, "import_module", import_host)
+    assert controller._run_reviewed_component(
+        target, tree, operations=operations,
+    ) == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert history_calls == [(history_main, history_sha)]
+    assert fallback_calls == []
+
+    main = source.split("def main() -> int:", 1)[1]
+    assert "operations=ledger" in main
+
+
 def test_reviewed_request_selects_exact_component_plan():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/component_release_request.json")

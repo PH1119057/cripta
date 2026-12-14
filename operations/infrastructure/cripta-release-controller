@@ -1291,7 +1291,9 @@ def _component_work_parent(selection: dict[str, Any]) -> Path:
     return parent
 
 
-def _run_reviewed_component(target: str, target_tree: str) -> str | None:
+def _run_reviewed_component(
+    target: str, target_tree: str, *, operations: OperationLedger,
+) -> str | None:
     """Exact reviewed main selects a prepared component; never falls back to FULL.
 
     Root executes only the fixed management modules read as immutable Git blobs
@@ -1326,6 +1328,9 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
         raise ControllerError("COMPONENT_MANAGEMENT_DEADLINE_UNVERIFIED")
     import importlib
 
+    job = _load_reviewed_job(target, target_tree)
+    request_history = job.ReleaseJobLedger(operations).historical_request
+
     work_parent = _component_work_parent(selection)
     with tempfile.TemporaryDirectory(prefix="component-verified-", dir=work_parent) as tmp:
         closure = Path(tmp)
@@ -1355,11 +1360,12 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
             def source_check() -> None:
                 _check_pinned_component_source(target, target_tree)
 
-            result = host.run_component_release(
-                raw, reviewed_main=target, git_bytes=_component_git_bytes,
-                source_check=source_check, state_root=CONTROLLER_STATE,
-                backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK,
-            )
+            with host._pinned_request_history(request_history):
+                result = host.run_component_release(
+                    raw, reviewed_main=target, git_bytes=_component_git_bytes,
+                    source_check=source_check, state_root=CONTROLLER_STATE,
+                    backup_root=BACKUP_ROOT, lock_path=INSTALLER_LOCK,
+                )
             if result not in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
                               "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
                               "COMPONENT_GENERATION_SELECTED_ACTIVATION_DEFERRED",
@@ -1745,7 +1751,9 @@ def main() -> int:
             return 0 if status in ("COMPLETE", "PLANNED") else 20
         # Dispatch the explicitly selected component before inspecting the
         # unrelated legacy global runtime/tooling and Dashboard baselines.
-        component_result = _run_reviewed_component(remote_main, remote_tree)
+        component_result = _run_reviewed_component(
+            remote_main, remote_tree, operations=ledger,
+        )
         if component_result is not None:
             _audit(component_result, target=remote_main, global_runtime="NOT_CHECKED_HERE")
             print("RELEASE_CONTROLLER=" + component_result)
