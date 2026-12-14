@@ -2631,7 +2631,7 @@ def test_initial_registry_inventory_uses_preinitial_anchor_scope(tmp_path, monke
     monkeypatch.setattr(host, "_GLOBAL", release_root / "global.json")
     monkeypatch.setattr(host, "_protected", lambda path, **_kwargs: Path(path).stat())
     monkeypatch.setattr(backfill.os, "geteuid", lambda: 0)
-    monkeypatch.setattr(backfill, "_component_closure_matches", lambda *_: True)
+    monkeypatch.setattr(host, "_component_closure_matches", lambda *_: True)
 
     protected = []
     monkeypatch.setattr(
