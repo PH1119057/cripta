@@ -1773,10 +1773,27 @@ def _preinitial_references(request: dict[str, Any]) -> tuple[dict[str, Any], ...
     return refs
 
 
+def _preinitial_request_scope(
+    request: dict[str, Any],
+) -> tuple[tuple[dict[str, Any], ...], frozenset[str]]:
+    """Return the typed preinitial scope without widening old references."""
+    if isinstance(request, dict) and request.get("mode") == "PREINITIAL_EXIT":
+        _need(set(request) == {
+            "schema_version", "operation", "mode", "component",
+        } and type(request["schema_version"]) is int
+              and request["schema_version"] == 6
+              and request["operation"] == "OBSERVE_COMPONENT_REGISTRY_SHADOW"
+              and request["component"] == "EXIT",
+              "REGISTRY_PREINITIAL_EXIT_REQUEST")
+        return (), frozenset({"EXIT"})
+    refs = _preinitial_references(request)
+    return refs, frozenset(ref["component"] for ref in refs)
+
+
 def _collect_preinitial_evidence(
     *, refs: tuple[dict[str, Any], ...], reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], inventory: Any, stage: Any, backfill: Any, catalogue: Any,
-    state_root: Path, backup_root: Path,
+    state_root: Path, backup_root: Path, changed_components: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Observe prepared bytes separately from the real installed endpoint graph.
 
@@ -1807,11 +1824,13 @@ def _collect_preinitial_evidence(
     lanes = catalogue.declared_lane_scope()
     _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
     catalogue.require_declared_graph(releases, provided, required, lanes)
-    changed = frozenset(ref["component"] for ref in refs)
+    changed = (frozenset(ref["component"] for ref in refs)
+               if changed_components is None else changed_components)
     expected_counts = {
         frozenset({"ENTRY_OBSERVER"}): 6,
         frozenset({"GATEWAY"}): 8,
         frozenset({"ENTRY_OBSERVER", "GATEWAY"}): 13,
+        frozenset({"EXIT"}): 9,
     }
     affected = {(q.component_id, q.requirement_id) for q in required
                 if q.component_id in changed or q.provider_component_id in changed}
@@ -1966,8 +1985,10 @@ def _observe_registry_shadow(
 ) -> str:
     """Fixed full directed shadow/parity observation, no activation path."""
     request = json.loads(raw)
-    preinitial = isinstance(request, dict) and request.get("mode") == "PREINITIAL_PREREQUISITE"
-    refs = _preinitial_references(request) if preinitial else ()
+    preinitial = isinstance(request, dict) and request.get("mode") in (
+        "PREINITIAL_PREREQUISITE", "PREINITIAL_EXIT",
+    )
+    refs, changed_components = _preinitial_request_scope(request) if preinitial else ((), None)
     if not preinitial:
         _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
               and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
@@ -2007,7 +2028,7 @@ def _observe_registry_shadow(
                     refs=refs, reviewed_main=reviewed_main, git_bytes=git_bytes,
                     source_check=source_check, inventory=inventory, stage=stage,
                     backfill=module, catalogue=catalogue, state_root=state_root,
-                    backup_root=backup_root,
+                    backup_root=backup_root, changed_components=changed_components,
                 )
                 before = module.inventory_digest(inventory)
                 _need(result["inventory_sha256"] == before
