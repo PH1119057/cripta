@@ -479,6 +479,35 @@ equivalent to another route. This closes the classification pass; it does not
 authorize a new SentinelX mutation. Any future cleanup must start from a
 separate, bounded equivalence proof for a named family.
 
+### REVIEW evidence audit — CHECKED HERE 2026-12-14
+
+The live read-only checks used host `robot`, agent `0.11.14`, policy summary
+`allowed_commands=525`, and source checkout HEAD
+`883025cf8763c0e9b7a93ed326b8e3e91e2494ee`, matching current GitHub `main`.
+The exposed file-operation paths are read-only `/etc`, `/var/log`, `/var/www`,
+`/opt`, `/srv` plus read/write Research; no new path or allowlist entry was
+added.
+
+The source contracts prove distinct obligations: maintenance entrypoints
+perform commit identity, installed-generation, lock and rollback checks;
+`system_backup` has a separate `execution_guard` and root-owned backup service;
+market retention runs as `postgres`; state retention runs as `root`. These are
+not interchangeable generic command prefixes.
+
+Actual invocation frequency for the 298 `REVIEW` entries is
+`NOT_CHECKED_HERE`: the exposed SentinelX read routes provide no bounded
+per-command execution ledger, the host's `/var/log/sentinelx/mutations.log`
+contains only four historical file-operation records (latest 2026-10-05), and
+searches of exposed text logs found no current maintenance invocation ledger.
+This is an evidence gap, not proof that the commands are unused. Therefore no
+additional `DELETE` or `CONSOLIDATE` is authorized by this audit.
+
+To reduce `REVIEW`, a future bounded audit must supply a trusted invocation
+export or job/rollback manifest for a named family, then prove capability
+equivalence and preserve actor/path/backup/recovery obligations. Adding a new
+server audit path or allowlist command is a separate owner-approved
+configuration change and was not attempted here.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text

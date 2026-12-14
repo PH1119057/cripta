@@ -711,6 +711,10 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "OTHER REVIEW                                   = 44" in profile
     assert "Snapshot-wide disposition closure — CHECKED HERE 2026-12-14" in profile
     assert "TOTAL         525" in profile
+    assert "REVIEW evidence audit — CHECKED HERE 2026-12-14" in profile
+    assert "Actual invocation frequency for the 298 `REVIEW` entries is" in profile
+    assert "This is an evidence gap, not proof" in profile
+    assert "additional `DELETE` or `CONSOLIDATE` is authorized" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 
