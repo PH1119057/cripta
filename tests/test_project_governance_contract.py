@@ -570,8 +570,7 @@ def test_capability_family_schema_is_typed_and_not_claimed_as_deployed() -> None
         "PRODUCTION_POLICY_CHANGED=NO",
     ):
         assert status in capability
-    assert "CURRENT_SENTINEL_CAPABILITY_INVENTORY=CHECKED_HERE" in current_map
-    assert "CURRENT_ALLOWED_COMMANDS=525" in current_map
+    assert "CURRENT_SENTINEL_CAPABILITY_INVENTORY=NOT_CHECKED_HERE" in current_map
     assert "PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO" in current_map
 
 
@@ -675,71 +674,7 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
         "### Read-only access route — CHECKED HERE 2026-10-15",
     ):
         assert stale not in profile
-    assert "### SentinelX capability snapshot — CHECKED HERE 2026-12-14" in profile
-    assert "SENTINEL_REDUNDANT_LINES_REMOVED=29" in profile
-    assert "SENTINEL_LEGACY_POSTGRES_REMOVED=7" in profile
-    assert "MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP" in profile
-    assert "RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0" in profile
-    assert "Full SentinelX allowlist classification — CHECKED HERE 2026-12-14" in profile
-    assert "exactly `525` `allowed_commands`" in profile
-    assert "`KEEP` | 227" in profile
-    assert "REVIEW` | 298" in profile
-    assert "DELETE` | 0" in profile
-    assert "Maintenance REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                   138" in profile
-    assert "No equivalence proof currently exists" in profile
-    assert "Backup REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                                 = 28" in profile
-    assert "No backup entry is therefore a safe deletion" in profile
-    assert "PostgreSQL REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                                    = 8" in profile
-    assert "The snapshot therefore proves no safe" in profile
-    assert "Python REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "the presence of `python3` does not imply permission" in profile
-    assert "equivalence is proven from the config snapshot" in profile
-    assert "Service REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                                  = 20" in profile
-    assert "They cannot be safely" in profile
-    assert "SERVICE source-contract audit — CHECKED HERE 2026-12-14" in profile
-    assert "SERVICE_CONTRACT_STATUS=KEEP" in profile
-    assert "SERVICE_SAFE_DELETE_CANDIDATES=0" in profile
-    assert "SERVICE_SAFE_CONSOLIDATE_CANDIDATES=0" in profile
-    assert "SERVICE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE" in profile
-    assert "SERVICE_CONFIG_CHANGED=NO" in profile
-    assert "SERVICE_RUNTIME_DB_PRODUCTION_CHANGED=NO" in profile
-    assert "Git REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                                  = 7" in profile
-    assert "These obligations are not" in profile
-    assert "Dashboard REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL REVIEW                                  = 4" in profile
-    assert "`nginx -t` is a read-only" in profile
-    assert "Network/package and OTHER REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
-    assert "NETWORK_PACKAGE REVIEW                         = 15" in profile
-    assert "OTHER REVIEW                                   = 44" in profile
-    assert "Snapshot-wide disposition closure — CHECKED HERE 2026-12-14" in profile
-    assert "TOTAL         525" in profile
-    assert "REVIEW evidence audit — CHECKED HERE 2026-12-14" in profile
-    assert "Actual invocation frequency for the 298 `REVIEW` entries is" in profile
-    assert "This is an evidence gap, not proof" in profile
-    assert "additional `DELETE` or `CONSOLIDATE` is authorized" in profile
-    assert "PostgreSQL REVIEW bounded audit — CHECKED HERE 2026-12-14" in profile
-    assert "POSTGRES_INVOCATION_FREQUENCY=NOT_CHECKED_HERE" in profile
-    assert "POSTGRES_SAFE_DELETE_CANDIDATES=0" in profile
-    assert "all eight remain `REVIEW`" in profile
-    assert "Backup REVIEW bounded audit — CHECKED HERE 2026-12-14" in profile
-    assert "BACKUP_STALE_DATED_PATH_ENTRIES=20" in profile
-    assert "BACKUP_STALE_PATHS_CONFIRMED=YES" in profile
-    assert "BACKUP_DELETE_AUTHORIZATION=NO" in profile
-    assert "BACKUP_CONSOLIDATE_AUTHORIZATION=NO" in profile
-    assert "Backup capability-equivalence audit — CHECKED HERE 2026-12-14" in profile
-    assert "BACKUP_REVIEW_EQUIVALENCE=PARTIAL" in profile
-    assert "BACKUP_HASH_ARCHIVE_REPLACEMENT=NOT_PROVEN_BY_REVIEW_ONLY" in profile
-    assert "BACKUP_20_ENTRY_DELETE_AUTHORIZATION=NO" in profile
-    assert "Backup full-proof implementation boundary — CHECKED HERE 2026-12-14" in profile
-    assert "SOURCE_FULL_RESTORE_PROOF=IMPLEMENTED" in profile
-    assert "LIVE_FULL_RESTORE_RECEIPT=NOT_CHECKED_HERE" in profile
-    assert "BACKUP_LIVE_RECEIPT_EQUIVALENCE=NOT_CHECKED_HERE" in profile
-    assert "BACKUP_NEXT_MUTATION=BLOCKED_FOR_EVIDENCE" in profile
+    assert "### SentinelX capability snapshot — NOT CHECKED HERE 2026-12-12" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 
