@@ -169,27 +169,643 @@ cripta-source-sync.timer          enabled/active
 - tool-generated `.bak.*`, temp/overlay files не допускаются в staged
   changeset и удаляются из isolated worktree до final status/staging.
 
-### SentinelX capability snapshot — NOT CHECKED HERE 2026-12-12
+### SentinelX capability snapshot — CHECKED HERE 2026-12-14
 
-SentinelX currently enforces exact command prefixes. Target typed capability
-families from SECURITY v1.6 are canonical but not physically implemented or
-migrated. Current prefix count, exact entries, admin edit availability and
-agent mode were not read during this documentation changeset and must be
-obtained from fresh `sentinel_capabilities(detail=full)` before use.
+Fresh `sentinel_capabilities(detail=summary)` on host `robot` returned agent
+`0.11.14`. The current policy summary after the bounded maintenance cleanup is:
 
-Historical counts, literal prefixes, backups and installer-specific receipts
-remain in Git history and dated Issues; they are not current authority and are
-not repeated here. A target command may be read-only while allowlist/config edit
-and SentinelX restart remain separate administrative mutations. Operation and
-actor selection: DEVELOPMENT_RELEASE §13.1; tool procedure: §19.5–19.6;
-capability schema: SECURITY; exact tokens: GLOSSARY §15.
+```text
+allowed_commands = 525
+services          = 22
+file_ops_paths    = 6
+writable_paths    = 1
+playbooks         = 13
+trusted_fetch_hosts = 2
+```
+
+This snapshot records one narrow administrative maintenance change. The
+SentinelX editor replaced ten current `recover`/`rollback` entries containing a
+specific SHA with SHA-independent prefixes for `storage_retention`,
+`rolling_state_retention`, `disk_housekeeping`, `disk_reclaim` and
+`disk_reclaim_pg_diagnostics`. It then removed 29 obsolete entries: 22 older
+entries strictly shadowed by those prefixes (16 `rolling-controller-v2` lines
+and six `controller-v4` lines), three legacy PostgreSQL diagnostics whose
+hard-coded OIDs no longer exist and are covered by the dynamic diagnostics
+rail, and four `pg_restore --list` entries for backup generations that no
+longer exist. The ACL/`GRANT` PostgreSQL command, `install`, `activate`,
+`deactivate`, `apply-canary`, all current `system_backup` entries, older
+controller paths and unrelated command families were not changed.
+
+The structured editor validated YAML after each edit and retained the
+pre-deletion backup at
+`/etc/sentinelx/config.yaml.bak.20261214-111321-560400`; the earlier checkpoint
+backup remains available. SentinelX was
+restarted through its reviewed service route and returned `active (running)`;
+the agent reconnected successfully. The post-cleanup invalid-SHA smoke tests
+were accepted by the new prefixes and rejected by the controllers before any
+journal operation or mutation.
+
+This does not claim that typed capability families from SECURITY v1.6 are
+implemented. `detail=summary` was used, so the exact execution mode remains a
+separate live fact. Positive recovery/rollback execution, full capability
+payload, old-generation obligation mapping and runtime behavior were not
+performed here. No DB, trading, runtime or production service was changed.
+
+Operation and actor selection: DEVELOPMENT_RELEASE §13.1; tool procedure:
+§19.5–19.6; capability schema: SECURITY; exact tokens: GLOSSARY §15.
 
 ```text
 CAPABILITY_FAMILY_CANON=YES
 SENTINEL_CAPABILITY_FAMILY_IMPLEMENTED=NO
-CURRENT_SENTINEL_CAPABILITY_INVENTORY=NOT_CHECKED_HERE
+CURRENT_SENTINEL_CAPABILITY_INVENTORY=CHECKED_HERE
+CURRENT_SENTINEL_DETAIL=SUMMARY
+CURRENT_ALLOWED_COMMANDS=525
+SENTINEL_MAINTENANCE_PREFIX_PATCH=APPLIED
+SENTINEL_REDUNDANT_LINES_REMOVED=29
+SENTINEL_LEGACY_POSTGRES_REMOVED=7
+SENTINEL_RESTART_VERIFIED=YES
 PRODUCTION_POLICY_CHANGED_BY_THIS_DOCS_CHANGESET=NO
 ```
+
+### Research worktree allowlist provenance — CHECKED HERE 2026-12-14
+
+Read-only inventory found 189 SentinelX allowlist entries for
+`/data/cripta/research/worktrees/`, covering 23 unique worktree names. Twenty-two
+directories currently exist. The only absent directory is
+`microstructure_joint_4f_20261023`.
+
+The absent directory is **not** a stale-entry deletion candidate. The canonical
+source checkout contains
+`research/microstructure/FIRSTMONTH_JOINT_4F_RUN_CONTRACT_2026-10-23.md`, which
+explicitly reserves that isolated worktree and the corresponding research run
+root. The run root exists and contains 11 result/source-snapshot subtrees. The
+contract and snapshots keep the work research-only and state that
+`RESEARCH-READY` is not implied; this is an obligation to preserve a controlled
+research route, not permission for LIVE, DB or production use.
+
+The worktree directory may be recreated under the documented actor/path
+contract. Therefore the current disposition is:
+
+```text
+MICROSTRUCTURE_JOINT_4F_WORKTREE=ABSENT
+MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP
+RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0
+```
+
+No allowlist edit, research-file change or job execution was performed during
+this provenance check.
+
+### Full SentinelX allowlist classification — CHECKED HERE 2026-12-14
+
+The owner-supplied read-only snapshot of `/etc/sentinelx/config.yaml` contains
+exactly `525` `allowed_commands`. Snapshot SHA-256:
+`c89e88644cadd07ec9a15547ac7cc58ab738049e8996a832481070d0d95e5c46`.
+
+The refreshed source-level classification is:
+
+| Disposition | Count | Meaning |
+| --- | ---: | --- |
+| `KEEP` | 227 | established read-only, research, or SHA-independent rails with a current obligation |
+| `REVIEW` | 298 | not proven removable; includes current lifecycle, actor, backup and administrative routes |
+| `CONSOLIDATE` | 0 | no new consolidation proven by this snapshot |
+| `DELETE` | 0 | no new deletion proven by this snapshot |
+
+Family breakdown:
+
+```text
+RESEARCH                         189 KEEP
+READ_ONLY_GENERIC                 27 KEEP
+MAINTENANCE                       11 KEEP / 138 REVIEW
+BACKUP                            28 REVIEW
+POSTGRES                           8 REVIEW
+PYTHON                             34 REVIEW
+SERVICE                            20 REVIEW
+GIT                                 7 REVIEW
+DASHBOARD                           4 REVIEW
+NETWORK_PACKAGE                    15 REVIEW
+OTHER                              44 REVIEW
+```
+
+`REVIEW` does not mean that a command is unnecessary. It means that its
+obligation was not proven equivalent to another route during this inventory;
+the current lifecycle/actor/backup safety rails therefore remain intact. The
+29 deletions recorded above are the only proven removals in the current
+maintenance scope. This classification is a read-only audit of the supplied
+snapshot and did not edit SentinelX or execute any newly introduced command.
+
+### Maintenance REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 149 maintenance-family entries split into 11 already proven
+SHA-independent/ACL rails and 138 `REVIEW` entries. The 138 are not a deletion
+queue: their obligations remain tied to release identity, lifecycle state,
+backup/recovery or PostgreSQL safety.
+
+```text
+install                         40
+recover                         22
+rollback                        22
+activate                        18
+deactivate                      18
+apply-canary                     8
+review                           4
+review-backup                    1
+authorize-backup                 1
+start-backup                     1
+cancel-backup                    1
+system_backup_job proof routes   2
+TOTAL REVIEW                   138
+```
+
+No equivalence proof currently exists that would allow removing a whole
+controller generation or replacing lifecycle/backup actions with the five
+SHA-independent rails. In particular, `install`, `activate`, `deactivate` and
+`apply-canary` are distinct from recovery; the backup authorization/start/
+cancel/proof routes are distinct from ordinary system-backup retention; and
+the PostgreSQL ACL route remains an independent administrative obligation.
+Therefore this stage produces **DELETE=0** and **CONSOLIDATE=0** for the 138
+maintenance entries. Any later mutation requires, per entry family, the loaded
+release identity, rollback predecessor, current job references and a
+reversible backup/negative smoke proof.
+
+### Backup REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 28 `BACKUP`-family entries remain `REVIEW`. They cover four different
+obligations and therefore cannot be collapsed into one generic backup prefix:
+
+```text
+artifact/hash/manifest/archive verification   = 14
+backup root/size/inventory diagnostics        =  8
+backup service state control                  =  2
+backup/recovery coordination                  =  4
+TOTAL REVIEW                                 = 28
+```
+
+The supplied config snapshot does not prove that any dated path is absent on
+the host, nor that a backup-generation command has no rollback or retention
+consumer. `start`/`reset-failed` routes are state-changing controls, while
+hash/manifest/archive checks are evidence routes; they have different actors
+and failure consequences. No backup entry is therefore a safe deletion or
+consolidation candidate from this snapshot alone.
+
+### PostgreSQL REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The eight `POSTGRES`-family entries remain `REVIEW` because they represent
+different actors and effects:
+
+```text
+runtime read audit (`cripta`)                    = 1
+administrative read audit (`postgres`)           = 1
+read-only table/index diagnostics (`postgres`)   = 4
+explicit ACL/grant contract (`postgres`)         = 1
+PostgreSQL data-directory capacity check         = 1
+TOTAL REVIEW                                    = 8
+```
+
+The four diagnostics are bounded read-only queries with explicit database
+identity and transaction-read-only guards. The ACL route is deliberately a
+separate administrative operation and cannot be replaced by a diagnostic
+query; the runtime and administrative audit routes also cannot be merged
+because their Unix/DB actors differ. The snapshot therefore proves no safe
+`DELETE` or `CONSOLIDATE` candidate in this family.
+
+### Python REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 34 `PYTHON`-family entries remain `REVIEW`; the interpreter token alone is
+not a safe grouping key. The snapshot contains distinct obligations for:
+
+```text
+generic interpreter / actor probes
+check/apply/rollback migration helpers
+P90 compaction and maintenance helpers
+paper/real preparation and prearm controls
+account/position recovery controls
+release-controller and closure gates
+source/archive verification helpers
+```
+
+These routes differ in Unix actor (`cripta`, `postgres`, `root`), interpreter
+environment, mutation capability and financial/recovery scope. In particular,
+the presence of `python3` does not imply permission to replace a bounded
+runtime or release route with a generic interpreter prefix. No obligation
+equivalence is proven from the config snapshot, so this family yields
+`DELETE=0` and `CONSOLIDATE=0`.
+
+### Service REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 20 `SERVICE`-family entries remain `REVIEW` and split by effect:
+
+```text
+unit/service and journal diagnostics          = 11
+exact unit-file/source hash evidence          =  2
+start/stop/reset-failed controls              =  5
+release-controller/source-sync routes         =  2
+TOTAL REVIEW                                  = 20
+```
+
+Diagnostics and hash checks are evidence routes; start, stop and reset-failed
+are operational mutations. Release-controller and source-sync controls have
+their own single-writer and loaded-identity obligations. They cannot be safely
+represented by one generic `systemctl`/`journalctl` prefix, so this family
+produces no proven `DELETE` or `CONSOLIDATE` candidate.
+
+### SERVICE source-contract audit — CHECKED HERE 2026-12-14
+
+The source and unit files were read through the existing read-only source
+route. They confirm that the 20 entries are not interchangeable aliases:
+
+* `cripta-disk-reclaim.service` is a manual-only, root-owned, one-shot repair
+  unit with an execution fence, protected write paths and a bounded timeout.
+* `cripta-disk-reclaim-pg-diagnostics.service` is a separate read-only
+  PostgreSQL diagnostic unit running as `postgres`, with its own credentials,
+  timer, execution fence and actor contract. Its binding explicitly declares
+  `no write executor`.
+* The release controller is a root-owned single-writer boundary with loaded
+  identity, protected source/runtime/release paths and a six-hour bound; its
+  static tests cover controller identity, installer separation and the
+  source-sync transition.
+* `cripta-source-sync.service` is a distinct `cripta`-owned fast-forward
+  source-checkout route. It cannot be substituted by a release-controller
+  start or by a generic service prefix.
+
+The maintenance unit status tool is not evidence that these exact routes are
+interchangeable: the maintenance services are governed by their allowlisted
+command strings and their source-level contracts. A short journal tail can
+prove only the observed tail, not historical invocation frequency; no trusted
+bounded invocation ledger was available here.
+
+```text
+SERVICE_CONTRACT_STATUS=KEEP
+SERVICE_SAFE_DELETE_CANDIDATES=0
+SERVICE_SAFE_CONSOLIDATE_CANDIDATES=0
+SERVICE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+SERVICE_CONFIG_CHANGED=NO
+SERVICE_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the SERVICE read-only pass. Any future reduction requires a
+trusted invocation/job manifest plus a capability-preserving replacement
+matrix for the exact unit, actor and effect. No SentinelX configuration,
+service state, runtime, database or production data was changed by this pass.
+
+### Git REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The seven `GIT`-family entries remain `REVIEW`:
+
+```text
+source-checkout worktree/status/HEAD forensic  = 3
+remote ref/fetch provenance                    = 2
+generic Git/GitHub CLI placeholders            = 2
+TOTAL REVIEW                                  = 7
+```
+
+The source-checkout routes are read-only but actor- and path-specific
+(`cripta`, `/srv/cripta/source_checkout`). Remote fetch/refs routes have
+network and provenance effects, while generic `git`/`gh` entries are not proof
+that arbitrary Git operations are intended. These obligations are not
+equivalent, so no safe `DELETE` or `CONSOLIDATE` candidate is proven.
+
+### GIT source-contract audit — CHECKED HERE 2026-12-14
+
+The seven entries were compared with the current route contracts rather than
+with the generic tokens `git`, `gh` and `sudo gh`:
+
+* the three source-checkout probes are bounded forensic reads under the
+  `cripta` actor and fixed roots; they report worktree membership, `HEAD` and
+  porcelain status, but do not form a general Git writer;
+* the two remote-ref/fetch routes have network and provenance effects and are
+  tied to an exact remote/ref or a named research worktree; a fetch is not
+  equivalent to a local status or `rev-parse` read;
+* the two generic CLI placeholders do not establish a safe command family:
+  they have no fixed path, actor, subcommand or output bound and therefore
+  cannot replace any of the typed routes.
+
+The source and bootstrap contracts separately require the authoritative
+GitHub `main`, isolated worktrees, exact actor selection and discovery of
+existing branches/jobs before resuming a task. A generic prefix would weaken
+those controls. No trusted invocation ledger or bounded job manifest was
+available here, so historical frequency remains unverified.
+
+```text
+GIT_CONTRACT_STATUS=KEEP
+GIT_SAFE_DELETE_CANDIDATES=0
+GIT_SAFE_CONSOLIDATE_CANDIDATES=0
+GIT_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+GIT_CONFIG_CHANGED=NO
+GIT_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the GIT read-only pass. Any future reduction requires an exact
+route-by-route replacement matrix that preserves actor, root, remote/ref
+provenance and output bounds. No SentinelX configuration, repository state,
+runtime, database or production data was changed by this pass.
+
+### Dashboard REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The four `DASHBOARD`-family entries split into two distinct routes:
+
+```text
+nginx configuration syntax checks             = 2
+commit-bound dashboard UI deployment          = 2
+TOTAL REVIEW                                  = 4
+```
+
+`nginx -t` is a read-only configuration check. The UI deployment entries carry
+an exact commit and are a deployment mutation with their own backup, loaded
+identity and rollback gates. They cannot be collapsed into a generic dashboard
+command; no safe `DELETE` or `CONSOLIDATE` candidate is proven.
+
+### Network/package and OTHER REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The final two families complete the snapshot-wide review pass:
+
+```text
+NETWORK_PACKAGE REVIEW                         = 15
+OTHER REVIEW                                   = 44
+```
+
+`NETWORK_PACKAGE` combines network inspection/transfer, package-manager and
+container-related routes. Read-only probes are not equivalent to package or
+container mutations, and a generic network command does not prove a safe
+replacement for an actor- or host-specific route.
+
+`OTHER` contains generic filesystem, process, text, archive and utility
+commands. Several are potentially mutating (`cp`, `mv`, `rm`, `chmod`,
+`chown`, `sed`, `tee`, `mkdir`, `ln`), while the inspection commands have
+different paths and actors. Their broad names are therefore insufficient for
+safe prefix consolidation. Both families produce `DELETE=0` and
+`CONSOLIDATE=0` from this snapshot.
+
+### Dashboard source-contract audit — CHECKED HERE 2026-12-14
+
+The four Dashboard entries have two different safety classes. `nginx -t` (and
+its `sudo` form) is a bounded syntax check; it does not deploy or reload the
+Dashboard. The two deployment routes are commit-bound mutations: the release
+installer compares Dashboard bytes with the exact Git commit, maintains the
+independent `DASHBOARD_UI_COMMIT` identity, preserves the current UI across a
+runtime deploy and uses the separate Dashboard deployer/controller path.
+
+The source tests also keep Dashboard presentation/read-model deployment
+separate from trading runtime restart and preserve a previous UI release for
+rollback. Therefore the syntax checks cannot replace deployment controls, and
+the deployment controls cannot be reduced to a generic `nginx` or dashboard
+prefix.
+
+```text
+DASHBOARD_CONTRACT_STATUS=KEEP
+DASHBOARD_SAFE_DELETE_CANDIDATES=0
+DASHBOARD_SAFE_CONSOLIDATE_CANDIDATES=0
+DASHBOARD_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+DASHBOARD_CONFIG_CHANGED=NO
+DASHBOARD_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+### NETWORK_PACKAGE and OTHER source-contract audit — CHECKED HERE 2026-12-14
+
+The remaining 59 entries were checked by effect class, not by executable name:
+
+* `NETWORK_PACKAGE` contains network transfer/inspection, package-manager and
+  container-related obligations. `curl`/`wget` reads or transfers data;
+  `apt update` and `apt install` have different package-cache and installed
+  dependency effects. They require different actors, roots, network bounds
+  and recovery evidence, so no common prefix is safe.
+* `OTHER` contains path-specific filesystem, process, text, archive and
+  utility routes. Inspection commands and mutations (`cp`, `mv`, `rm`,
+  `chmod`, `chown`, `sed`, `tee`, `mkdir`, `ln`) have materially different
+  effects and rollback obligations. A generic utility token cannot preserve
+  those boundaries.
+
+No trusted invocation ledger or bounded job manifest was available for either
+family. The snapshot therefore proves neither historical irrelevance nor
+capability equivalence:
+
+```text
+NETWORK_PACKAGE_CONTRACT_STATUS=KEEP
+NETWORK_PACKAGE_SAFE_DELETE_CANDIDATES=0
+NETWORK_PACKAGE_SAFE_CONSOLIDATE_CANDIDATES=0
+NETWORK_PACKAGE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+OTHER_CONTRACT_STATUS=KEEP
+OTHER_SAFE_DELETE_CANDIDATES=0
+OTHER_SAFE_CONSOLIDATE_CANDIDATES=0
+OTHER_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+NETWORK_OTHER_CONFIG_CHANGED=NO
+NETWORK_OTHER_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the final three read-only family passes. Any future cleanup must
+start from a named route, trusted invocation evidence and a capability-
+preserving replacement matrix; no SentinelX configuration, service state,
+repository state, runtime, database or production data was changed.
+
+### Snapshot-wide disposition closure — CHECKED HERE 2026-12-14
+
+All 525 entries are now accounted for exactly once:
+
+```text
+KEEP          227
+REVIEW        298
+CONSOLIDATE     0
+DELETE          0
+TOTAL         525
+```
+
+The 298 `REVIEW` entries are retained because their obligation, actor, path,
+release identity, rollback dependency or mutation effect was not proven
+equivalent to another route. This closes the classification pass; it does not
+authorize a new SentinelX mutation. Any future cleanup must start from a
+separate, bounded equivalence proof for a named family.
+
+### REVIEW evidence audit — CHECKED HERE 2026-12-14
+
+The live read-only checks used host `robot`, agent `0.11.14`, policy summary
+`allowed_commands=525`, and source checkout HEAD
+`883025cf8763c0e9b7a93ed326b8e3e91e2494ee`, which matched GitHub `main` when
+the audit started. GitHub `main` subsequently advanced to
+`da3a28ab5a2a89a30c20203ea1505cc4437065f2`; no SentinelX state changed, and
+any future mutation must rediscover/rebase against that newer head.
+The exposed file-operation paths are read-only `/etc`, `/var/log`, `/var/www`,
+`/opt`, `/srv` plus read/write Research; no new path or allowlist entry was
+added.
+
+The source contracts prove distinct obligations: maintenance entrypoints
+perform commit identity, installed-generation, lock and rollback checks;
+`system_backup` has a separate `execution_guard` and root-owned backup service;
+market retention runs as `postgres`; state retention runs as `root`. These are
+not interchangeable generic command prefixes.
+
+Actual invocation frequency for the 298 `REVIEW` entries is
+`NOT_CHECKED_HERE`: the exposed SentinelX read routes provide no bounded
+per-command execution ledger, the host's `/var/log/sentinelx/mutations.log`
+contains only four historical file-operation records (latest 2026-10-05), and
+searches of exposed text logs found no current maintenance invocation ledger.
+This is an evidence gap, not proof that the commands are unused. Therefore no
+additional `DELETE` or `CONSOLIDATE` is authorized by this audit.
+
+To reduce `REVIEW`, a future bounded audit must supply a trusted invocation
+export or job/rollback manifest for a named family, then prove capability
+equivalence and preserve actor/path/backup/recovery obligations. Adding a new
+server audit path or allowlist command is a separate owner-approved
+configuration change and was not attempted here.
+
+### PostgreSQL REVIEW bounded audit — CHECKED HERE 2026-12-14
+
+The eight `POSTGRES` entries were audited as one bounded family without
+executing any new database command. The snapshot contains exactly:
+
+```text
+runtime wrapper (`cripta`, cripta-postgres-audit runtime)       = 1
+admin wrapper (`postgres`, cripta-postgres-audit admin)         = 1
+read-only table diagnostics (`postgres`, fixed Python routes)   = 2
+read-only index diagnostics (`postgres`, fixed Python routes)   = 2
+explicit ACL/grant contract (`postgres`, fixed psql)            = 1
+PostgreSQL data-directory capacity check                        = 1
+TOTAL                                                           = 8
+```
+
+The source capability catalog marks the two wrapper routes
+`SOURCE_IMPLEMENTED`, fixes the executable and database, restricts `query_id`
+to enums, requires the canonical Unix actor, and enforces a read-only
+transaction with 15-second/131072-byte bounds. The fixed diagnostics and ACL
+routes have distinct SQL, actor and failure obligations; none is a generic
+`psql` permission.
+
+The available read-only evidence did not provide historical invocation
+frequency. Searches of exposed text logs found no
+`cripta-postgres-audit-*`, `pgstattuple_approx`, `pgstatindex` or equivalent
+invocation records. PostgreSQL log files are present under `/var/log/postgresql`
+but are unreadable by the current SentinelX Unix user (`EACCES`); no privileged
+read route, ACL, or allowlist entry was added. Running one of the audit
+commands now would prove only a new invocation, not historical use, so it was
+not done.
+
+```text
+POSTGRES_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+POSTGRES_CONTRACT_STATUS=KEEP
+POSTGRES_SAFE_DELETE_CANDIDATES=0
+POSTGRES_SAFE_CONSOLIDATE_CANDIDATES=0
+```
+
+To continue this family, provide a trusted privileged read-only export of the
+PostgreSQL/auth/service audit history (or a bounded job manifest) covering the
+retention and rollback horizon. Only then can a per-entry capability matrix be
+completed. Until that evidence exists, all eight remain `REVIEW`.
+
+### Backup REVIEW bounded audit — CHECKED HERE 2026-12-14
+
+The existing exact backup-path inventory was checked through already allowed
+read-only routes. The live root `/data/cripta/backups/system` currently contains
+the two canonical dated generations `20261209T181854Z` and
+`20261210T032035Z`, plus candidate/heap-proof evidence directories; the
+release-backup archive remains populated and is independently inventoried.
+
+Twenty `BACKUP` entries in the supplied snapshot point to dated paths that are
+absent from the live root:
+
+```text
+BACKUP_STALE_DATED_PATH_ENTRIES=20
+BACKUP_STALE_PATHS_CONFIRMED=YES
+BACKUP_SOURCE_LITERAL_REFERENCES=NONE_FOUND
+```
+
+This is a real stale-path finding, not proof that the entries can already be
+deleted. The current source contract is dynamic: `system_backup_job.py` requires
+exactly two canonical generations, root-owned sealed files, an execution guard,
+timer-window checks, and independently recorded restore proofs. The backup
+service is root-owned and the timer/recovery controls remain separate. The
+older `sha256sum`/`cat`/`tar -tzf`/`du`/`ls` commands are historical evidence
+routes and are not the same capability as the sealed `review-backup` contract.
+
+The source checkout contains no literal references to the twenty old dated
+paths, but no bounded historical invocation ledger or rollback manifest was
+available to prove that an owner still relies on those exact forensic commands.
+Therefore the disposition is deliberately intermediate:
+
+```text
+BACKUP_STALE_PATH_DISPOSITION=REVIEW_CANDIDATE
+BACKUP_DELETE_AUTHORIZATION=NO
+BACKUP_CONSOLIDATE_AUTHORIZATION=NO
+```
+
+To promote these 20 entries to `DELETE`, the sealed backup review route must be
+shown to cover the same artifact/hash/archive evidence and the historical
+rollback horizon must be closed. Until that equivalence proof exists, the
+entries remain in `REVIEW`; no SentinelX configuration or backup data was
+changed by this audit.
+
+### Backup capability-equivalence audit — CHECKED HERE 2026-12-14
+
+The 20 stale-path entries were compared with the actual sealed controller
+route. The result is **partial equivalence**, not a blanket replacement:
+
+```text
+stale inventory routes (du/ls)                         =  5
+stale artifact/hash/archive routes (sha256/cat/tar)   = 15
+TOTAL                                                  = 20
+```
+
+`review-backup` enters `backup_control`, proves the installed release identity,
+acquires the maintenance interlocks, and calls the sealed job's `review()`.
+That review returns `ADMISSION_CHECK` and verifies exactly two canonical
+generations, root-owned sealed files, configuration inventory, database size,
+previous-archive size, free-space budget and timer window. It does **not** by
+itself produce a full archive hash/readback or restore receipt.
+
+The stronger evidence route is separate: `start-backup`/the file-restore
+worker records `ARCHIVE_FILE_RESTORE_VERIFIED`, validates project and
+configuration readback, checks cleanup, preserves the two protected
+generations, and records `rotation_authorized=false` and
+`full_server_restore=false`. Rollback consumes these receipts through the
+separate rollback-proof contract.
+
+Therefore:
+
+```text
+BACKUP_REVIEW_EQUIVALENCE=PARTIAL
+BACKUP_INVENTORY_REPLACEMENT=PROVISIONAL
+BACKUP_HASH_ARCHIVE_REPLACEMENT=NOT_PROVEN_BY_REVIEW_ONLY
+BACKUP_20_ENTRY_DELETE_AUTHORIZATION=NO
+```
+
+The five stale inventory routes may eventually be replaced by the generic
+current-root inventory plus sealed admission evidence. The fifteen hash/
+manifest/archive routes require an explicit proof that the authorized restore
+receipt is the canonical replacement for their historical forensic purpose.
+No `DELETE` or `CONSOLIDATE` was applied; SentinelX configuration, backup data,
+runtime, DB and production remain unchanged.
+
+### Backup full-proof implementation boundary — CHECKED HERE 2026-12-14
+
+Source and maintenance tests prove the stronger replacement contract exists:
+
+```text
+SOURCE_FULL_RESTORE_PROOF=IMPLEMENTED
+SOURCE_FULL_RESTORE_TESTS=PASS_IN_SOURCE_SUITE
+LIVE_FULL_RESTORE_RECEIPT=NOT_CHECKED_HERE
+```
+
+The source/test path records a receipt SHA, verifies archive/file readback,
+checks configuration and project extraction, cleans the isolated scratch area,
+rechecks the two protected generations, and records
+`rotation_authorized=false`, `full_server_restore=false` and
+`restored_code_executed=false`. The rollback/readiness tests also consume the
+database and file receipts without treating them as permission to publish or
+rotate.
+
+The live backup root exposes receipt filenames, but the current SentinelX
+read-only actor has no approved route to read their contents. No restore job
+was started merely to manufacture a new receipt. Consequently source/test
+proof is insufficient to delete the fifteen historical hash/manifest/archive
+entries from the live allowlist:
+
+```text
+BACKUP_15_ARTIFACT_ROUTES=REVIEW
+BACKUP_LIVE_RECEIPT_EQUIVALENCE=NOT_CHECKED_HERE
+BACKUP_NEXT_MUTATION=BLOCKED_FOR_EVIDENCE
+```
+
+The required evidence is an existing trusted receipt/job manifest for the
+current rollback horizon, read through an already authorized privileged
+read-only route. Until then, the capability-preserving decision remains
+`DELETE=0`, `CONSOLIDATE=0` for these routes.
 
 ### Current writable roots relevant to CRIPTA jobs/reports
 
