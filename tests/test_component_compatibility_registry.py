@@ -235,3 +235,27 @@ class DirectedCompatibilityTests(unittest.TestCase):
             self.assertEqual(observed.state, result.state)
             self.assertEqual(observed.reason, result.reason)
             self.assertIsNone(observed.provider_contract)
+
+    def test_transitional_consumer_and_provider_are_fail_closed(self):
+        transitional = {
+            "status": "TRANSITIONAL_ACCEPTED",
+            "lineage": "TRANSITIONAL_UNVERIFIED",
+            "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+            "checked": ["current_artifact_digest"],
+            "skipped": ["historical_pid_start_time"],
+            "allowed_lanes": [],
+            "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+        }
+        consumer_receipt = self.receipt()
+        consumer_receipt["admission"] = transitional
+        self.assertEqual(
+            self.receipt_input(consumer_receipt).reason,
+            "CONSUMER_TRANSITIONAL_ADMISSION",
+        )
+
+        provider_receipt = self.receipt()
+        provider_receipt["resolutions"][0]["provider_admission"] = transitional
+        self.assertEqual(
+            self.receipt_input(provider_receipt).reason,
+            "PROVIDER_TRANSITIONAL_ADMISSION",
+        )
