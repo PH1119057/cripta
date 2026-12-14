@@ -3235,6 +3235,52 @@ def _stage_sealed_successor_files(root: Path, files: dict[str, bytes]) -> None:
     _sealed_successor_files(root, files)
 
 
+def _quarantine_stale_exit_preinitial_candidate(
+    root: Path, files: dict[str, bytes], *, prior_unit: bytes,
+) -> None:
+    """Move one inactive failed EXIT prepare candidate out of the way.
+
+    An earlier EXIT prepare could stage the source tree and then fail while
+    checking the optional preinitial market proof. A later ordinary prepare
+    has the same source directory but a different manifest (without that
+    optional proof), so immutable staging correctly reports artifact drift.
+    This narrow recovery keeps immutability: it only quarantines a candidate
+    whose manifest differs by exactly that obsolete field, and only while the
+    live predecessor unit is still the pinned prior unit.
+    """
+    from component_release_host import _protected, _syncdir
+
+    if not root.exists():
+        return
+    manifest_path = root / "COMPONENT_MANIFEST.json"
+    if not manifest_path.exists():
+        return
+    _protected(root, directory=True)
+    manifest_info = _protected(manifest_path)
+    _need(0 < manifest_info.st_size <= 1024 * 1024,
+          "SUCCESSOR_STALE_MANIFEST_BOUNDS")
+    expected = json.loads(files["COMPONENT_MANIFEST.json"])
+    existing = json.loads(manifest_path.read_bytes())
+    _need(
+        isinstance(expected, dict) and isinstance(existing, dict)
+        and "preinitial_market" not in expected
+        and "preinitial_market" in existing,
+        "SUCCESSOR_STALE_CANDIDATE_KIND",
+    )
+    existing.pop("preinitial_market")
+    _need(existing == expected, "SUCCESSOR_STALE_CANDIDATE_IDENTITY")
+    _need(str(root).encode() not in prior_unit,
+          "SUCCESSOR_STALE_CANDIDATE_ACTIVE")
+    quarantine = root.with_name(
+        root.name + ".stale-preinitial-"
+        + dep.digest(manifest_path.read_bytes())[:16]
+    )
+    _need(not quarantine.exists(), "SUCCESSOR_STALE_QUARANTINE_COLLISION")
+    root.rename(quarantine)
+    _syncdir(root.parent)
+    _need(not root.exists(), "SUCCESSOR_STALE_QUARANTINE")
+
+
 def _persist_successor_preparation(
     state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
@@ -3517,6 +3563,10 @@ def _prepare_exit_successor_locked(
     else:
         _exit_prior_process_revalidation(loaded, selected_process)
     plan = _successor_request(raw)
+    if "preinitial_market_observation_sha256" not in plan:
+        _quarantine_stale_exit_preinitial_candidate(
+            root, files, prior_unit=prior_unit,
+        )
     _stage_sealed_successor_files(root, files)
     if "preinitial_market_observation_sha256" in plan:
         history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
