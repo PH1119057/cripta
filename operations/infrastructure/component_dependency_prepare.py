@@ -2648,7 +2648,9 @@ def _successor_owner(owner: BindingOwner) -> BindingOwner:
     )))
 
 
-def _successor_request(raw: bytes) -> dict[str, Any]:
+def _successor_request(
+    raw: bytes, *, allow_legacy_exit_preinitial: bool = False,
+) -> dict[str, Any]:
     row = json.loads(raw)
     if isinstance(row, dict) and _file_successor_plan(row):
         return _file_successor_request(raw)
@@ -2674,9 +2676,12 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
         # from COMPONENT_MANIFEST.json.  Treating it as optional lets a
         # technically valid package start with an identity contract that can
         # never resolve, producing a permanent runtime BLOCKED loop.
-        _need(market.keys() <= row.keys(),
+        supplied = market.keys() & row.keys()
+        _need((market.keys() <= row.keys())
+              or (allow_legacy_exit_preinitial and not supplied),
               "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
-        fields.update(market)
+        if market.keys() <= row.keys():
+            fields.update(market)
     elif isinstance(row, dict) and market.keys() & row.keys():
         _need(False, "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
     mode = {"observer_successor_mode"} if isinstance(row, dict) and (
