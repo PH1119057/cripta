@@ -1366,7 +1366,8 @@ def _run_reviewed_component(target: str, target_tree: str) -> str | None:
                               "COMPONENT_GENERATION_ROLLED_BACK",
                               "COMPONENT_STATUS_OBSERVED",
                               "COMPONENT_REGISTRY_SCHEMA_ACCEPTED",
-                              "COMPONENT_REGISTRY_SCHEMA_ROLLED_BACK"):
+                              "COMPONENT_REGISTRY_SCHEMA_ROLLED_BACK",
+                              "COMPONENT_REGISTRY_INITIAL_ACCEPTED"):
                 raise ControllerError("COMPONENT_ACCEPTANCE_NOT_TERMINAL")
             return str(result)
         finally:

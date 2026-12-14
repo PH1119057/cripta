@@ -2357,3 +2357,89 @@ def test_preinitial_observer_process_revalidation_is_exact(case):
     else:
         with pytest.raises(RuntimeError, match="PREINITIAL_OBSERVER_PROCESS"):
             host._preinitial_observer_process(body, 42)
+
+
+def test_initial_registry_request_is_exact_and_pinned():
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    assert host._parse_initial_registry_request(raw) == "initial-865-20261214"
+    for patch in (
+        {"extra": "value"},
+        {"generation_id": "initial-other"},
+        {"operation": "ACTIVATE_SEALED_SUCCESSOR"},
+        {"schema_version": 5},
+    ):
+        value = json.loads(raw)
+        value.update(patch)
+        with pytest.raises(RuntimeError, match="REGISTRY_INITIAL_REQUEST"):
+            host._parse_initial_registry_request(json.dumps(value).encode())
+
+
+def test_initial_registry_controller_capabilities_are_exact(monkeypatch):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host.os, "getegid", lambda: 0)
+    good = "\n".join((
+        "CapEff:\t00000000000000c0",
+        "CapPrm:\t00000000000000c0",
+        "CapBnd:\t00000000000000c0",
+    ))
+    evidence = host._registry_writer_capability_evidence(good)
+    assert evidence["required_mask"] == "0xc0"
+    assert evidence["cap_eff"] == "00000000000000c0"
+    for field in ("CapEff", "CapPrm", "CapBnd"):
+        bad = good.replace(field + ":\t00000000000000c0",
+                           field + ":\t0000000000000080")
+        with pytest.raises(RuntimeError, match="REGISTRY_CONTROLLER_CAPABILITIES"):
+            host._registry_writer_capability_evidence(bad)
+
+
+def test_initial_registry_operation_routes_only_through_fixed_controller(monkeypatch, tmp_path):
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    calls = []
+    monkeypatch.setattr(
+        host, "_run_initial_registry_activation",
+        lambda request, **kwargs: calls.append((request, kwargs)) or
+        "COMPONENT_REGISTRY_INITIAL_ACCEPTED",
+    )
+    result = host.run_component_release(
+        raw, reviewed_main="a" * 40, git_bytes=lambda *_: b"",
+        source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock",
+    )
+    assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert calls == [(raw, {
+        "reviewed_main": "a" * 40, "git_bytes": calls[0][1]["git_bytes"],
+        "source_check": calls[0][1]["source_check"], "state_root": tmp_path,
+        "backup_root": tmp_path, "lock_path": tmp_path / "lock",
+    })]
+    with pytest.raises(RuntimeError, match="REGISTRY_INITIAL_CALLBACK_SCOPE"):
+        host.run_component_release(
+            raw, reviewed_main="a" * 40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+            lock_path=tmp_path / "lock", registry_evidence=lambda *_: None,
+        )
+
+
+def test_controller_accepts_initial_registry_terminal_result():
+    controller = (Path(__file__).resolve().parents[1] /
+                  "operations/infrastructure/cripta-release-controller").read_text()
+    assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
+
+
+def test_initial_registry_request_is_the_current_reviewed_selector():
+    request = (Path(__file__).resolve().parents[1] /
+               "operations/infrastructure/component_release_request.json")
+    assert json.loads(request.read_bytes()) == {
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }
+
