@@ -2568,6 +2568,7 @@ def _activate_initial_registry(
     }).decode("ascii"), flush=True)
     first = _collect_registry_inventory(
         reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+        observation_only=True,
     )
     stage = sys.modules["component_dependency_prepare"]
     backfill = sys.modules["component_registry_backfill"]
@@ -2644,6 +2645,7 @@ def _activate_initial_registry(
             return initial.pop()
         return _collect_registry_inventory(
             reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
+            observation_only=True,
         )
 
     result = str(backfill.activate_initial_registry(
@@ -2746,7 +2748,6 @@ def _run_initial_registry_activation(
     source_check()
     _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
           "REGISTRY_INITIAL_SOURCE")
-    release_root, parent_expectations = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
     _protected(lock_path)
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -2759,9 +2760,7 @@ def _run_initial_registry_activation(
         module, _stage = _load_registry_inventory(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
         )
-        with module._pinned_inventory_roots(
-            state_root, backup_root, release_root=release_root, layout=parent_expectations,
-        ):
+        with module._pinned_preinitial_inventory(state_root, backup_root):
             result = _activate_initial_registry(
                 reviewed_main, git_bytes, source_check, state_root, backup_root,
                 lock_path, lock_fd, generation_id=generation_id, request_sha256=_hash(raw),
