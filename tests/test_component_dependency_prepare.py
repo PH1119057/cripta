@@ -161,6 +161,23 @@ def test_exit_prior_process_revalidation_is_one_exact_old_release_restart():
             stage._exit_prior_process_revalidation(invalid, historical)
 
 
+def test_exit_activation_reuses_preparation_reattest_but_binds_receipt_pid():
+    historical = {
+        "pid": 100, "pid_start_ticks": 200, "n_restarts": 0,
+        "loaded_exit_component_commit": "a" * 40,
+        "expected_dependency_digest": "b" * 64,
+    }
+    current = {**historical, "pid": 101, "pid_start_ticks": 300, "n_restarts": 1}
+    stage._exit_activation_prior_process(current, historical, receipt_pid=101)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+        stage._exit_activation_prior_process(current, historical, receipt_pid=100)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+        stage._exit_activation_prior_process(
+            {**current, "n_restarts": 2, "pid": 102, "pid_start_ticks": 400},
+            historical, receipt_pid=102,
+        )
+
+
 def test_controller_dispatches_only_fixed_prepare_adapter(monkeypatch, tmp_path):
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     adapter = Mock()

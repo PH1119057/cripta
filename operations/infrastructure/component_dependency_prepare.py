@@ -3539,6 +3539,21 @@ def _exit_prior_process_revalidation(
     }
 
 
+def _exit_activation_prior_process(
+    current: dict[str, Any], historical: dict[str, Any] | None, *, receipt_pid: int,
+) -> None:
+    """Bind activation to the prepared PID while allowing its one re-attestation.
+
+    Preparation may have accepted one exact restart of the old release. The
+    historical successor journal still contains the older process identity,
+    so activation must reuse the same bounded revalidation instead of
+    requiring that stale identity byte-for-byte.
+    """
+    if historical is not None and current != historical:
+        _exit_prior_process_revalidation(current, historical)
+    _need(current.get("pid") == receipt_pid, "SUCCESSOR_EXIT_PRIOR_PID")
+
+
 def _prepare_exit_successor_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -4686,9 +4701,9 @@ def _activate_exit_successor_locked(
           and _unit_file(owner.unit_path) == prior, "SUCCESSOR_EXIT_PRIOR_DRIFT")
     prior_identity = adapter.loaded(prior_plan, dependency, new=True,
                                     expected_restarts=int(initial["NRestarts"]))
-    _need(prior_identity["pid"] == receipt_pid
-          and prior_identity == prior_plan.get("selected_process", prior_identity),
-          "SUCCESSOR_EXIT_PRIOR_PID")
+    _exit_activation_prior_process(
+        prior_identity, prior_plan.get("selected_process"), receipt_pid=receipt_pid,
+    )
     adapter.sample(prior_plan, adapter.read_status(), started=time.time() - 30, previous=0)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     fresh = local_rollback()
