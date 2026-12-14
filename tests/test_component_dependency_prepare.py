@@ -74,6 +74,30 @@ def test_current_request_and_exact_reviewed_manifest():
     assert set(json.loads(recipe)) == set(files) - {stage.dep._LAUNCHER}
 
 
+def test_exit_prior_process_revalidation_is_one_exact_old_release_restart():
+    historical = {
+        "pid": 100, "pid_start_ticks": 200, "n_restarts": 0,
+        "loaded_exit_component_commit": "a" * 40,
+        "expected_dependency_digest": "b" * 64,
+    }
+    current = {**historical, "pid": 101, "pid_start_ticks": 300, "n_restarts": 1}
+    assert stage._exit_prior_process_revalidation(current, historical) == {
+        "kind": "SAME_RELEASE_REATTESTED",
+        "historical_pid": 100, "historical_start_ticks": 200,
+        "historical_n_restarts": 0, "observed_pid": 101,
+        "observed_start_ticks": 300, "observed_n_restarts": 1,
+    }
+    assert stage._exit_prior_process_revalidation(historical, historical) is None
+    for invalid in (
+        {**current, "loaded_exit_component_commit": "c" * 40},
+        {**current, "n_restarts": 2},
+        {**current, "pid": 100},
+        {**current, "extra": "drift"},
+    ):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+            stage._exit_prior_process_revalidation(invalid, historical)
+
+
 def test_controller_dispatches_only_fixed_prepare_adapter(monkeypatch, tmp_path):
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     adapter = Mock()
