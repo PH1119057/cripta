@@ -1019,7 +1019,7 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
             backfill._PREINITIAL_INVENTORY_READ.reset(token)
         assert catalogue is sys.modules["bybit_workbench.p90_component_contracts"]
         assert all(name in sys.modules for name in names[5:])
-        assert checks == ["source"] * 4
+        assert checks == ["source"] * 5
         assert not list(journal.iterdir()) and not list(delivery.iterdir())
     finally:
         os.close(fd)
