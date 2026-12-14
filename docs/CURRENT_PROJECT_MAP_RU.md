@@ -637,6 +637,41 @@ receipt is the canonical replacement for their historical forensic purpose.
 No `DELETE` or `CONSOLIDATE` was applied; SentinelX configuration, backup data,
 runtime, DB and production remain unchanged.
 
+### Backup full-proof implementation boundary — CHECKED HERE 2026-12-14
+
+Source and maintenance tests prove the stronger replacement contract exists:
+
+```text
+SOURCE_FULL_RESTORE_PROOF=IMPLEMENTED
+SOURCE_FULL_RESTORE_TESTS=PASS_IN_SOURCE_SUITE
+LIVE_FULL_RESTORE_RECEIPT=NOT_CHECKED_HERE
+```
+
+The source/test path records a receipt SHA, verifies archive/file readback,
+checks configuration and project extraction, cleans the isolated scratch area,
+rechecks the two protected generations, and records
+`rotation_authorized=false`, `full_server_restore=false` and
+`restored_code_executed=false`. The rollback/readiness tests also consume the
+database and file receipts without treating them as permission to publish or
+rotate.
+
+The live backup root exposes receipt filenames, but the current SentinelX
+read-only actor has no approved route to read their contents. No restore job
+was started merely to manufacture a new receipt. Consequently source/test
+proof is insufficient to delete the fifteen historical hash/manifest/archive
+entries from the live allowlist:
+
+```text
+BACKUP_15_ARTIFACT_ROUTES=REVIEW
+BACKUP_LIVE_RECEIPT_EQUIVALENCE=NOT_CHECKED_HERE
+BACKUP_NEXT_MUTATION=BLOCKED_FOR_EVIDENCE
+```
+
+The required evidence is an existing trusted receipt/job manifest for the
+current rollback horizon, read through an already authorized privileged
+read-only route. Until then, the capability-preserving decision remains
+`DELETE=0`, `CONSOLIDATE=0` for these routes.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
