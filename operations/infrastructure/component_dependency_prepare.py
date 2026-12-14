@@ -2669,10 +2669,16 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
               "preinitial_market_source_commit": 40,
               "preinitial_market_artifact_digest": 64,
               "preinitial_market_dependency_digest": 64}
-    if isinstance(row, dict) and market.keys() & row.keys():
-        _need(row.get("component") == "EXIT" and market.keys() <= row.keys()
-              and prior_successor <= row.keys(), "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
+    if isinstance(row, dict) and row.get("component") == "EXIT":
+        # Exit's runtime loader consumes the controller-sealed upstream proof
+        # from COMPONENT_MANIFEST.json.  Treating it as optional lets a
+        # technically valid package start with an identity contract that can
+        # never resolve, producing a permanent runtime BLOCKED loop.
+        _need(market.keys() <= row.keys(),
+              "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
         fields.update(market)
+    elif isinstance(row, dict) and market.keys() & row.keys():
+        _need(False, "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
     mode = {"observer_successor_mode"} if isinstance(row, dict) and (
         "observer_successor_mode" in row
     ) else set()
@@ -3578,18 +3584,15 @@ def _prepare_exit_successor_locked(
     else:
         _exit_prior_process_revalidation(loaded, selected_process)
     plan = _successor_request(raw)
-    if "preinitial_market_observation_sha256" not in plan:
-        _quarantine_stale_exit_preinitial_candidate(
-            root, files, prior_unit=prior_unit,
-        )
+    _need("preinitial_market_observation_sha256" in plan,
+          "SUCCESSOR_EXIT_PREINITIAL_REQUIRED")
     _stage_sealed_successor_files(root, files)
-    if "preinitial_market_observation_sha256" in plan:
-        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
-        history.verify_exit_preinitial_market(
-            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            state_root=state_root, backup_root=backup_root, source_check=source_check,
-            candidate_root=root, candidate_dependency=dependency,
-        )
+    history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+    history.verify_exit_preinitial_market(
+        sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, source_check=source_check,
+        candidate_root=root, candidate_dependency=dependency,
+    )
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     source_check()
     _need(_binding_unit(_EXIT_OWNER) == initial

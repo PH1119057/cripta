@@ -54,6 +54,7 @@ STATUS_PATH = Path(os.environ.get(
     "/var/lib/cripta-p90-r06-exit/status.json",
 ))
 running = True
+SOURCE_IDENTITY_MODE = "UNINITIALIZED"
 
 
 _SAFE_R06_ERROR = re.compile(
@@ -125,6 +126,10 @@ def _p90_status(*, state: str, result: str, error: str | None = None) -> None:
         "state": state,
         "result": result,
         "release_commit": LOADED_COMMIT,
+        "component_commit": os.environ.get(
+            "CRIPTA_EXIT_COMPONENT_COMMIT", ""
+        ).strip().lower(),
+        "source_identity_mode": SOURCE_IDENTITY_MODE,
         "p90_r06_exit_owner": P90_R06_OWNER,
         "generic_consumer": CONSUMER_ARM,
         "observed_at": datetime.now(UTC).isoformat(),
@@ -422,7 +427,7 @@ def run_once(
 
 
 def main() -> int:
-    global running
+    global running, SOURCE_IDENTITY_MODE
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     if CONSUMER_ARM not in {"DISABLED", "ENABLED"}:
@@ -473,6 +478,7 @@ def main() -> int:
                             loaded_component_commit=component_commit, legacy_cohort=LOADED_COMMIT,
                         ),
                     )
+                    SOURCE_IDENTITY_MODE = "PREINITIAL_SEALED"
                 result = (
                     run_once(
                         connection,

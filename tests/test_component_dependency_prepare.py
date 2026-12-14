@@ -5290,6 +5290,13 @@ def test_permanent_release_controller_admits_every_registered_owner(component):
     plan = {**_ws_file_request(), "component": component}
     if component in stage._RESEARCH_OWNERS:
         plan["research_idle_digest"] = "9" * 64
+    if component == "EXIT":
+        plan.update(
+            preinitial_market_observation_sha256="c" * 64,
+            preinitial_market_source_commit="d" * 40,
+            preinitial_market_artifact_digest="e" * 64,
+            preinitial_market_dependency_digest="f" * 64,
+        )
     raw = stage.dep.canonical(plan)
     assert stage._successor_request(raw) == plan
     selection = {
