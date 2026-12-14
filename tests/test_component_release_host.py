@@ -961,6 +961,13 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
         "bybit_workbench.component_compatibility_registry",
         "component_registry_receipts", "component_registry_writer",
         "component_registry_peer", "component_dependency_closure",
+        "bybit_workbench.p90_component_contracts",
+        "component_registry_health_shadow", "component_registry_account_shadow",
+        "component_registry_r06_shadow", "component_registry_observer_market_shadow",
+        "component_registry_private_proof_shadow", "component_registry_private_proof_endpoint",
+        "component_registry_private_proof_collector", "component_registry_remaining_sources",
+        "component_registry_remaining_live", "component_registry_account_health_collector",
+        "component_registry_market_collector",
     )
     for name in names:
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -991,7 +998,28 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
         assert store.delivery.root == delivery and store.delivery.reader_gid == 109
         assert store.delivery.owner_uid == 0
         assert adapter.parent == host._COMPONENTS / "dependencies"
-        assert checks == ["source", "source"]
+        for name, path in zip(names[:3], (
+            "src/bybit_workbench/component_compatibility_registry.py",
+            "operations/infrastructure/component_registry_receipts.py",
+            "operations/infrastructure/component_registry_writer.py",
+        )):
+            module = sys.modules[name]
+            assert module.__dict__.get("__cripta_reviewed_main__") == main
+            assert module.__dict__.get("__cripta_source_sha256__") == host._hash(
+                (source / path).read_bytes()
+            )
+
+        import component_registry_backfill as backfill
+        token = backfill._PREINITIAL_INVENTORY_READ.set(True)
+        try:
+            catalogue = host._load_registry_shadow_verifiers(
+                main, git, lambda: checks.append("source"), state, lock, fd,
+            )
+        finally:
+            backfill._PREINITIAL_INVENTORY_READ.reset(token)
+        assert catalogue is sys.modules["bybit_workbench.p90_component_contracts"]
+        assert all(name in sys.modules for name in names[5:])
+        assert checks == ["source"] * 4
         assert not list(journal.iterdir()) and not list(delivery.iterdir())
     finally:
         os.close(fd)
@@ -1096,6 +1124,28 @@ def test_registry_shadow_closure_loads_verifiers_without_runtime_imports(
         host._load_registry_shadow_verifiers(
             f.main, f.git, f.check, f.state, f.lock, f.fd,
         )
+
+
+def test_registry_shadow_closure_rejects_unverified_preloaded_writer_module(
+    registry_shadow_closure, monkeypatch,
+):
+    import component_registry_backfill as backfill
+
+    f = registry_shadow_closure
+    module = sys.modules["component_registry_writer"]
+    monkeypatch.setattr(module, "__file__", str(f.closure / "component_registry_writer.py"),
+                        raising=False)
+    monkeypatch.setattr(module, "__cripta_reviewed_main__", f.main, raising=False)
+    monkeypatch.setattr(module, "__cripta_source_sha256__", "0" * 64, raising=False)
+    token = backfill._PREINITIAL_INVENTORY_READ.set(True)
+    try:
+        with pytest.raises(RuntimeError, match="REGISTRY_SHADOW_PREEXISTING"):
+            host._load_registry_shadow_verifiers(
+                f.main, f.git, f.check, f.state, f.lock, f.fd,
+            )
+    finally:
+        backfill._PREINITIAL_INVENTORY_READ.reset(token)
+    assert not any(name in sys.modules for name in f.names)
 
 
 @pytest.mark.parametrize("fault", ["missing", "compile", "execution", "source-drift"])
