@@ -2594,30 +2594,14 @@ def test_exit_successor_request_is_the_current_reviewed_selector():
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "PREPARE_SEALED_SUCCESSOR",
+        "operation": "ACTIVATE_SEALED_SUCCESSOR",
         "component": "EXIT",
-        "source_commit": (
-            "0a9bc6af49eeb112cbf9141ea198a58ceee369f7"
+        "prepare_commit": "cc98bc1f41b5f4ffdcc5b3e740b3dd8647ecd2cf",
+        "prepare_request_sha256": (
+            "af828c310518a21004e34d7a150f0feaa9c6b1a8af044c67c4fbf60ab320f549"
         ),
-        "baseline_commit": (
-            "5804a2c389fa7af7a6042ecdb50b39b29acc7261"
-        ),
-        "dependency_digest": (
-            "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
-        ),
-        "prior_manifest_sha256": (
-            "26b220bd7caee5546f716f81fc8e73f1823c298637398b307259a6a14c81940f"
-        ),
-        "prior_unit_sha256": (
-            "2147b0236b25a7e96038adab93006d94f2d68e33d88f7cc0009740eea08970d8"
-        ),
-        "prior_binding_main": "f5313d8867c6491bfd84dff402fdebe64c6dcc19",
-        "prior_binding_request_sha256": (
-            "534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a"
-        ),
-        "prior_successor_main": "a3d327cbdc00089d9851bcbe5b48a73ee0b8c36d",
-        "prior_successor_request_sha256": (
-            "363f3a1a22a6afaf3856dc4c473534cb956a0a0f5e8d643a3ed39576220eb9fb"
+        "prepare_receipt_sha256": (
+            "c6c82cceae755de627fda72ca2ae3c3e31e8770695eb23b908cf3fe8a1b36ff9"
         ),
     }
 
