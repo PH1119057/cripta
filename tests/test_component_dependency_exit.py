@@ -315,6 +315,15 @@ def test_exit_successor_request_requires_sealed_preinitial_market_proof():
                if not key.startswith("preinitial_market_")}
     with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PREINITIAL_SCOPE"):
         stage._successor_request(ex.dep.canonical(missing))
+    assert stage._successor_request(
+        ex.dep.canonical(missing), allow_legacy_exit_preinitial=True,
+    )["component"] == "EXIT"
+    partial = dict(missing)
+    partial["preinitial_market_source_commit"] = "a" * 40
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PREINITIAL_SCOPE"):
+        stage._successor_request(
+            ex.dep.canonical(partial), allow_legacy_exit_preinitial=True,
+        )
 
 
 def test_exit_activation_routes_exact_preparation_under_existing_lock(tmp_path, monkeypatch):

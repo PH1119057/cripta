@@ -1891,7 +1891,9 @@ def exit_successor_selection(
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
     )
-    plan = stage._successor_request(prepared)
+    plan = stage._successor_request(
+        prepared, allow_legacy_exit_preinitial=observation_only,
+    )
     need(plan["component"] == "EXIT"
          and (plan["source_commit"], plan["dependency_digest"]) == expected
          and first.get("prepare_request_sha256") == digest(prepared)
@@ -1970,7 +1972,9 @@ def _exit_rollback_selection(
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
     )
-    plan = stage._successor_request(prepared)
+    plan = stage._successor_request(
+        prepared, allow_legacy_exit_preinitial=observation_only,
+    )
     prior_key = plan.get("prior_successor_request_sha256")
     need(plan["component"] == "EXIT" and (plan["baseline_commit"], plan["dependency_digest"]) == expected
          and plan["source_commit"] != expected[0] and isinstance(prior_key, str)
