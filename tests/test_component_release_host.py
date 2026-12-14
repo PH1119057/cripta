@@ -1002,7 +1002,7 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
             "src/bybit_workbench/component_compatibility_registry.py",
             "operations/infrastructure/component_registry_receipts.py",
             "operations/infrastructure/component_registry_writer.py",
-        )):
+        ), strict=True):
             module = sys.modules[name]
             assert module.__dict__.get("__cripta_reviewed_main__") == main
             assert module.__dict__.get("__cripta_source_sha256__") == host._hash(
