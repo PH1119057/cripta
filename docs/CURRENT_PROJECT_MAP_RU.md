@@ -425,6 +425,21 @@ network and provenance effects, while generic `git`/`gh` entries are not proof
 that arbitrary Git operations are intended. These obligations are not
 equivalent, so no safe `DELETE` or `CONSOLIDATE` candidate is proven.
 
+### Dashboard REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The four `DASHBOARD`-family entries split into two distinct routes:
+
+```text
+nginx configuration syntax checks             = 2
+commit-bound dashboard UI deployment          = 2
+TOTAL REVIEW                                  = 4
+```
+
+`nginx -t` is a read-only configuration check. The UI deployment entries carry
+an exact commit and are a deployment mutation with their own backup, loaded
+identity and rollback gates. They cannot be collapsed into a generic dashboard
+command; no safe `DELETE` or `CONSOLIDATE` candidate is proven.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text

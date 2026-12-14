@@ -703,6 +703,9 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "Git REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
     assert "TOTAL REVIEW                                  = 7" in profile
     assert "These obligations are not" in profile
+    assert "Dashboard REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
+    assert "TOTAL REVIEW                                  = 4" in profile
+    assert "`nginx -t` is a read-only" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 
