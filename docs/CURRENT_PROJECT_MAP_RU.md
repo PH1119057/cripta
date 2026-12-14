@@ -347,6 +347,27 @@ hash/manifest/archive checks are evidence routes; they have different actors
 and failure consequences. No backup entry is therefore a safe deletion or
 consolidation candidate from this snapshot alone.
 
+### PostgreSQL REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The eight `POSTGRES`-family entries remain `REVIEW` because they represent
+different actors and effects:
+
+```text
+runtime read audit (`cripta`)                    = 1
+administrative read audit (`postgres`)           = 1
+read-only table/index diagnostics (`postgres`)   = 4
+explicit ACL/grant contract (`postgres`)         = 1
+PostgreSQL data-directory capacity check         = 1
+TOTAL REVIEW                                    = 8
+```
+
+The four diagnostics are bounded read-only queries with explicit database
+identity and transaction-read-only guards. The ACL route is deliberately a
+separate administrative operation and cannot be replaced by a diagnostic
+query; the runtime and administrative audit routes also cannot be merged
+because their Unix/DB actors differ. The snapshot therefore proves no safe
+`DELETE` or `CONSOLIDATE` candidate in this family.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
