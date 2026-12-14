@@ -535,6 +535,67 @@ different paths and actors. Their broad names are therefore insufficient for
 safe prefix consolidation. Both families produce `DELETE=0` and
 `CONSOLIDATE=0` from this snapshot.
 
+### Dashboard source-contract audit — CHECKED HERE 2026-12-14
+
+The four Dashboard entries have two different safety classes. `nginx -t` (and
+its `sudo` form) is a bounded syntax check; it does not deploy or reload the
+Dashboard. The two deployment routes are commit-bound mutations: the release
+installer compares Dashboard bytes with the exact Git commit, maintains the
+independent `DASHBOARD_UI_COMMIT` identity, preserves the current UI across a
+runtime deploy and uses the separate Dashboard deployer/controller path.
+
+The source tests also keep Dashboard presentation/read-model deployment
+separate from trading runtime restart and preserve a previous UI release for
+rollback. Therefore the syntax checks cannot replace deployment controls, and
+the deployment controls cannot be reduced to a generic `nginx` or dashboard
+prefix.
+
+```text
+DASHBOARD_CONTRACT_STATUS=KEEP
+DASHBOARD_SAFE_DELETE_CANDIDATES=0
+DASHBOARD_SAFE_CONSOLIDATE_CANDIDATES=0
+DASHBOARD_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+DASHBOARD_CONFIG_CHANGED=NO
+DASHBOARD_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+### NETWORK_PACKAGE and OTHER source-contract audit — CHECKED HERE 2026-12-14
+
+The remaining 59 entries were checked by effect class, not by executable name:
+
+* `NETWORK_PACKAGE` contains network transfer/inspection, package-manager and
+  container-related obligations. `curl`/`wget` reads or transfers data;
+  `apt update` and `apt install` have different package-cache and installed
+  dependency effects. They require different actors, roots, network bounds
+  and recovery evidence, so no common prefix is safe.
+* `OTHER` contains path-specific filesystem, process, text, archive and
+  utility routes. Inspection commands and mutations (`cp`, `mv`, `rm`,
+  `chmod`, `chown`, `sed`, `tee`, `mkdir`, `ln`) have materially different
+  effects and rollback obligations. A generic utility token cannot preserve
+  those boundaries.
+
+No trusted invocation ledger or bounded job manifest was available for either
+family. The snapshot therefore proves neither historical irrelevance nor
+capability equivalence:
+
+```text
+NETWORK_PACKAGE_CONTRACT_STATUS=KEEP
+NETWORK_PACKAGE_SAFE_DELETE_CANDIDATES=0
+NETWORK_PACKAGE_SAFE_CONSOLIDATE_CANDIDATES=0
+NETWORK_PACKAGE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+OTHER_CONTRACT_STATUS=KEEP
+OTHER_SAFE_DELETE_CANDIDATES=0
+OTHER_SAFE_CONSOLIDATE_CANDIDATES=0
+OTHER_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+NETWORK_OTHER_CONFIG_CHANGED=NO
+NETWORK_OTHER_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the final three read-only family passes. Any future cleanup must
+start from a named route, trusted invocation evidence and a capability-
+preserving replacement matrix; no SentinelX configuration, service state,
+repository state, runtime, database or production data was changed.
+
 ### Snapshot-wide disposition closure — CHECKED HERE 2026-12-14
 
 All 525 entries are now accounted for exactly once:
