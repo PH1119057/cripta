@@ -7,6 +7,7 @@ import re
 import signal
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -67,6 +68,35 @@ def _safe_r06_error(exc: Exception) -> str:
         return raw[:120]
     code = raw.split(":", 1)[0]
     return code[:120] if code.startswith(("P90_", "R06_", "R09_")) else type(exc).__name__
+
+
+def _open_source_connection() -> psycopg.Connection[Any]:
+    """Open the independent read-only source rail without idle transactions."""
+    return psycopg.connect(
+        DB_DSN,
+        autocommit=True,
+        row_factory=tuple_row,
+        options="-c idle_in_transaction_session_timeout=120000",
+    )
+
+
+def _safe_rollback(connection: Any) -> bool:
+    rollback = getattr(connection, "rollback", None)
+    if not callable(rollback):
+        return True
+    try:
+        rollback()
+    except Exception:
+        return False
+    return True
+
+
+def _safe_close(connection: Any) -> None:
+    close = getattr(connection, "close", None)
+    if not callable(close):
+        return
+    with suppress(Exception):
+        close()
 
 
 def _stop(_signum: int, _frame: object) -> None:
@@ -417,14 +447,7 @@ def main() -> int:
         options="-c idle_in_transaction_session_timeout=120000",
     )
     source_connection = (
-        psycopg.connect(
-            DB_DSN,
-            autocommit=False,
-            row_factory=tuple_row,
-            options="-c idle_in_transaction_session_timeout=120000",
-        )
-        if P90_R06_OWNER == "ENABLED"
-        else None
+        _open_source_connection() if P90_R06_OWNER == "ENABLED" else None
     )
     # A scoped component has an explicit sealed migration input. Missing or
     # invalid evidence must not trigger the broad legacy predicate fallback.
@@ -432,6 +455,17 @@ def main() -> int:
     source_resolver = None
     try:
         while running:
+            if P90_R06_OWNER == "ENABLED" and source_connection is None:
+                try:
+                    source_connection = _open_source_connection()
+                except Exception as exc:
+                    _p90_status(
+                        state="P90_R06_EXIT_OWNER_BLOCKED",
+                        result="BLOCKED",
+                        error=_safe_r06_error(exc),
+                    )
+                    time.sleep(POLL_SECONDS)
+                    continue
             try:
                 if P90_R06_OWNER == "ENABLED" and component_commit and source_resolver is None:
                     source_resolver = ExitSourceResolver(
@@ -465,9 +499,10 @@ def main() -> int:
                 )
                 _p90_status(state=state, result=result)
             except Exception as exc:
-                connection.rollback()
-                if source_connection is not None:
-                    source_connection.rollback()
+                _safe_rollback(connection)
+                if source_connection is not None and not _safe_rollback(source_connection):
+                    _safe_close(source_connection)
+                    source_connection = None
                 _p90_status(
                     state="P90_R06_EXIT_OWNER_BLOCKED",
                     result="BLOCKED",
