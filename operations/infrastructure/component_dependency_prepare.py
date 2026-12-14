@@ -3449,6 +3449,50 @@ def _exit_successor_inputs(
     return adapter, prior_plan, old_root, prior_unit, root, files, candidate
 
 
+def _exit_prior_process_revalidation(
+    current: dict[str, Any], historical: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Allow one exact old-release restart during successor preparation only.
+
+    The historical successor journal is immutable evidence and must not be
+    rewritten.  A known predecessor restart can, however, replace its PID
+    before a read-only candidate preparation.  The live readback has already
+    proved the exact old release, dependency and unit; this helper additionally
+    requires the sole expected restart increment and byte-for-byte equality for
+    every non-invocation field.  Activation still binds to the fresh PID in the
+    preparation receipt.
+    """
+    if current == historical:
+        return None
+    invocation = frozenset(("pid", "pid_start_ticks", "n_restarts"))
+    _need(
+        isinstance(historical, dict)
+        and set(current) == set(historical)
+        and invocation <= current.keys()
+        and type(historical.get("pid")) is int and historical["pid"] > 0
+        and type(current.get("pid")) is int and current["pid"] > 0
+        and current["pid"] != historical["pid"]
+        and str(historical.get("pid_start_ticks", "")).isdigit()
+        and str(current.get("pid_start_ticks", "")).isdigit()
+        and current["pid_start_ticks"] != historical["pid_start_ticks"]
+        and type(historical.get("n_restarts")) is int
+        and historical["n_restarts"] >= 0
+        and type(current.get("n_restarts")) is int
+        and current["n_restarts"] == historical["n_restarts"] + 1
+        and all(current[key] == historical[key] for key in current.keys() - invocation),
+        "SUCCESSOR_EXIT_PRIOR_PID",
+    )
+    return {
+        "kind": "SAME_RELEASE_REATTESTED",
+        "historical_pid": historical["pid"],
+        "historical_start_ticks": historical["pid_start_ticks"],
+        "historical_n_restarts": historical["n_restarts"],
+        "observed_pid": current["pid"],
+        "observed_start_ticks": current["pid_start_ticks"],
+        "observed_n_restarts": current["n_restarts"],
+    }
+
+
 def _prepare_exit_successor_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -3467,8 +3511,11 @@ def _prepare_exit_successor_locked(
     pid = int(initial["MainPID"])
     loaded = adapter.loaded(prior_plan, dependency, new=True,
                             expected_restarts=int(initial["NRestarts"]))
-    _need(int(str(loaded["pid"])) == pid
-          and loaded == prior_plan.get("selected_process", loaded), "SUCCESSOR_EXIT_PRIOR_PID")
+    selected_process = prior_plan.get("selected_process")
+    if selected_process is None:
+        _need(int(str(loaded["pid"])) == pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    else:
+        _exit_prior_process_revalidation(loaded, selected_process)
     plan = _successor_request(raw)
     _stage_sealed_successor_files(root, files)
     if "preinitial_market_observation_sha256" in plan:
