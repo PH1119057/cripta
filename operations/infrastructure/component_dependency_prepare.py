@@ -2674,7 +2674,7 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
         # from COMPONENT_MANIFEST.json.  Treating it as optional lets a
         # technically valid package start with an identity contract that can
         # never resolve, producing a permanent runtime BLOCKED loop.
-        _need(market.keys() <= row.keys() and prior_successor <= row.keys(),
+        _need(market.keys() <= row.keys(),
               "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
         fields.update(market)
     elif isinstance(row, dict) and market.keys() & row.keys():

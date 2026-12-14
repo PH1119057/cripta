@@ -163,6 +163,7 @@ def successor_fixture():
     fixed = (ex._ENTRY, ex._LOCK, *ex._SIBLINGS, *ex._RUNTIME_ASSETS)
     previous = {name: name.encode() for name in fixed}
     previous["src/bybit_workbench/__init__.py"] = b""
+    previous["src/bybit_workbench/p90_component_contracts.py"] = b"catalogue"
     previous["src/bybit_workbench/universal_exit/loader.py"] = b"old loader"
     files = {**previous, "src/bybit_workbench/universal_exit/loader.py": b"new loader",
              "src/bybit_workbench/new_contract.py": b"new contract"}
