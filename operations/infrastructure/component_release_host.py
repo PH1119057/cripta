@@ -2575,6 +2575,11 @@ def _activate_initial_registry(
     adapter = _load_registry_writer(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
+    # This fixed read-only peer request proves runuser's actual postgres UID
+    # and the PostgreSQL session/database identity before any registry write.
+    adapter._writer.database.observe(generation_id)
+    print("REGISTRY_INITIAL_POSTGRES_PEER_PREFLIGHT=PASS "
+          "os_actor=postgres db_user=postgres db_session_user=postgres", flush=True)
     module = _load_registry_shadow_verifiers(
         reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
     )
@@ -2647,8 +2652,7 @@ def _activate_initial_registry(
     ))
     _need(result in ("ACTIVATED", "ALREADY_ACTIVATED"),
           "REGISTRY_INITIAL_OUTCOME_UNPROVEN")
-    print("REGISTRY_INITIAL_POSTGRES_PEER_PREFLIGHT=PASS "
-          "os_actor=postgres db_user=postgres db_session_user=postgres "
+    print("REGISTRY_INITIAL_WRITER_ROLE=PASS "
           "db_role=cripta_component_registry_writer", flush=True)
     print("REGISTRY_INITIAL_RESULT=" + result + " generation_id=" + generation_id, flush=True)
     return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
@@ -2747,6 +2751,9 @@ def _run_initial_registry_activation(
     lock_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     os.set_inheritable(lock_fd, False)
     try:
+        held, current = os.fstat(lock_fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino),
+              "REGISTRY_INITIAL_LOCK_DRIFT")
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         module, _stage = _load_registry_inventory(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,

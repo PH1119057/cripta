@@ -2409,17 +2409,21 @@ def test_initial_registry_operation_routes_only_through_fixed_controller(monkeyp
         lambda request, **kwargs: calls.append((request, kwargs)) or
         "COMPONENT_REGISTRY_INITIAL_ACCEPTED",
     )
+    git_bytes = lambda *_: b""
+    source_check = lambda: None
     result = host.run_component_release(
-        raw, reviewed_main="a" * 40, git_bytes=lambda *_: b"",
-        source_check=lambda: None, state_root=tmp_path, backup_root=tmp_path,
+        raw, reviewed_main="a" * 40, git_bytes=git_bytes,
+        source_check=source_check, state_root=tmp_path, backup_root=tmp_path,
         lock_path=tmp_path / "lock",
     )
     assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
-    assert calls == [(raw, {
-        "reviewed_main": "a" * 40, "git_bytes": calls[0][1]["git_bytes"],
-        "source_check": calls[0][1]["source_check"], "state_root": tmp_path,
+    assert len(calls) == 1
+    assert calls[0][0] == raw
+    assert calls[0][1] == {
+        "reviewed_main": "a" * 40, "git_bytes": git_bytes,
+        "source_check": source_check, "state_root": tmp_path,
         "backup_root": tmp_path, "lock_path": tmp_path / "lock",
-    })]
+    }
     with pytest.raises(RuntimeError, match="REGISTRY_INITIAL_CALLBACK_SCOPE"):
         host.run_component_release(
             raw, reviewed_main="a" * 40, git_bytes=lambda *_: b"",
