@@ -488,6 +488,12 @@ class ReleaseJobLedger:
             "execution_tree TEXT NOT NULL, descriptor_sha256 TEXT NOT NULL)"
         )
         db.execute(
+            "CREATE TABLE IF NOT EXISTS release_job_coherence_recovery ("
+            "job_id TEXT PRIMARY KEY, previous_main TEXT NOT NULL, previous_tree TEXT NOT NULL, "
+            "previous_descriptor_sha256 TEXT NOT NULL, execution_main TEXT NOT NULL, "
+            "execution_tree TEXT NOT NULL, descriptor_sha256 TEXT NOT NULL)"
+        )
+        db.execute(
             "CREATE INDEX IF NOT EXISTS release_job_request_history "
             "ON release_job_steps(reviewed_main, request_sha256)"
         )
@@ -598,16 +604,36 @@ class ReleaseJobLedger:
         return tuple(row) if row is not None else None
 
     @staticmethod
+    def _coherence_recovery(
+        db: sqlite3.Connection, plan: JobPlan,
+    ) -> tuple[Any, ...] | None:
+        row = db.execute(
+            "SELECT previous_main,previous_tree,previous_descriptor_sha256,"
+            "execution_main,execution_tree,descriptor_sha256 "
+            "FROM release_job_coherence_recovery WHERE job_id=?",
+            (plan.intent.request_sha256,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+
+    @staticmethod
     def _execution_recovery(db: sqlite3.Connection, plan: JobPlan) -> tuple[Any, ...] | None:
         first = ReleaseJobLedger._initial_execution_recovery(db, plan)
         second = ReleaseJobLedger._observation_recovery(db, plan)
+        third = ReleaseJobLedger._coherence_recovery(db, plan)
         if second is None:
+            require(third is None, "RELEASE_JOB_RECOVERY_CHAIN")
             return first
         require(first is not None and second[:3] == (first[2], first[3], first[6])
                 and all(_hex(x, _SHA) for x in second[3:5])
                 and second[3] not in (first[0], first[2])
                 and _hex(second[5], _DIGEST), "RELEASE_JOB_RECOVERY_CHAIN")
         assert first is not None
+        if third is not None:
+            require(third[:3] == (*second[3:5], second[5])
+                    and all(_hex(x, _SHA) for x in third[3:5])
+                    and third[3] not in (first[0], first[2], second[3])
+                    and _hex(third[5], _DIGEST), "RELEASE_JOB_RECOVERY_CHAIN")
+            return (*first[:2], *third[3:5], *first[4:6], third[5])
         return (*first[:2], *second[3:5], *first[4:6], second[5])
 
     def bind_observer_execution_recovery(
@@ -639,7 +665,8 @@ class ReleaseJobLedger:
                     "RELEASE_JOB_RECOVERY_SCOPE")
             self._validate_request(plan, 2, records[2].raw, records[:2])
             expected = (*prior, *execution, 2, records[2].request_sha256, descriptor_sha256)
-            require(self._observation_recovery(db, plan) is None,
+            require(self._observation_recovery(db, plan) is None
+                    and self._coherence_recovery(db, plan) is None,
                     "RELEASE_JOB_RECOVERY_CHAIN")
             existing = self._initial_execution_recovery(db, plan)
             if existing is not None:
@@ -682,6 +709,7 @@ class ReleaseJobLedger:
             require(first == (*prior, *previous, 2, records[2].request_sha256,
                               previous_descriptor_sha256), "RELEASE_JOB_RECOVERY_CHAIN")
             expected = (*previous, previous_descriptor_sha256, *execution, descriptor_sha256)
+            require(self._coherence_recovery(db, plan) is None, "RELEASE_JOB_RECOVERY_CHAIN")
             existing = self._observation_recovery(db, plan)
             if existing is not None:
                 require(existing == expected and records[2].state in ("INTENT", "OBSERVED")
@@ -692,6 +720,54 @@ class ReleaseJobLedger:
                     and records[2].state == "INTENT" and records[2].receipt_sha256 is None,
                     "RELEASE_JOB_RECOVERY_UNSAFE_INTENT")
             db.execute("INSERT INTO release_job_observation_recovery VALUES(?,?,?,?,?,?,?)",
+                       (plan.intent.request_sha256, *expected))
+
+    def bind_coherence_execution_recovery(
+        self, plan: JobPlan, *, prior: tuple[str, str], previous: tuple[str, str],
+        previous_descriptor_sha256: str, execution: tuple[str, str], descriptor_sha256: str,
+    ) -> None:
+        """Preserve V2/V3 evidence; only the same read-only claim can advance."""
+        require(all(_hex(x, _SHA) for x in (*prior, *previous, *execution))
+                and len({prior[0], previous[0], execution[0]}) == 3
+                and _hex(previous_descriptor_sha256, _DIGEST)
+                and _hex(descriptor_sha256, _DIGEST), "RELEASE_JOB_RECOVERY_SOURCE")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(self._source(db, plan) == prior
+                    and plan.intent.purpose == "PREINITIAL_PARITY"
+                    and len(plan.steps) == 7 and len(records) >= 3
+                    and plan.steps[2].operation == "OBSERVE_PREINITIAL"
+                    and plan.steps[2].component == "ENTRY_OBSERVER"
+                    and all(r.state == "PREPARED" and r.reviewed_main == prior[0]
+                            and _hex(r.receipt_sha256, _DIGEST) for r in records[:2])
+                    and records[2].reviewed_main == prior[0], "RELEASE_JOB_RECOVERY_SCOPE")
+            self._validate_request(plan, 2, records[2].raw, records[:2])
+            second = self._observation_recovery(db, plan)
+            require(second is not None and second[3:] == (*previous, previous_descriptor_sha256),
+                    "RELEASE_JOB_RECOVERY_CHAIN")
+            current = self._execution_recovery(db, plan)
+            expected = (*previous, previous_descriptor_sha256, *execution, descriptor_sha256)
+            existing = self._coherence_recovery(db, plan)
+            if existing is not None:
+                require(existing == expected
+                        and current == (*prior, *execution, 2, records[2].request_sha256,
+                                        descriptor_sha256)
+                        and records[2].state in ("INTENT", "OBSERVED")
+                        and all(r.reviewed_main == execution[0] for r in records[3:]),
+                        "RELEASE_JOB_RECOVERY_DRIFT")
+                return
+            require(current == (*prior, *previous, 2, records[2].request_sha256,
+                                previous_descriptor_sha256),
+                    "RELEASE_JOB_RECOVERY_CHAIN")
+            first = self._initial_execution_recovery(db, plan)
+            assert first is not None
+            require(execution[0] != first[2], "RELEASE_JOB_RECOVERY_CHAIN")
+            require(state == "RUNNING" and len(records) == 3
+                    and records[2].state == "INTENT" and records[2].receipt_sha256 is None,
+                    "RELEASE_JOB_RECOVERY_UNSAFE_INTENT")
+            db.execute("INSERT INTO release_job_coherence_recovery VALUES(?,?,?,?,?,?,?)",
                        (plan.intent.request_sha256, *expected))
 
     def known(self, job_id: str) -> bool:
@@ -982,6 +1058,22 @@ class ReleaseJobLedger:
                 "AND s.ordinal=r.observation_ordinal "
                 "LEFT JOIN release_jobs j ON j.job_id=r.job_id "
                 "WHERE v.execution_main=? AND r.observation_sha256=?",
+                (reviewed_main, request_sha256),
+            ).fetchall())
+            aliases.extend(db.execute(
+                "SELECT r.prior_main,r.observation_ordinal,s.reviewed_main,s.ordinal,"
+                "s.request_sha256,s.raw,j.plan_sha256,j.plan "
+                "FROM release_job_coherence_recovery w "
+                "JOIN release_job_observation_recovery v ON w.job_id=v.job_id "
+                "AND w.previous_main=v.execution_main AND w.previous_tree=v.execution_tree "
+                "AND w.previous_descriptor_sha256=v.descriptor_sha256 "
+                "JOIN release_job_execution_recovery r ON v.job_id=r.job_id "
+                "AND v.previous_main=r.execution_main AND v.previous_tree=r.execution_tree "
+                "AND v.previous_descriptor_sha256=r.descriptor_sha256 "
+                "LEFT JOIN release_job_steps s ON s.job_id=r.job_id "
+                "AND s.ordinal=r.observation_ordinal "
+                "LEFT JOIN release_jobs j ON j.job_id=r.job_id "
+                "WHERE w.execution_main=? AND r.observation_sha256=?",
                 (reviewed_main, request_sha256),
             ).fetchall())
             for alias in aliases:

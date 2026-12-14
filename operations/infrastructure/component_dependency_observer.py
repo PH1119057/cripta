@@ -483,8 +483,9 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
              and events[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED", "RECONCILE_REQUIRED")
         need(stage._unit_file(_OWNER.unit_path) == candidate, "ACCEPTED_BINDING")
         identity = loaded(plan, root, dependency, candidate=True)
+        status = stage._binding_status(_OWNER)
         row = run_probe(dependency, root, _DB)
-        sample(plan, row, stage._binding_status(_OWNER), started=time.time()-30, now=time.time())
+        sample(plan, row, status, started=time.time()-30, now=time.time())
         prove_owner(row["owners"][0], identity["pid"])
         return "COMPONENT_ALREADY_ACCEPTED"
     need(stage._unit_file(_OWNER.unit_path) == prior, "PRIOR_BINDING")
@@ -1205,8 +1206,11 @@ def _read_running_predecessor(
          "RUNNING_PRIOR_UNIT")
     identity = loaded(plan, old, dependency, candidate=True,
                       expected_restarts=fields["NRestarts"])
+    # The file is published after the checkpoint commit. Pin it before the
+    # DB read so a newer publication cannot be compared to an older snapshot.
+    status = stage._binding_status(_OWNER)
     snapshot = run_probe(dependency, old, _DB)
-    sample(plan, snapshot, stage._binding_status(_OWNER),
+    sample(plan, snapshot, status,
            started=time.time()-30, now=time.time())
     prove_owner(snapshot["owners"][0], identity["pid"])
     need(stage._binding_unit(_OWNER) == fields, "RUNNING_PRIOR_PROCESS_DRIFT")
@@ -1757,8 +1761,14 @@ def activate_running_locked(
                 need(time.monotonic() < deadline, "RUNNING_OWNER_TIMEOUT")
                 time.sleep(timing.startup_poll_seconds)
 
-    def healthy(commit: str, snapshot: dict[str, Any]) -> None:
-        sample(observed_plan(commit), snapshot, stage._binding_status(_OWNER),
+    def capture_ready_pair(commit: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        # Read the status watermark before capturing its DB checkpoint evidence.
+        status = stage._binding_status(_OWNER)
+        process, snapshot = capture(commit)
+        return process, snapshot, status
+
+    def healthy(commit: str, snapshot: dict[str, Any], status: dict[str, Any]) -> None:
+        sample(observed_plan(commit), snapshot, status,
                started=time.time()-30, now=time.time())
 
     def specs(session: str) -> dict[str, dict[str, str]]:
@@ -1805,10 +1815,10 @@ def activate_running_locked(
              == raw, "RUNNING_JOURNAL_SOURCE")
     else:
         need(disk() == bound, "RUNNING_PRIOR_BINDING")
-        process, initial = capture(old.name)
+        process, initial, status = capture_ready_pair(old.name)
         need(process["pid"] == pid and (prior_ticks is None or process["ticks"] == prior_ticks),
              "RUNNING_PREPARED_PID")
-        healthy(old.name, initial)
+        healthy(old.name, initial, status)
         _recovery_actor_preflight(dependency, root)
         socket_preflight()
         directed = specs(initial["source"]["source_session_id"])
@@ -1874,8 +1884,8 @@ def activate_running_locked(
 
     def scope() -> None:
         selected = root.name if disk() == unit else old.name
-        _, snapshot = capture(selected)
-        healthy(selected, snapshot)
+        _, snapshot, status = capture_ready_pair(selected)
+        healthy(selected, snapshot, status)
 
     class RunningBindings(FullUnitComponentBindings):
         def _await_started(self, unit, check):
@@ -1954,10 +1964,10 @@ def activate_running_locked(
         samples = 0
         while time.monotonic() < deadline:
             guard()
-            current, row = capture(commit)
+            current, row, status = capture_ready_pair(commit)
             need(current == process and current["restarts"] == "0", "RUNNING_STABILITY_PROCESS")
             try:
-                healthy(commit, row)
+                healthy(commit, row, status)
             except RuntimeError as exc:
                 if str(exc) != "COMPONENT_DEPENDENCY_OBSERVER_READY_PENDING":
                     raise
@@ -2019,8 +2029,8 @@ def activate_running_locked(
              and rows[-1]["dependency_digest"] == dependency.name
              and rows[-1]["neighbors_unchanged"] is True, "RUNNING_TERMINAL_RECEIPT")
         immutable()
-        current, row = capture(selected)
-        healthy(selected, row)
+        current, row, status = capture_ready_pair(selected)
+        healthy(selected, row, status)
         io._verify_observer_recovery_manager()
         need(current["pid"] > 0 and disk() == (unit if new else bound),
              "RUNNING_TERMINAL_IDENTITY")
@@ -2059,7 +2069,10 @@ def activate_running_locked(
             need(stable["process"] == current and stable["seconds"] >= timing.stability_seconds,
                  "RUNNING_STABILITY_RECEIPT")
             preserve(stable["snapshot"], initial)
-            healthy(selected, initial)
+            checked, observed, status = capture_ready_pair(selected)
+            need(checked == current, "RUNNING_STABILITY_PROCESS")
+            preserve(initial, observed)
+            healthy(selected, observed, status)
         guard()
     except _JournalUnavailable:
         raise
@@ -2708,12 +2721,13 @@ def _retained_cutover_locked(
     if rows[-1]["phase"] == "COMPONENT_RUNTIME_ACCEPTED":
         # No restart of an accepted owner. Identity and fresh source-only
         # behavior are still independently checked, not inherited from CI.
+        status = stage._binding_status(_OWNER)
         identity = read_live()
         manager()
         need(rows[-1].get("source_commit") == root.name
              and rows[-1].get("dependency_digest") == dependency.name
              and rows[4]["process"] == identity, "RETAINED_TERMINAL_IDENTITY")
-        sample(plan, last, stage._binding_status(_OWNER), started=time.time()-30, now=time.time())
+        sample(plan, last, status, started=time.time()-30, now=time.time())
         return "COMPONENT_ALREADY_ACCEPTED"
 
     def rollback_finish() -> str:
@@ -2744,8 +2758,10 @@ def _retained_cutover_locked(
         if suffix:
             need(len(suffix) == 1 and suffix[0]["process"] == identity,
                  "RETAINED_STABILITY_RECEIPT")
+            status = stage._binding_status(_OWNER)
+            need(read_live() == identity, "RETAINED_STABILITY_PROCESS")
             preserve(suffix[0]["snapshot"], last)
-            sample(plan, last, stage._binding_status(_OWNER),
+            sample(plan, last, status,
                    started=time.time()-30, now=time.time())
         else:
             begin = prev = time.monotonic()
@@ -2754,9 +2770,10 @@ def _retained_cutover_locked(
             while time.monotonic() - begin < timing.total_seconds:
                 time.sleep(timing.sample_seconds)
                 manager()
+                status = stage._binding_status(_OWNER)
                 need(read_live() == identity, "RETAINED_STABILITY_PROCESS")
                 try:
-                    sample(plan, last, stage._binding_status(_OWNER),
+                    sample(plan, last, status,
                            started=started, now=time.time())
                 except RuntimeError as exc:
                     if str(exc) not in {
@@ -3030,9 +3047,10 @@ def activate_recovery_locked(
         need(stage._unit_file(_OWNER.unit_path) == unit, "RECOVERY_CANDIDATE_UNIT")
         deadline = time.monotonic() + timing.startup_seconds
         while True:
+            status = stage._binding_status(_OWNER)
             row = run_probe(dependency, root, _DB)
             try:
-                sample(candidate_plan, row, stage._binding_status(_OWNER),
+                sample(candidate_plan, row, status,
                        started=started, now=time.time())
                 identity = loaded(candidate_plan, root, dependency, candidate=True)
                 prove_owner(row["owners"][0], identity["pid"])
