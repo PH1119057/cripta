@@ -9,6 +9,7 @@ import sys
 import zipfile
 from datetime import UTC
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,68 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 import component_dependency_prepare as stage  # noqa: E402
 import component_release_host as host  # noqa: E402
+
+
+def test_exit_stale_preinitial_candidate_is_quarantined_only_when_inactive(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "releases" / ("a" * 40)
+    root.mkdir(parents=True)
+    expected = {"component": "EXIT", "source_commit": "a" * 40}
+    existing = {**expected, "preinitial_market": {"observation_sha256": "b" * 64}}
+    manifest = json.dumps(existing, sort_keys=True).encode()
+    expected_manifest = json.dumps(expected, sort_keys=True).encode()
+    (root / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    monkeypatch.setattr(
+        host, "_protected",
+        lambda path, **kwargs: SimpleNamespace(st_size=path.stat().st_size),
+    )
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+
+    stage._quarantine_stale_exit_preinitial_candidate(
+        root, {"COMPONENT_MANIFEST.json": expected_manifest}, prior_unit=b"old unit",
+    )
+
+    assert not root.exists()
+    quarantined = list(root.parent.glob(root.name + ".stale-preinitial-*"))
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "COMPONENT_MANIFEST.json").read_bytes() == manifest
+
+
+def test_exit_stale_preinitial_candidate_does_not_quarantine_active_or_unrelated(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(
+        host, "_protected",
+        lambda path, **kwargs: SimpleNamespace(st_size=path.stat().st_size),
+    )
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+    expected = {"component": "EXIT", "source_commit": "a" * 40}
+    expected_manifest = json.dumps(expected, sort_keys=True).encode()
+
+    active = tmp_path / "active"
+    active.mkdir()
+    (active / "COMPONENT_MANIFEST.json").write_bytes(
+        json.dumps({**expected, "preinitial_market": {"x": 1}}, sort_keys=True).encode()
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STALE_CANDIDATE_ACTIVE"):
+        stage._quarantine_stale_exit_preinitial_candidate(
+            active, {"COMPONENT_MANIFEST.json": expected_manifest},
+            prior_unit=str(active).encode(),
+        )
+    assert active.exists()
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "COMPONENT_MANIFEST.json").write_bytes(
+        json.dumps({**expected, "other": 1}, sort_keys=True).encode()
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STALE_CANDIDATE_KIND"):
+        stage._quarantine_stale_exit_preinitial_candidate(
+            unrelated, {"COMPONENT_MANIFEST.json": expected_manifest},
+            prior_unit=b"old unit",
+        )
+    assert unrelated.exists()
 
 
 def request():
