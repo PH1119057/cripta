@@ -680,6 +680,11 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "SENTINEL_LEGACY_POSTGRES_REMOVED=7" in profile
     assert "MICROSTRUCTURE_JOINT_4F_ALLOWLIST=KEEP" in profile
     assert "RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0" in profile
+    assert "Full SentinelX allowlist classification — CHECKED HERE 2026-12-14" in profile
+    assert "exactly `525` `allowed_commands`" in profile
+    assert "`KEEP` | 227" in profile
+    assert "REVIEW` | 298" in profile
+    assert "DELETE` | 0" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 

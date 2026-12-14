@@ -255,6 +255,44 @@ RESEARCH_ALLOWLIST_SAFE_DELETE_CANDIDATES=0
 No allowlist edit, research-file change or job execution was performed during
 this provenance check.
 
+### Full SentinelX allowlist classification — CHECKED HERE 2026-12-14
+
+The owner-supplied read-only snapshot of `/etc/sentinelx/config.yaml` contains
+exactly `525` `allowed_commands`. Snapshot SHA-256:
+`c89e88644cadd07ec9a15547ac7cc58ab738049e8996a832481070d0d95e5c46`.
+
+The refreshed source-level classification is:
+
+| Disposition | Count | Meaning |
+| --- | ---: | --- |
+| `KEEP` | 227 | established read-only, research, or SHA-independent rails with a current obligation |
+| `REVIEW` | 298 | not proven removable; includes current lifecycle, actor, backup and administrative routes |
+| `CONSOLIDATE` | 0 | no new consolidation proven by this snapshot |
+| `DELETE` | 0 | no new deletion proven by this snapshot |
+
+Family breakdown:
+
+```text
+RESEARCH                         189 KEEP
+READ_ONLY_GENERIC                 27 KEEP
+MAINTENANCE                       11 KEEP / 138 REVIEW
+BACKUP                            28 REVIEW
+POSTGRES                           8 REVIEW
+PYTHON                             34 REVIEW
+SERVICE                            20 REVIEW
+GIT                                 7 REVIEW
+DASHBOARD                           4 REVIEW
+NETWORK_PACKAGE                    15 REVIEW
+OTHER                              44 REVIEW
+```
+
+`REVIEW` does not mean that a command is unnecessary. It means that its
+obligation was not proven equivalent to another route during this inventory;
+the current lifecycle/actor/backup safety rails therefore remain intact. The
+29 deletions recorded above are the only proven removals in the current
+maintenance scope. This classification is a read-only audit of the supplied
+snapshot and did not edit SentinelX or execute any newly introduced command.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
