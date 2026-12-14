@@ -1,8 +1,6 @@
 {
   "schema_version": 6,
-  "operation": "ACTIVATE_SEALED_SUCCESSOR",
-  "component": "EXIT",
-  "prepare_commit": "cc98bc1f41b5f4ffdcc5b3e740b3dd8647ecd2cf",
-  "prepare_request_sha256": "af828c310518a21004e34d7a150f0feaa9c6b1a8af044c67c4fbf60ab320f549",
-  "prepare_receipt_sha256": "c6c82cceae755de627fda72ca2ae3c3e31e8770695eb23b908cf3fe8a1b36ff9"
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+  "mode": "PREINITIAL_EXIT",
+  "component": "EXIT"
 }

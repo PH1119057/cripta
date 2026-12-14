@@ -1649,6 +1649,15 @@ def _preinitial_request_fixture():
             "mode": "PREINITIAL_PREREQUISITE", "prepared": prepared}
 
 
+def test_preinitial_exit_request_is_exact_and_does_not_admit_prepared_refs():
+    request = {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+               "mode": "PREINITIAL_EXIT", "component": "EXIT"}
+    assert host._preinitial_request_scope(request) == ((), frozenset({"EXIT"}))
+    request["component"] = "GATEWAY"
+    with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_EXIT_REQUEST"):
+        host._preinitial_request_scope(request)
+
+
 @pytest.mark.parametrize("fault", [
     "extra", "wrong-owner", "duplicate", "digest", "generation", "empty", "reverse",
 ])
@@ -1809,6 +1818,72 @@ def test_preinitial_collector_preserves_current_and_candidate_evidence(
         assert groups[key]["state"] == "OBSERVED"
     assert sum(len(g["lanes"]) for g in groups.values() if "lanes" in g) == 28
     forbidden.assert_not_called()
+
+
+def test_preinitial_exit_collector_marks_exact_affected_scope(monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_account_health_collector as db
+    import component_registry_backfill as backfill
+    import component_registry_health_shadow as health
+    import component_registry_market_collector as market
+    import component_registry_private_proof_collector as private
+    import component_registry_remaining_live as live
+    import component_registry_remaining_sources as remaining
+    from component_dependency_prepare import registered_component_scope
+
+    from bybit_workbench import p90_component_contracts as catalogue
+
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    inventory = []
+    pid = 100
+    for name, (_, units) in registered_component_scope().items():
+        processes = tuple(backfill.ProcessIdentity(unit, pid + i, "1000")
+                          for i, unit in enumerate(units))
+        pid += len(units)
+        inventory.append(backfill.PhysicalMember(
+            name, "a" * 40, "b" * 64, "c" * 64, now, "d" * 64, processes,
+        ))
+    inventory = tuple(inventory)
+    before = backfill.inventory_digest(inventory)
+
+    def rows(scope):
+        return tuple({"consumer": c, "lane": lane} for c, lane in sorted(scope))
+
+    account = rows(db.account.account_lanes())
+    entry_health = rows(health.entry_health_lanes())
+    equality = tuple({"consumer": c, "strategy_id": i} for c, i in (
+        ("ENTRY_MAIN", "MAIN"), ("ENTRY_SUB", "SUB"),
+        ("GATEWAY", "MAIN"), ("GATEWAY", "SUB"),
+    ))
+    baseline = rows(db.r06.baseline_lanes())
+    monkeypatch.setattr(remaining, "collect_remaining_replay", Mock(
+        return_value=rows(remaining.remaining_lanes())))
+    monkeypatch.setattr(live, "collect_remaining_live", Mock(
+        return_value=rows(remaining.remaining_lanes())))
+    monkeypatch.setattr(private, "collect_preinitial_exit_private_proof", Mock(return_value=(
+        {"source": {"consumer": "EXIT", "lane": "private-proof"}},
+    )))
+    monkeypatch.setattr(db, "collect_account_health", Mock(return_value=(
+        account, entry_health, equality, baseline,
+    )))
+    monkeypatch.setattr(market, "collect_market_shadow", Mock(return_value=rows(market._LANES)))
+    monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=rows({
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"),
+    })))
+    stage = SimpleNamespace(_COMPONENTS=Path("/srv/cripta/components"))
+    result = host._collect_preinitial_evidence(
+        refs=(), reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
+        inventory=inventory, stage=stage, backfill=backfill, catalogue=catalogue,
+        state_root=tmp_path, backup_root=tmp_path, changed_components=frozenset({"EXIT"}),
+    )
+    assert result["affected_lanes"] and len(result["affected_lanes"]) == 9
+    assert result["inventory_sha256"] == before
+    assert result["groups"]["ENTRY_OBSERVER_prepared_private_proof"]["state"] == "NOT_CHECKED"
+    assert result["groups"]["GATEWAY_prepared_private_proof"]["state"] == "NOT_CHECKED"
 
 
 @pytest.mark.parametrize("drift", [False, True])
@@ -2589,20 +2664,14 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_exit_successor_request_is_the_current_reviewed_selector():
+def test_exit_preinitial_request_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+        "mode": "PREINITIAL_EXIT",
         "component": "EXIT",
-        "prepare_commit": "cc98bc1f41b5f4ffdcc5b3e740b3dd8647ecd2cf",
-        "prepare_request_sha256": (
-            "af828c310518a21004e34d7a150f0feaa9c6b1a8af044c67c4fbf60ab320f549"
-        ),
-        "prepare_receipt_sha256": (
-            "c6c82cceae755de627fda72ca2ae3c3e31e8770695eb23b908cf3fe8a1b36ff9"
-        ),
     }
 
 
