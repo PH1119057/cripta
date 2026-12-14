@@ -2557,24 +2557,21 @@ def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch
     }).encode()
     state_root = tmp_path / "state"
     backup_root = tmp_path / "backup"
-    release_root = tmp_path / "release"
-    for path in (state_root, backup_root, release_root):
+    for path in (state_root, backup_root):
         path.mkdir()
     lock_path = tmp_path / "release.lock"
     lock_path.write_bytes(b"lock")
-    layout = {state_root: (0, 0, 0o700)}
     pinned = []
     activated = []
     checks = []
 
     @contextmanager
-    def pinned_roots(actual_state, actual_backup, *, release_root, layout):
-        pinned.append((actual_state, actual_backup, release_root, layout))
+    def preinitial_roots(actual_state, actual_backup):
+        pinned.append((actual_state, actual_backup))
         yield
 
-    module = SimpleNamespace(_pinned_inventory_roots=pinned_roots)
+    module = SimpleNamespace(_pinned_preinitial_inventory=preinitial_roots)
     monkeypatch.setattr(host, "_reviewed_request_bytes", lambda *_args: raw)
-    monkeypatch.setattr(host, "_observation_layout", lambda *_args: (release_root, layout))
     def protected(path, directory=False):
         return Path(path).stat() if Path(path) == lock_path else None
     monkeypatch.setattr(host, "_protected", protected)
@@ -2592,10 +2589,146 @@ def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch
         lock_path=lock_path,
     )
     assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
-    assert pinned == [(state_root, backup_root, release_root, layout)]
+    assert pinned == [(state_root, backup_root)]
     assert len(activated) == 1
     assert activated[0][1]["generation_id"] == "initial-865-20261214"
     assert activated[0][1]["request_sha256"] == host._hash(raw)
     assert len(checks) >= 2
 
 
+
+
+def test_initial_registry_inventory_uses_preinitial_anchor_scope(tmp_path, monkeypatch):
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    import component_registry_backfill as backfill
+
+    uid = os.geteuid()
+    state_root = tmp_path / "state"
+    backup_root = tmp_path / "backup"
+    release_root = tmp_path / "release"
+    for root in (state_root, backup_root, release_root):
+        root.mkdir(mode=0o700)
+        root.chmod(0o700)
+    lock_path = tmp_path / "release.lock"
+    lock_path.write_bytes(b"lock")
+
+    layout = {}
+    for root in (state_root, backup_root, release_root):
+        for parent in (root, *root.parents):
+            info = parent.stat()
+            layout[parent] = (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+
+    real_root = backfill._PinnedEvidenceRoot
+
+    def pinned_root(path, *, layout=None):
+        return real_root(path, owner_uid=uid, layout=layout)
+
+    monkeypatch.setattr(backfill, "_PinnedEvidenceRoot", pinned_root)
+    monkeypatch.setattr(host, "_observation_layout", lambda *_: (release_root, layout))
+    monkeypatch.setattr(host, "_GLOBAL", release_root / "global.json")
+    monkeypatch.setattr(host, "_protected", lambda path, **_kwargs: Path(path).stat())
+    monkeypatch.setattr(backfill.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(backfill, "_component_closure_matches", lambda *_: True)
+
+    protected = []
+    monkeypatch.setattr(
+        backfill, "_protected_chain", lambda path: protected.append(Path(path)),
+    )
+    body_calls = []
+
+    def collect_body(**kwargs):
+        body_calls.append((
+            kwargs["observation_only"],
+            tuple(root.path for root in backfill._INVENTORY_ROOTS.get()),
+        ))
+        return ("inventory",)
+
+    monkeypatch.setattr(backfill, "_collect_inventory_body", collect_body)
+    stage = SimpleNamespace(__file__=str(tmp_path / "component_dependency_prepare.py"))
+    lock_fd = os.open(lock_path, os.O_RDWR)
+    args = {
+        "stage": stage,
+        "reviewed_main": "a" * 40,
+        "git_bytes": lambda *_args: b"",
+        "source_check": lambda: None,
+        "state_root": state_root,
+        "backup_root": backup_root,
+        "lock_path": lock_path,
+        "lock_fd": lock_fd,
+    }
+    try:
+        with backfill._pinned_preinitial_inventory(state_root, backup_root):
+            roots = tuple(root.path for root in backfill._INVENTORY_ROOTS.get())
+            assert roots == (state_root, backup_root, release_root)
+            assert backfill._PREINITIAL_INVENTORY_READ.get()
+            assert backfill.collect_inventory(**args, observation_only=True) == ("inventory",)
+            with pytest.raises(RuntimeError, match="OBSERVATION_SCOPE"):
+                backfill.collect_inventory(**args, observation_only=False)
+
+            token = backfill._INVENTORY_ROOTS.set(roots[:2])
+            try:
+                with pytest.raises(RuntimeError, match="ANCHOR_OBSERVATION_SCOPE"):
+                    backfill.collect_inventory(**args, observation_only=True)
+            finally:
+                backfill._INVENTORY_ROOTS.reset(token)
+    finally:
+        os.close(lock_fd)
+
+    assert body_calls == [(True, (state_root, backup_root, release_root))]
+    assert set(protected) == {state_root, backup_root, release_root}
+    assert backfill._INVENTORY_ROOTS.get() == ()
+    assert not backfill._PREINITIAL_INVENTORY_READ.get()
+
+
+def test_initial_registry_activation_passes_observation_mode_to_both_reads(
+    monkeypatch, tmp_path,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_backfill as backfill
+
+    inventory = object()
+    stage = SimpleNamespace(registered_component_scope=lambda: {"COMPONENT": ("unit.service",)})
+    database = SimpleNamespace(observe=Mock())
+    adapter = SimpleNamespace(_writer=SimpleNamespace(database=database))
+    catalogue = object()
+    calls = []
+
+    monkeypatch.setattr(
+        host, "_registry_writer_capability_evidence",
+        lambda: {
+            "uid": 0, "gid": 0, "cap_eff": "ff", "cap_prm": "ff",
+            "cap_bnd": "ff", "required_mask": "0xc0",
+        },
+    )
+
+    def collect(*_args, **kwargs):
+        calls.append(kwargs.get("observation_only", False))
+        return inventory
+
+    monkeypatch.setattr(host, "_collect_registry_inventory", collect)
+    monkeypatch.setattr(host, "_load_registry_writer", lambda *_args: adapter)
+    monkeypatch.setattr(host, "_load_registry_shadow_verifiers", lambda *_args: catalogue)
+    monkeypatch.setitem(sys.modules, "component_dependency_prepare", stage)
+    monkeypatch.setitem(sys.modules, "component_registry_backfill", backfill)
+
+    def activate(**kwargs):
+        assert kwargs["collect"]() is inventory
+        assert kwargs["collect"]() is inventory
+        assert kwargs["generation_id"] == "initial-865-20261214"
+        return "ACTIVATED"
+
+    monkeypatch.setattr(backfill, "activate_initial_registry", activate)
+    result = host._activate_initial_registry(
+        "a" * 40, lambda *_args: b"", lambda: None,
+        tmp_path / "state", tmp_path / "backup", tmp_path / "release.lock", 17,
+        generation_id="initial-865-20261214", request_sha256="b" * 64,
+    )
+
+    assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert calls == [True, True]
+    database.observe.assert_called_once_with("initial-865-20261214")
