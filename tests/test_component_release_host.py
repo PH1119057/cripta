@@ -1833,6 +1833,7 @@ def test_preinitial_exit_collector_marks_exact_affected_scope(monkeypatch, tmp_p
     import component_registry_remaining_live as live
     import component_registry_remaining_sources as remaining
     from component_dependency_prepare import registered_component_scope
+
     from bybit_workbench import p90_component_contracts as catalogue
 
     now = datetime(2026, 12, 15, tzinfo=UTC)
