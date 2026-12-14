@@ -327,6 +327,26 @@ maintenance entries. Any later mutation requires, per entry family, the loaded
 release identity, rollback predecessor, current job references and a
 reversible backup/negative smoke proof.
 
+### Backup REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 28 `BACKUP`-family entries remain `REVIEW`. They cover four different
+obligations and therefore cannot be collapsed into one generic backup prefix:
+
+```text
+artifact/hash/manifest/archive verification   = 14
+backup root/size/inventory diagnostics        =  8
+backup service state control                  =  2
+backup/recovery coordination                  =  4
+TOTAL REVIEW                                 = 28
+```
+
+The supplied config snapshot does not prove that any dated path is absent on
+the host, nor that a backup-generation command has no rollback or retention
+consumer. `start`/`reset-failed` routes are state-changing controls, while
+hash/manifest/archive checks are evidence routes; they have different actors
+and failure consequences. No backup entry is therefore a safe deletion or
+consolidation candidate from this snapshot alone.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
