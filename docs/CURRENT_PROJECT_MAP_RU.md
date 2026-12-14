@@ -440,6 +440,45 @@ an exact commit and are a deployment mutation with their own backup, loaded
 identity and rollback gates. They cannot be collapsed into a generic dashboard
 command; no safe `DELETE` or `CONSOLIDATE` candidate is proven.
 
+### Network/package and OTHER REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The final two families complete the snapshot-wide review pass:
+
+```text
+NETWORK_PACKAGE REVIEW                         = 15
+OTHER REVIEW                                   = 44
+```
+
+`NETWORK_PACKAGE` combines network inspection/transfer, package-manager and
+container-related routes. Read-only probes are not equivalent to package or
+container mutations, and a generic network command does not prove a safe
+replacement for an actor- or host-specific route.
+
+`OTHER` contains generic filesystem, process, text, archive and utility
+commands. Several are potentially mutating (`cp`, `mv`, `rm`, `chmod`,
+`chown`, `sed`, `tee`, `mkdir`, `ln`), while the inspection commands have
+different paths and actors. Their broad names are therefore insufficient for
+safe prefix consolidation. Both families produce `DELETE=0` and
+`CONSOLIDATE=0` from this snapshot.
+
+### Snapshot-wide disposition closure — CHECKED HERE 2026-12-14
+
+All 525 entries are now accounted for exactly once:
+
+```text
+KEEP          227
+REVIEW        298
+CONSOLIDATE     0
+DELETE          0
+TOTAL         525
+```
+
+The 298 `REVIEW` entries are retained because their obligation, actor, path,
+release identity, rollback dependency or mutation effect was not proven
+equivalent to another route. This closes the classification pass; it does not
+authorize a new SentinelX mutation. Any future cleanup must start from a
+separate, bounded equivalence proof for a named family.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
