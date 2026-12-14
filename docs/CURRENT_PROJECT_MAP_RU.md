@@ -293,6 +293,40 @@ the current lifecycle/actor/backup safety rails therefore remain intact. The
 maintenance scope. This classification is a read-only audit of the supplied
 snapshot and did not edit SentinelX or execute any newly introduced command.
 
+### Maintenance REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 149 maintenance-family entries split into 11 already proven
+SHA-independent/ACL rails and 138 `REVIEW` entries. The 138 are not a deletion
+queue: their obligations remain tied to release identity, lifecycle state,
+backup/recovery or PostgreSQL safety.
+
+```text
+install                         40
+recover                         22
+rollback                        22
+activate                        18
+deactivate                      18
+apply-canary                     8
+review                           4
+review-backup                    1
+authorize-backup                 1
+start-backup                     1
+cancel-backup                    1
+system_backup_job proof routes   2
+TOTAL REVIEW                   138
+```
+
+No equivalence proof currently exists that would allow removing a whole
+controller generation or replacing lifecycle/backup actions with the five
+SHA-independent rails. In particular, `install`, `activate`, `deactivate` and
+`apply-canary` are distinct from recovery; the backup authorization/start/
+cancel/proof routes are distinct from ordinary system-backup retention; and
+the PostgreSQL ACL route remains an independent administrative obligation.
+Therefore this stage produces **DELETE=0** and **CONSOLIDATE=0** for the 138
+maintenance entries. Any later mutation requires, per entry family, the loaded
+release identity, rollback predecessor, current job references and a
+reversible backup/negative smoke proof.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
