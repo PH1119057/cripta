@@ -2544,3 +2544,58 @@ def test_initial_registry_base_attestation_is_fresh_and_partial(monkeypatch):
     assert len(checks) >= 2
 
 
+
+
+def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch, tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
+        "generation_id": "initial-865-20261214",
+    }).encode()
+    state_root = tmp_path / "state"
+    backup_root = tmp_path / "backup"
+    release_root = tmp_path / "release"
+    for path in (state_root, backup_root, release_root):
+        path.mkdir()
+    lock_path = tmp_path / "release.lock"
+    lock_path.write_bytes(b"lock")
+    layout = {state_root: (0, 0, 0o700)}
+    pinned = []
+    activated = []
+    checks = []
+
+    @contextmanager
+    def pinned_roots(actual_state, actual_backup, *, release_root, layout):
+        pinned.append((actual_state, actual_backup, release_root, layout))
+        yield
+
+    module = SimpleNamespace(_pinned_inventory_roots=pinned_roots)
+    monkeypatch.setattr(host, "_reviewed_request_bytes", lambda *_args: raw)
+    monkeypatch.setattr(host, "_observation_layout", lambda *_args: (release_root, layout))
+    def protected(path, directory=False):
+        return os.stat(path) if Path(path) == lock_path else None
+    monkeypatch.setattr(host, "_protected", protected)
+    monkeypatch.setattr(host, "_load_registry_inventory", lambda *_args: (module, object()))
+    def activate(*args, **kwargs):
+        activated.append((args, kwargs))
+        return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    monkeypatch.setattr(host, "_activate_initial_registry", activate)
+    def source_check():
+        checks.append("source")
+
+    result = host._run_initial_registry_activation(
+        raw, reviewed_main="a" * 40, git_bytes=lambda *_args: b"",
+        source_check=source_check, state_root=state_root, backup_root=backup_root,
+        lock_path=lock_path,
+    )
+    assert result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    assert pinned == [(state_root, backup_root, release_root, layout)]
+    assert len(activated) == 1
+    assert activated[0][1]["generation_id"] == "initial-865-20261214"
+    assert activated[0][1]["request_sha256"] == host._hash(raw)
+    assert len(checks) >= 2
+
+

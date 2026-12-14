@@ -2759,7 +2759,9 @@ def _run_initial_registry_activation(
         module, _stage = _load_registry_inventory(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
         )
-        with module._pinned_inventory_roots(release_root, parent_expectations):
+        with module._pinned_inventory_roots(
+            state_root, backup_root, release_root=release_root, layout=parent_expectations,
+        ):
             result = _activate_initial_registry(
                 reviewed_main, git_bytes, source_check, state_root, backup_root,
                 lock_path, lock_fd, generation_id=generation_id, request_sha256=_hash(raw),
