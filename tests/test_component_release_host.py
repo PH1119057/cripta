@@ -2576,7 +2576,7 @@ def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch
     monkeypatch.setattr(host, "_reviewed_request_bytes", lambda *_args: raw)
     monkeypatch.setattr(host, "_observation_layout", lambda *_args: (release_root, layout))
     def protected(path, directory=False):
-        return os.stat(path) if Path(path) == lock_path else None
+        return Path(path).stat() if Path(path) == lock_path else None
     monkeypatch.setattr(host, "_protected", protected)
     monkeypatch.setattr(host, "_load_registry_inventory", lambda *_args: (module, object()))
     def activate(*args, **kwargs):
