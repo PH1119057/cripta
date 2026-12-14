@@ -242,7 +242,7 @@ def test_v2_recovery_requires_exact_v1_ancestor_and_all_reviewed_bytes():
     with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)
 
-@pytest.mark.parametrize("target_version", [3, 4])
+@pytest.mark.parametrize("target_version", [3, 4, 5])
 def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
     import hashlib
     import json
@@ -255,7 +255,7 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
     constants = {"_JOB_MANAGEMENT_RECOVERY", "_JOB_MANAGEMENT_RECOVERY_FILES",
                  "_JOB_OBSERVER_RECOVERY_FILES", "_JOB_EXIT_SHADOW_RECOVERY_CHANGED",
                  "_JOB_EXIT_SHADOW_RECOVERY_FILES", "_JOB_COHERENCE_RECOVERY_CHANGED",
-                 "_JOB_COHERENCE_RECOVERY_FILES"}
+                 "_JOB_COHERENCE_RECOVERY_FILES", "_JOB_READONLY_RECOVERY_CHANGED"}
     nodes = [
         node for node in module.body
         if (isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names)
@@ -269,6 +269,7 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
     v1, v2 = "e"*40, "f"*40
     v1tree, v2tree = "1"*40, "2"*40
     v3, v3tree = (REMOTE, REMOTE_TREE) if target_version == 3 else ("3"*40, "4"*40)
+    v4, v4tree = (REMOTE, REMOTE_TREE) if target_version == 4 else ("5"*40, "6"*40)
     first, second, third, fourth = (ns[key] for key in (
         "_JOB_MANAGEMENT_RECOVERY_FILES", "_JOB_OBSERVER_RECOVERY_FILES",
         "_JOB_EXIT_SHADOW_RECOVERY_FILES", "_JOB_COHERENCE_RECOVERY_FILES",
@@ -282,9 +283,12 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
          (v1, v1tree)),
         (3, v3, third, "GITHUB_READ_OBSERVER_AND_EXIT_SHADOW_RECOVERY", (v2, v2tree)),
     ]
-    if target_version == 4:
-        generations.append((4, REMOTE, fourth, "OBSERVER_STATUS_CHECKPOINT_COHERENCE_RECOVERY",
+    if target_version >= 4:
+        generations.append((4, v4, fourth, "OBSERVER_STATUS_CHECKPOINT_COHERENCE_RECOVERY",
                             (v3, v3tree)))
+    if target_version == 5:
+        generations.append((5, REMOTE, fourth, "READ_ONLY_OBSERVATION_SNAPSHOT_RECOVERY",
+                            (v4, v4tree)))
     for version, commit, paths, purpose, previous in generations:
         descriptors[commit] = {
             "schema_version": version, "purpose": purpose, "prior_main": TARGET,
@@ -296,14 +300,18 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
              for _, c, paths, _, _ in generations}
     diffs[v2, v3] = ["M\t" + p for p in ns["_JOB_EXIT_SHADOW_RECOVERY_CHANGED"]]
     diffs[v2, v3].append("M\t" + manifest)
-    if target_version == 4:
-        diffs[v3, REMOTE] = ["M\t" + p for p in ns["_JOB_COHERENCE_RECOVERY_CHANGED"]]
-        diffs[v3, REMOTE].append("M\t" + manifest)
+    if target_version >= 4:
+        diffs[v3, v4] = ["M\t" + p for p in ns["_JOB_COHERENCE_RECOVERY_CHANGED"]]
+        diffs[v3, v4].append("M\t" + manifest)
+    if target_version == 5:
+        diffs[v4, REMOTE] = ["M\t" + p for p in ns["_JOB_READONLY_RECOVERY_CHANGED"]]
+        diffs[v4, REMOTE].append("M\t" + manifest)
 
     def git(*args):
         if args[0] == "rev-parse":
             return {TARGET+"^{tree}": TREE, v1+"^{tree}": v1tree, v2+"^{tree}": v2tree,
-                    v3+"^{tree}": v3tree, REMOTE+"^{tree}": REMOTE_TREE}[args[1]]
+                    v3+"^{tree}": v3tree, v4+"^{tree}": v4tree,
+                    REMOTE+"^{tree}": REMOTE_TREE}[args[1]]
         if args[0] == "merge-base":
             return args[1]
         if args[0] == "diff":
@@ -321,7 +329,7 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
     ns.update(_git=git, _component_git_bytes=git_bytes)
     check = ns["_verify_job_management_recovery_delta"]
     check(TARGET, TREE, REMOTE, REMOTE_TREE)
-    predecessor = v2 if target_version == 3 else v3
+    predecessor = v2 if target_version == 3 else v3 if target_version == 4 else v4
     diffs[predecessor, REMOTE].append("M\toperations/infrastructure/component_release_host.py")
     with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)
@@ -343,6 +351,17 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
         with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
             check(TARGET, TREE, REMOTE, REMOTE_TREE)
         diffs[predecessor, REMOTE].append("M\t" + bootstrap)
+    if target_version == 5:
+        changed_file = "operations/infrastructure/component_registry_market_collector.py"
+        good_digest = descriptors[REMOTE]["files"][changed_file]
+        descriptors[REMOTE]["files"][changed_file] = "0"*64
+        with pytest.raises(ns["ControllerError"], match="RECOVERY_BYTES"):
+            check(TARGET, TREE, REMOTE, REMOTE_TREE)
+        descriptors[REMOTE]["files"][changed_file] = good_digest
+        diffs[predecessor, REMOTE].remove("M\t" + changed_file)
+        with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
+            check(TARGET, TREE, REMOTE, REMOTE_TREE)
+        diffs[predecessor, REMOTE].append("M\t" + changed_file)
     descriptors[REMOTE].update(intermediate_main=v1, intermediate_tree=v1tree)
     with pytest.raises(ns["ControllerError"], match="RECOVERY_SOURCE"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)

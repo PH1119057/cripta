@@ -205,6 +205,17 @@ def attest_snapshot(connection, request, *, observed_at):
     return result
 
 
+def _snapshot_observed_at(connection):
+    # A SELECT establishes the repeatable-read snapshot before clock_timestamp
+    # is evaluated. A publication committed after an earlier Python timestamp
+    # but before this snapshot must not be misclassified as future-dated.
+    row = connection.execute("SELECT pg_catalog.clock_timestamp()").fetchone()
+    _need(isinstance(row, tuple) and len(row) == 1
+          and isinstance(row[0], datetime) and row[0].utcoffset() is not None,
+          "SNAPSHOT_CLOCK")
+    return row[0].astimezone(UTC)
+
+
 def serve_snapshot(request):
     import psycopg
     from psycopg import IsolationLevel
@@ -227,7 +238,7 @@ def serve_snapshot(request):
                 connection.isolation_level = IsolationLevel.REPEATABLE_READ
                 connection.read_only = True
                 try:
-                    return attest_snapshot(connection, request, observed_at=datetime.now(UTC))
+                    return attest_snapshot(connection, request, observed_at=_snapshot_observed_at(connection))
                 finally:
                     connection.rollback()
         except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending):
@@ -247,15 +258,19 @@ def _child_refusal(result):
         return "CHILD_REFUSED"
     matched = re.fullmatch(
         r"(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*"
-        r"(?:ObserverPublicationPending|ClosedRefTemporarilyUnavailable|"
+        r"(ObserverPublicationPending|ClosedRefTemporarilyUnavailable|"
         r"ClosedRefStructuralError|EntryPublicationUnavailable|ExitPublicationUnavailable|"
         r"R10ExecutionPublicationUnavailable|DirectedMarketInputBlocked|"
         r"ObserverMarketShadowBlocked|MarketCollectorBlocked): ([A-Z][A-Z0-9_:]{1,90})",
         lines[-1],
     )
-    if matched and matched[1].startswith(("R06_", "R08_", "R10_", "MARKET_SHADOW_",
+    if matched and matched[2].startswith(("R06_", "R08_", "R10_", "MARKET_SHADOW_",
                                           "OBSERVER_MARKET_SHADOW_", "BLOCKED_INPUT_CONTRACT:")):
-        return "CHILD_" + matched[1].replace(":", "_")
+        if matched[1] == "ObserverPublicationPending" and (
+            matched[2] == "R06_PUBLICATION_IDENTITY_OR_AGE_INVALID"
+        ):
+            return "CHILD_R06_PUBLICATION_AGE_PENDING"
+        return "CHILD_" + matched[2].replace(":", "_")
     return "CHILD_REFUSED"
 
 

@@ -1077,9 +1077,19 @@ _JOB_COHERENCE_RECOVERY_FILES = {
 }
 
 
+_JOB_READONLY_RECOVERY_CHANGED = {
+    "operations/infrastructure/cripta-release-controller": "100755",
+    "operations/infrastructure/component_release_job.py": "100644",
+    "operations/infrastructure/component_registry_market_collector.py": "100644",
+    "tests/test_release_controller_component_source_advance.py": "100644",
+    "tests/test_component_release_job.py": "100644",
+    "tests/test_component_registry_market_collector.py": "100644",
+}
+
+
 def _verify_job_management_recovery_delta(
     pinned: str, pinned_tree: str, commit: str, tree: str, *, allow_v2: bool = True,
-    allow_v3: bool = True, allow_v4: bool = True,
+    allow_v3: bool = True, allow_v4: bool = True, allow_v5: bool = True,
 ) -> None:
     """Only an exact reviewed management transport repair may bridge a pin.
 
@@ -1122,6 +1132,10 @@ def _verify_job_management_recovery_delta(
         paths = _JOB_COHERENCE_RECOVERY_FILES
         purpose = "OBSERVER_STATUS_CHECKPOINT_COHERENCE_RECOVERY"
         fields |= {"intermediate_main", "intermediate_tree"}
+    elif version == 5 and allow_v2 and allow_v3 and allow_v4 and allow_v5:
+        paths = _JOB_COHERENCE_RECOVERY_FILES
+        purpose = "READ_ONLY_OBSERVATION_SNAPSHOT_RECOVERY"
+        fields |= {"intermediate_main", "intermediate_tree"}
     else:
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
     if (
@@ -1130,7 +1144,7 @@ def _verify_job_management_recovery_delta(
         or not isinstance(descriptor["files"], dict) or set(descriptor["files"]) != set(paths)
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_DESCRIPTOR")
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, 5):
         middle, middle_tree = descriptor["intermediate_main"], descriptor["intermediate_tree"]
         if (
             not isinstance(middle, str) or not isinstance(middle_tree, str)
@@ -1145,12 +1159,13 @@ def _verify_job_management_recovery_delta(
             raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
         _verify_job_management_recovery_delta(
             pinned, pinned_tree, middle, middle_tree, allow_v2=version >= 3,
-            allow_v3=version == 4, allow_v4=False,
+            allow_v3=version >= 4, allow_v4=version == 5, allow_v5=False,
         )
-        if version in (3, 4):
+        if version in (3, 4, 5):
             relative = _git("diff", "--name-status", "--no-renames", middle, commit).splitlines()
             expected_changes = (_JOB_EXIT_SHADOW_RECOVERY_CHANGED if version == 3
-                                else _JOB_COHERENCE_RECOVERY_CHANGED)
+                                else _JOB_COHERENCE_RECOVERY_CHANGED if version == 4
+                                else _JOB_READONLY_RECOVERY_CHANGED)
             scope = {"M\t" + path for path in expected_changes}
             scope.add("M\t" + _JOB_MANAGEMENT_RECOVERY)
             if len(relative) != len(scope) or set(relative) != scope:
@@ -1574,14 +1589,16 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                     descriptor_sha256=job.digest(descriptor),
                 )
                 execution_source = source_gate
-            elif recovery["schema_version"] in (3, 4):
+            elif recovery["schema_version"] in (3, 4, 5):
                 previous = (recovery["intermediate_main"], recovery["intermediate_tree"])
                 previous_raw = _component_git_bytes(
                     "show", previous[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
                 )
                 bind_recovery = (ledger.bind_observation_execution_recovery
                                  if recovery["schema_version"] == 3
-                                 else ledger.bind_coherence_execution_recovery)
+                                 else ledger.bind_coherence_execution_recovery
+                                 if recovery["schema_version"] == 4
+                                 else ledger.bind_readonly_execution_recovery)
                 bind_recovery(
                     plan, prior=(pinned, pinned_tree), previous=previous,
                     previous_descriptor_sha256=job.digest(previous_raw), execution=source_gate,
