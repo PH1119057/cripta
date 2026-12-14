@@ -694,6 +694,9 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "PostgreSQL REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
     assert "TOTAL REVIEW                                    = 8" in profile
     assert "The snapshot therefore proves no safe" in profile
+    assert "Python REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
+    assert "the presence of `python3` does not imply permission" in profile
+    assert "equivalence is proven from the config snapshot" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 

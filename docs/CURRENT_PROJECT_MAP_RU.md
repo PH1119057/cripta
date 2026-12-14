@@ -368,6 +368,28 @@ query; the runtime and administrative audit routes also cannot be merged
 because their Unix/DB actors differ. The snapshot therefore proves no safe
 `DELETE` or `CONSOLIDATE` candidate in this family.
 
+### Python REVIEW obligation map — CHECKED HERE 2026-12-14
+
+The 34 `PYTHON`-family entries remain `REVIEW`; the interpreter token alone is
+not a safe grouping key. The snapshot contains distinct obligations for:
+
+```text
+generic interpreter / actor probes
+check/apply/rollback migration helpers
+P90 compaction and maintenance helpers
+paper/real preparation and prearm controls
+account/position recovery controls
+release-controller and closure gates
+source/archive verification helpers
+```
+
+These routes differ in Unix actor (`cripta`, `postgres`, `root`), interpreter
+environment, mutation capability and financial/recovery scope. In particular,
+the presence of `python3` does not imply permission to replace a bounded
+runtime or release route with a generic interpreter prefix. No obligation
+equivalence is proven from the config snapshot, so this family yields
+`DELETE=0` and `CONSOLIDATE=0`.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
