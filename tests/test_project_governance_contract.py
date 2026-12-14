@@ -700,6 +700,13 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "Service REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
     assert "TOTAL REVIEW                                  = 20" in profile
     assert "They cannot be safely" in profile
+    assert "SERVICE source-contract audit — CHECKED HERE 2026-12-14" in profile
+    assert "SERVICE_CONTRACT_STATUS=KEEP" in profile
+    assert "SERVICE_SAFE_DELETE_CANDIDATES=0" in profile
+    assert "SERVICE_SAFE_CONSOLIDATE_CANDIDATES=0" in profile
+    assert "SERVICE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE" in profile
+    assert "SERVICE_CONFIG_CHANGED=NO" in profile
+    assert "SERVICE_RUNTIME_DB_PRODUCTION_CHANGED=NO" in profile
     assert "Git REVIEW obligation map — CHECKED HERE 2026-12-14" in profile
     assert "TOTAL REVIEW                                  = 7" in profile
     assert "These obligations are not" in profile

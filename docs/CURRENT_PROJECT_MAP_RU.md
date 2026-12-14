@@ -408,6 +408,45 @@ their own single-writer and loaded-identity obligations. They cannot be safely
 represented by one generic `systemctl`/`journalctl` prefix, so this family
 produces no proven `DELETE` or `CONSOLIDATE` candidate.
 
+### SERVICE source-contract audit — CHECKED HERE 2026-12-14
+
+The source and unit files were read through the existing read-only source
+route. They confirm that the 20 entries are not interchangeable aliases:
+
+* `cripta-disk-reclaim.service` is a manual-only, root-owned, one-shot repair
+  unit with an execution fence, protected write paths and a bounded timeout.
+* `cripta-disk-reclaim-pg-diagnostics.service` is a separate read-only
+  PostgreSQL diagnostic unit running as `postgres`, with its own credentials,
+  timer, execution fence and actor contract. Its binding explicitly declares
+  `no write executor`.
+* The release controller is a root-owned single-writer boundary with loaded
+  identity, protected source/runtime/release paths and a six-hour bound; its
+  static tests cover controller identity, installer separation and the
+  source-sync transition.
+* `cripta-source-sync.service` is a distinct `cripta`-owned fast-forward
+  source-checkout route. It cannot be substituted by a release-controller
+  start or by a generic service prefix.
+
+The maintenance unit status tool is not evidence that these exact routes are
+interchangeable: the maintenance services are governed by their allowlisted
+command strings and their source-level contracts. A short journal tail can
+prove only the observed tail, not historical invocation frequency; no trusted
+bounded invocation ledger was available here.
+
+```text
+SERVICE_CONTRACT_STATUS=KEEP
+SERVICE_SAFE_DELETE_CANDIDATES=0
+SERVICE_SAFE_CONSOLIDATE_CANDIDATES=0
+SERVICE_INVOCATION_FREQUENCY=NOT_CHECKED_HERE
+SERVICE_CONFIG_CHANGED=NO
+SERVICE_RUNTIME_DB_PRODUCTION_CHANGED=NO
+```
+
+This closes the SERVICE read-only pass. Any future reduction requires a
+trusted invocation/job manifest plus a capability-preserving replacement
+matrix for the exact unit, actor and effect. No SentinelX configuration,
+service state, runtime, database or production data was changed by this pass.
+
 ### Git REVIEW obligation map — CHECKED HERE 2026-12-14
 
 The seven `GIT`-family entries remain `REVIEW`:
