@@ -719,6 +719,11 @@ def test_map_does_not_present_historical_sentinel_commands_as_current() -> None:
     assert "POSTGRES_INVOCATION_FREQUENCY=NOT_CHECKED_HERE" in profile
     assert "POSTGRES_SAFE_DELETE_CANDIDATES=0" in profile
     assert "all eight remain `REVIEW`" in profile
+    assert "Backup REVIEW bounded audit — CHECKED HERE 2026-12-14" in profile
+    assert "BACKUP_STALE_DATED_PATH_ENTRIES=20" in profile
+    assert "BACKUP_STALE_PATHS_CONFIRMED=YES" in profile
+    assert "BACKUP_DELETE_AUTHORIZATION=NO" in profile
+    assert "BACKUP_CONSOLIDATE_AUTHORIZATION=NO" in profile
     assert "Этот MAP не хранит reusable literal commands" in profile
     assert "runtime audit, admin/schema audit и\nmigration — разные routes" in profile
 

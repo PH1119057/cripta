@@ -554,6 +554,48 @@ PostgreSQL/auth/service audit history (or a bounded job manifest) covering the
 retention and rollback horizon. Only then can a per-entry capability matrix be
 completed. Until that evidence exists, all eight remain `REVIEW`.
 
+### Backup REVIEW bounded audit — CHECKED HERE 2026-12-14
+
+The existing exact backup-path inventory was checked through already allowed
+read-only routes. The live root `/data/cripta/backups/system` currently contains
+the two canonical dated generations `20261209T181854Z` and
+`20261210T032035Z`, plus candidate/heap-proof evidence directories; the
+release-backup archive remains populated and is independently inventoried.
+
+Twenty `BACKUP` entries in the supplied snapshot point to dated paths that are
+absent from the live root:
+
+```text
+BACKUP_STALE_DATED_PATH_ENTRIES=20
+BACKUP_STALE_PATHS_CONFIRMED=YES
+BACKUP_SOURCE_LITERAL_REFERENCES=NONE_FOUND
+```
+
+This is a real stale-path finding, not proof that the entries can already be
+deleted. The current source contract is dynamic: `system_backup_job.py` requires
+exactly two canonical generations, root-owned sealed files, an execution guard,
+timer-window checks, and independently recorded restore proofs. The backup
+service is root-owned and the timer/recovery controls remain separate. The
+older `sha256sum`/`cat`/`tar -tzf`/`du`/`ls` commands are historical evidence
+routes and are not the same capability as the sealed `review-backup` contract.
+
+The source checkout contains no literal references to the twenty old dated
+paths, but no bounded historical invocation ledger or rollback manifest was
+available to prove that an owner still relies on those exact forensic commands.
+Therefore the disposition is deliberately intermediate:
+
+```text
+BACKUP_STALE_PATH_DISPOSITION=REVIEW_CANDIDATE
+BACKUP_DELETE_AUTHORIZATION=NO
+BACKUP_CONSOLIDATE_AUTHORIZATION=NO
+```
+
+To promote these 20 entries to `DELETE`, the sealed backup review route must be
+shown to cover the same artifact/hash/archive evidence and the historical
+rollback horizon must be closed. Until that equivalence proof exists, the
+entries remain in `REVIEW`; no SentinelX configuration or backup data was
+changed by this audit.
+
 ### Current writable roots relevant to CRIPTA jobs/reports
 
 ```text
