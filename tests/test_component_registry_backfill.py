@@ -1459,7 +1459,9 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
     preparations = {forward_raw: forward_prepared, rollback_raw: rollback_prepared}
     monkeypatch.setattr(stage, "_selected_successor_preparation",
                         Mock(side_effect=lambda raw, **kw: ({}, preparations[raw])))
-    monkeypatch.setattr(stage, "_successor_request", Mock(side_effect=plans.__getitem__))
+    monkeypatch.setattr(stage, "_successor_request", Mock(
+        side_effect=lambda raw, **_kwargs: plans[raw],
+    ))
     monkeypatch.setattr(backfill, "_protected_read", lambda path, *a, **kw: path.read_bytes())
     monkeypatch.setattr(backfill, "_inventory_history_paths",
                         lambda root, pattern: sorted(root.glob(pattern)))
