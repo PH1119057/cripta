@@ -332,6 +332,17 @@ def test_recovery_requires_exact_predecessor_and_relative_scope(target_version):
     with pytest.raises(ns["ControllerError"], match="RECOVERY_BYTES"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)
     descriptors[REMOTE]["files"][changed_file] = good_digest
+    if target_version == 4:
+        bootstrap = "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt"
+        bootstrap_digest = descriptors[REMOTE]["files"][bootstrap]
+        descriptors[REMOTE]["files"][bootstrap] = "0"*64
+        with pytest.raises(ns["ControllerError"], match="RECOVERY_BYTES"):
+            check(TARGET, TREE, REMOTE, REMOTE_TREE)
+        descriptors[REMOTE]["files"][bootstrap] = bootstrap_digest
+        diffs[predecessor, REMOTE].remove("M\t" + bootstrap)
+        with pytest.raises(ns["ControllerError"], match="RECOVERY_SCOPE"):
+            check(TARGET, TREE, REMOTE, REMOTE_TREE)
+        diffs[predecessor, REMOTE].append("M\t" + bootstrap)
     descriptors[REMOTE].update(intermediate_main=v1, intermediate_tree=v1tree)
     with pytest.raises(ns["ControllerError"], match="RECOVERY_SOURCE"):
         check(TARGET, TREE, REMOTE, REMOTE_TREE)

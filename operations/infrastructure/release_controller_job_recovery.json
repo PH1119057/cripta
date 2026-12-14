@@ -6,13 +6,13 @@
   "intermediate_main": "db3422eb564c0d4098e07e646a7bce1ef2821d8c",
   "intermediate_tree": "84a966988aff22d0b1c9274caec6fa490b069e64",
   "files": {
-    "operations/infrastructure/cripta-release-controller": "d9a9e663e327e27593f8d98506745f7848da2fb5d942d557ed474a3ff16034f8",
+    "operations/infrastructure/cripta-release-controller": "9ade3e9dcebb627acd50f678b5bc9ef3c8e2705b35064162a56369577a7124bc",
     "operations/infrastructure/component_release_job.py": "8659e7182284da8dab4898c5fc108c2f95e55fe4d0b492d6360fc258a7d8c0dc",
     "operations/infrastructure/component_release_host.py": "eca96ebebbc2c14de6a1bc2fa5ce6e44445ae2f3c05c22e7769d9ce2dd20fe93",
     "operations/infrastructure/component_registry_backfill.py": "e1703393519a05a262a6ce2cf8526bb22f260815867b51a08ffe510170206c03",
     "operations/infrastructure/component_registry_private_proof_collector.py": "6458f096b963ad907b53a1e35c7f512514e04be455948b8f67643965ded64872",
     "operations/infrastructure/component_dependency_observer.py": "56a52cb5a2f685cfb35c3539528f072f2bfa8bbd91709304aa4a5d2b02275a8f",
-    "tests/test_release_controller_component_source_advance.py": "815205ffb43594669683fddf3444f2bd22c4ddcd59f2756858249e99f9aecaf9",
+    "tests/test_release_controller_component_source_advance.py": "ba7043fa432dddc8b277339e03c6a561825a018a195d561cf5b2ae7a56a93fc4",
     "tests/test_component_release_job.py": "7eb4abc04ab26021a0f6fc68d09aff571c36cdaae2b0b20c930ecce8c5f62722",
     "tests/test_component_release_host.py": "4df680c748dc3e321bd8931dbd463b70823facffaf07b797e2727bd09270731a",
     "tests/test_component_registry_backfill.py": "a69e67013685908c76dd5cfbf2a5d32c9d31c949ddcadabbb32abac518e5e6d9",
@@ -22,6 +22,8 @@
     "operations/infrastructure/component_registry_market_collector.py": "451036ec15b2b847c218f9994d1651132731f9f4e46ed73177be44c17ea6acd5",
     "tests/test_component_registry_private_proof_shadow.py": "00b5a319ebe9a5c6f3b9721ff07121d667ebd2825b226ce415de732617fb01fd",
     "tests/test_component_registry_market_collector.py": "37938fa3e0d6157f35f6a33a8070be34591ba383d5d7b888b6723146dba120de",
-    "tests/test_component_dependency_observer.py": "2c40ee85b62bd35809aed1deeba989542b624ad1bc248b6a3fcb75c450516ced"
+    "tests/test_component_dependency_observer.py": "2c40ee85b62bd35809aed1deeba989542b624ad1bc248b6a3fcb75c450516ced",
+    "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt": "ad51ef47016faa97887177ea9fd59d5b3bc477f9dbe4655ae1f99495445ceb1f",
+    "tests/test_project_governance_contract.py": "692c48fb56a20eaab81a78115c86b25c26dbee62bdcbd606ccbc3ded06743dfc"
   }
 }

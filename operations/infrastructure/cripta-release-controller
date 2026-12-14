@@ -1066,6 +1066,10 @@ _JOB_COHERENCE_RECOVERY_CHANGED = {
     "tests/test_release_controller_component_source_advance.py": "100644",
     "tests/test_component_release_job.py": "100644",
     "tests/test_component_dependency_observer.py": "100644",
+    # Independently reviewed non-runtime bootstrap evidence co-published on
+    # main during V4 review. Bind exact blobs; no general docs/path exemption.
+    "operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt": "100644",
+    "tests/test_project_governance_contract.py": "100644",
 }
 _JOB_COHERENCE_RECOVERY_FILES = {
     **_JOB_EXIT_SHADOW_RECOVERY_FILES,
