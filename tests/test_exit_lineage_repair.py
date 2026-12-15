@@ -32,3 +32,21 @@ def test_exit_lineage_repair_rewrites_only_exact_request():
         assert repaired["prior_successor_main"] == "8" * 40
         assert repaired["prior_successor_request_sha256"] == "9" * 64
     assert stage._successor_request(raw)["prior_manifest_sha256"] == "d" * 64
+
+
+def test_host_reuse_propagates_lineage_repair_to_dynamic_stage():
+    import component_dependency_prepare as stage
+
+    repair = {
+        "raw_sha256": "a" * 64,
+        "baseline_commit": "b" * 40,
+        "requested_prior_manifest_sha256": "c" * 64,
+        "verified_prior_manifest_sha256": "d" * 64,
+        "verified_prior_successor_main": "e" * 40,
+        "verified_prior_successor_request_sha256": "f" * 64,
+    }
+    assert stage._EXIT_LINEAGE_REPAIR.get() is None
+    with host._pinned_stage_exit_lineage_repair(stage, repair):
+        assert stage._EXIT_LINEAGE_REPAIR.get() is not None
+        assert stage._EXIT_LINEAGE_REPAIR.get()[3] == "d" * 64
+    assert stage._EXIT_LINEAGE_REPAIR.get() is None

@@ -2422,6 +2422,24 @@ def _job_exit_lineage_repair(
         _JOB_EXIT_LINEAGE_REPAIR.reset(token)
 
 
+@contextmanager
+def _pinned_stage_exit_lineage_repair(
+    stage: Any, repair: dict[str, str] | None,
+) -> Iterator[None]:
+    """Propagate a host job's repair into the loaded dependency adapter.
+
+    Registry reuse loads the dependency adapter dynamically.  Keeping the
+    host-level repair context alone lets the adapter rebuild the candidate
+    correctly while reconstructing the prepared receipt from the stale
+    request pin.  The adapter must see the same exact repair for both paths.
+    """
+    if repair is None:
+        yield
+        return
+    with stage._pinned_exit_lineage_repair(**repair):
+        yield
+
+
 def _activation_exit_lineage_repair(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
 ) -> dict[str, str] | None:
@@ -2572,18 +2590,19 @@ def run_job_reuse_preparation(
                             lock_path=lock_path, lock_fd=fd, observation_only=True,
                         )
                     inventory = collect()
-                    artifact = module.prepared_registry_artifact(
-                        stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
-                        git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
-                    )
-                    if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
-                        module.verify_preinitial_prepared_prior(
-                            stage, artifact, inventory, selection=selection, prepared=raw,
-                            reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
-                            backup_root=backup_root,
+                    with _pinned_stage_exit_lineage_repair(stage, repair):
+                        artifact = module.prepared_registry_artifact(
+                            stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
+                            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
                         )
-                    else:
-                        module.verify_prepared_registry_prior(artifact, inventory)
+                        if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
+                            module.verify_preinitial_prepared_prior(
+                                stage, artifact, inventory, selection=selection, prepared=raw,
+                                reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+                                backup_root=backup_root,
+                            )
+                        else:
+                            module.verify_prepared_registry_prior(artifact, inventory)
                     _need(artifact.receipt_digest == key
                           and module.inventory_digest(collect()) == module.inventory_digest(inventory)
                           and anchor.read(path, 4096, expected=info) == data,
