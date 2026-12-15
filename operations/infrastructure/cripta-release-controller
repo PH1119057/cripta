@@ -1493,7 +1493,8 @@ def _load_reviewed_job(target: str, target_tree: str) -> Any:
 
 def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                      *, target: str, target_tree: str, reconcile: bool = False,
-                     source_gate: tuple[str, str] | None = None) -> None:
+                     source_gate: tuple[str, str] | None = None,
+                     reconcile_reviewed_main: str | None = None) -> None:
     """One isolated fixed management closure per step.
 
     The parent owns the authenticated job fence; adapters own the existing
@@ -1514,7 +1515,9 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
         if reconcile:
             if state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
-            raw = ledger.unresolved_claim(plan, reviewed_main=target).raw
+            raw = ledger.unresolved_claim(
+                plan, reviewed_main=reconcile_reviewed_main or target,
+            ).raw
         else:
             if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
@@ -1699,11 +1702,18 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
             else:
                 raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
         if state == "OUTCOME_UNPROVEN":
-            claim = ledger.unresolved_claim(plan, reviewed_main=execution_source[0])
+            reconcile_reviewed_main = (
+                pinned[0]
+                if intent.purpose == "PREPARE_COMPONENTS"
+                and source_gate != (pinned, pinned_tree)
+                else execution_source[0]
+            )
+            claim = ledger.unresolved_claim(plan, reviewed_main=reconcile_reviewed_main)
             job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
             _job_step_worker(job, plan, ledger, claim.ordinal, plan.steps[claim.ordinal],
                              target=execution_source[0], target_tree=execution_source[1],
-                             reconcile=True, source_gate=source_gate)
+                             reconcile=True, source_gate=source_gate,
+                             reconcile_reviewed_main=reconcile_reviewed_main)
             state, updated = ledger.snapshot(plan)
             if (len(updated) != len(records) or updated[:-1] != records[:-1]
                     or updated[-1].state not in ("ACCEPTED", "ROLLED_BACK", "OBSERVED", "PREPARED")
