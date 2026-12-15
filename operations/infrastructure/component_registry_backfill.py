@@ -1897,15 +1897,15 @@ def exit_successor_selection(
         prepared, allow_legacy_exit_preinitial=observation_only,
     )
     if historical_successor:
-        # A repeated successor records the current baseline in its plan, but
-        # its journal source is the immutable historical successor commit. The
-        # two identities must not be collapsed: the baseline is the predecessor
-        # pin, while the journal source is the selected historical artifact.
+        # A historical successor journal describes the predecessor release.
+        # Its source is the current baseline selected by the next successor;
+        # the journal's own baseline is one generation older and must not be
+        # confused with that current predecessor pin.
         checks = (
             ("COMPONENT", plan.get("component") == "EXIT"),
-            ("BASELINE", plan.get("baseline_commit") == expected[0]),
+            ("PREDECESSOR_SOURCE", plan.get("source_commit") == expected[0]),
             ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
-            ("HISTORICAL_SOURCE", plan.get("source_commit") != expected[0]),
+            ("HISTORICAL_SOURCE", plan.get("source_commit") != plan.get("baseline_commit")),
             ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
             ("JOURNAL_SOURCE", last.get("source_commit") == plan.get("source_commit")),
             ("JOURNAL_DEPENDENCY", last.get("dependency_digest") == plan.get("dependency_digest")),

@@ -1753,19 +1753,19 @@ def test_preinitial_prior_requires_real_same_release_observer_reattestation(monk
 def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_path):
     from types import SimpleNamespace
 
-    baseline, source, dependency, main = "b" * 40, "c" * 40, "d" * 64, "f" * 40
+    baseline, historical_baseline, dependency, main = "b" * 40, "a" * 40, "d" * 64, "f" * 40
     prepared = backfill._canonical({
         "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
     })
     raw = backfill._canonical({"schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR"})
     key = backfill.digest(raw)
     plan = {
-        "component": "EXIT", "baseline_commit": baseline, "source_commit": source,
+        "component": "EXIT", "baseline_commit": historical_baseline, "source_commit": baseline,
         "dependency_digest": dependency,
     }
     process = {
         "pid": 11, "n_restarts": 0, "pid_start_ticks": "123",
-        "loaded_exit_component_commit": source,
+        "loaded_exit_component_commit": baseline,
         "expected_dependency_digest": dependency,
     }
     evidence = {
@@ -1786,7 +1786,7 @@ def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_pat
     )]
     rows.append({
         "phase": "COMPONENT_RUNTIME_ACCEPTED", "at": at,
-        "source_commit": source, "dependency_digest": dependency,
+        "source_commit": baseline, "dependency_digest": dependency,
         "neighbors_unchanged": True, "trading_effect": "NONE", "evidence": evidence,
     })
     stage = SimpleNamespace(
