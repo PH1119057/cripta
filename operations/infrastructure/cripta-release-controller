@@ -1257,7 +1257,11 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
             pinned, pinned_tree, commit, tree, current, current_tree,
         )
         recovered_to_current = True
-    elif _git("merge-base", commit, pinned) == commit and commit != pinned:
+    elif (
+        commit != pinned
+        and _git("merge-base", pinned, commit) == pinned
+        and _git("merge-base", commit, current) == commit
+    ):
         # A sealed management generation can legitimately be the reviewed
         # preparation ancestor of the merged PR that is now current main.
         # The old direction (pinned -> sealed generation) rejected this exact
