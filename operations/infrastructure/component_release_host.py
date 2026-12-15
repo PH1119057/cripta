@@ -2243,6 +2243,37 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
+def _require_missing_preparation_recovery_scope(raw: bytes) -> None:
+    """Allow one exact recovery only when no successor can already exist.
+
+    The durable claim is still an unresolved intent.  Reusing its actuator is
+    safe only for the narrowly typed EXIT preparation request when the target
+    release directory is absent and the pinned predecessor manifest is exact.
+    A present target, symlink, or predecessor drift remains fail-closed.
+    """
+    request = json.loads(raw)
+    _need(
+        isinstance(request, dict)
+        and request.get("schema_version") == 6
+        and request.get("operation") == "PREPARE_SEALED_SUCCESSOR"
+        and request.get("component") == "EXIT"
+        and isinstance(request.get("source_commit"), str)
+        and isinstance(request.get("baseline_commit"), str)
+        and isinstance(request.get("prior_manifest_sha256"), str),
+        "JOB_PREPARATION_MISSING_RECEIPT_SCOPE",
+    )
+    releases = Path("/srv/cripta/components/exit/releases")
+    target = releases / request["source_commit"]
+    _need(not os.path.lexists(target), "JOB_PREPARATION_TARGET_ALREADY_PRESENT")
+    prior = releases / request["baseline_commit"]
+    _protected(prior, directory=True)
+    manifest = prior / "EXIT_COMPONENT_PREPARED.json"
+    info = _protected(manifest)
+    _need(0 < info.st_size <= 1024 * 1024
+          and _hash(manifest.read_bytes()) == request["prior_manifest_sha256"],
+          "JOB_PREPARATION_PRIOR_MANIFEST_DRIFT")
+
+
 def run_job_reuse_preparation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -2280,8 +2311,38 @@ def run_job_reuse_preparation(
           "JOB_PREPARATION_PUBLICATION")
     git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
     publication = item.publication if raw == published else reviewed_main
-    release_root, layout = _observation_layout(state_root, backup_root)
     path = state_root / ("successor-" + _hash(raw) + ".json")
+    if reconcile and reconcile_exact_identity and not os.path.lexists(path):
+        _require_missing_preparation_recovery_scope(raw)
+        receipts: list[str] = []
+
+        def capture(recovered_path: Path, request: bytes, expected: bytes) -> None:
+            _need(not receipts and request == raw, "JOB_PREPARATION_SCOPE")
+            stored = _read_job_preparation(
+                recovered_path, state_root=state_root, raw=raw, expected=expected,
+            )
+            receipts.append(_job_preparation_outcome(raw, stored))
+
+        token = _JOB_PREPARATION_RECEIPT.set(capture)
+        publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
+        try:
+            with _pinned_request_history(ledger.historical_request):
+                result = run_component_release(
+                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, state_root=state_root, backup_root=backup_root,
+                    lock_path=lock_path,
+                )
+        finally:
+            _JOB_PREPARATION_PUBLICATION.reset(publication_token)
+            _JOB_PREPARATION_RECEIPT.reset(token)
+        _need(result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+              and len(receipts) == 1, "JOB_PREPARATION_OUTCOME_UNPROVEN")
+        source_check()
+        return ledger.finish(
+            plan, claim, adapter_result=result, receipt_sha256=receipts[0],
+            protected_receipt_verified=True,
+        )
+    release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
     _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
