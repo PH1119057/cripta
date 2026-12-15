@@ -1185,6 +1185,26 @@ def _verify_job_management_recovery_delta(
             raise ControllerError("JOB_MANAGEMENT_RECOVERY_BYTES")
 
 
+def _verify_preparation_ancestor(
+    pinned: str, pinned_tree: str, preparation: str,
+    current: str, current_tree: str, merged_pr_head: str,
+) -> None:
+    """Accept a sealed preparation only beneath one verified merged PR."""
+    if (
+        not all(SHA.fullmatch(value) for value in (
+            pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+        ))
+        or pinned == preparation
+        or _git("rev-parse", pinned + "^{tree}") != pinned_tree
+        or _git("rev-parse", current + "^{tree}") != current_tree
+        or _git("merge-base", pinned, current) != pinned
+        or _git("merge-base", preparation, current) != preparation
+        or _git("merge-base", merged_pr_head, current) != merged_pr_head
+        or _git("merge-base", preparation, merged_pr_head) != preparation
+    ):
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+
+
 def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[str, str]:
     """Anchor the bridge to the installed sealed generation and reviewed Git tree."""
     marker = RELEASE_STATE / "MANAGEMENT_CONTROLLER_DEPLOY.json"
@@ -1217,11 +1237,48 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         or stat.S_IMODE(info.st_mode) != 0o755
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_INSTALLED")
-    _verify_job_management_recovery_delta(pinned, pinned_tree, commit, tree)
+    recovered_to_current = False
+    if _git("merge-base", commit, pinned) == commit and commit != pinned:
+        # A sealed management generation can legitimately be the reviewed
+        # preparation ancestor of the merged PR that is now current main.
+        # The old direction (pinned -> sealed generation) rejected this exact
+        # recovery case even though the installed bytes were already sealed.
+        # Promote only the source identity after independently re-attesting
+        # the merged PR, all required checks and main-quality evidence.
+        sealed_publication = published_release_evidence(commit)
+        if (
+            sealed_publication.publication_commit != commit
+            or sealed_publication.publication_tree != tree
+            or sealed_publication.merged_pr_head != proof.get("reviewed_head")
+            or sealed_publication.required_checks.get("scope") != "success"
+            or sealed_publication.required_checks.get("quality") != "success"
+            or any(value != "success" for value in sealed_publication.required_checks.values())
+            or sealed_publication.main_quality_run_id <= 0
+        ):
+            raise ControllerError("JOB_MANAGEMENT_RECOVERY_REVIEW")
+        current, current_tree = current_main()
+        publication = published_release_evidence(current)
+        if (
+            publication.publication_commit != current
+            or publication.publication_tree != current_tree
+            or publication.required_checks.get("scope") != "success"
+            or publication.required_checks.get("quality") != "success"
+            or any(value != "success" for value in publication.required_checks.values())
+            or publication.main_quality_run_id <= 0
+        ):
+            raise ControllerError("JOB_MANAGEMENT_RECOVERY_REVIEW")
+        _verify_preparation_ancestor(
+            pinned, pinned_tree, commit, current, current_tree,
+            publication.merged_pr_head,
+        )
+        commit, tree = current, current_tree
+        recovered_to_current = True
+    else:
+        _verify_job_management_recovery_delta(pinned, pinned_tree, commit, tree)
     publication = published_release_evidence(commit)
     if (
         publication.publication_commit != commit or publication.publication_tree != tree
-        or publication.merged_pr_head != proof.get("reviewed_head")
+        or (not recovered_to_current and publication.merged_pr_head != proof.get("reviewed_head"))
         or publication.required_checks.get("scope") != "success"
         or publication.required_checks.get("quality") != "success"
         or any(x != "success" for x in publication.required_checks.values())
