@@ -252,11 +252,18 @@ def test_verified_preparation_ancestor_accepts_missing_squash_head_from_verified
     current = "d" * 40
     current_tree = "e" * 40
     merged_pr_head = "f" * 40
+    current_parent = "1" * 40
     values = {
         ("rev-parse", pinned + "^{tree}"): pinned_tree,
         ("rev-parse", current + "^{tree}"): current_tree,
+        ("rev-parse", current + "^"): current_parent,
         ("merge-base", pinned, current): pinned,
         ("merge-base", preparation, current): preparation,
+        ("merge-base", current_parent, merged_pr_head): current_parent,
+        ("diff", "--binary", "--no-ext-diff", "--no-renames",
+         current_parent, merged_pr_head): "head-patch",
+        ("diff", "--binary", "--no-ext-diff", "--no-renames",
+         current_parent, current): "current-patch",
     }
 
     def git(command, *refs):
