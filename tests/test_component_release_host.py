@@ -2548,10 +2548,11 @@ def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkey
 
 
 def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeypatch):
-    import component_release_job
     from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import Mock
+
+    import component_release_job
 
     raw = b"exact EXIT preparation request"
     artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
