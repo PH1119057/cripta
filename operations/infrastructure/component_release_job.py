@@ -348,7 +348,7 @@ def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArti
         item = catalogue.get(ref)
         require(isinstance(item, PublishedArtifact), "RELEASE_ARTIFACT_NOT_PUBLISHED")
         assert item is not None
-        require(ref == item.reference and item.component in registered_components,
+        require(ref in item.references and item.component in registered_components,
                 "RELEASE_ARTIFACT_SCOPE")
         selected.append(item)
     owners = tuple(item.component for item in selected)
