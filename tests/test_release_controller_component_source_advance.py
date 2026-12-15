@@ -152,14 +152,13 @@ def test_verified_preparation_ancestor_accepts_only_merged_pr_lineage():
         ("merge-base", pinned, current): pinned,
         ("merge-base", preparation, current): preparation,
         ("merge-base", merged_pr_head, current): merged_pr_head,
-        ("merge-base", preparation, merged_pr_head): preparation,
     }
     ns["_git"] = lambda command, *refs: values[(command, *refs)]
     ns["_verify_preparation_ancestor"](
         pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
     )
 
-    values[("merge-base", preparation, merged_pr_head)] = "0" * 40
+    values[("merge-base", preparation, current)] = "0" * 40
     with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_SOURCE"):
         ns["_verify_preparation_ancestor"](
             pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,

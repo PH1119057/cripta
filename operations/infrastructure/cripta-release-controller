@@ -1189,7 +1189,13 @@ def _verify_preparation_ancestor(
     pinned: str, pinned_tree: str, preparation: str,
     current: str, current_tree: str, merged_pr_head: str,
 ) -> None:
-    """Accept a sealed preparation only beneath one verified merged PR."""
+    """Accept a sealed preparation only beneath one verified current main.
+
+    The merged PR head may have been branched from the preparation commit
+    before that preparation was merged into main.  Current main is therefore
+    the authority for the sealed preparation ancestry; requiring the sealed
+    merge commit to be an ancestor of the PR head rejects valid merge graphs.
+    """
     if (
         not all(SHA.fullmatch(value) for value in (
             pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
@@ -1200,7 +1206,6 @@ def _verify_preparation_ancestor(
         or _git("merge-base", pinned, current) != pinned
         or _git("merge-base", preparation, current) != preparation
         or _git("merge-base", merged_pr_head, current) != merged_pr_head
-        or _git("merge-base", preparation, merged_pr_head) != preparation
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
 
