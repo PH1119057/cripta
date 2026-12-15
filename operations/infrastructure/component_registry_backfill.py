@@ -1867,6 +1867,24 @@ def _historical_predecessor_bridge(
     """
     if state_root is None:
         return None
+    requested_plan = None
+    requested_path = state_root / ("exit-successor-" + key + ".jsonl")
+    try:
+        requested_body = _protected_read(requested_path, 1024 * 1024)
+        requested_rows = [json.loads(line) for line in requested_body.splitlines()]
+        requested_first = requested_rows[0]
+        requested_raw = _reviewed_request_bytes(
+            requested_first["reviewed_main"], key, git_bytes,
+        )
+        _, requested_prepared = stage._selected_successor_preparation(
+            requested_raw, reviewed_main=requested_first["reviewed_main"],
+            git_bytes=git_bytes, allow_legacy_exit_preinitial=True,
+        )
+        requested_plan = stage._successor_request(
+            requested_prepared, allow_legacy_exit_preinitial=True,
+        )
+    except (BackfillBlocked, KeyError, TypeError, ValueError, IndexError, OSError):
+        requested_plan = None
     bridges = []
     for path in _inventory_history_paths(state_root, "exit-successor-*.jsonl"):
         bridge_key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
@@ -1894,7 +1912,7 @@ def _historical_predecessor_bridge(
             )
         except (BackfillBlocked, KeyError, TypeError, ValueError):
             continue
-        if (
+        historical_shape = (
             bridge_plan.get("component") == "EXIT"
             and bridge_plan.get("dependency_digest") == expected[1]
             and bridge_plan.get("prior_successor_request_sha256") == key
@@ -1903,6 +1921,20 @@ def _historical_predecessor_bridge(
                 bridge_plan.get("source_commit") == expected[0]
                 or bridge_plan.get("baseline_commit") == expected[0]
             )
+        )
+        physical_predecessor_shape = (
+            bridge_plan.get("component") == "EXIT"
+            and bridge_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("prior_successor_request_sha256") == key
+            and bridge_plan.get("source_commit") == plan.get("baseline_commit")
+            and bridge_plan.get("source_commit") == expected[0]
+            and requested_plan is not None
+            and requested_plan.get("component") == "EXIT"
+            and requested_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("baseline_commit") == requested_plan.get("source_commit")
+        )
+        if (
+            (historical_shape or physical_predecessor_shape)
             and terminal.get("source_commit") == bridge_plan.get("source_commit")
             and terminal.get("dependency_digest") == expected[1]
             and terminal.get("neighbors_unchanged") is True
