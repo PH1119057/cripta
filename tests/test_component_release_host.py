@@ -2571,7 +2571,7 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
     monkeypatch.setattr(host, "_job_exit_lineage_repair", lambda _: nullcontext())
     monkeypatch.setattr(host, "_pinned_request_history", lambda _: nullcontext())
     monkeypatch.setattr(host, "_read_job_preparation", lambda *_a, **_kw: b"sealed receipt")
-    monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_: "r" * 64)
+    monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_a, **_kw: "r" * 64)
 
     def actuator(*_args, **_kwargs):
         callback = host._JOB_PREPARATION_RECEIPT.get()
