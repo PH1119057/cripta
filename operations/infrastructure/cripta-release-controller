@@ -63,6 +63,7 @@ USED_ROOT = CONTROLLER_STATE / "used"
 AUDIT_PATH = CONTROLLER_STATE / "audit.jsonl"
 INSTALLER_LOCK = Path("/run/lock/cripta-install-verified-release.lock")
 SERVICE = "cripta-release-controller.service"
+COMPONENT_RECOVERY_PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS"})
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 BACKUP_NAME = re.compile(r"^20\d{6}_\d{6}_[0-9a-f]{40}_to_[0-9a-f]{40}$")
@@ -1729,10 +1730,10 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                         descriptor_sha256=job.digest(descriptor),
                     )
                     execution_source = source_gate
-            elif intent.purpose == "PREPARE_COMPONENTS":
+            elif intent.purpose in COMPONENT_RECOVERY_PURPOSES:
                 # Component jobs use the separately verified current source
                 # identity; the legacy read-only recovery tables do not describe
-                # component preparation and must not be populated for it.
+                # component execution and must not be populated for it.
                 execution_source = source_gate
             else:
                 raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
@@ -1740,7 +1741,7 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
             # A component claim is durable evidence tied to admission's exact
             # reviewed_main. Recovery may use a newer verified controller
             # source, but it must never relabel that retained intent.
-            reconcile_exact_identity = intent.purpose == "PREPARE_COMPONENTS"
+            reconcile_exact_identity = intent.purpose in COMPONENT_RECOVERY_PURPOSES
             reconcile_reviewed_main = None if reconcile_exact_identity else execution_source[0]
             claim = (
                 ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
