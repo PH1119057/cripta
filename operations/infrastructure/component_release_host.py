@@ -2327,11 +2327,16 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
 
 
 @contextmanager
-def _job_exit_lineage_repair(repair: dict[str, str] | None) -> Iterator[None]:
+def _job_exit_lineage_repair(
+    repair: dict[str, str] | None, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], state_root: Path,
+) -> Iterator[None]:
     if repair is None:
         yield
         return
     stage = sys.modules.get("component_dependency_prepare")
+    if stage is None:
+        stage = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
     _need(stage is not None, "JOB_PREPARATION_LINEAGE_MODULE")
     with stage._pinned_exit_lineage_repair(**repair):
         yield
@@ -2389,7 +2394,9 @@ def run_job_reuse_preparation(
         token = _JOB_PREPARATION_RECEIPT.set(capture)
         publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
         try:
-            with _job_exit_lineage_repair(repair):
+            with _job_exit_lineage_repair(
+                repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+            ):
                 with _pinned_request_history(ledger.historical_request):
                     result = run_component_release(
                         raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
