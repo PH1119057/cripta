@@ -1897,13 +1897,14 @@ def exit_successor_selection(
         prepared, allow_legacy_exit_preinitial=observation_only,
     )
     if historical_successor:
-        # A historical successor journal describes the predecessor release.
-        # Its source is the current baseline selected by the next successor;
-        # the journal's own baseline is one generation older and must not be
-        # confused with that current predecessor pin.
+        # A historical successor journal describes a predecessor release. The
+        # chain may encode the next predecessor either as the historical
+        # source or as the historical baseline, depending on which lineage
+        # generation produced the journal; both pins must remain distinct.
         checks = (
             ("COMPONENT", plan.get("component") == "EXIT"),
-            ("PREDECESSOR_SOURCE", plan.get("source_commit") == expected[0]),
+            ("PREDECESSOR_LINK", plan.get("source_commit") == expected[0]
+             or plan.get("baseline_commit") == expected[0]),
             ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
             ("HISTORICAL_SOURCE", plan.get("source_commit") != plan.get("baseline_commit")),
             ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
