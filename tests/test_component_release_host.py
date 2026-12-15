@@ -2620,6 +2620,41 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
     ledger.historical_request.assert_called_once_with("b" * 40, host._hash(raw))
 
 
+def test_exact_activation_reconcile_keeps_retained_reviewed_main(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="ACTIVATE"),))
+    claim = SimpleNamespace(raw=raw, ordinal=0, reviewed_main="b" * 40)
+    ledger = Mock()
+    ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", (claim,))
+    ledger.unresolved_claim_exact.return_value = claim
+    ledger.historical_request.return_value = raw
+    ledger.finish.return_value = "COMPLETE"
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_activation_exit_lineage_repair", Mock(return_value=None))
+    monkeypatch.setattr(host, "_job_exit_lineage_repair", lambda *_a, **_kw: nullcontext())
+    monkeypatch.setattr(host, "_pinned_request_history", lambda *_a: nullcontext())
+
+    def actuator(request, **kwargs):
+        assert kwargs["reviewed_main"] == "b" * 40
+        capture = host._JOB_ACTIVATION_RECEIPT.get()
+        assert capture is not None
+        capture(request, "COMPONENT_RUNTIME_ACCEPTED", "c" * 64)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(host, "run_component_release", actuator)
+    assert host.run_job_activation(
+        plan, ledger, reviewed_main="a" * 40, git_bytes=Mock(return_value=raw),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock", reconcile=True, reconcile_exact_identity=True,
+    ) == "COMPLETE"
+    ledger.unresolved_claim_exact.assert_called_once_with(plan)
+    ledger.finish.assert_called_once()
+
+
 def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace

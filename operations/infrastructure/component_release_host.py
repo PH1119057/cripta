@@ -2692,6 +2692,7 @@ def run_job_activation(
     state, records = ledger.snapshot(plan)
     _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_REENTRY")
     source_check()
+    request_reviewed_main = reviewed_main
     if reconcile:
         claim = (
             ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
@@ -2700,6 +2701,12 @@ def run_job_activation(
         _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "ACTIVATE",
               "JOB_ACTIVATION_RECONCILE_SCOPE")
         raw = claim.raw
+        if reconcile_exact_identity:
+            # The execution closure may be a newer verified descendant, but
+            # the retained intent remains bound to its original reviewed
+            # commit.  Keep that identity for request/journal lookup and
+            # receipt validation; source_check still fences the new closure.
+            request_reviewed_main = claim.reviewed_main
     else:
         _need(state in ("ADMITTED", "RUNNING") and len(records) < len(plan.steps)
               and plan.steps[len(records)].operation == "ACTIVATE", "JOB_ACTIVATION_NEXT_STEP")
@@ -2711,7 +2718,7 @@ def run_job_activation(
         assert raw is not None
         claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
     repair = _activation_exit_lineage_repair(
-        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        raw, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
     )
     receipts: list[tuple[str, str]] = []
 
@@ -2724,11 +2731,11 @@ def run_job_activation(
     reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
     try:
         with _job_exit_lineage_repair(
-            repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+            repair, reviewed_main=request_reviewed_main, git_bytes=git_bytes, state_root=state_root,
         ):
             with _pinned_request_history(ledger.historical_request):
                 status = run_component_release(
-                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    raw, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
                     source_check=source_check, state_root=state_root, backup_root=backup_root,
                     lock_path=lock_path,
                 )
