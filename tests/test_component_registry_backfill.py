@@ -1811,3 +1811,50 @@ def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_pat
         git_bytes=git_bytes, backup_root=tmp_path,
     )
     assert selected_current.plan == plan
+
+
+def test_historical_exit_successor_accepts_one_exact_skipped_journal_bridge(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    key, bridge_key = "1" * 64, "2" * 64
+    expected = ("e" * 40, "d" * 64)
+    plan = {
+        "component": "EXIT", "source_commit": "b" * 40,
+        "baseline_commit": "a" * 40, "dependency_digest": expected[1],
+    }
+    bridge_plan = {
+        "component": "EXIT", "source_commit": expected[0],
+        "baseline_commit": plan["source_commit"],
+        "dependency_digest": expected[1],
+        "prior_successor_request_sha256": key,
+    }
+    rows = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": bridge_key,
+         "reviewed_main": "f" * 40},
+        {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": expected[0],
+         "dependency_digest": expected[1], "neighbors_unchanged": True,
+         "trading_effect": "NONE"},
+    ]
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in rows)
+    )
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
+    monkeypatch.setattr(backfill, "_reviewed_request_bytes", lambda *args: b"bridge")
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_args, **_kwargs: ({}, b"prepared"),
+        _successor_request=lambda _prepared, **_kwargs: bridge_plan,
+    )
+    assert backfill._historical_predecessor_link(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical({**row, "trading_effect": "UNKNOWN"}) + b"\n"
+                for row in rows)
+    )
+    assert not backfill._historical_predecessor_link(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
