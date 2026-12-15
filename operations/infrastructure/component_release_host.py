@@ -2626,6 +2626,9 @@ _JOB_ACTIVATION_RECEIPT: ContextVar[Callable[[bytes, str, str], None] | None] = 
 _JOB_ACTIVATION_RECONCILE: ContextVar[bool] = ContextVar(
     "job_activation_reconcile", default=False,
 )
+_JOB_ACTIVATION_REQUEST_REVIEWED_MAIN: ContextVar[str | None] = ContextVar(
+    "job_activation_request_reviewed_main", default=None,
+)
 
 
 def _require_job_activation_journal(raw: bytes, journal: Path, backup: Path,
@@ -2729,17 +2732,19 @@ def run_job_activation(
 
     token = _JOB_ACTIVATION_RECEIPT.set(capture)
     reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
+    identity_token = _JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.set(request_reviewed_main)
     try:
         with _job_exit_lineage_repair(
             repair, reviewed_main=request_reviewed_main, git_bytes=git_bytes, state_root=state_root,
         ):
             with _pinned_request_history(ledger.historical_request):
                 status = run_component_release(
-                    raw, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
+                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                     source_check=source_check, state_root=state_root, backup_root=backup_root,
                     lock_path=lock_path,
                 )
     finally:
+        _JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.reset(identity_token)
         _JOB_ACTIVATION_RECONCILE.reset(reconcile_token)
         _JOB_ACTIVATION_RECEIPT.reset(token)
     _need(len(receipts) == 1 and status == receipts[0][0], "JOB_ACTIVATION_OUTCOME_UNPROVEN")

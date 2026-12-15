@@ -5443,12 +5443,14 @@ def activate_sealed_successor(
     never creates a candidate, writes a recovery journal or clears a latch.
     """
     from component_release_host import (
-        _JOB_ACTIVATION_RECEIPT, _protected, _registry_successor_evidence,
+        _JOB_ACTIVATION_RECEIPT, _JOB_ACTIVATION_REQUEST_REVIEWED_MAIN, _protected,
+        _registry_successor_evidence,
         _registry_transition_required, _run_preinitial_successor_locked,
         _run_registry_successor_locked,
     )
 
     _need(os.geteuid() == 0, "SUCCESSOR_ROOT_ACTOR")
+    request_reviewed_main = _JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.get() or reviewed_main
     for directory in (state_root, backup_root):
         _protected(directory, directory=True)
     _protected(lock_path)
@@ -5458,12 +5460,12 @@ def activate_sealed_successor(
 
         def reviewed_check() -> None:
             source_check()
-            _need(_reviewed_request_bytes(reviewed_main, dep.digest(raw), git_bytes) == raw,
+            _need(_reviewed_request_bytes(request_reviewed_main, dep.digest(raw), git_bytes) == raw,
                   "SUCCESSOR_ACTIVATION_REQUEST_DRIFT")
 
         reviewed_check()
         selection, prepared = _selected_successor_preparation(
-            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            raw, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
         )
         plan = _successor_request(prepared)
         dependency = _verify_binding_dependency(state_root, plan["dependency_digest"])
@@ -5472,7 +5474,7 @@ def activate_sealed_successor(
             admission: Callable[..., dict[str, str]] | None, *, preinitial: bool = False,
         ) -> str:
             return _activate_sealed_successor_locked(
-                raw, selection, prepared, plan, dependency=dependency, reviewed_main=reviewed_main,
+                raw, selection, prepared, plan, dependency=dependency, reviewed_main=request_reviewed_main,
                 git_bytes=git_bytes, reviewed_check=reviewed_check, state_root=state_root,
                 backup_root=backup_root, ordinary_compatibility=compatibility,
                 observer_admission=admission,
@@ -5485,7 +5487,7 @@ def activate_sealed_successor(
                   and not _registry_transition_required(state_root, raw),
                   "SUCCESSOR_PREINITIAL_AUTHORITY_SCOPE")
             return _run_preinitial_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, actuate=actuate,
             )
@@ -5499,7 +5501,7 @@ def activate_sealed_successor(
                   and (plan["component"] not in _SUCCESSOR_ADDITIONAL_SOURCES
                        or _file_successor_plan(plan)), "SUCCESSOR_REGISTRY_LEGACY_SCOPE")
             return _run_registry_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
@@ -5512,7 +5514,7 @@ def activate_sealed_successor(
         _need(plan["component"] == "EXIT", "JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED")
         result = actuate(ordinary_compatibility, observer_admission)
         capture(raw, result, _job_activation_exit_terminal_receipt(
-            raw, prepared, plan, result=result, reviewed_main=reviewed_main,
+            raw, prepared, plan, result=result, reviewed_main=request_reviewed_main,
             dependency=dependency, state_root=state_root, backup_root=backup_root,
         ))
         return result

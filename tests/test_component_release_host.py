@@ -2639,7 +2639,8 @@ def test_exact_activation_reconcile_keeps_retained_reviewed_main(tmp_path, monke
     monkeypatch.setattr(host, "_pinned_request_history", lambda *_a: nullcontext())
 
     def actuator(request, **kwargs):
-        assert kwargs["reviewed_main"] == "b" * 40
+        assert kwargs["reviewed_main"] == "a" * 40
+        assert host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.get() == "b" * 40
         capture = host._JOB_ACTIVATION_RECEIPT.get()
         assert capture is not None
         capture(request, "COMPONENT_RUNTIME_ACCEPTED", "c" * 64)
