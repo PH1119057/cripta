@@ -182,6 +182,59 @@ def test_verified_preparation_ancestor_accepts_only_merged_pr_lineage():
         )
 
 
+def test_verified_preparation_ancestor_accepts_exact_squash_patch():
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+             and node.name in {"ControllerError", "_verify_preparation_ancestor"}]
+    ns = {"SHA": re.compile(r"[0-9a-f]{40}\Z")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+
+    pinned = "a" * 40
+    pinned_tree = "b" * 40
+    preparation = "c" * 40
+    current = "d" * 40
+    current_tree = "e" * 40
+    merged_pr_head = "f" * 40
+    base = "1" * 40
+    patch = "diff --git a/file b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    values = {
+        ("rev-parse", pinned + "^{tree}"): pinned_tree,
+        ("rev-parse", current + "^{tree}"): current_tree,
+        ("rev-parse", current + "^"): base,
+        ("merge-base", pinned, current): pinned,
+        ("merge-base", preparation, current): preparation,
+        ("merge-base", merged_pr_head, current): base,
+        ("merge-base", base, merged_pr_head): base,
+    }
+
+    def git(command, *refs):
+        if command == "diff":
+            assert refs[:4] == ("--binary", "--no-ext-diff", "--no-renames", base)
+            return patch
+        return values[(command, *refs)]
+
+    ns["_git"] = git
+    ns["_verify_preparation_ancestor"](
+        pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+    )
+
+    def mismatched_git(command, *refs):
+        if command == "diff":
+            return patch if refs[-1] == merged_pr_head else patch + "extra"
+        return git(command, *refs)
+
+    ns["_git"] = mismatched_git
+    with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_SOURCE"):
+        ns["_verify_preparation_ancestor"](
+            pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+        )
+
+
 def test_current_main_marker_skips_historical_descriptor_bridge():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/cripta-release-controller")

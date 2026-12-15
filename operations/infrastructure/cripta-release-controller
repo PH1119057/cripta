@@ -1209,8 +1209,24 @@ def _verify_preparation_ancestor(
         or _git("rev-parse", current + "^{tree}") != current_tree
         or _git("merge-base", pinned, current) != pinned
         or _git("merge-base", preparation, current) != preparation
-        or _git("merge-base", merged_pr_head, current) != merged_pr_head
     ):
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+    merged_pr_ancestor = _git("merge-base", merged_pr_head, current) == merged_pr_head
+    if not merged_pr_ancestor:
+        # A squash merge does not retain the PR head as a commit ancestor.
+        # Prove the equivalent graph using current main's first parent as the
+        # PR base and require the exact patch (including modes and bytes) to be
+        # identical. This keeps the reviewed PR head and current main as the
+        # two independent authorities; it is not a path or SHA allowlist.
+        base = _git("rev-parse", current + "^")
+        merged_pr_ancestor = (
+            base != merged_pr_head
+            and _git("merge-base", base, merged_pr_head) == base
+            and _git("diff", "--binary", "--no-ext-diff", "--no-renames",
+                     base, merged_pr_head)
+            == _git("diff", "--binary", "--no-ext-diff", "--no-renames", base, current)
+        )
+    if not merged_pr_ancestor:
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
 
 
