@@ -2260,12 +2260,7 @@ def run_job_reuse_preparation(
     state, records = ledger.snapshot(plan)
     source_check()
     if reconcile:
-        claim = (
-            ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
-            ledger.unresolved_claim(
-                plan, reviewed_main=reconcile_reviewed_main or reviewed_main,
-            )
-        )
+        claim = ledger.unresolved_claim_exact(plan)
         _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "PREPARE",
               "JOB_PREPARATION_RECONCILE_SCOPE")
         raw = claim.raw
