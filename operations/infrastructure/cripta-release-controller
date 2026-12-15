@@ -1552,9 +1552,16 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
         reuse = step.operation == "PREPARE" and (reconcile or os.path.lexists(
             CONTROLLER_STATE / ("successor-" + job.digest(raw) + ".json")
         ))
+        exact_missing_preparation = (
+            reconcile and reconcile_exact_identity and step.operation == "PREPARE"
+            and not os.path.lexists(
+                CONTROLLER_STATE / ("successor-" + job.digest(raw) + ".json")
+            )
+        )
         # A previously sealed candidate is re-attested through the existing
         # read-only inventory closure. Never re-stage on an unknown result.
         parent = _component_work_parent(
+            selection if exact_missing_preparation else
             {"operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"} if reuse else selection,
         )
         with tempfile.TemporaryDirectory(prefix="component-verified-", dir=parent) as tmp:
