@@ -1227,13 +1227,16 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         or info.st_uid != 0 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o640
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_MARKER")
-    sealed_commit = commit
     proof = json.loads(marker.read_bytes())
     if not isinstance(proof, dict):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_MARKER")
     seal = proof.pop("seal_sha256", None)
     encoded = json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     commit, tree = proof.get("management_controller_commit"), proof.get("source_tree")
+    # Keep the sealed marker commit for installed-object identity checks.  It
+    # must be captured after decoding the proof and before either recovery
+    # branch selects a possibly newer current-main target.
+    sealed_commit = commit
     directory = Path("/usr/local/libexec/cripta-release-controller")
     if (
         proof.get("schema_version") != 2 or seal != hashlib.sha256(encoded).hexdigest()
