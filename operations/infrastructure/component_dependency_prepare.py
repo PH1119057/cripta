@@ -43,7 +43,7 @@ def _need(ok: bool, reason: str) -> None:
         raise RuntimeError("COMPONENT_DEPENDENCY_PREPARE_" + reason)
 
 
-_EXIT_LINEAGE_REPAIR: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
+_EXIT_LINEAGE_REPAIR: ContextVar[tuple[str, str, str, str, str | None, str | None] | None] = ContextVar(
     "exit_lineage_repair", default=None,
 )
 
@@ -53,11 +53,21 @@ def _pinned_exit_lineage_repair(
     *, raw_sha256: str, baseline_commit: str,
     requested_prior_manifest_sha256: str,
     verified_prior_manifest_sha256: str,
+    verified_prior_successor_main: str | None = None,
+    verified_prior_successor_request_sha256: str | None = None,
 ):
-    """Bind one attested legacy request to its physical baseline manifest."""
+    """Bind one attested legacy request to its physical predecessor lineage."""
     values = (raw_sha256, baseline_commit, requested_prior_manifest_sha256,
-              verified_prior_manifest_sha256)
-    _need(all(isinstance(value, str) for value in values), "LINEAGE_REPAIR_TYPES")
+              verified_prior_manifest_sha256, verified_prior_successor_main,
+              verified_prior_successor_request_sha256)
+    _need(all(isinstance(value, str) for value in values[:4]), "LINEAGE_REPAIR_TYPES")
+    successor_values = values[4:]
+    _need((all(value is None for value in successor_values)
+           or (isinstance(verified_prior_successor_main, str)
+               and isinstance(verified_prior_successor_request_sha256, str)
+               and re.fullmatch(r"[a-f0-9]{40}", verified_prior_successor_main) is not None
+               and re.fullmatch(r"[a-f0-9]{64}", verified_prior_successor_request_sha256) is not None)),
+          "LINEAGE_REPAIR_SUCCESSOR_IDENTITY")
     _need(re.fullmatch(r"[a-f0-9]{64}", raw_sha256) is not None
           and re.fullmatch(r"[a-f0-9]{40}", baseline_commit) is not None
           and re.fullmatch(r"[a-f0-9]{64}", requested_prior_manifest_sha256) is not None
@@ -2742,6 +2752,9 @@ def _successor_request(
               and row.get("prior_manifest_sha256") == repair[2],
               "LINEAGE_REPAIR_REQUEST")
         row = {**row, "prior_manifest_sha256": repair[3]}
+        if len(repair) == 6 and repair[4] is not None:
+            row["prior_successor_main"] = repair[4]
+            row["prior_successor_request_sha256"] = repair[5]
     return row
 
 
