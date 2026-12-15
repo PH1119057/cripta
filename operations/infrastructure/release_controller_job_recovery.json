@@ -9,7 +9,7 @@
     "operations/infrastructure/cripta-release-controller": "f495608ae98dac7a8a937a1b856a9c8fbd24bafac7ef5a40cbdbd55d0d34fb49",
     "operations/infrastructure/component_release_job.py": "7461c4eda148f5efa54b59f60c3efa9407882ace6a89b7c535527db1d9fbcca8",
     "operations/infrastructure/component_release_host.py": "eca96ebebbc2c14de6a1bc2fa5ce6e44445ae2f3c05c22e7769d9ce2dd20fe93",
-    "operations/infrastructure/component_registry_backfill.py": "2d5a6dd61b0f2602ca2954ad90e7886d6c8b84b1f42d4fa0178ad1a5f9b1395c",
+    "operations/infrastructure/component_registry_backfill.py": "fd006f7fee37264ddb4c08a004b6439202d3248ccad5ef04704ab83c367ded2f",
     "operations/infrastructure/component_registry_private_proof_collector.py": "6458f096b963ad907b53a1e35c7f512514e04be455948b8f67643965ded64872",
     "operations/infrastructure/component_dependency_observer.py": "56a52cb5a2f685cfb35c3539528f072f2bfa8bbd91709304aa4a5d2b02275a8f",
     "tests/test_release_controller_component_source_advance.py": "cf13e0fbdf91298d6fa0655b1a674415f31751381d519793f4a6d1dbe0322979",
