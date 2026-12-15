@@ -128,6 +128,44 @@ def test_exact_reviewed_management_recovery_delta(recovery_delta):
     ns["_verify_job_management_recovery_delta"](TARGET, TREE, REMOTE, REMOTE_TREE)
 
 
+def test_verified_preparation_ancestor_accepts_only_merged_pr_lineage():
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+             and node.name in {"ControllerError", "_verify_preparation_ancestor"}]
+    ns = {"SHA": re.compile(r"[0-9a-f]{40}\Z")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+
+    pinned = "a" * 40
+    pinned_tree = "b" * 40
+    preparation = "c" * 40
+    current = "d" * 40
+    current_tree = "e" * 40
+    merged_pr_head = "f" * 40
+    values = {
+        ("rev-parse", pinned + "^{tree}"): pinned_tree,
+        ("rev-parse", current + "^{tree}"): current_tree,
+        ("merge-base", pinned, current): pinned,
+        ("merge-base", preparation, current): preparation,
+        ("merge-base", merged_pr_head, current): merged_pr_head,
+        ("merge-base", preparation, merged_pr_head): preparation,
+    }
+    ns["_git"] = lambda command, *refs: values[(command, *refs)]
+    ns["_verify_preparation_ancestor"](
+        pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+    )
+
+    values[("merge-base", preparation, merged_pr_head)] = "0" * 40
+    with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_SOURCE"):
+        ns["_verify_preparation_ancestor"](
+            pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+        )
+
+
 @pytest.mark.parametrize("fault", ["extra", "rename", "missing", "pin", "bytes", "mode", "schema"])
 def test_management_recovery_does_not_whitelist_overlap(recovery_delta, fault):
     ns, descriptor, raw, diff, modes = recovery_delta
