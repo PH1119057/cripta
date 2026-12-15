@@ -1227,6 +1227,7 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         or info.st_uid != 0 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o640
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_MARKER")
+    sealed_commit = commit
     proof = json.loads(marker.read_bytes())
     if not isinstance(proof, dict):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_MARKER")
@@ -1323,13 +1324,14 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_INSTALLED")
     for path, (installed, mode) in installed_files.items():
         info = installed.lstat()
-        raw = _component_git_bytes("show", commit + ":" + path)
+        raw = _component_git_bytes("show", sealed_commit + ":" + path)
         if (
             installed.resolve() != installed or not stat.S_ISREG(info.st_mode)
             or info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) != mode or installed.read_bytes() != raw
             or objects[path] != {
-                "source_commit": commit, "source_blob": _git("rev-parse", commit + ":" + path),
+                "source_commit": sealed_commit,
+                "source_blob": _git("rev-parse", sealed_commit + ":" + path),
                 "installed_sha256": hashlib.sha256(raw).hexdigest(),
                 "installed_path": str(installed), "owner": "root", "group": "root",
                 "uid": 0, "gid": 0, "mode": f"{mode:04o}",
