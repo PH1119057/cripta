@@ -1783,8 +1783,20 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                     execution_source = source_gate
             elif intent.purpose in COMPONENT_RECOVERY_PURPOSES:
                 # Component jobs use the separately verified current source
-                # identity; the legacy read-only recovery tables do not describe
-                # component execution and must not be populated for it.
+                # identity. Preserve the original admission and claim while
+                # durably binding the verified execution generation; the legacy
+                # read-only recovery tables do not describe component execution.
+                prior_execution = ledger.component_execution_source(plan)
+                if prior_execution is None:
+                    prior_execution = (pinned, pinned_tree)
+                if source_gate != prior_execution:
+                    descriptor = _component_git_bytes(
+                        "show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
+                    )
+                    ledger.bind_component_execution_recovery(
+                        plan, prior=prior_execution, execution=source_gate,
+                        descriptor_sha256=job.digest(descriptor),
+                    )
                 execution_source = source_gate
             else:
                 raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")

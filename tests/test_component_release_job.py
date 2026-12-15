@@ -216,6 +216,52 @@ def test_job_journal_resume_reconciles_same_intent(operations):
         restarted.claim(p, reviewed_main="a" * 40, raw=raw)
 
 
+def test_component_execution_recovery_preserves_admission_and_claim_identity(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    assert ledger.pinned_source(p) == prior
+    assert ledger.component_execution_source(p) == execution
+    with pytest.raises(job.JobDenied, match="PINNED_SOURCE"):
+        ledger.claim(p, reviewed_main=prior[0], raw=raw)
+    claim = ledger.claim(p, reviewed_main=execution[0], raw=raw)
+    assert claim.reviewed_main == execution[0]
+    ledger.finish(
+        p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    )
+    next_execution = ("f" * 40, "0" * 40)
+    ledger.bind_component_execution_recovery(
+        p, prior=execution, execution=next_execution, descriptor_sha256="2" * 64,
+    )
+    assert ledger.component_execution_source(p) == next_execution
+    with pytest.raises(job.JobDenied, match="RECOVERY_CHAIN"):
+        ledger.bind_component_execution_recovery(
+            p, prior=next_execution, execution=execution, descriptor_sha256="3" * 64,
+        )
+
+
+def test_component_execution_recovery_rejects_unresolved_claim(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    claim = ledger.claim(p, reviewed_main=prior[0], raw=raw)
+    with pytest.raises(job.JobDenied, match="RECOVERY_SCOPE"):
+        ledger.bind_component_execution_recovery(
+            p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+        )
+    assert ledger.snapshot(p)[1] == (claim,)
+
+
 def test_job_journal_rejects_forged_receipt_and_second_job(operations):
     item, raw = package("EXIT")
     p = plan([item])
