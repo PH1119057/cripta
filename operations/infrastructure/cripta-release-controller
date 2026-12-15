@@ -1205,6 +1205,19 @@ def _verify_preparation_ancestor(
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
 
 
+def _verify_current_main_marker(
+    pinned: str, pinned_tree: str, commit: str, tree: str,
+    current: str, current_tree: str,
+) -> None:
+    """Accept an installed sealed marker that is exactly current main."""
+    if (
+        commit != current or tree != current_tree
+        or _git("rev-parse", pinned + "^{tree}") != pinned_tree
+        or _git("merge-base", pinned, current) != pinned
+    ):
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+
+
 def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[str, str]:
     """Anchor the bridge to the installed sealed generation and reviewed Git tree."""
     marker = RELEASE_STATE / "MANAGEMENT_CONTROLLER_DEPLOY.json"
@@ -1238,7 +1251,13 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_INSTALLED")
     recovered_to_current = False
-    if _git("merge-base", commit, pinned) == commit and commit != pinned:
+    current, current_tree = current_main()
+    if commit == current:
+        _verify_current_main_marker(
+            pinned, pinned_tree, commit, tree, current, current_tree,
+        )
+        recovered_to_current = True
+    elif _git("merge-base", commit, pinned) == commit and commit != pinned:
         # A sealed management generation can legitimately be the reviewed
         # preparation ancestor of the merged PR that is now current main.
         # The old direction (pinned -> sealed generation) rejected this exact

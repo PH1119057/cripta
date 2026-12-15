@@ -166,6 +166,32 @@ def test_verified_preparation_ancestor_accepts_only_merged_pr_lineage():
         )
 
 
+def test_current_main_marker_skips_historical_descriptor_bridge():
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+             and node.name in {"ControllerError", "_verify_current_main_marker"}]
+    ns = {}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+
+    pinned, pinned_tree = "a" * 40, "b" * 40
+    current, current_tree = "c" * 40, "d" * 40
+    ns["_git"] = lambda command, *refs: (
+        pinned_tree if command == "rev-parse" else pinned
+    )
+    ns["_verify_current_main_marker"](
+        pinned, pinned_tree, current, current_tree, current, current_tree,
+    )
+    with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_SOURCE"):
+        ns["_verify_current_main_marker"](
+            pinned, pinned_tree, current, "e" * 40, current, current_tree,
+        )
+
+
 @pytest.mark.parametrize("fault", ["extra", "rename", "missing", "pin", "bytes", "mode", "schema"])
 def test_management_recovery_does_not_whitelist_overlap(recovery_delta, fault):
     ns, descriptor, raw, diff, modes = recovery_delta
