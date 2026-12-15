@@ -206,6 +206,34 @@ def test_current_main_marker_skips_historical_descriptor_bridge():
         )
 
 
+def test_management_recovery_accepts_sealed_descendant_of_retained_pin():
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body
+             if isinstance(node, ast.FunctionDef)
+             and node.name == "_management_recovery_lineage_is_anchored"]
+    ns = {"verified_source_ancestor": Mock(), "_git": Mock()}
+    # retained job pin -> installed sealed management closure -> current main
+    ns["verified_source_ancestor"].side_effect = lambda ancestor, descendant, **_: {
+        ("pinned", "current"): True,
+        ("sealed", "current"): True,
+        ("pinned", "sealed"): True,
+    }.get((ancestor, descendant), False)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    assert ns["_management_recovery_lineage_is_anchored"](
+        "pinned", "sealed", "current",
+    )
+
+    ns["verified_source_ancestor"].side_effect = lambda ancestor, descendant, **_: {
+        ("pinned", "current"): True,
+        ("sealed", "current"): True,
+    }.get((ancestor, descendant), False)
+    assert not ns["_management_recovery_lineage_is_anchored"](
+        "pinned", "sealed", "current",
+    )
+
+
 @pytest.mark.parametrize("fault", ["extra", "rename", "missing", "pin", "bytes", "mode", "schema"])
 def test_management_recovery_does_not_whitelist_overlap(recovery_delta, fault):
     ns, descriptor, raw, diff, modes = recovery_delta
