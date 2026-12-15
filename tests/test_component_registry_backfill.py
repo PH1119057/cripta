@@ -1840,7 +1840,9 @@ def test_historical_exit_successor_accepts_one_exact_skipped_journal_bridge(
     (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
         b"".join(backfill._canonical(row) + b"\n" for row in rows)
     )
-    monkeypatch.setattr(backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes())
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
     monkeypatch.setattr(backfill, "_reviewed_request_bytes", lambda *args: b"bridge")
     stage = SimpleNamespace(
         _selected_successor_preparation=lambda *_args, **_kwargs: ({}, b"prepared"),
