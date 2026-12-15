@@ -279,6 +279,31 @@ def test_source_can_fast_forward_rejects_diverged_history(monkeypatch):
     monkeypatch.setattr(github, "_get_json", compare_json)
     assert github.source_can_fast_forward(source, TARGET) is False
 
+
+def test_verified_source_ancestor_accepts_sealed_generation_before_admitted_pin():
+    sealed = "a" * 40
+    admitted = "b" * 40
+    current = "c" * 40
+    bases = {
+        (sealed, admitted): sealed,
+        (admitted, current): admitted,
+        (sealed, current): sealed,
+    }
+
+    def git_reader(command, ancestor, descendant):
+        assert command == "merge-base"
+        return bases.get((ancestor, descendant), "0" * 40)
+
+    assert github.verified_source_ancestor(sealed, admitted,
+                                          git_reader=git_reader)
+    assert github.verified_source_ancestor(admitted, current,
+                                          git_reader=git_reader)
+    assert github.verified_source_ancestor(sealed, current,
+                                          git_reader=git_reader)
+    assert not github.verified_source_ancestor(admitted, sealed,
+                                               git_reader=git_reader)
+
+
 def test_approval_candidates_use_only_owner_ledger_comments(monkeypatch):
     request = {
         "repository": "PH1119057/cripta",
