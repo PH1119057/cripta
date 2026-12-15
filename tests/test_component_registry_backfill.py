@@ -1848,6 +1848,14 @@ def test_historical_exit_successor_accepts_one_exact_skipped_journal_bridge(
         _selected_successor_preparation=lambda *_args, **_kwargs: ({}, b"prepared"),
         _successor_request=lambda _prepared, **_kwargs: bridge_plan,
     )
+    bridge = backfill._historical_predecessor_bridge(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    assert bridge == {
+        "request_sha256": bridge_key,
+        "reviewed_main": "f" * 40,
+        "plan": bridge_plan,
+    }
     assert backfill._historical_predecessor_link(
         stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
     )

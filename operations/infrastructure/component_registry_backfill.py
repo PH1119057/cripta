@@ -1849,8 +1849,24 @@ def _historical_predecessor_link(
     """
     if plan.get("source_commit") == expected[0] or plan.get("baseline_commit") == expected[0]:
         return True
+    return _historical_predecessor_bridge(
+        stage, key, plan, expected, reviewed_main, git_bytes, state_root,
+    ) is not None
+
+
+def _historical_predecessor_bridge(
+    stage: Any, key: str, plan: dict[str, Any], expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path | None,
+) -> dict[str, Any] | None:
+    """Return the one exact bridge that supersedes a stale predecessor key.
+
+    The bridge is itself authority only for selecting the immediate sealed
+    predecessor.  Its request and reviewed head are carried forward so the
+    successor package is rebuilt from the same physical lineage as the sealed
+    artifact.
+    """
     if state_root is None:
-        return False
+        return None
     bridges = []
     for path in _inventory_history_paths(state_root, "exit-successor-*.jsonl"):
         bridge_key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
@@ -1892,8 +1908,12 @@ def _historical_predecessor_link(
             and terminal.get("neighbors_unchanged") is True
             and terminal.get("trading_effect") == "NONE"
         ):
-            bridges.append(bridge_key)
-    return len(bridges) == 1
+            bridges.append({
+                "request_sha256": bridge_key,
+                "reviewed_main": rows[0]["reviewed_main"],
+                "plan": bridge_plan,
+            })
+    return bridges[0] if len(bridges) == 1 else None
 
 
 def exit_successor_selection(

@@ -3462,7 +3462,17 @@ def _exit_successor_inputs(
         # Pending behavior is a repair/rollback input, never registry acceptance.
         history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
         with history._pinned_exit_history(state_root, backup_root):
-            key = plan["prior_successor_request_sha256"]
+            requested_key = plan["prior_successor_request_sha256"]
+            bridge = None
+            bridge_finder = getattr(history, "_historical_predecessor_bridge", None)
+            if (getattr(history, "__name__", None) == "component_registry_backfill"
+                    and callable(bridge_finder)):
+                bridge = bridge_finder(
+                    sys.modules[__name__], requested_key, plan,
+                    (plan["baseline_commit"], plan["dependency_digest"]),
+                    reviewed_main, git_bytes, state_root,
+                )
+            key = bridge["request_sha256"] if bridge is not None else requested_key
             path = state_root / ("exit-successor-" + key + ".jsonl")
             info = _protected(path)
             _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
@@ -3474,7 +3484,14 @@ def _exit_successor_inputs(
                 observation_only=True, state_root=state_root,
                 historical_successor=_EXIT_LINEAGE_REPAIR.get() is None,
             )
-            _need(selected.reviewed_main == plan["prior_successor_main"]
+            effective_plan = plan
+            if bridge is not None:
+                effective_plan = {
+                    **plan,
+                    "prior_successor_main": selected.reviewed_main,
+                    "prior_successor_request_sha256": selected.request_digest,
+                }
+            _need(selected.reviewed_main == effective_plan["prior_successor_main"]
                   and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
                   and selected.plan["prior_binding_request_sha256"]
                   == plan["prior_binding_request_sha256"], "SUCCESSOR_EXIT_PRIOR_LINEAGE")
@@ -3486,11 +3503,17 @@ def _exit_successor_inputs(
                 )
             )
             marker = old_files["COMPONENT_MANIFEST.json"]
+            physical_prior_manifest = dep.digest(marker)
             _need(old_root.name == plan["baseline_commit"]
-                  and dep.digest(marker) == plan["prior_manifest_sha256"]
+                  and (physical_prior_manifest == plan["prior_manifest_sha256"]
+                       or bridge is not None)
                   and dep.digest(prior_unit) == plan["prior_unit_sha256"],
                   "SUCCESSOR_EXIT_PRIOR_PINS")
+            if bridge is not None:
+                effective_plan["prior_manifest_sha256"] = physical_prior_manifest
             lineage_pins = {key: selected.journal_digest}
+            if requested_key != key:
+                lineage_pins[requested_key] = dep.digest(body)
             ancestor_selection = getattr(selected, "artifact_selection", None)
             while ancestor_selection is not None:
                 lineage_pins[ancestor_selection.request_digest] = ancestor_selection.journal_digest
@@ -3506,7 +3529,7 @@ def _exit_successor_inputs(
                 "selected_request_sha256": key, "selected_reviewed_main": selected.reviewed_main,
             }
         root, files, unit = adapter.successor_source_plan(
-            plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            effective_plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=marker, prior_unit=prior_unit, dependency=dependency,
             allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
