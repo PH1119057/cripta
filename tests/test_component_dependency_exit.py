@@ -387,6 +387,12 @@ def test_job_activation_exit_route_binds_protected_terminal_receipt(tmp_path, mo
     ))
     monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
 
+    def git_bytes(*args):
+        assert args == (
+            "show", "f" * 40 + ":operations/infrastructure/component_release_request.json",
+        )
+        return raw
+
     journal = state / ("exit-successor-" + ex.dep.digest(raw) + ".jsonl")
     backup_record = backup / ("exit-successor-" + ex.dep.digest(raw))
     backup_record.mkdir()
@@ -413,30 +419,34 @@ def test_job_activation_exit_route_binds_protected_terminal_receipt(tmp_path, mo
 
     monkeypatch.setattr(stage, "_activate_sealed_successor_locked", activate)
     captured = []
+    identity_token = host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.set("f" * 40)
     token = host._JOB_ACTIVATION_RECEIPT.set(
         lambda request, result, receipt: captured.append((request, result, receipt)),
     )
     try:
         result = stage.activate_sealed_successor(
-            raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+            raw, reviewed_main="a" * 40, git_bytes=git_bytes,
             source_check=Mock(), state_root=state, backup_root=backup, lock_path=lock,
         )
     finally:
         host._JOB_ACTIVATION_RECEIPT.reset(token)
+        host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.reset(identity_token)
 
     assert result == "COMPONENT_RUNTIME_ACCEPTED"
     assert captured == [(raw, result, ex.dep.digest(body))]
 
     plan["component"] = "GATEWAY"
+    identity_token = host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.set("f" * 40)
     token = host._JOB_ACTIVATION_RECEIPT.set(lambda *_: pytest.fail("guard bypassed"))
     try:
         with pytest.raises(RuntimeError, match="JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED"):
             stage.activate_sealed_successor(
-                raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+                raw, reviewed_main="a" * 40, git_bytes=git_bytes,
                 source_check=Mock(), state_root=state, backup_root=backup, lock_path=lock,
             )
     finally:
         host._JOB_ACTIVATION_RECEIPT.reset(token)
+        host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.reset(identity_token)
 
 
 def test_source_only_successor_distinguishes_acceptance_pending_and_rollback():
