@@ -1523,11 +1523,20 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
     def run() -> None:
         state, records = ledger.snapshot(plan)
         if reconcile:
-            if state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
+            if reconcile_exact_identity:
+                # PREPARE_COMPONENTS keeps the durable in-flight claim as
+                # RUNNING + INTENT.  The legacy OUTCOME_UNPROVEN state belongs
+                # to the older recovery rails and must not be imposed on this
+                # exact component claim.
+                if state != "RUNNING" or len(records) != ordinal + 1:
+                    raise ControllerError("RELEASE_JOB_STEP_DRIFT")
+                raw = ledger.unresolved_claim_exact(plan).raw
+            elif state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
-            raw = ledger.unresolved_claim(
-                plan, reviewed_main=reconcile_reviewed_main or target,
-            ).raw
+            else:
+                raw = ledger.unresolved_claim(
+                    plan, reviewed_main=reconcile_reviewed_main or target,
+                ).raw
         else:
             if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
