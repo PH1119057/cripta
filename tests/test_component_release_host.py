@@ -961,6 +961,13 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
         "bybit_workbench.component_compatibility_registry",
         "component_registry_receipts", "component_registry_writer",
         "component_registry_peer", "component_dependency_closure",
+        "bybit_workbench.p90_component_contracts",
+        "component_registry_health_shadow", "component_registry_account_shadow",
+        "component_registry_r06_shadow", "component_registry_observer_market_shadow",
+        "component_registry_private_proof_shadow", "component_registry_private_proof_endpoint",
+        "component_registry_private_proof_collector", "component_registry_remaining_sources",
+        "component_registry_remaining_live", "component_registry_account_health_collector",
+        "component_registry_market_collector",
     )
     for name in names:
         monkeypatch.delitem(sys.modules, name, raising=False)
@@ -991,7 +998,28 @@ def test_registry_factory_connects_delivery_from_exact_source(tmp_path, monkeypa
         assert store.delivery.root == delivery and store.delivery.reader_gid == 109
         assert store.delivery.owner_uid == 0
         assert adapter.parent == host._COMPONENTS / "dependencies"
-        assert checks == ["source", "source"]
+        for name, path in zip(names[:3], (
+            "src/bybit_workbench/component_compatibility_registry.py",
+            "operations/infrastructure/component_registry_receipts.py",
+            "operations/infrastructure/component_registry_writer.py",
+        ), strict=True):
+            module = sys.modules[name]
+            assert module.__dict__.get("__cripta_reviewed_main__") == main
+            assert module.__dict__.get("__cripta_source_sha256__") == host._hash(
+                (source / path).read_bytes()
+            )
+
+        import component_registry_backfill as backfill
+        token = backfill._PREINITIAL_INVENTORY_READ.set(True)
+        try:
+            catalogue = host._load_registry_shadow_verifiers(
+                main, git, lambda: checks.append("source"), state, lock, fd,
+            )
+        finally:
+            backfill._PREINITIAL_INVENTORY_READ.reset(token)
+        assert catalogue is sys.modules["bybit_workbench.p90_component_contracts"]
+        assert all(name in sys.modules for name in names[5:])
+        assert checks == ["source"] * 5
         assert not list(journal.iterdir()) and not list(delivery.iterdir())
     finally:
         os.close(fd)
@@ -1096,6 +1124,28 @@ def test_registry_shadow_closure_loads_verifiers_without_runtime_imports(
         host._load_registry_shadow_verifiers(
             f.main, f.git, f.check, f.state, f.lock, f.fd,
         )
+
+
+def test_registry_shadow_closure_rejects_unverified_preloaded_writer_module(
+    registry_shadow_closure, monkeypatch,
+):
+    import component_registry_backfill as backfill
+
+    f = registry_shadow_closure
+    module = sys.modules["component_registry_writer"]
+    monkeypatch.setattr(module, "__file__", str(f.closure / "component_registry_writer.py"),
+                        raising=False)
+    monkeypatch.setattr(module, "__cripta_reviewed_main__", f.main, raising=False)
+    monkeypatch.setattr(module, "__cripta_source_sha256__", "0" * 64, raising=False)
+    token = backfill._PREINITIAL_INVENTORY_READ.set(True)
+    try:
+        with pytest.raises(RuntimeError, match="REGISTRY_SHADOW_PREEXISTING"):
+            host._load_registry_shadow_verifiers(
+                f.main, f.git, f.check, f.state, f.lock, f.fd,
+            )
+    finally:
+        backfill._PREINITIAL_INVENTORY_READ.reset(token)
+    assert not any(name in sys.modules for name in f.names)
 
 
 @pytest.mark.parametrize("fault", ["missing", "compile", "execution", "source-drift"])
@@ -1599,6 +1649,15 @@ def _preinitial_request_fixture():
             "mode": "PREINITIAL_PREREQUISITE", "prepared": prepared}
 
 
+def test_preinitial_exit_request_is_exact_and_does_not_admit_prepared_refs():
+    request = {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+               "mode": "PREINITIAL_EXIT", "component": "EXIT"}
+    assert host._preinitial_request_scope(request) == ((), frozenset({"EXIT"}))
+    request["component"] = "GATEWAY"
+    with pytest.raises(RuntimeError, match="REGISTRY_PREINITIAL_EXIT_REQUEST"):
+        host._preinitial_request_scope(request)
+
+
 @pytest.mark.parametrize("fault", [
     "extra", "wrong-owner", "duplicate", "digest", "generation", "empty", "reverse",
 ])
@@ -1759,6 +1818,72 @@ def test_preinitial_collector_preserves_current_and_candidate_evidence(
         assert groups[key]["state"] == "OBSERVED"
     assert sum(len(g["lanes"]) for g in groups.values() if "lanes" in g) == 28
     forbidden.assert_not_called()
+
+
+def test_preinitial_exit_collector_marks_exact_affected_scope(monkeypatch, tmp_path):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_registry_account_health_collector as db
+    import component_registry_backfill as backfill
+    import component_registry_health_shadow as health
+    import component_registry_market_collector as market
+    import component_registry_private_proof_collector as private
+    import component_registry_remaining_live as live
+    import component_registry_remaining_sources as remaining
+    from component_dependency_prepare import registered_component_scope
+
+    from bybit_workbench import p90_component_contracts as catalogue
+
+    now = datetime(2026, 12, 15, tzinfo=UTC)
+    inventory = []
+    pid = 100
+    for name, (_, units) in registered_component_scope().items():
+        processes = tuple(backfill.ProcessIdentity(unit, pid + i, "1000")
+                          for i, unit in enumerate(units))
+        pid += len(units)
+        inventory.append(backfill.PhysicalMember(
+            name, "a" * 40, "b" * 64, "c" * 64, now, "d" * 64, processes,
+        ))
+    inventory = tuple(inventory)
+    before = backfill.inventory_digest(inventory)
+
+    def rows(scope):
+        return tuple({"consumer": c, "lane": lane} for c, lane in sorted(scope))
+
+    account = rows(db.account.account_lanes())
+    entry_health = rows(health.entry_health_lanes())
+    equality = tuple({"consumer": c, "strategy_id": i} for c, i in (
+        ("ENTRY_MAIN", "MAIN"), ("ENTRY_SUB", "SUB"),
+        ("GATEWAY", "MAIN"), ("GATEWAY", "SUB"),
+    ))
+    baseline = rows(db.r06.baseline_lanes())
+    monkeypatch.setattr(remaining, "collect_remaining_replay", Mock(
+        return_value=rows(remaining.remaining_lanes())))
+    monkeypatch.setattr(live, "collect_remaining_live", Mock(
+        return_value=rows(remaining.remaining_lanes())))
+    monkeypatch.setattr(private, "collect_preinitial_exit_private_proof", Mock(return_value=(
+        {"source": {"consumer": "EXIT", "lane": "private-proof"}},
+    )))
+    monkeypatch.setattr(db, "collect_account_health", Mock(return_value=(
+        account, entry_health, equality, baseline,
+    )))
+    monkeypatch.setattr(market, "collect_market_shadow", Mock(return_value=rows(market._LANES)))
+    monkeypatch.setattr(health, "collect_owner_health", Mock(return_value=rows({
+        ("LIFECYCLE_SUPERVISOR", "observer-status"),
+        ("LIFECYCLE_SUPERVISOR", "exit-status"), ("GATEWAY", "exit-status"),
+    })))
+    stage = SimpleNamespace(_COMPONENTS=Path("/srv/cripta/components"))
+    result = host._collect_preinitial_evidence(
+        refs=(), reviewed_main="a" * 40, git_bytes=Mock(), source_check=Mock(),
+        inventory=inventory, stage=stage, backfill=backfill, catalogue=catalogue,
+        state_root=tmp_path, backup_root=tmp_path, changed_components=frozenset({"EXIT"}),
+    )
+    assert result["affected_lanes"] and len(result["affected_lanes"]) == 9
+    assert result["inventory_sha256"] == before
+    assert result["groups"]["ENTRY_OBSERVER_prepared_private_proof"]["state"] == "NOT_CHECKED"
+    assert result["groups"]["GATEWAY_prepared_private_proof"]["state"] == "NOT_CHECKED"
 
 
 @pytest.mark.parametrize("drift", [False, True])
@@ -2312,6 +2437,28 @@ def test_job_preparation_receipt_binds_request_and_never_grants_activation():
         host._job_preparation_outcome(raw, host._json(row))
 
 
+def test_activation_carries_exit_lineage_repair_into_component_adapter(monkeypatch):
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", "component": "EXIT",
+        "prepare_commit": "a" * 40, "prepare_request_sha256": "b" * 64,
+        "prepare_receipt_sha256": "c" * 64,
+    }
+    raw = host._json(selection)
+    prepared = b"prepared"
+    repair = {"raw_sha256": "d" * 64, "verified_prior_manifest_sha256": "e" * 64}
+    monkeypatch.setattr(host, "_reviewed_request_bytes",
+                        lambda commit, request_sha256, git_bytes: prepared)
+    monkeypatch.setattr(host, "_exit_preparation_lineage_repair",
+                        lambda value, *, target_present: repair)
+
+    def git(*args):
+        return b""
+
+    assert host._activation_exit_lineage_repair(
+        raw, reviewed_main="f" * 40, git_bytes=git,
+    ) == repair
+
+
 def test_job_activation_terminal_identity_and_rollback():
     raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
     plan = {"source_commit": "a" * 40, "baseline_commit": "b" * 40,
@@ -2420,6 +2567,107 @@ def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkey
     actuator.assert_not_called()
     ledger.claim.assert_not_called()
     ledger.finish.assert_not_called()
+
+
+def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_release_job
+
+    raw = b"exact EXIT preparation request"
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
+    claim = SimpleNamespace(raw=raw, ordinal=0, reviewed_main="b" * 40)
+    ledger = Mock()
+    ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", (claim,))
+    ledger.unresolved_claim_exact.return_value = claim
+    ledger.historical_request.return_value = raw
+    ledger.finish.return_value = "PREPARED"
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(component_release_job, "derive_preparation_request", lambda *_: raw)
+    monkeypatch.setattr(host, "_require_missing_preparation_recovery_scope", lambda _: None)
+    monkeypatch.setattr(host, "_job_exit_lineage_repair", lambda *_a, **_kw: nullcontext())
+    bound_history = []
+    monkeypatch.setattr(
+        host, "_pinned_request_history",
+        lambda lookup: (bound_history.append(lookup) or nullcontext()),
+    )
+    monkeypatch.setattr(host, "_read_job_preparation", lambda *_a, **_kw: b"sealed receipt")
+    monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_a, **_kw: "r" * 64)
+
+    def actuator(*_args, **_kwargs):
+        callback = host._JOB_PREPARATION_RECEIPT.get()
+        assert callback is not None
+        callback(tmp_path / ("successor-" + host._hash(raw) + ".json"), raw, b"sealed receipt")
+        return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+    monkeypatch.setattr(host, "run_component_release", actuator)
+    result = host.run_job_reuse_preparation(
+        plan, ledger, reviewed_main="a"*40, git_bytes=Mock(return_value=b""),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock", published_preparation=lambda _: raw,
+        reconcile=True, reconcile_exact_identity=True,
+    )
+    assert result == "PREPARED"
+    ledger.unresolved_claim_exact.assert_called_once_with(plan)
+    ledger.claim.assert_not_called()
+    ledger.finish.assert_called_once()
+    assert bound_history[0]("a" * 40, host._hash(raw)) == raw
+    ledger.historical_request.assert_called_once_with("b" * 40, host._hash(raw))
+
+
+def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    baseline = "b" * 40
+    source = "a" * 40
+    manifest = json.dumps({
+        "schema": 1, "component": "EXIT", "source_commit": baseline,
+        "dependency_digest": "d" * 64, "unit_sha256": "e" * 64,
+        "rollback": "SEALED_PREDECESSOR",
+        "prior_manifest_sha256": "f" * 64,
+        "prior_binding_main": "1" * 40,
+        "prior_binding_request_sha256": "2" * 64,
+        "prior_successor_main": "3" * 40,
+        "prior_successor_request_sha256": "4" * 64,
+    }).encode()
+    releases = tmp_path / "releases"
+    prior = releases / baseline
+    prior.mkdir(parents=True)
+    (prior / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "EXIT",
+        "source_commit": source,
+        "baseline_commit": baseline,
+        "dependency_digest": "d" * 64,
+        "prior_unit_sha256": "e" * 64,
+        "prior_manifest_sha256": "f" * 64,
+        "prior_binding_main": "1" * 40,
+        "prior_binding_request_sha256": "2" * 64,
+        "prior_successor_main": "3" * 40,
+        "prior_successor_request_sha256": "4" * 64,
+    }).encode()
+
+    real_path = host.Path
+    monkeypatch.setattr(
+        host, "Path",
+        lambda value: releases if value == "/srv/cripta/components/exit/releases"
+        else real_path(value),
+    )
+    monkeypatch.setattr(host, "_protected", lambda path, **_: SimpleNamespace(
+        st_size=path.stat().st_size,
+    ))
+
+    repair = host._require_missing_preparation_recovery_scope(raw)
+    assert repair["verified_prior_manifest_sha256"] == host._hash(manifest)
+
 
 @pytest.mark.parametrize("case", ["same", "reattested", "missing", "wrong_pid", "wrong_ticks",
                                   "wrong_prepared", "restarts", "foreign_unit", "unneeded"])
@@ -2539,13 +2787,14 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_initial_registry_request_is_the_current_reviewed_selector():
+def test_exit_preinitial_request_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
-        "generation_id": "initial-865-20261214",
+        "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+        "mode": "PREINITIAL_EXIT",
+        "component": "EXIT",
     }
 
 

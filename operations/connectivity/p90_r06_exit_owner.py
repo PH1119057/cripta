@@ -25,7 +25,6 @@ from typing import Any
 
 from psycopg.rows import tuple_row
 
-from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
 from bybit_workbench.domain.models import Candle
 from bybit_workbench.lifecycle_ack import claim_exit_position
 from bybit_workbench.market_data.entry_publication_reader import (
@@ -34,6 +33,12 @@ from bybit_workbench.market_data.entry_publication_reader import (
     read_entry_publication_seed,
 )
 from bybit_workbench.market_data.source_required_feed_manifest import RequiredPublicFeed
+from bybit_workbench.market_identity import BYBIT_PUBLIC_MARKET_SOURCE_ID
+from bybit_workbench.p90_exit_source_identity import (
+    DirectedExitSourceIdentity,
+    ExitSourceResolver,
+    ExitSourceUse,
+)
 from bybit_workbench.strategy_position import StrategyPosition
 from bybit_workbench.universal_entry.contracts import FrozenPolicy, MarketFactEnvelope
 from bybit_workbench.universal_entry.fingerprint import canonical_json, fingerprint
@@ -44,11 +49,6 @@ from bybit_workbench.universal_entry.p90l90_real_account_routes import (
 from bybit_workbench.universal_entry.p90l90_real_contract_v3 import (
     ALLOWED_SYMBOLS,
     VERSION,
-)
-from bybit_workbench.p90_exit_source_identity import (
-    ExitSourceResolver,
-    ExitSourceUse,
-    DirectedExitSourceIdentity,
 )
 from bybit_workbench.universal_entry.p90l90_real_source_compatibility import (
     P90RealSourceIdentity,
@@ -325,6 +325,13 @@ def _flat_source_ready(
     now: datetime,
 ) -> None:
     ttls = _exit_native_ttls()
+    # The source rail is read-only, but a previous helper may have opened an
+    # implicit transaction on the long-lived connection. End that view before
+    # starting the bounded immutable snapshot; otherwise PostgreSQL's
+    # idle-in-transaction timeout can kill the connection between cycles.
+    rollback = getattr(source_connection, "rollback", None)
+    if callable(rollback):
+        rollback()
     with source_connection.transaction():
         source_connection.execute(
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
@@ -428,6 +435,9 @@ def _source_snapshot(
     now: datetime,
 ) -> _SourceSnapshot:
     ttl = _exit_native_ttls()[position.symbol]
+    rollback = getattr(source_connection, "rollback", None)
+    if callable(rollback):
+        rollback()
     with source_connection.transaction():
         source_connection.execute(
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"

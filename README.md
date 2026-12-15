@@ -95,10 +95,9 @@ boundary: `ARCH §7.1`. P90 R06 remains SOURCE_ONLY/NO-ORDER; financial
 `EntryDecision/EntryExecutionRequest` owner is account-scoped Universal Entry,
 future-only after the disarmed baseline (ARCH §60.5.3 / TC §4.19.2).
 
-Current R1 Entry-time exchange protection contract: catastrophic SL `-10%` +
-price-based TP at the causal opposite current L5-3 inner boundary; subsequent TP
-replacement belongs to Universal Exit. Exact owner document:
-`docs/TRADING_CONTOUR_RU.md` Protection and activation boundary.
+R1 is RETIRED; historical protection semantics and current trading authorization
+belong to `docs/TRADING_CONTOUR_RU.md` §1.10 and §4. No historical Strategy
+parameters are current defaults.
 
 PAPER/REAL is one Strategy/Entry/Exit lifecycle with mutually exclusive
 execution environments, not two trading implementations. Current contract:
@@ -196,9 +195,8 @@ workstreams выполняются параллельно; продвижени�
 production deploy lock.
 
 MAINTENANCE — task branch, не постоянная ветка. Target paths и staged
-enablement определены DEV §50.1. Source merge не равен установке или запуску
-cleanup; scope enforcement и generic maintenance rail пока NOT IMPLEMENTED и
-требуют следующего CORE changeset.
+enablement определены DEV §50.1. Source merge, installation, authorization and execution — разные состояния.
+Текущий source/enforcement/runtime status — DEV §50.1; не выводить его из bootstrap.
 
 ## Новый чат и незавершённая задача
 

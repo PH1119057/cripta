@@ -386,6 +386,48 @@ def _merged_pr(target: str) -> dict[str, Any]:
     return pr
 
 
+def _merged_pr_for_publication(publication: str, main: str) -> dict[str, Any]:
+    """Resolve a reviewed PR that contains an immutable publication commit."""
+    rows = _pages(f"/commits/{publication}/pulls")
+    matches = [
+        row
+        for row in rows
+        if row.get("merged_at")
+        and isinstance(row.get("merge_commit_sha"), str)
+        and SHA.fullmatch(row["merge_commit_sha"])
+        and (row.get("base") or {}).get("ref") == "main"
+        and (((row.get("head") or {}).get("repo") or {}).get("full_name") == REPOSITORY)
+    ]
+    if len(matches) != 1:
+        raise GitHubEvidenceError("MERGED_PR_AMBIGUOUS")
+    pr = matches[0]
+    number = pr.get("number")
+    head_sha = (pr.get("head") or {}).get("sha")
+    merge_sha = pr.get("merge_commit_sha")
+    if (
+        not isinstance(number, int)
+        or not isinstance(head_sha, str)
+        or SHA.fullmatch(head_sha) is None
+        or not isinstance(merge_sha, str)
+        or SHA.fullmatch(merge_sha) is None
+    ):
+        raise GitHubEvidenceError("MERGED_PR_INVALID")
+    if publication != merge_sha:
+        if not source_can_fast_forward(publication, head_sha):
+            raise GitHubEvidenceError("PUBLICATION_NOT_ON_PR_HEAD")
+        if not source_can_fast_forward(merge_sha, main):
+            raise GitHubEvidenceError("PUBLICATION_MERGE_NOT_ON_MAIN")
+    head_rows = _pages(f"/commits/{head_sha}/pulls")
+    exact_head_prs = {
+        row.get("number")
+        for row in head_rows
+        if ((row.get("head") or {}).get("sha") == head_sha)
+    }
+    if exact_head_prs != {number}:
+        raise GitHubEvidenceError("PR_HEAD_REUSED")
+    return pr
+
+
 def _status_checks(
     *,
     head_sha: str,
@@ -451,6 +493,16 @@ def source_can_fast_forward(source_head: str, target: str) -> bool:
         and base_commit == source_head
         and behind_by == 0
     )
+
+
+def verified_source_ancestor(
+    ancestor: str, descendant: str, *, git_reader: Callable[..., str],
+) -> bool:
+    """Prove local Git ancestry for a sealed source recovery decision."""
+    if not all(isinstance(value, str) and SHA.fullmatch(value)
+               for value in (ancestor, descendant)):
+        raise GitHubEvidenceError("SOURCE_ANCESTOR_SHA_INVALID")
+    return git_reader("merge-base", ancestor, descendant) == ancestor
 
 
 def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
@@ -568,6 +620,9 @@ class PublishedReleaseEvidence:
     required_checks: dict[str, str]
     ruleset_ids: tuple[int, ...]
     main_quality_run_id: int
+    # GitHub verifies this tree even when the local source mirror does not
+    # retain the squashed PR-head object.
+    merged_pr_head_tree: str | None = None
 
 
 def _exact_commit_tree(commit: str) -> str:
@@ -604,10 +659,11 @@ def _publication_main_quality(commit: str) -> int:
 def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
     """Re-attest an already published artifact without launching CI.
 
-    The publication must be an exact merged main commit, not a caller-selected
-    unreviewed candidate SHA. Current-main membership and required checks are
-    independently collected. A candidate contained in this publication still
-    needs the separately reviewed manifest, exact closure and host admission.
+    The publication must be either an exact merged main commit or an immutable
+    ancestor contained in one uniquely identified merged PR. Current-main
+    membership, PR-head checks and merge-commit main quality are independently
+    collected. A candidate contained in this publication still needs the
+    separately reviewed manifest, exact closure and host admission.
     The old latest-main-only release_evidence() remains unchanged.
     """
     if not isinstance(publication, str) or SHA.fullmatch(publication) is None:
@@ -619,15 +675,16 @@ def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
     if publication == main and tree != main_tree:
         raise GitHubEvidenceError("PUBLICATION_TREE_MISMATCH")
     required, ruleset_ids = _required_status_checks()
-    pr = _merged_pr(publication)
+    pr = _merged_pr_for_publication(publication, main)
     pr_head = pr["head"]["sha"]
-    # This reusable publication path currently admits the exact reviewed
-    # tree only. A different merged tree needs an explicitly proved final
-    # tree review, not inference from the old head's successful scope.
-    if _exact_commit_tree(pr_head) != tree:
-        raise GitHubEvidenceError("PUBLICATION_REVIEWED_TREE_DRIFT")
+    merge_sha = pr["merge_commit_sha"]
+    merged_pr_head_tree = None
+    if merge_sha == publication:
+        merged_pr_head_tree = _exact_commit_tree(pr_head)
+        if merged_pr_head_tree != tree:
+            raise GitHubEvidenceError("PUBLICATION_REVIEWED_TREE_DRIFT")
     checks = _status_checks(head_sha=pr_head, required=required)
-    main_quality = _publication_main_quality(publication)
+    main_quality = _publication_main_quality(merge_sha)
     if current_main() != (main, main_tree):
         raise GitHubEvidenceError("PUBLICATION_MAIN_MOVED_DURING_VERIFY")
     return PublishedReleaseEvidence(
@@ -640,6 +697,7 @@ def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
         required_checks=checks,
         ruleset_ids=ruleset_ids,
         main_quality_run_id=main_quality,
+        merged_pr_head_tree=merged_pr_head_tree,
     )
 
 
@@ -1162,14 +1220,19 @@ class OperationLedger:
             approval_hash = None
             if previous is not None:
                 fresh_cycle = (
-                    previous["result"] == "COMPLETED" and fresh_read
+                    previous["result"] in {"COMPLETED", "APPLICATION_BLOCKED"}
+                    and fresh_read
                     and operation.side_effect == "READ_ONLY" and denied is None
                     and owner_instruction is None
                 )
                 if fresh_cycle:
                     # A completed read can start a new observation with a new
-                    # correlation argument. This is never allowed after denial
-                    # or an unknown outcome, and the exact prior attempt stays.
+                    # correlation argument. An application-blocked read is also
+                    # terminal for its own attempt but has no external side
+                    # effect; after the caller repairs the read precondition,
+                    # the next invocation may observe it again. This is never
+                    # allowed after denial or an unknown outcome, and the
+                    # exact prior attempt stays.
                     fixed = {k: v for k, v in identity.items() if k not in {
                         "payload_hash", "payload_redacted", "exact_path_hash",
                     }}

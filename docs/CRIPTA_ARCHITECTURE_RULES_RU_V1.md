@@ -1,7 +1,7 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.22
-**Дата:** 2026-12-13
+**Версия:** 3.23
+**Дата:** 2026-12-15
 **Статус:** верхний канонический архитектурный контракт
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
@@ -1448,6 +1448,58 @@ Historical rows remain immutable audit evidence. DEV §50.6.1 owns the physical
 schema, permissions, rollout and acceptance. GLOSSARY §48 owns stable terms.
 Publishing this decision changes no production database, unit, process,
 financial gate, Exchange state or current release identity.
+
+#### 50.1.1.1 Transitional initial-registry admission — OWNER DECISION 2026-12-15 (#865)
+
+Трёхмесячный bootstrap-дефект показал, что требование восстановить всю старую
+process lineage до первой технической записи реестра связывает две разные
+вещи: (1) identity и минимальную работоспособность текущего компонента и (2)
+историческое доказательство того, как был запущен прежний процесс. Для
+восстановления работоспособности разрешается разделить эти доказательства, но
+не разрешается превращать неполную lineage в полную совместимость.
+
+**Capability matrix.**
+
+| До этого решения | После этого решения |
+|---|---|
+| Отсутствие старого PID/start time/invocation receipt могло блокировать всю initial generation, даже при exact текущем artifact и работающей роли. | Exact current identity и минимальная роль могут получить `TRANSITIONAL_ACCEPTED`; отсутствие исторической lineage фиксируется как `TRANSITIONAL_UNVERIFIED`. |
+| Техническая регистрация и functional readiness фактически проходили одним gate. | Техническая регистрация, directed contract resolution и financial/readiness lanes — отдельные типизированные gates. |
+| Невосстановленная lineage не различалась с поломанным компонентом. | `OBSERVED_ONLY`/broken role остаются недопустимыми; переходный статус разрешён только после текущей функциональной проверки и isolation proof. |
+
+**Admission contract.** `TRANSITIONAL_ACCEPTED` может быть записан только
+Release Controller в составе атомарной initial generation. Обязательны exact
+component id, source commit, artifact/dependency digests, loaded identity,
+actor/ACL/filesystem/DB boundary, minimal role-behavior evidence, immutable
+причина отсутствия lineage, список выполненных и пропущенных проверок,
+разрешённые lanes, owner и closure/expiry event. Runtime-компоненты не могут
+создавать этот статус сами, переписывать PID или фабриковать старую receipt.
+
+Разрешённый переходный scope ограничен технической регистрации, health,
+alert/retry, read-only observation и теми provider/consumer checks, которые не
+создают финансового действия. `BLOCKED_INPUT_CONTRACT` по-прежнему блокирует
+только зависимую functional lane. Любая lane с Entry/Execution/новым ордером,
+ARM, изменением существующей protection, account/permission или Exchange
+mutation остаётся закрытой до полного `ACCEPTED` и её собственных gates.
+Existing-position protection, Exit ownership, reconciliation и single-writer
+инварианты не ослабляются. Для Universal Exit переходная запись не заменяет
+строгую проверку protection/recovery и не даёт права переустановить или
+переписать действующую защиту.
+
+`OBSERVED_ONLY` означает только запуск/heartbeat/наблюдение без доказанной
+текущей роли и не может попасть в initial generation. Поломанный artifact,
+wrong actor/ACL, identity mismatch, corrupted receipt или unknown mutation
+остаётся `REJECTED`/BLOCKED, а не маскируется переходным статусом. Один
+непричастный компонент не блокирует техническую регистрацию других, но его
+зависимые lanes остаются `BLOCKED_INPUT_CONTRACT`.
+
+Переходный статус должен быть закрыт на ближайшем exact component release,
+на доказанном полном восстановлении lineage либо на отдельно заданном
+acceptance event — что наступит раньше; при истечении generation переводится
+в blocked/degraded до новой проверки. Полная initial generation и 28/28
+directed acceptance остаются отдельным terminal acceptance этапа 2.4. Это
+решение меняет только admission classification и порядок доказательств; оно не
+создаёт новый registry/writer, не разрешает production financial action и не
+является доказательством установленного или стабильного runtime.
 
 #### 50.1.2 Verified artifacts and bounded release execution — OWNER DECISION 2026-12-13 (#849 / #865)
 

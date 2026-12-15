@@ -1,7 +1,7 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.57
-**Дата:** 2026-12-12
+**Версия:** 12.58
+**Дата:** 2026-12-15
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
 
 # 1. Source of truth
@@ -168,6 +168,16 @@ cripta-source-sync.timer          enabled/active
 - source mirror не является live runtime и его обновление не является deploy;
 - tool-generated `.bak.*`, temp/overlay files не допускаются в staged
   changeset и удаляются из isolated worktree до final status/staging.
+
+### SentinelX capability summary — CHECKED HERE 2026-12-15
+
+Read-only `sentinel_capabilities(detail=summary)` on `robot`, agent 0.11.14,
+returned 527 allowed commands, 24 services and 7 file-operation paths (one writable).
+Full detail was truncated by the connector. Exact new inventory, equivalence,
+invocation frequency and change provenance are NOT_CHECKED_HERE. The 525-entry
+classification below is a dated 2026-12-14 snapshot, not a current allowlist
+classification or authorization to delete/change entries. No policy mutation
+was performed by this documentation audit.
 
 ### SentinelX capability snapshot — CHECKED HERE 2026-12-14
 

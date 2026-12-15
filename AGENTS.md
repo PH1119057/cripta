@@ -91,10 +91,9 @@ TRADING_CONTOUR §4.8; architecture boundary: ARCH §7.1. P90 R06 stays
 SOURCE_ONLY/NO-ORDER; account-scoped Universal Entry owns future-only financial
 promotion after its disarmed baseline (ARCH §60.5.3 / TC §4.19.2).
 
-Current R1 Entry-time exchange protection contract: catastrophic SL `-10%` +
-price-based TP at the causal opposite current L5-3 inner boundary; subsequent TP
-replacement belongs to Universal Exit. Exact owner document:
-`docs/TRADING_CONTOUR_RU.md` Protection and activation boundary.
+R1 is RETIRED; historical protection semantics and current trading authorization
+belong to `docs/TRADING_CONTOUR_RU.md` §1.10 and §4. No historical Strategy
+parameters are current defaults.
 
 PAPER/REAL mode must not fork Strategy/Entry/Exit semantics. One attempt selects
 exactly one execution environment; read current contract in ARCH §7.2,
@@ -238,16 +237,15 @@ proven и not-proven paths.
 
 MAINTENANCE — четвёртый process workstream, не architecture layer и не
 долгоживущая ветка. Exact target paths, исключения и staged enablement — DEV
-§50.1. Publication/install/job authorization/execution различаются. До
-отдельного CORE changeset scope checker и component rail остаются
-`NOT_IMPLEMENTED`; docs merge не разрешает destructive cleanup, DB/service
-mutation или обход текущего scope gate.
+§50.1. Publication/install/job authorization/execution различаются.
+Current scope checker/component rail status — DEV §50.1. Docs merge не разрешает
+destructive cleanup, DB/service mutation или обход текущего scope gate.
 
 ## Git housekeeping checkpoint — 2026-10-22
 
 Старые worktrees сохранены как исторические; их физическая уборка **не блокирует** новые scoped задачи. Но DEVELOPMENT_RELEASE §50.4 task discovery и проверка WIP/actor/job остаются обязательными. Датированный checkpoint: CURRENT_PROJECT_MAP §38, DOCUMENTATION_INDEX §52, supporting Issue #153. Исторический код/Strategy rules не переносить в `main` молча.
 
-## Project Instructions §§13–14 — 2026-10-22
+## Project Instructions и continuity
 При длинном job проверять реальный статус/QC и отдельно доставку уведомления; без подтверждённого push не обещать сообщение. Новый чат следует DEV §50.4; UI bootstrap versioned по INDEX §17.10–17.10.1, точный текст — operations/bootstrap/CHATGPT_PROJECT_INSTRUCTIONS_RU.txt. Это не отдельный канон.
 
 ## Owner-approved 30d indicators — 2026-10-26

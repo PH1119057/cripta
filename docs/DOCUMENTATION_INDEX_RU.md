@@ -1,7 +1,7 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.86
-**Дата:** 2026-12-14
+**Версия:** 3.88
+**Дата:** 2026-12-15
 **Статус:** канонический индекс документации
 
 # 1. Цель
@@ -50,7 +50,7 @@ If owner decision conflicts with canon:
 ```text
 CANON_CONFLICT=YES
 HARD_STOP=YES
-CANON=UPDATED_IN_CHANGESET
+CANON_UPDATE_REQUIRED=YES
 OWNER_DECISION_REQUIRED=YES
 ```
 
@@ -175,8 +175,11 @@ Hard Stop, не использовать память/history как канон 
    локальное зеркало владельца также получает GitHub `main` своим штатным sync-механизмом;
 3. формируется набор всех 11 current Project Source файлов из `docs/`;
 4. root `README.md` и `AGENTS.md` сверяются с current paths/pre-read/routing;
-5. владелец полностью заменяет старые Project Source;
-6. дополнительные материалы не получают authority автоматически.
+5. проверить exact Git blob SHA каждого из 11 файлов (при необходимости
+   нормализовать CRLF → LF) относительно одного verified main commit;
+   совпадение только Версия/Дата не является proof;
+6. владелец полностью заменяет старые Project Source;
+7. дополнительные материалы не получают authority автоматически.
 
 Все current routed docs находятся в Project Source, но читаются только по
 соответствующему route. Наличие в Project Source не расширяет их authority и
@@ -224,7 +227,7 @@ LIVE authorization.
 - current substantive docs живут только в `docs/`;
 - canonical repository root target задаёт DEVELOPMENT_RELEASE §50.0:
   system `.github/` + project roots `docs/`, `engine/`, `research/`, `archive/`;
-  current `src/operations/production/scripts/tests/config` являются transitional CORE
+  current `src/operations/scripts/tests/config` являются transitional CORE
   layout до отдельной tested migration, а не дополнительной постоянной topology;
 
 - root Markdown entrypoints — только `README.md` и `AGENTS.md`;
@@ -455,7 +458,10 @@ Implementation remains separately verified in the single active CORE #849 task.
 Для token sets, lifecycle chain, LIVE-arm gate list и других duplicated mirrors
 обязательно указан canonical owner document. Остальные документы либо
 ссылаются на owner, либо зеркалят список только при наличии exact consistency
-test. Нельзя независимо редактировать две «канонические» копии.
+test. Нельзя независимо редактировать две «канонические» копии. README, AGENTS и
+Project Instructions содержат указатели на owner, а не исторические торговые
+параметры или изменяемые operational status/counts. Датированные evidence и
+текущая policy не смешиваются.
 
 ## 17.4 MAP time semantics
 
@@ -534,6 +540,9 @@ FILESYSTEM_CONTOUR_SEPARATION
 GOVERNANCE_TESTS
 FULL_PYTEST when repository tests are affected/available
 ```
+
+Содержательное изменение current документа требует обновить его Версия/Дата
+в том же changeset. Версия/Дата — навигационные метаданные, не замена blob SHA.
 
 Documentation-only commit не считается безопасным только потому, что он не
 меняет Python/code: неверный routing, stale MAP или ошибочная identity
@@ -1685,3 +1694,34 @@ state or close #865.
 Project Source remains the same 11 files. No file path, mandatory BASE read or
 task routing changes. README, AGENTS and derived Project Instructions bootstrap
 are synchronized so a new executor reaches this decision before CORE mutation.
+
+
+## 88. Transitional initial-registry admission — OWNER DECISION 2026-12-15 (#865)
+
+Owner approved a bounded distinction between technical initial-registry
+admission and full component compatibility/runtime acceptance. When exact current
+artifact identity, actor/ACL/path boundaries and minimal owned function are
+proven but old PID/start-time/invocation lineage cannot be reconstructed, the
+Release Controller may record `TRANSITIONAL_ACCEPTED` with immutable
+`TRANSITIONAL_UNVERIFIED` lineage evidence. `OBSERVED_ONLY`, broken identity,
+wrong actor/ACL, forged receipt and unknown mutation remain inadmissible.
+
+Canonical owners:
+
+- stable terms and status meanings: `GLOSSARY §48`;
+- admission/architecture boundary and capability matrix:
+  `ARCH §50.1.1.1`;
+- schema/controller implementation and acceptance: `DEVELOPMENT_RELEASE §50.6.1`;
+- A1–A4 activation steps and roadmap relation: `DEVELOPMENT_RELEASE §50.7.1.1`;
+- dated runtime evidence and actual production state: `CURRENT_PROJECT_MAP` and
+  Issue `#865`.
+
+The 2.3 / RC6 actual 28/28 shadow/parity and 2.4 initial-generation admission
+are distinct gates; DEV §50.7.1.1 owns the sequence and evidence boundary.
+The transitional status is technical/observational only. It does not widen
+contracts, grant readiness/ARM, enable Entry/Execution or Exchange mutation,
+replace existing-position protection, or create a second registry writer.
+Dependent lanes remain `BLOCKED_INPUT_CONTRACT` until their own directed
+contract and behavior gates pass. Full initial-generation and 28/28 acceptance
+remain separate terminal evidence; the documentation merge itself changes no
+DB, unit, process, Exchange or financial state.

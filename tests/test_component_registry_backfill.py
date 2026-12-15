@@ -1175,6 +1175,25 @@ def test_exit_physical_observation_cannot_admit_initial_activation():
         )
 
 
+def test_transitional_lineage_admission_is_explicit_and_behavior_pending_stays_blocked():
+    from dataclasses import replace
+
+    transitional = replace(
+        member("EXIT"), selection_kind="EXIT_SUCCESSOR_TRANSITIONAL",
+        selection_journal_sha256="f"*64,
+    )
+    snapshot = backfill.inventory_snapshot((transitional,))[0]
+    assert snapshot["admission"]["status"] == "TRANSITIONAL_ACCEPTED"
+    assert snapshot["admission"]["lineage"] == "TRANSITIONAL_UNVERIFIED"
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((transitional,))
+    backfill._require_admissible_inventory((transitional,), allow_transitional=True)
+
+    pending = replace(transitional, selection_kind="EXIT_SUCCESSOR_OBSERVED_PENDING")
+    with pytest.raises(backfill.BackfillBlocked, match="OBSERVATION_ONLY_INVENTORY"):
+        backfill._require_admissible_inventory((pending,), allow_transitional=True)
+
+
 def test_observer_new_invocation_is_observation_not_acceptance():
     from dataclasses import replace
 
@@ -1185,8 +1204,14 @@ def test_observer_new_invocation_is_observation_not_acceptance():
     assert not backfill._observer_invocation_matches(after, before, observation_only=False)
     assert backfill._observer_invocation_matches(after, before, observation_only=True)
     for changed in ({**after, "commit": "b"*40}, {**after, "cwd": "/other"},
-                    {**after, "restarts": "1"}, {**before, "restarts": "1"}):
+                    {**after, "restarts": "not-a-count"}, {**before, "restarts": "1"}):
         assert not backfill._observer_invocation_matches(changed, before, observation_only=True)
+    assert backfill._observer_invocation_matches(
+        {**after, "restarts": "2"}, before, observation_only=True,
+    )
+    assert not backfill._observer_invocation_matches(
+        {**after, "restarts": "2"}, before, observation_only=False,
+    )
     kind = "OBSERVER_INVOCATION_OBSERVED"
     row = replace(member("ENTRY_OBSERVER"), selection_kind=kind,
                   selection_journal_sha256="f"*64)
@@ -1440,7 +1465,9 @@ def test_exit_repeat_rollback_selects_restored_process_and_proves_checkpoint(tmp
     preparations = {forward_raw: forward_prepared, rollback_raw: rollback_prepared}
     monkeypatch.setattr(stage, "_selected_successor_preparation",
                         Mock(side_effect=lambda raw, **kw: ({}, preparations[raw])))
-    monkeypatch.setattr(stage, "_successor_request", Mock(side_effect=plans.__getitem__))
+    monkeypatch.setattr(stage, "_successor_request", Mock(
+        side_effect=lambda raw, **_kwargs: plans[raw],
+    ))
     monkeypatch.setattr(backfill, "_protected_read", lambda path, *a, **kw: path.read_bytes())
     monkeypatch.setattr(backfill, "_inventory_history_paths",
                         lambda root, pattern: sorted(root.glob(pattern)))
@@ -1727,3 +1754,179 @@ def test_preinitial_prior_requires_real_same_release_observer_reattestation(monk
     else:
         with pytest.raises(RuntimeError):
             check()
+
+
+def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_path):
+    from types import SimpleNamespace
+
+    baseline, historical_baseline, dependency, main = "b" * 40, "a" * 40, "d" * 64, "f" * 40
+    prepared = backfill._canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+    })
+    raw = backfill._canonical({"schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR"})
+    key = backfill.digest(raw)
+    plan = {
+        "component": "EXIT", "baseline_commit": historical_baseline, "source_commit": baseline,
+        "dependency_digest": dependency,
+    }
+    process = {
+        "pid": 11, "n_restarts": 0, "pid_start_ticks": "123",
+        "loaded_exit_component_commit": baseline,
+        "expected_dependency_digest": dependency,
+    }
+    evidence = {
+        "runtime_behavior_verified": True, "financial_readiness": "NOT_CHECKED_HERE",
+        "real_position_exit": "NOT_EXERCISED", "samples": 3, "seconds": 31,
+        "process": process, "pid": 11,
+    }
+    at = "2026-12-15T00:00:00+00:00"
+    rows = [{
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+        "manifest_sha256": "e" * 64, "prior_pid": 10, "request_sha256": key,
+        "prepare_request_sha256": backfill.digest(prepared),
+        "backup": str(tmp_path / ("exit-successor-" + key)),
+    }]
+    rows += [{"phase": phase, "at": at} for phase in (
+        "SUCCESSOR_STOP_INTENT", "SUCCESSOR_BINDING_INTENT",
+        "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT",
+    )]
+    rows.append({
+        "phase": "COMPONENT_RUNTIME_ACCEPTED", "at": at,
+        "source_commit": baseline, "dependency_digest": dependency,
+        "neighbors_unchanged": True, "trading_effect": "NONE", "evidence": evidence,
+    })
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_args, **_kwargs: ({}, prepared),
+        _successor_request=lambda _prepared, **_kwargs: plan,
+    )
+    body = b"".join(backfill._canonical(row) + b"\n" for row in rows)
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "show"
+        return raw if args[1].startswith(main + ":") else prepared
+
+    selected = backfill.exit_successor_selection(
+        stage, key, body, expected=(baseline, dependency), reviewed_main=main,
+        git_bytes=git_bytes, backup_root=tmp_path, historical_successor=True,
+    )
+    assert selected.plan == plan
+    selected_current = backfill.exit_successor_selection(
+        stage, key, body, expected=(baseline, dependency), reviewed_main=main,
+        git_bytes=git_bytes, backup_root=tmp_path,
+    )
+    assert selected_current.plan == plan
+
+
+def test_historical_exit_successor_accepts_one_exact_skipped_journal_bridge(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    key, bridge_key = "1" * 64, "2" * 64
+    expected = ("e" * 40, "d" * 64)
+    plan = {
+        "component": "EXIT", "source_commit": "b" * 40,
+        "baseline_commit": "a" * 40, "dependency_digest": expected[1],
+    }
+    bridge_plan = {
+        "component": "EXIT", "source_commit": expected[0],
+        "baseline_commit": plan["source_commit"],
+        "dependency_digest": expected[1],
+        "prior_successor_request_sha256": key,
+    }
+    rows = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": bridge_key,
+         "reviewed_main": "f" * 40},
+        {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": expected[0],
+         "dependency_digest": expected[1], "neighbors_unchanged": True,
+         "trading_effect": "NONE"},
+    ]
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in rows)
+    )
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
+    monkeypatch.setattr(backfill, "_reviewed_request_bytes", lambda *args: b"bridge")
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_args, **_kwargs: ({}, b"prepared"),
+        _successor_request=lambda _prepared, **_kwargs: bridge_plan,
+    )
+    bridge = backfill._historical_predecessor_bridge(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    assert bridge == {
+        "request_sha256": bridge_key,
+        "reviewed_main": "f" * 40,
+        "plan": bridge_plan,
+    }
+    assert backfill._historical_predecessor_link(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical({**row, "trading_effect": "UNKNOWN"}) + b"\n"
+                for row in rows)
+    )
+    assert not backfill._historical_predecessor_link(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+
+
+def test_historical_exit_successor_accepts_bridge_to_physical_predecessor(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    key, bridge_key = "1" * 64, "2" * 64
+    expected = ("e" * 40, "d" * 64)
+    plan = {
+        "component": "EXIT", "source_commit": "f" * 40,
+        "baseline_commit": expected[0], "dependency_digest": expected[1],
+    }
+    requested_plan = {
+        "component": "EXIT", "source_commit": "c" * 40,
+        "baseline_commit": "b" * 40, "dependency_digest": expected[1],
+    }
+    bridge_plan = {
+        "component": "EXIT", "source_commit": expected[0],
+        "baseline_commit": requested_plan["source_commit"],
+        "dependency_digest": expected[1],
+        "prior_successor_request_sha256": key,
+    }
+    requested_rows = [{"phase": "SUCCESSOR_ADMISSION", "request_sha256": key,
+                       "reviewed_main": "a" * 40}]
+    bridge_rows = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": bridge_key,
+         "reviewed_main": "f" * 40},
+        {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": expected[0],
+         "dependency_digest": expected[1], "neighbors_unchanged": True,
+         "trading_effect": "NONE"},
+    ]
+    (tmp_path / ("exit-successor-" + key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in requested_rows)
+    )
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in bridge_rows)
+    )
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
+    monkeypatch.setattr(
+        backfill, "_reviewed_request_bytes", lambda *args: b"requested",
+    )
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda raw, **_kwargs: ({}, b"prepared"),
+    )
+    # The candidate bridge must be evaluated against the request named by key.
+    calls = iter((requested_plan, bridge_plan))
+    stage._successor_request = lambda _prepared, **_kwargs: next(calls)
+    bridge = backfill._historical_predecessor_bridge(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    assert bridge == {
+        "request_sha256": bridge_key,
+        "reviewed_main": "f" * 40,
+        "plan": bridge_plan,
+    }

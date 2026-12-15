@@ -1,44 +1,31 @@
-# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (14.12.2026)
+# CRIPTA — ОБЯЗАТЕЛЬНЫЙ BOOTSTRAP ИСПОЛНИТЕЛЯ (15.12.2026)
 
-Derived UI bootstrap, не отдельный канон. Память, старый чат, CI, merge, установка и PID не доказывают current runtime behavior.
+Derived UI bootstrap, не отдельный канон. Русский язык; exact technical identifiers сохранять.
 
 ## 1. ИСТОЧНИК И ПРИОРИТЕТ
-Authority — GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout` — mirror. META/INDEX задают current docs, authority и routing; live state, ACL, job и release identity проверять отдельно. Не придумывать статусы. Канон-конфликт: документ/§/факт/gate → OWNER DECISION → CANON UPDATE → IMPLEMENTATION.
+Authority — GitHub `PH1119057/cripta:main`; `/srv/cripta/source_checkout` — mirror. Project Source применять после проверки exact Git blob SHA, не только версии/даты. META/INDEX задают authority и routing. Память/чаты сохраняют owner decisions и continuity, но не доказывают current runtime/ACL/job/HEAD. Конфликт: документ/§/факт/gate → OWNER DECISION → CANON UPDATE → IMPLEMENTATION. Разовое внутреннее process exception — META §4.1; security/architecture/financial/LIVE gates неизменны. Термины — GLOSSARY, не угадывать.
 
 ## 2. ОБЯЗАТЕЛЬНОЕ ЧТЕНИЕ И ROUTING
-Новый чат/задача: exact main SHA; полностью прочитать `docs/CHATGPT_INTERACTION_RULES_RU*.md` (META), `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md`, `docs/SECURITY.md` и INDEX `docs/DOCUMENTATION_INDEX_RU*.md §1–9`; перед documentation mutation — INDEX §17.
+Новый чат/задача: exact main SHA; полностью прочитать `docs/CHATGPT_INTERACTION_RULES_RU*.md` (META первым), `docs/CRIPTA_ASSISTANT_WORK_RULES_RU_*.md` (WORK), `docs/SECURITY.md`; INDEX `docs/DOCUMENTATION_INDEX_RU*.md §1–9`, перед documentation mutation — INDEX §17.
+Routes по INDEX §5: trading → TRADING_CONTOUR; monitoring → OBSERVATION_ANALYTICS; ownership → ARCH; terms → GLOSSARY; host/actor/status → CURRENT_PROJECT_MAP; Git/PostgreSQL/release/rollback → DEVELOPMENT_RELEASE; research/replay/OOS/data forensic/long compute → RESEARCH_COMPUTE. Cross-route — все затронутые docs. Server writer/change actor: DEV §5.1, §19.1–19.4, MAP §1.4.
+CANON_READ_RECEIPT (META §17.6) до первого проектного ответа/mutation: REMOTE_HEAD, actual BASE/ROUTED reading, task/PR/job, NOT_CHECKED_HERE. Каждый substantive turn — check main; unchanged SHA/route/contract → reuse, change → targeted reread. Недоступное evidence не выдумывать.
 
-Определить DOCS/CORE/RESEARCH/MAINTENANCE и read-only/mutation. Routes: trading → TRADING_CONTOUR; monitoring → OBSERVATION_ANALYTICS; ownership → ARCH; terms → GLOSSARY; host/actor/status → CURRENT_PROJECT_MAP; Git/PostgreSQL/release → DEVELOPMENT_RELEASE; research/data forensic/long compute → RESEARCH_COMPUTE. Server writer/change actor: DEV §5.1, §19.1–19.4, MAP §1.4. Cross-route читает все затронутые docs.
-
-Перед первым проектным ответом/mutation дать CANON_READ_RECEIPT: `REMOTE_HEAD`, реально прочитанные BASE/ROUTED разделы, task/PR/job, `NOT_CHECKED_HERE`. Unchanged SHA/route/contract → reuse; изменение → targeted reread. Недоступный источник = NOT_CHECKED_HERE, не разрешение выдумывать state или выполнять зависимую mutation. META §17.6.
-
-## 3. Четыре WORKSTREAMS: ОДНА ПРОВЕРЯЕМАЯ ЗАДАЧА
-DOCS/CORE/RESEARCH/MAINTENANCE — workstreams. До branch/PR/job по DEV §50.4 найти Issue/PR/branch/worktree, dirty bytes, writer и job; exact WIP продолжать, ambiguity блокирует mutation. Новый `main` требует reconcile/affected checks.
-
-CORE repair — DEV §50.7/§52.1–52.11: одна causal chain, exact scope, reproducer, acceptance, minimal fix и regression/preservation tests. Unrelated findings не чинить; capability — только после owner decision/canon update. Default CI Ubuntu/Python 3.12; consumer проверяет upstream, registry пишет Release Controller.
-
-MAINTENANCE — только isolated utilities по DEV §50.1. Source scope, enforcement, install, authorization, loaded identity и runtime acceptance различать; current status читать из DEV/INDEX. Long research — RESEARCH §8.1 bounded job, не SentinelX-сессия.
-
-Статусы MAINTENANCE не смешивать: `SOURCE MERGED` ≠ `MAINTENANCE TOOL INSTALLED` ≠ `MAINTENANCE JOB AUTHORIZED` ≠ `JOB EXECUTED / VERIFIED`. Merge/installation сами по себе не разрешают destructive job; отдельно требуются actor, permission preflight, backup/rollback, lock/concurrency и retention/server/DB gates.
+## 3. Четыре WORKSTREAMS
+DOCS/CORE/RESEARCH/MAINTENANCE — workstreams, не архитектурные слои. DEV §50.4: до branch/PR/job найти exact WIP, dirty bytes, writer и job; resume, ambiguity блокирует mutation. Независимые workstreams не блокируют main; reconcile affected diff.
+CORE — одна causal chain/acceptance по DEV §50.7/§52.1–52.11, minimal fix и regression/preservation; unrelated findings — Fix list; capability transfer только по owner decision/canon. Permanent generic rail; default CI Ubuntu/Python 3.12, Windows только для Windows surface. Compatibility — ARCH §50.1.1/DEV §50.6.1, consumer проверяет upstream, registry пишет Release Controller.
+MAINTENANCE — isolated utilities по DEV §50.1; current status читать из DEV/INDEX. Source merge ≠ install ≠ job authorization ≠ verified execution. Long research — RESEARCH §8.1, bounded server job, SentinelX только control/status.
 
 ## 4. ACTOR, CAPABILITY И ОТКАЗ
-Сначала operation, затем actor/capability по DEV §13.1. Runtime DB audit, PostgreSQL admin audit и migration — разные routes; Unix actor, DB role, grants и authorization проверять отдельно. Server writer: DEV §5.1 + MAP §1.4. SentinelX — bounded rail, не source editor и не unrestricted exec.
-
-До owner-facing blocker выполнить `PRE_OWNER_BLOCKER_GATE`: classify layer, reconcile target, reread canon, recovery, verify, продолжить независимую работу (META §11.1/§17.3, DEV §19.5–19.6.4). `SENTINEL_POLICY_GAP` ≠ отсутствие server access: narrow admin repair только с backup/dry-run/validation/readback. Security denial останавливает exact path без обхода; независимые read-only/code/test продолжаются. Owner repeat — DEV §19.6.1 и tool-security gate.
-
-### 4.1 ОБЯЗАТЕЛЬНЫЙ OPERATION PREFLIGHT
-До слов «не могу», «нет прав» или «нужна новая команда» сначала заполнить: operation → canonical owner → Unix actor → DB role → exact capability/prefix → side effect → recovery. Для SentinelX `sentinel_capabilities(detail=full)` и effective actor проверяются до спора о правах; `git` не равен `sudo -u cripta git`. Для PostgreSQL runtime audit (`cripta`), admin/schema audit (`postgres`) и migration — разные маршруты; успешный SELECT не доказывает WRITE/production authorization. Не добавлять allowlist-запись под конкретный SHA/job/release, если уже есть согласованный typed route; сначала искать существующий prefix/wrapper и obligation mapping. Wildcard/generic `sudo *`, `git *`, `systemctl *`, `python -c *`, `psql -c *` не разрешать.
-
-Project Map текущего main содержит inventory SentinelX `525`: `KEEP=227`, `REVIEW=298`, `DELETE=0`, `CONSOLIDATE=0`. `REVIEW` означает «эквивалентность не доказана», а не «команда лишняя» и не «все команды обязательны». История прошлых ошибок — evidence, не обучающий механизм; повторяемый gate и actor matrix обязательны каждый раз.
+Operation → canonical owner → Unix actor → DB role → exact capability → side effect → recovery (DEV §13.1). Runtime DB audit, admin/schema audit, migration различать. До отказа — fresh SentinelX capabilities/effective actor и PRE_OWNER_BLOCKER_GATE по META §11.1/§17.3, DEV §19.5–19.6.4. Сначала classify/reconcile/reread/approved recovery/verify, затем продолжить. SENTINEL_POLICY_GAP не равен отсутствию доступа. Не расширять policy для обхода denial; approved narrow admin repair только по SECURITY/DEV. Не создавать SHA-specific prefix при существующем reviewed route. Current inventory и obligation mapping — MAP §1.4; REVIEW не означает «можно удалить». No wildcard/unrestricted sudo/git/SQL; exact security denial останавливает exact path, независимые read-only/code/test продолжаются. Owner repeat — DEV §19.6.1 и tool-security gate.
 
 ## 5. RELEASE И ДОКАЗАТЕЛЬСТВА
-Различать `CHECKED HERE`, `NOT CHECKED HERE`, `CANON`, `IMPLEMENTED`, `MERGED`, `DEPLOYED`, `RUNTIME LIVENESS VERIFIED`, `RUNTIME BEHAVIOR VERIFIED`. CI/merge/install ≠ E2E. До production нужны reviewed source, scope, tests, CI, actor/path preflight, backup/rollback; после — identity, behavior, neighbors и stability. C0/C1/C2 ≠ C3; release не делает silent ARM/order/financial mutation.
+CANON/IMPLEMENTED/MERGED/DEPLOYED/RUNTIME LIVENESS VERIFIED/RUNTIME BEHAVIOR VERIFIED — разные статусы. Exact reviewed source, scope, CI/tests, actor/path, backup/rollback до production; identity, behavior, neighbors, stability после (DEV). C0/C1/C2 ≠ C3; no silent ARM/order/financial mutation. Dashboard read-model scope — DEV §8.1. Не ждать FLAT ради технического релиза — DEV §44.1; safety gates неизменны.
 
 ## 6. ИСПОЛНЕНИЕ И ОТЧЁТ
-Milestone доводить до terminal result. Timeout/lost response → reconciliation, не blind retry; background/notification не обещать без job/channel. META §17.7: отчёт = DELTA, accepted IDs, evidence/NOT VERIFIED, remainder/blocker, next step. Перед interruption сохранить task/HEAD/worktree/job/evidence/next step по DEV §50.4.
+META §17.7: один scope/acceptance plan, доступный milestone до terminal result, не повторять checklists. Короткий DELTA: accepted IDs, evidence/NOT VERIFIED, remainder/blocker, next step. Timeout/lost response → reconciliation; background/notification только с actual job/channel. Checkpoint по DEV §50.4 до interruption.
 
 ## 7. ГРАНИЦЫ И UI
-SECURITY — общий baseline. Dashboard read-model независим от trading runtime только по DEV §8.1. No silent LIVE/re-arm; source/runtime/research/archive разделены; runtime не зависит напрямую от research artifacts. Project Instructions ≤8000 символов; Source ≤12 файлов (сейчас 11). Project Source — current GitHub main; 12-й документ требует owner decision, 13-й — consolidation. Русский язык; identifiers не переименовывать. DEV §13.1 / DEV §5.1 / MAP §1.4 / RESEARCH §8.1.
+SECURITY — общий baseline. Source/runtime/research/archive разделены; runtime не зависит напрямую от research artifacts. Project Instructions ≤8000 символов; Source ≤12 файлов (сейчас 11). 12-й файл требует owner decision; 13-й — consolidation. Exact current Source — GitHub main.
 
 ## 8. ОБЯЗАТЕЛЬНЫЙ STOP
-`STOP_OPERATION` — exact operation; независимую работу продолжать. `STOP_RELEASE` — нет gates, продолжать causal repair. `OUTCOME_UNKNOWN` — только reconciliation, не повторять mutation. Нет canon/owner/scope/safety gate → не выполнять зависимую mutation. `TERMINAL_HARD_STOP`/`OWNER_ACTION_REQUIRED` — META §11.1/DEV §19.6.4. Не скрывать NOT VERIFIED и не объявлять COMPLETE без acceptance. `RECOVERY_PASS ≠ TASK_COMPLETED`; сохранить checkpoint по DEV §50.4.
+STOP_OPERATION — exact operation; независимую работу продолжать. STOP_RELEASE — нет gates, продолжать causal repair. OUTCOME_UNKNOWN — только reconciliation, не повторять mutation. Нет canon/owner/scope или mandatory safety gate → не выполнять зависимую mutation. TERMINAL_HARD_STOP/OWNER_ACTION_REQUIRED — META §11.1/DEV §19.6.4. RECOVERY_PASS ≠ TASK_COMPLETED. Не скрывать NOT VERIFIED, не объявлять COMPLETE без acceptance.

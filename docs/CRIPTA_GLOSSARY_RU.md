@@ -1,7 +1,7 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.22
-**Дата:** 2026-12-12
+**Версия:** 3.23
+**Дата:** 2026-12-15
 **Статус:** обязательный канонический терминологический контракт
 
 Если термин владельца отсутствует здесь или допускает несколько трактовок,
@@ -44,7 +44,7 @@ stop и TP как fixed percent либо exact Strategy-owned price/fact referen
 Наличие такой рамки не передаёт Entry/Execution ownership последующей
 динамической Exit policy.
 
-Для current R1 initial protection состоит из catastrophic SL `-10%` и
+Для исторической R1 (RETIRED 2026-10-26, TC §1.10) initial protection состояла из catastrophic SL `-10%` и
 price-based TP на Exit-owned RAW структурном экстремуме L5-3:
 LONG -> `max(high36)`, SHORT -> `min(low36)` по полностью закрытым 5m свечам, без ATR200.
 После Entry последующее изменение TP принадлежит Universal Exit.
@@ -1382,6 +1382,26 @@ loaded release и выбранных provider contracts. Оно позволяе
 неоднозначен, устарел или несовместим. Новые зависимые финансовые действия
 запрещены; health/alert/retry и несвязанные линии сохраняются. Само состояние
 не означает обязательный process exit и не даёт права остановить provider.
+
+**TRANSITIONAL_ACCEPTED / переходно допущен** — ограниченный статус технической
+регистрации component release в initial deployment generation, когда exact
+текущие source/artifact identity, actor/ACL/path boundaries и минимальная
+функциональная роль проверены, но историческая lineage (например, старый
+PID/start time или invocation receipt) не может быть доказан. Это **не** полный
+`ACCEPTED`, не доказательство upstream compatibility, не runtime stability,
+не readiness, не OWNER ARM и не разрешение нового финансового действия.
+Статус обязан содержать exact component/release identity, immutable reason,
+проверенные и пропущенные проверки, разрешённые lanes и точное условие
+закрытия/истечения. `TRANSITIONAL_ACCEPTED` допускается только через Release
+Controller и только для явно перечисленных технических/наблюдательных lanes.
+
+**TRANSITIONAL_UNVERIFIED / переходно не подтверждено** — значение lineage или
+historical-evidence поля, а не самостоятельный admission status. Оно означает,
+что старое invocation/observation доказательство не восстановлено; его нельзя
+повысить до `ACCEPTED` без новой проверки. Одного запуска, heartbeat или
+наблюдения процесса недостаточно: такой случай без отдельной текущей
+functional-role проверки классифицируется как `OBSERVED_ONLY` и не допускается
+в initial generation.
 
 **Legacy Cohort Compatibility / legacy cohort digest** — переходный механизм,
 который связывает несколько независимо выпускаемых компонентов общим digest,

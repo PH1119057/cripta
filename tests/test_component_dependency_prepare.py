@@ -9,6 +9,7 @@ import sys
 import zipfile
 from datetime import UTC
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,68 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "operations/infrastructure"))
 import component_dependency_prepare as stage  # noqa: E402
 import component_release_host as host  # noqa: E402
+
+
+def test_exit_stale_preinitial_candidate_is_quarantined_only_when_inactive(
+    tmp_path, monkeypatch,
+):
+    root = tmp_path / "releases" / ("a" * 40)
+    root.mkdir(parents=True)
+    expected = {"component": "EXIT", "source_commit": "a" * 40}
+    existing = {**expected, "preinitial_market": {"observation_sha256": "b" * 64}}
+    manifest = json.dumps(existing, sort_keys=True).encode()
+    expected_manifest = json.dumps(expected, sort_keys=True).encode()
+    (root / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    monkeypatch.setattr(
+        host, "_protected",
+        lambda path, **kwargs: SimpleNamespace(st_size=path.stat().st_size),
+    )
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+
+    stage._quarantine_stale_exit_preinitial_candidate(
+        root, {"COMPONENT_MANIFEST.json": expected_manifest}, prior_unit=b"old unit",
+    )
+
+    assert not root.exists()
+    quarantined = list(root.parent.glob(root.name + ".stale-preinitial-*"))
+    assert len(quarantined) == 1
+    assert (quarantined[0] / "COMPONENT_MANIFEST.json").read_bytes() == manifest
+
+
+def test_exit_stale_preinitial_candidate_does_not_quarantine_active_or_unrelated(
+    tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(
+        host, "_protected",
+        lambda path, **kwargs: SimpleNamespace(st_size=path.stat().st_size),
+    )
+    monkeypatch.setattr(host, "_syncdir", lambda path: None)
+    expected = {"component": "EXIT", "source_commit": "a" * 40}
+    expected_manifest = json.dumps(expected, sort_keys=True).encode()
+
+    active = tmp_path / "active"
+    active.mkdir()
+    (active / "COMPONENT_MANIFEST.json").write_bytes(
+        json.dumps({**expected, "preinitial_market": {"x": 1}}, sort_keys=True).encode()
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STALE_CANDIDATE_ACTIVE"):
+        stage._quarantine_stale_exit_preinitial_candidate(
+            active, {"COMPONENT_MANIFEST.json": expected_manifest},
+            prior_unit=str(active).encode(),
+        )
+    assert active.exists()
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "COMPONENT_MANIFEST.json").write_bytes(
+        json.dumps({**expected, "other": 1}, sort_keys=True).encode()
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_STALE_CANDIDATE_KIND"):
+        stage._quarantine_stale_exit_preinitial_candidate(
+            unrelated, {"COMPONENT_MANIFEST.json": expected_manifest},
+            prior_unit=b"old unit",
+        )
+    assert unrelated.exists()
 
 
 def request():
@@ -72,6 +135,47 @@ def test_current_request_and_exact_reviewed_manifest():
     files = stage.dep._records(manifest, plan["manifest_sha256"])
     assert stage.dep.digest(recipe) == plan["recipe_sha256"]
     assert set(json.loads(recipe)) == set(files) - {stage.dep._LAUNCHER}
+
+
+def test_exit_prior_process_revalidation_is_one_exact_old_release_restart():
+    historical = {
+        "pid": 100, "pid_start_ticks": 200, "n_restarts": 0,
+        "loaded_exit_component_commit": "a" * 40,
+        "expected_dependency_digest": "b" * 64,
+    }
+    current = {**historical, "pid": 101, "pid_start_ticks": 300, "n_restarts": 1}
+    assert stage._exit_prior_process_revalidation(current, historical) == {
+        "kind": "SAME_RELEASE_REATTESTED",
+        "historical_pid": 100, "historical_start_ticks": 200,
+        "historical_n_restarts": 0, "observed_pid": 101,
+        "observed_start_ticks": 300, "observed_n_restarts": 1,
+    }
+    assert stage._exit_prior_process_revalidation(historical, historical) is None
+    for invalid in (
+        {**current, "loaded_exit_component_commit": "c" * 40},
+        {**current, "n_restarts": 2},
+        {**current, "pid": 100},
+        {**current, "extra": "drift"},
+    ):
+        with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+            stage._exit_prior_process_revalidation(invalid, historical)
+
+
+def test_exit_activation_reuses_preparation_reattest_but_binds_receipt_pid():
+    historical = {
+        "pid": 100, "pid_start_ticks": 200, "n_restarts": 0,
+        "loaded_exit_component_commit": "a" * 40,
+        "expected_dependency_digest": "b" * 64,
+    }
+    current = {**historical, "pid": 101, "pid_start_ticks": 300, "n_restarts": 1}
+    stage._exit_activation_prior_process(current, historical, receipt_pid=101)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+        stage._exit_activation_prior_process(current, historical, receipt_pid=100)
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PRIOR_PID"):
+        stage._exit_activation_prior_process(
+            {**current, "n_restarts": 2, "pid": 102, "pid_start_ticks": 400},
+            historical, receipt_pid=102,
+        )
 
 
 def test_controller_dispatches_only_fixed_prepare_adapter(monkeypatch, tmp_path):
@@ -5186,6 +5290,13 @@ def test_permanent_release_controller_admits_every_registered_owner(component):
     plan = {**_ws_file_request(), "component": component}
     if component in stage._RESEARCH_OWNERS:
         plan["research_idle_digest"] = "9" * 64
+    if component == "EXIT":
+        plan.update(
+            preinitial_market_observation_sha256="c" * 64,
+            preinitial_market_source_commit="d" * 40,
+            preinitial_market_artifact_digest="e" * 64,
+            preinitial_market_dependency_digest="f" * 64,
+        )
     raw = stage.dep.canonical(plan)
     assert stage._successor_request(raw) == plan
     selection = {

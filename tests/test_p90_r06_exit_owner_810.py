@@ -91,6 +91,7 @@ def test_r06_exit_published_flat_result_keeps_gateway_exact_contract(
     monkeypatch.setattr(consumer, "P90_R06_OWNER", "ENABLED")
     monkeypatch.setattr(consumer, "CONSUMER_ARM", "DISABLED")
     monkeypatch.setattr(consumer, "LOADED_COMMIT", "a" * 40)
+    monkeypatch.setattr(consumer, "SOURCE_IDENTITY_MODE", "UNINITIALIZED")
     monkeypatch.setattr(consumer, "STATUS_PATH", status_path)
     consumer._p90_status(state=state, result=raw_result, error=error)
     status = consumer.json.loads(status_path.read_text(encoding="utf-8"))
@@ -102,6 +103,8 @@ def test_r06_exit_published_flat_result_keeps_gateway_exact_contract(
     )
     assert status["error"] == error
     assert status["release_commit"] == "a" * 40
+    assert status["component_commit"] == ""
+    assert status["source_identity_mode"] == "UNINITIALIZED"
     assert status["generic_consumer"] == "DISABLED"
     assert status["p90_r06_exit_owner"] == "ENABLED"
 

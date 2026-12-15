@@ -49,6 +49,7 @@ from release_controller_github import (
     release_evidence,
     safe_payload_hash,
     source_can_fast_forward,
+    verified_source_ancestor,
 )
 
 SOURCE = Path("/srv/cripta/source_checkout")
@@ -62,6 +63,7 @@ USED_ROOT = CONTROLLER_STATE / "used"
 AUDIT_PATH = CONTROLLER_STATE / "audit.jsonl"
 INSTALLER_LOCK = Path("/run/lock/cripta-install-verified-release.lock")
 SERVICE = "cripta-release-controller.service"
+COMPONENT_RECOVERY_PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS"})
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 BACKUP_NAME = re.compile(r"^20\d{6}_\d{6}_[0-9a-f]{40}_to_[0-9a-f]{40}$")
@@ -1080,9 +1082,11 @@ _JOB_COHERENCE_RECOVERY_FILES = {
 _JOB_READONLY_RECOVERY_CHANGED = {
     "operations/infrastructure/cripta-release-controller": "100755",
     "operations/infrastructure/component_release_job.py": "100644",
+    "operations/infrastructure/component_registry_backfill.py": "100644",
     "operations/infrastructure/component_registry_market_collector.py": "100644",
     "tests/test_release_controller_component_source_advance.py": "100644",
     "tests/test_component_release_job.py": "100644",
+    "tests/test_component_registry_backfill.py": "100644",
     "tests/test_component_registry_market_collector.py": "100644",
 }
 
@@ -1185,6 +1189,93 @@ def _verify_job_management_recovery_delta(
             raise ControllerError("JOB_MANAGEMENT_RECOVERY_BYTES")
 
 
+def _verify_preparation_ancestor(
+    pinned: str, pinned_tree: str, preparation: str,
+    current: str, current_tree: str, merged_pr_head: str,
+    *, merged_pr_head_tree: str | None = None,
+) -> None:
+    """Accept a sealed preparation only beneath one verified current main.
+
+    The merged PR head may have been branched from the preparation commit
+    before that preparation was merged into main.  Current main is therefore
+    the authority for the sealed preparation ancestry; requiring the sealed
+    merge commit to be an ancestor of the PR head rejects valid merge graphs.
+    """
+    if (
+        not all(SHA.fullmatch(value) for value in (
+            pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+        ))
+        or pinned == preparation
+        or _git("rev-parse", pinned + "^{tree}") != pinned_tree
+        or _git("rev-parse", current + "^{tree}") != current_tree
+        or _git("merge-base", pinned, current) != pinned
+        or _git("merge-base", preparation, current) != preparation
+    ):
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+    try:
+        merged_pr_ancestor = _git("merge-base", merged_pr_head, current) == merged_pr_head
+    except ControllerError:
+        # A squash merge may leave the PR head absent from the operational
+        # source mirror. published_release_evidence has already verified the
+        # exact PR-head tree against current main through GitHub; combined
+        # with the preparation ancestor proof above, that is the equivalent
+        # immutable squash proof without fetching a PR ref into production.
+        merged_pr_ancestor = (
+            merged_pr_head_tree is not None
+            and merged_pr_head_tree == current_tree
+        )
+    if not merged_pr_ancestor:
+        # A squash merge does not retain the PR head as a commit ancestor.
+        # Prove the equivalent graph using current main's first parent as the
+        # PR base and require the exact patch (including modes and bytes) to be
+        # identical. This keeps the reviewed PR head and current main as the
+        # two independent authorities; it is not a path or SHA allowlist.
+        base = _git("rev-parse", current + "^")
+        merged_pr_ancestor = (
+            base != merged_pr_head
+            and _git("merge-base", base, merged_pr_head) == base
+            and _git("diff", "--binary", "--no-ext-diff", "--no-renames",
+                     base, merged_pr_head)
+            == _git("diff", "--binary", "--no-ext-diff", "--no-renames", base, current)
+        )
+    if not merged_pr_ancestor:
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+
+
+def _verify_current_main_marker(
+    pinned: str, pinned_tree: str, commit: str, tree: str,
+    current: str, current_tree: str,
+) -> None:
+    """Accept an installed sealed marker that is exactly current main."""
+    if (
+        commit != current or tree != current_tree
+        or _git("rev-parse", pinned + "^{tree}") != pinned_tree
+        or _git("merge-base", pinned, current) != pinned
+    ):
+        raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
+
+
+def _management_recovery_lineage_is_anchored(
+    pinned: str, sealed: str, current: str,
+) -> bool:
+    """Require the sealed management generation to bridge the live main.
+
+    A retained job may pin the component source before the management closure
+    that installed the sealed controller, or the sealed closure may be a
+    reviewed preparation ancestor of that pinned source.  Both orientations
+    are valid; a divergent sealed generation is not.  In either case the
+    sealed generation must also be an ancestor of current main.
+    """
+    return (
+        verified_source_ancestor(pinned, current, git_reader=_git)
+        and verified_source_ancestor(sealed, current, git_reader=_git)
+        and (
+            verified_source_ancestor(sealed, pinned, git_reader=_git)
+            or verified_source_ancestor(pinned, sealed, git_reader=_git)
+        )
+    )
+
+
 def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[str, str]:
     """Anchor the bridge to the installed sealed generation and reviewed Git tree."""
     marker = RELEASE_STATE / "MANAGEMENT_CONTROLLER_DEPLOY.json"
@@ -1200,6 +1291,10 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
     seal = proof.pop("seal_sha256", None)
     encoded = json.dumps(proof, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
     commit, tree = proof.get("management_controller_commit"), proof.get("source_tree")
+    # Keep the sealed marker commit for installed-object identity checks.  It
+    # must be captured after decoding the proof and before either recovery
+    # branch selects a possibly newer current-main target.
+    sealed_commit = commit
     directory = Path("/usr/local/libexec/cripta-release-controller")
     if (
         proof.get("schema_version") != 2 or seal != hashlib.sha256(encoded).hexdigest()
@@ -1217,11 +1312,59 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         or stat.S_IMODE(info.st_mode) != 0o755
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_INSTALLED")
-    _verify_job_management_recovery_delta(pinned, pinned_tree, commit, tree)
+    recovered_to_current = False
+    current, current_tree = current_main()
+    if commit == current:
+        _verify_current_main_marker(
+            pinned, pinned_tree, commit, tree, current, current_tree,
+        )
+        recovered_to_current = True
+    elif commit != pinned and _management_recovery_lineage_is_anchored(
+        pinned, commit, current,
+    ):
+        # A sealed management generation can legitimately be either the
+        # reviewed preparation ancestor of the retained job's pin or the
+        # reviewed installed descendant of that pin.  The latter is the
+        # normal shape when a retained component job outlives a management
+        # closure; both shapes remain anchored to current main and the sealed
+        # installed bytes are still re-attested below.
+        # Promote only the source identity after independently re-attesting
+        # the merged PR, all required checks and main-quality evidence.
+        sealed_publication = published_release_evidence(commit)
+        if (
+            sealed_publication.publication_commit != commit
+            or sealed_publication.publication_tree != tree
+            or sealed_publication.merged_pr_head != proof.get("reviewed_head")
+            or sealed_publication.required_checks.get("scope") != "success"
+            or sealed_publication.required_checks.get("quality") != "success"
+            or any(value != "success" for value in sealed_publication.required_checks.values())
+            or sealed_publication.main_quality_run_id <= 0
+        ):
+            raise ControllerError("JOB_MANAGEMENT_RECOVERY_REVIEW")
+        current, current_tree = current_main()
+        publication = published_release_evidence(current)
+        if (
+            publication.publication_commit != current
+            or publication.publication_tree != current_tree
+            or publication.required_checks.get("scope") != "success"
+            or publication.required_checks.get("quality") != "success"
+            or any(value != "success" for value in publication.required_checks.values())
+            or publication.main_quality_run_id <= 0
+        ):
+            raise ControllerError("JOB_MANAGEMENT_RECOVERY_REVIEW")
+        _verify_preparation_ancestor(
+            pinned, pinned_tree, commit, current, current_tree,
+            publication.merged_pr_head,
+            merged_pr_head_tree=publication.merged_pr_head_tree,
+        )
+        commit, tree = current, current_tree
+        recovered_to_current = True
+    else:
+        _verify_job_management_recovery_delta(pinned, pinned_tree, commit, tree)
     publication = published_release_evidence(commit)
     if (
         publication.publication_commit != commit or publication.publication_tree != tree
-        or publication.merged_pr_head != proof.get("reviewed_head")
+        or (not recovered_to_current and publication.merged_pr_head != proof.get("reviewed_head"))
         or publication.required_checks.get("scope") != "success"
         or publication.required_checks.get("quality") != "success"
         or any(x != "success" for x in publication.required_checks.values())
@@ -1243,13 +1386,14 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_INSTALLED")
     for path, (installed, mode) in installed_files.items():
         info = installed.lstat()
-        raw = _component_git_bytes("show", commit + ":" + path)
+        raw = _component_git_bytes("show", sealed_commit + ":" + path)
         if (
             installed.resolve() != installed or not stat.S_ISREG(info.st_mode)
             or info.st_uid != 0 or info.st_gid != 0 or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) != mode or installed.read_bytes() != raw
             or objects[path] != {
-                "source_commit": commit, "source_blob": _git("rev-parse", commit + ":" + path),
+                "source_commit": sealed_commit,
+                "source_blob": _git("rev-parse", sealed_commit + ":" + path),
                 "installed_sha256": hashlib.sha256(raw).hexdigest(),
                 "installed_path": str(installed), "owner": "root", "group": "root",
                 "uid": 0, "gid": 0, "mode": f"{mode:04o}",
@@ -1417,7 +1561,9 @@ def _load_reviewed_job(target: str, target_tree: str) -> Any:
 
 def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                      *, target: str, target_tree: str, reconcile: bool = False,
-                     source_gate: tuple[str, str] | None = None) -> None:
+                     source_gate: tuple[str, str] | None = None,
+                     reconcile_reviewed_main: str | None = None,
+                     reconcile_exact_identity: bool = False) -> None:
     """One isolated fixed management closure per step.
 
     The parent owns the authenticated job fence; adapters own the existing
@@ -1436,9 +1582,20 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
     def run() -> None:
         state, records = ledger.snapshot(plan)
         if reconcile:
-            if state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
+            if reconcile_exact_identity:
+                # PREPARE_COMPONENTS keeps the durable in-flight claim as
+                # RUNNING + INTENT.  The legacy OUTCOME_UNPROVEN state belongs
+                # to the older recovery rails and must not be imposed on this
+                # exact component claim.
+                if state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
+                    raise ControllerError("RELEASE_JOB_STEP_DRIFT")
+                raw = ledger.unresolved_claim_exact(plan).raw
+            elif state != "OUTCOME_UNPROVEN" or len(records) != ordinal + 1:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
-            raw = ledger.unresolved_claim(plan, reviewed_main=target).raw
+            else:
+                raw = ledger.unresolved_claim(
+                    plan, reviewed_main=reconcile_reviewed_main or target,
+                ).raw
         else:
             if state not in ("ADMITTED", "RUNNING") or len(records) != ordinal:
                 raise ControllerError("RELEASE_JOB_STEP_DRIFT")
@@ -1449,9 +1606,16 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
         reuse = step.operation == "PREPARE" and (reconcile or os.path.lexists(
             CONTROLLER_STATE / ("successor-" + job.digest(raw) + ".json")
         ))
+        exact_missing_preparation = (
+            reconcile and reconcile_exact_identity and step.operation == "PREPARE"
+            and not os.path.lexists(
+                CONTROLLER_STATE / ("successor-" + job.digest(raw) + ".json")
+            )
+        )
         # A previously sealed candidate is re-attested through the existing
         # read-only inventory closure. Never re-stage on an unknown result.
         parent = _component_work_parent(
+            selection if exact_missing_preparation else
             {"operation": "OBSERVE_COMPONENT_REGISTRY_INVENTORY"} if reuse else selection,
         )
         with tempfile.TemporaryDirectory(prefix="component-verified-", dir=parent) as tmp:
@@ -1485,7 +1649,9 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
             if step.operation == "PREPARE":
                 if reuse:
                     host.run_job_reuse_preparation(
-                        plan, ledger, published_preparation=published, reconcile=reconcile, **args,
+                        plan, ledger, published_preparation=published, reconcile=reconcile,
+                        reconcile_reviewed_main=reconcile_reviewed_main,
+                        reconcile_exact_identity=reconcile_exact_identity, **args,
                     )
                 else:
                     host.run_job_preparation(plan, ledger, published_preparation=published, **args)
@@ -1585,39 +1751,59 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     if resume:
         source_gate = _job_resume_source(pinned, pinned_tree)
         if source_gate != (pinned, pinned_tree):
-            # V1 repaired only the installed transport. V2 also repairs the
-            # reviewed observation closure; record separate execution provenance
-            # for the exact old read-only claim before loading that closure.
-            descriptor = _component_git_bytes("show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY)
-            recovery = json.loads(descriptor)
-            if recovery["schema_version"] == 2:
-                ledger.bind_observer_execution_recovery(
-                    plan, prior=(pinned, pinned_tree), execution=source_gate,
-                    descriptor_sha256=job.digest(descriptor),
+            if intent.purpose == "PLAN_PREINITIAL_PARITY":
+                # V1 repaired only the installed transport. V2 also repairs the
+                # reviewed observation closure; record separate execution provenance
+                # for the exact old read-only claim before loading that closure.
+                descriptor = _component_git_bytes(
+                    "show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
                 )
+                recovery = json.loads(descriptor)
+                if recovery["schema_version"] == 2:
+                    ledger.bind_observer_execution_recovery(
+                        plan, prior=(pinned, pinned_tree), execution=source_gate,
+                        descriptor_sha256=job.digest(descriptor),
+                    )
+                    execution_source = source_gate
+                elif recovery["schema_version"] in (3, 4, 5):
+                    previous = (recovery["intermediate_main"], recovery["intermediate_tree"])
+                    previous_raw = _component_git_bytes(
+                        "show", previous[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
+                    )
+                    bind_recovery = (ledger.bind_observation_execution_recovery
+                                     if recovery["schema_version"] == 3
+                                     else ledger.bind_coherence_execution_recovery
+                                     if recovery["schema_version"] == 4
+                                     else ledger.bind_readonly_execution_recovery)
+                    bind_recovery(
+                        plan, prior=(pinned, pinned_tree), previous=previous,
+                        previous_descriptor_sha256=job.digest(previous_raw), execution=source_gate,
+                        descriptor_sha256=job.digest(descriptor),
+                    )
+                    execution_source = source_gate
+            elif intent.purpose in COMPONENT_RECOVERY_PURPOSES:
+                # Component jobs use the separately verified current source
+                # identity; the legacy read-only recovery tables do not describe
+                # component execution and must not be populated for it.
                 execution_source = source_gate
-            elif recovery["schema_version"] in (3, 4, 5):
-                previous = (recovery["intermediate_main"], recovery["intermediate_tree"])
-                previous_raw = _component_git_bytes(
-                    "show", previous[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
-                )
-                bind_recovery = (ledger.bind_observation_execution_recovery
-                                 if recovery["schema_version"] == 3
-                                 else ledger.bind_coherence_execution_recovery
-                                 if recovery["schema_version"] == 4
-                                 else ledger.bind_readonly_execution_recovery)
-                bind_recovery(
-                    plan, prior=(pinned, pinned_tree), previous=previous,
-                    previous_descriptor_sha256=job.digest(previous_raw), execution=source_gate,
-                    descriptor_sha256=job.digest(descriptor),
-                )
-                execution_source = source_gate
+            else:
+                raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
         if state == "OUTCOME_UNPROVEN":
-            claim = ledger.unresolved_claim(plan, reviewed_main=execution_source[0])
+            # A component claim is durable evidence tied to admission's exact
+            # reviewed_main. Recovery may use a newer verified controller
+            # source, but it must never relabel that retained intent.
+            reconcile_exact_identity = intent.purpose in COMPONENT_RECOVERY_PURPOSES
+            reconcile_reviewed_main = None if reconcile_exact_identity else execution_source[0]
+            claim = (
+                ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
+                ledger.unresolved_claim(plan, reviewed_main=reconcile_reviewed_main)
+            )
             job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
             _job_step_worker(job, plan, ledger, claim.ordinal, plan.steps[claim.ordinal],
                              target=execution_source[0], target_tree=execution_source[1],
-                             reconcile=True, source_gate=source_gate)
+                             reconcile=True, source_gate=source_gate,
+                             reconcile_reviewed_main=reconcile_reviewed_main,
+                             reconcile_exact_identity=reconcile_exact_identity)
             state, updated = ledger.snapshot(plan)
             if (len(updated) != len(records) or updated[:-1] != records[:-1]
                     or updated[-1].state not in ("ACCEPTED", "ROLLED_BACK", "OBSERVED", "PREPARED")

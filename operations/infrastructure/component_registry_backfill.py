@@ -32,6 +32,11 @@ _REQUEST = "operations/infrastructure/component_release_request.json"
 _MAX_JOURNAL = 16 * 1024**2
 _MAX_JOURNALS = 512
 _STATES = frozenset({"COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"})
+_TRANSITIONAL_SELECTION_KINDS = frozenset({
+    "EXIT_SUCCESSOR_TRANSITIONAL",
+    "OBSERVER_INVOCATION_OBSERVED",
+    "RECOVERY_INVOCATION_OBSERVED",
+})
 
 
 class BackfillBlocked(RuntimeError):
@@ -176,6 +181,7 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         or ((m.component, m.selection_kind) in (("ENTRY_OBSERVER", "OBSERVER_RECOVERY_ACCEPTED"),
                                                  ("EXIT", "EXIT_SUCCESSOR_ACCEPTED"),
+                                                  ("EXIT", "EXIT_SUCCESSOR_TRANSITIONAL"),
                                                  ("EXIT", "EXIT_SUCCESSOR_OBSERVED_PENDING"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_INVOCATION_OBSERVED"),
                                                  ("ENTRY_OBSERVER", "OBSERVER_RUNNING_ACCEPTED"),
@@ -184,10 +190,14 @@ def inventory_snapshot(inventory: tuple[PhysicalMember, ...]) -> tuple[dict[str,
             and _DIGEST.fullmatch(m.selection_journal_sha256) is not None)
         for m in inventory
     ), "SELECTION_PROVENANCE")
-    return tuple(
-        {**asdict(m), "accepted_at": m.accepted_at.isoformat()}
-        for m in sorted(inventory, key=lambda m: m.component)
-    )
+    rows = []
+    for member in sorted(inventory, key=lambda m: m.component):
+        row = {**asdict(member), "accepted_at": member.accepted_at.isoformat()}
+        admission = _transitional_admission(member)
+        if admission is not None:
+            row["admission"] = admission
+        rows.append(row)
+    return tuple(rows)
 
 
 def inventory_digest(inventory: tuple[PhysicalMember, ...]) -> str:
@@ -529,11 +539,43 @@ def verify_market_shadow_evidence(
     need(seen == scope, "MARKET_SHADOW_COVERAGE")
 
 
-def _require_admissible_inventory(inventory: tuple[PhysicalMember, ...]) -> None:
-    need(all(m.selection_kind not in ("EXIT_SUCCESSOR_OBSERVED_PENDING",
-                                      "OBSERVER_INVOCATION_OBSERVED",
-                                      "RECOVERY_INVOCATION_OBSERVED")
-             for m in inventory), "OBSERVATION_ONLY_INVENTORY")
+def _transitional_admission(member: PhysicalMember) -> dict[str, Any] | None:
+    if member.selection_kind not in _TRANSITIONAL_SELECTION_KINDS:
+        return None
+    return {
+        "status": "TRANSITIONAL_ACCEPTED",
+        "lineage": "TRANSITIONAL_UNVERIFIED",
+        "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+        "checked": (
+            "current_source_commit", "current_artifact_digest",
+            "current_dependency_digest", "loaded_process_identity",
+            "current_role_artifact_integrity",
+        ),
+        "skipped": ("historical_pid_start_time", "historical_invocation_receipt"),
+        "allowed_lanes": (),
+        "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+    }
+
+
+def _inventory_admission(
+    inventory: tuple[PhysicalMember, ...],
+) -> dict[str, dict[str, Any]]:
+    return {
+        member.component: admission
+        for member in inventory
+        if (admission := _transitional_admission(member)) is not None
+    }
+
+
+def _require_admissible_inventory(
+    inventory: tuple[PhysicalMember, ...], *, allow_transitional: bool = False,
+) -> None:
+    transitional = _inventory_admission(inventory)
+    need(allow_transitional or not transitional, "OBSERVATION_ONLY_INVENTORY")
+    # Pending behavioral proof is not historical lineage and remains a hard
+    # admission failure even when the bounded transitional route is enabled.
+    need(all(m.selection_kind != "EXIT_SUCCESSOR_OBSERVED_PENDING" for m in inventory),
+         "OBSERVATION_ONLY_INVENTORY")
 
 
 def build_initial_plan(
@@ -547,9 +589,10 @@ def build_initial_plan(
     baseline_shadow: tuple[Mapping[str, Any], ...] = (),
     private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
     remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
+    allow_transitional: bool = False,
 ) -> Any:
-    """Activation candidate: observation-only inventory is never admissible."""
-    _require_admissible_inventory(inventory)
+    """Build an activation candidate with explicit transitional admission."""
+    _require_admissible_inventory(inventory, allow_transitional=allow_transitional)
     return _build_initial_shadow_plan(
         generation_id=generation_id, inventory=inventory, provided=provided,
         required=required, reviewed_lanes=reviewed_lanes, legacy=legacy,
@@ -592,6 +635,7 @@ def _build_initial_shadow_plan(
                        for release in releases),
         provided=provided, required=required,
         installed_at={member.component: member.accepted_at for member in inventory},
+        admission=_inventory_admission(inventory),
     )
     # A declared COMPATIBLE resolution is not an executable endpoint proof.
     require_endpoint_attestation(reviewed_lanes, plan=plan, inventory=inventory,
@@ -1383,9 +1427,13 @@ def _observer_invocation_matches(
         return True
     # Current artifact, binding and process are independently verified by
     # the caller. An old stability proof does not cover a new invocation.
+    # For an observation-only backfill, a live successor may have a non-zero
+    # systemd restart counter: bounded R06 recovery can replace the process
+    # while retaining the reviewed artifact and binding. Production acceptance
+    # still requires the exact invocation below (and therefore zero restarts).
     return (observation_only and current["commit"] == historical["commit"]
             and current["cwd"] == historical["cwd"]
-            and current["restarts"] == "0"
+            and current["restarts"].isdigit()
             and (current["pid"], current["ticks"]) != (historical["pid"], historical["ticks"]))
 
 
@@ -1790,10 +1838,125 @@ class AcceptedExitSuccessor:
     rollback_plan: dict[str, Any] | None = None
 
 
+def _historical_predecessor_link(
+    stage: Any, key: str, plan: dict[str, Any], expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path | None,
+) -> bool:
+    """Accept one exact journal bridge when a prepared request skipped it.
+
+    Some historical Exit preparation requests point at an older successor
+    journal while the sealed artifact and the physical journal contain the
+    intermediate successor.  A bridge is valid only when its request points
+    back to this exact journal, its baseline is this plan's source, and its
+    source/dependency pair is the expected predecessor.  Ambiguous or
+    unproven bridges remain blocked.
+    """
+    if plan.get("source_commit") == expected[0] or plan.get("baseline_commit") == expected[0]:
+        return True
+    return _historical_predecessor_bridge(
+        stage, key, plan, expected, reviewed_main, git_bytes, state_root,
+    ) is not None
+
+
+def _historical_predecessor_bridge(
+    stage: Any, key: str, plan: dict[str, Any], expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path | None,
+) -> dict[str, Any] | None:
+    """Return the one exact bridge that supersedes a stale predecessor key.
+
+    The bridge is itself authority only for selecting the immediate sealed
+    predecessor.  Its request and reviewed head are carried forward so the
+    successor package is rebuilt from the same physical lineage as the sealed
+    artifact.
+    """
+    if state_root is None:
+        return None
+    requested_plan = None
+    requested_path = state_root / ("exit-successor-" + key + ".jsonl")
+    try:
+        requested_body = _protected_read(requested_path, 1024 * 1024)
+        requested_rows = [json.loads(line) for line in requested_body.splitlines()]
+        requested_first = requested_rows[0]
+        requested_raw = _reviewed_request_bytes(
+            requested_first["reviewed_main"], key, git_bytes,
+        )
+        _, requested_prepared = stage._selected_successor_preparation(
+            requested_raw, reviewed_main=requested_first["reviewed_main"],
+            git_bytes=git_bytes, allow_legacy_exit_preinitial=True,
+        )
+        requested_plan = stage._successor_request(
+            requested_prepared, allow_legacy_exit_preinitial=True,
+        )
+    except (BackfillBlocked, KeyError, TypeError, ValueError, IndexError, OSError):
+        requested_plan = None
+    bridges = []
+    for path in _inventory_history_paths(state_root, "exit-successor-*.jsonl"):
+        bridge_key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
+        if bridge_key == key or _DIGEST.fullmatch(bridge_key) is None:
+            continue
+        body = _protected_read(path, 1024 * 1024)
+        if not body.endswith(b"\n"):
+            continue
+        rows = [json.loads(line) for line in body.splitlines()]
+        if not rows or rows[0].get("request_sha256") != bridge_key:
+            continue
+        terminal = rows[-1]
+        if terminal.get("phase") not in (
+            "COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+        ):
+            continue
+        try:
+            raw = _reviewed_request_bytes(rows[0]["reviewed_main"], bridge_key, git_bytes)
+            _, prepared = stage._selected_successor_preparation(
+                raw, reviewed_main=rows[0]["reviewed_main"], git_bytes=git_bytes,
+                allow_legacy_exit_preinitial=True,
+            )
+            bridge_plan = stage._successor_request(
+                prepared, allow_legacy_exit_preinitial=True,
+            )
+        except (BackfillBlocked, KeyError, TypeError, ValueError):
+            continue
+        historical_shape = (
+            bridge_plan.get("component") == "EXIT"
+            and bridge_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("prior_successor_request_sha256") == key
+            and bridge_plan.get("baseline_commit") == plan.get("source_commit")
+            and (
+                bridge_plan.get("source_commit") == expected[0]
+                or bridge_plan.get("baseline_commit") == expected[0]
+            )
+        )
+        physical_predecessor_shape = (
+            bridge_plan.get("component") == "EXIT"
+            and bridge_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("prior_successor_request_sha256") == key
+            and bridge_plan.get("source_commit") == plan.get("baseline_commit")
+            and bridge_plan.get("source_commit") == expected[0]
+            and requested_plan is not None
+            and requested_plan.get("component") == "EXIT"
+            and requested_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("baseline_commit") == requested_plan.get("source_commit")
+        )
+        if (
+            (historical_shape or physical_predecessor_shape)
+            and terminal.get("source_commit") == bridge_plan.get("source_commit")
+            and terminal.get("dependency_digest") == expected[1]
+            and terminal.get("neighbors_unchanged") is True
+            and terminal.get("trading_effect") == "NONE"
+        ):
+            bridges.append({
+                "request_sha256": bridge_key,
+                "reviewed_main": rows[0]["reviewed_main"],
+                "plan": bridge_plan,
+            })
+    return bridges[0] if len(bridges) == 1 else None
+
+
 def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
     observation_only: bool = False, state_root: Path | None = None,
+    historical_successor: bool = False,
     seen: frozenset[str] = frozenset(),
 ) -> AcceptedExitSuccessor:
     """Resolve acceptance or explicitly observation-only physical selection."""
@@ -1846,15 +2009,46 @@ def exit_successor_selection(
     need(digest(raw) == key, "EXIT_SUCCESSOR_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
+        allow_legacy_exit_preinitial=observation_only,
     )
-    plan = stage._successor_request(prepared)
-    need(plan["component"] == "EXIT"
-         and (plan["source_commit"], plan["dependency_digest"]) == expected
-         and first.get("prepare_request_sha256") == digest(prepared)
-         and last.get("source_commit") == expected[0] and last.get("dependency_digest") == expected[1]
-         and last.get("neighbors_unchanged") is True and last.get("trading_effect") == "NONE",
-         "EXIT_SUCCESSOR_IDENTITY")
-    git_bytes("merge-base", "--is-ancestor", expected[0], main)
+    plan = stage._successor_request(
+        prepared, allow_legacy_exit_preinitial=observation_only,
+    )
+    if historical_successor:
+        # A historical successor journal describes a predecessor release. The
+        # chain may encode the next predecessor either as the historical
+        # source or as the historical baseline, depending on which lineage
+        # generation produced the journal; both pins must remain distinct.
+        checks = (
+            ("COMPONENT", plan.get("component") == "EXIT"),
+            ("PREDECESSOR_LINK", _historical_predecessor_link(
+                stage, key, plan, expected, reviewed_main, git_bytes, state_root,
+            )),
+            ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
+            ("HISTORICAL_SOURCE", plan.get("source_commit") != plan.get("baseline_commit")),
+            ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
+            ("JOURNAL_SOURCE", last.get("source_commit") == plan.get("source_commit")),
+            ("JOURNAL_DEPENDENCY", last.get("dependency_digest") == plan.get("dependency_digest")),
+            ("NEIGHBORS", last.get("neighbors_unchanged") is True),
+            ("TRADING_EFFECT", last.get("trading_effect") == "NONE"),
+        )
+        for field, valid in checks:
+            need(valid, "EXIT_SUCCESSOR_IDENTITY_" + field)
+        git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
+    else:
+        checks = (
+            ("COMPONENT", plan.get("component") == "EXIT"),
+            ("SOURCE", plan.get("source_commit") == expected[0]),
+            ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
+            ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
+            ("JOURNAL_SOURCE", last.get("source_commit") == expected[0]),
+            ("JOURNAL_DEPENDENCY", last.get("dependency_digest") == expected[1]),
+            ("NEIGHBORS", last.get("neighbors_unchanged") is True),
+            ("TRADING_EFFECT", last.get("trading_effect") == "NONE"),
+        )
+        for field, valid in checks:
+            need(valid, "EXIT_SUCCESSOR_IDENTITY_" + field)
+        git_bytes("merge-base", "--is-ancestor", expected[0], main)
     evidence = last.get("evidence")
     need(isinstance(evidence, dict)
          and evidence.get("runtime_behavior_verified") is accepted
@@ -1871,7 +2065,8 @@ def exit_successor_selection(
                                             "SCOPED_BEHAVIOR_UNVERIFIED"),
              "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
     process = evidence.get("process")
-    need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == expected[0]
+    process_commit = plan["source_commit"] if historical_successor else expected[0]
+    need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == process_commit
          and process.get("expected_dependency_digest") == expected[1]
          and type(process.get("pid")) is int and process["pid"] > 0
          and process["pid"] == evidence.get("pid") and process["pid"] != prior_pid
@@ -2085,7 +2280,7 @@ def _verify_exit_early_checkpoint(
 def _exit_successor_sealed_evidence(
     stage: Any, dependency: Path, selected: AcceptedExitSuccessor,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Any, dict[str, Any], Path, dict[str, bytes], bytes]:
     """Historical artifact/rollback proof, independent of current live PID.
 
@@ -2099,6 +2294,7 @@ def _exit_successor_sealed_evidence(
         assert rollback is not None
         artifact = _exit_successor_sealed_evidence(
             stage, dependency, previous, state_root, backup_root, reviewed_main, git_bytes,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         adapter, ancestor, root, files, prior = artifact
         original = ancestor.get("original_binding_plan", ancestor)
@@ -2110,6 +2306,7 @@ def _exit_successor_sealed_evidence(
         _, failed_files, candidate = adapter.historical_successor_source_plan(
             rollback, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_unit=prior, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         manifest = failed_files["COMPONENT_MANIFEST.json"]
         need(digest(manifest) == selected.manifest_digest, "EXIT_SUCCESSOR_ROLLBACK_MANIFEST")
@@ -2119,6 +2316,7 @@ def _exit_successor_sealed_evidence(
         stage._verify_successor_prepared_receipt(
             selected.selection, selected.prepared, receipt, manifest=manifest,
             candidate_unit=candidate, prior_pid=selected.prior_pid,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         _protected_chain(selected.backup)
         for name, data in (("prior.service", prior), ("candidate.service", candidate),
@@ -2160,6 +2358,7 @@ def _exit_successor_sealed_evidence(
         candidate_root, files, unit = adapter.historical_successor_source_plan(
             plan, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_unit=prior, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         prior_plan = {
             **original, "source_commit": plan["baseline_commit"],
@@ -2170,6 +2369,7 @@ def _exit_successor_sealed_evidence(
         adapter, prior_plan, _, prior, candidate_root, files, unit = stage._exit_successor_inputs(
             selected.prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
             state_root=state_root, backup_root=backup_root, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
     need(candidate_root.name == selected.plan["source_commit"], "EXIT_SUCCESSOR_PLAN")
     stage._sealed_successor_files(candidate_root, files)
@@ -2181,6 +2381,7 @@ def _exit_successor_sealed_evidence(
     stage._verify_successor_prepared_receipt(
         selected.selection, selected.prepared, receipt, manifest=manifest,
         candidate_unit=unit, prior_pid=selected.prior_pid,
+        allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
     )
     _protected_chain(selected.backup)
     for name, data in (("prior.service", prior), ("candidate.service", unit),
@@ -2215,6 +2416,7 @@ def _exit_successor_artifact(
          "EXIT_SUCCESSOR_PREDECESSOR")
     adapter, prior_plan, candidate_root, files, unit = _exit_successor_sealed_evidence(
         stage, dependency, selected, state_root, backup_root, reviewed_main, git_bytes,
+        allow_legacy_exit_preinitial=observation_only,
     )
     original = prior_plan.get("original_binding_plan", prior_plan)
     need(candidate_root == root and original == predecessor.plan
@@ -2430,7 +2632,8 @@ def _running_observer_artifact(
                           f"{root}/src:{root}:{site}", cohort=root.name)
     need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
          and process.pid == current["pid"]
-         and process.start_ticks == current["ticks"] and process.n_restarts == 0
+         and process.start_ticks == current["ticks"]
+         and (observation_only or process.n_restarts == 0)
          and stage._binding_unit(observer._OWNER) == fields, "RUNNING_OBSERVER_PROCESS")
     package["verify_prior"]()
     journal = state_root / ("observer-successor-" + selected.request_digest + ".jsonl")
@@ -3026,6 +3229,7 @@ def _collect_inventory_body(
                 component, root.name, artifact, dependency.name, exit_successor.accepted_at,
                 exit_successor.request_digest, processes,
                 ("EXIT_SUCCESSOR_ACCEPTED" if exit_successor.behavior_verified and same_invocation
+                 else "EXIT_SUCCESSOR_TRANSITIONAL" if exit_successor.behavior_verified
                  else "EXIT_SUCCESSOR_OBSERVED_PENDING"), exit_successor.journal_digest,
             ))
             continue
@@ -3642,7 +3846,7 @@ def activate_initial_registry(
         source_check()
         result = collect()
         inventory_digest(result)
-        _require_admissible_inventory(result)
+        _require_admissible_inventory(result, allow_transitional=True)
         need({m.component for m in result} == expected_components
              and sum(len(m.processes) for m in result) == expected_processes,
              "INITIAL_SCOPE")
@@ -3656,9 +3860,11 @@ def activate_initial_registry(
         need(marker.get("previous_generation") is None
              and marker.get("candidate_generation") == generation_id, "INITIAL_FENCE_SCOPE")
         index = store._pending_index(marker, "candidate")
-        exact, pids = initial_readback(index, inventory(), store)
+        current = inventory()
+        exact, pids = initial_readback(index, current, store)
         source_check()
-        return str(adapter.reconcile_initial(verified_physical_index=exact, loaded_pids=pids))
+        result = str(adapter.reconcile_initial(verified_physical_index=exact, loaded_pids=pids))
+        return result + ("_TRANSITIONAL" if _inventory_admission(current) else "")
 
     # A fenced operation may only reconcile, never activate again.
     if store.pending() is not None:
@@ -3672,10 +3878,11 @@ def activate_initial_registry(
              and observed.activation_evidence == ({
                  "index_digest": digest(observed.active), "previous": None, "rollback_of": None,
              },), "INITIAL_ALREADY_SELECTED")
-        exact, pids = initial_readback(observed.active, inventory(), store)
+        current = inventory()
+        exact, pids = initial_readback(observed.active, current, store)
         adapter._loaded(exact, pids)
         source_check()
-        return "ALREADY_ACTIVATED"
+        return "ALREADY_ACTIVATED" + ("_TRANSITIONAL" if _inventory_admission(current) else "")
     need(store.active() is None and observed.candidate in (
         None, ("PREPARED", None, None),
     ) and not observed.activation_evidence, "INITIAL_PREPARED_SCOPE")
@@ -3691,6 +3898,7 @@ def activate_initial_registry(
         account_shadow=evidence.account_shadow, baseline_shadow=evidence.baseline_shadow,
         private_proof_shadow=evidence.private_proof_shadow,
         remaining_endpoint_shadow=evidence.remaining_endpoint_shadow,
+        allow_transitional=True,
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
@@ -3719,7 +3927,8 @@ def activate_initial_registry(
     exact, pids = initial_readback(plan.index, current, store)
     source_check()
     # Unknown response leaves the fence for explicit reconciliation above.
-    return str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
+    result = str(adapter.activate(plan, verified_physical_index=exact, loaded_pids=pids))
+    return result + ("_TRANSITIONAL" if _inventory_admission(before) else "")
 
 
 # One-time transitional Exit prerequisite, only for the existing sealed

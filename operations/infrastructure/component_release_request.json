@@ -1,5 +1,6 @@
 {
   "schema_version": 6,
-  "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
-  "generation_id": "initial-865-20261214"
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+  "mode": "PREINITIAL_EXIT",
+  "component": "EXIT"
 }

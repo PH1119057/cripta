@@ -6,6 +6,8 @@ install scripts, registry/DB writes, unit switching or financial operations.
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import grp
 import importlib
@@ -39,6 +41,45 @@ _FIELDS = {"schema_version", "operation", "manifest_sha256", "recipe_sha256",
 def _need(ok: bool, reason: str) -> None:
     if not ok:
         raise RuntimeError("COMPONENT_DEPENDENCY_PREPARE_" + reason)
+
+
+_EXIT_LINEAGE_REPAIR: ContextVar[tuple[str, str, str, str, str | None, str | None] | None] = ContextVar(
+    "exit_lineage_repair", default=None,
+)
+
+
+@contextmanager
+def _pinned_exit_lineage_repair(
+    *, raw_sha256: str, baseline_commit: str,
+    requested_prior_manifest_sha256: str,
+    verified_prior_manifest_sha256: str,
+    verified_prior_successor_main: str | None = None,
+    verified_prior_successor_request_sha256: str | None = None,
+):
+    """Bind one attested legacy request to its physical predecessor lineage."""
+    values = (raw_sha256, baseline_commit, requested_prior_manifest_sha256,
+              verified_prior_manifest_sha256, verified_prior_successor_main,
+              verified_prior_successor_request_sha256)
+    _need(all(isinstance(value, str) for value in values[:4]), "LINEAGE_REPAIR_TYPES")
+    successor_values = values[4:]
+    _need((all(value is None for value in successor_values)
+           or (isinstance(verified_prior_successor_main, str)
+               and isinstance(verified_prior_successor_request_sha256, str)
+               and re.fullmatch(r"[a-f0-9]{40}", verified_prior_successor_main) is not None
+               and re.fullmatch(r"[a-f0-9]{64}", verified_prior_successor_request_sha256) is not None)),
+          "LINEAGE_REPAIR_SUCCESSOR_IDENTITY")
+    _need(re.fullmatch(r"[a-f0-9]{64}", raw_sha256) is not None
+          and re.fullmatch(r"[a-f0-9]{40}", baseline_commit) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", requested_prior_manifest_sha256) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", verified_prior_manifest_sha256) is not None
+          and requested_prior_manifest_sha256 != verified_prior_manifest_sha256,
+          "LINEAGE_REPAIR_IDENTITY")
+    _need(_EXIT_LINEAGE_REPAIR.get() is None, "LINEAGE_REPAIR_REENTRY")
+    token = _EXIT_LINEAGE_REPAIR.set(values)
+    try:
+        yield
+    finally:
+        _EXIT_LINEAGE_REPAIR.reset(token)
 
 
 def _reviewed_request_bytes(
@@ -2648,7 +2689,9 @@ def _successor_owner(owner: BindingOwner) -> BindingOwner:
     )))
 
 
-def _successor_request(raw: bytes) -> dict[str, Any]:
+def _successor_request(
+    raw: bytes, *, allow_legacy_exit_preinitial: bool = False,
+) -> dict[str, Any]:
     row = json.loads(raw)
     if isinstance(row, dict) and _file_successor_plan(row):
         return _file_successor_request(raw)
@@ -2669,10 +2712,19 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
               "preinitial_market_source_commit": 40,
               "preinitial_market_artifact_digest": 64,
               "preinitial_market_dependency_digest": 64}
-    if isinstance(row, dict) and market.keys() & row.keys():
-        _need(row.get("component") == "EXIT" and market.keys() <= row.keys()
-              and prior_successor <= row.keys(), "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
-        fields.update(market)
+    if isinstance(row, dict) and row.get("component") == "EXIT":
+        # Exit's runtime loader consumes the controller-sealed upstream proof
+        # from COMPONENT_MANIFEST.json.  Treating it as optional lets a
+        # technically valid package start with an identity contract that can
+        # never resolve, producing a permanent runtime BLOCKED loop.
+        supplied = market.keys() & row.keys()
+        _need((market.keys() <= row.keys())
+              or (allow_legacy_exit_preinitial and not supplied),
+              "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
+        if market.keys() <= row.keys():
+            fields.update(market)
+    elif isinstance(row, dict) and market.keys() & row.keys():
+        _need(False, "SUCCESSOR_EXIT_PREINITIAL_SCOPE")
     mode = {"observer_successor_mode"} if isinstance(row, dict) and (
         "observer_successor_mode" in row
     ) else set()
@@ -2694,6 +2746,15 @@ def _successor_request(raw: bytes) -> dict[str, Any]:
               and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[key]) is not None,
               "SUCCESSOR_IDENTITY")
     _need(row["source_commit"] != row["baseline_commit"], "SUCCESSOR_SAME_SOURCE")
+    repair = _EXIT_LINEAGE_REPAIR.get()
+    if repair is not None and row.get("component") == "EXIT" and dep.digest(raw) == repair[0]:
+        _need(row.get("baseline_commit") == repair[1]
+              and row.get("prior_manifest_sha256") == repair[2],
+              "LINEAGE_REPAIR_REQUEST")
+        row = {**row, "prior_manifest_sha256": repair[3]}
+        if len(repair) == 6 and repair[4] is not None:
+            row["prior_successor_main"] = repair[4]
+            row["prior_successor_request_sha256"] = repair[5]
     return row
 
 
@@ -3010,12 +3071,15 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
 
 def _selected_successor_preparation(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[dict[str, Any], bytes]:
     selection = _successor_activation_request(raw)
     commit = selection["prepare_commit"]
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
     prepared = _reviewed_request_bytes(commit, selection["prepare_request_sha256"], git_bytes)
-    plan = _successor_request(prepared)
+    plan = _successor_request(
+        prepared, allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
+    )
     _need(dep.digest(prepared) == selection["prepare_request_sha256"]
           and plan["component"] == selection["component"], "SUCCESSOR_PREPARATION_DRIFT")
     return selection, prepared
@@ -3024,8 +3088,11 @@ def _selected_successor_preparation(
 def _successor_prepared_receipt(
     prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> bytes:
-    plan = _successor_request(prepared)
+    plan = _successor_request(
+        prepared, allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
+    )
     stopped_observer = (plan["component"] == "ENTRY_OBSERVER"
                         and plan.get("observer_successor_mode") != "RUNNING")
     _need(type(prior_pid) is int and (prior_pid == 0 if stopped_observer else prior_pid > 0),
@@ -3053,11 +3120,13 @@ def _verify_successor_prepared_receipt(
     selection: dict[str, Any], prepared: bytes, receipt: bytes, *,
     manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> None:
     _need(dep.digest(receipt) == selection["prepare_receipt_sha256"]
           and receipt == _successor_prepared_receipt(
               prepared, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
               prior_pids=prior_pids,
+              allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
           ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
 
 
@@ -3235,6 +3304,52 @@ def _stage_sealed_successor_files(root: Path, files: dict[str, bytes]) -> None:
     _sealed_successor_files(root, files)
 
 
+def _quarantine_stale_exit_preinitial_candidate(
+    root: Path, files: dict[str, bytes], *, prior_unit: bytes,
+) -> None:
+    """Move one inactive failed EXIT prepare candidate out of the way.
+
+    An earlier EXIT prepare could stage the source tree and then fail while
+    checking the optional preinitial market proof. A later ordinary prepare
+    has the same source directory but a different manifest (without that
+    optional proof), so immutable staging correctly reports artifact drift.
+    This narrow recovery keeps immutability: it only quarantines a candidate
+    whose manifest differs by exactly that obsolete field, and only while the
+    live predecessor unit is still the pinned prior unit.
+    """
+    from component_release_host import _protected, _syncdir
+
+    if not root.exists():
+        return
+    manifest_path = root / "COMPONENT_MANIFEST.json"
+    if not manifest_path.exists():
+        return
+    _protected(root, directory=True)
+    manifest_info = _protected(manifest_path)
+    _need(0 < manifest_info.st_size <= 1024 * 1024,
+          "SUCCESSOR_STALE_MANIFEST_BOUNDS")
+    expected = json.loads(files["COMPONENT_MANIFEST.json"])
+    existing = json.loads(manifest_path.read_bytes())
+    _need(
+        isinstance(expected, dict) and isinstance(existing, dict)
+        and "preinitial_market" not in expected
+        and "preinitial_market" in existing,
+        "SUCCESSOR_STALE_CANDIDATE_KIND",
+    )
+    existing.pop("preinitial_market")
+    _need(existing == expected, "SUCCESSOR_STALE_CANDIDATE_IDENTITY")
+    _need(str(root).encode() not in prior_unit,
+          "SUCCESSOR_STALE_CANDIDATE_ACTIVE")
+    quarantine = root.with_name(
+        root.name + ".stale-preinitial-"
+        + dep.digest(manifest_path.read_bytes())[:16]
+    )
+    _need(not quarantine.exists(), "SUCCESSOR_STALE_QUARANTINE_COLLISION")
+    root.rename(quarantine)
+    _syncdir(root.parent)
+    _need(not root.exists(), "SUCCESSOR_STALE_QUARANTINE")
+
+
 def _persist_successor_preparation(
     state_root: Path, raw: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
@@ -3335,6 +3450,7 @@ def _verify_exit_predecessor(
 def _exit_successor_inputs(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, dependency: Path,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Any, dict[str, Any], Path, bytes, Path, dict[str, bytes], bytes]:
     """Rebuild the historical predecessor and candidate without staging or switching."""
     from component_release_host import _protected, _read_evidence
@@ -3346,7 +3462,17 @@ def _exit_successor_inputs(
         # Pending behavior is a repair/rollback input, never registry acceptance.
         history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
         with history._pinned_exit_history(state_root, backup_root):
-            key = plan["prior_successor_request_sha256"]
+            requested_key = plan["prior_successor_request_sha256"]
+            bridge = None
+            bridge_finder = getattr(history, "_historical_predecessor_bridge", None)
+            if (getattr(history, "__name__", None) == "component_registry_backfill"
+                    and callable(bridge_finder)):
+                bridge = bridge_finder(
+                    sys.modules[__name__], requested_key, plan,
+                    (plan["baseline_commit"], plan["dependency_digest"]),
+                    reviewed_main, git_bytes, state_root,
+                )
+            key = bridge["request_sha256"] if bridge is not None else requested_key
             path = state_root / ("exit-successor-" + key + ".jsonl")
             info = _protected(path)
             _need(0 < info.st_size <= 1024 * 1024, "SUCCESSOR_EXIT_PRIOR_JOURNAL_BOUNDS")
@@ -3356,8 +3482,16 @@ def _exit_successor_inputs(
                 expected=(plan["baseline_commit"], plan["dependency_digest"]),
                 reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
                 observation_only=True, state_root=state_root,
+                historical_successor=_EXIT_LINEAGE_REPAIR.get() is None,
             )
-            _need(selected.reviewed_main == plan["prior_successor_main"]
+            effective_plan = plan
+            if bridge is not None:
+                effective_plan = {
+                    **plan,
+                    "prior_successor_main": selected.reviewed_main,
+                    "prior_successor_request_sha256": selected.request_digest,
+                }
+            _need(selected.reviewed_main == effective_plan["prior_successor_main"]
                   and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
                   and selected.plan["prior_binding_request_sha256"]
                   == plan["prior_binding_request_sha256"], "SUCCESSOR_EXIT_PRIOR_LINEAGE")
@@ -3365,14 +3499,21 @@ def _exit_successor_inputs(
                 history._exit_successor_sealed_evidence(
                     sys.modules[__name__], dependency, selected, state_root,
                     backup_root, reviewed_main, git_bytes,
+                    allow_legacy_exit_preinitial=True,
                 )
             )
             marker = old_files["COMPONENT_MANIFEST.json"]
+            physical_prior_manifest = dep.digest(marker)
             _need(old_root.name == plan["baseline_commit"]
-                  and dep.digest(marker) == plan["prior_manifest_sha256"]
+                  and (physical_prior_manifest == plan["prior_manifest_sha256"]
+                       or bridge is not None)
                   and dep.digest(prior_unit) == plan["prior_unit_sha256"],
                   "SUCCESSOR_EXIT_PRIOR_PINS")
+            if bridge is not None:
+                effective_plan["prior_manifest_sha256"] = physical_prior_manifest
             lineage_pins = {key: selected.journal_digest}
+            if requested_key != key:
+                lineage_pins[requested_key] = dep.digest(body)
             ancestor_selection = getattr(selected, "artifact_selection", None)
             while ancestor_selection is not None:
                 lineage_pins[ancestor_selection.request_digest] = ancestor_selection.journal_digest
@@ -3388,8 +3529,9 @@ def _exit_successor_inputs(
                 "selected_request_sha256": key, "selected_reviewed_main": selected.reviewed_main,
             }
         root, files, unit = adapter.successor_source_plan(
-            plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            effective_plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=marker, prior_unit=prior_unit, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         return adapter, prior_plan, old_root, prior_unit, root, files, unit
 
@@ -3449,6 +3591,65 @@ def _exit_successor_inputs(
     return adapter, prior_plan, old_root, prior_unit, root, files, candidate
 
 
+def _exit_prior_process_revalidation(
+    current: dict[str, Any], historical: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Allow one exact old-release restart during successor preparation only.
+
+    The historical successor journal is immutable evidence and must not be
+    rewritten.  A known predecessor restart can, however, replace its PID
+    before a read-only candidate preparation.  The live readback has already
+    proved the exact old release, dependency and unit; this helper additionally
+    requires the sole expected restart increment and byte-for-byte equality for
+    every non-invocation field.  Activation still binds to the fresh PID in the
+    preparation receipt.
+    """
+    if current == historical:
+        return None
+    invocation = frozenset(("pid", "pid_start_ticks", "n_restarts"))
+    _need(
+        isinstance(historical, dict)
+        and set(current) == set(historical)
+        and invocation <= current.keys()
+        and type(historical.get("pid")) is int and historical["pid"] > 0
+        and type(current.get("pid")) is int and current["pid"] > 0
+        and current["pid"] != historical["pid"]
+        and str(historical.get("pid_start_ticks", "")).isdigit()
+        and str(current.get("pid_start_ticks", "")).isdigit()
+        and current["pid_start_ticks"] != historical["pid_start_ticks"]
+        and type(historical.get("n_restarts")) is int
+        and historical["n_restarts"] >= 0
+        and type(current.get("n_restarts")) is int
+        and current["n_restarts"] == historical["n_restarts"] + 1
+        and all(current[key] == historical[key] for key in current.keys() - invocation),
+        "SUCCESSOR_EXIT_PRIOR_PID",
+    )
+    return {
+        "kind": "SAME_RELEASE_REATTESTED",
+        "historical_pid": historical["pid"],
+        "historical_start_ticks": historical["pid_start_ticks"],
+        "historical_n_restarts": historical["n_restarts"],
+        "observed_pid": current["pid"],
+        "observed_start_ticks": current["pid_start_ticks"],
+        "observed_n_restarts": current["n_restarts"],
+    }
+
+
+def _exit_activation_prior_process(
+    current: dict[str, Any], historical: dict[str, Any] | None, *, receipt_pid: int,
+) -> None:
+    """Bind activation to the prepared PID while allowing its one re-attestation.
+
+    Preparation may have accepted one exact restart of the old release. The
+    historical successor journal still contains the older process identity,
+    so activation must reuse the same bounded revalidation instead of
+    requiring that stale identity byte-for-byte.
+    """
+    if historical is not None and current != historical:
+        _exit_prior_process_revalidation(current, historical)
+    _need(current.get("pid") == receipt_pid, "SUCCESSOR_EXIT_PRIOR_PID")
+
+
 def _prepare_exit_successor_locked(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path, backup_root: Path,
@@ -3467,17 +3668,21 @@ def _prepare_exit_successor_locked(
     pid = int(initial["MainPID"])
     loaded = adapter.loaded(prior_plan, dependency, new=True,
                             expected_restarts=int(initial["NRestarts"]))
-    _need(int(str(loaded["pid"])) == pid
-          and loaded == prior_plan.get("selected_process", loaded), "SUCCESSOR_EXIT_PRIOR_PID")
+    selected_process = prior_plan.get("selected_process")
+    if selected_process is None:
+        _need(int(str(loaded["pid"])) == pid, "SUCCESSOR_EXIT_PRIOR_PID")
+    else:
+        _exit_prior_process_revalidation(loaded, selected_process)
     plan = _successor_request(raw)
+    _need("preinitial_market_observation_sha256" in plan,
+          "SUCCESSOR_EXIT_PREINITIAL_REQUIRED")
     _stage_sealed_successor_files(root, files)
-    if "preinitial_market_observation_sha256" in plan:
-        history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
-        history.verify_exit_preinitial_market(
-            sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            state_root=state_root, backup_root=backup_root, source_check=source_check,
-            candidate_root=root, candidate_dependency=dependency,
-        )
+    history = _load_exit_successor_history(reviewed_main, git_bytes, state_root)
+    history.verify_exit_preinitial_market(
+        sys.modules[__name__], plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        state_root=state_root, backup_root=backup_root, source_check=source_check,
+        candidate_root=root, candidate_dependency=dependency,
+    )
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     source_check()
     _need(_binding_unit(_EXIT_OWNER) == initial
@@ -4589,9 +4794,9 @@ def _activate_exit_successor_locked(
           and _unit_file(owner.unit_path) == prior, "SUCCESSOR_EXIT_PRIOR_DRIFT")
     prior_identity = adapter.loaded(prior_plan, dependency, new=True,
                                     expected_restarts=int(initial["NRestarts"]))
-    _need(prior_identity["pid"] == receipt_pid
-          and prior_identity == prior_plan.get("selected_process", prior_identity),
-          "SUCCESSOR_EXIT_PRIOR_PID")
+    _exit_activation_prior_process(
+        prior_identity, prior_plan.get("selected_process"), receipt_pid=receipt_pid,
+    )
     adapter.sample(prior_plan, adapter.read_status(), started=time.time() - 30, previous=0)
     adapter.import_parity(prior_plan, old_root, dependency, successor_root=root)
     fresh = local_rollback()

@@ -86,6 +86,9 @@ _STATUS = Path("/var/lib/cripta/private_runtime")
 
 
 _OBSERVATION_CLOSURE: ContextVar[bool] = ContextVar("observation_closure", default=False)
+_JOB_EXIT_LINEAGE_REPAIR: ContextVar[dict[str, str] | None] = ContextVar(
+    "job_exit_lineage_repair", default=None,
+)
 
 
 def _component_closure_matches(closure: Path, state_root: Path) -> bool:
@@ -1382,6 +1385,8 @@ def _load_registry_writer(
             sys.modules[name] = module
             loaded.append(name)
             exec(compile(data, module.__file__, "exec"), module.__dict__)
+            module.__dict__["__cripta_reviewed_main__"] = reviewed_main
+            module.__dict__["__cripta_source_sha256__"] = _hash(data)
         peer = sys.modules["component_registry_peer"]
         writer = sys.modules["component_registry_writer"]
         receipts = sys.modules["component_registry_receipts"]
@@ -1607,10 +1612,28 @@ def _load_registry_shadow_verifiers(
             "component_registry_market_collector",
         )),
     )
-    _need(all(name not in sys.modules for name, _ in paths), "REGISTRY_SHADOW_PREEXISTING")
     source_check()
+    preloaded: set[str] = set()
+    for name, path in base_paths:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        data = git_bytes("show", reviewed_main + ":" + path)
+        _need(
+            module.__dict__.get("__name__") == name
+            and module.__dict__.get("__file__")
+                == str(closure / (name.rsplit(".", 1)[-1] + ".py"))
+            and module.__dict__.get("__cripta_reviewed_main__") == reviewed_main
+            and module.__dict__.get("__cripta_source_sha256__") == _hash(data),
+            "REGISTRY_SHADOW_PREEXISTING",
+        )
+        preloaded.add(name)
+    remaining = tuple((name, path) for name, path in paths if name not in preloaded)
+    _need(all(name not in sys.modules for name, _ in remaining), "REGISTRY_SHADOW_PREEXISTING")
     verified = []
     for name, path in paths:
+        if name in preloaded:
+            continue
         data = git_bytes("show", reviewed_main + ":" + path)
         _need(0 < len(data) <= 1024 * 1024, "REGISTRY_SHADOW_MODULE_BOUNDS")
         origin = "<reviewed:" + reviewed_main + ":" + path + ">"
@@ -1753,10 +1776,27 @@ def _preinitial_references(request: dict[str, Any]) -> tuple[dict[str, Any], ...
     return refs
 
 
+def _preinitial_request_scope(
+    request: dict[str, Any],
+) -> tuple[tuple[dict[str, Any], ...], frozenset[str]]:
+    """Return the typed preinitial scope without widening old references."""
+    if isinstance(request, dict) and request.get("mode") == "PREINITIAL_EXIT":
+        _need(set(request) == {
+            "schema_version", "operation", "mode", "component",
+        } and type(request["schema_version"]) is int
+              and request["schema_version"] == 6
+              and request["operation"] == "OBSERVE_COMPONENT_REGISTRY_SHADOW"
+              and request["component"] == "EXIT",
+              "REGISTRY_PREINITIAL_EXIT_REQUEST")
+        return (), frozenset({"EXIT"})
+    refs = _preinitial_references(request)
+    return refs, frozenset(ref["component"] for ref in refs)
+
+
 def _collect_preinitial_evidence(
     *, refs: tuple[dict[str, Any], ...], reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], inventory: Any, stage: Any, backfill: Any, catalogue: Any,
-    state_root: Path, backup_root: Path,
+    state_root: Path, backup_root: Path, changed_components: frozenset[str] | None = None,
 ) -> dict[str, Any]:
     """Observe prepared bytes separately from the real installed endpoint graph.
 
@@ -1787,11 +1827,13 @@ def _collect_preinitial_evidence(
     lanes = catalogue.declared_lane_scope()
     _need(len(lanes) == len(required) == 28, "REGISTRY_PREINITIAL_LANES")
     catalogue.require_declared_graph(releases, provided, required, lanes)
-    changed = frozenset(ref["component"] for ref in refs)
+    changed = (frozenset(ref["component"] for ref in refs)
+               if changed_components is None else changed_components)
     expected_counts = {
         frozenset({"ENTRY_OBSERVER"}): 6,
         frozenset({"GATEWAY"}): 8,
         frozenset({"ENTRY_OBSERVER", "GATEWAY"}): 13,
+        frozenset({"EXIT"}): 9,
     }
     affected = {(q.component_id, q.requirement_id) for q in required
                 if q.component_id in changed or q.provider_component_id in changed}
@@ -1946,8 +1988,10 @@ def _observe_registry_shadow(
 ) -> str:
     """Fixed full directed shadow/parity observation, no activation path."""
     request = json.loads(raw)
-    preinitial = isinstance(request, dict) and request.get("mode") == "PREINITIAL_PREREQUISITE"
-    refs = _preinitial_references(request) if preinitial else ()
+    preinitial = isinstance(request, dict) and request.get("mode") in (
+        "PREINITIAL_PREREQUISITE", "PREINITIAL_EXIT",
+    )
+    refs, changed_components = _preinitial_request_scope(request) if preinitial else ((), None)
     if not preinitial:
         _need(request == {"schema_version": 6, "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"}
               and type(request["schema_version"]) is int, "REGISTRY_SHADOW_REQUEST")
@@ -1987,7 +2031,7 @@ def _observe_registry_shadow(
                     refs=refs, reviewed_main=reviewed_main, git_bytes=git_bytes,
                     source_check=source_check, inventory=inventory, stage=stage,
                     backfill=module, catalogue=catalogue, state_root=state_root,
-                    backup_root=backup_root,
+                    backup_root=backup_root, changed_components=changed_components,
                 )
                 before = module.inventory_digest(inventory)
                 _need(result["inventory_sha256"] == before
@@ -2128,14 +2172,26 @@ def _read_job_preparation(path: Path, *, state_root: Path, raw: bytes,
         os.close(parent)
 
 
-def _job_preparation_outcome(raw: bytes, receipt: bytes) -> str:
+def _job_preparation_outcome(
+    raw: bytes, receipt: bytes, *, lineage_repair: dict[str, str] | None = None,
+) -> str:
     request = json.loads(raw)
     row = json.loads(receipt)
+    expected_prior_manifest = request.get("prior_manifest_sha256")
+    if lineage_repair is not None:
+        _need(
+            lineage_repair.get("raw_sha256") == _hash(raw)
+            and lineage_repair.get("requested_prior_manifest_sha256")
+            == request.get("prior_manifest_sha256"),
+            "JOB_PREPARATION_LINEAGE_REPAIR",
+        )
+        expected_prior_manifest = lineage_repair.get("verified_prior_manifest_sha256")
     _need(isinstance(row, dict) and row.get("state") == "SEALED_SUCCESSOR_PREPARED"
           and row.get("request_sha256") == _hash(raw)
-          and all(row.get(name) == request.get(name) for name in (
-              "component", "source_commit", "dependency_digest", "prior_manifest_sha256",
-          ))
+          and row.get("component") == request.get("component")
+          and row.get("source_commit") == request.get("source_commit")
+          and row.get("dependency_digest") == request.get("dependency_digest")
+          and row.get("prior_manifest_sha256") == expected_prior_manifest
           and all(row.get(name) is False for name in (
               "activation_authority", "sql_applied", "runtime_behavior_verified",
           ))
@@ -2202,11 +2258,212 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
+def _exit_preparation_lineage_repair(
+    raw: bytes, *, target_present: bool,
+) -> dict[str, str] | None:
+    """Return the one exact EXIT lineage repair for a sealed predecessor.
+
+    The old preparation request names the historical sealed artifact, while
+    the physical predecessor carries the current COMPONENT_MANIFEST.json.
+    Both are accepted only after the manifest's complete lineage proves that
+    this is the same predecessor.  This helper is read-only and is used by
+    both preparation re-attestation and the following activation step.
+    """
+    request = json.loads(raw)
+    _need(
+        isinstance(request, dict)
+        and request.get("schema_version") == 6
+        and request.get("operation") == "PREPARE_SEALED_SUCCESSOR"
+        and request.get("component") == "EXIT"
+        and isinstance(request.get("source_commit"), str)
+        and isinstance(request.get("baseline_commit"), str)
+        and isinstance(request.get("dependency_digest"), str)
+        and isinstance(request.get("prior_unit_sha256"), str)
+        and isinstance(request.get("prior_manifest_sha256"), str)
+        and isinstance(request.get("prior_binding_main"), str)
+        and isinstance(request.get("prior_binding_request_sha256"), str)
+        and isinstance(request.get("prior_successor_main"), str)
+        and isinstance(request.get("prior_successor_request_sha256"), str),
+        "JOB_PREPARATION_MISSING_RECEIPT_SCOPE",
+    )
+    releases = Path("/srv/cripta/components/exit/releases")
+    target = releases / request["source_commit"]
+    if target_present:
+        _need(os.path.lexists(target), "JOB_PREPARATION_TARGET_MISSING")
+        candidate = target / "COMPONENT_MANIFEST.json"
+        candidate_info = _protected(candidate)
+        _need(0 < candidate_info.st_size <= 1024 * 1024, "JOB_PREPARATION_TARGET_BOUNDS")
+        candidate_meta = json.loads(candidate.read_bytes())
+        _need(
+            isinstance(candidate_meta, dict)
+            and candidate_meta.get("schema") == 1
+            and candidate_meta.get("component") == "EXIT"
+            and candidate_meta.get("source_commit") == request["source_commit"],
+            "JOB_PREPARATION_TARGET_LINEAGE",
+        )
+    else:
+        _need(not os.path.lexists(target), "JOB_PREPARATION_TARGET_ALREADY_PRESENT")
+    prior = releases / request["baseline_commit"]
+    _protected(prior, directory=True)
+    # Older EXIT releases contain COMPONENT_MANIFEST.json; the newer
+    # EXIT_COMPONENT_PREPARED.json receipt is not present on this predecessor.
+    manifest = prior / "COMPONENT_MANIFEST.json"
+    info = _protected(manifest)
+    raw_manifest = manifest.read_bytes()
+    _need(0 < info.st_size <= 1024 * 1024, "JOB_PREPARATION_PRIOR_MANIFEST_BOUNDS")
+    verified_sha256 = _hash(raw_manifest)
+    if verified_sha256 == request["prior_manifest_sha256"]:
+        return None
+    try:
+        metadata = json.loads(raw_manifest)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise RuntimeError("COMPONENT_HOST_JOB_PREPARATION_PRIOR_MANIFEST_JSON") from exc
+    _need(
+        isinstance(metadata, dict)
+        and metadata.get("schema") == 1
+        and metadata.get("component") == "EXIT"
+        and metadata.get("source_commit") == request["baseline_commit"]
+        and metadata.get("dependency_digest") == request["dependency_digest"]
+        and metadata.get("unit_sha256") == request["prior_unit_sha256"]
+        and metadata.get("rollback") == "SEALED_PREDECESSOR"
+        and metadata.get("prior_manifest_sha256") == request["prior_manifest_sha256"]
+        and metadata.get("prior_binding_main") == request["prior_binding_main"]
+        and metadata.get("prior_binding_request_sha256")
+        == request["prior_binding_request_sha256"]
+        and metadata.get("prior_successor_main") == request["prior_successor_main"]
+        and metadata.get("prior_successor_request_sha256")
+        == request["prior_successor_request_sha256"],
+        "JOB_PREPARATION_PRIOR_MANIFEST_LINEAGE",
+    )
+    repair = {
+        "raw_sha256": _hash(raw),
+        "baseline_commit": request["baseline_commit"],
+        "requested_prior_manifest_sha256": request["prior_manifest_sha256"],
+        "verified_prior_manifest_sha256": verified_sha256,
+    }
+    successor = _current_exit_successor_identity(
+        request["baseline_commit"], request["dependency_digest"],
+    )
+    if successor is not None:
+        repair.update(successor)
+    return repair
+
+
+def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
+    """Allow one exact recovery only when no successor can already exist.
+
+    The durable claim is still an unresolved intent.  Reusing its actuator is
+    safe only for the narrowly typed EXIT preparation request when the target
+    release directory is absent and the pinned predecessor manifest is exact.
+    A present target, symlink, or predecessor drift remains fail-closed.
+    """
+    repair = _exit_preparation_lineage_repair(raw, target_present=False)
+    _need(repair is not None, "JOB_PREPARATION_PRIOR_MANIFEST_NOT_REPAIRED")
+    return repair
+
+
+def _current_exit_successor_identity(
+    baseline_commit: str, dependency_digest: str,
+) -> dict[str, str] | None:
+    """Find the one live successor journal for the exact physical baseline.
+
+    This is only used by exact missing-preparation recovery.  It rebinds the
+    retained request to the current live successor generation when the old
+    request names an earlier member of the same immutable chain.
+    """
+    state_root = Path("/var/lib/cripta/release-controller")
+    try:
+        fields = _unit("cripta-universal-exit-consumer.service")
+        pid = int(fields["MainPID"])
+        root = Path(fields["WorkingDirectory"])
+        ticks = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (KeyError, OSError, ValueError, IndexError):
+        return None
+    if pid <= 0 or root.name != baseline_commit:
+        return None
+    matches: list[dict[str, str]] = []
+    for path in sorted(state_root.glob("exit-successor-*.jsonl")):
+        try:
+            key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
+            rows = [json.loads(line) for line in _read_evidence(path, 1024 * 1024).splitlines()]
+            first, last = rows[0], rows[-1]
+            process = last.get("evidence", {}).get("process", {})
+            if (last.get("source_commit") == baseline_commit
+                    and last.get("dependency_digest") == dependency_digest
+                    and last.get("neighbors_unchanged") is True
+                    and last.get("trading_effect") == "NONE"
+                    and process.get("pid") == pid
+                    and str(process.get("pid_start_ticks")) == ticks
+                    and process.get("n_restarts") == 0
+                    and first.get("request_sha256") == key):
+                matches.append({
+                    "verified_prior_successor_main": first["reviewed_main"],
+                    "verified_prior_successor_request_sha256": key,
+                })
+        except (KeyError, IndexError, OSError, TypeError, ValueError):
+            continue
+    return matches[0] if len(matches) == 1 else None
+
+
+@contextmanager
+def _job_exit_lineage_repair(
+    repair: dict[str, str] | None, *, reviewed_main: str,
+    git_bytes: Callable[..., bytes], state_root: Path,
+) -> Iterator[None]:
+    if repair is None:
+        yield
+        return
+    _need(_JOB_EXIT_LINEAGE_REPAIR.get() is None,
+          "JOB_PREPARATION_LINEAGE_REPAIR_REENTRY")
+    token = _JOB_EXIT_LINEAGE_REPAIR.set(repair)
+    try:
+        yield
+    finally:
+        _JOB_EXIT_LINEAGE_REPAIR.reset(token)
+
+
+@contextmanager
+def _pinned_stage_exit_lineage_repair(
+    stage: Any, repair: dict[str, str] | None,
+) -> Iterator[None]:
+    """Propagate a host job's repair into the loaded dependency adapter.
+
+    Registry reuse loads the dependency adapter dynamically.  Keeping the
+    host-level repair context alone lets the adapter rebuild the candidate
+    correctly while reconstructing the prepared receipt from the stale
+    request pin.  The adapter must see the same exact repair for both paths.
+    """
+    if repair is None:
+        yield
+        return
+    with stage._pinned_exit_lineage_repair(**repair):
+        yield
+
+
+def _activation_exit_lineage_repair(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, str] | None:
+    """Carry the exact preparation lineage repair into ACTIVATE."""
+    selection = json.loads(raw)
+    if not isinstance(selection, dict) or selection.get("component") != "EXIT":
+        return None
+    commit = selection.get("prepare_commit")
+    request_sha256 = selection.get("prepare_request_sha256")
+    _need(isinstance(commit, str) and _SHA.fullmatch(commit) is not None
+          and isinstance(request_sha256, str) and _DIGEST.fullmatch(request_sha256) is not None,
+          "JOB_ACTIVATION_PREPARATION_IDENTITY")
+    prepared = _reviewed_request_bytes(commit, request_sha256, git_bytes)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    return _exit_preparation_lineage_repair(prepared, target_present=True)
+
+
 def run_job_reuse_preparation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path,
     published_preparation: Callable[[PublishedArtifact], bytes], reconcile: bool = False,
+    reconcile_reviewed_main: str | None = None,
+    reconcile_exact_identity: bool = False,
 ) -> str:
     """Re-attest an existing seal without staging, changing units or writing SQL.
 
@@ -2217,7 +2474,7 @@ def run_job_reuse_preparation(
     state, records = ledger.snapshot(plan)
     source_check()
     if reconcile:
-        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        claim = ledger.unresolved_claim_exact(plan)
         _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "PREPARE",
               "JOB_PREPARATION_RECONCILE_SCOPE")
         raw = claim.raw
@@ -2237,67 +2494,127 @@ def run_job_reuse_preparation(
           "JOB_PREPARATION_PUBLICATION")
     git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
     publication = item.publication if raw == published else reviewed_main
-    release_root, layout = _observation_layout(state_root, backup_root)
     path = state_root / ("successor-" + _hash(raw) + ".json")
+    repair = None
+    if item.component == "EXIT" and os.path.lexists(path):
+        repair = _exit_preparation_lineage_repair(raw, target_present=True)
+    if reconcile and reconcile_exact_identity and not os.path.lexists(path):
+        repair = _require_missing_preparation_recovery_scope(raw)
+        receipts: list[str] = []
+
+        def capture(recovered_path: Path, request: bytes, expected: bytes) -> None:
+            _need(not receipts and request == raw, "JOB_PREPARATION_SCOPE")
+            stored = _read_job_preparation(
+                recovered_path, state_root=state_root, raw=raw, expected=expected,
+            )
+            receipts.append(_job_preparation_outcome(raw, stored, lineage_repair=repair))
+
+        token = _JOB_PREPARATION_RECEIPT.set(capture)
+        publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
+        history = ledger.historical_request
+        retained_main = getattr(claim, "reviewed_main", reviewed_main)
+
+        def recovery_history(main: str, request_sha256: str) -> bytes | None:
+            # The retained preparation intent may have been admitted on an
+            # older reviewed main.  During exact missing-receipt recovery the
+            # controller runs the merged descendant, so the immutable raw
+            # request must be resolved from the retained claim, not guessed
+            # from the descendant's current Git selector.  This alias is
+            # limited to the one exact request and requires ancestry proof.
+            if (main == reviewed_main and request_sha256 == _hash(raw)
+                    and retained_main != reviewed_main):
+                _need(_SHA.fullmatch(retained_main) is not None,
+                      "JOB_PREPARATION_HISTORY_MAIN")
+                git_bytes("merge-base", "--is-ancestor", retained_main, reviewed_main)
+                recovered = history(retained_main, request_sha256)
+                _need(recovered == raw, "JOB_PREPARATION_HISTORY_DRIFT")
+                return recovered
+            return history(main, request_sha256)
+
+        try:
+            with _job_exit_lineage_repair(
+                repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+            ):
+                with _pinned_request_history(recovery_history):
+                    result = run_component_release(
+                        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                        source_check=source_check, state_root=state_root, backup_root=backup_root,
+                        lock_path=lock_path,
+                    )
+        finally:
+            _JOB_PREPARATION_PUBLICATION.reset(publication_token)
+            _JOB_PREPARATION_RECEIPT.reset(token)
+        _need(result == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+              and len(receipts) == 1, "JOB_PREPARATION_OUTCOME_UNPROVEN")
+        source_check()
+        return ledger.finish(
+            plan, claim, adapter_result=result, receipt_sha256=receipts[0],
+            protected_receipt_verified=True,
+        )
+    release_root, layout = _observation_layout(state_root, backup_root)
     _protected(state_root, directory=True)
     _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
     token = _OBSERVATION_CLOSURE.set(True)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _pinned_request_history(ledger.historical_request):
-            module, stage = _load_registry_inventory(
-                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
-            )
-            with module._pinned_inventory_roots(
-                state_root, backup_root, release_root=release_root, layout=layout,
-            ):
-                anchor = module._inventory_anchor(path)
-                _need(anchor is not None and anchor.path == state_root,
-                      "JOB_PREPARATION_REUSE_ROOT")
-                info = anchor.inspect(path)
-                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
-                      "JOB_PREPARATION_RECEIPT_MODE")
-                data = anchor.read(path, 4096, expected=info)
-                key = _job_preparation_outcome(raw, data)
-                selection = {
-                    "component": item.component, "prepare_commit": publication,
-                    "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
-                }
-                _load_registry_shadow_verifiers(
+        with _job_exit_lineage_repair(
+            repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        ):
+            with _pinned_request_history(ledger.historical_request):
+                module, stage = _load_registry_inventory(
                     reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
                 )
-                def collect() -> Any:
-                    return module.collect_inventory(
-                        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                        source_check=source_check, state_root=state_root, backup_root=backup_root,
-                        lock_path=lock_path, lock_fd=fd, observation_only=True,
+                with module._pinned_inventory_roots(
+                    state_root, backup_root, release_root=release_root, layout=layout,
+                ):
+                    anchor = module._inventory_anchor(path)
+                    _need(anchor is not None and anchor.path == state_root,
+                          "JOB_PREPARATION_REUSE_ROOT")
+                    info = anchor.inspect(path)
+                    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                          "JOB_PREPARATION_RECEIPT_MODE")
+                    data = anchor.read(path, 4096, expected=info)
+                    key = _job_preparation_outcome(raw, data, lineage_repair=repair)
+                    selection = {
+                        "component": item.component, "prepare_commit": publication,
+                        "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
+                    }
+                    _load_registry_shadow_verifiers(
+                        reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
                     )
-                inventory = collect()
-                artifact = module.prepared_registry_artifact(
-                    stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
-                    git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
-                )
-                if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
-                    module.verify_preinitial_prepared_prior(
-                        stage, artifact, inventory, selection=selection, prepared=raw,
-                        reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
-                        backup_root=backup_root,
+                    def collect() -> Any:
+                        return module.collect_inventory(
+                            stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                            source_check=source_check, state_root=state_root, backup_root=backup_root,
+                            lock_path=lock_path, lock_fd=fd, observation_only=True,
+                        )
+                    inventory = collect()
+                    with _pinned_stage_exit_lineage_repair(stage, repair):
+                        artifact = module.prepared_registry_artifact(
+                            stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
+                            git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
+                        )
+                        if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
+                            module.verify_preinitial_prepared_prior(
+                                stage, artifact, inventory, selection=selection, prepared=raw,
+                                reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+                                backup_root=backup_root,
+                            )
+                        else:
+                            module.verify_prepared_registry_prior(artifact, inventory)
+                    _need(artifact.receipt_digest == key
+                          and module.inventory_digest(collect()) == module.inventory_digest(inventory)
+                          and anchor.read(path, 4096, expected=info) == data,
+                          "JOB_PREPARATION_REUSE_DRIFT")
+                    source_check()
+                    if not reconcile:
+                        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
+                                             reuse_prepared=True)
+                    return ledger.finish(
+                        plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                        receipt_sha256=key, protected_receipt_verified=True,
                     )
-                else:
-                    module.verify_prepared_registry_prior(artifact, inventory)
-                _need(artifact.receipt_digest == key
-                      and module.inventory_digest(collect()) == module.inventory_digest(inventory)
-                      and anchor.read(path, 4096, expected=info) == data,
-                      "JOB_PREPARATION_REUSE_DRIFT")
-                source_check()
-                if not reconcile:
-                    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
-                                         reuse_prepared=True)
-                return ledger.finish(
-                    plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
-                    receipt_sha256=key, protected_receipt_verified=True,
-                )
     finally:
         _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
@@ -2390,6 +2707,9 @@ def run_job_activation(
         raw = ledger.next_request(plan, published_preparation=no_prepare)
         assert raw is not None
         claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    repair = _activation_exit_lineage_repair(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
     receipts: list[tuple[str, str]] = []
 
     def capture(request: bytes, result: str, key: str) -> None:
@@ -2400,12 +2720,15 @@ def run_job_activation(
     token = _JOB_ACTIVATION_RECEIPT.set(capture)
     reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
     try:
-        with _pinned_request_history(ledger.historical_request):
-            status = run_component_release(
-                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=source_check, state_root=state_root, backup_root=backup_root,
-                lock_path=lock_path,
-            )
+        with _job_exit_lineage_repair(
+            repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        ):
+            with _pinned_request_history(ledger.historical_request):
+                status = run_component_release(
+                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, state_root=state_root, backup_root=backup_root,
+                    lock_path=lock_path,
+                )
     finally:
         _JOB_ACTIVATION_RECONCILE.reset(reconcile_token)
         _JOB_ACTIVATION_RECEIPT.reset(token)
@@ -2653,12 +2976,16 @@ def _activate_initial_registry(
         attest=checked_attestation, source_check=source_check,
         expected_components=scope, expected_processes=24,
     ))
-    _need(result in ("ACTIVATED", "ALREADY_ACTIVATED"),
+    _need(result in ("ACTIVATED", "ALREADY_ACTIVATED",
+                     "ACTIVATED_TRANSITIONAL", "ALREADY_ACTIVATED_TRANSITIONAL",
+                     "RECONCILED_TRANSITIONAL"),
           "REGISTRY_INITIAL_OUTCOME_UNPROVEN")
     print("REGISTRY_INITIAL_WRITER_ROLE=PASS "
           "db_role=cripta_component_registry_writer", flush=True)
     print("REGISTRY_INITIAL_RESULT=" + result + " generation_id=" + generation_id, flush=True)
-    return "COMPONENT_REGISTRY_INITIAL_ACCEPTED"
+    return ("COMPONENT_REGISTRY_INITIAL_TRANSITIONAL_ACCEPTED"
+            if result.endswith("_TRANSITIONAL")
+            else "COMPONENT_REGISTRY_INITIAL_ACCEPTED")
 
 
 
@@ -2765,7 +3092,9 @@ def _run_initial_registry_activation(
                 reviewed_main, git_bytes, source_check, state_root, backup_root,
                 lock_path, lock_fd, generation_id=generation_id, request_sha256=_hash(raw),
             )
-        _need(result == "COMPONENT_REGISTRY_INITIAL_ACCEPTED", "REGISTRY_INITIAL_TERMINAL")
+        _need(result in ("COMPONENT_REGISTRY_INITIAL_ACCEPTED",
+                         "COMPONENT_REGISTRY_INITIAL_TRANSITIONAL_ACCEPTED"),
+              "REGISTRY_INITIAL_TERMINAL")
         source_check()
         return result
     finally:
@@ -3716,14 +4045,25 @@ def run_component_release(
                 source_check=source_check, state_root=state_root,
                 backup_root=backup_root, lock_path=lock_path, adapter=adapter,
             ))
-        return str(adapter.bind_dependency(
-            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            source_check=source_check, state_root=state_root,
-            backup_root=backup_root, lock_path=lock_path,
-            **({"compatibility_check": compatibility_check} if compatibility_check else {}),
-            **({"observer_admission": observer_admission} if observer_admission else {}),
-            **({"registry_evidence": registry_evidence} if registry_evidence else {}),
-        ))
+        repair = _JOB_EXIT_LINEAGE_REPAIR.get()
+        if repair is None:
+            return str(adapter.bind_dependency(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+                **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+                **({"observer_admission": observer_admission} if observer_admission else {}),
+                **({"registry_evidence": registry_evidence} if registry_evidence else {}),
+            ))
+        with adapter._pinned_exit_lineage_repair(**repair):
+            return str(adapter.bind_dependency(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+                **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+                **({"observer_admission": observer_admission} if observer_admission else {}),
+                **({"registry_evidence": registry_evidence} if registry_evidence else {}),
+            ))
     _need(registry_evidence is None, "REGISTRY_SUCCESSOR_OPERATION_SCOPE")
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(

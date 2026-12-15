@@ -279,6 +279,31 @@ def test_source_can_fast_forward_rejects_diverged_history(monkeypatch):
     monkeypatch.setattr(github, "_get_json", compare_json)
     assert github.source_can_fast_forward(source, TARGET) is False
 
+
+def test_verified_source_ancestor_accepts_sealed_generation_before_admitted_pin():
+    sealed = "a" * 40
+    admitted = "b" * 40
+    current = "c" * 40
+    bases = {
+        (sealed, admitted): sealed,
+        (admitted, current): admitted,
+        (sealed, current): sealed,
+    }
+
+    def git_reader(command, ancestor, descendant):
+        assert command == "merge-base"
+        return bases.get((ancestor, descendant), "0" * 40)
+
+    assert github.verified_source_ancestor(sealed, admitted,
+                                          git_reader=git_reader)
+    assert github.verified_source_ancestor(admitted, current,
+                                          git_reader=git_reader)
+    assert github.verified_source_ancestor(sealed, current,
+                                          git_reader=git_reader)
+    assert not github.verified_source_ancestor(admitted, sealed,
+                                               git_reader=git_reader)
+
+
 def test_approval_candidates_use_only_owner_ledger_comments(monkeypatch):
     request = {
         "repository": "PH1119057/cripta",
@@ -557,6 +582,63 @@ def test_publication_reuses_old_exact_review_without_new_ci(monkeypatch):
         github.release_evidence(TARGET)
 
 
+def test_publication_accepts_immutable_ancestor_of_merged_pr(monkeypatch):
+    publication = "1" * 40
+    publication_tree = "2" * 40
+    head = "3" * 40
+    merge = "4" * 40
+    current = "5" * 40
+    current_tree = "6" * 40
+    pr = {
+        "number": 1162,
+        "merged_at": "2026-12-15T00:58:05Z",
+        "merge_commit_sha": merge,
+        "base": {"ref": "main"},
+        "head": {"sha": head, "repo": {"full_name": github.REPOSITORY}},
+    }
+    comparisons = {
+        (publication, current): True,
+        (publication, head): True,
+        (merge, current): True,
+    }
+
+    def get(path, params=None):
+        del params
+        if path == "/commits/main":
+            return {"sha": current, "commit": {"tree": {"sha": current_tree}}}
+        if path == f"/commits/{publication}":
+            return {"sha": publication, "commit": {"tree": {"sha": publication_tree}}}
+        if path in (f"/commits/{publication}/pulls", f"/commits/{head}/pulls"):
+            return [pr]
+        if path == "/actions/runs":
+            return {"workflow_runs": [{
+                "id": 400, "name": "quality", "event": "push",
+                "head_sha": merge, "head_branch": "main",
+                "status": "completed", "conclusion": "success",
+            }]}
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(github, "_get_json", get)
+    monkeypatch.setattr(
+        github, "_required_status_checks", lambda: ({"scope": None}, (7,)),
+    )
+    monkeypatch.setattr(github, "_status_checks", lambda **_: {
+        "scope": "success", "quality": "success",
+    })
+    monkeypatch.setattr(github, "source_can_fast_forward",
+                        lambda source, target: comparisons[(source, target)])
+
+    evidence = github.published_release_evidence(publication)
+
+    assert evidence.publication_commit == publication
+    assert evidence.publication_tree == publication_tree
+    assert evidence.reviewed_main == current
+    assert evidence.reviewed_main_tree == current_tree
+    assert evidence.merged_pr_number == 1162
+    assert evidence.merged_pr_head == head
+    assert evidence.main_quality_run_id == 400
+
+
 def test_publication_rejects_nonancestor(monkeypatch):
     _, _, _, compare, _ = _published_fixture(monkeypatch)
     compare["status"] = "diverged"
@@ -723,6 +805,21 @@ def test_exact_read_transport_retries_are_bounded(read_retry_ledger, monkeypatch
     with pytest.raises(github.OperationDenied, match="OPERATION_REQUIRES_RECONCILIATION_OR_REPAIR"):
         github.current_main()
     assert len(calls) == 6
+
+
+def test_read_only_application_failure_allows_fresh_observation(read_retry_ledger):
+    ledger, op, _clock = read_retry_ledger
+    ticket = ledger.begin(op, fresh_read=True)
+    ledger.finish(
+        op, ticket["attempt"],
+        github.ToolResult(returncode=1, host_reached="YES"),
+    )
+
+    next_ticket = ledger.begin(op, fresh_read=True)
+
+    assert next_ticket["attempt"] == 2
+    assert next_ticket["result"] == "OUTCOME_UNKNOWN"
+    assert ledger.state(op)["result"] == "OUTCOME_UNKNOWN"
 
 
 def test_exact_read_backoff_survives_interruption(read_retry_ledger, monkeypatch):

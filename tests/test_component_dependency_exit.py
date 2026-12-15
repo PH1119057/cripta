@@ -55,6 +55,8 @@ def row():
     return {
         "service": "p90_r06_exit_owner", "state": ex._READY, "result": ex._READY,
         "release_commit": request()["source_compatibility_commit"],
+        "component_commit": request()["source_commit"],
+        "source_identity_mode": "PREINITIAL_SEALED",
         "p90_r06_exit_owner": "ENABLED", "generic_consumer": "DISABLED",
         "observed_at": datetime.now(UTC).isoformat(), "error": None,
     }
@@ -88,6 +90,8 @@ def test_exit_status_separates_external_read_and_rejects_invalid_evidence():
         "SCOPED_BEHAVIOR_UNVERIFIED"
     )
     for bad in ({**row(), "release_commit": "d" * 40},
+                {**row(), "component_commit": "d" * 40},
+                {**row(), "source_identity_mode": "UNINITIALIZED"},
                 {**row(), "observed_at": "2000-01-01T00:00:00+00:00"},
                 {**blocked, "error": "ModuleNotFoundError"},
                 {**row(), "generic_consumer": "ENABLED"}):
@@ -159,6 +163,7 @@ def successor_fixture():
     fixed = (ex._ENTRY, ex._LOCK, *ex._SIBLINGS, *ex._RUNTIME_ASSETS)
     previous = {name: name.encode() for name in fixed}
     previous["src/bybit_workbench/__init__.py"] = b""
+    previous["src/bybit_workbench/p90_component_contracts.py"] = b"catalogue"
     previous["src/bybit_workbench/universal_exit/loader.py"] = b"old loader"
     files = {**previous, "src/bybit_workbench/universal_exit/loader.py": b"new loader",
              "src/bybit_workbench/new_contract.py": b"new contract"}
@@ -191,6 +196,10 @@ def successor_fixture():
         "prior_manifest_sha256": prior["manifest_sha256"],
         "prior_unit_sha256": ex.dep.digest(sealed), "prior_binding_main": "f" * 40,
         "prior_binding_request_sha256": ex.dep.digest(ex.dep.canonical(prior)),
+        "preinitial_market_observation_sha256": "3" * 64,
+        "preinitial_market_source_commit": "4" * 40,
+        "preinitial_market_artifact_digest": "5" * 64,
+        "preinitial_market_dependency_digest": "6" * 64,
     }
 
     def archive(rows):
@@ -298,6 +307,23 @@ def test_exit_successor_preparation_routes_under_existing_lock(tmp_path, monkeyp
     ) == "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
     assert prepare.call_count == 1
     assert prepare.call_args.kwargs["dependency"] == dependency
+
+
+def test_exit_successor_request_requires_sealed_preinitial_market_proof():
+    plan, _, _, _, _ = successor_fixture()
+    missing = {key: value for key, value in plan.items()
+               if not key.startswith("preinitial_market_")}
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PREINITIAL_SCOPE"):
+        stage._successor_request(ex.dep.canonical(missing))
+    assert stage._successor_request(
+        ex.dep.canonical(missing), allow_legacy_exit_preinitial=True,
+    )["component"] == "EXIT"
+    partial = dict(missing)
+    partial["preinitial_market_source_commit"] = "a" * 40
+    with pytest.raises(RuntimeError, match="SUCCESSOR_EXIT_PREINITIAL_SCOPE"):
+        stage._successor_request(
+            ex.dep.canonical(partial), allow_legacy_exit_preinitial=True,
+        )
 
 
 def test_exit_activation_routes_exact_preparation_under_existing_lock(tmp_path, monkeypatch):
@@ -561,6 +587,7 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
     assert root.name == plan["source_commit"] and files and candidate
     history._pinned_exit_history.assert_called_once_with(tmp_path, tmp_path)
     assert history.exit_successor_selection.call_args.kwargs["observation_only"] is True
+    assert history.exit_successor_selection.call_args.kwargs["historical_successor"] is True
     assert selected.behavior_verified is False
     history._exit_successor_sealed_evidence.assert_called_once()
     stage._verify_exit_predecessor(
