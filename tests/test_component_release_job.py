@@ -644,6 +644,57 @@ def test_reconciliation_reads_retained_intent_without_creating_second_claim(oper
         ledger.unresolved_claim(p, reviewed_main="7"*40)
 
 
+def test_component_activation_receipt_finishes_and_resume_is_idempotent(operations):
+    """Cover recovery binding through protected activation receipt and resume."""
+    item, prepared_raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+
+    prepared = ledger.claim(p, reviewed_main=execution[0], raw=prepared_raw)
+    prepared_receipt = job.canonical({
+        "schema_version": 1, "state": "SEALED_SUCCESSOR_PREPARED",
+        "request_sha256": prepared.request_sha256,
+        "component": "EXIT", "runtime_behavior_verified": False,
+        "activation_authority": False, "db_scope": "NONE",
+    })
+    ledger.finish(
+        p, prepared, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256=job.digest(prepared_receipt), protected_receipt_verified=True,
+    )
+
+    activation_raw = ledger.next_request(p, published_preparation=lambda _: prepared_raw)
+    activation_claim = ledger.claim(
+        p, reviewed_main=execution[0], raw=activation_raw,
+    )
+    protected_terminal = job.canonical({
+        "schema_version": 1, "phase": "COMPONENT_RUNTIME_ACCEPTED",
+        "request_sha256": activation_claim.request_sha256,
+        "reviewed_main": execution[0], "source_commit": item.source_commit,
+        "dependency_digest": item.dependency_digest, "runtime_behavior_verified": True,
+        "db_scope": "NONE", "rollback_verified": True,
+    })
+    assert ledger.finish(
+        p, activation_claim, adapter_result="COMPONENT_RUNTIME_ACCEPTED",
+        receipt_sha256=job.digest(protected_terminal), protected_receipt_verified=True,
+    ) == "COMPLETE"
+
+    assert job.execute_admitted_job(
+        p, ledger, execute_step=lambda *_: pytest.fail("resume repeated activation"),
+        source_check=lambda: None,
+    ) == "COMPLETE"
+    state, records = ledger.snapshot(p)
+    assert state == "COMPLETE" and [record.state for record in records] == [
+        "PREPARED", "ACCEPTED",
+    ]
+    assert ledger.component_execution_source(p) == execution
+
+
 def test_preparation_reuse_claim_never_reauthorizes_prior_mutation(operations):
     item, raw = package("EXIT")
     ledger = job.ReleaseJobLedger(operations)

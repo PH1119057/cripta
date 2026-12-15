@@ -5374,6 +5374,61 @@ def _resume_ws_successor_locked(
     raise RuntimeError("SUCCESSOR_RUNTIME_OBSERVATION_TIMEOUT")
 
 
+def _job_activation_exit_terminal_receipt(
+    raw: bytes, prepared: bytes, plan: dict[str, Any], *, result: str,
+    reviewed_main: str, dependency: Path, state_root: Path, backup_root: Path,
+) -> str:
+    """Bind the existing EXIT terminal journal as the job's protected receipt.
+
+    Ordinary activation keeps its guard: only the source-only EXIT route has a
+    job receipt adapter here.  The adapter reads the already durable actuator
+    journal after the actuator returns; it never treats the worker return value
+    as proof and it cannot authorize a second mutation.
+    """
+    from component_release_host import _protected
+
+    _need(result in ("COMPONENT_RUNTIME_ACCEPTED", "COMPONENT_ALREADY_ACCEPTED",
+                     "COMPONENT_GENERATION_ROLLED_BACK"), "JOB_ACTIVATION_RESULT")
+    key = dep.digest(raw)
+    journal = state_root / ("exit-successor-" + key + ".jsonl")
+    info = _protected(journal)
+    _need(info.st_size <= 1024 * 1024, "JOB_ACTIVATION_RECEIPT_BOUNDS")
+    body = journal.read_bytes()
+    _need(body.endswith(b"\n"), "JOB_ACTIVATION_RECEIPT_INCOMPLETE")
+    rows = [json.loads(line) for line in body.splitlines()]
+    _need(bool(rows) and all(isinstance(row, dict) for row in rows),
+          "JOB_ACTIVATION_RECEIPT_ROWS")
+    first, last = rows[0], rows[-1]
+    backup = backup_root / ("exit-successor-" + key)
+    _protected(backup, directory=True)
+    manifest = backup / "manifest.json"
+    manifest_info = _protected(manifest)
+    _need(0 < manifest_info.st_size <= 1024 * 1024,
+          "JOB_ACTIVATION_RECEIPT_MANIFEST_BOUNDS")
+    accepted = result != "COMPONENT_GENERATION_ROLLED_BACK"
+    terminal = "COMPONENT_RUNTIME_ACCEPTED" if accepted else "SUCCESSOR_ROLLBACK_VERIFIED"
+    selected = plan["source_commit"] if accepted else plan["baseline_commit"]
+    evidence = last.get("evidence")
+    _need(
+        first.get("phase") == "SUCCESSOR_ADMISSION"
+        and first.get("reviewed_main") == reviewed_main
+        and first.get("request_sha256") == key
+        and first.get("prepare_request_sha256") == dep.digest(prepared)
+        and first.get("backup") == str(backup)
+        and first.get("manifest_sha256") == dep.digest(manifest.read_bytes())
+        and last.get("phase") == terminal
+        and last.get("source_commit") == selected
+        and dependency.name == plan["dependency_digest"]
+        and last.get("dependency_digest") == dependency.name
+        and last.get("neighbors_unchanged") is True
+        and last.get("trading_effect") == "NONE"
+        and isinstance(evidence, dict)
+        and evidence.get("runtime_behavior_verified") is True,
+        "JOB_ACTIVATION_RECEIPT_IDENTITY",
+    )
+    return dep.digest(body)
+
+
 def activate_sealed_successor(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], state_root: Path,
@@ -5448,8 +5503,19 @@ def activate_sealed_successor(
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
-        _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED")
-        return actuate(ordinary_compatibility, observer_admission)
+        capture = _JOB_ACTIVATION_RECEIPT.get()
+        if capture is None:
+            return actuate(ordinary_compatibility, observer_admission)
+        # The receipt route is deliberately narrow.  Unsupported ordinary
+        # adapters remain fail-closed instead of silently accepting a worker
+        # return value without a protected terminal journal.
+        _need(plan["component"] == "EXIT", "JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED")
+        result = actuate(ordinary_compatibility, observer_admission)
+        capture(raw, result, _job_activation_exit_terminal_receipt(
+            raw, prepared, plan, result=result, reviewed_main=reviewed_main,
+            dependency=dependency, state_root=state_root, backup_root=backup_root,
+        ))
+        return result
     finally:
         os.close(fd)
 
