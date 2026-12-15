@@ -372,11 +372,15 @@ def test_verified_catalogue_and_admission_bind_historical_review(operations):
     from types import SimpleNamespace
 
     item, prepared = package("EXIT")
+    legacy_reference = "1" * 64
+    item = replace(item, legacy_references=(legacy_reference,))
     main, tree, prior_tree = "7" * 40, "8" * 40, "9" * 40
-    entry = {"status": "APPROVED", "artifact": item.identity()}
+    entry = {"status": "APPROVED", "artifact": {
+        **item.identity(), "legacy_references": [legacy_reference],
+    }}
     content = {"schema_version": 1, "artifacts": [entry]}
     req = job.canonical({"schema_version": 1, "purpose": "PREPARE_COMPONENTS",
-                         "artifacts": [item.reference]})
+                         "artifacts": [legacy_reference]})
     calls = []
 
     def github(commit):

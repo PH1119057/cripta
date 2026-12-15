@@ -130,6 +130,10 @@ class PublishedArtifact:
     # The exact published bytes are verified independently and pinned by
     # prepare_request_sha256; not an extra caller-controlled catalogue field.
     preparation_template: bytes | None = field(default=None, repr=False, compare=False)
+    # One-way aliases preserve already authenticated job intents when a
+    # catalogue metadata repair changes the canonical reference. They never
+    # weaken the immutable preparation-byte digest below.
+    legacy_references: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def __post_init__(self) -> None:
         require(all(_hex(value, _SHA) for value in (
@@ -145,6 +149,11 @@ class PublishedArtifact:
             and 0 < len(self.preparation_template) <= _MAX_REQUEST
             and digest(self.preparation_template) == self.prepare_request_sha256
         ), "RELEASE_ARTIFACT_TEMPLATE")
+        require(isinstance(self.legacy_references, (tuple, list))
+                and len(set(self.legacy_references)) == len(self.legacy_references)
+                and all(_hex(value, _DIGEST) for value in self.legacy_references),
+                "RELEASE_ARTIFACT_LEGACY_REFERENCES")
+        object.__setattr__(self, "legacy_references", tuple(self.legacy_references))
 
     def identity(self) -> dict[str, str]:
         return {
@@ -160,6 +169,10 @@ class PublishedArtifact:
     @property
     def reference(self) -> str:
         return digest(canonical(self.identity()))
+
+    @property
+    def references(self) -> tuple[str, ...]:
+        return (self.reference, *self.legacy_references)
 
 
 def _reviewed_blob(git_bytes: Callable[..., bytes], commit: str, path: str,
@@ -237,11 +250,15 @@ def verified_catalogue(
     for entry in catalogue["artifacts"]:
         require(isinstance(entry, dict) and set(entry) == {"artifact", "status"}
                 and entry["status"] in ("APPROVED", "REVOKED")
-                and isinstance(entry["artifact"], dict) and set(entry["artifact"]) == fields,
+                and isinstance(entry["artifact"], dict)
+                and set(entry["artifact"]) in (fields, fields | {"legacy_references"}),
                 "RELEASE_CATALOGUE_ENTRY")
-        item = PublishedArtifact(**entry["artifact"])
-        require(item.reference not in entries, "RELEASE_CATALOGUE_DUPLICATE")
-        entries[item.reference] = (item, entry["status"])
+        artifact = dict(entry["artifact"])
+        artifact.setdefault("legacy_references", ())
+        item = PublishedArtifact(**artifact)
+        for reference in item.references:
+            require(reference not in entries, "RELEASE_CATALOGUE_DUPLICATE")
+            entries[reference] = (item, entry["status"])
     selected = {}
     for ref in intent.artifacts:
         require(ref in entries, "RELEASE_ARTIFACT_NOT_PUBLISHED")
@@ -331,7 +348,7 @@ def compile_plan(intent: ReleaseIntent, *, catalogue: Mapping[str, PublishedArti
         item = catalogue.get(ref)
         require(isinstance(item, PublishedArtifact), "RELEASE_ARTIFACT_NOT_PUBLISHED")
         assert item is not None
-        require(ref == item.reference and item.component in registered_components,
+        require(ref in item.references and item.component in registered_components,
                 "RELEASE_ARTIFACT_SCOPE")
         selected.append(item)
     owners = tuple(item.component for item in selected)

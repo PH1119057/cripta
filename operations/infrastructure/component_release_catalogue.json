@@ -34,7 +34,10 @@
         "source_commit": "31936b0899b16b69d57af66b94a60c41ae350947",
         "baseline_commit": "0a9bc6af49eeb112cbf9141ea198a58ceee369f7",
         "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
-        "prior_manifest_sha256": "26b220bd7caee5546f716f81fc8e73f1823c298637398b307259a6a14c81940f"
+        "prior_manifest_sha256": "26b220bd7caee5546f716f81fc8e73f1823c298637398b307259a6a14c81940f",
+        "legacy_references": [
+          "2883ef4ee771dc69ec80c32c168158fa55cf651329ff13ac31eed0602842f5d7"
+        ]
       }
     }
   ]
