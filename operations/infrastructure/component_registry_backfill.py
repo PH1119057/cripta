@@ -1834,6 +1834,68 @@ class AcceptedExitSuccessor:
     rollback_plan: dict[str, Any] | None = None
 
 
+def _historical_predecessor_link(
+    stage: Any, key: str, plan: dict[str, Any], expected: tuple[str, str],
+    reviewed_main: str, git_bytes: Callable[..., bytes], state_root: Path | None,
+) -> bool:
+    """Accept one exact journal bridge when a prepared request skipped it.
+
+    Some historical Exit preparation requests point at an older successor
+    journal while the sealed artifact and the physical journal contain the
+    intermediate successor.  A bridge is valid only when its request points
+    back to this exact journal, its baseline is this plan's source, and its
+    source/dependency pair is the expected predecessor.  Ambiguous or
+    unproven bridges remain blocked.
+    """
+    if plan.get("source_commit") == expected[0] or plan.get("baseline_commit") == expected[0]:
+        return True
+    if state_root is None:
+        return False
+    bridges = []
+    for path in _inventory_history_paths(state_root, "exit-successor-*.jsonl"):
+        bridge_key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
+        if bridge_key == key or _DIGEST.fullmatch(bridge_key) is None:
+            continue
+        body = _protected_read(path, 1024 * 1024)
+        if not body.endswith(b"\n"):
+            continue
+        rows = [json.loads(line) for line in body.splitlines()]
+        if not rows or rows[0].get("request_sha256") != bridge_key:
+            continue
+        terminal = rows[-1]
+        if terminal.get("phase") not in (
+            "COMPONENT_RUNTIME_ACCEPTED", "SUCCESSOR_SELECTED_BEHAVIOR_PENDING",
+        ):
+            continue
+        try:
+            raw = _reviewed_request_bytes(rows[0]["reviewed_main"], bridge_key, git_bytes)
+            _, prepared = stage._selected_successor_preparation(
+                raw, reviewed_main=rows[0]["reviewed_main"], git_bytes=git_bytes,
+                allow_legacy_exit_preinitial=True,
+            )
+            bridge_plan = stage._successor_request(
+                prepared, allow_legacy_exit_preinitial=True,
+            )
+        except (BackfillBlocked, KeyError, TypeError, ValueError):
+            continue
+        if (
+            bridge_plan.get("component") == "EXIT"
+            and bridge_plan.get("dependency_digest") == expected[1]
+            and bridge_plan.get("prior_successor_request_sha256") == key
+            and bridge_plan.get("baseline_commit") == plan.get("source_commit")
+            and (
+                bridge_plan.get("source_commit") == expected[0]
+                or bridge_plan.get("baseline_commit") == expected[0]
+            )
+            and terminal.get("source_commit") == bridge_plan.get("source_commit")
+            and terminal.get("dependency_digest") == expected[1]
+            and terminal.get("neighbors_unchanged") is True
+            and terminal.get("trading_effect") == "NONE"
+        ):
+            bridges.append(bridge_key)
+    return len(bridges) == 1
+
+
 def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
@@ -1903,8 +1965,9 @@ def exit_successor_selection(
         # generation produced the journal; both pins must remain distinct.
         checks = (
             ("COMPONENT", plan.get("component") == "EXIT"),
-            ("PREDECESSOR_LINK", plan.get("source_commit") == expected[0]
-             or plan.get("baseline_commit") == expected[0]),
+            ("PREDECESSOR_LINK", _historical_predecessor_link(
+                stage, key, plan, expected, reviewed_main, git_bytes, state_root,
+            )),
             ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
             ("HISTORICAL_SOURCE", plan.get("source_commit") != plan.get("baseline_commit")),
             ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
