@@ -1866,3 +1866,61 @@ def test_historical_exit_successor_accepts_one_exact_skipped_journal_bridge(
     assert not backfill._historical_predecessor_link(
         stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
     )
+
+
+def test_historical_exit_successor_accepts_bridge_to_physical_predecessor(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+
+    key, bridge_key = "1" * 64, "2" * 64
+    expected = ("e" * 40, "d" * 64)
+    plan = {
+        "component": "EXIT", "source_commit": "f" * 40,
+        "baseline_commit": expected[0], "dependency_digest": expected[1],
+    }
+    requested_plan = {
+        "component": "EXIT", "source_commit": "c" * 40,
+        "baseline_commit": "b" * 40, "dependency_digest": expected[1],
+    }
+    bridge_plan = {
+        "component": "EXIT", "source_commit": expected[0],
+        "baseline_commit": requested_plan["source_commit"],
+        "dependency_digest": expected[1],
+        "prior_successor_request_sha256": key,
+    }
+    requested_rows = [{"phase": "SUCCESSOR_ADMISSION", "request_sha256": key,
+                       "reviewed_main": "a" * 40}]
+    bridge_rows = [
+        {"phase": "SUCCESSOR_ADMISSION", "request_sha256": bridge_key,
+         "reviewed_main": "f" * 40},
+        {"phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": expected[0],
+         "dependency_digest": expected[1], "neighbors_unchanged": True,
+         "trading_effect": "NONE"},
+    ]
+    (tmp_path / ("exit-successor-" + key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in requested_rows)
+    )
+    (tmp_path / ("exit-successor-" + bridge_key + ".jsonl")).write_bytes(
+        b"".join(backfill._canonical(row) + b"\n" for row in bridge_rows)
+    )
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
+    monkeypatch.setattr(
+        backfill, "_reviewed_request_bytes", lambda *args: b"requested",
+    )
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda raw, **_kwargs: ({}, b"prepared"),
+    )
+    # The candidate bridge must be evaluated against the request named by key.
+    calls = iter((requested_plan, bridge_plan))
+    stage._successor_request = lambda _prepared, **_kwargs: next(calls)
+    bridge = backfill._historical_predecessor_bridge(
+        stage, key, plan, expected, "f" * 40, lambda *_args: b"", tmp_path,
+    )
+    assert bridge == {
+        "request_sha256": bridge_key,
+        "reviewed_main": "f" * 40,
+        "plan": bridge_plan,
+    }
