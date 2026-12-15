@@ -86,6 +86,9 @@ _STATUS = Path("/var/lib/cripta/private_runtime")
 
 
 _OBSERVATION_CLOSURE: ContextVar[bool] = ContextVar("observation_closure", default=False)
+_JOB_EXIT_LINEAGE_REPAIR: ContextVar[dict[str, str] | None] = ContextVar(
+    "job_exit_lineage_repair", default=None,
+)
 
 
 def _component_closure_matches(closure: Path, state_root: Path) -> bool:
@@ -2334,12 +2337,13 @@ def _job_exit_lineage_repair(
     if repair is None:
         yield
         return
-    stage = sys.modules.get("component_dependency_prepare")
-    if stage is None:
-        stage = _load_dependency_prepare(reviewed_main, git_bytes, state_root)
-    _need(stage is not None, "JOB_PREPARATION_LINEAGE_MODULE")
-    with stage._pinned_exit_lineage_repair(**repair):
+    _need(_JOB_EXIT_LINEAGE_REPAIR.get() is None,
+          "JOB_PREPARATION_LINEAGE_REPAIR_REENTRY")
+    token = _JOB_EXIT_LINEAGE_REPAIR.set(repair)
+    try:
         yield
+    finally:
+        _JOB_EXIT_LINEAGE_REPAIR.reset(token)
 
 
 def run_job_reuse_preparation(
@@ -3897,14 +3901,25 @@ def run_component_release(
                 source_check=source_check, state_root=state_root,
                 backup_root=backup_root, lock_path=lock_path, adapter=adapter,
             ))
-        return str(adapter.bind_dependency(
-            raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
-            source_check=source_check, state_root=state_root,
-            backup_root=backup_root, lock_path=lock_path,
-            **({"compatibility_check": compatibility_check} if compatibility_check else {}),
-            **({"observer_admission": observer_admission} if observer_admission else {}),
-            **({"registry_evidence": registry_evidence} if registry_evidence else {}),
-        ))
+        repair = _JOB_EXIT_LINEAGE_REPAIR.get()
+        if repair is None:
+            return str(adapter.bind_dependency(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+                **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+                **({"observer_admission": observer_admission} if observer_admission else {}),
+                **({"registry_evidence": registry_evidence} if registry_evidence else {}),
+            ))
+        with adapter._pinned_exit_lineage_repair(**repair):
+            return str(adapter.bind_dependency(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+                **({"compatibility_check": compatibility_check} if compatibility_check else {}),
+                **({"observer_admission": observer_admission} if observer_admission else {}),
+                **({"registry_evidence": registry_evidence} if registry_evidence else {}),
+            ))
     _need(registry_evidence is None, "REGISTRY_SUCCESSOR_OPERATION_SCOPE")
     if isinstance(value, dict) and value.get("schema_version") == 5:
         return str(_load_dependency_prepare(reviewed_main, git_bytes, state_root).prepare(
