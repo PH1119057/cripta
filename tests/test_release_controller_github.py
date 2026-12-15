@@ -557,6 +557,63 @@ def test_publication_reuses_old_exact_review_without_new_ci(monkeypatch):
         github.release_evidence(TARGET)
 
 
+def test_publication_accepts_immutable_ancestor_of_merged_pr(monkeypatch):
+    publication = "1" * 40
+    publication_tree = "2" * 40
+    head = "3" * 40
+    merge = "4" * 40
+    current = "5" * 40
+    current_tree = "6" * 40
+    pr = {
+        "number": 1162,
+        "merged_at": "2026-12-15T00:58:05Z",
+        "merge_commit_sha": merge,
+        "base": {"ref": "main"},
+        "head": {"sha": head, "repo": {"full_name": github.REPOSITORY}},
+    }
+    comparisons = {
+        (publication, current): True,
+        (publication, head): True,
+        (merge, current): True,
+    }
+
+    def get(path, params=None):
+        del params
+        if path == "/commits/main":
+            return {"sha": current, "commit": {"tree": {"sha": current_tree}}}
+        if path == f"/commits/{publication}":
+            return {"sha": publication, "commit": {"tree": {"sha": publication_tree}}}
+        if path in (f"/commits/{publication}/pulls", f"/commits/{head}/pulls"):
+            return [pr]
+        if path == "/actions/runs":
+            return {"workflow_runs": [{
+                "id": 400, "name": "quality", "event": "push",
+                "head_sha": merge, "head_branch": "main",
+                "status": "completed", "conclusion": "success",
+            }]}
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(github, "_get_json", get)
+    monkeypatch.setattr(
+        github, "_required_status_checks", lambda: ({"scope": None}, (7,)),
+    )
+    monkeypatch.setattr(github, "_status_checks", lambda **_: {
+        "scope": "success", "quality": "success",
+    })
+    monkeypatch.setattr(github, "source_can_fast_forward",
+                        lambda source, target: comparisons[(source, target)])
+
+    evidence = github.published_release_evidence(publication)
+
+    assert evidence.publication_commit == publication
+    assert evidence.publication_tree == publication_tree
+    assert evidence.reviewed_main == current
+    assert evidence.reviewed_main_tree == current_tree
+    assert evidence.merged_pr_number == 1162
+    assert evidence.merged_pr_head == head
+    assert evidence.main_quality_run_id == 400
+
+
 def test_publication_rejects_nonancestor(monkeypatch):
     _, _, _, compare, _ = _published_fixture(monkeypatch)
     compare["status"] = "diverged"
