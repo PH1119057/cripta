@@ -1661,33 +1661,43 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     if resume:
         source_gate = _job_resume_source(pinned, pinned_tree)
         if source_gate != (pinned, pinned_tree):
-            # V1 repaired only the installed transport. V2 also repairs the
-            # reviewed observation closure; record separate execution provenance
-            # for the exact old read-only claim before loading that closure.
-            descriptor = _component_git_bytes("show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY)
-            recovery = json.loads(descriptor)
-            if recovery["schema_version"] == 2:
-                ledger.bind_observer_execution_recovery(
-                    plan, prior=(pinned, pinned_tree), execution=source_gate,
-                    descriptor_sha256=job.digest(descriptor),
+            if intent.purpose == "PLAN_PREINITIAL_PARITY":
+                # V1 repaired only the installed transport. V2 also repairs the
+                # reviewed observation closure; record separate execution provenance
+                # for the exact old read-only claim before loading that closure.
+                descriptor = _component_git_bytes(
+                    "show", source_gate[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
                 )
+                recovery = json.loads(descriptor)
+                if recovery["schema_version"] == 2:
+                    ledger.bind_observer_execution_recovery(
+                        plan, prior=(pinned, pinned_tree), execution=source_gate,
+                        descriptor_sha256=job.digest(descriptor),
+                    )
+                    execution_source = source_gate
+                elif recovery["schema_version"] in (3, 4, 5):
+                    previous = (recovery["intermediate_main"], recovery["intermediate_tree"])
+                    previous_raw = _component_git_bytes(
+                        "show", previous[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
+                    )
+                    bind_recovery = (ledger.bind_observation_execution_recovery
+                                     if recovery["schema_version"] == 3
+                                     else ledger.bind_coherence_execution_recovery
+                                     if recovery["schema_version"] == 4
+                                     else ledger.bind_readonly_execution_recovery)
+                    bind_recovery(
+                        plan, prior=(pinned, pinned_tree), previous=previous,
+                        previous_descriptor_sha256=job.digest(previous_raw), execution=source_gate,
+                        descriptor_sha256=job.digest(descriptor),
+                    )
+                    execution_source = source_gate
+            elif intent.purpose == "PREPARE_COMPONENTS":
+                # Component jobs use the separately verified current source
+                # identity; the legacy read-only recovery tables do not describe
+                # component preparation and must not be populated for it.
                 execution_source = source_gate
-            elif recovery["schema_version"] in (3, 4, 5):
-                previous = (recovery["intermediate_main"], recovery["intermediate_tree"])
-                previous_raw = _component_git_bytes(
-                    "show", previous[0] + ":" + _JOB_MANAGEMENT_RECOVERY,
-                )
-                bind_recovery = (ledger.bind_observation_execution_recovery
-                                 if recovery["schema_version"] == 3
-                                 else ledger.bind_coherence_execution_recovery
-                                 if recovery["schema_version"] == 4
-                                 else ledger.bind_readonly_execution_recovery)
-                bind_recovery(
-                    plan, prior=(pinned, pinned_tree), previous=previous,
-                    previous_descriptor_sha256=job.digest(previous_raw), execution=source_gate,
-                    descriptor_sha256=job.digest(descriptor),
-                )
-                execution_source = source_gate
+            else:
+                raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
         if state == "OUTCOME_UNPROVEN":
             claim = ledger.unresolved_claim(plan, reviewed_main=execution_source[0])
             job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
