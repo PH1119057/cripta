@@ -1204,8 +1204,14 @@ def test_observer_new_invocation_is_observation_not_acceptance():
     assert not backfill._observer_invocation_matches(after, before, observation_only=False)
     assert backfill._observer_invocation_matches(after, before, observation_only=True)
     for changed in ({**after, "commit": "b"*40}, {**after, "cwd": "/other"},
-                    {**after, "restarts": "1"}, {**before, "restarts": "1"}):
+                    {**after, "restarts": "not-a-count"}, {**before, "restarts": "1"}):
         assert not backfill._observer_invocation_matches(changed, before, observation_only=True)
+    assert backfill._observer_invocation_matches(
+        {**after, "restarts": "2"}, before, observation_only=True,
+    )
+    assert not backfill._observer_invocation_matches(
+        {**after, "restarts": "2"}, before, observation_only=False,
+    )
     kind = "OBSERVER_INVOCATION_OBSERVED"
     row = replace(member("ENTRY_OBSERVER"), selection_kind=kind,
                   selection_journal_sha256="f"*64)
