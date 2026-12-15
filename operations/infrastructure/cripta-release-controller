@@ -1494,7 +1494,8 @@ def _load_reviewed_job(target: str, target_tree: str) -> Any:
 def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                      *, target: str, target_tree: str, reconcile: bool = False,
                      source_gate: tuple[str, str] | None = None,
-                     reconcile_reviewed_main: str | None = None) -> None:
+                     reconcile_reviewed_main: str | None = None,
+                     reconcile_exact_identity: bool = False) -> None:
     """One isolated fixed management closure per step.
 
     The parent owns the authenticated job fence; adapters own the existing
@@ -1565,7 +1566,8 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
                 if reuse:
                     host.run_job_reuse_preparation(
                         plan, ledger, published_preparation=published, reconcile=reconcile,
-                        reconcile_reviewed_main=reconcile_reviewed_main, **args,
+                        reconcile_reviewed_main=reconcile_reviewed_main,
+                        reconcile_exact_identity=reconcile_exact_identity, **args,
                     )
                 else:
                     host.run_job_preparation(plan, ledger, published_preparation=published, **args)
@@ -1706,17 +1708,18 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
             # A component claim is durable evidence tied to admission's exact
             # reviewed_main. Recovery may use a newer verified controller
             # source, but it must never relabel that retained intent.
-            reconcile_reviewed_main = (
-                pinned[0]
-                if intent.purpose == "PREPARE_COMPONENTS"
-                else execution_source[0]
+            reconcile_exact_identity = intent.purpose == "PREPARE_COMPONENTS"
+            reconcile_reviewed_main = None if reconcile_exact_identity else execution_source[0]
+            claim = (
+                ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
+                ledger.unresolved_claim(plan, reviewed_main=reconcile_reviewed_main)
             )
-            claim = ledger.unresolved_claim(plan, reviewed_main=reconcile_reviewed_main)
             job.verify_job_budget(plan, claim.ordinal, remaining_seconds=remaining())
             _job_step_worker(job, plan, ledger, claim.ordinal, plan.steps[claim.ordinal],
                              target=execution_source[0], target_tree=execution_source[1],
                              reconcile=True, source_gate=source_gate,
-                             reconcile_reviewed_main=reconcile_reviewed_main)
+                             reconcile_reviewed_main=reconcile_reviewed_main,
+                             reconcile_exact_identity=reconcile_exact_identity)
             state, updated = ledger.snapshot(plan)
             if (len(updated) != len(records) or updated[:-1] != records[:-1]
                     or updated[-1].state not in ("ACCEPTED", "ROLLED_BACK", "OBSERVED", "PREPARED")
