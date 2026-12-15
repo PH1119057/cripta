@@ -8,6 +8,7 @@ import tarfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -354,6 +355,88 @@ def test_exit_activation_routes_exact_preparation_under_existing_lock(tmp_path, 
     ) == "COMPONENT_RUNTIME_ACCEPTED"
     assert activate.call_args.args == (raw, selection, prepared)
     assert activate.call_args.kwargs["dependency"] == dependency
+
+
+def test_job_activation_exit_route_binds_protected_terminal_receipt(tmp_path, monkeypatch):
+    plan, _, _, _, _ = successor_fixture()
+    prepared = ex.dep.canonical(plan)
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR",
+        "component": "EXIT", "prepare_commit": "a" * 40,
+        "prepare_request_sha256": ex.dep.digest(prepared),
+        "prepare_receipt_sha256": "b" * 64,
+    }
+    raw = ex.dep.canonical(selection)
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    import component_release_host as host
+
+    monkeypatch.setattr(host, "_protected", lambda path, **_: SimpleNamespace(
+        st_size=path.stat().st_size,
+    ))
+    state = tmp_path / "state"
+    backup = tmp_path / "backup"
+    state.mkdir()
+    backup.mkdir()
+    lock = tmp_path / "lock"
+    lock.touch()
+    dependency = tmp_path / plan["dependency_digest"]
+    dependency.mkdir()
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=dependency))
+    monkeypatch.setattr(stage, "_selected_successor_preparation", Mock(
+        return_value=(selection, prepared),
+    ))
+    monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
+
+    journal = state / ("exit-successor-" + ex.dep.digest(raw) + ".jsonl")
+    backup_record = backup / ("exit-successor-" + ex.dep.digest(raw))
+    backup_record.mkdir()
+    manifest = b"protected candidate manifest\n"
+    (backup_record / "manifest.json").write_bytes(manifest)
+    body = b"".join(
+        ex.dep.canonical(row) + b"\n" for row in (
+            {"phase": "SUCCESSOR_ADMISSION", "reviewed_main": "f" * 40,
+             "request_sha256": ex.dep.digest(raw),
+             "prepare_request_sha256": ex.dep.digest(prepared),
+             "manifest_sha256": ex.dep.digest(manifest),
+             "backup": str(backup_record)},
+            {"phase": "COMPONENT_RUNTIME_ACCEPTED",
+             "source_commit": plan["source_commit"],
+             "dependency_digest": dependency.name, "neighbors_unchanged": True,
+             "trading_effect": "NONE",
+             "evidence": {"runtime_behavior_verified": True}},
+        )
+    )
+
+    def activate(*args, **kwargs):
+        journal.write_bytes(body)
+        return "COMPONENT_RUNTIME_ACCEPTED"
+
+    monkeypatch.setattr(stage, "_activate_sealed_successor_locked", activate)
+    captured = []
+    token = host._JOB_ACTIVATION_RECEIPT.set(
+        lambda request, result, receipt: captured.append((request, result, receipt)),
+    )
+    try:
+        result = stage.activate_sealed_successor(
+            raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+            source_check=Mock(), state_root=state, backup_root=backup, lock_path=lock,
+        )
+    finally:
+        host._JOB_ACTIVATION_RECEIPT.reset(token)
+
+    assert result == "COMPONENT_RUNTIME_ACCEPTED"
+    assert captured == [(raw, result, ex.dep.digest(body))]
+
+    plan["component"] = "GATEWAY"
+    token = host._JOB_ACTIVATION_RECEIPT.set(lambda *_: pytest.fail("guard bypassed"))
+    try:
+        with pytest.raises(RuntimeError, match="JOB_ACTIVATION_RECEIPT_ROUTE_REQUIRED"):
+            stage.activate_sealed_successor(
+                raw, reviewed_main="f" * 40, git_bytes=Mock(return_value=raw),
+                source_check=Mock(), state_root=state, backup_root=backup, lock_path=lock,
+            )
+    finally:
+        host._JOB_ACTIVATION_RECEIPT.reset(token)
 
 
 def test_source_only_successor_distinguishes_acceptance_pending_and_rollback():
