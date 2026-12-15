@@ -1427,9 +1427,13 @@ def _observer_invocation_matches(
         return True
     # Current artifact, binding and process are independently verified by
     # the caller. An old stability proof does not cover a new invocation.
+    # For an observation-only backfill, a live successor may have a non-zero
+    # systemd restart counter: bounded R06 recovery can replace the process
+    # while retaining the reviewed artifact and binding. Production acceptance
+    # still requires the exact invocation below (and therefore zero restarts).
     return (observation_only and current["commit"] == historical["commit"]
             and current["cwd"] == historical["cwd"]
-            and current["restarts"] == "0"
+            and current["restarts"].isdigit()
             and (current["pid"], current["ticks"]) != (historical["pid"], historical["ticks"]))
 
 
@@ -2628,7 +2632,8 @@ def _running_observer_artifact(
                           f"{root}/src:{root}:{site}", cohort=root.name)
     need(_observer_invocation_matches(current, selected.process, observation_only=observation_only)
          and process.pid == current["pid"]
-         and process.start_ticks == current["ticks"] and process.n_restarts == 0
+         and process.start_ticks == current["ticks"]
+         and (observation_only or process.n_restarts == 0)
          and stage._binding_unit(observer._OWNER) == fields, "RUNNING_OBSERVER_PROCESS")
     package["verify_prior"]()
     journal = state_root / ("observer-successor-" + selected.request_digest + ".jsonl")
