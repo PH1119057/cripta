@@ -587,6 +587,7 @@ def test_repeat_exit_inputs_retain_pending_physical_predecessor(tmp_path, monkey
     assert root.name == plan["source_commit"] and files and candidate
     history._pinned_exit_history.assert_called_once_with(tmp_path, tmp_path)
     assert history.exit_successor_selection.call_args.kwargs["observation_only"] is True
+    assert history.exit_successor_selection.call_args.kwargs["historical_successor"] is True
     assert selected.behavior_verified is False
     history._exit_successor_sealed_evidence.assert_called_once()
     stage._verify_exit_predecessor(

@@ -1838,6 +1838,7 @@ def exit_successor_selection(
     stage: Any, key: str, body: bytes, *, expected: tuple[str, str],
     reviewed_main: str, git_bytes: Callable[..., bytes], backup_root: Path,
     observation_only: bool = False, state_root: Path | None = None,
+    historical_successor: bool = False,
     seen: frozenset[str] = frozenset(),
 ) -> AcceptedExitSuccessor:
     """Resolve acceptance or explicitly observation-only physical selection."""
@@ -1895,13 +1896,32 @@ def exit_successor_selection(
     plan = stage._successor_request(
         prepared, allow_legacy_exit_preinitial=observation_only,
     )
-    need(plan["component"] == "EXIT"
-         and (plan["source_commit"], plan["dependency_digest"]) == expected
-         and first.get("prepare_request_sha256") == digest(prepared)
-         and last.get("source_commit") == expected[0] and last.get("dependency_digest") == expected[1]
-         and last.get("neighbors_unchanged") is True and last.get("trading_effect") == "NONE",
-         "EXIT_SUCCESSOR_IDENTITY")
-    git_bytes("merge-base", "--is-ancestor", expected[0], main)
+    if historical_successor:
+        # A repeated successor records the current baseline in its plan, but
+        # its journal source is the immutable historical successor commit. The
+        # two identities must not be collapsed: the baseline is the predecessor
+        # pin, while the journal source is the selected historical artifact.
+        need(plan["component"] == "EXIT"
+             and plan["baseline_commit"] == expected[0]
+             and plan["dependency_digest"] == expected[1]
+             and plan["source_commit"] != expected[0]
+             and first.get("prepare_request_sha256") == digest(prepared)
+             and last.get("source_commit") == plan["source_commit"]
+             and last.get("dependency_digest") == plan["dependency_digest"]
+             and last.get("neighbors_unchanged") is True
+             and last.get("trading_effect") == "NONE",
+             "EXIT_SUCCESSOR_IDENTITY")
+        git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
+    else:
+        need(plan["component"] == "EXIT"
+             and (plan["source_commit"], plan["dependency_digest"]) == expected
+             and first.get("prepare_request_sha256") == digest(prepared)
+             and last.get("source_commit") == expected[0]
+             and last.get("dependency_digest") == expected[1]
+             and last.get("neighbors_unchanged") is True
+             and last.get("trading_effect") == "NONE",
+             "EXIT_SUCCESSOR_IDENTITY")
+        git_bytes("merge-base", "--is-ancestor", expected[0], main)
     evidence = last.get("evidence")
     need(isinstance(evidence, dict)
          and evidence.get("runtime_behavior_verified") is accepted
@@ -1918,7 +1938,8 @@ def exit_successor_selection(
                                             "SCOPED_BEHAVIOR_UNVERIFIED"),
              "EXIT_SUCCESSOR_PENDING_BEHAVIOR")
     process = evidence.get("process")
-    need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == expected[0]
+    process_commit = plan["source_commit"] if historical_successor else expected[0]
+    need(isinstance(process, dict) and process.get("loaded_exit_component_commit") == process_commit
          and process.get("expected_dependency_digest") == expected[1]
          and type(process.get("pid")) is int and process["pid"] > 0
          and process["pid"] == evidence.get("pid") and process["pid"] != prior_pid
