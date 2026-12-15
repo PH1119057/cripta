@@ -1115,7 +1115,20 @@ class ReleaseJobLedger:
 
     def unresolved_claim_exact(self, plan: JobPlan) -> StepRecord:
         """Reconcile using the reviewed_main retained by the durable claim."""
-        return self.unresolved_claim(plan)
+        with self.operations._transaction() as db:
+            self._schema(db)
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(state == "RUNNING" and bool(records)
+                    and records[-1].state == "INTENT"
+                    and all(r.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                            for r in records[:-1]),
+                    "RELEASE_JOB_EXACT_RECONCILE")
+            claim = records[-1]
+            require(self._execution_recovery(db, plan) is None,
+                    "RELEASE_JOB_EXACT_RECONCILE_SCOPE")
+            self._validate_request(plan, claim.ordinal, claim.raw, records[:-1])
+            return claim
 
     def historical_request(self, reviewed_main: str, request_sha256: str) -> bytes | None:
         """Read exact operational intent, not fake a Git blob or accept its result.
