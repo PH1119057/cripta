@@ -216,6 +216,120 @@ def test_job_journal_resume_reconciles_same_intent(operations):
         restarted.claim(p, reviewed_main="a" * 40, raw=raw)
 
 
+def test_component_execution_recovery_preserves_admission_and_claim_identity(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    assert ledger.pinned_source(p) == prior
+    assert ledger.component_execution_source(p) == execution
+    with pytest.raises(job.JobDenied, match="PINNED_SOURCE"):
+        ledger.claim(p, reviewed_main=prior[0], raw=raw)
+    claim = ledger.claim(p, reviewed_main=execution[0], raw=raw)
+    assert claim.reviewed_main == execution[0]
+    ledger.finish(
+        p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    )
+    next_execution = ("f" * 40, "0" * 40)
+    ledger.bind_component_execution_recovery(
+        p, prior=execution, execution=next_execution, descriptor_sha256="2" * 64,
+    )
+    assert ledger.component_execution_source(p) == next_execution
+    with pytest.raises(job.JobDenied, match="RECOVERY_CHAIN"):
+        ledger.bind_component_execution_recovery(
+            p, prior=next_execution, execution=execution, descriptor_sha256="3" * 64,
+        )
+
+
+def test_component_execution_recovery_rejects_unresolved_claim(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    claim = ledger.claim(p, reviewed_main=prior[0], raw=raw)
+    with pytest.raises(job.JobDenied, match="RECOVERY_SCOPE"):
+        ledger.bind_component_execution_recovery(
+            p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+        )
+    assert ledger.snapshot(p)[1] == (claim,)
+
+
+def test_component_execution_recovery_retry_is_idempotent_after_lost_response(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    # The response to the durable bind is lost before the worker starts. A
+    # retry must recognize the exact row before checking the now-advanced
+    # expected prior, and must not create a second generation.
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    claim = ledger.claim(p, reviewed_main=execution[0], raw=raw)
+    assert ledger.snapshot(p)[1] == (claim,)
+    with operations._transaction() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
+            (p.intent.request_sha256,),
+        ).fetchone()[0] == 1
+    assert ledger.finish(
+        p, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    ) == "RUNNING"
+
+
+def test_component_execution_recovery_coexists_with_operational_rollback(operations):
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    prepared = ledger.claim(p, reviewed_main=execution[0], raw=raw)
+    ledger.finish(
+        p, prepared, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    )
+    activated = ledger.claim(
+        p, reviewed_main=execution[0],
+        raw=ledger.next_request(p, published_preparation=lambda _: raw),
+    )
+    assert ledger.finish(
+        p, activated, adapter_result="COMPONENT_GENERATION_ROLLED_BACK",
+        receipt_sha256="2" * 64, protected_receipt_verified=True,
+    ) == "ROLLED_BACK"
+    with operations._transaction() as db:
+        tables = {
+            row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'",
+            ).fetchall()
+        }
+        assert {"operations", "attempts", "release_jobs", "release_job_steps",
+                "release_job_component_recovery"} <= tables
+        assert db.execute(
+            "SELECT generation,prior_main,execution_main FROM "
+            "release_job_component_recovery WHERE job_id=?",
+            (p.intent.request_sha256,),
+        ).fetchone() == (0, prior[0], execution[0])
+    assert ledger.admit(p) == "ROLLED_BACK"
+
+
 def test_job_journal_rejects_forged_receipt_and_second_job(operations):
     item, raw = package("EXIT")
     p = plan([item])

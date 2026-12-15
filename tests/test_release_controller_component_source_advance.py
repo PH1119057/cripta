@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
+import sys
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -374,6 +376,134 @@ def test_existing_job_resume_recovery_uses_separate_source_gate(recovery_delta):
     assert calls[0].args == (TARGET, TREE)
     assert calls[1].args == (REMOTE, REMOTE_TREE)
     assert all(call.kwargs == {"job_scope": True} for call in calls)
+
+
+def test_component_controller_recovery_round_trip_preserves_claim_and_generation(
+    recovery_delta, tmp_path,
+):
+    """Exercise source recovery, binding, worker claim/receipt and resume."""
+    recovery_ns, _, _, _, _ = recovery_delta
+    recovery_ns.update(
+        GitHubEvidenceError=RuntimeError,
+        _check_pinned_component_source=Mock(side_effect=[
+            RuntimeError("COMPONENT_SOURCE_OVERLAP"), None,
+        ]),
+        _verified_job_management_recovery=Mock(return_value=(REMOTE, REMOTE_TREE)),
+        _audit=Mock(),
+    )
+    source_gate = recovery_ns["_job_resume_source"](TARGET, TREE)
+    assert source_gate == (REMOTE, REMOTE_TREE)
+
+    root = Path(__file__).resolve().parents[1]
+    job_spec = importlib.util.spec_from_file_location(
+        "component_release_job_controller_regression",
+        root / "operations/infrastructure/component_release_job.py",
+    )
+    assert job_spec is not None and job_spec.loader is not None
+    component_job = importlib.util.module_from_spec(job_spec)
+    sys.modules[job_spec.name] = component_job
+    job_spec.loader.exec_module(component_job)
+    github_spec = importlib.util.spec_from_file_location(
+        "release_controller_github_component_regression",
+        root / "operations/infrastructure/release_controller_github.py",
+    )
+    assert github_spec is not None and github_spec.loader is not None
+    github = importlib.util.module_from_spec(github_spec)
+    sys.modules[github_spec.name] = github
+    github_spec.loader.exec_module(github)
+
+    raw = component_job.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "EXIT", "source_commit": "c" * 40,
+        "baseline_commit": "d" * 40, "dependency_digest": "e" * 64,
+        "prior_manifest_sha256": "f" * 64,
+    })
+    item = component_job.PublishedArtifact(
+        "a" * 40, component_job.digest(raw), "EXIT", "c" * 40, "d" * 40,
+        "e" * 64, "f" * 64, preparation_template=raw,
+    )
+    intent_raw = component_job.canonical({
+        "schema_version": 1, "purpose": "DEPLOY_COMPONENTS",
+        "artifacts": [item.reference],
+    })
+    intent = component_job.parse_intent(
+        intent_raw, authenticated_sha256=component_job.digest(intent_raw),
+    )
+    # The controller receives an already authenticated invocation; use the
+    # actual plan identity here without reopening transport admission.
+    plan = component_job.compile_plan(
+        intent, catalogue={item.reference: item},
+        registered_components=component_job.REGISTERED_COMPONENTS,
+    )
+    operations = github.OperationLedger(tmp_path / "operations.sqlite3")
+    ledger = component_job.ReleaseJobLedger(operations)
+    ledger.admit(plan, source=(TARGET, TREE))
+
+    controller_path = root / "operations/infrastructure/cripta-release-controller"
+    controller_source = controller_path.read_text()
+    assert controller_source.index('if state == "OUTCOME_UNPROVEN":') < controller_source.index(
+        "if component_recovery_deferred:"
+    )
+    tree = ast.parse(controller_path.read_text())
+    helper = next(node for node in tree.body
+                  if isinstance(node, ast.FunctionDef)
+                  and node.name == "_bind_component_execution_generation")
+    ns = {"_JOB_MANAGEMENT_RECOVERY": "recovery.json"}
+    exec(compile(ast.Module(body=[helper], type_ignores=[]), str(controller_path), "exec"), ns)
+    descriptor = b"verified-current-management-generation"
+    assert ns["_bind_component_execution_generation"](
+        ledger, plan, pinned=TARGET, pinned_tree=TREE, execution=source_gate,
+        git_bytes=lambda command, ref: descriptor,
+        digest=component_job.digest,
+    ) == source_gate
+    assert ledger.component_execution_source(plan) == source_gate
+
+    # The actual finite worker sequence claims the exact current generation,
+    # then loses its response. No second actuator is inferred from that loss.
+    def lost_response(_ordinal, _step):
+        claim = ledger.claim(plan, reviewed_main=REMOTE, raw=raw)
+        assert claim.reviewed_main == REMOTE
+        raise RuntimeError("simulated worker response loss")
+
+    with pytest.raises(RuntimeError, match="response loss"):
+        component_job.execute_admitted_job(
+            plan, ledger, execute_step=lost_response,
+            source_check=lambda: None,
+        )
+    state, records = ledger.snapshot(plan)
+    assert state == "OUTCOME_UNPROVEN" and records[0].reviewed_main == REMOTE
+
+    # Resume reconciles the retained claim first. A repeated controller bind is
+    # then an exact no-op, and the durable receipt closes the job.
+    retained = ledger.unresolved_claim_exact(plan)
+    assert retained.reviewed_main == REMOTE
+    assert ledger.finish(
+        plan, retained, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    ) == "RUNNING"
+    activation_raw = ledger.next_request(plan, published_preparation=lambda _: raw)
+    activation_claim = ledger.claim(
+        plan, reviewed_main=REMOTE, raw=activation_raw,
+    )
+    assert ledger.finish(
+        plan, activation_claim, adapter_result="COMPONENT_RUNTIME_ACCEPTED",
+        receipt_sha256="2" * 64, protected_receipt_verified=True,
+    ) == "COMPLETE"
+    assert ns["_bind_component_execution_generation"](
+        ledger, plan, pinned=TARGET, pinned_tree=TREE, execution=source_gate,
+        git_bytes=lambda command, ref: descriptor,
+        digest=component_job.digest,
+    ) == source_gate
+    assert component_job.execute_admitted_job(
+        plan, ledger, execute_step=lambda *_: pytest.fail("repeat mutation"),
+        source_check=lambda: None,
+    ) == "COMPLETE"
+    assert ledger.pinned_source(plan) == (TARGET, TREE)
+    with operations._transaction() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
+            (intent.request_sha256,),
+        ).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("failure", ["COMPONENT_SOURCE_UNVERIFIED", "GITHUB_NETWORK_ERROR"])

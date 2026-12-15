@@ -1658,7 +1658,10 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
             elif step.operation in ("OBSERVE_PREINITIAL", "OBSERVE_FULL_SHADOW"):
                 host.run_job_observation(plan, ledger, reconcile=reconcile, **args)
             elif step.operation == "ACTIVATE":
-                host.run_job_activation(plan, ledger, reconcile=reconcile, **args)
+                host.run_job_activation(
+                    plan, ledger, reconcile=reconcile,
+                    reconcile_exact_identity=reconcile_exact_identity, **args,
+                )
             else:
                 raise ControllerError("RELEASE_JOB_STEP_SCOPE")
             sys.path.remove(str(closure))
@@ -1679,6 +1682,23 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
     pid, status = os.waitpid(child, 0)
     if pid != child or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
         raise ControllerError("RELEASE_JOB_WORKER_OUTCOME_UNPROVEN")
+
+
+def _bind_component_execution_generation(
+    ledger: Any, plan: Any, *, pinned: str, pinned_tree: str,
+    execution: tuple[str, str], git_bytes: Any, digest: Any,
+) -> tuple[str, str]:
+    """Bind the verified component source after any retained claim is settled."""
+    prior = ledger.component_execution_source(plan)
+    if prior is None:
+        prior = (pinned, pinned_tree)
+    if execution == prior:
+        return execution
+    descriptor = git_bytes("show", execution[0] + ":" + _JOB_MANAGEMENT_RECOVERY)
+    ledger.bind_component_execution_recovery(
+        plan, prior=prior, execution=execution, descriptor_sha256=digest(descriptor),
+    )
+    return execution
 
 
 def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
@@ -1748,6 +1768,7 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     if not known and (pinned, pinned_tree) != (target, target_tree):
         raise ControllerError("RELEASE_JOB_ADMISSION_SOURCE_DRIFT")
     source_gate = execution_source = (pinned, pinned_tree)
+    component_recovery_deferred = False
     if resume:
         source_gate = _job_resume_source(pinned, pinned_tree)
         if source_gate != (pinned, pinned_tree):
@@ -1783,8 +1804,17 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                     execution_source = source_gate
             elif intent.purpose in COMPONENT_RECOVERY_PURPOSES:
                 # Component jobs use the separately verified current source
-                # identity; the legacy read-only recovery tables do not describe
-                # component execution and must not be populated for it.
+                # identity. If a prior worker response was lost, reconcile its
+                # retained claim first; bind the next execution generation only
+                # after that intent has a durable receipt. The legacy read-only
+                # recovery tables do not describe component execution.
+                component_recovery_deferred = state == "OUTCOME_UNPROVEN"
+                if not component_recovery_deferred:
+                    _bind_component_execution_generation(
+                        ledger, plan, pinned=pinned, pinned_tree=pinned_tree,
+                        execution=source_gate, git_bytes=_component_git_bytes,
+                        digest=job.digest,
+                    )
                 execution_source = source_gate
             else:
                 raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
@@ -1813,6 +1843,12 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
             records = updated
             if state in ("COMPLETE", "ROLLED_BACK"):
                 return str(state)
+        if component_recovery_deferred:
+            execution_source = _bind_component_execution_generation(
+                ledger, plan, pinned=pinned, pinned_tree=pinned_tree,
+                execution=source_gate, git_bytes=_component_git_bytes,
+                digest=job.digest,
+            )
         job.verify_job_budget(plan, len(records), remaining_seconds=remaining())
 
     def check() -> None:

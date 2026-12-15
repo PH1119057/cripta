@@ -27,6 +27,7 @@ _MAX_ARTIFACTS = 23
 _PURPOSES = frozenset({
     "PREPARE_COMPONENTS", "DEPLOY_COMPONENTS", "PREINITIAL_PARITY", "PLAN_PREINITIAL_PARITY",
 })
+_COMPONENT_RECOVERY_PURPOSES = frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS"})
 _PREINITIAL_PURPOSES = frozenset({"PREINITIAL_PARITY", "PLAN_PREINITIAL_PARITY"})
 _PREINITIAL_OWNERS = ("ENTRY_OBSERVER", "GATEWAY")
 # Fixed admission owner vocabulary, regression-checked against the existing
@@ -517,6 +518,15 @@ class ReleaseJobLedger:
             "execution_tree TEXT NOT NULL, descriptor_sha256 TEXT NOT NULL)"
         )
         db.execute(
+            "CREATE TABLE IF NOT EXISTS release_job_component_recovery ("
+            "job_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+            "prior_main TEXT NOT NULL, prior_tree TEXT NOT NULL, "
+            "execution_main TEXT NOT NULL, execution_tree TEXT NOT NULL, "
+            "descriptor_sha256 TEXT NOT NULL, PRIMARY KEY(job_id, generation), "
+            "UNIQUE(job_id, prior_main, prior_tree, execution_main, "
+            "execution_tree, descriptor_sha256))"
+        )
+        db.execute(
             "CREATE INDEX IF NOT EXISTS release_job_request_history "
             "ON release_job_steps(reviewed_main, request_sha256)"
         )
@@ -646,6 +656,18 @@ class ReleaseJobLedger:
             "SELECT previous_main,previous_tree,previous_descriptor_sha256,"
             "execution_main,execution_tree,descriptor_sha256 "
             "FROM release_job_readonly_recovery WHERE job_id=?",
+            (plan.intent.request_sha256,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+
+    @staticmethod
+    def _component_recovery(
+        db: sqlite3.Connection, plan: JobPlan,
+    ) -> tuple[Any, ...] | None:
+        row = db.execute(
+            "SELECT prior_main,prior_tree,execution_main,execution_tree,descriptor_sha256 "
+            "FROM release_job_component_recovery WHERE job_id=? "
+            "ORDER BY generation DESC LIMIT 1",
             (plan.intent.request_sha256,),
         ).fetchone()
         return tuple(row) if row is not None else None
@@ -864,6 +886,64 @@ class ReleaseJobLedger:
             db.execute("INSERT INTO release_job_readonly_recovery VALUES(?,?,?,?,?,?,?)",
                        (plan.intent.request_sha256, *expected))
 
+    def bind_component_execution_recovery(
+        self, plan: JobPlan, *, prior: tuple[str, str], execution: tuple[str, str],
+        descriptor_sha256: str,
+    ) -> None:
+        """Bind a verified management generation for component execution.
+
+        The original admission and step receipts remain unchanged.  Only a
+        later component step may use the verified execution generation, and a
+        new generation is accepted after a durable completed-step boundary.
+        """
+        require(all(_hex(x, _SHA) for x in (*prior, *execution))
+                and prior[0] != execution[0]
+                and _hex(descriptor_sha256, _DIGEST), "RELEASE_JOB_RECOVERY_SOURCE")
+        with self.operations._transaction() as db:
+            self._schema(db)
+            self._plan(db, plan)
+            latest = self._component_recovery(db, plan)
+            duplicate = db.execute(
+                "SELECT 1 FROM release_job_component_recovery "
+                "WHERE job_id=? AND prior_main=? AND prior_tree=? "
+                "AND execution_main=? AND execution_tree=? AND descriptor_sha256=?",
+                (plan.intent.request_sha256, *prior, *execution, descriptor_sha256),
+            ).fetchone()
+            if duplicate is not None:
+                return
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(plan.intent.purpose in _COMPONENT_RECOVERY_PURPOSES
+                    and state in ("ADMITTED", "RUNNING")
+                    and all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                            for record in records), "RELEASE_JOB_RECOVERY_SCOPE")
+            expected_prior = self._source(db, plan) if latest is None else latest[2:4]
+            require(expected_prior == prior, "RELEASE_JOB_RECOVERY_CHAIN")
+            reused = db.execute(
+                "SELECT 1 FROM release_job_component_recovery "
+                "WHERE job_id=? AND (prior_main=? OR execution_main=?)",
+                (plan.intent.request_sha256, execution[0], execution[0]),
+            ).fetchone()
+            require(reused is None, "RELEASE_JOB_RECOVERY_CHAIN")
+            generation = db.execute(
+                "SELECT COALESCE(MAX(generation), -1) + 1 "
+                "FROM release_job_component_recovery WHERE job_id=?",
+                (plan.intent.request_sha256,),
+            ).fetchone()[0]
+            db.execute(
+                "INSERT INTO release_job_component_recovery VALUES(?,?,?,?,?,?,?)",
+                (plan.intent.request_sha256, generation, *prior, *execution,
+                 descriptor_sha256),
+            )
+
+    def component_execution_source(self, plan: JobPlan) -> tuple[str, str] | None:
+        """Return the latest verified component execution source, if any."""
+        with self.operations._transaction() as db:
+            self._schema(db)
+            self._plan(db, plan)
+            recovery = self._component_recovery(db, plan)
+            return None if recovery is None else (str(recovery[2]), str(recovery[3]))
+
     def known(self, job_id: str) -> bool:
         require(_hex(job_id, _DIGEST), "RELEASE_JOB_IDENTITY")
         with self.operations._transaction() as db:
@@ -1013,7 +1093,12 @@ class ReleaseJobLedger:
                 (plan.intent.request_sha256,),
             ).fetchone()
             recovery = self._execution_recovery(db, plan)
-            expected_main = recovery[2] if recovery is not None else (pin[0] if pin else None)
+            component_recovery = self._component_recovery(db, plan)
+            expected_main = (
+                component_recovery[2] if component_recovery is not None else
+                recovery[2] if recovery is not None else
+                (pin[0] if pin else None)
+            )
             require(expected_main is None or expected_main == reviewed_main,
                     "RELEASE_JOB_PINNED_SOURCE")
             ordinal = len(records)
