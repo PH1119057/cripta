@@ -1748,3 +1748,66 @@ def test_preinitial_prior_requires_real_same_release_observer_reattestation(monk
     else:
         with pytest.raises(RuntimeError):
             check()
+
+
+def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_path):
+    from types import SimpleNamespace
+
+    baseline, source, dependency, main = "b" * 40, "c" * 40, "d" * 64, "f" * 40
+    prepared = backfill._canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+    })
+    raw = backfill._canonical({"schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR"})
+    key = backfill.digest(raw)
+    plan = {
+        "component": "EXIT", "baseline_commit": baseline, "source_commit": source,
+        "dependency_digest": dependency,
+    }
+    process = {
+        "pid": 11, "n_restarts": 0, "pid_start_ticks": "123",
+        "loaded_exit_component_commit": source,
+        "expected_dependency_digest": dependency,
+    }
+    evidence = {
+        "runtime_behavior_verified": True, "financial_readiness": "NOT_CHECKED_HERE",
+        "real_position_exit": "NOT_EXERCISED", "samples": 3, "seconds": 31,
+        "process": process, "pid": 11,
+    }
+    at = "2026-12-15T00:00:00+00:00"
+    rows = [{
+        "phase": "SUCCESSOR_ADMISSION", "reviewed_main": main,
+        "manifest_sha256": "e" * 64, "prior_pid": 10, "request_sha256": key,
+        "prepare_request_sha256": backfill.digest(prepared),
+        "backup": str(tmp_path / ("exit-successor-" + key)),
+    }]
+    rows += [{"phase": phase, "at": at} for phase in (
+        "SUCCESSOR_STOP_INTENT", "SUCCESSOR_BINDING_INTENT",
+        "SUCCESSOR_RELOAD_INTENT", "SUCCESSOR_START_INTENT",
+    )]
+    rows.append({
+        "phase": "COMPONENT_RUNTIME_ACCEPTED", "at": at,
+        "source_commit": source, "dependency_digest": dependency,
+        "neighbors_unchanged": True, "trading_effect": "NONE", "evidence": evidence,
+    })
+    stage = SimpleNamespace(
+        _selected_successor_preparation=lambda *_args, **_kwargs: ({}, prepared),
+        _successor_request=lambda _prepared, **_kwargs: plan,
+    )
+    body = b"".join(backfill._canonical(row) + b"\n" for row in rows)
+
+    def git_bytes(*args):
+        if args[0] == "merge-base":
+            return b""
+        assert args[0] == "show"
+        return raw if args[1].startswith(main + ":") else prepared
+
+    selected = backfill.exit_successor_selection(
+        stage, key, body, expected=(baseline, dependency), reviewed_main=main,
+        git_bytes=git_bytes, backup_root=tmp_path, historical_successor=True,
+    )
+    assert selected.plan == plan
+    with pytest.raises(backfill.BackfillBlocked, match="EXIT_SUCCESSOR_IDENTITY"):
+        backfill.exit_successor_selection(
+            stage, key, body, expected=(baseline, dependency), reviewed_main=main,
+            git_bytes=git_bytes, backup_root=tmp_path,
+        )
