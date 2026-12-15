@@ -29,7 +29,7 @@
       "status": "APPROVED",
       "artifact": {
         "publication": "b5625cc438c178021150784afac0fe7155d1f18a",
-        "prepare_request_sha256": "23470b1687407cba483dbbd8761536c92513301ffec356fa0ce4e67748c5e175",
+        "prepare_request_sha256": "06c48576803fd1e3213a84aa29f121b28ee72240adad52b9c37b3fc61d74ae5b",
         "component": "EXIT",
         "source_commit": "31936b0899b16b69d57af66b94a60c41ae350947",
         "baseline_commit": "0a9bc6af49eeb112cbf9141ea198a58ceee369f7",
