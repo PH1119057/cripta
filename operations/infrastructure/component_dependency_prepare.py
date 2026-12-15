@@ -6,6 +6,8 @@ install scripts, registry/DB writes, unit switching or financial operations.
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 import grp
 import importlib
@@ -39,6 +41,35 @@ _FIELDS = {"schema_version", "operation", "manifest_sha256", "recipe_sha256",
 def _need(ok: bool, reason: str) -> None:
     if not ok:
         raise RuntimeError("COMPONENT_DEPENDENCY_PREPARE_" + reason)
+
+
+_EXIT_LINEAGE_REPAIR: ContextVar[tuple[str, str, str, str] | None] = ContextVar(
+    "exit_lineage_repair", default=None,
+)
+
+
+@contextmanager
+def _pinned_exit_lineage_repair(
+    *, raw_sha256: str, baseline_commit: str,
+    requested_prior_manifest_sha256: str,
+    verified_prior_manifest_sha256: str,
+):
+    """Bind one attested legacy request to its physical baseline manifest."""
+    values = (raw_sha256, baseline_commit, requested_prior_manifest_sha256,
+              verified_prior_manifest_sha256)
+    _need(all(isinstance(value, str) for value in values), "LINEAGE_REPAIR_TYPES")
+    _need(re.fullmatch(r"[a-f0-9]{64}", raw_sha256) is not None
+          and re.fullmatch(r"[a-f0-9]{40}", baseline_commit) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", requested_prior_manifest_sha256) is not None
+          and re.fullmatch(r"[a-f0-9]{64}", verified_prior_manifest_sha256) is not None
+          and requested_prior_manifest_sha256 != verified_prior_manifest_sha256,
+          "LINEAGE_REPAIR_IDENTITY")
+    _need(_EXIT_LINEAGE_REPAIR.get() is None, "LINEAGE_REPAIR_REENTRY")
+    token = _EXIT_LINEAGE_REPAIR.set(values)
+    try:
+        yield
+    finally:
+        _EXIT_LINEAGE_REPAIR.reset(token)
 
 
 def _reviewed_request_bytes(
@@ -2705,6 +2736,12 @@ def _successor_request(
               and re.fullmatch(r"[a-f0-9]{" + str(length) + "}", row[key]) is not None,
               "SUCCESSOR_IDENTITY")
     _need(row["source_commit"] != row["baseline_commit"], "SUCCESSOR_SAME_SOURCE")
+    repair = _EXIT_LINEAGE_REPAIR.get()
+    if repair is not None and row.get("component") == "EXIT" and dep.digest(raw) == repair[0]:
+        _need(row.get("baseline_commit") == repair[1]
+              and row.get("prior_manifest_sha256") == repair[2],
+              "LINEAGE_REPAIR_REQUEST")
+        row = {**row, "prior_manifest_sha256": repair[3]}
     return row
 
 

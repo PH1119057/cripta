@@ -2568,6 +2568,7 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     monkeypatch.setattr(component_release_job, "derive_preparation_request", lambda *_: raw)
     monkeypatch.setattr(host, "_require_missing_preparation_recovery_scope", lambda _: None)
+    monkeypatch.setattr(host, "_job_exit_lineage_repair", lambda _: nullcontext())
     monkeypatch.setattr(host, "_pinned_request_history", lambda _: nullcontext())
     monkeypatch.setattr(host, "_read_job_preparation", lambda *_a, **_kw: b"sealed receipt")
     monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_: "r" * 64)
@@ -2597,7 +2598,16 @@ def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path
 
     baseline = "b" * 40
     source = "a" * 40
-    manifest = b"legacy sealed component manifest"
+    manifest = json.dumps({
+        "schema": 1, "component": "EXIT", "source_commit": baseline,
+        "dependency_digest": "d" * 64, "unit_sha256": "e" * 64,
+        "rollback": "SEALED_PREDECESSOR",
+        "prior_manifest_sha256": "f" * 64,
+        "prior_binding_main": "1" * 40,
+        "prior_binding_request_sha256": "2" * 64,
+        "prior_successor_main": "3" * 40,
+        "prior_successor_request_sha256": "4" * 64,
+    }).encode()
     releases = tmp_path / "releases"
     prior = releases / baseline
     prior.mkdir(parents=True)
@@ -2608,7 +2618,13 @@ def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path
         "component": "EXIT",
         "source_commit": source,
         "baseline_commit": baseline,
-        "prior_manifest_sha256": host._hash(manifest),
+        "dependency_digest": "d" * 64,
+        "prior_unit_sha256": "e" * 64,
+        "prior_manifest_sha256": "f" * 64,
+        "prior_binding_main": "1" * 40,
+        "prior_binding_request_sha256": "2" * 64,
+        "prior_successor_main": "3" * 40,
+        "prior_successor_request_sha256": "4" * 64,
     }).encode()
 
     real_path = host.Path
@@ -2621,7 +2637,8 @@ def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path
         st_size=path.stat().st_size,
     ))
 
-    host._require_missing_preparation_recovery_scope(raw)
+    repair = host._require_missing_preparation_recovery_scope(raw)
+    assert repair["verified_prior_manifest_sha256"] == host._hash(manifest)
 
 
 @pytest.mark.parametrize("case", ["same", "reattested", "missing", "wrong_pid", "wrong_ticks",
