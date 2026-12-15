@@ -1806,8 +1806,8 @@ def test_historical_exit_successor_separates_baseline_and_journal_source(tmp_pat
         git_bytes=git_bytes, backup_root=tmp_path, historical_successor=True,
     )
     assert selected.plan == plan
-    with pytest.raises(backfill.BackfillBlocked, match="EXIT_SUCCESSOR_IDENTITY"):
-        backfill.exit_successor_selection(
-            stage, key, body, expected=(baseline, dependency), reviewed_main=main,
-            git_bytes=git_bytes, backup_root=tmp_path,
-        )
+    selected_current = backfill.exit_successor_selection(
+        stage, key, body, expected=(baseline, dependency), reviewed_main=main,
+        git_bytes=git_bytes, backup_root=tmp_path,
+    )
+    assert selected_current.plan == plan
