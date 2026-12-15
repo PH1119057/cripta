@@ -1688,6 +1688,35 @@ def test_exit_reboot_observation_does_not_inherit_historical_acceptance():
                     {**actual, "loaded_release_commit": "d"*40}):
         assert not backfill._exit_invocation_matches(changed, prior, observation_only=True)
 
+
+def test_exit_observation_reconciles_only_protected_terminal_manifest(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    accepted_manifest = b"accepted-terminal-manifest"
+    reconstructed_manifest = b"historical-reconstruction-manifest"
+    backup = tmp_path / "exit-successor-proof"
+    backup.mkdir()
+    (backup / "manifest.json").write_bytes(accepted_manifest)
+    root = tmp_path / ("f" * 40)
+    root.mkdir()
+    (root / "COMPONENT_MANIFEST.json").write_bytes(accepted_manifest)
+    (root / "entry.py").write_bytes(b"unchanged")
+    selected = SimpleNamespace(
+        manifest_digest=backfill.digest(accepted_manifest), backup=backup,
+    )
+    files = {
+        "COMPONENT_MANIFEST.json": reconstructed_manifest,
+        "entry.py": b"unchanged",
+    }
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda path, *args, **kwargs: path.read_bytes(),
+    )
+    reconciled = backfill._reconcile_observed_exit_manifest(root, files, selected)
+    assert reconciled == {**files, "COMPONENT_MANIFEST.json": accepted_manifest}
+
+    (backup / "manifest.json").write_bytes(b"different-protected-manifest")
+    assert backfill._reconcile_observed_exit_manifest(root, files, selected) == files
+
 @pytest.mark.parametrize("case", ["same", "reattested", "other_owner", "manifest", "dependency",
                                   "wrong_pid", "wrong_ticks", "restarts", "unhealthy"])
 def test_preinitial_prior_requires_real_same_release_observer_reattestation(monkeypatch, case):

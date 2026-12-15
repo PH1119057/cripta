@@ -2277,6 +2277,24 @@ def _verify_exit_early_checkpoint(
          "EXIT_SUCCESSOR_CHECKPOINT_TERMINAL")
 
 
+def _reconcile_observed_exit_manifest(
+    candidate_root: Path, files: dict[str, bytes], selected: AcceptedExitSuccessor,
+) -> dict[str, bytes]:
+    """Use accepted terminal manifest bytes for observation-only inventory.
+
+    The journal-selected digest and its protected backup must agree with the
+    physical manifest before the normal complete sealed-tree check is run.
+    """
+    observed_manifest = _protected_read(
+        candidate_root / "COMPONENT_MANIFEST.json", 8 * 1024 * 1024,
+    )
+    if (digest(observed_manifest) == selected.manifest_digest
+            and _protected_read(selected.backup / "manifest.json", 8 * 1024 * 1024)
+            == observed_manifest):
+        return {**files, "COMPONENT_MANIFEST.json": observed_manifest}
+    return files
+
+
 def _exit_successor_sealed_evidence(
     stage: Any, dependency: Path, selected: AcceptedExitSuccessor,
     state_root: Path, backup_root: Path, reviewed_main: str,
@@ -2372,6 +2390,16 @@ def _exit_successor_sealed_evidence(
             allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
     need(candidate_root.name == selected.plan["source_commit"], "EXIT_SUCCESSOR_PLAN")
+    if allow_legacy_exit_preinitial:
+        # The accepted terminal EXIT journal is the authority for an
+        # observation-only registry read.  A historical source reconstruction
+        # can reproduce every sealed byte except the manifest after the
+        # terminal manifest was repaired by the already-accepted EXIT rail.
+        # Reconcile that one byte from the physical root only when the
+        # protected terminal backup carries the same digest selected by the
+        # journal.  The sealed-file guard below still checks the complete
+        # directory, ownership, modes, and every other byte.
+        files = _reconcile_observed_exit_manifest(candidate_root, files, selected)
     stage._sealed_successor_files(candidate_root, files)
     manifest = files["COMPONENT_MANIFEST.json"]
     need(digest(manifest) == selected.manifest_digest, "EXIT_SUCCESSOR_MANIFEST")
