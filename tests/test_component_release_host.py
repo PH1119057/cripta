@@ -2437,6 +2437,26 @@ def test_job_preparation_receipt_binds_request_and_never_grants_activation():
         host._job_preparation_outcome(raw, host._json(row))
 
 
+def test_activation_carries_exit_lineage_repair_into_component_adapter(monkeypatch):
+    selection = {
+        "schema_version": 6, "operation": "ACTIVATE_SEALED_SUCCESSOR", "component": "EXIT",
+        "prepare_commit": "a" * 40, "prepare_request_sha256": "b" * 64,
+        "prepare_receipt_sha256": "c" * 64,
+    }
+    raw = host._json(selection)
+    prepared = b"prepared"
+    repair = {"raw_sha256": "d" * 64, "verified_prior_manifest_sha256": "e" * 64}
+    monkeypatch.setattr(host, "_reviewed_request_bytes",
+                        lambda commit, request_sha256, git_bytes: prepared)
+    monkeypatch.setattr(host, "_exit_preparation_lineage_repair",
+                        lambda value, *, target_present: repair)
+    git = lambda *args: b""
+
+    assert host._activation_exit_lineage_repair(
+        raw, reviewed_main="f" * 40, git_bytes=git,
+    ) == repair
+
+
 def test_job_activation_terminal_identity_and_rollback():
     raw = b'{"schema_version":6,"operation":"ACTIVATE_SEALED_SUCCESSOR"}'
     plan = {"source_commit": "a" * 40, "baseline_commit": "b" * 40,

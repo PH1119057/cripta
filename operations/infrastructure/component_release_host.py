@@ -2258,13 +2258,16 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
-def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
-    """Allow one exact recovery only when no successor can already exist.
+def _exit_preparation_lineage_repair(
+    raw: bytes, *, target_present: bool,
+) -> dict[str, str] | None:
+    """Return the one exact EXIT lineage repair for a sealed predecessor.
 
-    The durable claim is still an unresolved intent.  Reusing its actuator is
-    safe only for the narrowly typed EXIT preparation request when the target
-    release directory is absent and the pinned predecessor manifest is exact.
-    A present target, symlink, or predecessor drift remains fail-closed.
+    The old preparation request names the historical sealed artifact, while
+    the physical predecessor carries the current COMPONENT_MANIFEST.json.
+    Both are accepted only after the manifest's complete lineage proves that
+    this is the same predecessor.  This helper is read-only and is used by
+    both preparation re-attestation and the following activation step.
     """
     request = json.loads(raw)
     _need(
@@ -2285,19 +2288,32 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
     )
     releases = Path("/srv/cripta/components/exit/releases")
     target = releases / request["source_commit"]
-    _need(not os.path.lexists(target), "JOB_PREPARATION_TARGET_ALREADY_PRESENT")
+    if target_present:
+        _need(os.path.lexists(target), "JOB_PREPARATION_TARGET_MISSING")
+        candidate = target / "COMPONENT_MANIFEST.json"
+        candidate_info = _protected(candidate)
+        _need(0 < candidate_info.st_size <= 1024 * 1024, "JOB_PREPARATION_TARGET_BOUNDS")
+        candidate_meta = json.loads(candidate.read_bytes())
+        _need(
+            isinstance(candidate_meta, dict)
+            and candidate_meta.get("schema") == 1
+            and candidate_meta.get("component") == "EXIT"
+            and candidate_meta.get("source_commit") == request["source_commit"],
+            "JOB_PREPARATION_TARGET_LINEAGE",
+        )
+    else:
+        _need(not os.path.lexists(target), "JOB_PREPARATION_TARGET_ALREADY_PRESENT")
     prior = releases / request["baseline_commit"]
     _protected(prior, directory=True)
-    # The request's prior_manifest_sha256 is the sealed baseline artifact
-    # manifest used by the normal preparation contract.  Older EXIT releases
-    # contain COMPONENT_MANIFEST.json; they do not have the newer
-    # EXIT_COMPONENT_PREPARED.json receipt.  Recovery must attest the same
-    # baseline manifest that preparation itself verifies.
+    # Older EXIT releases contain COMPONENT_MANIFEST.json; the newer
+    # EXIT_COMPONENT_PREPARED.json receipt is not present on this predecessor.
     manifest = prior / "COMPONENT_MANIFEST.json"
     info = _protected(manifest)
     raw_manifest = manifest.read_bytes()
     _need(0 < info.st_size <= 1024 * 1024, "JOB_PREPARATION_PRIOR_MANIFEST_BOUNDS")
     verified_sha256 = _hash(raw_manifest)
+    if verified_sha256 == request["prior_manifest_sha256"]:
+        return None
     try:
         metadata = json.loads(raw_manifest)
     except (TypeError, ValueError, UnicodeError) as exc:
@@ -2319,8 +2335,6 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
         == request["prior_successor_request_sha256"],
         "JOB_PREPARATION_PRIOR_MANIFEST_LINEAGE",
     )
-    _need(verified_sha256 != request["prior_manifest_sha256"],
-          "JOB_PREPARATION_PRIOR_MANIFEST_NOT_REPAIRED")
     repair = {
         "raw_sha256": _hash(raw),
         "baseline_commit": request["baseline_commit"],
@@ -2332,6 +2346,19 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
     )
     if successor is not None:
         repair.update(successor)
+    return repair
+
+
+def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
+    """Allow one exact recovery only when no successor can already exist.
+
+    The durable claim is still an unresolved intent.  Reusing its actuator is
+    safe only for the narrowly typed EXIT preparation request when the target
+    release directory is absent and the pinned predecessor manifest is exact.
+    A present target, symlink, or predecessor drift remains fail-closed.
+    """
+    repair = _exit_preparation_lineage_repair(raw, target_present=False)
+    _need(repair is not None, "JOB_PREPARATION_PRIOR_MANIFEST_NOT_REPAIRED")
     return repair
 
 
@@ -2395,6 +2422,23 @@ def _job_exit_lineage_repair(
         _JOB_EXIT_LINEAGE_REPAIR.reset(token)
 
 
+def _activation_exit_lineage_repair(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+) -> dict[str, str] | None:
+    """Carry the exact preparation lineage repair into ACTIVATE."""
+    selection = json.loads(raw)
+    if not isinstance(selection, dict) or selection.get("component") != "EXIT":
+        return None
+    commit = selection.get("prepare_commit")
+    request_sha256 = selection.get("prepare_request_sha256")
+    _need(isinstance(commit, str) and _SHA.fullmatch(commit) is not None
+          and isinstance(request_sha256, str) and _DIGEST.fullmatch(request_sha256) is not None,
+          "JOB_ACTIVATION_PREPARATION_IDENTITY")
+    prepared = _reviewed_request_bytes(commit, request_sha256, git_bytes)
+    git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
+    return _exit_preparation_lineage_repair(prepared, target_present=True)
+
+
 def run_job_reuse_preparation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
@@ -2433,6 +2477,9 @@ def run_job_reuse_preparation(
     git_bytes("merge-base", "--is-ancestor", item.publication, reviewed_main)
     publication = item.publication if raw == published else reviewed_main
     path = state_root / ("successor-" + _hash(raw) + ".json")
+    repair = None
+    if item.component == "EXIT" and os.path.lexists(path):
+        repair = _exit_preparation_lineage_repair(raw, target_present=True)
     if reconcile and reconcile_exact_identity and not os.path.lexists(path):
         repair = _require_missing_preparation_recovery_scope(raw)
         receipts: list[str] = []
@@ -2493,59 +2540,62 @@ def run_job_reuse_preparation(
     token = _OBSERVATION_CLOSURE.set(True)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with _pinned_request_history(ledger.historical_request):
-            module, stage = _load_registry_inventory(
-                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
-            )
-            with module._pinned_inventory_roots(
-                state_root, backup_root, release_root=release_root, layout=layout,
-            ):
-                anchor = module._inventory_anchor(path)
-                _need(anchor is not None and anchor.path == state_root,
-                      "JOB_PREPARATION_REUSE_ROOT")
-                info = anchor.inspect(path)
-                _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
-                      "JOB_PREPARATION_RECEIPT_MODE")
-                data = anchor.read(path, 4096, expected=info)
-                key = _job_preparation_outcome(raw, data)
-                selection = {
-                    "component": item.component, "prepare_commit": publication,
-                    "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
-                }
-                _load_registry_shadow_verifiers(
+        with _job_exit_lineage_repair(
+            repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        ):
+            with _pinned_request_history(ledger.historical_request):
+                module, stage = _load_registry_inventory(
                     reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
                 )
-                def collect() -> Any:
-                    return module.collect_inventory(
-                        stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                        source_check=source_check, state_root=state_root, backup_root=backup_root,
-                        lock_path=lock_path, lock_fd=fd, observation_only=True,
+                with module._pinned_inventory_roots(
+                    state_root, backup_root, release_root=release_root, layout=layout,
+                ):
+                    anchor = module._inventory_anchor(path)
+                    _need(anchor is not None and anchor.path == state_root,
+                          "JOB_PREPARATION_REUSE_ROOT")
+                    info = anchor.inspect(path)
+                    _need(info.st_gid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                          "JOB_PREPARATION_RECEIPT_MODE")
+                    data = anchor.read(path, 4096, expected=info)
+                    key = _job_preparation_outcome(raw, data, lineage_repair=repair)
+                    selection = {
+                        "component": item.component, "prepare_commit": publication,
+                        "prepare_request_sha256": _hash(raw), "prepare_receipt_sha256": key,
+                    }
+                    _load_registry_shadow_verifiers(
+                        reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
                     )
-                inventory = collect()
-                artifact = module.prepared_registry_artifact(
-                    stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
-                    git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
-                )
-                if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
-                    module.verify_preinitial_prepared_prior(
-                        stage, artifact, inventory, selection=selection, prepared=raw,
-                        reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
-                        backup_root=backup_root,
+                    def collect() -> Any:
+                        return module.collect_inventory(
+                            stage=stage, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                            source_check=source_check, state_root=state_root, backup_root=backup_root,
+                            lock_path=lock_path, lock_fd=fd, observation_only=True,
+                        )
+                    inventory = collect()
+                    artifact = module.prepared_registry_artifact(
+                        stage, selection=selection, prepared=raw, reviewed_main=reviewed_main,
+                        git_bytes=git_bytes, state_root=state_root, backup_root=backup_root,
                     )
-                else:
-                    module.verify_prepared_registry_prior(artifact, inventory)
-                _need(artifact.receipt_digest == key
-                      and module.inventory_digest(collect()) == module.inventory_digest(inventory)
-                      and anchor.read(path, 4096, expected=info) == data,
-                      "JOB_PREPARATION_REUSE_DRIFT")
-                source_check()
-                if not reconcile:
-                    claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
-                                         reuse_prepared=True)
-                return ledger.finish(
-                    plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
-                    receipt_sha256=key, protected_receipt_verified=True,
-                )
+                    if item.component == "ENTRY_OBSERVER" and plan.intent.purpose == "PREINITIAL_PARITY":
+                        module.verify_preinitial_prepared_prior(
+                            stage, artifact, inventory, selection=selection, prepared=raw,
+                            reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+                            backup_root=backup_root,
+                        )
+                    else:
+                        module.verify_prepared_registry_prior(artifact, inventory)
+                    _need(artifact.receipt_digest == key
+                          and module.inventory_digest(collect()) == module.inventory_digest(inventory)
+                          and anchor.read(path, 4096, expected=info) == data,
+                          "JOB_PREPARATION_REUSE_DRIFT")
+                    source_check()
+                    if not reconcile:
+                        claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw,
+                                             reuse_prepared=True)
+                    return ledger.finish(
+                        plan, claim, adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                        receipt_sha256=key, protected_receipt_verified=True,
+                    )
     finally:
         _OBSERVATION_CLOSURE.reset(token)
         os.close(fd)
@@ -2638,6 +2688,9 @@ def run_job_activation(
         raw = ledger.next_request(plan, published_preparation=no_prepare)
         assert raw is not None
         claim = ledger.claim(plan, reviewed_main=reviewed_main, raw=raw)
+    repair = _activation_exit_lineage_repair(
+        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+    )
     receipts: list[tuple[str, str]] = []
 
     def capture(request: bytes, result: str, key: str) -> None:
@@ -2648,12 +2701,15 @@ def run_job_activation(
     token = _JOB_ACTIVATION_RECEIPT.set(capture)
     reconcile_token = _JOB_ACTIVATION_RECONCILE.set(reconcile)
     try:
-        with _pinned_request_history(ledger.historical_request):
-            status = run_component_release(
-                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                source_check=source_check, state_root=state_root, backup_root=backup_root,
-                lock_path=lock_path,
-            )
+        with _job_exit_lineage_repair(
+            repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
+        ):
+            with _pinned_request_history(ledger.historical_request):
+                status = run_component_release(
+                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, state_root=state_root, backup_root=backup_root,
+                    lock_path=lock_path,
+                )
     finally:
         _JOB_ACTIVATION_RECONCILE.reset(reconcile_token)
         _JOB_ACTIVATION_RECEIPT.reset(token)
