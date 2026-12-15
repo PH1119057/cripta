@@ -2267,7 +2267,12 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> None:
     _need(not os.path.lexists(target), "JOB_PREPARATION_TARGET_ALREADY_PRESENT")
     prior = releases / request["baseline_commit"]
     _protected(prior, directory=True)
-    manifest = prior / "EXIT_COMPONENT_PREPARED.json"
+    # The request's prior_manifest_sha256 is the sealed baseline artifact
+    # manifest used by the normal preparation contract.  Older EXIT releases
+    # contain COMPONENT_MANIFEST.json; they do not have the newer
+    # EXIT_COMPONENT_PREPARED.json receipt.  Recovery must attest the same
+    # baseline manifest that preparation itself verifies.
+    manifest = prior / "COMPONENT_MANIFEST.json"
     info = _protected(manifest)
     _need(0 < info.st_size <= 1024 * 1024
           and _hash(manifest.read_bytes()) == request["prior_manifest_sha256"],

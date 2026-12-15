@@ -2591,6 +2591,39 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
     ledger.finish.assert_called_once()
 
 
+def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    baseline = "b" * 40
+    source = "a" * 40
+    manifest = b"legacy sealed component manifest"
+    releases = tmp_path / "releases"
+    prior = releases / baseline
+    prior.mkdir(parents=True)
+    (prior / "COMPONENT_MANIFEST.json").write_bytes(manifest)
+    raw = json.dumps({
+        "schema_version": 6,
+        "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "EXIT",
+        "source_commit": source,
+        "baseline_commit": baseline,
+        "prior_manifest_sha256": host._hash(manifest),
+    }).encode()
+
+    real_path = host.Path
+    monkeypatch.setattr(
+        host, "Path",
+        lambda value: releases if value == "/srv/cripta/components/exit/releases"
+        else real_path(value),
+    )
+    monkeypatch.setattr(host, "_protected", lambda path, **_: SimpleNamespace(
+        st_size=path.stat().st_size,
+    ))
+
+    host._require_missing_preparation_recovery_scope(raw)
+
+
 @pytest.mark.parametrize("case", ["same", "reattested", "missing", "wrong_pid", "wrong_ticks",
                                   "wrong_prepared", "restarts", "foreign_unit", "unneeded"])
 def test_preinitial_observer_process_revalidation_is_exact(case):
