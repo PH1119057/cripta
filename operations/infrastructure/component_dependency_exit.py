@@ -98,6 +98,7 @@ def successor_source_plan(
     plan: dict[str, Any], prior_plan: dict[str, Any], *,
     reviewed_main: str, git_bytes: Callable[..., bytes],
     prior_manifest: bytes, prior_unit: bytes, dependency: Path,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Path, dict[str, bytes], bytes]:
     """Pure preparation plan from a verified historical archive predecessor.
 
@@ -160,6 +161,7 @@ def successor_source_plan(
     return _derive_exit_successor_package(
         plan, prior_plan, git_bytes=git_bytes, previous=previous,
         prior_unit=prior_unit, dependency=dependency,
+        allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
     )
 
 
@@ -179,6 +181,7 @@ def historical_successor_source_plan(
     plan: dict[str, Any], original: dict[str, Any], *,
     reviewed_main: str, git_bytes: Callable[..., bytes],
     prior_unit: bytes, dependency: Path,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Path, dict[str, bytes], bytes]:
     """Reconstruct an already journaled artifact from immutable Git.
 
@@ -204,6 +207,7 @@ def historical_successor_source_plan(
     return _derive_exit_successor_package(
         plan, original, git_bytes=git_bytes, previous=previous,
         prior_unit=prior_unit, dependency=dependency,
+        allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
     )
 
 
@@ -211,6 +215,7 @@ def _derive_exit_successor_package(
     plan: dict[str, Any], prior_plan: dict[str, Any], *,
     git_bytes: Callable[..., bytes], previous: dict[str, bytes],
     prior_unit: bytes, dependency: Path,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Path, dict[str, bytes], bytes]:
     baseline, commit = plan["baseline_commit"], plan["source_commit"]
     repeated = "prior_successor_main" in plan
@@ -220,7 +225,10 @@ def _derive_exit_successor_package(
         "preinitial_market_artifact_digest",
         "preinitial_market_dependency_digest",
     }
-    _need(preinitial_fields <= plan.keys(), "SUCCESSOR_PREINITIAL_REQUIRED")
+    supplied = preinitial_fields & plan.keys()
+    _need((preinitial_fields <= plan.keys())
+          or (allow_legacy_exit_preinitial and not supplied),
+          "SUCCESSOR_PREINITIAL_REQUIRED")
     files = _exit_source_closure(commit, git_bytes)
     _need(files[_LOCK] == previous[_LOCK], "SUCCESSOR_DEPENDENCY_LOCK")
     template_path = "operations/systemd/cripta-universal-exit-consumer.service"
@@ -238,7 +246,7 @@ def _derive_exit_successor_package(
                      if previous.get(name) != files.get(name))
     _need(bool(changed), "SUCCESSOR_NO_SOURCE_DELTA")
     root = _PARENT / commit
-    files["COMPONENT_MANIFEST.json"] = dep.canonical({
+    manifest = {
         "schema": 1, "component": "EXIT", "source_commit": commit,
         "baseline_commit": baseline, "entrypoint": str(root / _ENTRY),
         "source_sha256": dep.digest(files[_ENTRY]),
@@ -251,16 +259,18 @@ def _derive_exit_successor_package(
             "prior_successor_main", "prior_successor_request_sha256",
         )} if repeated else {}),
         "source_compatibility_commit": prior_plan["source_compatibility_commit"],
-        "preinitial_market": {
+        "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
+        "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
+    }
+    if preinitial_fields <= plan.keys():
+        manifest["preinitial_market"] = {
             "observation_sha256": plan["preinitial_market_observation_sha256"],
             "market_source_commit": plan["preinitial_market_source_commit"],
             "market_artifact_digest": plan["preinitial_market_artifact_digest"],
             "market_dependency_digest": plan["preinitial_market_dependency_digest"],
             "catalogue_sha256": dep.digest(files["src/bybit_workbench/p90_component_contracts.py"]),
-        },
-        "rollback": "SEALED_PREDECESSOR", "changed_sources": changed,
-        "local_sources": {name: dep.digest(data) for name, data in files.items() if name != _ENTRY},
-    })
+        }
+    files["COMPONENT_MANIFEST.json"] = dep.canonical(manifest)
     return root, files, candidate
 
 

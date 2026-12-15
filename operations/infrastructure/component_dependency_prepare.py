@@ -3395,6 +3395,7 @@ def _verify_exit_predecessor(
 def _exit_successor_inputs(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
     state_root: Path, backup_root: Path, dependency: Path,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Any, dict[str, Any], Path, bytes, Path, dict[str, bytes], bytes]:
     """Rebuild the historical predecessor and candidate without staging or switching."""
     from component_release_host import _protected, _read_evidence
@@ -3425,6 +3426,7 @@ def _exit_successor_inputs(
                 history._exit_successor_sealed_evidence(
                     sys.modules[__name__], dependency, selected, state_root,
                     backup_root, reviewed_main, git_bytes,
+                    allow_legacy_exit_preinitial=True,
                 )
             )
             marker = old_files["COMPONENT_MANIFEST.json"]
@@ -3450,6 +3452,7 @@ def _exit_successor_inputs(
         root, files, unit = adapter.successor_source_plan(
             plan, prior_plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_manifest=marker, prior_unit=prior_unit, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         return adapter, prior_plan, old_root, prior_unit, root, files, unit
 

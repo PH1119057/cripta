@@ -2132,7 +2132,7 @@ def _verify_exit_early_checkpoint(
 def _exit_successor_sealed_evidence(
     stage: Any, dependency: Path, selected: AcceptedExitSuccessor,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[Any, dict[str, Any], Path, dict[str, bytes], bytes]:
     """Historical artifact/rollback proof, independent of current live PID.
 
@@ -2146,6 +2146,7 @@ def _exit_successor_sealed_evidence(
         assert rollback is not None
         artifact = _exit_successor_sealed_evidence(
             stage, dependency, previous, state_root, backup_root, reviewed_main, git_bytes,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         adapter, ancestor, root, files, prior = artifact
         original = ancestor.get("original_binding_plan", ancestor)
@@ -2157,6 +2158,7 @@ def _exit_successor_sealed_evidence(
         _, failed_files, candidate = adapter.historical_successor_source_plan(
             rollback, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_unit=prior, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         manifest = failed_files["COMPONENT_MANIFEST.json"]
         need(digest(manifest) == selected.manifest_digest, "EXIT_SUCCESSOR_ROLLBACK_MANIFEST")
@@ -2207,6 +2209,7 @@ def _exit_successor_sealed_evidence(
         candidate_root, files, unit = adapter.historical_successor_source_plan(
             plan, original, reviewed_main=reviewed_main, git_bytes=git_bytes,
             prior_unit=prior, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         prior_plan = {
             **original, "source_commit": plan["baseline_commit"],
@@ -2217,6 +2220,7 @@ def _exit_successor_sealed_evidence(
         adapter, prior_plan, _, prior, candidate_root, files, unit = stage._exit_successor_inputs(
             selected.prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
             state_root=state_root, backup_root=backup_root, dependency=dependency,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
     need(candidate_root.name == selected.plan["source_commit"], "EXIT_SUCCESSOR_PLAN")
     stage._sealed_successor_files(candidate_root, files)
@@ -2262,6 +2266,7 @@ def _exit_successor_artifact(
          "EXIT_SUCCESSOR_PREDECESSOR")
     adapter, prior_plan, candidate_root, files, unit = _exit_successor_sealed_evidence(
         stage, dependency, selected, state_root, backup_root, reviewed_main, git_bytes,
+        allow_legacy_exit_preinitial=observation_only,
     )
     original = prior_plan.get("original_binding_plan", prior_plan)
     need(candidate_root == root and original == predecessor.plan
