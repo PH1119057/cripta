@@ -807,6 +807,21 @@ def test_exact_read_transport_retries_are_bounded(read_retry_ledger, monkeypatch
     assert len(calls) == 6
 
 
+def test_read_only_application_failure_allows_fresh_observation(read_retry_ledger):
+    ledger, op, _clock = read_retry_ledger
+    ticket = ledger.begin(op, fresh_read=True)
+    ledger.finish(
+        op, ticket["attempt"],
+        github.ToolResult(returncode=1, host_reached="YES"),
+    )
+
+    next_ticket = ledger.begin(op, fresh_read=True)
+
+    assert next_ticket["attempt"] == 2
+    assert next_ticket["result"] == "OUTCOME_UNKNOWN"
+    assert ledger.state(op)["result"] == "OUTCOME_UNKNOWN"
+
+
 def test_exact_read_backoff_survives_interruption(read_retry_ledger, monkeypatch):
     ledger, op, clock = read_retry_ledger
     calls = _fake_read_network(monkeypatch, 0)

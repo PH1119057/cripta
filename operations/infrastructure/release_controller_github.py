@@ -1220,14 +1220,19 @@ class OperationLedger:
             approval_hash = None
             if previous is not None:
                 fresh_cycle = (
-                    previous["result"] == "COMPLETED" and fresh_read
+                    previous["result"] in {"COMPLETED", "APPLICATION_BLOCKED"}
+                    and fresh_read
                     and operation.side_effect == "READ_ONLY" and denied is None
                     and owner_instruction is None
                 )
                 if fresh_cycle:
                     # A completed read can start a new observation with a new
-                    # correlation argument. This is never allowed after denial
-                    # or an unknown outcome, and the exact prior attempt stays.
+                    # correlation argument. An application-blocked read is also
+                    # terminal for its own attempt but has no external side
+                    # effect; after the caller repairs the read precondition,
+                    # the next invocation may observe it again. This is never
+                    # allowed after denial or an unknown outcome, and the
+                    # exact prior attempt stays.
                     fixed = {k: v for k, v in identity.items() if k not in {
                         "payload_hash", "payload_redacted", "exact_path_hash",
                     }}
