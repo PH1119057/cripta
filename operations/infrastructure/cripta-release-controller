@@ -1702,10 +1702,12 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
             else:
                 raise ControllerError("RELEASE_JOB_RECOVERY_SCOPE")
         if state == "OUTCOME_UNPROVEN":
+            # A component claim is durable evidence tied to admission's exact
+            # reviewed_main. Recovery may use a newer verified controller
+            # source, but it must never relabel that retained intent.
             reconcile_reviewed_main = (
                 pinned[0]
                 if intent.purpose == "PREPARE_COMPONENTS"
-                and source_gate != (pinned, pinned_tree)
                 else execution_source[0]
             )
             claim = ledger.unresolved_claim(plan, reviewed_main=reconcile_reviewed_main)
