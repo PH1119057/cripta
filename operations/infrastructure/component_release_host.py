@@ -2358,7 +2358,7 @@ def _current_exit_successor_identity(
     for path in sorted(state_root.glob("exit-successor-*.jsonl")):
         try:
             key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
-            rows = [json.loads(line) for line in _protected_read(path, 1024 * 1024).splitlines()]
+            rows = [json.loads(line) for line in _read_evidence(path, 1024 * 1024).splitlines()]
             first, last = rows[0], rows[-1]
             process = last.get("evidence", {}).get("process", {})
             if (last.get("source_commit") == baseline_commit
