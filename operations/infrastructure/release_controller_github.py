@@ -495,6 +495,16 @@ def source_can_fast_forward(source_head: str, target: str) -> bool:
     )
 
 
+def verified_source_ancestor(
+    ancestor: str, descendant: str, *, git_reader: Callable[..., str],
+) -> bool:
+    """Prove local Git ancestry for a sealed source recovery decision."""
+    if not all(isinstance(value, str) and SHA.fullmatch(value)
+               for value in (ancestor, descendant)):
+        raise GitHubEvidenceError("SOURCE_ANCESTOR_SHA_INVALID")
+    return git_reader("merge-base", ancestor, descendant) == ancestor
+
+
 def component_maintenance_advance(base: str, head: str) -> tuple[str, ...]:
     return _component_independent_advance(base, head, research=False)
 

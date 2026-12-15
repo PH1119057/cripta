@@ -49,6 +49,7 @@ from release_controller_github import (
     release_evidence,
     safe_payload_hash,
     source_can_fast_forward,
+    verified_source_ancestor,
 )
 
 SOURCE = Path("/srv/cripta/source_checkout")
@@ -1268,8 +1269,9 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         recovered_to_current = True
     elif (
         commit != pinned
-        and _git("merge-base", pinned, commit) == pinned
-        and _git("merge-base", commit, current) == commit
+        and verified_source_ancestor(commit, pinned, git_reader=_git)
+        and verified_source_ancestor(pinned, current, git_reader=_git)
+        and verified_source_ancestor(commit, current, git_reader=_git)
     ):
         # A sealed management generation can legitimately be the reviewed
         # preparation ancestor of the merged PR that is now current main.
