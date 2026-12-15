@@ -1564,7 +1564,8 @@ def _job_step_worker(job: Any, plan: Any, ledger: Any, ordinal: int, step: Any,
             if step.operation == "PREPARE":
                 if reuse:
                     host.run_job_reuse_preparation(
-                        plan, ledger, published_preparation=published, reconcile=reconcile, **args,
+                        plan, ledger, published_preparation=published, reconcile=reconcile,
+                        reconcile_reviewed_main=reconcile_reviewed_main, **args,
                     )
                 else:
                     host.run_job_preparation(plan, ledger, published_preparation=published, **args)
