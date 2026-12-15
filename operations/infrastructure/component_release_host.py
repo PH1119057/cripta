@@ -2169,14 +2169,26 @@ def _read_job_preparation(path: Path, *, state_root: Path, raw: bytes,
         os.close(parent)
 
 
-def _job_preparation_outcome(raw: bytes, receipt: bytes) -> str:
+def _job_preparation_outcome(
+    raw: bytes, receipt: bytes, *, lineage_repair: dict[str, str] | None = None,
+) -> str:
     request = json.loads(raw)
     row = json.loads(receipt)
+    expected_prior_manifest = request.get("prior_manifest_sha256")
+    if lineage_repair is not None:
+        _need(
+            lineage_repair.get("raw_sha256") == _hash(raw)
+            and lineage_repair.get("requested_prior_manifest_sha256")
+            == request.get("prior_manifest_sha256"),
+            "JOB_PREPARATION_LINEAGE_REPAIR",
+        )
+        expected_prior_manifest = lineage_repair.get("verified_prior_manifest_sha256")
     _need(isinstance(row, dict) and row.get("state") == "SEALED_SUCCESSOR_PREPARED"
           and row.get("request_sha256") == _hash(raw)
-          and all(row.get(name) == request.get(name) for name in (
-              "component", "source_commit", "dependency_digest", "prior_manifest_sha256",
-          ))
+          and row.get("component") == request.get("component")
+          and row.get("source_commit") == request.get("source_commit")
+          and row.get("dependency_digest") == request.get("dependency_digest")
+          and row.get("prior_manifest_sha256") == expected_prior_manifest
           and all(row.get(name) is False for name in (
               "activation_authority", "sql_applied", "runtime_behavior_verified",
           ))
@@ -2243,7 +2255,7 @@ def run_job_preparation(
                          protected_receipt_verified=True)
 
 
-def _require_missing_preparation_recovery_scope(raw: bytes) -> None:
+def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
     """Allow one exact recovery only when no successor can already exist.
 
     The durable claim is still an unresolved intent.  Reusing its actuator is
@@ -2259,7 +2271,13 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> None:
         and request.get("component") == "EXIT"
         and isinstance(request.get("source_commit"), str)
         and isinstance(request.get("baseline_commit"), str)
-        and isinstance(request.get("prior_manifest_sha256"), str),
+        and isinstance(request.get("dependency_digest"), str)
+        and isinstance(request.get("prior_unit_sha256"), str)
+        and isinstance(request.get("prior_manifest_sha256"), str)
+        and isinstance(request.get("prior_binding_main"), str)
+        and isinstance(request.get("prior_binding_request_sha256"), str)
+        and isinstance(request.get("prior_successor_main"), str)
+        and isinstance(request.get("prior_successor_request_sha256"), str),
         "JOB_PREPARATION_MISSING_RECEIPT_SCOPE",
     )
     releases = Path("/srv/cripta/components/exit/releases")
@@ -2274,9 +2292,49 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> None:
     # baseline manifest that preparation itself verifies.
     manifest = prior / "COMPONENT_MANIFEST.json"
     info = _protected(manifest)
-    _need(0 < info.st_size <= 1024 * 1024
-          and _hash(manifest.read_bytes()) == request["prior_manifest_sha256"],
-          "JOB_PREPARATION_PRIOR_MANIFEST_DRIFT")
+    raw_manifest = manifest.read_bytes()
+    _need(0 < info.st_size <= 1024 * 1024, "JOB_PREPARATION_PRIOR_MANIFEST_BOUNDS")
+    verified_sha256 = _hash(raw_manifest)
+    try:
+        metadata = json.loads(raw_manifest)
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise RuntimeError("COMPONENT_HOST_JOB_PREPARATION_PRIOR_MANIFEST_JSON") from exc
+    _need(
+        isinstance(metadata, dict)
+        and metadata.get("schema") == 1
+        and metadata.get("component") == "EXIT"
+        and metadata.get("source_commit") == request["baseline_commit"]
+        and metadata.get("dependency_digest") == request["dependency_digest"]
+        and metadata.get("unit_sha256") == request["prior_unit_sha256"]
+        and metadata.get("rollback") == "SEALED_PREDECESSOR"
+        and metadata.get("prior_manifest_sha256") == request["prior_manifest_sha256"]
+        and metadata.get("prior_binding_main") == request["prior_binding_main"]
+        and metadata.get("prior_binding_request_sha256")
+        == request["prior_binding_request_sha256"]
+        and metadata.get("prior_successor_main") == request["prior_successor_main"]
+        and metadata.get("prior_successor_request_sha256")
+        == request["prior_successor_request_sha256"],
+        "JOB_PREPARATION_PRIOR_MANIFEST_LINEAGE",
+    )
+    _need(verified_sha256 != request["prior_manifest_sha256"],
+          "JOB_PREPARATION_PRIOR_MANIFEST_NOT_REPAIRED")
+    return {
+        "raw_sha256": _hash(raw),
+        "baseline_commit": request["baseline_commit"],
+        "requested_prior_manifest_sha256": request["prior_manifest_sha256"],
+        "verified_prior_manifest_sha256": verified_sha256,
+    }
+
+
+@contextmanager
+def _job_exit_lineage_repair(repair: dict[str, str] | None) -> Iterator[None]:
+    if repair is None:
+        yield
+        return
+    stage = sys.modules.get("component_dependency_prepare")
+    _need(stage is not None, "JOB_PREPARATION_LINEAGE_MODULE")
+    with stage._pinned_exit_lineage_repair(**repair):
+        yield
 
 
 def run_job_reuse_preparation(
@@ -2318,7 +2376,7 @@ def run_job_reuse_preparation(
     publication = item.publication if raw == published else reviewed_main
     path = state_root / ("successor-" + _hash(raw) + ".json")
     if reconcile and reconcile_exact_identity and not os.path.lexists(path):
-        _require_missing_preparation_recovery_scope(raw)
+        repair = _require_missing_preparation_recovery_scope(raw)
         receipts: list[str] = []
 
         def capture(recovered_path: Path, request: bytes, expected: bytes) -> None:
@@ -2326,17 +2384,18 @@ def run_job_reuse_preparation(
             stored = _read_job_preparation(
                 recovered_path, state_root=state_root, raw=raw, expected=expected,
             )
-            receipts.append(_job_preparation_outcome(raw, stored))
+            receipts.append(_job_preparation_outcome(raw, stored, lineage_repair=repair))
 
         token = _JOB_PREPARATION_RECEIPT.set(capture)
         publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
         try:
-            with _pinned_request_history(ledger.historical_request):
-                result = run_component_release(
-                    raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
-                    source_check=source_check, state_root=state_root, backup_root=backup_root,
-                    lock_path=lock_path,
-                )
+            with _job_exit_lineage_repair(repair):
+                with _pinned_request_history(ledger.historical_request):
+                    result = run_component_release(
+                        raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                        source_check=source_check, state_root=state_root, backup_root=backup_root,
+                        lock_path=lock_path,
+                    )
         finally:
             _JOB_PREPARATION_PUBLICATION.reset(publication_token)
             _JOB_PREPARATION_RECEIPT.reset(token)
