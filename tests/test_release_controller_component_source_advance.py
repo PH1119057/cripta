@@ -235,6 +235,48 @@ def test_verified_preparation_ancestor_accepts_exact_squash_patch():
         )
 
 
+def test_verified_preparation_ancestor_accepts_missing_squash_head_from_verified_tree():
+    import re
+
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    nodes = [node for node in tree.body
+             if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+             and node.name in {"ControllerError", "_verify_preparation_ancestor"}]
+    ns = {"SHA": re.compile(r"[0-9a-f]{40}\Z")}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), ns)
+    pinned = "a" * 40
+    pinned_tree = "b" * 40
+    preparation = "c" * 40
+    current = "d" * 40
+    current_tree = "e" * 40
+    merged_pr_head = "f" * 40
+    values = {
+        ("rev-parse", pinned + "^{tree}"): pinned_tree,
+        ("rev-parse", current + "^{tree}"): current_tree,
+        ("merge-base", pinned, current): pinned,
+        ("merge-base", preparation, current): preparation,
+    }
+
+    def git(command, *refs):
+        if (command, *refs) == ("merge-base", merged_pr_head, current):
+            raise ns["ControllerError"]("COMMAND_FAILED:git:128")
+        return values[(command, *refs)]
+
+    ns["_git"] = git
+    ns["_verify_preparation_ancestor"](
+        pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+        merged_pr_head_tree=current_tree,
+    )
+
+    with pytest.raises(ns["ControllerError"], match="JOB_MANAGEMENT_RECOVERY_SOURCE"):
+        ns["_verify_preparation_ancestor"](
+            pinned, pinned_tree, preparation, current, current_tree, merged_pr_head,
+            merged_pr_head_tree="0" * 40,
+        )
+
+
 def test_current_main_marker_skips_historical_descriptor_bridge():
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/cripta-release-controller")
