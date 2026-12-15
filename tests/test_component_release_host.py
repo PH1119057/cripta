@@ -2546,6 +2546,51 @@ def test_reuse_missing_receipt_never_calls_preparation_actuator(tmp_path, monkey
     ledger.claim.assert_not_called()
     ledger.finish.assert_not_called()
 
+
+def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import component_release_job
+
+    raw = b"exact EXIT preparation request"
+    artifact = SimpleNamespace(reference="ref", publication="a"*40, component="EXIT",
+                               prepare_request_sha256=host._hash(raw))
+    plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
+                           artifacts=(artifact,))
+    claim = SimpleNamespace(raw=raw, ordinal=0)
+    ledger = Mock()
+    ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", (claim,))
+    ledger.unresolved_claim_exact.return_value = claim
+    ledger.historical_request = None
+    ledger.finish.return_value = "PREPARED"
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(component_release_job, "derive_preparation_request", lambda *_: raw)
+    monkeypatch.setattr(host, "_require_missing_preparation_recovery_scope", lambda _: None)
+    monkeypatch.setattr(host, "_pinned_request_history", lambda _: nullcontext())
+    monkeypatch.setattr(host, "_read_job_preparation", lambda *_a, **_kw: b"sealed receipt")
+    monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_: "r" * 64)
+
+    def actuator(*_args, **_kwargs):
+        callback = host._JOB_PREPARATION_RECEIPT.get()
+        assert callback is not None
+        callback(tmp_path / ("successor-" + host._hash(raw) + ".json"), raw, b"sealed receipt")
+        return "COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED"
+
+    monkeypatch.setattr(host, "run_component_release", actuator)
+    result = host.run_job_reuse_preparation(
+        plan, ledger, reviewed_main="a"*40, git_bytes=Mock(return_value=b""),
+        source_check=Mock(), state_root=tmp_path, backup_root=tmp_path,
+        lock_path=tmp_path / "lock", published_preparation=lambda _: raw,
+        reconcile=True, reconcile_exact_identity=True,
+    )
+    assert result == "PREPARED"
+    ledger.unresolved_claim_exact.assert_called_once_with(plan)
+    ledger.claim.assert_not_called()
+    ledger.finish.assert_called_once()
+
+
 @pytest.mark.parametrize("case", ["same", "reattested", "missing", "wrong_pid", "wrong_ticks",
                                   "wrong_prepared", "restarts", "foreign_unit", "unneeded"])
 def test_preinitial_observer_process_revalidation_is_exact(case):
