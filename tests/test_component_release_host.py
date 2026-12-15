@@ -2559,17 +2559,21 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
                                prepare_request_sha256=host._hash(raw))
     plan = SimpleNamespace(steps=(SimpleNamespace(operation="PREPARE", artifact="ref"),),
                            artifacts=(artifact,))
-    claim = SimpleNamespace(raw=raw, ordinal=0)
+    claim = SimpleNamespace(raw=raw, ordinal=0, reviewed_main="b" * 40)
     ledger = Mock()
     ledger.snapshot.return_value = ("OUTCOME_UNPROVEN", (claim,))
     ledger.unresolved_claim_exact.return_value = claim
-    ledger.historical_request = None
+    ledger.historical_request.return_value = raw
     ledger.finish.return_value = "PREPARED"
     monkeypatch.setattr(host.os, "geteuid", lambda: 0)
     monkeypatch.setattr(component_release_job, "derive_preparation_request", lambda *_: raw)
     monkeypatch.setattr(host, "_require_missing_preparation_recovery_scope", lambda _: None)
     monkeypatch.setattr(host, "_job_exit_lineage_repair", lambda *_a, **_kw: nullcontext())
-    monkeypatch.setattr(host, "_pinned_request_history", lambda _: nullcontext())
+    bound_history = []
+    monkeypatch.setattr(
+        host, "_pinned_request_history",
+        lambda lookup: (bound_history.append(lookup) or nullcontext()),
+    )
     monkeypatch.setattr(host, "_read_job_preparation", lambda *_a, **_kw: b"sealed receipt")
     monkeypatch.setattr(host, "_job_preparation_outcome", lambda *_a, **_kw: "r" * 64)
 
@@ -2590,6 +2594,8 @@ def test_exact_reconcile_missing_receipt_reuses_existing_claim(tmp_path, monkeyp
     ledger.unresolved_claim_exact.assert_called_once_with(plan)
     ledger.claim.assert_not_called()
     ledger.finish.assert_called_once()
+    assert bound_history[0]("a" * 40, host._hash(raw)) == raw
+    ledger.historical_request.assert_called_once_with("b" * 40, host._hash(raw))
 
 
 def test_missing_preparation_recovery_accepts_legacy_component_manifest(tmp_path, monkeypatch):

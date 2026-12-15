@@ -2397,11 +2397,31 @@ def run_job_reuse_preparation(
 
         token = _JOB_PREPARATION_RECEIPT.set(capture)
         publication_token = _JOB_PREPARATION_PUBLICATION.set((publication, _hash(raw)))
+        history = ledger.historical_request
+        retained_main = getattr(claim, "reviewed_main", reviewed_main)
+
+        def recovery_history(main: str, request_sha256: str) -> bytes | None:
+            # The retained preparation intent may have been admitted on an
+            # older reviewed main.  During exact missing-receipt recovery the
+            # controller runs the merged descendant, so the immutable raw
+            # request must be resolved from the retained claim, not guessed
+            # from the descendant's current Git selector.  This alias is
+            # limited to the one exact request and requires ancestry proof.
+            if (main == reviewed_main and request_sha256 == _hash(raw)
+                    and retained_main != reviewed_main):
+                _need(_SHA.fullmatch(retained_main) is not None,
+                      "JOB_PREPARATION_HISTORY_MAIN")
+                git_bytes("merge-base", "--is-ancestor", retained_main, reviewed_main)
+                recovered = history(retained_main, request_sha256)
+                _need(recovered == raw, "JOB_PREPARATION_HISTORY_DRIFT")
+                return recovered
+            return history(main, request_sha256)
+
         try:
             with _job_exit_lineage_repair(
                 repair, reviewed_main=reviewed_main, git_bytes=git_bytes, state_root=state_root,
             ):
-                with _pinned_request_history(ledger.historical_request):
+                with _pinned_request_history(recovery_history):
                     result = run_component_release(
                         raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
                         source_check=source_check, state_root=state_root, backup_root=backup_root,
