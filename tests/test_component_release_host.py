@@ -2450,7 +2450,9 @@ def test_activation_carries_exit_lineage_repair_into_component_adapter(monkeypat
                         lambda commit, request_sha256, git_bytes: prepared)
     monkeypatch.setattr(host, "_exit_preparation_lineage_repair",
                         lambda value, *, target_present: repair)
-    git = lambda *args: b""
+
+    def git(*args):
+        return b""
 
     assert host._activation_exit_lineage_repair(
         raw, reviewed_main="f" * 40, git_bytes=git,
