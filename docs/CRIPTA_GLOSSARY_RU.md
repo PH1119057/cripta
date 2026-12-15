@@ -1,7 +1,7 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.22
-**Дата:** 2026-12-12
+**Версия:** 3.23
+**Дата:** 2026-12-15
 **Статус:** обязательный канонический терминологический контракт
 
 Если термин владельца отсутствует здесь или допускает несколько трактовок,
@@ -44,7 +44,7 @@ stop и TP как fixed percent либо exact Strategy-owned price/fact referen
 Наличие такой рамки не передаёт Entry/Execution ownership последующей
 динамической Exit policy.
 
-Для current R1 initial protection состоит из catastrophic SL `-10%` и
+Для исторической R1 (RETIRED 2026-10-26, TC §1.10) initial protection состояла из catastrophic SL `-10%` и
 price-based TP на Exit-owned RAW структурном экстремуме L5-3:
 LONG -> `max(high36)`, SHORT -> `min(low36)` по полностью закрытым 5m свечам, без ATR200.
 После Entry последующее изменение TP принадлежит Universal Exit.

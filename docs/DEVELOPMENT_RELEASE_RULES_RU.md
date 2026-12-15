@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.41 · 2026-12-14
+**Версия:** 2.42 · 2026-12-15
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -3058,6 +3058,15 @@ claim of a repaired production controller.
 восстановить побайтно/по PID, но текущий компонент можно проверить как exact
 техническую роль. Полная compatibility/runtime acceptance остаётся отдельным
 результатом.
+
+**Разделение этапов.** RC6 / 2.3 принимает directed endpoint compatibility
+только по actual 28/28 shadow/parity. A1–A4 относятся к initial-generation
+admission внутри 2.4, а не к замене evidence для 2.3. Отсутствующая историческая
+invocation lineage сама по себе не доказывает несовместимость текущего endpoint;
+actual directed proof остаётся обязательным. `TRANSITIONAL_ACCEPTED` не
+засчитывается как PASS какой-либо недоказанной lane и не закрывает 2.3/2.4,
+readiness или C3. Если actual 28/28 недостижим без изменения самого gate,
+это отдельное решение владельца, а не редакционная трактовка.
 
 **A1 — admission model and writer.** В Release Controller добавить
 типизированные top-level outcomes `ACCEPTED`, `TRANSITIONAL_ACCEPTED`,
