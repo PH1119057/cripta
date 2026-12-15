@@ -167,8 +167,6 @@ def test_verified_preparation_ancestor_accepts_only_merged_pr_lineage():
 
 
 def test_current_main_marker_skips_historical_descriptor_bridge():
-    import re
-
     path = (Path(__file__).resolve().parents[1] /
             "operations/infrastructure/cripta-release-controller")
     tree = ast.parse(path.read_text())
