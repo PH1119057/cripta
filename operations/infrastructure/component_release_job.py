@@ -901,15 +901,8 @@ class ReleaseJobLedger:
                 and _hex(descriptor_sha256, _DIGEST), "RELEASE_JOB_RECOVERY_SOURCE")
         with self.operations._transaction() as db:
             self._schema(db)
-            state = self._plan(db, plan)
-            records = self._steps(db, plan)
-            require(plan.intent.purpose in _COMPONENT_RECOVERY_PURPOSES
-                    and state in ("ADMITTED", "RUNNING")
-                    and all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
-                            for record in records), "RELEASE_JOB_RECOVERY_SCOPE")
+            self._plan(db, plan)
             latest = self._component_recovery(db, plan)
-            expected_prior = self._source(db, plan) if latest is None else latest[2:4]
-            require(expected_prior == prior, "RELEASE_JOB_RECOVERY_CHAIN")
             duplicate = db.execute(
                 "SELECT 1 FROM release_job_component_recovery "
                 "WHERE job_id=? AND prior_main=? AND prior_tree=? "
@@ -918,6 +911,14 @@ class ReleaseJobLedger:
             ).fetchone()
             if duplicate is not None:
                 return
+            state = self._plan(db, plan)
+            records = self._steps(db, plan)
+            require(plan.intent.purpose in _COMPONENT_RECOVERY_PURPOSES
+                    and state in ("ADMITTED", "RUNNING")
+                    and all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
+                            for record in records), "RELEASE_JOB_RECOVERY_SCOPE")
+            expected_prior = self._source(db, plan) if latest is None else latest[2:4]
+            require(expected_prior == prior, "RELEASE_JOB_RECOVERY_CHAIN")
             reused = db.execute(
                 "SELECT 1 FROM release_job_component_recovery "
                 "WHERE job_id=? AND (prior_main=? OR execution_main=?)",

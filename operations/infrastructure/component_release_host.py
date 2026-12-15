@@ -2685,7 +2685,7 @@ def run_job_activation(
     plan: JobPlan, ledger: ReleaseJobLedger, *, reviewed_main: str,
     git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path,
-    reconcile: bool = False,
+    reconcile: bool = False, reconcile_exact_identity: bool = False,
 ) -> str:
     """New activation or exact existing adapter journal reconciliation."""
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
@@ -2693,7 +2693,10 @@ def run_job_activation(
     _need(_JOB_ACTIVATION_RECEIPT.get() is None, "JOB_ACTIVATION_REENTRY")
     source_check()
     if reconcile:
-        claim = ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        claim = (
+            ledger.unresolved_claim_exact(plan) if reconcile_exact_identity else
+            ledger.unresolved_claim(plan, reviewed_main=reviewed_main)
+        )
         _need(state == "OUTCOME_UNPROVEN" and plan.steps[claim.ordinal].operation == "ACTIVATE",
               "JOB_ACTIVATION_RECONCILE_SCOPE")
         raw = claim.raw
