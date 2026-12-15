@@ -428,6 +428,8 @@ def test_published_preparation_rejects_catalogue_digest_drift():
     item, prepared = package("EXIT")
 
     def git(*args):
+        if args[0] == "ls-tree":
+            return ("100644 blob " + "b" * 40 + "\t" + args[-1] + "\n").encode()
         assert args == ("show", item.publication + ":" + job._PREPARATION_PATH)
         return prepared
 
