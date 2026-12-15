@@ -291,6 +291,38 @@ def test_component_execution_recovery_retry_is_idempotent_after_lost_response(op
     ) == "RUNNING"
 
 
+def test_component_execution_recovery_can_bind_after_terminal_receipt(operations):
+    """A lost bind response is repairable without reopening the terminal job."""
+    item, raw = package("EXIT")
+    p = plan([item])
+    ledger = job.ReleaseJobLedger(operations)
+    prior = ("a" * 40, "b" * 40)
+    execution = ("c" * 40, "d" * 40)
+    ledger.admit(p, source=prior)
+    claim = accepted_preparation(ledger, p, raw)
+    activation_claim = ledger.claim(
+        p, reviewed_main=prior[0], raw=activation(claim),
+    )
+    assert ledger.finish(
+        p, activation_claim, adapter_result="COMPONENT_RUNTIME_ACCEPTED",
+        receipt_sha256="1" * 64, protected_receipt_verified=True,
+    ) == "COMPLETE"
+
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    ledger.bind_component_execution_recovery(
+        p, prior=prior, execution=execution, descriptor_sha256="e" * 64,
+    )
+    assert ledger.snapshot(p)[0] == "COMPLETE"
+    assert ledger.component_execution_source(p) == execution
+    with operations._transaction() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
+            (p.intent.request_sha256,),
+        ).fetchone()[0] == 1
+
+
 def test_component_execution_recovery_coexists_with_operational_rollback(operations):
     item, raw = package("EXIT")
     p = plan([item])

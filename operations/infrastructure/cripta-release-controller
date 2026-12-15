@@ -1762,7 +1762,13 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
     if known and not resume:
         # An identical submission is a status request, not resume authority.
         return str(state)
-    if state in ("COMPLETE", "ROLLED_BACK", "STOPPED"):
+    # A completed component job may still need the durable execution-generation
+    # row when an earlier recovery response was lost after the terminal receipt.
+    # Resume is metadata-only in that case: the terminal ledger prevents any
+    # worker/claim mutation, while the verified source recovery can be bound.
+    if state in ("COMPLETE", "ROLLED_BACK", "STOPPED") and not (
+        resume and intent.purpose in COMPONENT_RECOVERY_PURPOSES
+    ):
         return str(state)
     pinned, pinned_tree = ledger.pinned_source(plan)
     if not known and (pinned, pinned_tree) != (target, target_tree):
@@ -1842,6 +1848,12 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                 raise ControllerError("RELEASE_JOB_OUTCOME_RECONCILE")
             records = updated
             if state in ("COMPLETE", "ROLLED_BACK"):
+                if component_recovery_deferred and state == "COMPLETE":
+                    execution_source = _bind_component_execution_generation(
+                        ledger, plan, pinned=pinned, pinned_tree=pinned_tree,
+                        execution=source_gate, git_bytes=_component_git_bytes,
+                        digest=job.digest,
+                    )
                 return str(state)
         if component_recovery_deferred:
             execution_source = _bind_component_execution_generation(

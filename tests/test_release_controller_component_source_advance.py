@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -444,6 +446,12 @@ def test_component_controller_recovery_round_trip_preserves_claim_and_generation
     assert controller_source.index('if state == "OUTCOME_UNPROVEN":') < controller_source.index(
         "if component_recovery_deferred:"
     )
+    reconciled = controller_source.index("state, updated = ledger.snapshot(plan)")
+    terminal_bind = controller_source.index(
+        'if component_recovery_deferred and state == "COMPLETE":', reconciled,
+    )
+    terminal_return = controller_source.index("return str(state)", terminal_bind)
+    assert reconciled < terminal_bind < terminal_return
     tree = ast.parse(controller_path.read_text())
     helper = next(node for node in tree.body
                   if isinstance(node, ast.FunctionDef)
@@ -473,8 +481,10 @@ def test_component_controller_recovery_round_trip_preserves_claim_and_generation
     state, records = ledger.snapshot(plan)
     assert state == "OUTCOME_UNPROVEN" and records[0].reviewed_main == REMOTE
 
-    # Resume reconciles the retained claim first. A repeated controller bind is
-    # then an exact no-op, and the durable receipt closes the job.
+    # Resume reconciles the retained claim first; only its protected receipt
+    # allows the controller to bind the next generation. The activation worker
+    # then claims the exact next request, writes its receipt, and a repeated
+    # resume is metadata-only/idempotent with no second mutation.
     retained = ledger.unresolved_claim_exact(plan)
     assert retained.reviewed_main == REMOTE
     assert ledger.finish(
@@ -503,6 +513,140 @@ def test_component_controller_recovery_round_trip_preserves_claim_and_generation
         assert db.execute(
             "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
             (intent.request_sha256,),
+        ).fetchone()[0] == 1
+
+
+def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_terminal(
+    recovery_delta, tmp_path,
+):
+    """Run the controller transition, not only the ledger methods in isolation."""
+    recovery_ns, _, _, _, _ = recovery_delta
+    root = Path(__file__).resolve().parents[1]
+    job_spec = importlib.util.spec_from_file_location(
+        "component_release_job_actual_controller_regression",
+        root / "operations/infrastructure/component_release_job.py",
+    )
+    assert job_spec is not None and job_spec.loader is not None
+    component_job = importlib.util.module_from_spec(job_spec)
+    sys.modules[job_spec.name] = component_job
+    job_spec.loader.exec_module(component_job)
+    github_spec = importlib.util.spec_from_file_location(
+        "release_controller_github_actual_controller_regression",
+        root / "operations/infrastructure/release_controller_github.py",
+    )
+    assert github_spec is not None and github_spec.loader is not None
+    github = importlib.util.module_from_spec(github_spec)
+    sys.modules[github_spec.name] = github
+    github_spec.loader.exec_module(github)
+
+    raw = component_job.canonical({
+        "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
+        "component": "EXIT", "source_commit": "c" * 40,
+        "baseline_commit": "d" * 40, "dependency_digest": "e" * 64,
+        "prior_manifest_sha256": "f" * 64,
+    })
+    item = component_job.PublishedArtifact(
+        "a" * 40, component_job.digest(raw), "EXIT", "c" * 40, "d" * 40,
+        "e" * 64, "f" * 64, preparation_template=raw,
+    )
+    intent_raw = component_job.canonical({
+        "schema_version": 1, "purpose": "DEPLOY_COMPONENTS",
+        "artifacts": [item.reference],
+    })
+    key = component_job.digest(intent_raw)
+    plan = component_job.compile_plan(
+        component_job.parse_intent(intent_raw, authenticated_sha256=key),
+        catalogue={item.reference: item},
+        registered_components=component_job.REGISTERED_COMPONENTS,
+    )
+    operations = github.OperationLedger(tmp_path / "operations.sqlite3")
+    ledger = component_job.ReleaseJobLedger(operations)
+    ledger.admit(plan, source=(TARGET, TREE))
+    retained = ledger.claim(plan, reviewed_main=TARGET, raw=raw)
+
+    controller_path = root / "operations/infrastructure/cripta-release-controller"
+    tree = ast.parse(controller_path.read_text())
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
+        and node.name in {"ControllerError", "_bind_component_execution_generation",
+                          "_run_reviewed_job"}
+    ]
+    ns = {
+        "Any": object,
+        "OperationLedger": github.OperationLedger,
+        "COMPONENT_RECOVERY_PURPOSES": frozenset({"PREPARE_COMPONENTS", "DEPLOY_COMPONENTS"}),
+        "_JOB_MANAGEMENT_RECOVERY": "recovery.json",
+        "SERVICE": "cripta-release-controller.service",
+        "os": os,
+        "time": time,
+        "sys": sys,
+        "json": __import__("json"),
+        "re": __import__("re"),
+        "ControllerError": RuntimeError,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(controller_path), "exec"), ns)
+    ns.update(
+        _source_state=lambda: (REMOTE, True),
+        current_main=lambda: (REMOTE, REMOTE_TREE),
+        _job_resume_source=lambda _pinned, _tree: (REMOTE, REMOTE_TREE),
+        _load_reviewed_job=lambda _target, _target_tree: component_job,
+        _check_pinned_component_source=lambda *_args, **_kwargs: None,
+        _component_git_bytes=lambda _command, _ref: b"verified-current-management-generation",
+        published_release_evidence=lambda *_args, **_kwargs: True,
+        _run=lambda *_args: (
+            "TimeoutStartUSec=6h\nMainPID=" + str(os.getpid())
+            + "\nExecMainStartTimestampMonotonic=1"
+        ),
+    )
+    component_job.admit_verified_job = lambda *args, **kwargs: (plan, None)
+    component_job.verify_job_budget = lambda *args, **kwargs: None
+
+    worker_calls = []
+
+    def worker(_job, current_plan, current_ledger, ordinal, _step, **kwargs):
+        reconcile = kwargs.get("reconcile", False)
+        worker_calls.append((ordinal, reconcile))
+        if reconcile:
+            assert current_ledger.unresolved_claim_exact(current_plan) == retained
+            assert current_ledger.finish(
+                current_plan, retained,
+                adapter_result="COMPONENT_PACKAGE_VERIFIED_ACTIVATION_DEFERRED",
+                receipt_sha256="1" * 64, protected_receipt_verified=True,
+            ) == "RUNNING"
+            return
+        activation_raw = current_ledger.next_request(
+            current_plan, published_preparation=lambda _item: raw,
+        )
+        claim = current_ledger.claim(
+            current_plan, reviewed_main=REMOTE, raw=activation_raw,
+        )
+        assert current_ledger.finish(
+            current_plan, claim, adapter_result="COMPONENT_RUNTIME_ACCEPTED",
+            receipt_sha256="2" * 64, protected_receipt_verified=True,
+        ) == "COMPLETE"
+
+    ns["_job_step_worker"] = worker
+    result = ns["_run_reviewed_job"](
+        intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
+        operations=operations, resume=True,
+    )
+    assert result == "COMPLETE"
+    assert worker_calls == [(0, True), (1, False)]
+    assert ledger.component_execution_source(plan) == (REMOTE, REMOTE_TREE)
+    assert ledger.snapshot(plan)[1][0].reviewed_main == TARGET
+    assert ledger.snapshot(plan)[1][0].receipt_sha256 == "1" * 64
+
+    # A repeated resume sees the terminal receipt and does not call the worker.
+    assert ns["_run_reviewed_job"](
+        intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
+        operations=operations, resume=True,
+    ) == "COMPLETE"
+    assert worker_calls == [(0, True), (1, False)]
+    with operations._transaction() as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
+            (key,),
         ).fetchone()[0] == 1
 
 

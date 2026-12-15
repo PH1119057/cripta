@@ -914,7 +914,7 @@ class ReleaseJobLedger:
             state = self._plan(db, plan)
             records = self._steps(db, plan)
             require(plan.intent.purpose in _COMPONENT_RECOVERY_PURPOSES
-                    and state in ("ADMITTED", "RUNNING")
+                    and state in ("ADMITTED", "RUNNING", "COMPLETE")
                     and all(record.state in ("PREPARED", "ACCEPTED", "OBSERVED")
                             for record in records), "RELEASE_JOB_RECOVERY_SCOPE")
             expected_prior = self._source(db, plan) if latest is None else latest[2:4]
