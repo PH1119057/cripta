@@ -2168,6 +2168,7 @@ def _exit_successor_sealed_evidence(
         stage._verify_successor_prepared_receipt(
             selected.selection, selected.prepared, receipt, manifest=manifest,
             candidate_unit=candidate, prior_pid=selected.prior_pid,
+            allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
         _protected_chain(selected.backup)
         for name, data in (("prior.service", prior), ("candidate.service", candidate),
@@ -2232,6 +2233,7 @@ def _exit_successor_sealed_evidence(
     stage._verify_successor_prepared_receipt(
         selected.selection, selected.prepared, receipt, manifest=manifest,
         candidate_unit=unit, prior_pid=selected.prior_pid,
+        allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
     )
     _protected_chain(selected.backup)
     for name, data in (("prior.service", prior), ("candidate.service", unit),

@@ -3038,8 +3038,11 @@ def _selected_successor_preparation(
 def _successor_prepared_receipt(
     prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> bytes:
-    plan = _successor_request(prepared)
+    plan = _successor_request(
+        prepared, allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
+    )
     stopped_observer = (plan["component"] == "ENTRY_OBSERVER"
                         and plan.get("observer_successor_mode") != "RUNNING")
     _need(type(prior_pid) is int and (prior_pid == 0 if stopped_observer else prior_pid > 0),
@@ -3067,11 +3070,13 @@ def _verify_successor_prepared_receipt(
     selection: dict[str, Any], prepared: bytes, receipt: bytes, *,
     manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    allow_legacy_exit_preinitial: bool = False,
 ) -> None:
     _need(dep.digest(receipt) == selection["prepare_receipt_sha256"]
           and receipt == _successor_prepared_receipt(
               prepared, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
               prior_pids=prior_pids,
+              allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
           ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
 
 
