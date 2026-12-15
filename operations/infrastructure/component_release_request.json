@@ -1,1 +1,6 @@
-{"baseline_commit":"0a9bc6af49eeb112cbf9141ea198a58ceee369f7","component":"EXIT","dependency_digest":"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21","operation":"PREPARE_SEALED_SUCCESSOR","preinitial_market_artifact_digest":"01aab1b73d688928b9d9f2d6437857629e0e586178a7ee5b19f4750c8deddf47","preinitial_market_dependency_digest":"4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21","preinitial_market_observation_sha256":"67a1275928c481881a5626fd48fdcd763a40db95447081965ba0c093d1ddcb52","preinitial_market_source_commit":"b41a00ebd84d1b9d46a8d35e8766c90600192992","prior_binding_main":"f5313d8867c6491bfd84dff402fdebe64c6dcc19","prior_binding_request_sha256":"534e853ebeb702021f0c31d80da1e1274c85bc9b7d0e5a66dee84f352493ca7a","prior_manifest_sha256":"26b220bd7caee5546f716f81fc8e73f1823c298637398b307259a6a14c81940f","prior_successor_main":"a3d327cbdc00089d9851bcbe5b48a73ee0b8c36d","prior_successor_request_sha256":"363f3a1a22a6afaf3856dc4c473534cb956a0a0f5e8d643a3ed39576220eb9fb","prior_unit_sha256":"8636516b7db42b63b3f464a1aa8ea71a502abb7ceebeb9bfd8e9ea907c256e35","schema_version":6,"source_commit":"31936b0899b16b69d57af66b94a60c41ae350947"}
+{
+  "schema_version": 6,
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+  "mode": "PREINITIAL_EXIT",
+  "component": "EXIT"
+}
